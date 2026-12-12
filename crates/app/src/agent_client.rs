@@ -15,6 +15,7 @@ use fluxdown_protocol::{
     RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot, SnapshotBody, TablePage,
     TableSync, TaskDto, judge_frame,
 };
+use fluxdown_ui_downloads::CaptureSendBoundary;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -51,7 +52,10 @@ pub enum AgentClientEvent {
     /// 握手里 agent 通告的能力（`system.hello.capabilities`）：先于同次连接的 `Snapshot` 到达。
     Capabilities(Vec<String>),
     /// 连接 / 重连后的全量快照（带 `epoch`/`sequence` 游标）。
-    Snapshot(Box<Snapshot>),
+    Snapshot {
+        snapshot: Box<Snapshot>,
+        pending_lost_capture_receipts: Vec<String>,
+    },
     Event(Box<EventFrame>),
     Stale,
     /// 本进程刚拉起了 agent（后台服务冷启动）：首个快照要等 agent 装配完成。
@@ -108,10 +112,18 @@ struct ClientCommand {
     method: String,
     params: Option<Value>,
     ack: oneshot::Sender<Result<Value, RpcErrorData>>,
+    capture_boundary: Option<CaptureSendBoundary>,
 }
 
 impl ClientCommand {
-    fn is_submission(&self) -> bool {
+    fn capture_confirmation(&self) -> Option<&Value> {
+        self.params.as_ref().filter(|params| {
+            self.method == method::AGENT_CAPTURE_RESOLVE
+                && params.get("accepted").and_then(Value::as_bool) == Some(true)
+        })
+    }
+
+    fn is_local_submission(&self) -> bool {
         match self.method.as_str() {
             method::DAEMON_TASK_CREATE
             | method::DAEMON_TASK_CREATE_MANY
@@ -119,13 +131,9 @@ impl ClientCommand {
             | method::DAEMON_GROUP_CREATE
             | method::AGENT_CAPTURE_CREATE_GROUP
             | method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE => true,
-            method::AGENT_CAPTURE_RESOLVE => {
-                self.params
-                    .as_ref()
-                    .and_then(|params| params.get("accepted"))
-                    .and_then(Value::as_bool)
-                    == Some(true)
-            }
+            method::AGENT_CAPTURE_RESOLVE => self
+                .capture_confirmation()
+                .is_some_and(|params| params.get("routeTarget").is_none_or(Value::is_null)),
             _ => false,
         }
     }
@@ -135,6 +143,7 @@ impl ClientCommand {
 struct SubmissionTransport {
     gate: Arc<crate::downloads_port::SubmissionGate>,
     unsent: VecDeque<ClientCommand>,
+    lost_capture_receipts: Vec<String>,
 }
 
 impl SubmissionTransport {
@@ -142,13 +151,46 @@ impl SubmissionTransport {
         Self {
             gate,
             unsent: VecDeque::new(),
+            lost_capture_receipts: Vec::new(),
         }
     }
+
+    /// Only the new handshake snapshot can tell which sent confirmations are
+    /// still pending. This is a UI recovery list, never a request replay list.
+    fn reconcile_capture_receipts(
+        &mut self,
+        snapshot: &fluxdown_protocol::AgentSnapshot,
+    ) -> Vec<String> {
+        let mut lost = std::mem::take(&mut self.lost_capture_receipts);
+        lost.retain(|id| {
+            snapshot
+                .pending_captures
+                .iter()
+                .any(|row| &row.transaction_id == id)
+        });
+        lost
+    }
+}
+
+struct PendingCaptureConfirmation {
+    id: String,
+    local_source: Option<String>,
 }
 
 struct PendingCommand {
     ack: oneshot::Sender<Result<Value, RpcErrorData>>,
-    _admission: Option<tokio::sync::OwnedMutexGuard<()>>,
+    capture: Option<PendingCaptureConfirmation>,
+    admission: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl PendingCommand {
+    fn suspend_uncertain_local_capture(&mut self, gate: &crate::downloads_port::SubmissionGate) {
+        if self.admission.is_some()
+            && let Some(capture) = &mut self.capture
+        {
+            gate.suspend_uncertain(capture.local_source.take());
+        }
+    }
 }
 
 pub struct AgentClient {
@@ -240,6 +282,19 @@ impl AgentClient {
         P: Serialize + Send + 'static,
         R: DeserializeOwned + Send + 'static,
     {
+        self.call_with_capture_boundary(method_name, params, None)
+    }
+
+    pub(crate) fn call_with_capture_boundary<P, R>(
+        &self,
+        method_name: &str,
+        params: Option<P>,
+        capture_boundary: Option<CaptureSendBoundary>,
+    ) -> AgentFuture<R>
+    where
+        P: Serialize + Send + 'static,
+        R: DeserializeOwned + Send + 'static,
+    {
         let commands = self.commands.clone();
         let method_name = method_name.to_owned();
         Box::pin(async move {
@@ -253,6 +308,7 @@ impl AgentClient {
                     method: method_name,
                     params,
                     ack,
+                    capture_boundary,
                 })
                 .await
                 .map_err(|_| unavailable_error())?;
@@ -576,17 +632,19 @@ async fn run_client(
                 link_log.connected();
                 bootstrap.note_connected().await;
                 let cursor = (snapshot.epoch.clone(), snapshot.sequence);
-                let (preferences_revision, tables) = match &snapshot.body {
-                    SnapshotBody::Agent(body) => (
-                        body.preferences.revision,
-                        TableSync::for_snapshot(
-                            snapshot.epoch.clone(),
-                            snapshot.sequence,
-                            &body.daemon,
+                let (preferences_revision, tables, pending_lost_capture_receipts) =
+                    match &snapshot.body {
+                        SnapshotBody::Agent(body) => (
+                            body.preferences.revision,
+                            TableSync::for_snapshot(
+                                snapshot.epoch.clone(),
+                                snapshot.sequence,
+                                &body.daemon,
+                            ),
+                            submission_transport.reconcile_capture_receipts(body),
                         ),
-                    ),
-                    SnapshotBody::Daemon(_) => (0, None),
-                };
+                        SnapshotBody::Daemon(_) => (0, None, Vec::new()),
+                    };
                 if events
                     .send(AgentClientEvent::Capabilities(capabilities))
                     .await
@@ -595,7 +653,10 @@ async fn run_client(
                     return;
                 }
                 if events
-                    .send(AgentClientEvent::Snapshot(Box::new(snapshot)))
+                    .send(AgentClientEvent::Snapshot {
+                        snapshot: Box::new(snapshot),
+                        pending_lost_capture_receipts,
+                    })
                     .await
                     .is_err()
                 {
@@ -1205,11 +1266,6 @@ async fn run_connected(
                     log::error!("submission transport admission failed: {:?}", error.code);
                 })?;
                 let Some(command) = submissions.unsent.pop_front() else { continue; };
-                if command.ack.is_closed() {
-                    // 调用方已取消（future 被丢弃）：未发出的提交不再发送，释放准入。
-                    log::debug!("skipping cancelled unsent submission {}", command.method);
-                    continue;
-                }
                 let id = next_id;
                 next_id = next_id.saturating_add(1);
                 if send_command(&mut socket, &mut pending, &mut preference_writes, id, command, Some(admission)).await.is_err() {
@@ -1218,7 +1274,7 @@ async fn run_connected(
             }
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(SessionEnd::ClientDropped); };
-                if command.is_submission() {
+                if command.is_local_submission() {
                     submissions.unsent.push_back(command);
                     continue;
                 }
@@ -1263,7 +1319,9 @@ async fn run_connected(
                     }
                     preference_writes.overlay_frame(&mut frame);
                     let reload = reload_totals(&frame.event);
-                    let accepted = forward_event(frame, &mut cursor, events).await?;
+                    let Ok(accepted) = forward_event(frame, &mut cursor, events).await else {
+                        break;
+                    };
                     if accepted
                         && let Some((tasks, queue)) = reload
                     {
@@ -1276,7 +1334,9 @@ async fn run_connected(
                     }
                     continue;
                 }
-                let response = serde_json::from_str::<RpcResponse>(&text).map_err(|_| ())?;
+                let Ok(response) = serde_json::from_str::<RpcResponse>(&text) else {
+                    break;
+                };
                 match response {
                     RpcResponse::Success(success) => {
                         if let RequestId::Integer(id) = success.id {
@@ -1299,10 +1359,13 @@ async fn run_connected(
                                 continue;
                             }
                             preference_writes.settle(id, Some(&success.result));
-                            if let Some(command) = pending.remove(&id)
-                                && command.ack.send(Ok(success.result)).is_err()
-                            {
-                                log::trace!("agent request receiver released before success reply");
+                            if let Some(mut command) = pending.remove(&id) {
+                                if success.result["deliveryStatus"] == "uncertain" {
+                                    command.suspend_uncertain_local_capture(&submissions.gate);
+                                }
+                                if command.ack.send(Ok(success.result)).is_err() {
+                                    log::trace!("agent request receiver released before success reply");
+                                }
                             }
                         }
                     }
@@ -1313,10 +1376,14 @@ async fn run_connected(
                                 break;
                             }
                             preference_writes.settle(id, None);
-                            if let Some(command) = pending.remove(&id)
-                                && command.ack.send(Err(failure.error.data.unwrap_or_else(internal_error))).is_err()
-                            {
-                                log::trace!("agent request receiver released before failure reply");
+                            if let Some(mut command) = pending.remove(&id) {
+                                let error = failure.error.data.unwrap_or_else(internal_error);
+                                if matches!(error.code, ApplicationErrorCode::Unavailable | ApplicationErrorCode::Timeout) {
+                                    command.suspend_uncertain_local_capture(&submissions.gate);
+                                }
+                                if command.ack.send(Err(error)).is_err() {
+                                    log::trace!("agent request receiver released before failure reply");
+                                }
                             }
                         }
                     }
@@ -1324,7 +1391,11 @@ async fn run_connected(
             }
         }
     }
-    for (_, command) in pending {
+    for (_, mut command) in pending {
+        command.suspend_uncertain_local_capture(&submissions.gate);
+        submissions
+            .lost_capture_receipts
+            .extend(command.capture.map(|capture| capture.id));
         if command.ack.send(Err(unavailable_error())).is_err() {
             log::trace!("agent request response receiver already released");
         }
@@ -1340,16 +1411,43 @@ async fn send_command(
     command: ClientCommand,
     admission: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<(), ()> {
+    if command.ack.is_closed() {
+        // Dropped callers must not send an unsent command, gated or otherwise.
+        log::debug!("skipping cancelled unsent command {}", command.method);
+        return Ok(());
+    }
+    let capture = command.capture_confirmation().and_then(|params| {
+        Some(PendingCaptureConfirmation {
+            id: params.get("transactionId")?.as_str()?.to_owned(),
+            local_source: if admission.is_some() {
+                params
+                    .get("request")
+                    .and_then(|request| request.get("url"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                None
+            },
+        })
+    });
     preference_writes.stage(id, &command.method, command.params.as_ref());
     let request = RpcRequest::new(RequestId::Integer(id), command.method, command.params);
     let text = serde_json::to_string(&request).map_err(|error| {
         log::error!("could not encode agent command: {error}");
     })?;
+    if let Some(boundary) = command.capture_boundary
+        && !boundary.try_claim()
+    {
+        // Cancellation won before transmission, even if this command had
+        // already left the admission queue. No acceptance frame may follow.
+        return Ok(());
+    }
     pending.insert(
         id,
         PendingCommand {
             ack: command.ack,
-            _admission: admission,
+            capture,
+            admission,
         },
     );
     socket

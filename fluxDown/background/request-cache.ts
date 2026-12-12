@@ -1,6 +1,6 @@
 /**
  * 第一层：webRequest 缓存。
- * - 请求头按 URL 缓存，供手动发送和嗅探。
+ * - URL evidence is only for network detection; sniffing reads the exact request's headers.
  * - 自动接管使用同一请求 ID 的 method、正文标记和实际请求头；不保存请求正文。
  */
 import { browser } from "wxt/browser";
@@ -14,6 +14,7 @@ import type { CapturedRequestHeaders, RequestRecord } from "./request-record";
 
 // 请求头缓存（Cookie / Authorization）；兼作「该 URL 确有网络请求」的证据（见 sawNetworkRequest）。
 export const requestHeaderCache = new Map<string, CapturedRequestHeaders>();
+const headersByRequest = new Map<string, { url: string; headers: CapturedRequestHeaders }>();
 
 export const requestRecordCache = new RequestRecordCache();
 const downloadRequestTypes = new Set<Browser.webRequest.OnSendHeadersDetails["type"]>(["main_frame", "sub_frame", "other"]);
@@ -129,6 +130,7 @@ function onSendHeadersHandler(
 ) {
   const downloadRequest = details.method !== "OPTIONS" && downloadRequestTypes.has(details.type);
   if (!details.requestHeaders) {
+    headersByRequest.delete(details.requestId);
     if (downloadRequest) {
       const previous = requestRecordCache.getForRequest(details.url, details.requestId);
       if (previous) forgetRequestHeaders(previous);
@@ -160,6 +162,7 @@ function onSendHeadersHandler(
   }
   const entry = { cookies, headers, ts: Date.now(), navigationPreload, cookiesHidden, incomplete, referrer };
   requestHeaderCache.set(details.url, entry);
+  headersByRequest.set(details.requestId, { url: details.url, headers: entry });
   if (downloadRequest) {
     requestRecordCache.recordHeaders(details.requestId, details.url, details.method, entry, details.timeStamp);
   }
@@ -208,17 +211,6 @@ export const SKIP_HEADERS = new Set([
   "if-range", // 与 Range 配套的条件头，同样不应透传
 ]);
 
-// 仅允许以下协商与 Fetch 元数据请求头跨源回退。
-const CROSS_ORIGIN_FALLBACK_HEADERS = [
-  "accept",
-  "accept-language",
-  "user-agent",
-  "sec-fetch-dest",
-  "sec-fetch-mode",
-  "sec-fetch-site",
-  "sec-fetch-user",
-];
-
 /** 缺少 User-Agent 时为手动发送补上浏览器 UA。 */
 export function withBrowserUserAgent(headers: Record<string, string>): Record<string, string> {
   return Object.keys(headers).some((name) => name.toLowerCase() === "user-agent")
@@ -226,37 +218,16 @@ export function withBrowserUserAgent(headers: Record<string, string>): Record<st
     : { ...headers, "User-Agent": navigator.userAgent };
 }
 
-/**
- * 从 requestHeaderCache 提取认证信息（Cookie + 自定义头）。
- * 不会删除缓存条目——调用方按需自行清理。
- */
-export function extractAuthFromCache(
-  url: string,
-  fallbackUrl?: string,
-) {
-  let cached = requestHeaderCache.get(url);
-  let crossOriginFallback = false;
-  if (!cached && fallbackUrl && fallbackUrl !== url) {
-    try {
-      const target = new URL(url);
-      const source = new URL(fallbackUrl);
-      if (
-        (target.protocol === "http:" || target.protocol === "https:") &&
-        (source.protocol === "http:" || source.protocol === "https:")
-      ) {
-        cached = requestHeaderCache.get(fallbackUrl);
-        crossOriginFallback = target.origin !== source.origin;
-      }
-    } catch {
-      // 无效 URL 不参与回退。
-    }
-  }
-  return extractCapturedAuth(cached, crossOriginFallback);
+/** Only the matching browser transaction can provide credentials for a stored resource. */
+export function extractAuthFromCache(requestId: string, url: string) {
+  const entry = headersByRequest.get(requestId);
+  if (!entry || entry.url !== url) return { cookies: undefined, headers: undefined, contextUnknown: true };
+  const { headers } = entry;
+  return { ...extractCapturedAuth(headers), contextUnknown: Boolean(headers.cookiesHidden || headers.incomplete || headers.navigationPreload) };
 }
 
 export function extractCapturedAuth(
   cached: CapturedRequestHeaders | undefined,
-  crossOriginFallback = false,
 ): {
   cookies: string | undefined;
   headers: Record<string, string> | undefined;
@@ -264,18 +235,14 @@ export function extractCapturedAuth(
 } {
   if (!cached) return { cookies: undefined, headers: undefined };
 
-  const cookies = crossOriginFallback ? undefined : cached.cookies || undefined;
+  const cookies = cached.cookiesHidden ? undefined : cached.cookies;
   const filtered: Record<string, string> = {};
   let rangeHeaders: { name: string; value: string }[] | undefined;
   for (const [name, value] of Object.entries(cached.headers)) {
     const lowerName = name.toLowerCase();
-    if (
-      crossOriginFallback
-        ? CROSS_ORIGIN_FALLBACK_HEADERS.includes(lowerName)
-        : !SKIP_HEADERS.has(lowerName)
-    ) {
+    if (!SKIP_HEADERS.has(lowerName)) {
       filtered[name] = value;
-    } else if (!crossOriginFallback && (lowerName === "range" || lowerName === "if-range")) {
+    } else if (lowerName === "range" || lowerName === "if-range") {
       // FluxDown handles its own ranges; browser recovery needs the original ones.
       (rangeHeaders ??= []).push({ name, value });
     }
@@ -375,6 +342,16 @@ export function installRequestCache(): void {
     for (const [cachedUrl, entry] of requestHeaderCache) {
       if (now - entry.ts > 60_000) {
         requestHeaderCache.delete(cachedUrl);
+      }
+    }
+    for (const [id, entry] of headersByRequest) {
+      if (now - entry.headers.ts > 60_000) headersByRequest.delete(id);
+    }
+    if (headersByRequest.size > 1000) {
+      let excess = headersByRequest.size - 800;
+      for (const id of headersByRequest.keys()) {
+        if (excess-- === 0) break;
+        headersByRequest.delete(id);
       }
     }
     // 强制大小上限（防止突发积累过多条目）

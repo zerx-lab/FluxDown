@@ -71,9 +71,15 @@ pub enum ApiError {
     /// 请求参数非法 → 400。
     #[error("{0}")]
     BadRequest(String),
+    /// 接管请求在受理前被拒绝 → 400（`capture_rejected`）。
+    #[error("{0}")]
+    CaptureRejected(String),
     /// 宿主正在关闭（命令通道已断）→ 503。
     #[error("app shutting down")]
     Unavailable,
+    /// 接管服务在受理前停止或未能投递 → 503（`capture_not_admitted`）。
+    #[error("app shutting down")]
+    CaptureNotAdmitted,
     /// 整批请求未受理：接管确认队列容量不足 → 503（`queue_full`）。
     #[error("capture confirmation queue is full")]
     CaptureQueueFull,
@@ -152,7 +158,8 @@ pub trait ApiHost: Send + Sync {
     /// 列出全部命名队列。
     async fn list_queues(&self) -> Result<Vec<QueueDto>, ApiError>;
 
-    /// 将一批外部下载请求交给与 NMH 相同的接管流程，返回受理数据。
+    /// 将一批外部下载请求交给与 NMH 相同的接管流程，保留每项上下文和回执位置。
+    /// 受理后即使个别项失败或结果不明，也不能据此重试整批。
     async fn submit_external(&self, requests: Vec<DownloadRequest>) -> Result<Value, ApiError>;
 
     /// 按事务 ID 查询接管状态，未知 ID 对应 `unknown`。

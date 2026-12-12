@@ -145,6 +145,17 @@ struct ProtocolChannelTests {
         }
     }
 
+    @Test func categoryWritebackLeavesExistingPreferencesAloneWhenModeIsAbsent() async {
+        let session = Recording()
+        session.reply = Data(#"{"ok":true,"revision":1}"#.utf8)
+        await session.rememberCategoryMode(nil)
+        await session.rememberCategoryMode(.noCategory)
+
+        let calls = session.calls
+        #expect(calls.map(\.0) == [HostMethod.agentPreferencesPatch])
+        #expect(calls.first?.1 == #"{"sync":false,"values":{"download.last_category_mode":"none"}}"#)
+    }
+
     // MARK: 常量表
 
     @Test func methodAndSectionConstantsMatchTheWireNames() {

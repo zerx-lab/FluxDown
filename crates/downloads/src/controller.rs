@@ -299,7 +299,10 @@ pub enum DownloadsCommand {
     },
     ResolveSelection(fluxdown_protocol::SelectionResolutionDto),
     /// 外部捕获确认 / 忽略；确认时携带表单产出的建任务参数，由 agent 与捕获原请求合并。
-    CaptureResolve(Box<fluxdown_protocol::CaptureResolveParams>),
+    CaptureResolve(
+        Box<fluxdown_protocol::CaptureResolveParams>,
+        Option<crate::submission::CaptureSendBoundary>,
+    ),
     /// 只读插件清单预解析；外部捕获上下文仍由 agent 持有。
     ResolvePreview {
         request: Box<fluxdown_protocol::CreateTaskRequest>,

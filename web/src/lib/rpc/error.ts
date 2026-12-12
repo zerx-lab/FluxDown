@@ -2,6 +2,8 @@
 
 import type { ApplicationErrorCode, ErrorReason, RpcErrorData } from './protocol'
 
+type RequestDelivery = 'notSent' | 'receiptLost'
+
 export interface RpcErrorInit {
   /** JSON-RPC code（应用错误恒为 -32000；传输层失败用本地约定值）。 */
   code: number
@@ -9,6 +11,8 @@ export interface RpcErrorInit {
   data?: RpcErrorData
   /** 请求所属方法名，便于日志。 */
   method?: string
+  /** Local WebSocket evidence; never taken from a server error response. */
+  requestDelivery?: RequestDelivery
 }
 
 /** 传输层失败（未连接、超时、断线）使用的 JSON-RPC code，仅本地使用。 */
@@ -18,6 +22,7 @@ export class RpcError extends Error {
   readonly code: number
   readonly data: RpcErrorData | undefined
   readonly method: string | undefined
+  readonly requestDelivery: RequestDelivery | undefined
 
   constructor(init: RpcErrorInit) {
     super(init.message)
@@ -25,6 +30,7 @@ export class RpcError extends Error {
     this.code = init.code
     this.data = init.data
     this.method = init.method
+    this.requestDelivery = init.requestDelivery
   }
 
   /** 稳定应用错误码；传输层失败合成为 `unavailable` / `timeout`。 */
@@ -54,11 +60,17 @@ export class RpcError extends Error {
   }
 }
 
-export function transportError(message: string, appCode: 'unavailable' | 'timeout', method?: string): RpcError {
+export function transportError(
+  message: string,
+  appCode: 'unavailable' | 'timeout',
+  requestDelivery: RequestDelivery,
+  method?: string,
+): RpcError {
   return new RpcError({
     code: TRANSPORT_ERROR_CODE,
     message,
     data: { code: appCode, retryable: true },
+    requestDelivery,
     method,
   })
 }

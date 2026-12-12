@@ -23,13 +23,13 @@ export const ANDROID_UNSUPPORTED_MESSAGES: ReadonlySet<string> = new Set([
   "android_scheme_unsupported",
 ]);
 
-/** 批量逐条唤起的间隔：App 的「新建下载」弹窗把弹窗打开期间到达的后续唤起追加进同一表单。 */
+/** 批量逐条唤起间隔；App 在打开确认表单前合并连续的兼容请求。 */
 const BATCH_INTERVAL_MS = 800;
 
-function unsupportedReason(item: { audioUrl?: string; method?: string }): string | null {
+function unsupportedReason(item: DownloadRequest): string | null {
   // 分轨对只发视频轨会得到无声视频，必须交给能 mux 的通道。
   if (item.audioUrl) return "android_audio_pair_unsupported";
-  if (item.method && item.method.toUpperCase() !== "GET") return "android_post_unsupported";
+  if (item.body || (item.method && item.method.toUpperCase() !== "GET")) return "android_post_unsupported";
   return null;
 }
 
@@ -58,37 +58,34 @@ async function openIntent(intentUrl: string): Promise<boolean> {
   return openInHandoffTab(intentUrl);
 }
 
-async function handOff(item: DownloadRequest | BatchDownloadItem): Promise<ApiResponse> {
+function prepareIntent(item: DownloadRequest): string | ApiResponse {
   const reason = unsupportedReason(item);
   if (reason) return { success: false, message: reason };
-  const intentUrl = buildAndroidIntentUrl({
-    url: item.url,
-    filename: item.filename,
-    cookies: item.cookies,
-    referrer: item.referrer,
-    headers: item.headers,
-  });
-  if (!intentUrl) return { success: false, message: "android_scheme_unsupported" };
-  return (await openIntent(intentUrl)) ? { success: true } : { success: false, message: "android_handoff_failed" };
+  return buildAndroidIntentUrl(item) ?? { success: false, message: "android_scheme_unsupported" };
 }
 
 /** 单条下载交给 FluxDown Android App。 */
-export function androidSendDownloadRequest(request: DownloadRequest): Promise<ApiResponse> {
-  return handOff(request);
+export async function androidSendDownloadRequest(request: DownloadRequest): Promise<ApiResponse> {
+  const intent = prepareIntent(request);
+  if (typeof intent !== "string") return intent;
+  return (await openIntent(intent)) ? { success: true } : { success: false, message: "android_handoff_failed" };
 }
 
 /** 批量下载逐条唤起；任何一条 Intent 承载不了时整批拒绝（交给远程或浏览器整体处理，不拆散一批）。 */
 export async function androidSendBatchDownloadRequest(items: BatchDownloadItem[]): Promise<ApiResponse> {
+  const intents: string[] = [];
   for (const item of items) {
-    const reason = unsupportedReason(item);
-    if (reason) return { success: false, message: reason };
+    const intent = prepareIntent(item);
+    if (typeof intent !== "string") return intent;
+    intents.push(intent);
   }
   let sent = 0;
-  let last: ApiResponse = { success: false, message: "android_handoff_failed" };
-  for (const [index, item] of items.entries()) {
+  for (const [index, intent] of intents.entries()) {
     if (index > 0) await sleep(BATCH_INTERVAL_MS);
-    last = await handOff(item);
-    if (last.success) sent++;
+    if (await openIntent(intent)) sent++;
   }
-  return sent > 0 ? { success: true } : last;
+  if (sent === 0) return { success: false, message: "android_handoff_failed" };
+  // Some intents already reached the browser; never send the batch again through another transport.
+  if (sent < intents.length) return { success: true, data: { failedCount: intents.length - sent } };
+  return { success: true };
 }

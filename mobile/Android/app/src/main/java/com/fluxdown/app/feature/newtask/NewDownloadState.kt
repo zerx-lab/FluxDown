@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.fluxdown.core.capture.ExternalDownload
+import com.fluxdown.core.capture.CaptureDeviceRules
 import com.fluxdown.core.host.CreateTaskRequest
 import com.fluxdown.core.model.TaskProtocol
 import com.fluxdown.core.protocol.CategoryRules
@@ -113,7 +114,7 @@ internal class NewDownloadState(
         set(value) {
             if (literalUrls.isNotEmpty()) {
                 val previous = literalUrls
-                literalUrls = parseEntries(value).mapNotNullTo(HashSet()) { it.url.takeIf(previous::contains) }
+                literalUrls = parseEntries(value, exactUrls = external.keys).mapNotNullTo(HashSet()) { it.url.takeIf(previous::contains) }
             }
             text = value
         }
@@ -137,6 +138,42 @@ internal class NewDownloadState(
 
     /** 「下载到」所选远端目标的 [DispatchTarget.id]；null = 当前主机。 */
     var targetId by mutableStateOf(initialTargetId)
+        private set
+    private var inferredTargetId by mutableStateOf<String?>(null)
+
+    val hasInferredTarget: Boolean
+        get() = inferredTargetId?.let { id -> targetId == id && entries.any { external[it.url]?.routingTargetId == id } } == true
+
+    val mixesInferredTarget: Boolean
+        get() = hasInferredTarget && entries.any { external[it.url]?.routingTargetId != inferredTargetId }
+
+    val hasRoutedEntries: Boolean
+        get() = entries.any { external[it.url]?.routingTargetId != null }
+
+    val captureContextRequired: Boolean
+        get() = hasExternalSaveDir || entries.any { external[it.url]?.let(CaptureDeviceRules::requiresOrigin) == true }
+
+    val routedContextRequired: Boolean
+        get() = entries.any { entry ->
+            external[entry.url]?.let { it.routingTargetId != null && !CaptureDeviceRules.canDispatch(it) } == true
+        }
+
+    val routedUnreadableContext: Boolean
+        get() = entries.any { entry ->
+            external[entry.url]?.let { it.routingTargetId != null && it.hasUnusableRoutingContext } == true
+        }
+
+    val routedDispatchFailed: Boolean
+        get() = entries.any { external[it.url]?.routingDispatchFailed == true }
+
+    fun unavailableCaptureTarget(target: DispatchTarget?): Boolean =
+        hasRoutedEntries && targetId != null && target == null && (inferredTargetId == null || hasInferredTarget)
+
+    fun chooseTarget(id: String?) {
+        if (id != null && captureContextRequired) return
+        inferredTargetId = null
+        targetId = id
+    }
 
     /** 远端保存目录（与 [saveDir] 各自保留，来回切换目标不互相覆盖）；空 = 目标设备默认目录。 */
     var remoteSaveDir by mutableStateOf("")
@@ -160,7 +197,7 @@ internal class NewDownloadState(
         private set
     private val initialQueueId = defaultQueueId
 
-    private val parsed by derivedStateOf { parseManualEntries(text, literalUrls) }
+    private val parsed by derivedStateOf { parseManualEntries(text, literalUrls, external.keys) }
     val entries: List<UrlEntry> get() = parsed.entries
     val hasUrlRanges: Boolean get() = parsed.generatedCount > 0
     val rangePreview: List<UrlEntry> get() = parsed.rangePreview
@@ -192,7 +229,24 @@ internal class NewDownloadState(
             advanced.modified(single = true, singleHttp = true).isNotEmpty()
 
     /** 当前选中的远端目标；目标已不在候选里（登出 / 解除配对 / 对方解除）时回落到当前主机；`link:<fp>` 已挂接时解析为云条目。 */
-    fun target(targets: List<DispatchTarget>): DispatchTarget? = targetId?.let { id -> DeviceRules.resolveTarget(id, targets) }
+    fun target(targets: List<DispatchTarget>): DispatchTarget? {
+        if (inferredTargetId != null && !hasInferredTarget) return null
+        return targetId?.let { id -> DeviceRules.resolveTarget(id, targets) }
+    }
+
+    fun remoteContextSupported(): Boolean {
+        if (captureContextRequired || routedContextRequired || mixesInferredTarget) return false
+        if (!hasRoutedEntries) return true
+        if (advanced.saveSiteAuth || entries.any { it.checksum.isNotEmpty() }) return false
+        val primary = primaryUrl?.let(external::get)
+        return advanced.modified(single = true, singleHttp = true).all { field ->
+            when (field) {
+                AdvancedItem.Referrer -> primary?.pageReferrerHint == true && advanced.referrer == primary.referrer
+                AdvancedItem.UserAgent -> primary?.fallbackUserAgentHint == true && advanced.userAgent == primary.headers[USER_AGENT]
+                else -> false
+            }
+        }
+    }
 
     /**
      * 下发条目：单条链接时重命名优先于 `out=`；空名交给目标设备推断。
@@ -228,7 +282,7 @@ internal class NewDownloadState(
 
     /** Deduplication must not turn an existing manual template into a literal import. */
     fun addImported(entries: List<UrlEntry>): Int {
-        val (merged, added) = appendEntries(text, entries)
+        val (merged, added) = appendEntries(text, entries, external.keys)
         if (added.any { '[' in it.url }) {
             literalUrls = buildSet {
                 addAll(literalUrls)
@@ -365,7 +419,6 @@ internal class NewDownloadState(
     fun addExternal(request: ExternalDownload) {
         if (request.url.isEmpty() || external.containsKey(request.url)) return
         external[request.url] = request
-        if ('[' in request.url) literalUrls = literalUrls + request.url
         if (primaryUrl == null) {
             primaryUrl = request.url
             val adv = advanced
@@ -384,7 +437,7 @@ internal class NewDownloadState(
                 }
             }
         }
-        text = appendEntries(text, listOf(UrlEntry(request.url))).first
+        text = appendEntries(text, listOf(UrlEntry(request.url)), external.keys).first
         syncAuto()
     }
 
@@ -448,14 +501,14 @@ internal class NewDownloadState(
         const val LAST_CATEGORY_MODE_KEY = "download.last_category_mode"
 
         /**
-         * [external] 非空 = 外部唤起：链接与请求上下文按 [addExternal] 规则预填；保存目录由「自动」分类模式按文件名
+         * [externalRequests] 非空 = 外部唤起：链接与请求上下文按 [addExternal] 规则预填；保存目录由「自动」分类模式按文件名
          * 跟随（外部捕获命中的分类目录即其首次自动写入值）；自动模式提交时以不含分类的默认目录作 offeredSaveDir，交给 Rust 路由。
          * 显式外部目录仅用于本次表单，不覆盖记忆的分类模式。
          */
         fun create(
             prefill: String,
             state: HostState,
-            external: ExternalDownload? = null,
+            externalRequests: List<ExternalDownload> = emptyList(),
             targetId: String? = null,
             rememberedMode: String = state.preferences.string(LAST_CATEGORY_MODE_KEY, "auto"),
         ): NewDownloadState {
@@ -470,9 +523,12 @@ internal class NewDownloadState(
                 initialTargetId = targetId,
                 categories = CustomCategoryDto.fromPreference(state.preferences[CustomCategoryDto.PREFERENCE_KEY]),
                 rememberedMode = rememberedMode,
-                externalSaveDir = external?.saveDir,
+                externalSaveDir = externalRequests.firstOrNull()?.saveDir,
             ).also { form ->
-                external?.let(form::addExternal)
+                externalRequests.forEach(form::addExternal)
+                if (targetId != null && externalRequests.firstOrNull()?.routingTargetId == targetId) {
+                    form.inferredTargetId = targetId
+                }
                 form.syncAuto()
             }
         }

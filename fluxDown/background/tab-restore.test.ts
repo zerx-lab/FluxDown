@@ -58,6 +58,22 @@ describe("mergeRestoredTab", () => {
     expect([...state.elements.keys()].sort()).toEqual(["e1", "e2"]);
   });
 
+  test("old captures with stripped cookies are unknown, not fresh requests", () => {
+    const state = emptyState();
+    const snapshot: PersistedTab = {
+      ...saved,
+      resources: [
+        { ...resource("previous"), detectedBy: "webRequest", contextUnknown: false },
+        { ...resource("older"), detectedBy: "webRequest" },
+        { ...resource("unrequested"), detectedBy: "api-scan" },
+      ],
+    };
+    mergeRestoredTab(state, snapshot, PAGE, identity);
+    expect(state.resources.get("previous")?.contextUnknown).toBe(true);
+    expect(state.resources.get("older")?.contextUnknown).toBe(true);
+    expect(state.resources.get("unrequested")?.contextUnknown).toBeUndefined();
+  });
+
   test("快照属于另一个页面：丢弃，不污染当前页", () => {
     const state = emptyState("https://example.com/other");
     expect(mergeRestoredTab(state, saved, undefined, identity)).toBe(false);

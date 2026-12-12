@@ -35,6 +35,10 @@ struct RemoteTasksProtocolTests {
         #expect(String(decoding: dispatch, as: UTF8.self) == #"{"toDevice":"d","url":"http://x/a"}"#)
         let full = try ProtocolJSON.encode(RemoteDispatchParams(toDevice: "d", url: "u", fileName: "a.bin", saveDir: "/dl"), what: "t")
         #expect(String(decoding: full, as: UTF8.self) == #"{"fileName":"a.bin","saveDir":"/dl","toDevice":"d","url":"u"}"#)
+        let capture = try ProtocolJSON.encode(
+            RemoteDispatchParams(toDevice: "d", url: "u", preserveUncertainty: true), what: "t"
+        )
+        #expect(String(decoding: capture, as: UTF8.self) == #"{"preserveUncertainty":true,"toDevice":"d","url":"u"}"#)
         let command = try ProtocolJSON.encode(RemoteCommandParams(taskId: "t", action: .delete, deleteFiles: true), what: "t")
         #expect(String(decoding: command, as: UTF8.self) == #"{"action":"delete","deleteFiles":true,"taskId":"t"}"#)
         let result = try Self.decode(#"{"task":{"id":"r","status":"accepted"}}"#, as: RemoteDispatchResult.self)

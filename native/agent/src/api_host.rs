@@ -734,6 +734,8 @@ fn capture_error(error: CaptureError) -> ApiError {
     match error {
         CaptureError::Daemon(_) => ApiError::Internal("download admission uncertain".to_owned()),
         CaptureError::Full => ApiError::CaptureQueueFull,
+        CaptureError::Stopping | CaptureError::NotDelivered => ApiError::CaptureNotAdmitted,
+        CaptureError::InvalidBatchContext => ApiError::CaptureRejected(error.to_string()),
         other => ApiError::Internal(other.to_string()),
     }
 }
@@ -772,6 +774,17 @@ mod tests {
             capture_error(CaptureError::Daemon(data)),
             ApiError::Internal(_)
         ));
+    }
+
+    #[test]
+    fn proven_capture_refusals_have_explicit_http_errors() {
+        assert!(matches!(
+            capture_error(CaptureError::InvalidBatchContext),
+            ApiError::CaptureRejected(_)
+        ));
+        for error in [CaptureError::Stopping, CaptureError::NotDelivered] {
+            assert!(matches!(capture_error(error), ApiError::CaptureNotAdmitted));
+        }
     }
 
     #[test]

@@ -1,13 +1,17 @@
 package com.fluxdown.app.feature.newtask
 
 import com.fluxdown.core.capture.ExternalDownload
+import com.fluxdown.core.capture.ExternalIntake
 import com.fluxdown.core.protocol.CustomCategoryDto
+import com.fluxdown.core.protocol.DispatchTarget
 import com.fluxdown.core.protocol.HostSection
 import com.fluxdown.core.protocol.jsonObject
 import com.fluxdown.core.store.HostState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NewDownloadStateCategoryTest {
@@ -41,6 +45,100 @@ class NewDownloadStateCategoryTest {
 
     private fun requestOffered(form: NewDownloadState) =
         form.buildRequests(startPaused = false, queue = "", manualProxy = "").single().offeredSaveDir
+
+    @Test fun manualDeviceSelectionCannotDiscardUnroutedCaptureContext() {
+        val link = ExternalDownload("https://example.com/payload.bin")
+        for (capture in listOf(
+            link.copy(saveDir = "/requested"),
+            link.copy(cookies = "session=private"),
+            link.copy(referrer = "https://example.com/signed"),
+            link.copy(headers = mapOf("Authorization" to "private")),
+            link.copy(url = "https://user:secret@example.com/payload.bin"),
+            link.copy(hasUnusableRoutingContext = true),
+        )) {
+            val form = NewDownloadState.create("", hostWithCategories(), listOf(capture))
+            form.chooseTarget("link:peer")
+            assertNull(form.targetId)
+            assertFalse(form.remoteContextSupported())
+        }
+    }
+
+    @Test fun captureAddedAfterDeviceSelectionCannotBeSentWithoutItsContext() {
+        val form = form("https://example.com/plain.bin")
+        form.chooseTarget("link:peer")
+        val url = "https://example.com/private.bin"
+        form.addExternal(ExternalDownload(url, cookies = "session=private"))
+        assertFalse(form.remoteContextSupported())
+
+        form.chooseTarget(null)
+        assertEquals("session=private", form.buildRequests(false, "", "").single { it.url == url }.cookies)
+        form.urlText = "https://example.com/plain.bin"
+        form.chooseTarget("link:peer")
+        assertEquals("link:peer", form.targetId)
+        assertTrue(form.remoteContextSupported())
+    }
+
+    @Test fun failedCookieLookupAllowsLocalConfirmationButDamagedHeadersDoNot() {
+        val url = "https://example.com/private.zip"
+        val capture = ExternalIntake.fromView(
+            url, referer = "https://example.com/page",
+            routingHintsJson = """{"contextUnknown":true,"pageReferrer":true}""",
+        )!!.copy(routingTargetId = "link:peer")
+        val form = NewDownloadState.create("", hostWithCategories(), listOf(capture))
+        form.chooseTarget("link:peer")
+        assertNull(form.targetId)
+        assertFalse(form.remoteContextSupported())
+        assertFalse(form.routedUnreadableContext)
+        assertFalse(form.unavailableCaptureTarget(null))
+        form.advanced.cookie = "session=local"
+        val request = form.buildRequests(false, "", "").single()
+        assertEquals(url, request.url)
+        assertEquals("session=local", request.cookies)
+        assertEquals(capture.referrer, request.referrer)
+
+        val damaged = ExternalIntake.fromView(
+            url, headersJson = "{broken", routingHintsJson = """{"contextUnknown":true}""",
+        )!!.copy(routingTargetId = "link:peer")
+        val blocked = NewDownloadState.create("", hostWithCategories(), listOf(damaged))
+        assertTrue(blocked.routedUnreadableContext)
+        assertFalse(blocked.remoteContextSupported())
+    }
+
+    @Test fun portableHintsDoNotPreventManualDeviceSelection() {
+        val capture = ExternalDownload(
+            "https://example.com/payload.bin",
+            referrer = "https://example.com/page",
+            headers = mapOf("User-Agent" to "Browser"),
+            pageReferrerHint = true,
+            fallbackUserAgentHint = true,
+        )
+        val form = NewDownloadState.create("", hostWithCategories(), listOf(capture))
+        form.chooseTarget("link:peer")
+        assertEquals("link:peer", form.targetId)
+        assertTrue(form.remoteContextSupported())
+    }
+
+    @Test fun standaloneCaptureKeepsItsExactHttpUrlAndInferredTargetThroughRetry() {
+        val magnet = "magnet:?xt=urn:btih:abc"
+        val url = "https://example.com/file[01-02].zip?next=$magnet"
+        val capture = ExternalDownload(url, fileName = "captured.zip", routingTargetId = "link:peer")
+        val peer = DispatchTarget(DispatchTarget.Kind.Link, "peer", "PC", false, null, null)
+        val form = NewDownloadState.create("", hostWithCategories(), listOf(capture), targetId = peer.id)
+
+        assertEquals(listOf(url), form.entries.map { it.url })
+        assertEquals(peer, form.target(listOf(peer)))
+        assertTrue(form.remoteContextSupported())
+        form.retain(form.entries)
+        val retry = form.dispatchItems().single()
+        assertEquals(url, retry.entry.url)
+        assertEquals("captured.zip", retry.fileName)
+        assertEquals(peer, form.target(listOf(peer)))
+
+        form.appendText(magnet)
+        assertEquals(listOf(url, magnet), form.entries.map { it.url })
+        assertTrue(form.mixesInferredTarget)
+        assertFalse(form.remoteContextSupported())
+    }
 
     @Test fun autoFollowsFileNameAndStopsAfterManualEdit() {
         val form = form("https://x.test/WeChatWin_4.1.15.exe")
@@ -188,7 +286,7 @@ class NewDownloadStateCategoryTest {
 
     @Test fun externalAutoStartFallbackKeepsAutomaticCategoryRoutingWithoutDirectoryOverride() {
         val form = NewDownloadState.create(
-            "", hostWithCategories(), ExternalDownload("https://x.test/movie.mp4", autoStart = true),
+            "", hostWithCategories(), listOf(ExternalDownload("https://x.test/movie.mp4", autoStart = true)),
         )
 
         assertEquals(SaveDirMode.Auto, form.mode)
@@ -198,7 +296,7 @@ class NewDownloadStateCategoryTest {
 
     @Test fun externalDirectoryOverridesRememberedCategoryOnlyForCurrentForm() {
         val form = NewDownloadState.create(
-            "", hostWithCategories(), ExternalDownload("https://x.test/movie.mp4", saveDir = "/custom"),
+            "", hostWithCategories(), listOf(ExternalDownload("https://x.test/movie.mp4", saveDir = "/custom")),
             rememberedMode = "category:builtin_video",
         )
 
@@ -215,7 +313,7 @@ class NewDownloadStateCategoryTest {
 
     @Test fun externalNoCategoryKeepsItsDirectoryAndDoesNotOverwriteRememberedMode() {
         val form = NewDownloadState.create(
-            "", hostWithCategories(), ExternalDownload("https://x.test/movie.mp4", saveDir = "/custom"),
+            "", hostWithCategories(), listOf(ExternalDownload("https://x.test/movie.mp4", saveDir = "/custom")),
             rememberedMode = "category:builtin_video",
         )
         fun assertExternalDestination() {

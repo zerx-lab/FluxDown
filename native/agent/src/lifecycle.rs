@@ -26,6 +26,7 @@ const DAEMON_SHUTDOWN_CALL_BUDGET: Duration = Duration::from_secs(5);
 
 pub struct Lifecycle {
     cancel: CancellationToken,
+    events: crate::event_hub::AgentEventHub,
     quit_requested: AtomicBool,
     restart_requested: AtomicBool,
     daemon: Arc<DaemonClient>,
@@ -41,9 +42,11 @@ impl Lifecycle {
         daemon: Arc<DaemonClient>,
         supervisor: Arc<DaemonSupervisor>,
         daemon_data_dir: PathBuf,
+        events: crate::event_hub::AgentEventHub,
     ) -> Self {
         Self {
             cancel,
+            events,
             quit_requested: AtomicBool::new(false),
             restart_requested: AtomicBool::new(false),
             daemon,
@@ -106,6 +109,9 @@ impl Lifecycle {
 
     async fn run_quit(&self) {
         tracing::info!("full quit requested: stopping fluxdownd before fluxdown-agent");
+        // Drain capture work up to its own deadline even if the receipt waiter
+        // disconnected, before applying the separate daemon shutdown budgets.
+        self.events.close_captures().await;
         self.supervisor.stop();
         let call = self
             .daemon

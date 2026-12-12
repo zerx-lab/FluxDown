@@ -152,14 +152,17 @@ impl PipeResponse {
     }
 
     fn capture_error(msg_id: u64, error: crate::capture::CaptureError) -> Self {
-        if matches!(error, crate::capture::CaptureError::Daemon(_)) {
-            Self::error_with_data(
+        use crate::capture::CaptureError;
+        match error {
+            CaptureError::Stopping | CaptureError::NotDelivered => {
+                Self::error(msg_id, "app_not_reached")
+            }
+            CaptureError::Daemon(_) => Self::error_with_data(
                 msg_id,
                 error.to_string(),
                 serde_json::json!({ "deliveryStatus": "uncertain" }),
-            )
-        } else {
-            Self::error(msg_id, error.to_string())
+            ),
+            error => Self::error(msg_id, error.to_string()),
         }
     }
 
@@ -3327,6 +3330,17 @@ mod tests {
         service_with_snapshot(daemon, fluxdown_protocol::AgentSnapshot::default())
     }
 
+    fn service_with_silent_download(
+        daemon: Arc<crate::daemon_client::DaemonClient>,
+    ) -> (NmhService, Arc<crate::capture::CaptureService>) {
+        let mut snapshot = fluxdown_protocol::AgentSnapshot::default();
+        snapshot
+            .preferences
+            .values
+            .insert(crate::capture::SILENT_DOWNLOAD_PREF.to_owned(), json!(true));
+        service_with_snapshot(daemon, snapshot)
+    }
+
     fn service_with_snapshot(
         daemon: Arc<crate::daemon_client::DaemonClient>,
         snapshot: fluxdown_protocol::AgentSnapshot,
@@ -3366,6 +3380,48 @@ mod tests {
         let mut body = vec![0_u8; u32::from_le_bytes(length) as usize];
         stream.read_exact(&mut body).await.expect("read body");
         serde_json::from_slice(&body).expect("response json")
+    }
+
+    #[tokio::test]
+    async fn nmh_distinguishes_unwritten_from_a_partially_delivered_batch() {
+        use crate::daemon_client::DaemonClient;
+
+        let request = || {
+            json!({
+                "action": "batch_download",
+                "msg_id": 11,
+                "items": [{"url":"https://example.test/first"}, {"url":"https://example.test/second"}],
+            })
+        };
+        let (service, capture) =
+            service_with_silent_download(Arc::new(DaemonClient::disconnected()));
+        let (mut client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(handle_stream(server, service));
+        let unwritten = exchange(&mut client, request()).await;
+        assert_eq!(unwritten["message"], "app_not_reached");
+        assert_eq!(unwritten["success"], false);
+        assert!(capture.list().await.is_empty());
+        drop(client);
+        server.await.unwrap().unwrap();
+
+        let (daemon, mut calls) = DaemonClient::controlled_capture_calls();
+        let (service, _) = service_with_silent_download(Arc::new(daemon));
+        let (mut client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(handle_stream(server, service));
+        let reply = tokio::spawn(async move { exchange(&mut client, request()).await });
+        calls
+            .recv()
+            .await
+            .unwrap()
+            .send(Ok(json!({"taskId":"first"})))
+            .unwrap();
+        drop(calls.recv().await.unwrap());
+        let partial = reply.await.unwrap();
+        assert_eq!(partial["success"], true);
+        assert_eq!(partial["data"]["taskIds"], json!(["first", null]));
+        assert_eq!(partial["data"]["transactionIds"], json!([null, null]));
+        assert_eq!(partial["data"]["uncertainCount"], 1);
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -3425,18 +3481,13 @@ mod tests {
         use crate::daemon_client::DaemonClient;
         use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, RpcErrorObject};
 
-        let mut snapshot = fluxdown_protocol::AgentSnapshot::default();
-        snapshot
-            .preferences
-            .values
-            .insert(crate::capture::SILENT_DOWNLOAD_PREF.into(), json!(true));
         let daemon = DaemonClient::answering(|_| {
             Err(RpcErrorObject::application(
                 "daemon cannot confirm creation",
                 RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
             ))
         });
-        let (service, _) = service_with_snapshot(Arc::new(daemon), snapshot);
+        let (service, _) = service_with_silent_download(Arc::new(daemon));
         let (mut client, server) = tokio::io::duplex(4096);
         let server_task = tokio::spawn(handle_stream(server, service));
         let reply = exchange(

@@ -1979,6 +1979,14 @@ impl RemoteTaskService {
         &self,
         params: RemoteDispatchParams,
     ) -> Result<RemoteDispatchResult, RemoteError> {
+        self.dispatch_with_delivery(params, None).await
+    }
+
+    pub(crate) async fn dispatch_with_delivery(
+        &self,
+        params: RemoteDispatchParams,
+        may_have_sent: Option<&mut bool>,
+    ) -> Result<RemoteDispatchResult, RemoteError> {
         let epoch = self.cloud.request_epoch();
         let local_device = self.local_device_id().await;
         if params.to_device == local_device {
@@ -2020,13 +2028,16 @@ impl RemoteTaskService {
         let value = self
             .cloud
             .at_epoch(epoch)
-            .dispatch_remote(&json!({
-                "deviceId": local_device,
-                "toDevice": params.to_device,
-                "url": params.url,
-                "fileName": file_name,
-                "saveDir": save_dir,
-            }))
+            .dispatch_remote(
+                &json!({
+                    "deviceId": local_device,
+                    "toDevice": params.to_device,
+                    "url": params.url,
+                    "fileName": file_name,
+                    "saveDir": save_dir,
+                }),
+                may_have_sent,
+            )
             .await?;
         let task_value = value.get("task").cloned().unwrap_or(value);
         let task = serde_json::from_value::<RemoteTaskDto>(task_value)?;
@@ -2560,6 +2571,23 @@ impl RemoteError {
             Self::Cloud(error) => error.reason() == Some(ErrorReason::OnlineDeviceLimit),
             _ => false,
         }
+    }
+
+    /// The tracked dispatch contract exposes only explicit refusals as safe to retry.
+    pub(crate) fn into_dispatch_rpc_error(self, may_have_sent: bool) -> RpcErrorData {
+        use fluxdown_protocol::ApplicationErrorCode as Code;
+        let mut data = self.into_rpc_error();
+        if may_have_sent {
+            return RpcErrorData::new(Code::Unavailable, false);
+        }
+        if !matches!(
+            data.code,
+            Code::InvalidArgument | Code::Unauthorized | Code::Conflict
+        ) {
+            data.code = Code::Conflict;
+            data.retryable = false;
+        }
+        data
     }
 
     /// 本机 RPC 错误详情（网关单指令与批量指令共用）；原始消息只进日志。
@@ -3239,6 +3267,237 @@ mod tests {
                 tracing::warn!(path = %dir.display(), %error, "remote test cleanup failed");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn silent_suffix_rule_drops_only_browser_replay_hints() {
+        use crate::capture::{CaptureOrigin, CaptureService};
+        use axum::http::StatusCode;
+
+        let refresh_started = Arc::new(tokio::sync::Notify::new());
+        let finish_refresh = Arc::new(tokio::sync::Notify::new());
+        let started = refresh_started.clone();
+        let finish = finish_refresh.clone();
+        let harness = Harness::new("capture_suffix_route", |router| {
+            router
+                .route(
+                    "/api/v1/auth/refresh",
+                    post(move || {
+                        let started = started.clone();
+                        let finish = finish.clone();
+                        async move {
+                            started.notify_one();
+                            finish.notified().await;
+                            StatusCode::UNAUTHORIZED
+                        }
+                    }),
+                )
+                .route(
+                    "/api/v1/tasks/dispatch",
+                    post(
+                        |State(state): State<Arc<RemoteMockState>>,
+                         axum::Json(request): axum::Json<Value>| async move {
+                            state.commands.lock().await.push(request.clone());
+                            let (status, body) = match request["url"].as_str() {
+                                Some("https://example.test/offline.zip") => (
+                                    StatusCode::CONFLICT,
+                                    json!({"code": "target_device_offline"}),
+                                ),
+                                Some("https://example.test/proxy.zip") => (
+                                    StatusCode::NOT_FOUND,
+                                    json!({"message": "proxy has no upstream route"}),
+                                ),
+                                _ => (
+                                    StatusCode::OK,
+                                    json!({
+                                        "id": "routed-task",
+                                        "url": request["url"],
+                                        "fromDevice": request["deviceId"],
+                                        "toDevice": request["toDevice"],
+                                        "status": "pending",
+                                    }),
+                                ),
+                            };
+                            (status, axum::Json(body))
+                        },
+                    ),
+                )
+        })
+        .await;
+        let events = harness.service.events.clone();
+        events.publish(AgentEvent::CloudDevicesChanged(vec![device(json!({
+            "id": "phone-roster-row",
+            "deviceId": "phone",
+            "name": "Phone",
+        }))]));
+        events.publish(AgentEvent::PreferencesChanged(
+            fluxdown_protocol::AgentPreferencesDto {
+                revision: 1,
+                values: [
+                    ("download.silent_download".to_owned(), json!(true)),
+                    (
+                        "download.capture_device_rules".to_owned(),
+                        json!("pdf,zip=cloud:phone"),
+                    ),
+                ]
+                .into(),
+            },
+        ));
+        let daemon = harness.service.daemon.clone();
+        let shell = crate::shell::ShellState::new(
+            crate::shell::TrayAvailability::Unavailable(
+                fluxdown_protocol::TrayUnavailableReason::NotBuilt,
+            ),
+            daemon.clone(),
+            events.clone(),
+        );
+        let capture = Arc::new(
+            CaptureService::new(daemon, events, shell).with_dispatch(harness.service.clone(), None),
+        );
+        let mut frames = harness.service.events.subscribe();
+        let url = "https://example.test/file.zip";
+        let referer = "https://example.test/source-page";
+        let request = serde_json::from_value(json!({
+            "url": url,
+            "fileSize": -1,
+            "referrer": referer,
+            "headers": { "User-Agent": "fallback UA" },
+            "routingHints": { "pageReferrer": true, "fallbackUserAgent": true },
+        }))
+        .unwrap();
+        let receipt = capture
+            .submit(request, CaptureOrigin::External)
+            .await
+            .unwrap();
+        assert_eq!(receipt["dispatchedCount"], 1);
+        assert_eq!(receipt["transactionIds"], json!([null]));
+        assert!(capture.list().await.is_empty());
+        while !frames.is_empty() {
+            let frame = frames.try_recv().expect("silent capture event");
+            assert!(!matches!(
+                &frame.event,
+                fluxdown_protocol::ServiceEvent::Agent(AgentEvent::PendingCapturesChanged(_))
+            ));
+        }
+
+        let request = serde_json::from_value(json!({
+            "url": url,
+            "referrer": referer,
+            "headers": { "Referer": referer, "User-Agent": "fallback UA" },
+            "routingHints": { "pageReferrer": true, "fallbackUserAgent": true },
+        }))
+        .unwrap();
+        capture
+            .submit(request, CaptureOrigin::External)
+            .await
+            .unwrap();
+        let pending = capture.list().await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].referrer, referer);
+        assert_eq!(
+            pending[0].routing_error.as_deref(),
+            Some("captureRoutingContextRequired")
+        );
+        let offline_url = "https://example.test/offline.zip";
+        let proxy_url = "https://example.test/proxy.zip";
+        let requests = [offline_url, proxy_url]
+            .into_iter()
+            .map(|url| serde_json::from_value(json!({"url": url})).unwrap())
+            .collect();
+        let receipt = capture
+            .submit_many(requests, CaptureOrigin::External)
+            .await
+            .unwrap();
+        let pending = capture.list().await;
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[1].url, offline_url);
+        assert_eq!(
+            receipt["transactionIds"],
+            json!([pending[1].transaction_id, null])
+        );
+        assert_eq!(receipt["pendingCount"], 1);
+        assert_eq!(receipt["uncertainCount"], 1);
+        assert_eq!(
+            *harness.mock.commands.lock().await,
+            [url, offline_url, proxy_url].map(|url| json!({
+                "deviceId": "device-1",
+                "toDevice": "phone",
+                "url": url,
+                "fileName": null,
+                "saveDir": null,
+            }))
+        );
+        // Expire the next capture's budget while credential refresh is in flight,
+        // before any task POST can be constructed. Keep its confirmation available.
+        harness
+            .state
+            .lock()
+            .await
+            .credentials
+            .as_mut()
+            .unwrap()
+            .expires_at_unix = 1;
+        let refresh_url = "https://example.test/after-refresh.zip";
+        let capture_job = {
+            let capture = capture.clone();
+            tokio::spawn(async move {
+                let request = serde_json::from_value(json!({"url": refresh_url})).unwrap();
+                capture
+                    .submit(request, CaptureOrigin::External)
+                    .await
+                    .unwrap()
+            })
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            refresh_started.notified(),
+        )
+        .await
+        .expect("capture started credential refresh");
+        // A user confirmation on the live gateway waits on the same refresh.
+        // Neither route has crossed the task POST boundary when the budget expires.
+        let id = &pending[1].transaction_id;
+        let receipt = {
+            let manual = capture.resolve_routed(id, "cloud:phone".to_owned(), None);
+            tokio::pin!(manual);
+            assert!(futures_util::poll!(&mut manual).is_pending());
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(25)).await;
+            let receipt = capture_job.await.unwrap();
+            let result = manual.await;
+            tokio::time::resume();
+            assert!(matches!(
+                result,
+                Err(crate::capture::CaptureError::NotDelivered)
+            ));
+            receipt
+        };
+        harness.service.events.inspect(|snapshot| {
+            assert!(
+                snapshot
+                    .pending_captures
+                    .iter()
+                    .any(|row| &row.transaction_id == id)
+            );
+        });
+        assert_eq!(harness.mock.commands.lock().await.len(), 3);
+        let pending = capture.list().await;
+        let row = pending.iter().find(|row| row.url == refresh_url).unwrap();
+        assert_eq!(receipt["transactionIds"], json!([row.transaction_id]));
+        assert_eq!(receipt["pendingCount"], 1);
+        assert_eq!(receipt["uncertainCount"], 0);
+        assert!(
+            harness
+                .mock
+                .commands
+                .lock()
+                .await
+                .iter()
+                .all(|request| request["url"] != refresh_url)
+        );
+        finish_refresh.notify_one();
+        drop(capture);
+        harness.finish().await;
     }
 
     #[tokio::test]

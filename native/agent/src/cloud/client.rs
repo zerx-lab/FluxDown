@@ -84,6 +84,11 @@ pub(crate) enum RequestBody {
     },
 }
 
+struct CreateDelivery<'a> {
+    may_have_sent: &'a mut bool,
+    endpoint_refused: fn(&CloudError) -> bool,
+}
+
 fn cloud_http_builder() -> reqwest::ClientBuilder {
     crate::tls::client_builder(crate::tls::HttpVersion::Any)
         .user_agent(format!("FluxDown/{}", fluxdown_protocol::APP_VERSION))
@@ -395,6 +400,7 @@ impl CloudClient {
         epoch: RequestEpoch,
         timeout: Option<Duration>,
         may_have_sent: &mut bool,
+        endpoint_refused: fn(&CloudError) -> bool,
     ) -> Result<R, CloudError> {
         let body =
             serde_json::to_value(body).map_err(|error| CloudError::invalid(error.to_string()))?;
@@ -404,7 +410,10 @@ impl CloudClient {
             Some(RequestBody::Json(body)),
             epoch,
             timeout,
-            Some(may_have_sent),
+            Some(CreateDelivery {
+                may_have_sent,
+                endpoint_refused,
+            }),
         )
         .await
     }
@@ -416,7 +425,7 @@ impl CloudClient {
         body: Option<RequestBody>,
         epoch: RequestEpoch,
         timeout: Option<Duration>,
-        mut may_have_sent: Option<&mut bool>,
+        mut delivery: Option<CreateDelivery<'_>>,
     ) -> Result<R, CloudError> {
         let attempted = self.fresh_access_token(epoch).await?;
         let mut response = self
@@ -426,22 +435,24 @@ impl CloudClient {
                 body.clone(),
                 Some(&attempted),
                 timeout,
-                may_have_sent.as_deref_mut(),
+                delivery
+                    .as_mut()
+                    .map(|delivery| &mut *delivery.may_have_sent),
             )
             .await?;
         if response.status() == StatusCode::UNAUTHORIZED {
-            if may_have_sent.is_some() {
+            if delivery.is_some() {
                 let error = response_error(response).await;
                 // A proxy's 401 cannot prove the original create was refused.
-                if !error.is_create_refusal() {
+                if !error.is_create_auth_refusal() {
                     drop(self.lock_epoch(epoch).await?);
                     return Err(error);
                 }
             } else {
                 drop(response);
             }
-            if let Some(sent) = may_have_sent.as_deref_mut() {
-                *sent = false;
+            if let Some(delivery) = &mut delivery {
+                *delivery.may_have_sent = false;
             }
             let replay_token = self.refreshed_access_token(&attempted, epoch).await?;
             drop(self.lock_epoch(epoch).await?);
@@ -452,15 +463,19 @@ impl CloudClient {
                     body,
                     Some(&replay_token),
                     timeout,
-                    may_have_sent.as_deref_mut(),
+                    delivery
+                        .as_mut()
+                        .map(|delivery| &mut *delivery.may_have_sent),
                 )
                 .await?;
         }
         let result = decode(response).await;
-        if let Some(sent) = may_have_sent
-            && result.as_ref().is_err_and(CloudError::is_create_refusal)
+        if let Some(delivery) = delivery
+            && result.as_ref().is_err_and(|error| {
+                error.is_create_auth_refusal() || (delivery.endpoint_refused)(error)
+            })
         {
-            *sent = false;
+            *delivery.may_have_sent = false;
         }
         drop(self.lock_epoch(epoch).await?);
         result
@@ -1562,19 +1577,21 @@ pub struct CloudError {
 }
 
 impl CloudError {
-    /// 只接受明确的 4xx 拒绝，不以超时、非契约代理错误或 5xx 证明未受理。
-    fn is_create_refusal(&self) -> bool {
+    fn is_create_auth_refusal(&self) -> bool {
+        self.status == Some(401) && self.code.as_deref() == Some("unauthorized")
+    }
+
+    /// 只接受明确的离线创建拒绝，不以超时、非契约代理错误或 5xx 证明未受理。
+    pub(super) fn is_offline_create_refusal(&self) -> bool {
         matches!(
             (self.status, self.code.as_deref()),
-            (Some(401), Some("unauthorized"))
-                | (
-                    Some(403),
-                    Some("offline_disabled" | "offline_quota_exceeded" | "offline_content_blocked"),
-                )
-                | (
-                    Some(422),
-                    Some("offline_source_invalid" | "offline_source_unsupported"),
-                )
+            (
+                Some(403),
+                Some("offline_disabled" | "offline_quota_exceeded" | "offline_content_blocked"),
+            ) | (
+                Some(422),
+                Some("offline_source_invalid" | "offline_source_unsupported"),
+            )
         )
     }
 

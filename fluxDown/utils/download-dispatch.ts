@@ -38,7 +38,7 @@
  */
 
 import * as nmh from "./native-messaging";
-import { captureReceiptData, captureReceiptsOf, type CaptureReceipt } from "./capture-receipts";
+import { CaptureReceiptBatch } from "./capture-receipts";
 import {
   getCachedSettings,
   peekCachedSettings,
@@ -109,6 +109,8 @@ const NMH_UNREACHABLE_MESSAGES = new Set<string>([
   "postMessage failed", // 端口写入失败
   "app_not_running", // NMH 明确回报 App 未运行
   "app_not_reached", // relay did not open a pipe, so it could not forward the request
+  "native_request_not_delivered",
+  "native_delivery_uncertain",
 ]);
 
 function isNmhUnreachable(response: ApiResponse): boolean {
@@ -202,7 +204,7 @@ export async function sendDownloadRequest(
   channel?: DispatchTarget,
   automatic = false,
 ): Promise<ApiResponse> {
-  if (channel === "local") {
+  if (channel === "local" || (channel === undefined && request.routingHints?.contextUnknown)) {
     return stamp(await localSend(request), "local");
   }
   if (typeof channel === "object") {
@@ -234,7 +236,7 @@ export async function sendDownloadRequest(
  * `remoteSendBatchPreservingAudio` 的音轨条目逐条 POST 加并发闸门——批量
  * 入口对条数唯一的约束是 NMH 侧的 1000（`MAX_BATCH_ITEMS`），远程路径此前
  * 没有任何闸门，用户「全选」多清晰度面板会瞬间发起数十~上百条并发连接，
- * 容易撞连接数/限流并让 `DOWNLOAD_TIMEOUT_MS` 虚假超时。
+ * 容易撞连接数/限流并让请求虚假超时。
  */
 async function mapWithConcurrency<T, R>(
   items: T[],
@@ -259,8 +261,8 @@ const TRACK_PAIR_FANOUT_CONCURRENCY = 6;
 
 /**
  * 服务端 /download/batch 把整批 URL 共用「首个非空」的 cookies/referrer/headers，
- * 且丢弃 filename/fileSize/mimeType/method/body/audioUrl。因此只有上下文完全相同、
- * 且不带这些逐条字段的条目才能安全合并为一次批量 POST；其余逐条 POST /download，
+ * 且旧版不会保留逐条元数据（例如 saveDir、routingHints、method/body、audioUrl）。
+ * 只有上下文完全相同且没有逐条元数据的条目才能合并；其余逐条 POST /download，
  * 避免 A 站的 Cookie/Authorization 被发往批内其他主机。
  */
 function batchContextKey(item: BatchDownloadItem): string | null {
@@ -270,7 +272,9 @@ function batchContextKey(item: BatchDownloadItem): string | null {
     item.mimeType ||
     item.method ||
     item.body ||
-    (item.fileSize !== undefined && item.fileSize > 0)
+    item.saveDir ||
+    item.routingHints ||
+    (item.fileSize !== undefined && item.fileSize !== 0)
   ) {
     return null;
   }
@@ -326,17 +330,17 @@ async function remoteSendBatchPreservingAudio(
   // 调用，拿不到内部逐条结果，只能按该次调用的成败整体计数。
   let succeeded = 0;
   let deliveryUncertain: true | undefined;
-  const receipts: CaptureReceipt[] = [];
+  const receipts = new CaptureReceiptBatch(items.length);
   results.forEach((result, i) => {
     const { indexes } = units[i];
     if (result.success) succeeded += indexes.length;
     if (result.deliveryUncertain) deliveryUncertain = true;
-    for (const receipt of captureReceiptsOf(result.data)) {
-      const itemIndex = indexes[receipt.itemIndex];
-      if (itemIndex !== undefined) receipts.push({ id: receipt.id, itemIndex });
-    }
+    receipts.add(result.data, indexes.length, (index) => indexes[index]);
+    if (!result.success) receipts.addCounts(result.deliveryUncertain
+      ? { uncertainCount: indexes.length }
+      : { failedCount: indexes.length });
   });
-  const data = captureReceiptData(receipts);
+  const data = receipts.data();
   const total = items.length;
   const failed = total - succeeded;
 
@@ -359,7 +363,7 @@ export async function sendBatchDownloadRequest(
   items: BatchDownloadItem[],
   channel?: DispatchTarget,
 ): Promise<ApiResponse> {
-  if (channel === "local") {
+  if (channel === "local" || (channel === undefined && items.some((item) => item.routingHints?.contextUnknown))) {
     return stamp(await localSendBatch(items), "local");
   }
   if (typeof channel === "object") {

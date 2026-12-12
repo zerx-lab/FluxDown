@@ -496,6 +496,12 @@ pub fn english_text(key: &str, count: Option<usize>) -> String {
         "associationOffIgnored" => {
             "This association is turned off in Settings, so FluxDown did not add a download."
         }
+        "captureRoutingDeliveryUncertain" => {
+            "Delivery could not be confirmed. Check the destination before trying again."
+        }
+        "captureRoutingDispatchFailed" => {
+            "The download was not sent. Retry or choose another destination."
+        }
         "doctorTestNotificationTitle" => "FluxDown test notification",
         "doctorTestNotificationBody" => "If you can see this, download notifications work.",
         "syncAutoInstallNotice" => "Installed {count} plugin(s) synced from {device}",

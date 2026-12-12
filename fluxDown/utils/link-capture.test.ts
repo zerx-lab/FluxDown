@@ -9,6 +9,7 @@ function harness() {
   let resolveDownload: (id: number) => void = () => {};
   let rejectDownload: (error: Error) => void = () => {};
   const deps: LinkCaptureDeps = {
+    extensionId: "our-extension",
     download: (url) => {
       calls.push(`download ${url}`);
       const { promise, resolve, reject } = Promise.withResolvers<number>();
@@ -58,7 +59,8 @@ describe("LinkCaptureRegistry", () => {
     const h = harness();
     const outcome = h.registry.capture({ url: "https://Example.com/a b.zip", referrer: "" });
     // 浏览器下载项里的 url 是规范化后的形式。
-    expect(h.registry.claim({ id: 3, url: "https://example.com/a%20b.zip" })?.kind).toBe("claimed");
+    expect(h.registry.claim({ id: 2, url: "https://example.com/a%20b.zip", byExtensionId: "another-extension" })).toBeNull();
+    expect(h.registry.claim({ id: 3, url: "https://example.com/a%20b.zip", byExtensionId: "our-extension" })?.kind).toBe("claimed");
     expect(await outcome).toBe(true);
     h.started(3);
     await flush();
@@ -112,9 +114,9 @@ describe("LinkCaptureRegistry", () => {
     const outcome = h.registry.capture({ url: URL_A, referrer: "" });
     vi.advanceTimersByTime(1_000);
     expect(await outcome).toBe(true);
-    expect(h.registry.owns({ id: 9, url: URL_A })).toBe(true);
+    expect(h.registry.owns({ id: 9, url: URL_A, byExtensionId: "our-extension" })).toBe(true);
     vi.advanceTimersByTime(5_000);
-    expect(h.registry.owns({ id: 9, url: URL_A })).toBe(false);
+    expect(h.registry.owns({ id: 9, url: URL_A, byExtensionId: "our-extension" })).toBe(false);
   });
 
   test("timeout before download() resolves keeps the native item once its id arrives", async () => {

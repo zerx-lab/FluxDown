@@ -39,6 +39,7 @@ import { AutoCountRow } from './AutoCountRow'
 import { RetentionRow } from './RetentionRow'
 import { CategoriesGroup } from './CategoriesGroup'
 import { SiteRequestHeadersGroup } from './SiteRequestHeadersGroup'
+import { CaptureDeviceRules } from './CaptureDeviceRules'
 
 import { Aria2OptionsEditor } from './Aria2OptionsEditor'
 const NO_QUEUES: readonly QueueDto[] = []
@@ -178,6 +179,7 @@ function BehaviorSection() {
         </>
       ) : null}
       <DefaultQueueRow />
+      <CaptureDeviceRules />
     </SettingsSection>
   )
 }

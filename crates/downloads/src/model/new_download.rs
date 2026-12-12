@@ -5,12 +5,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fluxdown_protocol::{
-    CreateTaskItem, CreateTaskRequest, MAX_TASK_SEGMENTS, OfflineHttpRequestDto, PendingCaptureDto,
+    CategoryRouteDto, CreateTaskItem, CreateTaskRequest, MAX_TASK_SEGMENTS, OfflineHttpRequestDto,
+    PendingCaptureDto,
 };
 
-use crate::submission::OfflineItem;
+use crate::submission::{OfflineItem, RemoteItem};
 
 use super::aria2c::{RequestHints, join_continuations, parse_command};
+use super::save_dir_category::predict_save_dir;
 use super::series_title::series_title;
 use super::url_range::{UrlRangeExpansion, parse_decimal_bounds};
 
@@ -214,7 +216,7 @@ pub(crate) fn check_subfolder(path: &std::path::Path) -> Result<(), SubfolderErr
 ///   以链接开头的缩进行（从网页 / 聊天复制常带前导空白）按普通行解析；
 /// - 零宽字符与 BOM（U+200B/C/D、U+2060、U+FEFF）先整体剔除，它们不可见且不属于链接；
 /// - `#` 开头为注释，空行跳过；
-/// - 含 `magnet:?` / `ed2k://` 时从该位置截取到行尾；
+/// - 手动输入的完整 URL 原样保留；混合文本中含 `magnet:?` / `ed2k://` 时从该位置截取到行尾；
 /// - 其余行：`loose` 为 true 时取行内首个 `http(s)/ftp/thunder` 链接并去掉尾部标点
 ///   （TXT 导入），否则要求链接位于行首（手动输入）。`thunder://` 原样保留，由引擎
 ///   建任务时解出真实地址（#696）。
@@ -288,6 +290,12 @@ fn parse_input_impl(
             }
             current = produced.pop();
             entries.extend(produced);
+            continue;
+        }
+        // Preserve complete capture URLs before looking for schemes embedded in prose.
+        if !loose && leading_url(trimmed) == Some(trimmed) {
+            current = Some(UrlEntry::with_url(trimmed));
+            current_manual = literal_urls.is_some_and(|urls| !urls.contains(trimmed));
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
@@ -437,6 +445,31 @@ pub(crate) fn append_entries(
         seen.insert(entry.url);
     }
     text
+}
+
+/// A disappeared capture's standalone link is already resolved or no longer has
+/// its original request context. Do not downgrade it into an ordinary download.
+pub(crate) fn remove_resolved_capture_lines(
+    text: &str,
+    removed_urls: &HashSet<String>,
+) -> Option<String> {
+    let mut result = None::<String>;
+    let mut offset = 0;
+    let mut removing = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        removing = removed_urls.contains(trimmed)
+            || (removing
+                && line.starts_with([' ', '\t'])
+                && (trimmed.starts_with("out=") || trimmed.starts_with("checksum=")));
+        if removing {
+            result.get_or_insert_with(|| text[..offset].to_owned());
+        } else if let Some(result) = &mut result {
+            result.push_str(line);
+        }
+        offset += line.len();
+    }
+    result
 }
 
 /// 删除了外部链接行后，再手动输入同一链接时允许展开。
@@ -713,6 +746,40 @@ pub(crate) fn compose_request(
     request
 }
 
+pub(crate) fn capture_task_request(
+    common: &CreateTaskRequest,
+    item: CreateTaskItem,
+    capture: &PendingCaptureDto,
+    offered_save_dir: &str,
+    category_route: Option<&CategoryRouteDto>,
+    follows_category: bool,
+) -> (CreateTaskRequest, bool) {
+    let mut request = compose_request(common, item);
+    if !follows_category || capture.save_dir_explicit {
+        return (request, true);
+    }
+
+    // The shared field predicts the first row's category. Use the current rules
+    // for this row, including URL rules added after the agent captured it.
+    let name = if request.file_name.is_empty() {
+        &capture.file_name
+    } else {
+        &request.file_name
+    };
+    let prediction = category_route.and_then(|route| predict_save_dir(route, name, &request.url));
+    let save_dir = prediction.unwrap_or_else(|| offered_save_dir.trim());
+    if save_dir != request.save_dir {
+        save_dir.clone_into(&mut request.save_dir);
+    }
+
+    // The agent still has the intake route. Let it recheck final filenames only
+    // when its original prediction agrees; otherwise keep the form's current choice.
+    (
+        request,
+        prediction.unwrap_or_default() != capture.save_dir.trim(),
+    )
+}
+
 /// 每条条目一个 [`CreateTaskItem`]，共享字段来自 [`DraftOptions`]。
 ///
 /// 单条时重命名优先于 `out=`、高级面板校验值优先于
@@ -781,6 +848,48 @@ pub(crate) struct OfflineDraft {
     pub(crate) rename: String,
 }
 
+// Routed items resolve their own transactions. Only plain captures need a separate dismissal.
+pub(crate) fn build_remote_items(
+    entries: &[UrlEntry],
+    rename: &str,
+    captures: &mut Vec<PendingCaptureDto>,
+    inferred: bool,
+    selected_target: impl Fn() -> String,
+) -> (Vec<RemoteItem>, Vec<String>) {
+    let mut dismiss = Vec::new();
+    let items = entries
+        .iter()
+        .map(|entry| {
+            let name = if entries.len() == 1 && !rename.is_empty() {
+                rename
+            } else {
+                &entry.file_name
+            };
+            let capture_route = captures
+                .iter()
+                .position(|capture| capture.url == entry.url)
+                .and_then(|index| {
+                    let capture = captures.remove(index);
+                    if capture.suggested_target.is_none() && capture.routing_error.is_none() {
+                        dismiss.push(capture.transaction_id);
+                        return None;
+                    }
+                    let target = capture
+                        .suggested_target
+                        .filter(|_| inferred)
+                        .unwrap_or_else(&selected_target);
+                    Some((capture.transaction_id, target))
+                });
+            RemoteItem {
+                url: entry.url.clone(),
+                file_name: (!name.is_empty()).then(|| name.to_owned()),
+                capture_route,
+            }
+        })
+        .collect();
+    (items, dismiss)
+}
+
 /// http(s) 直链（云端取源请求与外部捕获只对它们有意义）。
 pub(crate) fn is_http_link(url: &str) -> bool {
     ["http://", "https://"].into_iter().any(|scheme| {
@@ -844,12 +953,15 @@ pub(crate) fn build_offline_items(
 mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
 
-    use fluxdown_protocol::PendingCaptureDto;
+    use fluxdown_protocol::{
+        CategoryRouteDto, CreateTaskItem, CreateTaskRequest, PendingCaptureDto,
+    };
 
     use super::{
         DraftOptions, OfflineDraft, ProxyChoice, ThreadChoice, UrlEntry, append_entries,
-        build_offline_items, build_requests, capture_entry, captured_referrer, checksum_spec,
-        custom_segments, detect_ua_preset, manual_proxy_url, parse_entries, parse_input,
+        build_offline_items, build_requests, capture_entry, capture_task_request,
+        captured_referrer, checksum_spec, custom_segments, detect_ua_preset, manual_proxy_url,
+        parse_entries, parse_input, remove_resolved_capture_lines,
     };
 
     #[test]
@@ -952,6 +1064,93 @@ mod tests {
         result.and(cleanup)
     }
 
+    #[test]
+    fn grouped_captures_use_current_category_rules_instead_of_stale_prefills()
+    -> serde_json::Result<()> {
+        let current: CategoryRouteDto = serde_json::from_value(serde_json::json!({
+            "rules": [
+                { "matchMode": "extension", "extensions": ["zip"], "saveDir": "/Archives" },
+                { "matchMode": "url", "urlPattern": "https://example.test/work/*", "saveDir": "/Work" },
+                { "matchMode": "extension", "extensions": ["mp4"], "saveDir": "/Videos" }
+            ]
+        }))?;
+        let common = CreateTaskRequest {
+            save_dir: "/Work".to_owned(),
+            cookies: "session=test".to_owned(),
+            ..Default::default()
+        };
+        for (path, intake, expected, disable_intake) in [
+            ("work/a.zip", "/Archives", "/Work", true),
+            ("b.zip", " /Archives ", "/Archives", false),
+            ("video.mp4", "/Videos", "/Videos", false),
+            ("other.bin", "/Removed", "/Downloads", true),
+            ("default.bin", "", "/Downloads", false),
+        ] {
+            let mut capture = capture(&format!("https://example.test/{path}"), "");
+            capture.save_dir = intake.to_owned();
+            let item = CreateTaskItem {
+                url: capture.url.clone(),
+                ..Default::default()
+            };
+            let (request, disabled) = capture_task_request(
+                &common,
+                item.clone(),
+                &capture,
+                "/Downloads",
+                Some(&current),
+                true,
+            );
+            assert_eq!(request.save_dir, expected);
+            assert_eq!(request.cookies, "session=test");
+            assert_eq!(disabled, disable_intake);
+
+            let (manual, disabled) =
+                capture_task_request(&common, item, &capture, "/Downloads", Some(&current), false);
+            assert_eq!(manual.save_dir, "/Work");
+            assert!(disabled);
+        }
+
+        let mut explicit = capture("https://example.test/work/a.zip", "");
+        explicit.save_dir = "/Explicit".to_owned();
+        explicit.save_dir_explicit = true;
+        let common = CreateTaskRequest {
+            save_dir: explicit.save_dir.clone(),
+            ..common
+        };
+        let item = CreateTaskItem {
+            url: explicit.url.clone(),
+            ..Default::default()
+        };
+        let (request, disabled) =
+            capture_task_request(&common, item, &explicit, "/Downloads", Some(&current), true);
+        assert_eq!(request.save_dir, "/Explicit");
+        assert!(disabled);
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_capture_lines_cannot_turn_into_plain_downloads() {
+        let removed = HashSet::from(["https://example.test/captured".to_owned()]);
+        let input = concat!(
+            "https://example.test/manual\n",
+            "https://example.test/captured\n",
+            "  out=renamed.zip\n",
+            "  checksum=sha-256=abc\n",
+            "# keep this comment\n",
+            "https://example.test/another\n",
+            "  out=preserved.zip"
+        );
+        assert_eq!(
+            remove_resolved_capture_lines(input, &removed).as_deref(),
+            Some(concat!(
+                "https://example.test/manual\n",
+                "# keep this comment\n",
+                "https://example.test/another\n",
+                "  out=preserved.zip"
+            ))
+        );
+    }
+
     fn capture(url: &str, referrer: &str) -> PendingCaptureDto {
         PendingCaptureDto {
             transaction_id: format!("tx-{url}"),
@@ -961,8 +1160,11 @@ mod tests {
             file_size: 0,
             referrer: referrer.to_owned(),
             save_dir: String::new(),
+            save_dir_explicit: false,
             has_cookies: false,
             header_names: Vec::new(),
+            suggested_target: None,
+            routing_error: None,
         }
     }
 

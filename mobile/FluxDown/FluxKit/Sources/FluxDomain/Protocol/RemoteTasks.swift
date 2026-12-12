@@ -145,12 +145,18 @@ public struct RemoteDispatchParams: Sendable, Hashable, Codable {
     public var fileName: String?
     /// 目标设备上的保存目录；省略 = 目标设备默认下载目录。必须符合目标设备路径风格。
     public var saveDir: String?
+    /// Opt in to distinguishing definite rejections from unknown delivery.
+    public var preserveUncertainty: Bool?
 
-    public init(toDevice: String, url: String, fileName: String? = nil, saveDir: String? = nil) {
+    public init(
+        toDevice: String, url: String, fileName: String? = nil, saveDir: String? = nil,
+        preserveUncertainty: Bool? = nil
+    ) {
         self.toDevice = toDevice
         self.url = url
         self.fileName = fileName
         self.saveDir = saveDir
+        self.preserveUncertainty = preserveUncertainty
     }
 }
 

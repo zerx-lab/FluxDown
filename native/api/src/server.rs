@@ -753,18 +753,24 @@ impl IntoResponse for ApiError {
         if let ApiError::LinkAuth(reason) = &self {
             return link_auth_failure(*reason);
         }
-        if matches!(self, ApiError::CaptureQueueFull) {
-            return capture_refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &self.to_string(),
-                "queue_full",
-            );
+        if let ApiError::CaptureRejected(message) = &self {
+            return capture_refusal(StatusCode::BAD_REQUEST, message, "capture_rejected");
+        }
+        let admission_code = match &self {
+            ApiError::CaptureNotAdmitted => Some("capture_not_admitted"),
+            ApiError::CaptureQueueFull => Some("queue_full"),
+            _ => None,
+        };
+        if let Some(code) = admission_code {
+            return capture_unavailable(&self.to_string(), code);
         }
         let status = match &self {
             ApiError::NotFound => StatusCode::NOT_FOUND,
-            ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            ApiError::BadRequest(_) | ApiError::CaptureRejected(_) => StatusCode::BAD_REQUEST,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
-            ApiError::Unavailable | ApiError::CaptureQueueFull => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::Unavailable | ApiError::CaptureNotAdmitted | ApiError::CaptureQueueFull => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             ApiError::Unauthorized | ApiError::LinkAuth(_) => StatusCode::UNAUTHORIZED,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -777,7 +783,9 @@ impl IntoResponse for ApiError {
             }
             ApiError::NotFound
             | ApiError::BadRequest(_)
+            | ApiError::CaptureRejected(_)
             | ApiError::Conflict(_)
+            | ApiError::CaptureNotAdmitted
             | ApiError::CaptureQueueFull
             | ApiError::Unauthorized
             | ApiError::LinkAuth(_) => {}
@@ -1459,6 +1467,27 @@ struct CaptureRefusal<'a> {
     code: &'static str,
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct CaptureUnavailable<'a> {
+    success: bool,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
+}
+
+fn capture_unavailable(message: &str, code: &'static str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(CaptureUnavailable {
+            success: false,
+            message,
+            code: Some(code),
+        }),
+    )
+        .into_response()
+}
+
 // Only pre-admission failures may authorize a client replay. In particular, don't
 // infer this from the status of a host error after a partially accepted batch.
 fn reject_capture(status: StatusCode, message: &str) -> Response {
@@ -1480,18 +1509,18 @@ fn capture_refusal(status: StatusCode, message: &str, code: &'static str) -> Res
 
 /// 提交下载请求
 ///
-/// 提交单个外部下载请求，进入下载确认流程。
-/// 仅带 `capture_rejected` 的上述 4xx 或带 `queue_full` 的 503 证明未受理。回执不明请勿重发。
+/// 提交单个外部下载请求，进入下载确认或静默处理流程。
+/// 仅带 `capture_rejected` 的 4xx 或带 `queue_full` / `capture_not_admitted` 的 503 证明未受理。回执不明请勿重发。
 /// 支持未设置 `application/json` Content-Type 的脚本请求。
 #[utoipa::path(post, path = "/download", tag = "takeover",
     request_body = DownloadRequest,
     responses(
-        (status = 200, description = "已受理，返回接管事务或任务 ID", body = TakeoverReply),
+        (status = 200, description = "已受理；data 可含按输入顺序排列的 transactionIds 和 taskIds（null 表示该项无对应 ID），以及 dispatchedCount、failedCount、uncertainCount、pendingCount。不应重试整批。", body = TakeoverReply),
         (status = 400, description = "载荷非法", body = CaptureRefusal),
         (status = 401, description = "token 无效", body = CaptureRefusal),
         (status = 403, description = "接管鉴权失败", body = CaptureRefusal),
         (status = 404, description = "接管未启用", body = CaptureRefusal),
-        (status = 503, description = "仅 queue_full 确认整批未受理，其余结果不明", body = CaptureRefusal),
+        (status = 503, description = "仅 queue_full（确认队列已满）或 capture_not_admitted（接管服务停止或未能投递）证明未受理；无代码时结果不明", body = CaptureUnavailable),
     ),
     security(("tokenHeader" = []))
 )]
@@ -1520,17 +1549,17 @@ pub(crate) async fn takeover_download(
 
 /// 批量提交下载请求
 ///
-/// 支持共享下载上下文的 `{"urls":[...]}` 与逐项下载上下文的 `{"items":[{...}]}`。
-/// 鉴权方式与 `/download` 相同。
-/// 仅带 `capture_rejected` 的上述 4xx 或带 `queue_full` 的 503 证明未受理。回执不明请勿重发。
+/// `{"urls":[...]}` 共用保存目录及请求上下文；`{"items":[{...}]}` 逐项保留文件名、目录和请求上下文。
+/// 整批一次受理，按需要分组确认。鉴权方式与 `/download` 相同。
+/// 仅带 `capture_rejected` 的 4xx 或带 `queue_full` / `capture_not_admitted` 的 503 证明未受理。回执不明请勿重发。
 #[utoipa::path(post, path = "/download/batch", tag = "takeover",
     responses(
-        (status = 200, description = "已受理，返回接管事务或任务 ID", body = TakeoverReply),
-        (status = 400, description = "载荷非法", body = CaptureRefusal),
+        (status = 200, description = "已受理；data 可含按输入顺序排列的 transactionIds 和 taskIds（null 表示该项无对应 ID），以及 dispatchedCount、failedCount、uncertainCount、pendingCount。不应重试整批。", body = TakeoverReply),
+        (status = 400, description = "载荷或批次上下文非法；仅 capture_rejected 确认整批未受理", body = CaptureRefusal),
         (status = 401, description = "token 无效", body = CaptureRefusal),
         (status = 403, description = "接管鉴权失败", body = CaptureRefusal),
         (status = 404, description = "接管未启用", body = CaptureRefusal),
-        (status = 503, description = "仅 queue_full 确认整批未受理，其余结果不明", body = CaptureRefusal),
+        (status = 503, description = "仅 queue_full（确认队列已满）或 capture_not_admitted（接管服务停止或未能投递）证明未受理；无代码时结果不明", body = CaptureUnavailable),
     ),
     security(("tokenHeader" = []))
 )]

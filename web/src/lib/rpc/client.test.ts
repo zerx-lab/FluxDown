@@ -205,6 +205,27 @@ describe('RPC connection lifecycle', () => {
     expect(MockWebSocket.instances).toHaveLength(1)
   })
 
+  test('disconnect loses receipts for pending requests but cannot send a subsequent request', async () => {
+    const ws = start()
+    await ready(ws)
+    const pending = call('test.write').catch((error: unknown) => error)
+    ws.closed()
+    const disconnected = call('test.later').catch((error: unknown) => error)
+    expect(await pending).toMatchObject({ data: { code: 'unavailable' }, requestDelivery: 'receiptLost' })
+    expect(await disconnected).toMatchObject({ data: { code: 'unavailable' }, requestDelivery: 'notSent' })
+    expect(ws.sent.slice(-1).map((request) => request.method)).toEqual(['test.write'])
+  })
+
+  test('a synchronous socket send failure leaves the request unsent', async () => {
+    const ws = start()
+    await ready(ws)
+    ws.send = () => { throw new Error('send failed') }
+    expect(await call('test.write').catch((error: unknown) => error)).toMatchObject({
+      data: { code: 'unavailable' }, method: 'test.write', requestDelivery: 'notSent',
+    })
+    expect(ws.sent.some((request) => request.method === 'test.write')).toBe(false)
+  })
+
   test('service quit rejects pending RPCs, stays stopped, and permits manual retry', async () => {
     const ws = start()
     await ready(ws)
@@ -223,7 +244,7 @@ describe('RPC connection lifecycle', () => {
     await ready(ws)
     const pending = call('test.slow', undefined, { timeoutMs: 100 }).catch((error: unknown) => error)
     jest.advanceTimersByTime(100)
-    expect(await pending).toMatchObject({ data: { code: 'timeout' }, method: 'test.slow' })
+    expect(await pending).toMatchObject({ data: { code: 'timeout' }, method: 'test.slow', requestDelivery: 'receiptLost' })
     ws.reply('test.slow', 'late')
     const next = call('test.read')
     ws.reply('test.read', 'ok')

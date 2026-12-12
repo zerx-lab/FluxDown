@@ -1228,6 +1228,7 @@ impl LinkManager {
                 LINK_UNPAIR_PATH,
                 br#"{"v":2}"#,
                 UNPAIR_NOTIFY_TIMEOUT,
+                None,
             )
             .await
             .map(|_| ())
@@ -1387,6 +1388,20 @@ impl LinkManager {
         save_dir: Option<&str>,
         file_name: Option<&str>,
     ) -> LinkResult<String> {
+        self.dispatch_with_delivery(fingerprint, url, save_dir, file_name, None)
+            .await
+    }
+
+    /// Track whether the task POST may have been written, including when the caller
+    /// cancels the future. The preceding peer lookup and probes do not send the task.
+    pub async fn dispatch_with_delivery(
+        &self,
+        fingerprint: &str,
+        url: &str,
+        save_dir: Option<&str>,
+        file_name: Option<&str>,
+        may_have_sent: Option<&mut bool>,
+    ) -> LinkResult<String> {
         let record = self.active_record(fingerprint).await?;
         let conn = self.transport.connect(&record).await?;
         // 明文序列化**一次**，加密**一次**——同一份密文字节既用于 MAC 也
@@ -1406,6 +1421,7 @@ impl LinkManager {
                 LINK_TASKS_PATH,
                 &plaintext,
                 Duration::from_secs(15),
+                may_have_sent,
             )
             .await?;
         let json: serde_json::Value = serde_json::from_slice(&reply)
@@ -1435,6 +1451,7 @@ impl LinkManager {
         path: &str,
         plaintext: &[u8],
         timeout: Duration,
+        may_have_sent: Option<&mut bool>,
     ) -> LinkResult<Vec<u8>> {
         if conn.link_protocol < LINK_PROTOCOL_VERSION {
             return Err(LinkError::PeerOutdated);
@@ -1452,7 +1469,7 @@ impl LinkManager {
         let aead_key = derive_link_aead_key(&record.link_secret);
         let sealed = seal_link_body(&aead_key, &request_aad(&exchange), plaintext);
         let tag = link_auth_tag(&record.link_secret, &exchange, ts, &sealed);
-        let resp = self
+        let request = self
             .client
             .post(format!("{}{path}", conn.base_url))
             .header(HEADER_DEVICE, me)
@@ -1463,7 +1480,14 @@ impl LinkManager {
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .body(sealed)
             .timeout(timeout)
-            .send()
+            .build()
+            .map_err(|e| send_failure(&e))?;
+        if let Some(sent) = may_have_sent {
+            *sent = true;
+        }
+        let resp = self
+            .client
+            .execute(request)
             .await
             .map_err(|e| send_failure(&e))?;
         if !resp.status().is_success() {
@@ -1476,9 +1500,10 @@ impl LinkManager {
             == Some(LINK_ENC_V2);
         let body = resp.bytes().await.map_err(|e| send_failure(&e))?;
         if !enc_ok {
-            return Err(LinkError::Unauthorized);
+            return Err(LinkError::Io("missing authenticated link response".into()));
         }
-        open_link_body(&aead_key, &response_aad(&exchange), &body).ok_or(LinkError::Unauthorized)
+        open_link_body(&aead_key, &response_aad(&exchange), &body)
+            .ok_or_else(|| LinkError::Io("invalid authenticated link response".into()))
     }
 
     /// 组装本机经信息交换自报的 [`PeerInfo`]：名称 / 平台 / 版本 / 云设备 ID 取自本机自报信息，
@@ -1535,6 +1560,7 @@ impl LinkManager {
                 LINK_INFO_PATH,
                 &encode_peer_info(&mine),
                 Duration::from_secs(8),
+                None,
             )
             .await?;
         let info = decode_peer_info(&reply)

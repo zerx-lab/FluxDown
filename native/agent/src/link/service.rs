@@ -203,6 +203,7 @@ pub enum LinkOpError {
 pub enum ErrorContext {
     Pairing,
     Peer,
+    Dispatch,
     Local,
 }
 
@@ -212,7 +213,7 @@ pub fn rpc_error(error: &LinkOpError, context: ErrorContext) -> RpcErrorData {
     use ApplicationErrorCode as Code;
     let unreachable_reason = match context {
         ErrorContext::Pairing => Some(ErrorReason::PairingPeerUnreachable),
-        ErrorContext::Peer => Some(ErrorReason::PeerOffline),
+        ErrorContext::Peer | ErrorContext::Dispatch => Some(ErrorReason::PeerOffline),
         ErrorContext::Local => None,
     };
     let (code, retryable, reason) = match error {
@@ -286,12 +287,19 @@ pub fn rpc_error(error: &LinkOpError, context: ErrorContext) -> RpcErrorData {
             // 两台设备的系统时钟偏差过大：临时、可由用户修正，与「未配对」区分提示。
             LinkError::ClockSkew => (Code::Unauthorized, false, Some(ErrorReason::PeerClockSkew)),
             LinkError::NotPaired => (Code::NotFound, false, Some(ErrorReason::PeerNotPaired)),
+            // `Unreachable` is the /ping preflight; `Io` may be a lost task receipt.
+            LinkError::Unreachable if context == ErrorContext::Dispatch => {
+                (Code::Conflict, false, unreachable_reason)
+            }
             LinkError::Unreachable | LinkError::Io(_) => {
                 (Code::Unavailable, true, unreachable_reason)
             }
             LinkError::BadPayload(_) => (Code::InvalidArgument, false, None),
             LinkError::Store(_) => (Code::Internal, false, None),
             // 本机直连服务没有启动（初始化失败 / 宿主不支持）：与「对端不可达」明确区分。
+            LinkError::Unavailable if context == ErrorContext::Dispatch => {
+                (Code::Conflict, false, Some(ErrorReason::LinkUnavailable))
+            }
             LinkError::Unavailable => (Code::Unavailable, true, Some(ErrorReason::LinkUnavailable)),
         },
     };
@@ -1362,6 +1370,18 @@ impl LinkService {
         file_name: Option<&str>,
         save_dir: Option<&str>,
     ) -> Result<String, LinkOpError> {
+        self.dispatch_with_delivery(fingerprint, url, file_name, save_dir, None)
+            .await
+    }
+
+    pub(crate) async fn dispatch_with_delivery(
+        &self,
+        fingerprint: &str,
+        url: &str,
+        file_name: Option<&str>,
+        save_dir: Option<&str>,
+        may_have_sent: Option<&mut bool>,
+    ) -> Result<String, LinkOpError> {
         let url = url.trim();
         if !valid_url(url) {
             return Err(LinkOpError::Invalid("url"));
@@ -1404,7 +1424,7 @@ impl LinkService {
             }
         }
         Ok(manager
-            .dispatch(fingerprint, url, save_dir, file_name)
+            .dispatch_with_delivery(fingerprint, url, save_dir, file_name, may_have_sent)
             .await?)
     }
 
@@ -1498,7 +1518,7 @@ impl LinkService {
                     )
                     .await
                     .map(|task_id| LinkDispatchResult { task_id }),
-                    ErrorContext::Peer,
+                    ErrorContext::Dispatch,
                 )
             }
             _ => Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false)),

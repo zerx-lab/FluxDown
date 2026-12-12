@@ -1,0 +1,108 @@
+package com.fluxdown.core.capture
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.URLEncoder
+
+class CaptureDeviceRulesTest {
+    @Test fun filenameAndOrderedRulesOverrideTheDecodedPath() {
+        val request = ExternalDownload("https://host.test/install%2EAPK?next=tool.exe")
+        val rules = "..apk=link:invalid\n .zip, .APK =cloud:first\napk=cloud:second\nexe=link:desktop"
+        assertEquals("cloud:first", CaptureDeviceRules.targetId(rules, request))
+        assertEquals("link:desktop", CaptureDeviceRules.targetId(rules, request.copy(fileName = "tool.EXE")))
+        assertNull(CaptureDeviceRules.targetId(rules, request.copy(fileName = "no-suffix")))
+        assertNull(CaptureDeviceRules.targetId(rules, request.copy(saveDir = "/local")))
+        assertNull(CaptureDeviceRules.targetId("", request))
+    }
+
+    @Test fun browserContextAndUserinfoCannotBeDispatched() {
+        val request = ExternalDownload("https://host.test/a.zip")
+        for (protected in listOf(
+            request.copy(cookies = "sid=secret"), request.copy(referrer = "https://origin.test/"),
+            request.copy(headers = mapOf("Authorization" to "secret")),
+            request.copy(url = "https://user:secret@host.test/a.zip"),
+            request.copy(url = "https://host.test\\other/a.zip"),
+        )) assertFalse(CaptureDeviceRules.canDispatch(protected))
+    }
+
+    @Test fun onlyMarkedBrowserFallbackContextCanBeDiscarded() {
+        val request = ExternalIntake.fromView(
+            "https://host.test/a.zip",
+            referer = "https://host.test/page",
+            headersJson = """{"User-Agent":"Fallback UA"}""",
+            routingHintsJson = """{"pageReferrer":true,"fallbackUserAgent":true}""",
+        )!!
+        assertTrue(CaptureDeviceRules.canDispatch(request))
+        assertFalse(CaptureDeviceRules.canDispatch(request.copy(pageReferrerHint = false)))
+        assertFalse(CaptureDeviceRules.canDispatch(request.copy(fallbackUserAgentHint = false)))
+        assertFalse(CaptureDeviceRules.canDispatch(request.copy(cookies = "sid=1")))
+        assertFalse(CaptureDeviceRules.canDispatch(request.copy(headers = request.headers + ("Referer" to request.referrer))))
+    }
+
+    @Test fun unknownCookieContextStaysLocalEvenWithMarkedFallbacks() {
+        val request = ExternalIntake.fromView(
+            "https://host.test/a.zip",
+            referer = "https://host.test/page",
+            headersJson = """{"User-Agent":"Fallback UA"}""",
+            routingHintsJson = """{"pageReferrer":true,"fallbackUserAgent":true,"contextUnknown":true}""",
+        )!!
+        assertFalse(CaptureDeviceRules.canDispatch(request))
+    }
+
+    @Test fun truncatedOrAmbiguousProtocolContextStaysLocal() {
+        val protocol = "fluxdown://download?url=https%3A%2F%2Fhost.test%2Fa.zip"
+        fun withHeaders(json: String) = "$protocol&headers=" + URLEncoder.encode(json, "UTF-8")
+        assertTrue(CaptureDeviceRules.canDispatch(ExternalIntake.fromView(protocol)!!))
+        val cases = listOf(
+            "$protocol&cookies=&%63ookies=sid%3Dhidden",
+            "$protocol&saveDir=&dir=%2Flocal",
+            "$protocol&url=https%3A%2F%2Fother.test%2Fb.zip",
+            "$protocol&filename=${"x".repeat(ExternalIntake.MAX_NAME_LEN)}.zip",
+            withHeaders("""{"Authorization":"${"x".repeat(ExternalIntake.MAX_HEADERS_JSON_LEN)}"}"""),
+            withHeaders("""{"Authorization":"${"x".repeat(ExternalIntake.MAX_HEADER_VALUE_LEN + 1)}"}"""),
+            withHeaders("""{"${"X".repeat(ExternalIntake.MAX_HEADER_KEY_LEN + 1)}":"secret"}"""),
+            withHeaders((0..ExternalIntake.MAX_HEADERS).joinToString(",", "{", "}") { "\"X-$it\":\"secret\"" }),
+            withHeaders("""{"Authorization":1}"""),
+            withHeaders("""{"Authorization":"secret","Authoriz\u0061tion":""}"""),
+            withHeaders("""{"Authorization":"secret","authorization":""}"""),
+            withHeaders("""{"Invalid Header":"secret"}"""),
+            withHeaders("""{"Authorization":"bad\r\nvalue"}"""),
+        )
+        for ((index, raw) in cases.withIndex()) {
+            val request = ExternalIntake.fromView(raw)!!
+            assertTrue("case $index", request.hasUnusableRoutingContext)
+            assertFalse("case $index", CaptureDeviceRules.canDispatch(request))
+        }
+        val partiallyDecoded = ExternalIntake.fromView(withHeaders("""{"Authorization":"secret","bad":[]}"""))!!
+        assertEquals(mapOf("Authorization" to "secret"), partiallyDecoded.headers)
+        assertFalse(CaptureDeviceRules.canDispatch(partiallyDecoded))
+    }
+
+    @Test fun intentDoesNotTrustAmbiguousFallbackHintsOrDropAnOversizeFallbackHeader() {
+        val url = "https://host.test/a.zip"
+        val header = """{"User-Agent":"${"x".repeat(ExternalIntake.MAX_HEADER_VALUE_LEN + 1)}"}"""
+        val truncated = ExternalIntake.fromView(url, headersJson = header, routingHintsJson = """{"fallbackUserAgent":true}""")!!
+        assertEquals(ExternalIntake.MAX_HEADER_VALUE_LEN, truncated.headers.getValue("User-Agent").length)
+        assertFalse(CaptureDeviceRules.canDispatch(truncated))
+
+        val unmarked = ExternalIntake.fromView(
+            url, userAgent = "Actual UA", routingHintsJson = """{"fallbackUserAgent":true}""",
+        )!!
+        assertFalse(CaptureDeviceRules.canDispatch(unmarked))
+
+        val ambiguous = ExternalIntake.fromView(
+            url, referer = "https://origin.test/", routingHintsJson = """{"pageReferrer":false,"pageReferrer":true}""",
+        )!!
+        assertFalse(CaptureDeviceRules.canDispatch(ambiguous))
+    }
+
+    @Test fun malformedOrUnsupportedEnvelopeContextIsNotReclassifiedAsPortable() {
+        val malformed = ExternalIntake.fromView("https://host.test/a.zip", headersJson = "{broken")!!
+        val unsupported = ExternalIntake.fromView("fluxdown://download?url=https%3A%2F%2Fhost.test%2Fa.zip&method=POST")!!
+        assertFalse(CaptureDeviceRules.canDispatch(malformed))
+        assertFalse(CaptureDeviceRules.canDispatch(unsupported))
+    }
+}

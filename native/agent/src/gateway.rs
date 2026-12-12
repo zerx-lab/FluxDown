@@ -257,6 +257,15 @@ impl GatewayService {
         }
     }
 
+    pub(crate) fn notify_system_open_issue(&self, key: &'static str) {
+        let locale = self
+            .events
+            .inspect(crate::background_effects::locale_preference);
+        let body = crate::notification::NoticeText.text(key, locale.as_deref());
+        let notifier = Arc::clone(&self.local.notifier);
+        tokio::task::spawn_blocking(move || notifier.show("FluxDown", &body));
+    }
+
     /// agent 内部组件（托盘、剪贴板监听）复用与 UI 相同的 RPC 分发入口。
     pub async fn dispatch_local(
         &self,
@@ -830,9 +839,17 @@ impl GatewayService {
             }
             method::AGENT_REMOTE_LIST => remote_value(self.remote.refresh_snapshot().await),
             method::AGENT_REMOTE_DISPATCH => {
-                let params =
-                    parse_params::<fluxdown_protocol::RemoteDispatchParams>(request.params)?;
-                remote_value(self.remote.dispatch(params).await)
+                let params = parse_params::<RemoteDispatchRpcParams>(request.params)?;
+                if params.preserve_uncertainty {
+                    let mut may_have_sent = false;
+                    self.remote
+                        .dispatch_with_delivery(params.dispatch, Some(&mut may_have_sent))
+                        .await
+                        .map_err(|error| error.into_dispatch_rpc_error(may_have_sent))
+                        .and_then(to_value)
+                } else {
+                    remote_value(self.remote.dispatch(params.dispatch).await)
+                }
             }
             method::AGENT_REMOTE_COMMAND => {
                 let params =
@@ -1608,7 +1625,15 @@ impl GatewayService {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
         let origin = if silent {
-            crate::capture::CaptureOrigin::SystemOpen
+            if params
+                .get("contextUnknown")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                crate::capture::CaptureOrigin::SystemOpenUnknownContext
+            } else {
+                crate::capture::CaptureOrigin::SystemOpen
+            }
         } else {
             crate::capture::CaptureOrigin::Prompt
         };
@@ -1624,7 +1649,13 @@ impl GatewayService {
                 tracing::debug!(error = %error, "rejected capture resolve params");
                 RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
             })?;
-        capture_value(
+        let result = if params.accepted
+            && let Some(target) = params.route_target
+        {
+            self.capture
+                .resolve_routed(&params.transaction_id, target, params.request)
+                .await
+        } else {
             self.capture
                 .resolve(
                     &params.transaction_id,
@@ -1633,8 +1664,16 @@ impl GatewayService {
                     params.disable_category_route,
                     params.request,
                 )
-                .await,
-        )
+                .await
+        };
+        // Match the tracked dispatch contract: a pre-send refusal can be offered
+        // again if still pending. Unavailable/Timeout must remain ambiguous.
+        match result {
+            Err(CaptureError::NotDelivered | CaptureError::Stopping) => {
+                Err(RpcErrorData::new(ApplicationErrorCode::Conflict, false))
+            }
+            other => capture_value(other),
+        }
     }
 
     async fn capture_preview(
@@ -1708,6 +1747,7 @@ impl GatewayService {
             method: None,
             body: None,
             audio_url: None,
+            routing_hints: None,
         };
         let options = crate::capture::TorrentCreateOptions {
             unattended: params.silent,
@@ -2027,12 +2067,18 @@ fn capture_value<T: serde::Serialize>(
         Ok(value) => {
             serde_json::to_value(value).map_err(|error| internal_error("capture result", error))
         }
-        Err(CaptureError::Full) => Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true)),
+        Err(CaptureError::Full | CaptureError::Stopping | CaptureError::NotDelivered) => {
+            Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true))
+        }
         Err(CaptureError::NotFound) => {
             Err(RpcErrorData::new(ApplicationErrorCode::NotFound, false))
         }
         Err(CaptureError::Busy) => Err(RpcErrorData::new(ApplicationErrorCode::Conflict, true)),
-        Err(CaptureError::InvalidGroup) => Err(RpcErrorData::new(
+        Err(
+            CaptureError::InvalidGroup
+            | CaptureError::InvalidBatchContext
+            | CaptureError::LocalContextRequired,
+        ) => Err(RpcErrorData::new(
             ApplicationErrorCode::InvalidArgument,
             false,
         )),
@@ -2217,6 +2263,15 @@ pub(crate) fn ensure_exposed_auth_token(state: &mut crate::state::AgentState) ->
         return true;
     }
     false
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteDispatchRpcParams {
+    #[serde(default)]
+    preserve_uncertainty: bool,
+    #[serde(flatten)]
+    dispatch: fluxdown_protocol::RemoteDispatchParams,
 }
 
 fn remote_value<T: serde::Serialize>(
@@ -3292,6 +3347,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refused_capture_confirmation_remains_retryable_on_the_same_connection() {
+        use fluxdown_protocol::method;
+        use serde_json::json;
+
+        let gateway = TestGateway::new("capture_not_delivered").await;
+        let receipt = gateway
+            .service
+            .capture
+            .submit(
+                serde_json::from_value(json!({
+                    "url": "https://example.test/file.zip", "saveDir": "/chosen"
+                }))
+                .unwrap(),
+                crate::capture::CaptureOrigin::Prompt,
+            )
+            .await
+            .unwrap();
+        let id = &receipt["transactionIds"][0];
+        // The gateway is live but its test daemon cannot accept the creation.
+        let error = gateway
+            .service
+            .dispatch_local(
+                method::AGENT_CAPTURE_RESOLVE,
+                json!({"transactionId": id, "accepted": true}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ApplicationErrorCode::Conflict);
+        assert!(!error.retryable);
+        let pending = gateway
+            .service
+            .dispatch_local(method::AGENT_CAPTURE_LIST, json!({}))
+            .await
+            .unwrap();
+        assert_eq!(&pending[0]["transactionId"], id);
+        gateway.finish().await;
+    }
+
+    #[tokio::test]
+    async fn cloud_dispatch_opt_in_distinguishes_refusal_from_an_uncertain_write() {
+        use axum::{Json, http::StatusCode, routing::post};
+        use serde_json::{Value, json};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/api/v1/tasks/dispatch",
+            post(|Json(body): Json<Value>| async move {
+                if body["toDevice"] == "offline" {
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({"code": "target_device_offline"})),
+                    )
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"message": "proxy returned no upstream route"})),
+                    )
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let gateway = TestGateway::new("cloud_dispatch_uncertainty").await;
+        gateway
+            .service
+            .cloud
+            .set_endpoint(&format!("http://{address}"))
+            .await
+            .unwrap();
+        gateway.state.lock().await.credentials = Some(crate::state::CloudCredentials {
+            access_token: "access".into(),
+            refresh_token: "refresh".into(),
+            expires_at_unix: i64::MAX,
+            session: None,
+            issuer: String::new(),
+        });
+
+        for (params, expected_code, reason) in [
+            (
+                json!({"toDevice": "other", "url": "https://example.test/file"}),
+                ApplicationErrorCode::NotFound,
+                None,
+            ),
+            (
+                json!({"toDevice": "other", "url": "https://example.test/file", "preserveUncertainty": true}),
+                ApplicationErrorCode::Unavailable,
+                None,
+            ),
+            (
+                json!({"toDevice": "offline", "url": "https://example.test/file", "preserveUncertainty": true}),
+                ApplicationErrorCode::Conflict,
+                Some(fluxdown_protocol::ErrorReason::TargetDeviceOffline),
+            ),
+        ] {
+            let error = gateway
+                .service
+                .dispatch_local(fluxdown_protocol::method::AGENT_REMOTE_DISPATCH, params)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, expected_code);
+            assert_eq!(error.reason, reason);
+        }
+        gateway.finish().await;
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn independent_connections_discard_profile_and_dispatch_from_previous_account() {
         use axum::routing::{get, post};
         use serde_json::json;
@@ -3592,6 +3754,7 @@ mod tests {
                         "127.0.0.1:9".parse().expect("test daemon address"),
                     ))),
                     dir.clone(),
+                    events.clone(),
                 )),
                 notifier: Arc::new(crate::notification::Notifier::new(dir.clone())),
             };

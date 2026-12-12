@@ -35,6 +35,9 @@ final class AppContainer {
     /// 当前会话；本机尚未打开或打开失败时是 `UnavailableSession`（命令抛 `HostError`）。
     @ObservationIgnored private(set) var session: any HostSession
 
+    /// Distinguishes replacements, including a reconnect to the same host ID. Zero is the startup placeholder.
+    private(set) var sessionGeneration: UInt64 = 0
+
     @ObservationIgnored private let hostRepo = HostRepo()
     @ObservationIgnored private let localRef: HostRef
     @ObservationIgnored private var switchQueue: Task<Void, Never>?
@@ -344,6 +347,7 @@ final class AppContainer {
         host = ref
         old.close()
         store.attach(next)
+        sessionGeneration += 1
         localSaveDirRepair?.cancel()
         localSaveDirRepair = nil
         if ref.isLocal, !(next is UnavailableSession) {

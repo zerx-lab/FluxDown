@@ -144,14 +144,16 @@ object Json {
     /** 严格解析（RFC 8259）；非法抛 [JsonException]。 */
     fun parse(text: String): JsonValue = JsonReader(text).parseDocument()
 
-    fun parseOrNull(text: String?): JsonValue? = if (text == null) null else try {
-        parse(text)
+    fun parseOrNull(text: String?): JsonValue? = parseOrNull(text, null)
+
+    internal fun parseOrNull(text: String?, onDuplicateKey: (() -> Unit)?): JsonValue? = if (text == null) null else try {
+        JsonReader(text, onDuplicateKey).parseDocument()
     } catch (_: JsonException) {
         null
     }
 }
 
-private class JsonReader(private val s: String) {
+private class JsonReader(private val s: String, private val onDuplicateKey: (() -> Unit)? = null) {
     private var i = 0
 
     fun parseDocument(): JsonValue {
@@ -209,7 +211,8 @@ private class JsonReader(private val s: String) {
             if (i >= s.length || s[i] != ':') fail("expected ':'")
             i++
             skipWs()
-            out[key] = value(depth + 1)
+            val previous = out.put(key, value(depth + 1))
+            if (previous != null) onDuplicateKey?.invoke()
             skipWs()
             if (i >= s.length) fail("unexpected end")
             when (s[i]) {

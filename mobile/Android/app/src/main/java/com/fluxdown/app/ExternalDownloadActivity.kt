@@ -21,9 +21,9 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -32,6 +32,9 @@ import com.fluxdown.app.actions.LocalTaskActions
 import com.fluxdown.app.actions.TaskActions
 import com.fluxdown.app.data.DeviceSettings
 import com.fluxdown.app.feature.devices.hostErrorText
+import com.fluxdown.app.feature.newtask.DispatchItem
+import com.fluxdown.app.feature.newtask.Dispatcher
+import com.fluxdown.app.feature.newtask.UrlEntry
 import com.fluxdown.app.feature.newtask.NewDownloadSheet
 import com.fluxdown.app.feature.newtask.PublicDownloadGuide
 import com.fluxdown.app.feature.newtask.TorrentImport
@@ -48,10 +51,12 @@ import com.fluxdown.app.ui.ExternalLocalDirectory.SilentDestination
 import com.fluxdown.app.ui.defaultLocalSaveDir
 import com.fluxdown.app.ui.externalLocalDirectory
 import com.fluxdown.app.ui.isLocalDirWritable
+import com.fluxdown.core.capture.CaptureDeviceRules
 import com.fluxdown.core.capture.ExternalDownload
 import com.fluxdown.core.capture.ExternalIntake
 import com.fluxdown.core.capture.SilentCapture
 import com.fluxdown.core.capture.TorrentFile
+import com.fluxdown.core.host.HostErrorCode
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.model.HostRef
 import com.fluxdown.core.protocol.CustomCategoryDto
@@ -59,8 +64,8 @@ import com.fluxdown.core.protocol.HostSection
 import com.fluxdown.core.protocol.preferences
 import com.fluxdown.core.store.Connection
 import com.fluxdown.core.store.HostState
-import com.fluxdown.core.store.HostStore
 import com.fluxdown.fluxui.controls.FluxButton
+import com.fluxdown.fluxui.feedback.FluxSpinner
 import com.fluxdown.fluxui.overlay.FluxBanner
 import com.fluxdown.fluxui.overlay.FluxBannerKind
 import com.fluxdown.fluxui.overlay.FluxOverlayHost
@@ -76,8 +81,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -85,35 +90,38 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "FluxExternal"
+internal const val EXTERNAL_SNAPSHOT_TIMEOUT_MS = 15_000L
 
-/** 等主机首个快照（默认目录 / 队列 / 免打扰偏好都在里面）的上限；超时按当前状态继续（弹窗会显示只读提示）。 */
-private const val READY_TIMEOUT_MS = 8_000L
+/** Browser handoffs are staggered; wait for a short quiet interval, but never for an entire long batch. */
+private const val CONFIRMATION_QUIET_MS = 1_000L
+private const val CONFIRMATION_MAX_WAIT_MS = 3_000L
 
-internal suspend fun Flow<HostState>.awaitHostOutcome(): HostState =
-    first { !it.isReadOnly || it.connection is Connection.Failed }
+internal sealed interface ExternalSnapshot<out S : Any> {
+    data class Available<S : Any>(val origin: S, val state: HostState) : ExternalSnapshot<S>
+    data object HostChanged : ExternalSnapshot<Nothing>
+    data object TimedOut : ExternalSnapshot<Nothing>
+}
 
-/** Re-read after resuming: a writable emission can already be stale when the waiter runs. */
-internal suspend fun StateFlow<HostState>.awaitTorrentWrite(
-    isCurrent: () -> Boolean,
-    onFailure: (HostException) -> Unit,
-): HostState? {
-    while (isCurrent()) {
-        val latest = value
-        val connection = latest.connection
-        if (connection is Connection.Failed) {
-            onFailure(connection.error)
-            return null
+/** Only Live comes from an actual snapshot; Connecting/Stale cannot stand in for preferences. */
+internal suspend fun <S : Any> awaitExternalSnapshot(
+    origin: S?,
+    selectedOrigin: StateFlow<S?>,
+    states: StateFlow<HostState>,
+    matchesHost: (S) -> Boolean = { true },
+): ExternalSnapshot<S> = withTimeoutOrNull(EXTERNAL_SNAPSHOT_TIMEOUT_MS) {
+    val requested = origin ?: selectedOrigin.filterNotNull().first()
+    if (!matchesHost(requested)) return@withTimeoutOrNull ExternalSnapshot.HostChanged
+    while (selectedOrigin.value === requested) {
+        val latest = states.value
+        if (!latest.isReadOnly || latest.connection is Connection.Failed) {
+            return@withTimeoutOrNull ExternalSnapshot.Available(requested, latest)
         }
-        if (!latest.isReadOnly) return latest
-        awaitHostOutcome()
+        combine(selectedOrigin, states) { selected, state ->
+            selected !== requested || !state.isReadOnly || state.connection is Connection.Failed
+        }.first { it }
     }
-    return null
-}
-
-private suspend fun awaitReady(store: HostStore): HostState {
-    withTimeoutOrNull(READY_TIMEOUT_MS) { store.state.awaitHostOutcome() }
-    return store.state.value
-}
+    ExternalSnapshot.HostChanged
+} ?: ExternalSnapshot.TimedOut
 
 /** Sheet 退场动画（`FluxMotion.snap` 弹簧）走完再结束任务，避免弹窗被直接截断。 */
 private const val SHEET_EXIT_MS = 250L
@@ -128,7 +136,7 @@ private const val TOAST_LINGER_MS = 1_800L
  *
  * 来源：浏览器「外部下载器」（X / Via 等的 http(s) VIEW，extra `User-Agent` / `Cookie` / `Referer`）、浏览器扩展
  * （Android 浏览器经 `intent:` URI 显式唤起 http(s) / magnet / ed2k VIEW，另带文件名与请求头 extra；桌面协议
- * `fluxdown://download?…`）、系统分享、`magnet:` / `ed2k://` 链接。弹窗打开期间的后续唤起追加进同一表单。
+ * `fluxdown://download?…`）、系统分享、`magnet:` / `ed2k://` 链接。待确认的兼容请求按到达顺序合并。
  * 「免打扰下载」开启时不弹窗，按默认设置直接建任务后返回；算不出保存目录、本机目录不可写或建任务失败时退回弹窗。
  * 与主界面共用进程级 [AppContainer]（同一主机会话）。
  */
@@ -136,14 +144,18 @@ class ExternalDownloadActivity : ComponentActivity() {
     private val navigator = AppNavigator()
 
     /** 按到达顺序串行处理（解析可能较重：长 Cookie / 请求头 JSON）。 */
-    private val intents = Channel<Intent>(Channel.UNLIMITED)
+    private val intents = ExternalIntentQueue<IncomingIntent>()
+    private var waitingForSnapshot by mutableStateOf(false)
+
+    private class IncomingIntent(val intent: Intent, val source: ExternalSource)
     private val confirmations = ExternalConfirmationQueue()
+    private var confirmationJob: Job? = null
 
     private val torrents = ExternalTorrentQueue<PendingTorrent>(
         closeNow = ::finishAndRemoveTask,
         closeAfterToast = ::closeAfterTorrentToast,
         cancelClose = { closeJob?.cancel() },
-        hasOtherSheet = { confirmations.hasOtherSheet(navigator.sheet != null) },
+        hasOtherSheet = { intents.hasWork || closeJob?.isActive == true || confirmations.hasOtherSheet(navigator.sheet != null) },
     )
     private var closeJob: Job? = null
     private var unwritableDir by mutableStateOf<String?>(null)
@@ -156,17 +168,15 @@ class ExternalDownloadActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val container = (application as FluxApplication).container
         // 进程被回收后恢复：弹窗状态已丢失，按原 intent 重新处理（建成即结束，不会重复建任务）。
-        intents.trySend(intent)
+        enqueue(intent)
         lifecycleScope.launch {
-            for (next in intents) {
+            intents.consume(onProcessed = torrents::closeIfIdle) { incoming ->
+                val next = incoming.intent
                 if (withContext(Dispatchers.IO) { isTorrentView(next) }) {
-                    next.data?.let { torrents.enqueue(PendingTorrent(it)) }
-                    continue
-                }
-                val request = withContext(Dispatchers.Default) { parse(next) }
-                when {
-                    request != null -> dispatch(container, request)
-                    else -> torrents.closeIfIdle()
+                    next.data?.let { torrents.enqueue(PendingTorrent(it, incoming.source)) }
+                } else {
+                    val request = withContext(Dispatchers.Default) { parse(next) }
+                    if (request != null) dispatch(container, incoming.source, request)
                 }
             }
         }
@@ -174,16 +184,14 @@ class ExternalDownloadActivity : ComponentActivity() {
             FluxAppRoot(container, navigator) {
                 ExternalDownloadStage(
                     failure = silentFailure,
+                    waitingForSnapshot = waitingForSnapshot,
                     unwritableDir = unwritableDir,
+                    remainingGroups = confirmations.remainingGroups,
                     onUnwritableShown = { unwritableDir = null },
                     torrents = torrents,
                     onFailureShown = { silentFailure = null },
-                    onSubmitted = { keepLocalDownloadsAlive(container) },
-                    onDismiss = {
-                        confirmations.beginClosing()
-                        navigator.closeSheet()
-                    },
-                    onClosed = ::advanceConfirmation,
+                    onSubmitted = ::keepLocalDownloadsAlive,
+                    onDismiss = ::dismissConfirmation,
                 )
             }
         }
@@ -192,12 +200,19 @@ class ExternalDownloadActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        intents.trySend(intent)
+        enqueue(intent)
+    }
+
+    private fun enqueue(intent: Intent) {
+        val container = (application as FluxApplication).container
+        val host = container.hostSelection.hostForNewDownloadDraft()
+        intents.enqueue(IncomingIntent(intent, ExternalSource(host, container.downloadOrigin.value)))
     }
 
     private fun closeAfterTorrentToast() {
         closeJob = lifecycleScope.launch {
             delay(TOAST_LINGER_MS)
+            closeJob = null
             torrents.closeIfIdle()
         }
     }
@@ -216,11 +231,64 @@ class ExternalDownloadActivity : ComponentActivity() {
     }
 
     /** 免打扰优先；否则打开表单，有独立目录的请求逐条确认。 */
-    private suspend fun dispatch(container: AppContainer, request: ExternalDownload) {
-        val state = awaitReady(container.store)
-        val host = container.host.value
-        val session = container.session
+    private suspend fun dispatch(container: AppContainer, source: ExternalSource, request: ExternalDownload) {
+        waitingForSnapshot = true
+        val (origin, state) = try {
+            val ready = when (val result = source.awaitSnapshot(container)) {
+                is ExternalSnapshot.Available -> result
+                ExternalSnapshot.HostChanged -> {
+                    reportHostChanged()
+                    return
+                }
+                ExternalSnapshot.TimedOut -> {
+                    reportHostError(source.host, HostException(HostErrorCode.Timeout))
+                    return
+                }
+            }
+            val connection = ready.state.connection
+            if (connection is Connection.Failed) {
+                reportHostError(ready.origin.host, connection.error)
+                return
+            }
+            ready
+        } finally {
+            waitingForSnapshot = false
+        }
+        val host = origin.host
+        val session = origin.session
         val plan = SilentCapture.plan(request, state)?.request
+        val prefs = state.preferences
+        val rule = CaptureDeviceRules.targetId(prefs.string(CaptureDeviceRules.PREFERENCE_KEY, ""), request)
+        if (rule != null) {
+            val routedRequest = request.copy(routingTargetId = rule)
+            val portable = CaptureDeviceRules.canDispatch(request)
+            val target = rule.takeIf { portable }?.let { CaptureDeviceRules.target(it, state) }
+            if (target != null && !state.isReadOnly && prefs.bool(SilentCapture.SILENT_PREF, false) &&
+                request.autoStart != false && torrents.pending.isEmpty() &&
+                container.session === session && container.host.value == host
+            ) {
+                val summary = Dispatcher.run(
+                    listOf(DispatchItem(UrlEntry(request.url), request.fileName.takeIf(String::isNotBlank))),
+                    target, null, session, container.store.state,
+                    { container.session === session && container.host.value == host },
+                    preserveUncertainty = true,
+                ) {}
+                if (summary.failures > 0) {
+                    if (container.session !== session || container.host.value != host) {
+                        reportHostChanged()
+                        return
+                    }
+                    offerConfirmation(ExternalConfirmation(routedRequest.copy(routingDispatchFailed = true), targetId = rule, origin = origin))
+                    return
+                }
+                if (summary.uncertain > 0) {
+                    android.widget.Toast.makeText(this, getString(R.string.captureRoutingDeliveryUncertain), android.widget.Toast.LENGTH_LONG).show()
+                }
+                return
+            }
+            offerConfirmation(ExternalConfirmation(routedRequest, targetId = rule.takeIf { portable }, origin = origin))
+            return
+        }
         val local = host is HostRef.Local
         val explicitDir = request.saveDir
         var unwritableDir: String? = null
@@ -250,8 +318,7 @@ class ExternalDownloadActivity : ComponentActivity() {
             ) {
                 try {
                     session.createTask(silentRequest)
-                    keepLocalDownloadsAlive(container)
-                    torrents.closeIfIdle()
+                    keepLocalDownloadsAlive(host)
                     return
                 } catch (e: HostException) {
                     Log.w(TAG, "silent download failed, falling back to the sheet: ${e.code} ${e.message}")
@@ -259,24 +326,57 @@ class ExternalDownloadActivity : ComponentActivity() {
                 }
             }
         }
-        val current = (navigator.sheet as? SheetRoute.NewDownload)?.external
-        confirmations.offer(current, ExternalConfirmation(request, unwritableDir))?.let(::showConfirmation)
+        offerConfirmation(ExternalConfirmation(request, unwritableDir, origin = origin))
     }
 
-    private fun showConfirmation(confirmation: ExternalConfirmation) {
-        unwritableDir = confirmation.unwritableDir
-        navigator.openSheet(SheetRoute.NewDownload(external = confirmation.request))
+    private fun reportHostChanged() {
+        android.widget.Toast.makeText(this, getString(R.string.mobileDownloadDraftHostChanged), android.widget.Toast.LENGTH_LONG).show()
     }
 
-    private fun advanceConfirmation() {
-        val next = confirmations.afterClosing()
-        if (next != null) showConfirmation(next)
-        else torrents.closeIfIdle()
+    private fun reportHostError(host: HostRef, error: HostException) {
+        android.widget.Toast.makeText(this, hostErrorText(error, host), android.widget.Toast.LENGTH_LONG).show()
+    }
+
+    private fun offerConfirmation(confirmation: ExternalConfirmation) {
+        if ((application as FluxApplication).container.downloadOrigin.value !== confirmation.origin) {
+            reportHostChanged()
+            return
+        }
+        confirmations.offer(confirmation)
+        if (navigator.sheet == null) openNextConfirmation()
+    }
+
+    private fun showConfirmation(group: ExternalConfirmationGroup) {
+        unwritableDir = group.unwritableDir
+        navigator.openSheet(group.route)
+    }
+
+    private fun dismissConfirmation() {
+        if (navigator.sheet == null) return
+        confirmations.beginClosing()
+        navigator.closeSheet()
+        openNextConfirmation(afterExit = true)
+    }
+
+    private fun openNextConfirmation(afterExit: Boolean = false) {
+        if (confirmationJob?.isActive == true) return
+        confirmationJob = lifecycleScope.launch {
+            if (afterExit) delay(SHEET_EXIT_MS) else confirmations.awaitBurst()
+            while (true) {
+                val next = confirmations.afterClosing() ?: break
+                if ((application as FluxApplication).container.downloadOrigin.value === next.route.origin) {
+                    showConfirmation(next)
+                    return@launch
+                }
+                reportHostChanged()
+            }
+            torrents.closeIfIdle()
+        }
     }
 
     /** 本机建了任务：趁窗口仍可见拉起前台服务（Android 12+ 禁止后台启动），服务在本机空闲后自行停止。 */
-    private fun keepLocalDownloadsAlive(container: AppContainer) {
-        if (container.host.value is HostRef.Local) DownloadServiceController.start(this, "external download")
+    private fun keepLocalDownloadsAlive(host: HostRef) {
+        if (host is HostRef.Local) DownloadServiceController.start(this, "external download")
     }
 
     /** 分享取文本，VIEW 取 data 与浏览器 extra。 */
@@ -290,6 +390,8 @@ class ExternalDownloadActivity : ComponentActivity() {
             referer = intent.getStringExtra(EXTRA_REFERER),
             fileName = intent.getStringExtra(EXTRA_FILE_NAME),
             headersJson = intent.getStringExtra(EXTRA_HEADERS),
+            routingHintsJson = intent.getStringExtra(EXTRA_CAPTURE_ROUTING_HINTS),
+            saveDir = intent.getStringExtra(EXTRA_SAVE_DIR),
         )
         else -> null
     }
@@ -310,14 +412,46 @@ class ExternalDownloadActivity : ComponentActivity() {
         const val EXTRA_COOKIE = "Cookie"
         const val EXTRA_REFERER = "Referer"
 
-        /** 浏览器扩展在 Android 上经 `intent:` URI 附带的建议文件名与完整请求头（JSON 对象），同 `fluxDown/utils/android-intent.ts`。 */
+        /** 浏览器扩展经 `intent:` URI 附带的上下文，同 `fluxDown/utils/android-intent.ts`。 */
         const val EXTRA_FILE_NAME = "com.fluxdown.extra.FILE_NAME"
+        const val EXTRA_SAVE_DIR = "com.fluxdown.extra.SAVE_DIR"
         const val EXTRA_HEADERS = "com.fluxdown.extra.HEADERS"
+        const val EXTRA_CAPTURE_ROUTING_HINTS = "com.fluxdown.extra.CAPTURE_ROUTING_HINTS"
     }
 }
 
+private class ExternalSource(val host: HostRef, private val origin: SheetRoute.DownloadOrigin?) {
+    suspend fun awaitSnapshot(container: AppContainer): ExternalSnapshot<SheetRoute.DownloadOrigin> =
+        awaitExternalSnapshot(origin, container.downloadOrigin, container.store.state) { it.host == host }
+}
+
 /** 待导入的种子；按引用区分（同一 URI 连续唤起两次也各处理一次）。 */
-private class PendingTorrent(val uri: Uri)
+private class PendingTorrent(val uri: Uri, val source: ExternalSource)
+
+/** Main-thread intake: reserve the activity before any parsing or dispatch can suspend. */
+internal class ExternalIntentQueue<T : Any> {
+    private val channel = Channel<T>(Channel.UNLIMITED)
+    private var outstanding = 0
+    val hasWork: Boolean get() = outstanding != 0
+
+    fun enqueue(item: T) {
+        outstanding++
+        if (channel.trySend(item).isFailure) outstanding--
+    }
+
+    suspend fun consume(onProcessed: () -> Unit, process: suspend (T) -> Unit) {
+        for (item in channel) {
+            try {
+                process(item)
+            } finally {
+                outstanding--
+            }
+            onProcessed()
+        }
+    }
+
+    fun close() = channel.cancel()
+}
 
 private fun trustedDownloadRoots(state: HostState): Sequence<String> = sequence {
     state.config["default_save_dir"]?.let { yield(it) }
@@ -328,35 +462,81 @@ private fun trustedDownloadRoots(state: HostState): Sequence<String> = sequence 
     prefs.string(SilentCapture.LAST_SAVE_DIR_PREF, "").takeIf { it.isNotBlank() }?.let { yield(it) }
 }
 
-internal data class ExternalConfirmation(val request: ExternalDownload, val unwritableDir: String? = null)
+internal data class ExternalConfirmation(
+    val request: ExternalDownload,
+    val unwritableDir: String? = null,
+    val targetId: String? = null,
+    val origin: SheetRoute.DownloadOrigin? = null,
+)
+
+internal data class ExternalConfirmationGroup(val route: SheetRoute.NewDownload, val unwritableDir: String?)
 
 internal class ExternalConfirmationQueue {
-    private val pending = ArrayDeque<ExternalConfirmation>()
+    private val pending = ArrayDeque<PendingGroup>()
+    private val arrivals = Channel<Unit>(Channel.CONFLATED)
+    val remainingGroups: Int get() = remaining
+    private var remaining by mutableStateOf(0)
     private var closing = false
 
-    fun hasOtherSheet(sheetOpen: Boolean): Boolean = sheetOpen || closing
+    private class PendingGroup(private val first: ExternalConfirmation) {
+        val groupable = first.canGroup()
+        private val requests = linkedMapOf(first.request.url to first.request)
 
-    fun offer(current: ExternalDownload?, incoming: ExternalConfirmation): ExternalConfirmation? {
-        val request = incoming.request
-        if (closing || pending.isNotEmpty() ||
-            (current != null && (current.saveDir != null || current.autoStart == true ||
-                request.saveDir != null || request.autoStart == true))
-        ) {
-            pending.addLast(incoming)
-            return null
+        fun append(incoming: ExternalConfirmation): Boolean {
+            val request = incoming.request
+            // The draft addresses entries by URL and has one destination and one primary User-Agent.
+            if (first.origin !== incoming.origin || first.targetId != incoming.targetId ||
+                !groupable || request.url in requests ||
+                first.request.headers != request.headers || first.request.autoStart != request.autoStart ||
+                first.request.routingDispatchFailed != request.routingDispatchFailed || !incoming.canGroup()
+            ) return false
+            requests[request.url] = request
+            return true
         }
-        return incoming
+
+        fun confirmation() = ExternalConfirmationGroup(
+            SheetRoute.NewDownload(externalRequests = requests.values.toList(), targetId = first.targetId, origin = first.origin),
+            first.unwritableDir,
+        )
+    }
+
+    fun hasOtherSheet(sheetOpen: Boolean): Boolean = sheetOpen || closing || pending.isNotEmpty()
+
+    fun offer(incoming: ExternalConfirmation) {
+        // Only merge consecutive queued captures; never change a draft being edited or submitted.
+        if (pending.lastOrNull()?.append(incoming) != true) {
+            pending.addLast(PendingGroup(incoming))
+            remaining = pending.size
+        }
+        arrivals.trySend(Unit)
+    }
+
+    suspend fun awaitBurst() {
+        if (pending.size != 1 || !pending.first().groupable) return
+        arrivals.tryReceive()
+        withTimeoutOrNull(CONFIRMATION_MAX_WAIT_MS) {
+            // Each compatible arrival restarts the quiet interval, but not the overall wait.
+            while (pending.size == 1) {
+                withTimeoutOrNull(CONFIRMATION_QUIET_MS) { arrivals.receive() } ?: break
+            }
+        }
     }
 
     fun beginClosing() {
         closing = true
     }
 
-    fun afterClosing(): ExternalConfirmation? {
+    fun afterClosing(): ExternalConfirmationGroup? {
         closing = false
-        return pending.removeFirstOrNull()
+        val next = pending.removeFirstOrNull()
+        remaining = pending.size
+        return next?.confirmation()
     }
 }
+
+private fun ExternalConfirmation.canGroup(): Boolean =
+    unwritableDir == null && targetId == request.routingTargetId &&
+        if (targetId == null) !CaptureDeviceRules.requiresOrigin(request) else CaptureDeviceRules.canDispatch(request)
 
 internal class ExternalTorrentQueue<T : Any>(
     private val closeNow: () -> Unit,
@@ -390,8 +570,7 @@ internal class ExternalTorrentQueue<T : Any>(
     }
 
     fun fail(head: T, report: () -> Unit) {
-        if (queue.firstOrNull() !== head) return
-        queue.clear()
+        if (!removeHead(head)) return
         report()
         lingerIfIdle()
     }
@@ -413,6 +592,7 @@ internal class ExternalTorrentGuide(
     private val appDir: String,
     private val guideDone: () -> Boolean,
     private val finishGuide: () -> Unit,
+    val isCurrent: () -> Boolean = { true },
 ) {
     var saving by mutableStateOf(false)
     var selectedDirectory by mutableStateOf<String?>(null)
@@ -492,6 +672,7 @@ private fun ExternalTorrentGuideSheet(
                 }
                 PublicDownloadGuide(
                     enabled = guide.canChooseDirectory(state, host),
+                    isCurrent = guide.isCurrent,
                     onSavingChange = { guide.saving = it },
                     onSaved = { guide.selectedDirectory = it },
                     onSkip = onSkip,
@@ -506,13 +687,14 @@ private fun ExternalTorrentGuideSheet(
 @Composable
 private fun ExternalDownloadStage(
     failure: HostException?,
+    waitingForSnapshot: Boolean,
     unwritableDir: String?,
+    remainingGroups: Int,
     onUnwritableShown: () -> Unit,
     torrents: ExternalTorrentQueue<PendingTorrent>,
     onFailureShown: () -> Unit,
-    onSubmitted: () -> Unit,
+    onSubmitted: (HostRef) -> Unit,
     onDismiss: () -> Unit,
-    onClosed: () -> Unit,
 ) {
     val container = LocalAppContainer.current
     val nav = LocalNavigator.current
@@ -526,10 +708,10 @@ private fun ExternalDownloadStage(
             container.host.value is HostRef.Local
         }
     }
-    val close by rememberUpdatedState(onClosed)
     val head = torrents.pending.firstOrNull()
     val state = container.store.state.collectAsState()
     val host = container.host.collectAsState()
+    val selectedOrigin = container.downloadOrigin.collectAsState()
     val settings = remember(context) { DeviceSettings.of(context) }
     val appDir = remember(context) { defaultLocalSaveDir(context).path }
     var guide by remember(head) { mutableStateOf<ExternalTorrentGuide?>(null) }
@@ -540,16 +722,25 @@ private fun ExternalDownloadStage(
         LocalFluxPortal provides portal,
     ) {
         Box(Modifier.fillMaxSize()) {
-            NewDownloadSheet(route = nav.sheet as? SheetRoute.NewDownload, onDismiss = onDismiss, onSubmitted = onSubmitted)
+            val download = nav.sheet as? SheetRoute.NewDownload
+            val downloadHost = download?.origin?.host ?: host.value
+            NewDownloadSheet(route = download, onDismiss = onDismiss,
+                onSubmitted = { onSubmitted(downloadHost) },
+                remainingCaptureGroups = remainingGroups)
+            if ((waitingForSnapshot || remainingGroups > 0) && nav.sheet == null && head == null) {
+                Box(Modifier.align(Alignment.Center)) {
+                    FluxSpinner(label = str(R.string.mobileLoading))
+                }
+            }
             val activeGuide = guide
             if (head != null && !creating && state.value.connection !is Connection.Failed) key(head) {
                 ExternalTorrentGuideSheet(
                     guide = activeGuide,
                     state = state.value,
-                    host = host.value,
+                    host = head.source.host,
                     onSkip = {
-                        if (activeGuide != null && guide === activeGuide) {
-                            activeGuide.dismiss(container.store.state.value, container.host.value)
+                        if (activeGuide != null && guide === activeGuide && activeGuide.isCurrent()) {
+                            activeGuide.dismiss(container.store.state.value, head.source.host)
                         }
                     },
                     onCancel = {
@@ -575,32 +766,36 @@ private fun ExternalDownloadStage(
             onUnwritableShown()
         }
     }
-    var opened by remember { mutableStateOf(false) }
-    val sheet = nav.sheet
-    LaunchedEffect(sheet) {
-        if (sheet != null) {
-            opened = true
-        } else if (opened) {
-            delay(SHEET_EXIT_MS)
-            close()
-        }
-    }
     // 种子逐个提交；本机首次使用应用默认目录时等用户选定目录或明确跳过。
     LaunchedEffect(head) {
         if (head == null) return@LaunchedEffect
+        val hostChanged = HostException(HostErrorCode.Unavailable)
         fun fail(error: HostException) {
             torrents.fail(head) {
                 guide = null
-                overlays.toast(context.hostErrorText(error, container.host.value), FluxToastKind.Error)
+                val message = if (error === hostChanged) context.str(R.string.mobileDownloadDraftHostChanged)
+                    else context.hostErrorText(error, head.source.host)
+                overlays.toast(message, FluxToastKind.Error)
             }
         }
-        suspend fun awaitWritable(): HostState? = container.store.state.awaitTorrentWrite(
-            isCurrent = { torrents.pending.firstOrNull() === head },
-            onFailure = ::fail,
-        )
-        val ready = awaitWritable() ?: return@LaunchedEffect
+        suspend fun awaitWritable(origin: SheetRoute.DownloadOrigin? = null): ExternalSnapshot.Available<SheetRoute.DownloadOrigin>? {
+            if (torrents.pending.firstOrNull() !== head) return null
+            val latest = if (origin == null) head.source.awaitSnapshot(container)
+                else awaitExternalSnapshot(origin, container.downloadOrigin, container.store.state)
+            if (torrents.pending.firstOrNull() !== head) return null
+            when (latest) {
+                is ExternalSnapshot.Available -> {
+                    val connection = latest.state.connection
+                    if (connection is Connection.Failed) fail(connection.error) else return latest
+                }
+                ExternalSnapshot.HostChanged -> fail(hostChanged)
+                ExternalSnapshot.TimedOut -> fail(HostException(HostErrorCode.Timeout))
+            }
+            return null
+        }
+        val (origin, ready) = awaitWritable() ?: return@LaunchedEffect
         suspend fun submit(saveDir: String) {
-            if (awaitWritable() == null) return
+            if (awaitWritable(origin) == null) return
             guide = null
             TorrentImport.submit(
                 context = context,
@@ -611,20 +806,29 @@ private fun ExternalDownloadStage(
                 saveDir = saveDir,
                 queueId = "",
                 startPaused = false,
+                session = origin.session,
                 beforeCreate = {
-                    if (awaitWritable() == null) false
+                    if (awaitWritable(origin) == null) false
                     else {
                         creating = true
                         true
                     }
                 },
-            ).let { if (it > 0) onSubmitted() }
+            ).let { if (it > 0) onSubmitted(origin.host) }
             torrents.complete(head)
         }
-        if (ready.needsPublicDownloadGuide(container.host.value, settings.downloadFolderGuideDone, appDir)) {
-            val activeGuide = ExternalTorrentGuide(appDir, { settings.downloadFolderGuideDone }, settings::finishDownloadFolderGuide)
+        if (ready.needsPublicDownloadGuide(origin.host, settings.downloadFolderGuideDone, appDir)) {
+            val activeGuide = ExternalTorrentGuide(appDir, { settings.downloadFolderGuideDone }, settings::finishDownloadFolderGuide) {
+                container.downloadOrigin.value === origin && torrents.pending.firstOrNull() === head
+            }
             guide = activeGuide
-            activeGuide.submitWhenReady({ state.value }, { host.value }, ::fail, ::submit)
+            val displaced = HostState(connection = Connection.Failed(hostChanged))
+            activeGuide.submitWhenReady(
+                { if (selectedOrigin.value === origin) state.value else displaced },
+                { origin.host },
+                ::fail,
+                ::submit,
+            )
         } else {
             submit("")
         }

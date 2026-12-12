@@ -220,12 +220,12 @@ impl Relay {
     }
 
     fn ping(&mut self, msg_id: u64) -> Value {
-        self.request("ping", msg_id)
+        self.request(json!({ "action": "ping", "msg_id": msg_id }))
     }
 
-    fn request(&mut self, action: &str, msg_id: u64) -> Value {
+    fn request(&mut self, frame: Value) -> Value {
         let stdin = self.stdin.as_mut().expect("relay stdin is open");
-        write_frame(stdin, &json!({ "action": action, "msg_id": msg_id })).expect("send request");
+        write_frame(stdin, &frame).expect("send request");
         self.replies
             .recv_timeout(REPLY_TIMEOUT)
             .expect("the relay answers every request")
@@ -311,17 +311,32 @@ fn a_relay_stays_while_the_app_is_still_reachable() {
 }
 
 #[test]
+fn a_missing_batch_receipt_is_uncertain_even_if_the_agent_remains_available() {
+    let home = Home::new();
+    let app = FakeApp::start(&home);
+    let mut relay = Relay::spawn(&home);
+
+    assert_eq!(
+        relay.request(json!({ "action": "batch_download", "msg_id": 1, "items": [] })),
+        app_not_running(1)
+    );
+    assert_eq!(relay.ping(2), pong(2));
+    assert_eq!(app.received_downloads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn a_download_with_a_lost_reply_is_not_reported_unsent_or_replayed() {
     let home = Home::new();
     let app = FakeApp::start(&home);
     let mut relay = Relay::spawn(&home);
 
     assert_eq!(relay.ping(1), pong(1));
-    assert_eq!(relay.request("download", 2), app_not_running(2));
+    assert_eq!(
+        relay.request(json!({ "action": "download", "msg_id": 2 })),
+        app_not_running(2)
+    );
+    assert_eq!(relay.ping(3), pong(3));
     assert_eq!(app.received_downloads.load(Ordering::SeqCst), 1);
-    assert_eq!(relay.request("batch_download", 3), app_not_running(3));
-    assert_eq!(app.received_downloads.load(Ordering::SeqCst), 2);
-    assert_eq!(relay.ping(4), pong(4));
 }
 
 #[test]

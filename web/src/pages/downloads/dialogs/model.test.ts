@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, downloadFileName, entryToText, parseEntries, parseManualInput } from './model'
+import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, downloadFileName, entryToText, parseEntries, parseManualInput, removeDraftUrls } from './model'
 import type { DraftOptions } from './model'
 
 describe('captureEntry', () => {
@@ -211,6 +211,28 @@ describe('manual HTTP filename ranges', () => {
     ])
     expect(parsed.rangeCount).toBe(2)
     expect(parseEntries(capture.url, false)).toEqual([{ url: capture.url, fileName: '', checksum: '' }])
+  })
+
+  test('retiring a captured URL keeps surviving options and does not bypass the range limit', () => {
+    const retired = 'https://a/[01-02].zip'
+    const remaining = 'https://b/[1-1001].zip'
+    const text = `${retired}\n  out=already-sent.zip\n${remaining}\n  checksum=md5=aa`
+    const next = removeDraftUrls({ text, literalUrls: new Set([retired]) }, new Set([retired]))
+    expect(next.text).toBe(`${remaining}\n  checksum=md5=aa`)
+    expect(parseManualInput(next.text, next.literalUrls).rangeLimitExceeded).toBe(true)
+
+    const literal = removeDraftUrls({ text, literalUrls: new Set([retired, remaining]) }, new Set([retired]))
+    expect(parseManualInput(literal.text, literal.literalUrls).entries).toEqual([
+      { url: remaining, fileName: '', checksum: 'md5=aa' },
+    ])
+
+    const mixed = removeDraftUrls({
+      text: `${retired}\n  out=already-sent.zip\naria2c -U CustomAgent https://b/file.zip`,
+      literalUrls: new Set([retired]),
+    }, new Set([retired]))
+    const parsed = parseManualInput(mixed.text, mixed.literalUrls)
+    expect(parsed.entries.map((entry) => entry.url)).toEqual(['https://b/file.zip'])
+    expect(parsed.hints.userAgent).toBe('CustomAgent')
   })
 
   test('serialized command failures keep their literal meaning when retried', () => {

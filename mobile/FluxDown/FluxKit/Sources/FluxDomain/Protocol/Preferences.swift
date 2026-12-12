@@ -57,9 +57,12 @@ public struct PreferencesPatchResult: Sendable, Hashable, Codable {
 }
 
 public extension HostState {
-    /// 当前偏好（`agent.preferences` 分区）；分区缺失 / 损坏为空。相同字节只解码一次。
-    var preferences: AgentPreferencesDto {
-        guard let data = sections[HostSection.agentPreferences] else { return AgentPreferencesDto() }
+    /// Current preferences, defaulted for views that can render before the host snapshot.
+    var preferences: AgentPreferencesDto { preferencesSnapshot ?? AgentPreferencesDto() }
+
+    /// Unlike `preferences`, absence or invalid data is not an empty preference snapshot.
+    var preferencesSnapshot: AgentPreferencesDto? {
+        guard let data = sections[HostSection.agentPreferences] else { return nil }
         return PreferencesDecodeCache.shared.decode(data)
     }
 }
@@ -70,13 +73,13 @@ private final class PreferencesDecodeCache: @unchecked Sendable {
 
     private let lock = NSLock()
     private var lastData: Data?
-    private var lastValue = AgentPreferencesDto()
+    private var lastValue: AgentPreferencesDto?
 
-    func decode(_ data: Data) -> AgentPreferencesDto {
+    func decode(_ data: Data) -> AgentPreferencesDto? {
         lock.lock()
         defer { lock.unlock() }
         if lastData == data { return lastValue }
-        let value = (try? ProtocolJSON.makeDecoder().decode(AgentPreferencesDto.self, from: data)) ?? AgentPreferencesDto()
+        let value = try? ProtocolJSON.makeDecoder().decode(AgentPreferencesDto.self, from: data)
         lastData = data
         lastValue = value
         return value

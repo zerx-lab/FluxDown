@@ -1436,18 +1436,31 @@ pub struct PendingCaptureDto {
     /// 来源页面。
     #[serde(default)]
     pub referrer: String,
-    /// 捕获方指定的保存目录（空 = 未指定）。
+    /// 确认表单的目录预填，可能来自捕获方或自动分类。
     #[serde(default)]
     pub save_dir: String,
+    /// 目录由捕获方指定，而不是自动分类预填。
+    #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
+    pub save_dir_explicit: bool,
     /// 是否携带浏览器 Cookie。
     #[serde(default)]
     pub has_cookies: bool,
     /// 携带的请求头名（不含值）。
     #[serde(default)]
     pub header_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_error: Option<String>,
 }
 
 impl PendingCaptureDto {
+    /// A definite rejection leaves this transaction available for correction.
+    #[must_use]
+    pub fn retains_after_rejection(&self) -> bool {
+        self.suggested_target.is_some() || self.routing_error.is_some() || self.save_dir_explicit
+    }
+
     /// 浏览器请求已带 `Authorization` 头（HTTP 认证沿用浏览器原值）。
     #[must_use]
     pub fn has_authorization(&self) -> bool {
@@ -1468,6 +1481,9 @@ pub struct CaptureResolveParams {
     /// 回退；`false` = 用户拒绝，记为 `rejected`。确认时忽略。
     #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
     pub failed: bool,
+    /// Confirm the indicated device rule instead of creating on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_target: Option<String>,
     /// 即使目录等于捕获表单的预填分类目录，也显式禁用分类路由。
     #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
     pub disable_category_route: bool,

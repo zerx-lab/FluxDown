@@ -421,9 +421,9 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
       if (res?.cancelled) {
         setState("idle");
         showToast(t("remote.manualCancelled"));
-      } else if (res?.deliveryUncertain) {
+      } else if (res?.warning || res?.deliveryUncertain) {
         setState("idle");
-        showToast(t("notify.deliveryUncertainDetail"));
+        showToast(res.warning || t("notify.deliveryUncertainDetail"));
       } else if (res?.success) flash("done");
       else flash("error", res?.message);
     } catch (e) {
@@ -445,7 +445,7 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
       return;
     }
     if (rows.length === 0 && directSrc) {
-      void send(() => sendAction({ action: "downloadUrls", urls: [directSrc], referrer: location.href }));
+      void send(() => sendAction({ action: "downloadUrls", urls: [directSrc], pageUrl: location.href }));
       return;
     }
     setMenuOpen((open) => !open);

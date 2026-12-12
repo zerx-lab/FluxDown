@@ -31,6 +31,30 @@ pub fn is_capture_url(value: &str) -> bool {
         .any(|scheme| lower.starts_with(scheme))
 }
 
+/// Parse a capture-device rule. Comma-separated extensions share one exact destination.
+#[must_use]
+pub fn capture_device_rule(line: &str) -> Option<(&str, &str)> {
+    let (extensions, target) = line.split_once('=')?;
+    let target = target.trim();
+    let (kind, id) = target.split_once(':')?;
+    (matches!(kind, "cloud" | "link")
+        && !id.is_empty()
+        && !id.contains([':', '='])
+        && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        && extensions
+            .split(',')
+            .all(|value| capture_extension(value).is_some()))
+    .then_some((extensions.trim(), target))
+}
+
+/// Validated filename extension, without its optional leading dot.
+#[must_use]
+pub fn capture_extension(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let value = value.strip_prefix('.').unwrap_or(value);
+    (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())).then_some(value)
+}
+
 /// `fluxdown:` 深链 → 实际下载链接：`fluxdown://download?url=<encoded>`（Firefox 等
 /// 会规整成 `fluxdown://download/?url=`）或 `fluxdown:<url>`；其他 scheme 原样返回。
 ///
@@ -65,6 +89,42 @@ pub fn normalize_capture_url(value: &str) -> String {
 #[must_use]
 pub fn deep_link_file_name(value: &str) -> Option<String> {
     deep_link_param(deep_link_rest(value)?, "filename").filter(|name| !name.trim().is_empty())
+}
+
+/// `agent.capture.submit` payload shared by the desktop and agent system-open handlers.
+#[must_use]
+pub fn system_link_capture_params(url: &str) -> serde_json::Value {
+    serde_json::json!({
+        "request": {
+            "url": normalize_capture_url(url),
+            "filename": deep_link_file_name(url).unwrap_or_default(),
+        },
+        "silent": true,
+        "association": OpenAssociation::of_url(url),
+        // These deep links carry a URL and name, not proof that the capture can be replayed remotely.
+        "contextUnknown": deep_link_rest(url).is_some(),
+    })
+}
+
+/// 系统打开请求已受理，但远端投递未必成功。回执不明时优先提示核对，不能建议整批重试。
+///
+/// ```
+/// use fluxdown_protocol::capture_link::system_open_delivery_notice;
+/// use serde_json::json;
+/// assert_eq!(system_open_delivery_notice(&json!({"failedCount": 1, "uncertainCount": 1})),
+///            Some("captureRoutingDeliveryUncertain"));
+/// assert_eq!(system_open_delivery_notice(&json!({"failedCount": 1})),
+///            Some("captureRoutingDispatchFailed"));
+/// assert_eq!(system_open_delivery_notice(&json!({"uncertainCount": 0})), None);
+/// ```
+#[must_use]
+pub fn system_open_delivery_notice(receipt: &serde_json::Value) -> Option<&'static str> {
+    let any = |key: &str| receipt[key].as_u64().is_some_and(|count| count > 0);
+    if any("uncertainCount") {
+        Some("captureRoutingDeliveryUncertain")
+    } else {
+        any("failedCount").then_some("captureRoutingDispatchFailed")
+    }
 }
 
 /// 去掉 `fluxdown:` 与其后的 `/`；不是深链时为 `None`。
@@ -209,6 +269,23 @@ mod tests {
         assert_eq!(deep_link_file_name(link).as_deref(), Some("中 1.bin"));
         assert_eq!(deep_link_file_name("fluxdown:https://a.b/c"), None);
         assert_eq!(deep_link_file_name("https://a.b/c?filename=x"), None);
+    }
+
+    #[test]
+    fn system_capture_does_not_infer_context_from_the_decoded_scheme() {
+        let magnet = "magnet:?xt=urn:btih:abc";
+        let direct = system_link_capture_params(magnet);
+        let deep_link = system_link_capture_params(
+            "FlUxDoWn://download?url=magnet%3A%3Fxt%3Durn%3Abtih%3Aabc&filename=a.zip",
+        );
+
+        assert_eq!(direct["association"], "magnet");
+        assert_eq!(direct["contextUnknown"], false);
+        assert_eq!(deep_link["request"]["url"], magnet);
+        assert_eq!(deep_link["request"]["filename"], "a.zip");
+        assert!(deep_link["association"].is_null());
+        assert_eq!(deep_link["contextUnknown"], true);
+        assert_eq!(deep_link["silent"], true);
     }
 
     #[test]

@@ -72,6 +72,7 @@ test.each([
   ["unmarked 403", receipt(403, { success: false })],
   ["unmarked 503", receipt(503, { success: false })],
   ["queue code on 403", receipt(403, { success: false, code: "queue_full" })],
+  ["not-admitted code on 403", receipt(403, { success: false, code: "capture_not_admitted" })],
   ["capture refusal code on 503", receipt(503, { success: false, code: "capture_rejected" })],
   ["refusal code without explicit failure", receipt(403, { code: "capture_rejected" })],
   ["uncertain server reply", receipt(500, { success: false, message: "download admission uncertain" })],
@@ -92,7 +93,7 @@ test("userscript bounds a stalled POST and ignores a late refusal", async () => 
   app.window.open(target);
 
   const request = await app.stalled;
-  app.expireDeadline(8000);
+  app.expireDeadline(35000);
   const message = await app.toast;
   expect(message).toContain("may have received");
 
@@ -150,6 +151,7 @@ test.each([
   [403, "capture_rejected", "missing or wrong token"],
   [404, "capture_rejected", "capture is turned off"],
   [503, "queue_full", "confirmation queue is full"],
+  [503, "capture_not_admitted", "returned status 503"],
 ] as const)("userscript reopens the browser on proven refusal %i (%s)", async (status, code, reason) => {
   const app = loadUserscript([receipt(status, { success: false, code })]);
   app.window.open(target);
@@ -163,6 +165,39 @@ test.each([
 
 const links = Array.from({ length: 110 }, (_, i) => `https://example.test/${i}.zip`);
 const accepted = receipt(200, { success: true });
+
+test.each([
+  [{ failedCount: 1 }, "delivery failed"],
+  [{ uncertainCount: 1 }, "delivery is uncertain"],
+  [{ transactionIds: ["waiting"] }, "Confirm the download"],
+] as const)("admission does not imply delivery: %j", async (data, message) => {
+  const app = loadUserscript([receipt(200, { success: true, data })]);
+  app.window.open(target);
+  expect(await app.toast).toContain(message);
+  expect(app.opened).toEqual([]);
+  expect(app.requests.map(({ path }) => path)).toEqual(["/download"]);
+});
+
+test("accepted chunks report partial delivery without replaying any URL", async () => {
+  const app = loadUserscript([
+    receipt(200, { success: true, data: { failedCount: 2, uncertainCount: 1 } }),
+    receipt(200, { success: true, data: { failedCount: 1, pendingCount: 3 } }),
+    accepted,
+  ], links);
+  await app.runMenu("Download all links");
+  expect(await app.toast).toContain("accepted 110/110: 3 failed, 1 uncertain, 3 pending confirmation");
+  expect(app.requests.flatMap(({ body }) => body.urls)).toEqual(links);
+  expect(app.opened).toEqual([]);
+});
+
+test("a completely failed admission result never replays the batch", async () => {
+  const batch = links.slice(0, 3);
+  const app = loadUserscript([receipt(200, { success: true, data: { failedCount: 3 } })], batch);
+  await app.runMenu("Download all links");
+  expect(await app.toast).toContain("accepted 3/3: 3 failed");
+  expect(app.requests.map(({ body }) => body.urls)).toEqual([batch]);
+  expect(app.opened).toEqual([]);
+});
 
 test.each([403, 503])("userscript stops a batch with an unmarked %i response", async (status) => {
   const app = loadUserscript([accepted, receipt(status, { success: false }), receipt(200, {})], links);
@@ -194,7 +229,7 @@ test("userscript stops a batch on a POST deadline and ignores late acceptance", 
   const done = app.runMenu("Download all links");
 
   const request = await app.stalled;
-  app.expireDeadline(8000);
+  app.expireDeadline(35000);
   await done;
   const message = await app.toast;
   expect(message).toContain("50/110 confirmed; the last batch may have been received");

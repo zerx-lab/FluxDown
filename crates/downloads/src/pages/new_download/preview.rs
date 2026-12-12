@@ -81,6 +81,17 @@ impl NewDownloadView {
         let Some((request, transaction_id)) = self.preview_request.take() else {
             return;
         };
+        if transaction_id.as_ref().is_some_and(|id| {
+            !self
+                .captures
+                .iter()
+                .any(|capture| &capture.transaction_id == id)
+        }) {
+            // The capture was resolved during preview. Do not fall back to an
+            // ordinary download of the same URL without its original context.
+            cx.notify();
+            return;
+        }
         let manifest = match result {
             Ok(DownloadsResult::Preview(manifest))
                 if manifest.error.is_empty() && !manifest.items.is_empty() =>
@@ -168,6 +179,16 @@ impl NewDownloadView {
         cx: &mut Context<Self>,
     ) {
         if self.manifest.is_none() {
+            return;
+        }
+        if transaction_id.as_ref().is_some_and(|id| {
+            !self
+                .captures
+                .iter()
+                .any(|capture| &capture.transaction_id == id)
+        }) {
+            self.manifest = None;
+            cx.notify();
             return;
         }
         self.record_save_dir_history(&request.save_dir, cx);

@@ -81,6 +81,7 @@ pub enum AgentStartError {
 /// 运行中的嵌入式 agent。
 pub struct EmbeddedAgent {
     service: Arc<GatewayService>,
+    events: AgentEventHub,
     /// 宿主自身下载（App 自更新）经它取 daemon 的统一出口方案。
     daemon: Arc<DaemonClient>,
     /// App 自更新附带的会员凭据来源（本 agent 的 FluxCloud 账号）。
@@ -174,6 +175,7 @@ pub async fn start_embedded(
             daemon.clone(),
             supervisor,
             engine_data_dir.clone(),
+            events.clone(),
         )
         .with_shutdown_config(daemon_config.clone()),
     );
@@ -264,11 +266,10 @@ pub async fn start_embedded(
         ));
     }
 
-    let capture = Arc::new(crate::capture::CaptureService::new(
-        daemon.clone(),
-        events.clone(),
-        shell.clone(),
-    ));
+    let capture = Arc::new(
+        crate::capture::CaptureService::new(daemon.clone(), events.clone(), shell.clone())
+            .with_dispatch(remote.clone(), link.clone()),
+    );
     // 兼容 API 不存在：开关恒关、令牌为空，诊断省略网关 / 兼容 API / 硬盘休眠检查。
     let api_switches = Arc::new(fluxdown_api::server::ApiRuntimeSwitches::new(
         false, false, false, false, false,
@@ -344,6 +345,7 @@ pub async fn start_embedded(
 
     let agent = EmbeddedAgent {
         service,
+        events: events.clone(),
         daemon,
         member: Arc::new(cloud_api),
         cancel,
@@ -394,6 +396,7 @@ impl EmbeddedAgent {
     pub async fn shutdown(self) {
         let Self {
             service,
+            events,
             daemon,
             member,
             cancel,
@@ -402,6 +405,7 @@ impl EmbeddedAgent {
         } = self;
         drop(daemon);
         drop(member);
+        events.close_captures().await;
         cancel.cancel();
         for (task, handle) in tasks {
             match handle.await {

@@ -13,6 +13,8 @@ import com.fluxdown.core.protocol.HostMethod
 import com.fluxdown.core.protocol.LinkDispatchParams
 import com.fluxdown.core.protocol.RemoteDispatchParams
 import com.fluxdown.core.protocol.callUnit
+import com.fluxdown.core.store.HostState
+import kotlinx.coroutines.flow.StateFlow
 
 /** 下发的一条链接；[fileName] 为 null 时由目标设备按 URL 推断。 */
 internal data class DispatchItem(val entry: UrlEntry, val fileName: String?)
@@ -23,6 +25,7 @@ internal data class DispatchSummary(
     val failures: Int,
     val firstError: HostException?,
     val failedEntries: List<UrlEntry>,
+    val uncertain: Int = 0,
 )
 
 /** 下发结果的提示：[toast] 一次性提示；[failure] 非 null = 表单内联失败说明（失败的链接留在文本框里供重试）。 */
@@ -38,46 +41,75 @@ internal object Dispatcher {
         target: DispatchTarget,
         saveDir: String?,
         session: HostSession,
+        states: StateFlow<HostState>,
         isSessionCurrent: () -> Boolean,
+        preserveUncertainty: Boolean = false,
         progress: (Int) -> Unit,
     ): DispatchSummary {
         var successes = 0
+        var uncertain = 0
         var firstError: HostException? = null
         val failed = ArrayList<UrlEntry>()
         for ((index, item) in items.withIndex()) {
-            // The main-thread session can change while the previous RPC is suspended.
-            if (!isSessionCurrent()) {
+            // Either the session or its connection can change while the previous RPC is suspended.
+            val unavailable = when {
+                !isSessionCurrent() -> "dispatch session changed"
+                states.value.isReadOnly -> "dispatch host disconnected"
+                else -> null
+            }
+            if (unavailable != null) {
                 if (firstError == null) {
-                    firstError = HostException(HostErrorCode.Unavailable, message = "dispatch session changed")
+                    firstError = HostException(HostErrorCode.Unavailable, message = unavailable)
                 }
                 for (remaining in index until items.size) failed += items[remaining].entry
                 break
             }
             try {
-                dispatch(item, target, saveDir, session)
+                dispatch(item, target, saveDir, session, preserveUncertainty)
                 successes++
             } catch (e: HostException) {
-                failed += item.entry
-                if (firstError == null) firstError = e
+                if (preserveUncertainty && e.code.receiptUncertain(viaCloud = !target.routesViaLink)) {
+                    uncertain++
+                } else {
+                    failed += item.entry
+                    if (firstError == null) firstError = e
+                }
             }
             progress(index + 1)
         }
-        return DispatchSummary(successes, failed.size, firstError, failed)
+        return DispatchSummary(successes, failed.size, firstError, failed, uncertain)
     }
 
-    private suspend fun dispatch(item: DispatchItem, target: DispatchTarget, saveDir: String?, session: HostSession) {
+    private fun HostErrorCode.receiptUncertain(viaCloud: Boolean): Boolean = when (this) {
+        HostErrorCode.Unavailable, HostErrorCode.Timeout, HostErrorCode.Cancelled, HostErrorCode.Internal -> true
+        // Legacy agents can surface a cloud proxy's 404 even when delivery is unknown.
+        HostErrorCode.NotFound -> viaCloud
+        else -> false
+    }
+
+    private suspend fun dispatch(
+        item: DispatchItem,
+        target: DispatchTarget,
+        saveDir: String?,
+        session: HostSession,
+        preserveUncertainty: Boolean,
+    ) {
         val url = item.entry.url
         // 独立直连条目 / 挂接且直连在线的云条目走局域网（一次性投递），其余走云
         val fingerprint = target.linkRouteFingerprint
         if (fingerprint != null) {
             session.callUnit(HostMethod.agentLinkDispatch, LinkDispatchParams(fingerprint, url, item.fileName, saveDir).toJson())
         } else {
-            session.callUnit(HostMethod.agentRemoteDispatch, RemoteDispatchParams(target.deviceId, url, item.fileName, saveDir).toJson())
+            val params = RemoteDispatchParams(target.deviceId, url, item.fileName, saveDir, preserveUncertainty)
+            session.callUnit(HostMethod.agentRemoteDispatch, params.toJson())
         }
     }
 
     /** 全部成功 → 成功提示；部分失败 → 警告提示 + 内联说明；全部失败 → 只给内联说明。 */
     fun outcome(context: Context, summary: DispatchSummary, target: DispatchTarget): DispatchOutcome {
+        if (summary.failures == 0 && summary.uncertain > 0) {
+            return DispatchOutcome(context.str(R.string.captureRoutingDeliveryUncertain), partial = false, failure = null)
+        }
         val device = target.name
         if (summary.failures == 0) {
             val text = when {

@@ -524,9 +524,9 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     itemInfo: DownloadItemInfo,
     referrer: string | undefined,
     capturedRequest: CapturedGetRequest,
-    options: { scopes?: ServiceWorkerScopes; channel?: DispatchTarget; directLink?: string },
+    options: { scopes?: ServiceWorkerScopes; channel?: DispatchTarget; directLink?: string; tabId?: number },
   ) => {
-    const { scopes, channel, directLink } = options;
+    const { scopes, channel, directLink, tabId } = options;
     const manual = scopes === undefined;
     let cancellationSucceeded = false;
     let takeover: Takeover | undefined;
@@ -544,7 +544,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       }
       cancellationSucceeded = true;
       if (directLink) {
-        const result = await sendToFluxDown({ url: directLink, referrer, channel });
+        const result = await sendToFluxDown({ url: directLink, referrer, pageReferrer: true, channel, tabId });
         if (!result.success && !result.deliveryUncertain) await fallbackAfterSendFailure(result);
         return;
       }
@@ -560,10 +560,10 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       const result = await sendToFluxDown({
         url: downloadUrl,
         referrer,
+        pageReferrer: manual,
         filename: cleanFilename,
         fileSize: itemInfo.fileSize,
         mimeType: itemInfo.mime,
-        originalUrl: manual && downloadUrl !== url ? url : undefined,
         capturedRequest,
         pageHost: urlHost(itemInfo.pageUrl || referrer || ""),
         origin: manual ? undefined : "intercept",
@@ -686,6 +686,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     const isPage = mime.startsWith("text/html") || mime.startsWith("application/xhtml+xml");
     void interceptAfterCancellation(itemInfo, linkClaim.request.referrer || undefined, probe, {
       channel: linkClaim.request.channel,
+      tabId: linkClaim.request.tabId,
       directLink: isPage ? linkClaim.request.url : undefined,
     });
     return true;

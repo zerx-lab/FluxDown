@@ -47,6 +47,7 @@ struct MockHostInner {
     queues: Vec<QueueDto>,
     submitted: Vec<DownloadRequest>,
     submit_error: Option<ApiError>,
+    external_receipt: Option<Value>,
     created: Vec<CreateTaskRequest>,
     next_task_id: String,
     deleted: Vec<(String, bool)>,
@@ -408,6 +409,9 @@ impl ApiHost for MockHost {
         }
         let first = inner.submitted.len() + 1;
         inner.submitted.extend(requests);
+        if let Some(receipt) = inner.external_receipt.take() {
+            return Ok(receipt);
+        }
         let ids: Vec<_> = (first..=inner.submitted.len())
             .map(|n| format!("capture-{n}"))
             .collect();
@@ -846,18 +850,25 @@ async fn only_pre_admission_errors_authorize_replay() {
         assert_eq!(invalid.json()["code"], "capture_rejected");
     }
     assert!(server.host.submitted().is_empty());
-    server.host.inner.lock().unwrap().submit_error =
-        Some(ApiError::BadRequest("host error".into()));
-    let resp = server
-        .send(&request(
-            "POST",
-            routes::DOWNLOAD_BATCH,
-            &[("X-FluxDown-Client", "extension")],
-            r#"{"items":[{"url":"https://example.com/file"}]}"#,
-        ))
-        .await;
-    assert_eq!(resp.status, 400);
-    assert!(resp.json().get("code").is_none());
+    for (error, expected_code) in [
+        (ApiError::BadRequest("host error".into()), Value::Null),
+        (
+            ApiError::CaptureRejected("invalid batch context".into()),
+            json!("capture_rejected"),
+        ),
+    ] {
+        server.host.inner.lock().unwrap().submit_error = Some(error);
+        let resp = server
+            .send(&request(
+                "POST",
+                routes::DOWNLOAD_BATCH,
+                &[("X-FluxDown-Client", "extension")],
+                r#"{"items":[{"url":"https://example.com/file"}]}"#,
+            ))
+            .await;
+        assert_eq!(resp.status, 400);
+        assert_eq!(resp.json()["code"], expected_code);
+    }
 }
 
 #[tokio::test]
@@ -875,6 +886,7 @@ async fn takeover_503_only_marks_explicit_admission_refusals() {
     ] {
         for (error, expected_code) in [
             (ApiError::CaptureQueueFull, json!("queue_full")),
+            (ApiError::CaptureNotAdmitted, json!("capture_not_admitted")),
             (ApiError::Unavailable, Value::Null),
         ] {
             server.host.inner.lock().unwrap().submit_error = Some(error);
@@ -894,8 +906,17 @@ async fn takeover_503_only_marks_explicit_admission_refusals() {
 }
 
 #[tokio::test]
-async fn download_batch_joins_urls_and_submits() {
-    let server = TestServer::start(MockHost::new(), |_| {}).await;
+async fn download_batch_joins_urls_and_acknowledges_terminal_failures_without_replay() {
+    let host = MockHost::new();
+    host.inner.lock().unwrap().external_receipt = Some(json!({
+        "transactionIds": [null, "capture-2"],
+        "taskIds": [null, null],
+        "dispatchedCount": 0,
+        "failedCount": 1,
+        "uncertainCount": 0,
+        "pendingCount": 1,
+    }));
+    let server = TestServer::start(host, |_| {}).await;
     let body = json!({
         "urls": ["https://a/1.zip", "https://b/2.zip"],
         "referrer": "https://p/",
@@ -910,6 +931,21 @@ async fn download_batch_joins_urls_and_submits() {
         ))
         .await;
     assert_eq!(resp.status, 200);
+    assert_eq!(
+        resp.json(),
+        json!({
+            "success": true,
+            "message": "download accepted",
+            "data": {
+                "transactionIds": [null, "capture-2"],
+                "taskIds": [null, null],
+                "dispatchedCount": 0,
+                "failedCount": 1,
+                "uncertainCount": 0,
+                "pendingCount": 1,
+            },
+        })
+    );
     let submitted = server.host.submitted();
     assert_eq!(submitted.len(), 1);
     assert_eq!(submitted[0].url, "https://a/1.zip\nhttps://b/2.zip");
@@ -944,6 +980,7 @@ async fn download_batch_preserves_each_items_context_and_admission_order() {
     ]);
     let mut payload = items.clone();
     payload[0]["url"] = json!(" \r\nhttps://a/1.zip\t\n ");
+    payload[1]["routingHints"] = json!({ "contextUnknown": true });
     let resp = server
         .send(&request(
             "POST",
@@ -965,6 +1002,13 @@ async fn download_batch_preserves_each_items_context_and_admission_order() {
             assert_eq!(&submitted[key.as_str()], value, "field {key}");
         }
     }
+    assert!(submitted[0].routing_hints.is_none());
+    let hints = submitted[1]
+        .routing_hints
+        .expect("second item's routing hints");
+    assert!(hints.context_unknown);
+    assert!(!hints.page_referrer);
+    assert!(!hints.fallback_user_agent);
     assert!(submitted[1].body.is_none());
     assert!(submitted[1].method.is_none());
 }

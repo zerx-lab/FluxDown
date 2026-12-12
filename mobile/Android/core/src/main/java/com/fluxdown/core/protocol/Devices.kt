@@ -163,6 +163,7 @@ object DeviceRules {
         link: List<LinkDevice>,
         cloudPresenceKnown: Boolean,
         localReady: Boolean,
+        mergePaired: Boolean = true,
     ): List<DispatchTarget> {
         val seenCloud = HashSet<String>()
         val cloudTargets = ArrayList<DispatchTarget>(cloud.size)
@@ -188,7 +189,7 @@ object DeviceRules {
             val style = PathStyle.effective(d.pathStyle, d.platform)
             val slot = d.cloudDeviceId?.takeIf { it.isNotEmpty() }?.let { cloudIndex[it] }
             val host = slot?.let { cloudTargets[it] }
-            if (slot != null && host != null && host.linkFingerprint == null) {
+            if (mergePaired && slot != null && host != null && host.linkFingerprint == null) {
                 cloudTargets[slot] = host.copy(
                     online = mergeOnline(host.online, linkOnline),
                     defaultSaveDir = host.defaultSaveDir ?: saveDir,
@@ -253,9 +254,14 @@ data class RemoteDispatchParams(
     val fileName: String? = null,
     /** 目标设备上的保存目录；null = 目标设备默认下载目录。必须符合目标设备路径风格。 */
     val saveDir: String? = null,
+    /** Opt in to distinguishing definite rejections from unknown delivery. */
+    val preserveUncertainty: Boolean = false,
 ) {
     fun toJson(): JsonValue =
-        jsonObjectOmitNulls("toDevice" to toDevice, "url" to url, "fileName" to fileName, "saveDir" to saveDir)
+        jsonObjectOmitNulls(
+            "toDevice" to toDevice, "url" to url, "fileName" to fileName, "saveDir" to saveDir,
+            "preserveUncertainty" to preserveUncertainty.takeIf { it },
+        )
 }
 
 /** `agent.link.dispatch` 参数：把下载直接下发到已配对的局域网设备。 */

@@ -7,6 +7,7 @@ use fluxdown_protocol::{AgentSnapshot, UpdateInstallKind, UpdatePhase};
 use tokio_util::sync::CancellationToken;
 
 use super::{PREF_AUTO_CHECK, UpdateService, restart};
+use crate::event_hub::AgentEventHub;
 use crate::shell::ShellState;
 
 const PREF_SILENT_UPDATE: &str = "general.silent_auto_update";
@@ -78,6 +79,13 @@ impl UpdateService {
     }
 
     pub(super) fn silent_update_allowed(&self, shell: &ShellState) -> bool {
+        let super::Host::Agent { events, .. } = &self.host else {
+            return false;
+        };
+        events.captures_idle() && self.silent_update_ready(shell, events)
+    }
+
+    pub(super) fn silent_update_ready(&self, shell: &ShellState, events: &AgentEventHub) -> bool {
         let core = self.lock();
         let status = &core.status;
         if !matches!(status.phase, UpdatePhase::Ready | UpdatePhase::Installing)
@@ -87,9 +95,6 @@ impl UpdateService {
         {
             return false;
         }
-        let super::Host::Agent { events, .. } = &self.host else {
-            return false;
-        };
         shell.ui_clients() == 0
             && events.inspect(|snapshot| {
                 snapshot.preferences.values.get(PREF_SILENT_UPDATE)
@@ -117,7 +122,7 @@ impl UpdateService {
         let super::Host::Agent { events, .. } = &self.host else {
             return false;
         };
-        shell.ui_clients() == 0 && events.inspect(engine_idle)
+        shell.ui_clients() == 0 && events.captures_idle() && events.inspect(engine_idle)
     }
 }
 
@@ -172,7 +177,6 @@ mod tests {
     use super::*;
     use crate::daemon_client::DaemonClient;
     use crate::egress::Egress;
-    use crate::event_hub::AgentEventHub;
     use crate::shell::TrayAvailability;
     use crate::update::{Candidate, InstallTarget, UpdateParts, install, release};
 
@@ -281,6 +285,19 @@ mod tests {
             "visible UI prevents install"
         );
         shell.ui_disconnected(false).await;
+        let capture = events.begin_capture().expect("silent capture admitted");
+        assert!(!service.silent_update_allowed(&shell));
+        assert!(!service.background_idle(&shell));
+        let install = events.pause_captures();
+        tokio::pin!(install);
+        assert!(futures_util::poll!(&mut install).is_pending());
+        drop(capture);
+        let install = install.await.expect("capture completed before update");
+        assert!(
+            events.begin_capture().is_none(),
+            "no new capture during replacement"
+        );
+        drop(install);
         assert!(service.silent_update_allowed(&shell));
         for values in [
             serde_json::json!({PREF_SILENT_UPDATE: true, PREF_AUTO_CHECK: false}),

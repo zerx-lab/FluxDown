@@ -307,6 +307,7 @@ impl fluxdown_ui_offline::OfflinePort for AgentOfflinePort {
                 accepted: false,
                 failed: true,
                 disable_category_route: true,
+                route_target: None,
                 request: None,
             }),
         );

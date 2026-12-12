@@ -22,11 +22,16 @@ internal data class UrlEntry(val url: String, val fileName: String = "", val che
  * - 含 `magnet:?` / `ed2k://` 时从该位置截取到行尾；
  * - 其余行：[loose] = true（TXT 导入）取行内首个 `http(s)/ftp` 链接并去尾部标点，否则要求链接位于行首。
  */
-internal fun parseEntries(text: String, loose: Boolean = false): List<UrlEntry> = buildList {
-    forEachEntry(text, loose) { entry, _ -> add(entry) }
+internal fun parseEntries(text: String, loose: Boolean = false, exactUrls: Set<String> = emptySet()): List<UrlEntry> = buildList {
+    forEachEntry(text, loose, exactUrls) { entry, _ -> add(entry) }
 }
 
-private inline fun forEachEntry(text: String, loose: Boolean, emit: (UrlEntry, fromCommand: Boolean) -> Unit) {
+private inline fun forEachEntry(
+    text: String,
+    loose: Boolean,
+    exactUrls: Set<String>,
+    emit: (UrlEntry, fromCommand: Boolean) -> Unit,
+) {
     var current: UrlEntry? = null
     var currentFromCommand = false
     var continuation = false
@@ -35,20 +40,28 @@ private inline fun forEachEntry(text: String, loose: Boolean, emit: (UrlEntry, f
     while (index < lines.size) {
         val line = lines[index++]
         var raw = line.trim()
+        // Captures already have a complete URL; don't reinterpret query text as another protocol.
+        if (raw in exactUrls) {
+            current?.let { emit(it, currentFromCommand) }
+            current = UrlEntry(raw)
+            currentFromCommand = false
+            continuation = false
+            continue
+        }
         val fromCommand = continuation
         val inCommand = !loose && (fromCommand ||
             hasCommandContinuation(raw) && !line.first().isWhitespace() &&
             startsAria2Command(raw.dropLast(1).trimEnd()))
         // A continuation without surrounding whitespace can split one argument across lines.
         if (inCommand && hasCommandContinuation(raw) && raw.getOrNull(raw.lastIndex - 1)?.isWhitespace() == false &&
-            lines.getOrNull(index)?.firstOrNull()?.isWhitespace() == false
+            lines.getOrNull(index)?.joinsCommand(exactUrls) == true
         ) {
             val joined = StringBuilder()
             do {
                 joined.append(raw, 0, raw.lastIndex)
                 raw = lines[index++].trimEnd()
             } while (hasCommandContinuation(raw) && raw.getOrNull(raw.lastIndex - 1)?.isWhitespace() == false &&
-                lines.getOrNull(index)?.firstOrNull()?.isWhitespace() == false)
+                lines.getOrNull(index)?.joinsCommand(exactUrls) == true)
             raw = joined.append(raw).toString()
         }
         continuation = inCommand && hasCommandContinuation(raw)
@@ -79,6 +92,9 @@ private inline fun forEachEntry(text: String, loose: Boolean, emit: (UrlEntry, f
     }
     current?.let { emit(it, currentFromCommand) }
 }
+
+private fun String.joinsCommand(exactUrls: Set<String>): Boolean =
+    firstOrNull()?.isWhitespace() == false && (exactUrls.isEmpty() || trim() !in exactUrls)
 
 private const val MaxUrlRangeEntries = 1000
 private val FilenameRange = Regex("\\[([0-9]+)-([0-9]+)]")
@@ -117,13 +133,17 @@ internal data class ManualEntries(
 )
 
 /** Expand one numeric range per manually entered HTTP(S) filename, counting before deduplication. */
-internal fun parseManualEntries(text: String, literalUrls: Set<String> = emptySet()): ManualEntries {
+internal fun parseManualEntries(
+    text: String,
+    literalUrls: Set<String> = emptySet(),
+    exactUrls: Set<String> = emptySet(),
+): ManualEntries {
     val entries = LinkedHashMap<String, UrlEntry>()
     var firstGenerated: UrlEntry? = null
     var lastGenerated: UrlEntry? = null
     var generated = 0
-    forEachEntry(text, loose = false) { entry, fromCommand ->
-        val range = if (fromCommand || entry.url in literalUrls) null else filenameRange(entry.url)
+    forEachEntry(text, loose = false, exactUrls = exactUrls) { entry, fromCommand ->
+        val range = if (fromCommand || entry.url in literalUrls || entry.url in exactUrls) null else filenameRange(entry.url)
         if (range == null) {
             entries.putIfAbsent(entry.url, entry)
             return@forEachEntry
@@ -224,8 +244,12 @@ internal fun UrlEntry.toText(): String = buildString {
 }
 
 /** Append distinct URLs and return exactly the entries added (the original text is retained). */
-internal fun appendEntries(existing: String, entries: List<UrlEntry>): Pair<String, List<UrlEntry>> {
-    val seen = parseEntries(existing).mapTo(HashSet()) { it.url }
+internal fun appendEntries(
+    existing: String,
+    entries: List<UrlEntry>,
+    exactUrls: Set<String>,
+): Pair<String, List<UrlEntry>> {
+    val seen = parseEntries(existing, exactUrls = exactUrls).mapTo(HashSet()) { it.url }
     val added = entries.filter { seen.add(it.url) }
     if (added.isEmpty()) return existing to added
     val text = buildString {
