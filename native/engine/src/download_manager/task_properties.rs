@@ -1111,6 +1111,17 @@ mod tests {
             db.get_config(&move_key).await.unwrap().as_deref(),
             Some(raw.as_str())
         );
+        // Force the creation time mismatch even when timestamp tunneling is disabled.
+        let retired = std::fs::File::options()
+            .write(true)
+            .open(&tombstone)
+            .unwrap();
+        retired
+            .set_times(FileTimes::new().set_created(SystemTime::UNIX_EPOCH))
+            .unwrap();
+        drop(retired);
+        assert!(!source_stamp.same_owner(&FlatFileStamp::read(&tombstone).unwrap().unwrap()));
+
         sqlx::query("DROP TRIGGER reject_flat_retired")
             .execute(db.pool())
             .await

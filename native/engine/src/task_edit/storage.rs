@@ -627,8 +627,20 @@ impl MovePlan {
         }
         let tombstone = windows.sibling(source, "retired");
         let reasserted = if require_local_ntfs(from).is_ok() {
-            reassert_windows_flat_binding(&tombstone, source, |_, stamp| {
-                Ok(file.source.same_owner(stamp))
+            reassert_windows_flat_binding(&tombstone, source, |path, stamp| {
+                if file.source.same_owner(stamp) {
+                    return Ok(true);
+                }
+                // Renaming over a previously used name can change NTFS creation time.
+                // The pre-rename ID, metadata and copy digest prove the same source.
+                file.source.matches_ntfs_publication(
+                    path,
+                    stamp,
+                    windows
+                        .publication
+                        .as_ref()
+                        .map(|proof| proof.digest.as_str()),
+                )
             })?
         } else {
             None
