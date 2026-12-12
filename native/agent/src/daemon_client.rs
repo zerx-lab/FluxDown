@@ -483,6 +483,19 @@ impl DaemonClient {
         method: &str,
         params: Option<P>,
     ) -> Result<R, DaemonCallFailure> {
+        self.call_classified_before_enqueue(method, params, std::future::ready(Some(())))
+            .await
+    }
+
+    /// Acquire an optional commit guard after waiting for queue space, and hold
+    /// it through enqueue. From that point the caller may be dropped but the
+    /// command can still be sent. A missing guard declines the enqueue.
+    pub(crate) async fn call_classified_before_enqueue<P: Serialize, R: DeserializeOwned, G>(
+        &self,
+        method: &str,
+        params: Option<P>,
+        before_enqueue: impl Future<Output = Option<G>>,
+    ) -> Result<R, DaemonCallFailure> {
         if !self.is_connected() && !self.settled.load(Ordering::Acquire) {
             tokio::select! {
                 _ = self.cancel.cancelled() => {}
@@ -503,15 +516,22 @@ impl DaemonClient {
             })?),
             None => None,
         };
-        let (ack, response) = oneshot::channel();
-        self.commands
-            .send(ClientCommand {
-                method: method.to_owned(),
-                params,
-                ack,
-            })
+        let permit = self
+            .commands
+            .reserve()
             .await
             .map_err(|_| DaemonCallFailure::NotSent(unavailable_object()))?;
+        let (ack, response) = oneshot::channel();
+        let command = ClientCommand {
+            method: method.to_owned(),
+            params,
+            ack,
+        };
+        let guard = before_enqueue
+            .await
+            .ok_or_else(|| DaemonCallFailure::NotSent(unavailable_object()))?;
+        permit.send(command);
+        drop(guard);
         let value = response
             .await
             .map_err(|_| DaemonCallFailure::Uncertain(unavailable_object()))??;

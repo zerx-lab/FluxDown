@@ -114,19 +114,19 @@ function isDispatchDeliveryUncertain(error: unknown): boolean {
     return error.data !== undefined || ![PARSE_ERROR_CODE, INVALID_REQUEST_CODE, METHOD_NOT_FOUND_CODE, INVALID_PARAMS_CODE].includes(error.code)
   }
   if (error.reason === 'dispatchDeliveryUncertain') return true
-  if (error.reason === 'dispatchNotDelivered' || error.reason === 'targetDeviceOffline' ||
-    error.reason === 'rateLimited') return false
-  if (error.reason === 'pairingNotFluxDown' ||
+  if (error.data?.dispatchNotDelivered === true || error.reason === 'targetDeviceOffline') return false
+  if (error.reason === 'pairingNotFluxDown' || error.reason === 'rateLimited' || error.reason === 'sessionExpired' ||
     (error.appCode === 'unauthorized' &&
       (error.reason === 'peerNotPaired' || error.reason === 'peerClockSkew'))) return true
   switch (error.appCode) {
     case 'protocolIncompatible':
     case 'unauthorized':
-    case 'invalidArgument':
-    case 'notFound':
     case 'conflict':
     case 'unsupported':
       return false
+    case 'invalidArgument':
+    case 'notFound':
+      return error.reason === undefined || error.reason === 'unknown'
     default:
       return true
   }

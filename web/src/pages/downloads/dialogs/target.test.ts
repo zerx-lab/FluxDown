@@ -164,7 +164,7 @@ describe('目标列表', () => {
   test('dispatches a large range in order without queueing against an in-flight request', async () => {
     const urls = Array.from({ length: 600 }, (_, index) => `https://example.com/${index}.zip`)
     const seen: string[] = []
-    const failure = new RpcError({ code: -32000, message: 'invalid URL', data: { code: 'invalidArgument', retryable: false } })
+    const failure = new RpcError({ code: -32000, message: 'invalid URL', data: { code: 'invalidArgument', retryable: false, dispatchNotDelivered: true } })
     let busy = false
     const result = await dispatchSequentially(urls, async (url) => {
       if (busy) throw new Error('gateway lane full')
@@ -196,8 +196,8 @@ describe('目标列表', () => {
   })
 
   test('retains only proven refusals after a mixed dispatch batch', async () => {
-    const unavailable = (reason?: 'dispatchNotDelivered' | 'dispatchDeliveryUncertain' | 'targetDeviceOffline') =>
-      new RpcError({ code: -32000, message: 'unavailable', data: { code: 'unavailable', retryable: true, reason } })
+    const unavailable = (reason?: 'dispatchDeliveryUncertain' | 'targetDeviceOffline' | 'rateLimited', dispatchNotDelivered = false) =>
+      new RpcError({ code: -32000, message: 'unavailable', data: { code: 'unavailable', retryable: true, reason, dispatchNotDelivered } })
     const responses = [
       ['accepted', 'task-id'],
       ['malformed', ' '],
@@ -205,7 +205,12 @@ describe('目标列表', () => {
       ['timeout', transportError('timed out', 'timeout', undefined, true)],
       ['not-connected', transportError('not connected', 'unavailable')],
       ['legacy-unavailable', unavailable()],
-      ['not-delivered', unavailable('dispatchNotDelivered')],
+      ['not-delivered', unavailable(undefined, true)],
+      ['legacy-rate-limit', unavailable('rateLimited')],
+      ['confirmed-rate-limit', unavailable('rateLimited', true)],
+      ['legacy-invalid', new RpcError({ code: -32000, message: 'invalid argument', data: { code: 'invalidArgument', retryable: false } })],
+      ['legacy-not-found', new RpcError({ code: -32000, message: 'not found', data: { code: 'notFound', retryable: false } })],
+      ['legacy-unauthorized', new RpcError({ code: -32000, message: 'unauthorized', data: { code: 'unauthorized', retryable: false, reason: 'sessionExpired' } })],
       ['uncertain', unavailable('dispatchDeliveryUncertain')],
       ['offline', unavailable('targetDeviceOffline')],
       ['broken-error', new RpcError({ code: -32000, message: 'malformed failure' })],
@@ -219,7 +224,7 @@ describe('目标列表', () => {
     }, new AbortController().signal, () => {})
     expect(sent).toEqual(responses.map(([item]) => item))
     expect(result.ok).toBe(1)
-    expect(result.uncertain).toBe(6)
-    expect(result.failed.map(({ item: [item] }) => item)).toEqual(['not-connected', 'not-delivered', 'offline', 'invalid-params'])
+    expect(result.uncertain).toBe(10)
+    expect(result.failed.map(({ item: [item] }) => item)).toEqual(['not-connected', 'not-delivered', 'confirmed-rate-limit', 'offline', 'invalid-params'])
   })
 })

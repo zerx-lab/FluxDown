@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use fluxdown_protocol::error::RSS_IMAGE_PROXY_UNVERIFIABLE_HEADER;
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
-    AgentEvent, ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, DaemonEvent, ErrorReason,
-    EventFrame, FrameVerdict, QueueOrderEntryDto, RequestId, RpcErrorData, RpcNotification,
-    RpcRequest, RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot, SnapshotBody,
-    TablePage, TableSync, TaskDto, judge_frame,
+    AgentEvent, ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, DaemonEvent, EventFrame,
+    FrameVerdict, QueueOrderEntryDto, RequestId, RpcErrorData, RpcNotification, RpcRequest,
+    RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot, SnapshotBody, TablePage,
+    TableSync, TaskDto, judge_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -247,7 +247,7 @@ impl AgentClient {
             let receipt = method::dispatch_task_id_pointer(&method_name);
             let not_sent = |error: RpcErrorData| {
                 if receipt.is_some() {
-                    error.with_reason(ErrorReason::DispatchNotDelivered)
+                    error.confirm_dispatch_rejection()
                 } else {
                     error
                 }
@@ -1668,7 +1668,7 @@ fn dispatch_rpc_error(error: fluxdown_protocol::RpcErrorObject) -> RpcErrorData 
     } else {
         error.data.unwrap_or_else(|| {
             RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
-                .with_reason(ErrorReason::DispatchNotDelivered)
+                .confirm_dispatch_rejection()
         })
     }
 }

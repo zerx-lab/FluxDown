@@ -15,8 +15,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use fluxdown_protocol::method::{SERVICE_EVENT, SYSTEM_PING, dispatch_task_id_pointer};
 use fluxdown_protocol::{
-    ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, ErrorReason, EventFrame, RequestId,
-    RpcErrorData, RpcErrorObject, RpcRequest, RpcResponse, ServiceHello,
+    ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, EventFrame, RequestId, RpcErrorData,
+    RpcErrorObject, RpcRequest, RpcResponse, ServiceHello,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -269,8 +269,31 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
+struct Outgoing {
+    text: String,
+    write_started: Option<oneshot::Sender<()>>,
+}
+
+impl Outgoing {
+    fn begin_write(self) -> String {
+        // Mark immediately before the socket send; enqueuing alone cannot deliver it.
+        if let Some(started) = self.write_started {
+            let _ = started.send(());
+        }
+        self.text
+    }
+}
+
+fn unsent_dispatch() -> FluxError {
+    RpcErrorObject::application(
+        "connection closed before dispatch write started",
+        RpcErrorData::new(ApplicationErrorCode::Unavailable, true).confirm_dispatch_rejection(),
+    )
+    .into()
+}
+
 struct RemoteCaller {
-    out: mpsc::Sender<String>,
+    out: mpsc::Sender<Outgoing>,
     pending: Arc<PendingMap>,
     next_id: AtomicI64,
 }
@@ -286,24 +309,34 @@ impl RemoteCaller {
             pending: &self.pending,
             id: request.id,
         };
-        self.out.send(text).await.map_err(|_| {
-            if dispatch {
-                RpcErrorObject::application(
-                    "connection closed before dispatch was queued",
-                    RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
-                        .with_reason(ErrorReason::DispatchNotDelivered),
-                )
-                .into()
-            } else {
-                FluxError::transport("connection closed")
+        let (write_started, started) = if dispatch {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        if self
+            .out
+            .send(Outgoing {
+                text,
+                write_started,
+            })
+            .await
+            .is_ok()
+            && let Ok(response) = rx.await
+        {
+            return Ok(response);
+        }
+
+        Err(match started {
+            Some(mut started) => {
+                if started.try_recv().is_ok() {
+                    uncertain_dispatch("connection closed before the dispatch receipt")
+                } else {
+                    unsent_dispatch()
+                }
             }
-        })?;
-        rx.await.map_err(|_| {
-            if dispatch {
-                uncertain_dispatch("connection closed before the dispatch receipt")
-            } else {
-                FluxError::transport("connection closed")
-            }
+            None => FluxError::transport("connection closed"),
         })
     }
 }
@@ -373,7 +406,7 @@ async fn io_loop(
     mut socket: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
-    mut out_rx: mpsc::Receiver<String>,
+    mut out_rx: mpsc::Receiver<Outgoing>,
     pending: Arc<PendingMap>,
     events: mpsc::Sender<Box<EventFrame>>,
     close_tx: oneshot::Sender<CloseInfo>,
@@ -386,9 +419,10 @@ async fn io_loop(
         let ping_wait = ping_deadline.unwrap_or(ping_due);
         tokio::select! {
             outgoing = out_rx.recv() => {
-                let Some(text) = outgoing else {
+                let Some(outgoing) = outgoing else {
                     break CloseInfo::Lost("session dropped".to_owned());
                 };
+                let text = outgoing.begin_write();
                 if let Err(error) = socket.send(Message::Text(text.into())).await {
                     break CloseInfo::Lost(format!("write failed: {error}"));
                 }
@@ -491,23 +525,81 @@ mod tests {
     use std::sync::atomic::AtomicI64;
     use std::time::Duration;
 
-    use fluxdown_protocol::method::AGENT_LINK_DISPATCH;
+    use fluxdown_protocol::method::{AGENT_LINK_DISPATCH, SYSTEM_PING};
+    use futures_util::poll;
     use tokio::sync::mpsc;
     use tokio::time::timeout;
 
-    use super::{Caller, FluxError, PendingMap, RemoteCaller, normalize_endpoint};
+    use super::{
+        Caller, ErrorCodeDto, FluxError, Outgoing, PendingMap, RemoteCaller, normalize_endpoint,
+    };
 
-    #[tokio::test]
-    async fn a_queued_dispatch_can_be_uncertain_but_a_closed_queue_proves_refusal() {
-        let (out, mut receiver) = mpsc::channel(1);
+    fn single_slot_send_queue() -> (RemoteCaller, mpsc::Receiver<Outgoing>) {
+        let (out, receiver) = mpsc::channel(1);
         let caller = RemoteCaller {
             out,
             pending: Arc::new(PendingMap::default()),
             next_id: AtomicI64::new(1),
         };
+        (caller, receiver)
+    }
+
+    fn assert_dispatch_not_sent(reply: Result<serde_json::Value, FluxError>) {
+        assert!(matches!(
+            reply,
+            Err(FluxError::Rpc {
+                code: ErrorCodeDto::Unavailable,
+                reason,
+                retryable: true,
+                ..
+            }) if reason.as_deref() != Some("dispatchDeliveryUncertain")
+        ));
+    }
+
+    #[tokio::test]
+    async fn closing_a_full_queue_leaves_both_buffered_and_waiting_dispatches_unsent() {
+        let (caller, receiver) = single_slot_send_queue();
+        let buffered = caller.call(AGENT_LINK_DISPATCH, None);
+        let waiting_for_capacity = caller.call(AGENT_LINK_DISPATCH, None);
+        tokio::pin!(buffered, waiting_for_capacity);
+        assert!(poll!(&mut buffered).is_pending());
+        assert_eq!(caller.out.capacity(), 0);
+        assert!(poll!(&mut waiting_for_capacity).is_pending());
+
+        drop(receiver);
+        caller.pending.fail_all();
+        let (buffered, waiting_for_capacity) = timeout(Duration::from_secs(2), async {
+            tokio::join!(buffered, waiting_for_capacity)
+        })
+        .await
+        .expect("dispatches completed");
+        assert_dispatch_not_sent(buffered);
+        assert_dispatch_not_sent(waiting_for_capacity);
+    }
+
+    #[tokio::test]
+    async fn closing_before_enqueue_rejects_dispatch_but_other_calls_keep_transport_error() {
+        let (caller, receiver) = single_slot_send_queue();
+        drop(receiver);
+        assert_dispatch_not_sent(caller.call(AGENT_LINK_DISPATCH, None).await);
+        assert!(matches!(
+            caller.call(SYSTEM_PING, None).await,
+            Err(FluxError::Transport { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn closing_after_dispatch_write_starts_is_uncertain() {
+        let (caller, mut receiver) = single_slot_send_queue();
         let dispatch = caller.call(AGENT_LINK_DISPATCH, None);
         let disconnect = async {
-            receiver.recv().await.expect("queued dispatch");
+            drop(
+                receiver
+                    .recv()
+                    .await
+                    .expect("queued dispatch")
+                    .begin_write(),
+            );
             drop(receiver);
             caller.pending.fail_all();
         };
@@ -516,16 +608,10 @@ mod tests {
         })
         .await
         .expect("dispatch completed");
-
         assert!(matches!(
             reply,
             Err(FluxError::Rpc { reason: Some(reason), retryable: false, .. })
                 if reason == "dispatchDeliveryUncertain"
-        ));
-        assert!(matches!(
-            caller.call(AGENT_LINK_DISPATCH, None).await,
-            Err(FluxError::Rpc { reason: Some(reason), retryable: true, .. })
-                if reason == "dispatchNotDelivered"
         ));
     }
 

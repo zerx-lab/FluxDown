@@ -1249,7 +1249,7 @@ impl CloudClient {
         let sent_at = unix_ms();
         let response = request.send().await.map_err(|error| {
             let failure = CloudError::network(error_chain(&error));
-            if error.is_connect() || error.is_builder() {
+            if error.is_connect() || error.is_builder() || http2_stream_refused(&error) {
                 CloudRequestFailure::NotDelivered(failure)
             } else {
                 CloudRequestFailure::Uncertain(failure)
@@ -1477,6 +1477,20 @@ async fn decode<R: DeserializeOwned>(response: reqwest::Response) -> Result<R, C
         invalid.status = Some(status.as_u16());
         invalid
     })
+}
+
+/// A peer's REFUSED_STREAM reset guarantees it did not process the request (RFC 9113 §8.7).
+fn http2_stream_refused(error: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(error) = cause.downcast_ref::<h2::Error>() {
+            return error.is_reset()
+                && error.is_remote()
+                && error.reason() == Some(h2::Reason::REFUSED_STREAM);
+        }
+        source = cause.source();
+    }
+    false
 }
 
 /// reqwest 的 `Display`（含 `{:#}`）只输出最外层「error sending request for url」，
@@ -2595,6 +2609,64 @@ mod tests {
         tokio::fs::remove_dir_all(dir)
             .await
             .expect("remove state directory");
+    }
+
+    #[tokio::test]
+    async fn http2_refused_stream_proves_no_delivery_but_cancel_does_not() {
+        use super::{CloudRequestFailure, DISPATCH_PATH, OFFLINE_TASKS_PATH, RequestBody};
+        use crate::http_client::LazyHttpClient;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let request_count = requests.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let mut connection = h2::server::handshake(socket).await.expect("HTTP/2");
+            while let Some(request) = connection.accept().await {
+                let (request, mut respond) = request.expect("request");
+                request_count.fetch_add(1, Ordering::Relaxed);
+                let reason = match request.uri().path() {
+                    DISPATCH_PATH => h2::Reason::REFUSED_STREAM,
+                    OFFLINE_TASKS_PATH => h2::Reason::CANCEL,
+                    path => panic!("unexpected path: {path}"),
+                };
+                respond.send_reset(reason);
+            }
+        });
+        let (mut client, _state, store, dir) =
+            temp_client("http2_reset", format!("http://{address}"), None).await;
+        client.create_http = Arc::new(LazyHttpClient::new(|| {
+            reqwest::Client::builder()
+                .http2_prior_knowledge()
+                .retry(reqwest::retry::never())
+                .timeout(std::time::Duration::from_secs(5))
+        }));
+        let send = |path| {
+            client.send_body_once(
+                reqwest::Method::POST,
+                path,
+                Some(RequestBody::Json(
+                    json!({"url": "https://example.test/file"}),
+                )),
+                None,
+                None,
+            )
+        };
+        let refused = send(DISPATCH_PATH).await;
+        let cancelled = send(OFFLINE_TASKS_PATH).await;
+        server.abort();
+        let _ = server.await;
+        drop(client);
+        drop(store);
+        tokio::fs::remove_dir_all(dir)
+            .await
+            .expect("remove state directory");
+        assert!(matches!(refused, Err(CloudRequestFailure::NotDelivered(_))));
+        assert!(matches!(cancelled, Err(CloudRequestFailure::Uncertain(_))));
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

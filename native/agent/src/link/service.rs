@@ -320,11 +320,9 @@ pub fn rpc_error(error: &LinkOpError, context: ErrorContext) -> RpcErrorData {
             LinkError::Unreachable | LinkError::Io(_) => {
                 (Code::Unavailable, true, unreachable_reason)
             }
-            LinkError::DispatchNotDelivered => (
-                Code::Unavailable,
-                true,
-                Some(ErrorReason::DispatchNotDelivered),
-            ),
+            LinkError::DispatchNotDelivered => {
+                return RpcErrorData::new(Code::Unavailable, true).confirm_dispatch_rejection();
+            }
             LinkError::DispatchDeliveryUncertain(_) => (
                 Code::Unavailable,
                 false,
@@ -1533,7 +1531,8 @@ impl LinkService {
                 )
             }
             method::AGENT_LINK_DISPATCH => {
-                let params: LinkDispatchParams = parse(params)?;
+                let params: LinkDispatchParams =
+                    parse(params).map_err(RpcErrorData::confirm_dispatch_rejection)?;
                 rpc_value(
                     self.dispatch(
                         &params.fingerprint,

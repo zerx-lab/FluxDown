@@ -1183,7 +1183,7 @@ mod tests {
                     DownloadsCommand::LinkDispatch(params) => {
                         let error = if params.url.ends_with("refused") {
                             RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
-                                .with_reason(ErrorReason::DispatchNotDelivered)
+                                .confirm_dispatch_rejection()
                         } else {
                             RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
                                 .with_reason(ErrorReason::PeerOffline)

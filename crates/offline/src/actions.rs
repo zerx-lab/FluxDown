@@ -150,7 +150,7 @@ impl OfflineView {
             // 未登录 / 未开通改页面状态；其余失败已在汇总提示里。
             self.apply_failure(&error, Refresh::Poll, cx);
         }
-        self.refresh_quota(cx);
+        self.refresh_after_creation(batch.summary.delivery_uncertain, cx);
         self.list_changed(cx);
         self.close_create_dialog_if_done(window, cx);
         cx.notify();
@@ -238,7 +238,9 @@ impl OfflineView {
         if !summary.is_empty() {
             let message = self.summary_text(summary, cx);
             let mut note = self.toast_for(summary.tone(), message);
-            if summary.created + summary.instant + summary.existing > 0 {
+            if summary.created + summary.instant + summary.existing > 0
+                || summary.delivery_uncertain
+            {
                 note = open_action(
                     note,
                     "offline-view-tasks",
@@ -256,7 +258,7 @@ impl OfflineView {
         {
             self.apply_failure(&error, Refresh::Poll, cx);
         }
-        self.refresh_quota(cx);
+        self.refresh_after_creation(summary.delivery_uncertain, cx);
         self.list_changed(cx);
         cx.notify();
     }
@@ -1004,24 +1006,31 @@ mod tests {
 
     #[test]
     fn stopped_batch_releases_failed_and_unsent_captures_but_not_consumed_ones() {
-        let rate_limited = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
-            .with_reason(ErrorReason::RateLimited);
-        let port = FakePort::with(vec![Ok(created_result()), Err(rate_limited)]);
-        let jobs = vec![
-            job_with_capture("https://a.example/1", Some("tx-1")),
-            job_with_capture("https://a.example/2", Some("tx-2")),
-            job_with_capture("https://a.example/3", Some("tx-3")),
-            job_with_capture("https://a.example/4", None),
-            job_with_capture("https://a.example/5", Some("tx-5")),
-        ];
-        let dyn_port: Arc<dyn OfflinePort> = port.clone();
-        let batch = block_on(create_all(dyn_port, jobs));
+        for reason in [ErrorReason::RateLimited, ErrorReason::CloudUnreachable] {
+            let unavailable = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(reason)
+                .confirm_dispatch_rejection();
+            let port = FakePort::with(vec![Ok(created_result()), Err(unavailable)]);
+            let jobs = vec![
+                job_with_capture("https://a.example/1", Some("tx-1")),
+                job_with_capture("https://a.example/2", Some("tx-2")),
+                job_with_capture("https://a.example/3", Some("tx-3")),
+                job_with_capture("https://a.example/4", None),
+                job_with_capture("https://a.example/5", Some("tx-5")),
+            ];
+            let dyn_port: Arc<dyn OfflinePort> = port.clone();
+            let batch = block_on(create_all(dyn_port, jobs));
 
-        assert!(batch.stopped_by.is_some());
-        assert_eq!(batch.tasks.len(), 1);
-        // 只发出了前两条；第 1 条建成（事务由 agent 消费），其余全部释放。
-        assert_eq!(port.created().len(), 2);
-        assert_eq!(port.released(), ["tx-2", "tx-3", "tx-5"]);
+            assert_eq!(
+                batch.stopped_by.and_then(|error| error.reason),
+                Some(reason)
+            );
+            assert!(!batch.summary.delivery_uncertain);
+            assert_eq!(batch.tasks.len(), 1);
+            // 只发出了前两条；第 1 条建成（事务由 agent 消费），其余全部释放。
+            assert_eq!(port.created().len(), 2);
+            assert_eq!(port.released(), ["tx-2", "tx-3", "tx-5"]);
+        }
     }
 
     #[test]

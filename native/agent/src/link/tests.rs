@@ -15,10 +15,10 @@ use fluxdown_api::server::ApiServerConfig;
 use fluxdown_api::service::{ApiError, ApiHost};
 use fluxdown_link::{LinkError, PeerAddress};
 use fluxdown_protocol::{
-    AgentSnapshot, CreateTaskRequest, DaemonConfigSnapshot, DaemonSnapshot, DownloadRequest,
-    ErrorReason, LinkAuth, LinkPairConfirmOutcome, LinkPairConfirmRequest, LinkPairHelloRequest,
-    LinkPairHelloResponse, LinkPairRevealRequest, LinkPairRevealResponse, LinkPingInfo, PathStyle,
-    QueueDto, TaskDto,
+    AgentSnapshot, ApplicationErrorCode, CreateTaskRequest, DaemonConfigSnapshot, DaemonSnapshot,
+    DownloadRequest, ErrorReason, LinkAuth, LinkPairConfirmOutcome, LinkPairConfirmRequest,
+    LinkPairHelloRequest, LinkPairHelloResponse, LinkPairRevealRequest, LinkPairRevealResponse,
+    LinkPingInfo, PathStyle, QueueDto, TaskDto,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -760,10 +760,9 @@ async fn paired_receiver_seals_a_disconnected_daemon_refusal() {
         &error,
         LinkOpError::Link(LinkError::DispatchNotDelivered)
     ));
-    assert_eq!(
-        rpc_error(&error, ErrorContext::Peer).reason,
-        Some(ErrorReason::DispatchNotDelivered),
-    );
+    let data = rpc_error(&error, ErrorContext::Peer);
+    assert_eq!(data.code, ApplicationErrorCode::Unavailable);
+    assert!(!data.is_dispatch_delivery_uncertain());
 }
 
 #[tokio::test]

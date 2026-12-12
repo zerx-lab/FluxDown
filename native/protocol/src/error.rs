@@ -108,8 +108,6 @@ pub enum ErrorReason {
     RemoteTaskGone,
     /// 保存目录在目标设备上不可用（路径风格不符 / 非绝对路径 / 无法创建）。
     SaveDirUnavailable,
-    /// A dispatch was definitively refused or never sent.
-    DispatchNotDelivered,
     /// A dispatch may have been applied, but no reliable receipt was available. Do not replay.
     DispatchDeliveryUncertain,
     /// 删除任务：文件正被其他程序占用，无法删除；任务记录已保留。
@@ -289,6 +287,9 @@ pub struct RpcErrorData {
     pub revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<ErrorReason>,
+    /// The dispatch was definitively refused or never sent; preserve the failure reason separately.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dispatch_not_delivered: bool,
     /// Redacted plugin operation details for display and copying.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_detail: Option<PluginFailureDetail>,
@@ -304,6 +305,7 @@ impl RpcErrorData {
             field: None,
             revision: None,
             reason: None,
+            dispatch_not_delivered: false,
             plugin_detail: None,
         }
     }
@@ -323,27 +325,32 @@ impl RpcErrorData {
 
     #[must_use]
     pub fn is_dispatch_delivery_uncertain(&self) -> bool {
-        self.reason == Some(ErrorReason::DispatchDeliveryUncertain)
-            || self.is_ambiguous_legacy_dispatch_failure()
-    }
-
-    /// Older hosts used these failures for both pre-send errors and invalid or lost receipts.
-    #[must_use]
-    pub fn is_ambiguous_legacy_dispatch_failure(&self) -> bool {
         use ApplicationErrorCode as Code;
+        if self.reason == Some(ErrorReason::DispatchDeliveryUncertain) {
+            return true;
+        }
+        if self.dispatch_not_delivered {
+            return false;
+        }
+        // Older hosts mapped some bare HTTP errors to normal refusals, even
+        // when the receiver could already have processed the request.
         match self.reason {
-            Some(
-                ErrorReason::DispatchNotDelivered
-                | ErrorReason::DispatchDeliveryUncertain
-                | ErrorReason::TargetDeviceOffline
-                | ErrorReason::RateLimited,
-            ) => false,
+            Some(ErrorReason::TargetDeviceOffline) => false,
             Some(ErrorReason::PeerNotPaired | ErrorReason::PeerClockSkew)
                 if self.code == Code::Unauthorized =>
             {
                 true
             }
-            Some(ErrorReason::PairingNotFluxDown) => true,
+            Some(
+                ErrorReason::PairingNotFluxDown
+                | ErrorReason::RateLimited
+                | ErrorReason::SessionExpired,
+            ) => true,
+            None | Some(ErrorReason::Unknown)
+                if matches!(self.code, Code::InvalidArgument | Code::NotFound) =>
+            {
+                true
+            }
             _ => matches!(
                 self.code,
                 Code::Unavailable | Code::Timeout | Code::Cancelled | Code::Internal
@@ -351,14 +358,13 @@ impl RpcErrorData {
         }
     }
 
-    /// Disambiguate a proven rejection without hiding validation diagnostics.
+    /// Mark a proven rejection without discarding the original cause.
     #[must_use]
-    pub fn confirm_dispatch_rejection(self) -> Self {
-        if self.is_ambiguous_legacy_dispatch_failure() {
-            self.with_reason(ErrorReason::DispatchNotDelivered)
-        } else {
-            self
+    pub fn confirm_dispatch_rejection(mut self) -> Self {
+        if self.reason != Some(ErrorReason::DispatchDeliveryUncertain) {
+            self.dispatch_not_delivered = true;
         }
+        self
     }
 }
 
@@ -444,8 +450,15 @@ mod tests {
             ),
             (Code::Conflict, Some(Reason::PeerOffline), false),
             (Code::Unavailable, Some(Reason::TargetDeviceOffline), false),
-            (Code::Unavailable, Some(Reason::RateLimited), false),
-            (Code::Unavailable, Some(Reason::DispatchNotDelivered), false),
+            (Code::Unavailable, Some(Reason::RateLimited), true),
+            (Code::Unauthorized, Some(Reason::SessionExpired), true),
+            (Code::NotFound, None, true),
+            (Code::InvalidArgument, None, true),
+            (
+                Code::InvalidArgument,
+                Some(Reason::SaveDirUnavailable),
+                false,
+            ),
             (
                 Code::Unavailable,
                 Some(Reason::DispatchDeliveryUncertain),
@@ -456,6 +469,24 @@ mod tests {
             data.reason = reason;
             assert_eq!(data.is_dispatch_delivery_uncertain(), uncertain, "{data:?}");
         }
+    }
+
+    #[test]
+    fn confirmed_refusal_round_trips_without_losing_the_failure_reason() {
+        for reason in [ErrorReason::RateLimited, ErrorReason::CloudUnreachable] {
+            let refused = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(reason)
+                .confirm_dispatch_rejection();
+            let decoded: RpcErrorData =
+                serde_json::from_value(serde_json::to_value(refused).expect("encode"))
+                    .expect("decode");
+            assert_eq!(decoded.reason, Some(reason));
+            assert!(!decoded.is_dispatch_delivery_uncertain());
+        }
+
+        let uncertain = RpcErrorData::dispatch_delivery_uncertain().confirm_dispatch_rejection();
+        assert!(uncertain.is_dispatch_delivery_uncertain());
+        assert!(!uncertain.dispatch_not_delivered);
     }
 
     #[test]

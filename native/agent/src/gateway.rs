@@ -564,8 +564,8 @@ impl GatewayService {
                 self.offline()?.list(params).await.and_then(to_value)
             }
             method::AGENT_OFFLINE_CREATE => {
-                let params =
-                    parse_params::<fluxdown_protocol::OfflineCreateParams>(request.params)?;
+                let params = parse_params::<fluxdown_protocol::OfflineCreateParams>(request.params)
+                    .map_err(RpcErrorData::confirm_dispatch_rejection)?;
                 self.offline()?
                     .create(params, self.capture.as_ref())
                     .await
@@ -832,7 +832,8 @@ impl GatewayService {
             method::AGENT_REMOTE_LIST => remote_value(self.remote.refresh_snapshot().await),
             method::AGENT_REMOTE_DISPATCH => {
                 let params =
-                    parse_params::<fluxdown_protocol::RemoteDispatchParams>(request.params)?;
+                    parse_params::<fluxdown_protocol::RemoteDispatchParams>(request.params)
+                        .map_err(RpcErrorData::confirm_dispatch_rejection)?;
                 self.remote
                     .dispatch(params)
                     .await
@@ -1993,12 +1994,8 @@ fn sound_preview_error(error: crate::sound::PreviewError) -> RpcErrorData {
 
 fn invalid_field(field: &str) -> RpcErrorData {
     RpcErrorData {
-        code: ApplicationErrorCode::InvalidArgument,
-        retryable: false,
         field: Some(field.to_owned()),
-        revision: None,
-        plugin_detail: None,
-        reason: None,
+        ..RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
     }
 }
 
@@ -3188,7 +3185,7 @@ impl RequestLanes {
 fn rejected_request(request: RpcRequest) -> RpcResponse {
     let mut data = RpcErrorData::new(ApplicationErrorCode::Unavailable, true);
     if method::dispatch_task_id_pointer(&request.method).is_some() {
-        data = data.with_reason(ErrorReason::DispatchNotDelivered);
+        data = data.confirm_dispatch_rejection();
     }
     RpcResponse::failure(
         request.id,

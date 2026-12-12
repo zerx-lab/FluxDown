@@ -155,7 +155,6 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::OfflineNotReady
         | ErrorReason::OfflineDeliveryMonthlyExceeded
         | ErrorReason::OfflineDeliveryDailyExceeded
-        | ErrorReason::DispatchNotDelivered
         | ErrorReason::DispatchDeliveryUncertain
         | ErrorReason::MarketUnreachable
         | ErrorReason::MarketIndexInvalid
