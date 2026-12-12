@@ -26293,7 +26293,7 @@ mod tests {
             .rename_task("rename-db", "new.bin")
             .await
             .expect_err("DB failure must fail rename");
-        assert!(error.starts_with("db:"));
+        assert!(error.contains("name write rejected"), "{error}");
         for (name, bytes) in files {
             assert_eq!(
                 std::fs::read(dir.join(name)).expect("old file restored"),
@@ -26314,7 +26314,7 @@ mod tests {
         );
         drop(manager);
         injector.close().await;
-        drop(db);
+        db.close().await;
         if let Err(error) = std::fs::remove_dir_all(&dir)
             && error.kind() != std::io::ErrorKind::NotFound
         {
