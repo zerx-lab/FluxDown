@@ -1,7 +1,7 @@
 // 「重命名 / 更换链接 / 修改线程数」的可用性判定与线程数输入解析（镜像 GPUI `TaskMenuFacts::can_rename` /
 // `can_change_url` / `can_change_segments` 与 `pages/task_edit.rs::parse_task_segments`，改一处须同步另一处）。
 
-import type { SetTaskBtLimitsParams } from '../../../lib/rpc'
+import type { SetTaskBtLimitsParams, TaskEditSnapshot } from '../../../lib/rpc'
 import { MAX_TASK_SEGMENTS } from '../../../lib/threadsRisk'
 import type { DownloadTaskView } from './task'
 
@@ -20,6 +20,36 @@ export function isBtUrl(url: string): boolean {
 /** 引擎 `change_task_url` 接受的源：http(s) / ftp。 */
 export function isReplaceableUrl(url: string): boolean {
   return hasPrefix(url, ['http://', 'https://', 'ftp://'])
+}
+
+export interface BrowserRecoverySource {
+  url: string
+  origin: string
+  firstRequest: boolean
+}
+
+/** Only the origin is for display. The path and query can contain signed tokens. */
+export function taskRecoverySource(
+  snapshot: Pick<TaskEditSnapshot, 'taskId' | 'url' | 'browserSource'>,
+  taskId: string,
+  taskUrl: string,
+): BrowserRecoverySource | null {
+  if (snapshot.taskId !== taskId || snapshot.url !== taskUrl) return null
+  const source = snapshot.browserSource
+  for (const [url, firstRequest] of [[source?.pageUrl, false], [source?.firstUrl, true]] as const) {
+    if (typeof url !== 'string'
+      || !/^https?:\/\/[^/?#@]+(?:[/?#]|$)/i.test(url)
+      || /[\s\\\p{Cc}]/u.test(url)) continue
+    try {
+      const parsed = new URL(url)
+      if (!parsed.username && !parsed.password && parsed.hostname) {
+        return { url, origin: parsed.origin, firstRequest }
+      }
+    } catch {
+      // Ignore malformed evidence and try the first request or manual entry.
+    }
+  }
+  return null
 }
 
 const PROXY_DIRECT_SENTINEL = 'direct://'
