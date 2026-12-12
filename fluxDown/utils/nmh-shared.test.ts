@@ -11,7 +11,7 @@ interface FakePort extends NmhPortLike {
   drop(): void;
 }
 
-function harness() {
+function harness(reason?: string) {
   const ports: FakePort[] = [];
   const channel = createSharedChannel({
     connect() {
@@ -40,7 +40,7 @@ function harness() {
       ports.push(port);
       return port;
     },
-    disconnectReason: () => undefined,
+    disconnectReason: () => reason,
     record: () => {},
   });
   return { ports, channel };
@@ -89,5 +89,42 @@ describe("shared NMH channel", () => {
     ports[0].drop();
     ports[1].reply("ping");
     expect(await fresh).toMatchObject({ success: true });
+  });
+
+  test("a relay that closes while idle is reconnected only when another request needs it", async () => {
+    const { ports, channel } = harness("Native host has exited.");
+    const ping = channel.send("ping", {}, 1_000);
+    ports[0].reply("ping");
+    await ping;
+
+    ports[0].drop();
+    expect(ports).toHaveLength(1);
+    const after = channel.send("download", {}, 1_000);
+    expect(ports).toHaveLength(2);
+    ports[1].reply("download");
+    expect(await after).toMatchObject({ success: true });
+  });
+
+  test("a disconnect after a host reply cannot prove the host never started", async () => {
+    const { ports, channel } = harness("Failed to start native messaging host.");
+    const ping = channel.send("ping", {}, 1_000);
+    ports[0].reply("ping");
+    await ping;
+
+    const send = channel.send("download", {}, 1_000);
+    ports[0].drop();
+    expect(await send).toMatchObject({ success: false, message: "port disconnected" });
+  });
+
+  test.each([
+    ["Specified native messaging host not found.", "native_messaging_unavailable"],
+    ["Failed to start native messaging host.", "native_messaging_unavailable"],
+    ["Native host has exited.", "port disconnected"],
+    [undefined, "port disconnected"],
+  ])("distinguishes browser disconnect %s from prelaunch failures", async (reason, message) => {
+    const { ports, channel } = harness(reason);
+    const send = channel.send("download", {}, 1_000);
+    ports[0].drop();
+    expect(await send).toMatchObject({ success: false, message });
   });
 });

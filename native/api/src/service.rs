@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use tokio::sync::broadcast;
 
 use async_trait::async_trait;
+use serde_json::{Map, Value};
 
 use fluxdown_protocol::daemon::{
     BtGuardEntriesAddParams, BtGuardEntriesListDto, BtGuardEntriesListParams, BtGuardEntryDto,
@@ -73,6 +74,9 @@ pub enum ApiError {
     /// 宿主正在关闭（命令通道已断）→ 503。
     #[error("app shutting down")]
     Unavailable,
+    /// 整批请求未受理：接管确认队列容量不足 → 503（`queue_full`）。
+    #[error("capture confirmation queue is full")]
+    CaptureQueueFull,
     /// 业务状态冲突（如重命名活跃任务）→ 409。消息为稳定错误码字符串，
     /// 原样透传给客户端做 i18n 映射。
     #[error("{0}")]
@@ -88,8 +92,7 @@ pub enum ApiError {
     Internal(String),
 }
 
-/// API 宿主能力契约。所有方法与 `/api/v1` 端点一一对应，
-/// 外加 [`submit_external`](ApiHost::submit_external)（接管/aria2 兼容入口）。
+/// API 宿主能力契约：管理下载、提交外部下载并查询接管结果。
 #[async_trait]
 pub trait ApiHost: Send + Sync {
     /// 列出全部任务。
@@ -162,11 +165,15 @@ pub trait ApiHost: Send + Sync {
     /// 列出全部命名队列。
     async fn list_queues(&self) -> Result<Vec<QueueDto>, ApiError>;
 
-    /// 提交一个外部下载请求（浏览器脚本接管 / aria2 兼容层）。
-    ///
-    /// 语义与浏览器扩展 NMH 一致：进入宿主的「外部下载」流程
-    /// （桌面端会弹出快速下载确认框），**不**直接创建任务。
-    async fn submit_external(&self, req: DownloadRequest) -> Result<(), ApiError>;
+    /// 将一批外部下载请求交给与 NMH 相同的接管流程，返回受理数据。
+    async fn submit_external(&self, requests: Vec<DownloadRequest>) -> Result<Value, ApiError>;
+
+    /// 按事务 ID 查询接管状态，未知 ID 对应 `unknown`。
+    async fn capture_statuses(&self, _ids: &[String]) -> Result<Map<String, Value>, ApiError> {
+        Err(ApiError::Internal(
+            "capture status not supported by this host".to_owned(),
+        ))
+    }
 
     /// 读取全局配置表快照（config key → value，FluxDown 原生键名）。
     ///

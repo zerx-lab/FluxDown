@@ -47,6 +47,7 @@ struct MockHostInner {
     tasks: Vec<TaskDto>,
     queues: Vec<QueueDto>,
     submitted: Vec<DownloadRequest>,
+    submit_error: Option<ApiError>,
     created: Vec<CreateTaskRequest>,
     next_task_id: String,
     deleted: Vec<(String, bool)>,
@@ -416,9 +417,34 @@ impl ApiHost for MockHost {
         })
     }
 
-    async fn submit_external(&self, req: DownloadRequest) -> Result<(), ApiError> {
-        self.inner.lock().unwrap().submitted.push(req);
-        Ok(())
+    async fn submit_external(&self, requests: Vec<DownloadRequest>) -> Result<Value, ApiError> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(error) = inner.submit_error.take() {
+            return Err(error);
+        }
+        let first = inner.submitted.len() + 1;
+        inner.submitted.extend(requests);
+        let ids: Vec<_> = (first..=inner.submitted.len())
+            .map(|n| format!("capture-{n}"))
+            .collect();
+        Ok(json!({ "transactionIds": ids }))
+    }
+
+    async fn capture_statuses(
+        &self,
+        ids: &[String],
+    ) -> Result<serde_json::Map<String, Value>, ApiError> {
+        let count = self.inner.lock().unwrap().submitted.len();
+        Ok(ids
+            .iter()
+            .map(|id| {
+                let known = id
+                    .strip_prefix("capture-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| (1..=count).contains(&n));
+                (id.clone(), json!(if known { "pending" } else { "unknown" }))
+            })
+            .collect())
     }
 
     async fn get_config(&self) -> Result<HashMap<String, String>, ApiError> {
@@ -772,6 +798,7 @@ async fn download_without_client_header_returns_403() {
         ))
         .await;
     assert_eq!(resp.status, 403);
+    assert_eq!(resp.json()["code"], "capture_rejected");
     assert!(server.host.submitted().is_empty());
 }
 
@@ -796,6 +823,7 @@ async fn download_with_client_header_submits_without_token() {
         ))
         .await;
     assert_eq!(resp.status, 200);
+    assert_eq!(resp.json()["data"]["transactionIds"], json!(["capture-1"]));
     let submitted = server.host.submitted();
     assert_eq!(submitted.len(), 1);
     assert_eq!(submitted[0].url, "https://example.com/f.zip");
@@ -819,6 +847,67 @@ async fn download_wrong_token_returns_401() {
         ))
         .await;
     assert_eq!(resp.status, 401);
+    assert_eq!(resp.json()["code"], "capture_rejected");
+    assert!(server.host.submitted().is_empty());
+}
+
+#[tokio::test]
+async fn only_pre_admission_errors_authorize_replay() {
+    let server = TestServer::start(MockHost::new(), |_| {}).await;
+    for (path, body) in [
+        (routes::DOWNLOAD, r#"{"url":" "}"#),
+        (routes::DOWNLOAD_BATCH, r#"{"items":[]}"#),
+    ] {
+        let headers = &[("X-FluxDown-Client", "extension")];
+        let invalid = server.send(&request("POST", path, headers, body)).await;
+        assert_eq!(invalid.status, 400);
+        assert_eq!(invalid.json()["code"], "capture_rejected");
+    }
+    assert!(server.host.submitted().is_empty());
+    server.host.inner.lock().unwrap().submit_error =
+        Some(ApiError::BadRequest("host error".into()));
+    let resp = server
+        .send(&request(
+            "POST",
+            routes::DOWNLOAD_BATCH,
+            &[("X-FluxDown-Client", "extension")],
+            r#"{"items":[{"url":"https://example.com/file"}]}"#,
+        ))
+        .await;
+    assert_eq!(resp.status, 400);
+    assert!(resp.json().get("code").is_none());
+}
+
+#[tokio::test]
+async fn takeover_503_only_marks_explicit_admission_refusals() {
+    let server = TestServer::start(MockHost::new(), |_| {}).await;
+    for (path, body) in [
+        (
+            routes::DOWNLOAD,
+            json!({"url": "https://example.com/file.zip"}),
+        ),
+        (
+            routes::DOWNLOAD_BATCH,
+            json!({"items": [{"url": "https://example.com/file.zip"}]}),
+        ),
+    ] {
+        for (error, expected_code) in [
+            (ApiError::CaptureQueueFull, json!("queue_full")),
+            (ApiError::Unavailable, Value::Null),
+        ] {
+            server.host.inner.lock().unwrap().submit_error = Some(error);
+            let resp = server
+                .send(&request(
+                    "POST",
+                    path,
+                    &[("X-FluxDown-Client", "extension")],
+                    &body.to_string(),
+                ))
+                .await;
+            assert_eq!(resp.status, 503);
+            assert_eq!(resp.json()["code"], expected_code);
+        }
+    }
     assert!(server.host.submitted().is_empty());
 }
 
@@ -843,6 +932,111 @@ async fn download_batch_joins_urls_and_submits() {
     assert_eq!(submitted.len(), 1);
     assert_eq!(submitted[0].url, "https://a/1.zip\nhttps://b/2.zip");
     assert_eq!(submitted[0].referrer, "https://p/");
+}
+
+#[tokio::test]
+async fn download_batch_preserves_each_items_context_and_admission_order() {
+    let server = TestServer::start(MockHost::new(), |_| {}).await;
+    let items = json!([
+        {
+            "url": "https://a/1.zip",
+            "filename": "one.zip",
+            "saveDir": "/first",
+            "referrer": "https://a/",
+            "cookies": "one=first",
+            "headers": { "Authorization": "test-header" },
+            "method": "POST",
+            "body": { "kind": "urlencoded", "raw": "report=one" },
+            "mimeType": "application/zip",
+            "fileSize": 42,
+        },
+        {
+            "url": "https://b/video",
+            "filename": "video.mp4",
+            "saveDir": "/second",
+            "referrer": "https://b/",
+            "cookies": "two=second",
+            "headers": { "User-Agent": "test-browser" },
+            "audioUrl": "https://b/audio",
+        },
+    ]);
+    let mut payload = items.clone();
+    payload[0]["url"] = json!(" \r\nhttps://a/1.zip\t\n ");
+    let resp = server
+        .send(&request(
+            "POST",
+            routes::DOWNLOAD_BATCH,
+            &[("X-FluxDown-Client", "extension")],
+            &json!({ "items": payload }).to_string(),
+        ))
+        .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(
+        resp.json()["data"]["transactionIds"],
+        json!(["capture-1", "capture-2"])
+    );
+    let submitted = server.host.submitted();
+    assert_eq!(submitted.len(), 2);
+    for (submitted, expected) in submitted.iter().zip(items.as_array().unwrap()) {
+        let submitted = serde_json::to_value(submitted).unwrap();
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(&submitted[key.as_str()], value, "field {key}");
+        }
+    }
+    assert!(submitted[1].body.is_none());
+    assert!(submitted[1].method.is_none());
+}
+
+#[tokio::test]
+async fn capture_status_uses_takeover_auth_and_reports_unknown_ids() {
+    let server = TestServer::start(MockHost::new(), |c| c.token.set("status-key")).await;
+    let auth = [
+        ("X-FluxDown-Client", "extension"),
+        ("X-FluxDown-Token", "status-key"),
+    ];
+    let admission = server
+        .send(&request(
+            "POST",
+            routes::DOWNLOAD,
+            &auth,
+            r#"{"url":"https://a/file"}"#,
+        ))
+        .await;
+    let id = admission.json()["data"]["transactionIds"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let body = json!({ "transactionIds": [id, "missing"] }).to_string();
+
+    for (headers, expected) in [
+        (&auth[1..], 403),
+        (&auth[..1], 401),
+        (
+            &[auth[0], auth[1], ("Origin", "https://unrelated.invalid")][..],
+            403,
+        ),
+    ] {
+        let denied = server
+            .send(&request("POST", routes::DOWNLOAD_STATUS, headers, &body))
+            .await;
+        assert_eq!(denied.status, expected);
+    }
+    let status = server
+        .send(&request("POST", routes::DOWNLOAD_STATUS, &auth, &body))
+        .await;
+    assert_eq!(status.status, 200);
+    assert_eq!(
+        status.json()["data"]["statuses"],
+        json!({ (id): "pending", "missing": "unknown" })
+    );
+
+    for count in [0, 257] {
+        let body = json!({ "transactionIds": vec!["missing"; count] }).to_string();
+        let invalid = server
+            .send(&request("POST", routes::DOWNLOAD_STATUS, &auth, &body))
+            .await;
+        assert_eq!(invalid.status, 400);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2167,6 +2361,7 @@ async fn takeover_disabled_returns_404_but_ping_still_ok() {
         ))
         .await;
     assert_eq!(download_resp.status, 404);
+    assert_eq!(download_resp.json()["code"], "capture_rejected");
     let ping_resp = server.send(&request("GET", routes::PING, &[], "")).await;
     assert_eq!(ping_resp.status, 200);
 }
@@ -2445,6 +2640,16 @@ async fn require_token_rejects_takeover_and_jsonrpc_until_a_token_exists() {
         .await;
     assert_eq!(takeover.status, 403);
     assert_eq!(takeover.json()["message"], server::SETUP_REQUIRED_MESSAGE);
+    let status = server
+        .send(&request(
+            "POST",
+            routes::DOWNLOAD_STATUS,
+            &[("X-FluxDown-Client", "extension")],
+            r#"{"transactionIds":["capture-1"]}"#,
+        ))
+        .await;
+    assert_eq!(status.status, 403);
+    assert_eq!(status.json()["message"], server::SETUP_REQUIRED_MESSAGE);
     assert!(
         server.ws_connect_err().await.is_err(),
         "WS upgrade must be refused before the access key is set"

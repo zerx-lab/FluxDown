@@ -80,6 +80,7 @@ jobs:
             extension:
               - 'fluxDown/**'
               - 'scripts/sniff-rules/**'
+              - 'userscript/**'
               - 'native/engine/src/naming/fixtures/**'
               - '.github/workflows/ci.yml'
             android:
@@ -257,7 +258,7 @@ jobs:
           - name: core
             packages: "-p fluxdown_api -p fluxdown_protocol -p fluxdown_daemon -p fluxdown_engine_protocol -p fluxdown_link -p fluxdown_logfile -p fluxdown_cli -p fluxdown_offline_worker"
           - name: agent
-            packages: "-p fluxdown_agent"
+            packages: "-p fluxdown_agent -p fluxdown_nmh"
           - name: mobile
             packages: "-p fluxdown_mobile"
           - name: gpui
@@ -367,6 +368,9 @@ jobs:
       - name: Sniff rules checker tests
         working-directory: .
         run: bun test scripts/sniff-rules
+      - name: Userscript admission tests
+        working-directory: .
+        run: bun test userscript
 
   # 原生 Android：Kotlin 单测（含经 UniFFI 生成绑定的本机主机端到端冒烟）+ 组装 APK + lint。
   # :bridge 经 cargo-ndk 交叉编译 fluxdown_mobile；门禁只编 arm64-v8a 以控制时长。

@@ -165,6 +165,8 @@ const zhTW = {
   "notify.sentToFluxDown": "{name} 已傳送到 FluxDown",
   "notify.batchSentDetail": "{count} 個任務已傳送到 FluxDown",
   "notify.sendFailed": "傳送失敗",
+  "notify.deliveryUncertain": "下載派送未確認",
+  "notify.deliveryUncertainDetail": "重試前請先檢查所選裝置上的 FluxDown。瀏覽器未重新下載。",
   "notify.connectionFailed": "無法連線至 FluxDown 應用程式：{message}",
   "notify.androidUnsupported": "此下載無法交給 FluxDown Android 應用程式（影音分軌、表單提交與 FTP 連結需要桌面或遠端通道）",
   "notify.androidHandoffFailed": "瀏覽器拒絕啟動 FluxDown Android 應用程式",

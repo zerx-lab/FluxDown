@@ -12,7 +12,7 @@
 | 路由组 | 端点 | 开关（config 键） | 鉴权 |
 |---|---|---|---|
 | 探活 | `GET /ping` | 总开关 | 无 |
-| 脚本接管 | `POST /download`、`/download/batch` | `local_server_takeover_enabled`（默认开） | `X-FluxDown-Client` 头 + 可选 token |
+| 脚本接管 | `POST /download`、`/download/batch`、`/download/status` | `local_server_takeover_enabled`（默认开） | `X-FluxDown-Client` 头 + 可选 token |
 | aria2 兼容 | `POST /jsonrpc`（36 方法）+ `GET /jsonrpc`（WS 升级，`jsonrpc_ws.rs`：RPC + `onDownloadXxx` 通知推送） | `local_server_jsonrpc_enabled`（默认开） | 可选 token（`X-FluxDown-Token` 或 `params[0]="token:xxx"`） |
 | 管理 API | `/api/v1/*`（info、tasks CRUD+pause/continue[all]、queues、resolve/preview、groups CRUD+pause/continue、plugins list/install/install-dev/enabled/settings/**auth**（begin/poll/cancel/logout/status）/uninstall + ignore-plugin-retry、**site-auth** list/save/get/delete（`GET /site-auth/{site}` 回传明文密码，仅定向查询用于编辑表单回填）、market list/install、**rss** CRUD+refresh+items+items/action+validate） | `local_server_api_enabled`（桌面默认**关**；server 强制开） | **强制** token（Bearer 或 `X-FluxDown-Token`） |
 | MCP | `POST /mcp`（Streamable HTTP 无状态子集，协议 2025-06-18；12 工具：download_add/list/get/pause/resume/pause_all/resume_all/remove + queue_list + rss_list/rss_add/rss_remove） | `local_server_mcp_enabled`（桌面默认关；server 默认开） | 同管理 API token |
