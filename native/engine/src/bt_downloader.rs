@@ -9648,6 +9648,7 @@ mod tests {
                     "an internal delete keeps the registered picking"
                 );
             });
+            shared_bt.shutdown();
             drop(shared_bt);
             std::fs::remove_dir_all(root).expect("remove piece picking fixture");
         }
