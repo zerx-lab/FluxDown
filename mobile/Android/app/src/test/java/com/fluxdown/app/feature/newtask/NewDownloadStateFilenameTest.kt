@@ -1,8 +1,11 @@
 package com.fluxdown.app.feature.newtask
 
 import com.fluxdown.core.capture.ExternalDownload
+import com.fluxdown.core.host.groupImportBatches
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NewDownloadStateFilenameTest {
@@ -37,13 +40,21 @@ class NewDownloadStateFilenameTest {
         form.rename = " manual.zip "
         form.addExternal(ExternalDownload(url, fileName = "capture.zip"))
         assertEquals(" manual.zip ", form.displayedFileName)
-        assertEquals("manual.zip", form.buildRequests(false, "", "").single().fileName)
-        assertEquals("manual.zip", form.dispatchItems().single().fileName)
+        val renamed = form.buildRequests(false, "", "").single()
+        assertEquals("manual.zip", renamed.fileName)
+        assertFalse(renamed.nameIsHint)
+        val renamedDispatch = form.dispatchItems().single()
+        assertEquals("manual.zip", renamedDispatch.fileName)
+        assertFalse(renamedDispatch.nameIsHint)
 
         form.rename = ""
         assertEquals("capture.zip", form.displayedFileName)
-        assertEquals("capture.zip", form.buildRequests(false, "", "").single().fileName)
-        assertEquals("capture.zip", form.dispatchItems().single().fileName)
+        val untouched = form.buildRequests(false, "", "").single()
+        assertEquals("capture.zip", untouched.fileName)
+        assertTrue(untouched.nameIsHint)
+        val untouchedDispatch = form.dispatchItems().single()
+        assertEquals("capture.zip", untouchedDispatch.fileName)
+        assertTrue(untouchedDispatch.nameIsHint)
     }
 
     @Test fun batchPreservesPerEntryNamesEvenAfterEditingSingleton() {
@@ -56,5 +67,20 @@ class NewDownloadStateFilenameTest {
         val expected = listOf("one-custom.zip", "two-custom.zip")
         assertEquals(expected, form.buildRequests(false, "", "").map { it.fileName })
         assertEquals(expected, form.dispatchItems().map { it.fileName })
+    }
+
+    @Test fun mixedCaptureBatchKeepsOnlyUntouchedNameProvisional() {
+        val hintedUrl = "https://example.com/one"
+        val explicitUrl = "https://example.com/two"
+        val form = form("")
+        form.addExternal(ExternalDownload(hintedUrl, fileName = "browser-one.zip"))
+        form.addExternal(ExternalDownload(explicitUrl, fileName = "browser-two.zip"))
+        form.urlText += "\n  out=chosen.zip"
+
+        val batch = groupImportBatches(form.buildRequests(false, "", "")).single()
+        assertEquals(listOf(hintedUrl, explicitUrl), batch.items.map { it.url })
+        val expected = listOf("browser-one.zip" to true, "chosen.zip" to false)
+        assertEquals(expected, batch.items.map { it.fileName to it.nameIsHint })
+        assertEquals(expected, form.dispatchItems().map { it.fileName to it.nameIsHint })
     }
 }

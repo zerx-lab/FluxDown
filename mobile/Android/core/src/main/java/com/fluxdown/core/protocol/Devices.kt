@@ -253,9 +253,10 @@ data class RemoteDispatchParams(
     val fileName: String? = null,
     /** 目标设备上的保存目录；null = 目标设备默认下载目录。必须符合目标设备路径风格。 */
     val saveDir: String? = null,
+    val nameIsHint: Boolean = false,
 ) {
     fun toJson(): JsonValue =
-        jsonObjectOmitNulls("toDevice" to toDevice, "url" to url, "fileName" to fileName, "saveDir" to saveDir)
+        jsonObjectOmitNulls("toDevice" to toDevice, "url" to url, "fileName" to fileName, "saveDir" to saveDir, "nameIsHint" to true.takeIf { nameIsHint })
 }
 
 /** `agent.link.dispatch` 参数：把下载直接下发到已配对的局域网设备。 */
@@ -265,7 +266,8 @@ data class LinkDispatchParams(
     val fileName: String? = null,
     /** 目标设备上的保存目录；null = 目标设备默认下载目录。 */
     val saveDir: String? = null,
+    val nameIsHint: Boolean = false,
 ) {
     fun toJson(): JsonValue =
-        jsonObjectOmitNulls("fingerprint" to fingerprint, "url" to url, "fileName" to fileName, "saveDir" to saveDir)
+        jsonObjectOmitNulls("fingerprint" to fingerprint, "url" to url, "fileName" to fileName, "saveDir" to saveDir, "nameIsHint" to true.takeIf { nameIsHint })
 }

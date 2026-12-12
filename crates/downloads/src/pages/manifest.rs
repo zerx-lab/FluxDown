@@ -33,7 +33,7 @@ use crate::{
 };
 
 type ManifestSubmit = Rc<dyn Fn(CreateGroupRequest, &mut Window, &mut App)>;
-type ManifestBack = Rc<dyn Fn(&mut Window, &mut App)>;
+type ManifestBack = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 /// Owns only the picker; returning and submitting leave window lifetime to its host.
 pub(crate) struct ManifestView {
@@ -52,6 +52,7 @@ pub(crate) struct ManifestView {
     search: Entity<InputState>,
     picking: bool,
     submitting: bool,
+    submission_unconfirmed: bool,
     /// 当前（或最近一次）提交走「稍后下载」：在途时只让被点击的那一侧按钮转圈。
     submitting_paused: bool,
     on_submit: ManifestSubmit,
@@ -118,6 +119,7 @@ impl ManifestView {
             search,
             picking: false,
             submitting: false,
+            submission_unconfirmed: false,
             submitting_paused: false,
             on_submit,
             on_back,
@@ -128,6 +130,17 @@ impl ManifestView {
     pub(crate) fn set_submitting(&mut self, submitting: bool, cx: &mut Context<Self>) {
         self.submitting = submitting;
         cx.notify();
+    }
+
+    pub(crate) fn mark_submission_unconfirmed(&mut self, cx: &mut Context<Self>) {
+        self.submission_unconfirmed = true;
+        self.set_submitting(false, cx);
+    }
+
+    pub(crate) fn leave(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.submitting {
+            (self.on_back)(self.submission_unconfirmed, window, cx);
+        }
     }
 
     fn t(&self, key: &str, cx: &App) -> SharedString {
@@ -160,14 +173,14 @@ impl ManifestView {
         }
         summary.into()
     }
-    fn submit(
+    pub(super) fn submit(
         &mut self,
         paused: bool,
         queue: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.submitting || self.picking {
+        if self.submitting || self.submission_unconfirmed || self.picking {
             return;
         }
         let default_queue = if paused && !self.base.start_paused {

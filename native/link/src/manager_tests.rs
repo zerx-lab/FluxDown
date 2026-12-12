@@ -798,7 +798,13 @@ async fn dispatch_dials_the_hint_first_skips_a_squatter_and_promotes_after_a_ver
         .insert(fp.clone(), peer.candidate());
 
     let task_id = mgr
-        .dispatch(&fp, "https://example.com/f.bin", Some("/dl"), Some("f.bin"))
+        .dispatch(
+            &fp,
+            "https://example.com/f.bin",
+            Some("/dl"),
+            Some("f.bin"),
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(task_id, "t1");
@@ -815,6 +821,43 @@ async fn dispatch_dials_the_hint_first_skips_a_squatter_and_promotes_after_a_ver
         vec![peer.candidate(), squatter.candidate()]
     );
     assert!(!mgr.hinted.lock().unwrap().contains_key(&fp));
+}
+
+#[tokio::test]
+async fn dispatch_to_legacy_v2_peer_does_not_pin_browser_filename() {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyTask {
+        #[serde(default)]
+        file_name: String,
+    }
+
+    let secret = vec![7u8; 32];
+    let peer = FakePeer::start(peer_fp(), Some(2), honest_task_handler(secret.clone())).await;
+    let (mgr, fp, _rx) = mgr_with_events(
+        secret.clone(),
+        Arc::new(MemoryLinkStorage::default()),
+        vec![peer.candidate()],
+    )
+    .await;
+
+    for (is_hint, expected) in [(true, ""), (false, "browser.zip")] {
+        let task_id = mgr
+            .dispatch(
+                &fp,
+                "https://example.com/download",
+                None,
+                Some("browser.zip"),
+                is_hint,
+            )
+            .await
+            .unwrap();
+        assert_eq!(task_id, "t1");
+        let posts = peer.posts();
+        let plaintext = open_request(&secret, posts.last().unwrap(), &peer_fp()).unwrap();
+        let task: LegacyTask = serde_json::from_slice(&plaintext).unwrap();
+        assert_eq!(task.file_name, expected);
+    }
 }
 
 #[tokio::test]
@@ -860,7 +903,7 @@ async fn a_reply_that_cannot_be_opened_is_an_auth_failure_and_never_promotes_the
             .unwrap()
             .insert(fp.clone(), peer.candidate());
         let error = mgr
-            .dispatch(&fp, "https://example.com/f.bin", None, None)
+            .dispatch(&fp, "https://example.com/f.bin", None, None, false)
             .await
             .unwrap_err();
         assert!(
@@ -891,7 +934,8 @@ async fn peers_with_an_older_data_plane_are_refused_before_any_request() {
         )
         .await;
         assert!(matches!(
-            mgr.dispatch(&fp, "https://example.com/f", None, None).await,
+            mgr.dispatch(&fp, "https://example.com/f", None, None, false)
+                .await,
             Err(LinkError::PeerOutdated)
         ));
         assert!(matches!(
@@ -1213,7 +1257,8 @@ async fn unpair_marks_the_peer_revoked_and_blocks_both_directions_until_repaired
 
     // 本机下发 / 交换信息 / 探活：直接 NotPaired（不发请求）或离线。
     assert!(matches!(
-        mgr.dispatch(&fp, "https://example.com/f", None, None).await,
+        mgr.dispatch(&fp, "https://example.com/f", None, None, false)
+            .await,
         Err(LinkError::NotPaired)
     ));
     assert!(matches!(

@@ -26,7 +26,8 @@ use crate::aria2;
 use crate::routes;
 use crate::server::{self, ApiRuntimeSwitches, ApiServerConfig};
 use crate::service::{
-    ApiError, ApiHost, LiveSpeed, TaskEvent, TaskEventKind, UNKNOWN_ENDPOINT_MESSAGE,
+    ApiError, ApiHost, CaptureReceipt, LiveSpeed, TaskEvent, TaskEventKind,
+    UNKNOWN_ENDPOINT_MESSAGE,
 };
 use fluxdown_protocol::daemon::{
     BtGuardEntriesAddParams, BtGuardEntriesListDto, BtGuardEntriesListParams, BtGuardEntryDto,
@@ -894,6 +895,40 @@ async fn takeover_503_only_marks_explicit_admission_refusals() {
 }
 
 #[tokio::test]
+async fn silent_batch_failure_returns_partial_receipt_without_authorizing_replay() {
+    let server = TestServer::start(MockHost::new(), |_| {}).await;
+    server.host.inner.lock().unwrap().submit_error = Some(ApiError::CaptureFailed {
+        message: "a creation reply was lost".to_owned(),
+        receipt: CaptureReceipt {
+            task_ids: vec!["created".to_owned()],
+            accepted: 1,
+            created_count: 1,
+            unknown: 1,
+            unattempted: 1,
+            outcome_unknown: true,
+            unsafe_to_replay: true,
+            ..Default::default()
+        },
+    });
+    let resp = server
+        .send(&request(
+            "POST",
+            routes::DOWNLOAD_BATCH,
+            &[("X-FluxDown-Client", "extension")],
+            r#"{"items":[{"url":"https://a/first"},{"url":"https://a/second"},{"url":"https://a/third"}]}"#,
+        ))
+        .await;
+    assert_eq!(resp.status, 503);
+    let reply = resp.json();
+    assert!(reply.get("code").is_none());
+    assert_eq!(reply["success"], false);
+    assert_eq!(reply["data"]["taskIds"], json!(["created"]));
+    assert_eq!(reply["data"]["unknown"], 1);
+    assert_eq!(reply["data"]["unattempted"], 1);
+    assert_eq!(reply["data"]["unsafeToReplay"], true);
+}
+
+#[tokio::test]
 async fn download_batch_joins_urls_and_submits() {
     let server = TestServer::start(MockHost::new(), |_| {}).await;
     let body = json!({
@@ -923,6 +958,8 @@ async fn download_batch_preserves_each_items_context_and_admission_order() {
         {
             "url": "https://a/1.zip",
             "filename": "one.zip",
+            "nameHints": { "pageTitle": "First report" },
+            "browserSource": { "pageUrl": "https://a/read", "firstUrl": "https://a/start" },
             "saveDir": "/first",
             "referrer": "https://a/",
             "cookies": "one=first",

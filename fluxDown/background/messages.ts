@@ -9,6 +9,7 @@
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { hostOf } from "@/rules/url";
+import { MAX_DOWNLOAD_HINT_URL_LENGTH } from "@/utils/download-name-hints";
 import { installConnectionDiagnostics } from "@/utils/connection-diagnostics-background";
 import { ERROR_LOG_TYPES, handleErrorLogMessage } from "@/utils/error-log-background";
 import { checkRemoteAvailable, effectiveRemoteMode, warmupNativeHost } from "@/utils/download-dispatch";
@@ -26,6 +27,7 @@ import { buildMediaCandidates } from "@/utils/media-candidates";
 import { buildResourceDebugLog } from "@/utils/resource-debug-log";
 import { loadManualServers, MANUAL_SERVERS_KEY } from "@/utils/manual-servers";
 import { profileFor } from "@/utils/site-profiles";
+import type { SiteProfile } from "@/utils/site-profiles";
 import { armBypassClick, hasActiveBypass, isAppKnownDown, markAppUp, setBypassKeyHeld } from "./breaker";
 import {
   downloadCandidate,
@@ -39,6 +41,9 @@ import { CANCELLED_SELECTION } from "./manual-batches";
 import { createManualServerWriter } from "./manual-server-writes";
 import { chooseManualTarget } from "./manual-target";
 import { showBrowserDownload } from "./browser-downloads";
+import { browserDownloadSource } from "./browser-download-source";
+import { setRecent } from "./download-join-cache";
+import { downloadNameHints } from "./download-name-hints";
 import { getCapabilities, listSniffShares, shareSniffRule, withdrawSniffShare } from "./host";
 import { isInterceptActive, markPreempted } from "./intercept";
 import { rememberServiceWorkerScope } from "./sw-scopes";
@@ -66,7 +71,7 @@ import { compileWithDraft, engineSettled } from "./rules-store";
 import { getRuleHits } from "./rule-hits";
 import { isListed, toListItem } from "./rule-view";
 import { BUILTIN_RULE_PREVIEW } from "@/utils/rule-preview";
-import { getCachedProfiles, getCachedSettings } from "./settings-cache";
+import { getCachedProfiles, getCachedSettings, peekCachedProfiles, peekCachedSettings } from "./settings-cache";
 import {
   addManifest,
   clearResourcesOnly,
@@ -105,10 +110,17 @@ type Handler<A extends MessageAction> = (
 const DOM_HITS_PER_RULE = 200;
 const COLLECT_LINKS_TIMEOUT_MS = 3_000;
 const MAX_LINKS = 5000;
+const MAX_PENDING_DOWNLOAD_CLICKS = 64;
+const downloadClickConfirmations = new Map<number, { id: string; pageUrl: string; confirmed: boolean }>();
 
 function senderTabId(sender: Sender): number | undefined {
   const id = sender.tab?.id;
   return id !== undefined && id >= 0 ? id : undefined;
+}
+
+function downloadHintSiteExcluded(profiles: Record<string, SiteProfile>, pageUrl: string, href: string): boolean {
+  return profileFor(profiles, hostOf(pageUrl)).profile.intercept === "never" ||
+    profileFor(profiles, hostOf(href)).profile.intercept === "never";
 }
 
 /** 消息来自本扩展自己的页面（选项页 / popup / 侧边栏），而不是网页里的内容脚本。 */
@@ -235,6 +247,7 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
       interceptMagnet: settings.enabled && settings.interceptMagnet && profile.intercept !== "never",
       bypassKey: settings.enabled ? settings.bypassKey : "off",
       warmOnLinkPress: settings.enabled && profile.intercept !== "never",
+      captureDownloadNameHints: frameId === 0 && settings.enabled && profile.intercept !== "never",
       sniffImages: settings.sniffImages,
       sniffMaxResources: settings.sniffMaxResources,
       classify: engine.classifyRules(),
@@ -382,6 +395,60 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
     if (isLikelyDownloadClick(href, req.download === true, pageUrl, settings, profiles)) {
       warmupNativeHost(true);
     }
+    return { ok: true };
+  },
+
+  async downloadLinkClick(req, sender) {
+    const tabId = senderTabId(sender);
+    const pageUrl = sender.url;
+    if (tabId === undefined || sender.frameId !== 0 || !pageUrl || !isInterceptActive() ||
+        typeof req.clickId !== "string" || !req.clickId ||
+        typeof req.href !== "string" || req.href.length > MAX_DOWNLOAD_HINT_URL_LENGTH ||
+        hasActiveBypass(req.href) || isAppKnownDown()) {
+      return { ok: false };
+    }
+    const { href } = req;
+    const settings = peekCachedSettings();
+    const profiles = peekCachedProfiles();
+    if (settings?.enabled === false || (profiles && downloadHintSiteExcluded(profiles, pageUrl, href))) {
+      return { ok: false };
+    }
+
+    let approved: boolean | undefined;
+    const pending = settings && profiles ? undefined : () => {
+      if (approved !== undefined) return approved;
+      const currentSettings = peekCachedSettings();
+      const currentProfiles = peekCachedProfiles();
+      if (!currentSettings || !currentProfiles) return false;
+      return approved = currentSettings.enabled && !downloadHintSiteExcluded(currentProfiles, pageUrl, href) &&
+        isInterceptActive() && !hasActiveBypass(href) && !isAppKnownDown();
+    };
+    const click = { id: req.clickId, pageUrl, confirmed: false };
+    setRecent(downloadClickConfirmations, MAX_PENDING_DOWNLOAD_CLICKS, tabId, click);
+    // Match at request start even if the click is still dispatching or storage is cold.
+    // Neither name hints nor click-derived provenance can be used before both approvals.
+    const usable = () => click.confirmed && (pending?.() ?? true);
+    downloadNameHints.rememberClick(tabId, href, pageUrl, req.linkText, req.pageTitle, sender.tab?.url, usable);
+    browserDownloadSource.rememberClick(tabId, href, pageUrl, usable);
+    if (!pending) return { ok: true };
+    try {
+      await Promise.all([getCachedSettings(), getCachedProfiles()]);
+      const ok = pending();
+      approved = ok;
+      return { ok };
+    } catch (error) {
+      approved = false;
+      throw error;
+    }
+  },
+
+  async downloadLinkClickFinished(req, sender) {
+    const tabId = senderTabId(sender);
+    if (tabId === undefined || sender.frameId !== 0) return { ok: false };
+    const click = downloadClickConfirmations.get(tabId);
+    if (!click || click.id !== req.clickId || click.pageUrl !== sender.url) return { ok: false };
+    downloadClickConfirmations.delete(tabId);
+    click.confirmed = req.canceled === false;
     return { ok: true };
   },
 
@@ -729,8 +796,10 @@ export function installMessages(): void {
     if (typeof message.type === "string" && ERROR_LOG_TYPES.includes(message.type)) {
       return handleErrorLogMessage(message, sender);
     }
-    const typed = await handleTypeMessage(message, sender);
-    if (typed !== undefined) return typed;
+    if (typeof message.type === "string") {
+      const typed = await handleTypeMessage(message, sender);
+      if (typed !== undefined) return typed;
+    }
 
     if (isMessageAction(message.action)) {
       // 按 action 分发；各 handler 的 req 形状由 MessageMap 约定，发送方经 sendAction 类型化。

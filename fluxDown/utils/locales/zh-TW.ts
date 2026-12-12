@@ -165,6 +165,8 @@ const zhTW = {
   "notify.sentToFluxDown": "{name} 已傳送到 FluxDown",
   "notify.batchSentDetail": "{count} 個任務已傳送到 FluxDown",
   "notify.sendFailed": "傳送失敗",
+  "notify.batchNotSubmitted": "有 {count} 個下載未傳送。",
+  "notify.batchSubmitFailed": "批次提交失敗：{message}",
   "notify.deliveryUncertain": "下載派送未確認",
   "notify.deliveryUncertainDetail": "重試前請先檢查所選裝置上的 FluxDown。瀏覽器未重新下載。",
   "notify.connectionFailed": "無法連線至 FluxDown 應用程式：{message}",

@@ -52,6 +52,25 @@ impl LinkAuthReason {
     }
 }
 
+/// Confirmed and uncertain results of a silent external capture, including
+/// the untouched tail when the daemon stopped accepting requests.
+#[derive(Debug, Default, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureReceipt {
+    pub task_ids: Vec<String>,
+    pub accepted: usize,
+    pub created_count: usize,
+    /// Accepted by an older daemon that did not report whether it inserted a task.
+    pub creation_unknown: usize,
+    pub rejected: usize,
+    pub unknown: usize,
+    pub unattempted: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outcome_unknown: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unsafe_to_replay: bool,
+}
+
 /// API 操作错误。由 HTTP 层映射为响应状态码。
 ///
 /// # Examples
@@ -74,6 +93,12 @@ pub enum ApiError {
     /// 宿主正在关闭（命令通道已断）→ 503。
     #[error("app shutting down")]
     Unavailable,
+    /// A silent capture failed or stopped early; return its receipt with the error.
+    #[error("{message}")]
+    CaptureFailed {
+        message: String,
+        receipt: CaptureReceipt,
+    },
     /// 整批请求未受理：接管确认队列容量不足 → 503（`queue_full`）。
     #[error("capture confirmation queue is full")]
     CaptureQueueFull,
@@ -152,7 +177,7 @@ pub trait ApiHost: Send + Sync {
     /// 列出全部命名队列。
     async fn list_queues(&self) -> Result<Vec<QueueDto>, ApiError>;
 
-    /// 将一批外部下载请求交给与 NMH 相同的接管流程，返回受理数据。
+    /// 将一批外部下载请求交给与 NMH 相同的接管流程，返回确认事务 ID 或静默接管收据。
     async fn submit_external(&self, requests: Vec<DownloadRequest>) -> Result<Value, ApiError>;
 
     /// 按事务 ID 查询接管状态，未知 ID 对应 `unknown`。
@@ -623,8 +648,9 @@ pub trait ApiHost: Send + Sync {
         url: &str,
         save_dir: Option<&str>,
         file_name: Option<&str>,
+        name_is_hint: bool,
     ) -> Result<String, ApiError> {
-        let _ = (fingerprint, url, save_dir, file_name);
+        let _ = (fingerprint, url, save_dir, file_name, name_is_hint);
         Err(link_unsupported())
     }
 }

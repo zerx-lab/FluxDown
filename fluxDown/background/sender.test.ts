@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test, vi, type Mo
 import { createStorageArea } from "@/utils/storage-mock.test-util";
 import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 import type { Browser } from "wxt/browser";
+import { remoteSendDownloadRequest } from "@/utils/remote-server";
+import { BrowserDownloadSourceCapture } from "./browser-download-source";
 
 const local = createStorageArea();
 const sync = createStorageArea();
@@ -10,6 +12,8 @@ const notification = mock((_options: { message: string }) => {});
 const remoteUrl = "https://handoff.example.com";
 const remoteToken = "connection-for-routing-test";
 const nativeDownloadUrls: string[] = [];
+const nmhFrames: Record<string, unknown>[] = [];
+let nativeBatchReply: Record<string, unknown> | undefined;
 let nativeDownloadReply: Record<string, unknown> | undefined;
 let heldNativeDownload: { url: string; reply?: () => void } | undefined;
 const availableDownloads = new Map<number, Browser.downloads.DownloadItem>();
@@ -57,10 +61,12 @@ mock.module("wxt/browser", () => ({
           onMessage: { addListener: (listener: typeof onMessage) => { onMessage = listener; } },
           onDisconnect: { addListener: () => {} },
           disconnect: () => { connected = false; },
-          postMessage: ({ action, url, msg_id }: { action: string; url?: string; msg_id: number }) => {
+          postMessage: (frame: Record<string, unknown>) => {
+            nmhFrames.push(frame);
+            const { action, url, msg_id } = frame as { action: string; url?: string; msg_id: number };
             if (action === "download" && url) nativeDownloadUrls.push(url);
             // A timeout after the host received the download, and two failed ping attempts.
-            const reply = action === "download" ? nativeDownloadReply : undefined;
+            const reply = action === "download" ? nativeDownloadReply : action === "batch_download" ? nativeBatchReply : undefined;
             const receive = () => {
               if (connected) onMessage({ success: false, message: "timeout", ...reply, msg_id });
             };
@@ -95,6 +101,7 @@ mock.module("wxt/browser", () => ({
       onBeforeRedirect: { addListener: addBeforeRedirect },
       onSendHeaders: { addListener: addSendHeaders },
       onCompleted: { addListener: addCompleted },
+      onErrorOccurred: { addListener: () => {} },
       onHeadersReceived: { addListener: addHeadersReceived },
     },
     alarms: { get: async () => undefined, create: async () => {}, clear: async () => {} },
@@ -145,7 +152,7 @@ function listenForRequests() {
   addHeadersReceived.mockClear();
   addCompleted.mockClear();
   try {
-    installRequestCache();
+    installRequestCache(() => false);
   } finally {
     for (const result of intervals.mock.results) {
       if (result.type === "return") clearInterval(result.value);
@@ -228,6 +235,7 @@ beforeEach(async () => {
   restoreSettings = () => Object.assign(settings, previous);
   url = `https://oa.example.com/api/export?case=${(seq += 1)}`;
   dispatched.length = 0;
+  nmhFrames.length = 0;
   responseTime = Date.now();
   response = { success: true, channel: "local" };
   browserDownload.mockClear();
@@ -1491,4 +1499,89 @@ test("an empty exact cache record still wins, and an invalid or non-HTTP(S) hop 
     requestHeaderCache.set(unsupported, entry);
     expect(extractAuthFromCache(url, unsupported)).toEqual(empty);
   }
+});
+
+describe("sendToFluxDown optional browser naming hints", () => {
+  test("offers the captured names separately from the server filename", async () => {
+    const filename = "official-2026-12.pdf";
+    const nameHints = { linkText: "December Notice", pageTitle: "Announcements" };
+    await sendToFluxDown({ url, filename, nameHints, origin: "intercept" });
+    expect(dispatched[0]).toMatchObject({ filename, nameHints });
+  });
+
+  test("omits naming hints when there is no verified browser click", async () => {
+    await sendToFluxDown({ url, filename: "official.pdf", origin: "intercept" });
+    expect(dispatched[0]).not.toHaveProperty("nameHints");
+  });
+
+  test("does not add naming hints to manual and plugin deliveries", async () => {
+    await sendToFluxDown({ url, nameHints: { linkText: "December Notice" } });
+    expect(dispatched[0]).not.toHaveProperty("nameHints");
+  });
+});
+
+describe("browser download provenance transport", () => {
+  test("sends the same browser evidence to local NMH and remote HTTP without replaying first-hop credentials", async () => {
+    const at = Date.now();
+    const capture = new BrowserDownloadSourceCapture(() => at);
+    const firstUrl = "https://origin.example.test/export";
+    const pageUrl = "https://origin.example.test/reports/2026";
+    const referrer = "https://origin.example.test/";
+    const first = { requestId: "export", tabId: 1, url: firstUrl };
+    const final = { ...first, url };
+    capture.beginRequest({ ...first, type: "main_frame", frameId: 0, originUrl: pageUrl });
+    capture.observeRedirect(first, url);
+    capture.observeResponse(final);
+    const source = capture.takeDownload(firstUrl, url, referrer, new Date(at).toISOString());
+
+    requestRecordCache.record("first-hop", firstUrl, "POST", true, at);
+    const capturedRequest = capturedGet("final-hop", { Referer: referrer });
+    requestHeaderCache.set(firstUrl, {
+      cookies: "token=first-hop",
+      headers: { Authorization: "Bearer first-hop" },
+      ts: at,
+      navigationPreload: false,
+    });
+
+    const browserSource = { pageUrl, firstUrl };
+    const expected = { url, referrer, browserSource, cookies: "" };
+    const cfg = { remoteUrl: "https://fluxdown.example.test", remoteToken: "test-token" };
+    const fetchCall = spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ success: true }));
+    try {
+      await sendToFluxDown({ url, referrer, browserSource: source, capturedRequest, origin: "intercept" });
+      const request = dispatched[0];
+
+      nativeDownloadReply = { success: true };
+      nativeBatchReply = { success: true };
+      expect(await nativeMessaging.nmhSendDownloadRequest(request)).toMatchObject({ success: true });
+      expect(nmhFrames[0]).toMatchObject({ action: "download", ...expected });
+      expect(nmhFrames[0]).not.toHaveProperty("headers.Authorization");
+      expect(nmhFrames[0]).not.toHaveProperty("method");
+      expect(nmhFrames[0]).not.toHaveProperty("body");
+
+      expect(await remoteSendDownloadRequest(request, cfg)).toMatchObject({ success: true });
+      const [address, init] = fetchCall.mock.calls[0];
+      expect(address).toBe(`${cfg.remoteUrl}/download`);
+      const payload = JSON.parse(String(init?.body));
+      expect(payload).toMatchObject(expected);
+      expect(payload).not.toHaveProperty("method");
+      expect(payload).not.toHaveProperty("body");
+      expect(payload).not.toHaveProperty("headers.Authorization");
+
+      expect(await nativeMessaging.nmhSendBatchDownloadRequest([request, { url: firstUrl }])).toMatchObject({ success: true });
+      expect(nmhFrames[1]).toMatchObject({ action: "batch_download", items: [{ url, browserSource }, { url: firstUrl }] });
+      expect((nmhFrames[1].items as object[])[1]).not.toHaveProperty("browserSource");
+    } finally {
+      fetchCall.mockRestore();
+      nativeDownloadReply = nativeBatchReply = undefined;
+      requestHeaderCache.delete(firstUrl);
+    }
+  });
+
+  test("omits provenance when capture did not verify a source and for non-capture sends", async () => {
+    await sendToFluxDown({ url, referrer: "https://another.test/", origin: "intercept" });
+    await sendToFluxDown({ url, browserSource: { pageUrl: "https://another.test/" } });
+    expect(dispatched[0]).not.toHaveProperty("browserSource");
+    expect(dispatched[1]).not.toHaveProperty("browserSource");
+  });
 });

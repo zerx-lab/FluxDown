@@ -987,6 +987,8 @@ pub struct NewTaskRow<'a> {
     pub file_name: &'a str,
     /// 文件名来源（见 `name_inferred` 迁移注释）。
     pub name_inferred: bool,
+    pub name_explicit: bool,
+    pub browser_source: Option<&'a crate::task_edit::BrowserSource>,
     pub save_dir: &'a str,
     pub segments: i32,
     /// 初始状态：0 pending / 2 paused / 4 error（创建即失败）。
@@ -1086,8 +1088,8 @@ pub struct GroupSiblingSpec {
 
 /// [`Db::fission_into_group`] 的裂变请求：组行字段 + 母任务改写字段 + 兄弟
 /// 任务列表。母任务的队列/代理/TLS 策略/分段数/resolver 插件绑定/请求上下文
-/// （cookies/referrer/extra_headers）由 `fission_into_group` 内部从 DB 读回
-/// 并复制给每个兄弟任务，无需在此重复携带。
+/// （cookies/referrer/extra_headers）和浏览器来源由 `fission_into_group`
+/// 内部从 DB 读回并复制给每个兄弟任务，无需在此重复携带。
 #[derive(Debug, Clone, Default)]
 pub struct FissionSpec {
     pub group_id: String,
@@ -2061,6 +2063,17 @@ impl Db {
             .unwrap_or_default()
             .as_secs();
         let created_at = now_secs.to_string();
+        let explicit_properties = if rows.iter().any(|row| row.name_explicit) {
+            Some(
+                serde_json::to_string(&crate::task_edit::TaskProperties {
+                    name_explicit: true,
+                    ..Default::default()
+                })
+                .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?,
+            )
+        } else {
+            None
+        };
         let mut tx = self.begin_write().await?;
         // 进程内建任务串行（单线程 actor）；跨进程并发（CLI --local 与 App
         // 同库）由 BEGIN IMMEDIATE 串行化写入，撞序仍由
@@ -2083,6 +2096,22 @@ impl Db {
                     next_order.insert(row.queue_id, first + 1);
                     first
                 }
+            };
+            let task_properties;
+            let edit_properties = if let Some(properties) = row.edit_properties {
+                properties
+            } else if row.browser_source.is_some() {
+                task_properties = serde_json::to_string(&crate::task_edit::TaskProperties {
+                    name_explicit: row.name_explicit,
+                    browser_source: row.browser_source.cloned(),
+                    ..Default::default()
+                })
+                .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
+                task_properties.as_str()
+            } else if row.name_explicit {
+                explicit_properties.as_deref().unwrap_or("{}")
+            } else {
+                "{}"
             };
             sqlx::query(
                 "INSERT INTO tasks (id, url, file_name, name_inferred, save_dir, segments, status, error_message, \
@@ -2123,7 +2152,7 @@ impl Db {
             .bind(i32::from(row.bt_sequential))
             .bind(i32::from(row.bt_first_last_pieces_first))
             .bind(i32::from(row.html_only))
-            .bind(row.edit_properties.unwrap_or("{}"))
+            .bind(edit_properties)
             .execute(&mut *tx)
             .await?;
             if let Some(profile) = row.inline_credentials {
@@ -3195,12 +3224,15 @@ impl Db {
 
     pub(crate) async fn rename_task_outputs(
         &self,
-        task: &str,
+        task: &TaskInfo,
         name: &str,
         partial: Option<(&str, &str)>,
         audio: Option<(&str, &str)>,
         audio_partial: Option<(&str, &str)>,
     ) -> Result<(), DbError> {
+        let properties = serde_json::to_string(&task.properties)
+            .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
+        let task = task.task_id.as_str();
         let (old_partial, new_partial) = partial.unzip();
         let (old_audio, new_audio) = audio.unzip();
         let (old_audio_partial, new_audio_partial) = audio_partial.unzip();
@@ -3209,8 +3241,9 @@ impl Db {
             "UPDATE tasks SET file_name = $1, name_inferred = 0, exists_decision = '',
                  http_partial_name = CASE WHEN http_partial_name = $2 THEN $3 ELSE http_partial_name END,
                  audio_output_name = CASE WHEN audio_output_name = $4 THEN $5 ELSE audio_output_name END,
-                 audio_partial_name = CASE WHEN audio_partial_name = $6 THEN $7 ELSE audio_partial_name END
-             WHERE id = $8",
+                 audio_partial_name = CASE WHEN audio_partial_name = $6 THEN $7 ELSE audio_partial_name END,
+                 edit_properties = $8
+             WHERE id = $9",
         )
         .bind(name)
         .bind(old_partial)
@@ -3219,6 +3252,7 @@ impl Db {
         .bind(new_audio)
         .bind(old_audio_partial)
         .bind(new_audio_partial)
+        .bind(properties)
         .bind(task)
         .execute(&mut *tx)
         .await?;
@@ -5889,7 +5923,7 @@ impl Db {
         let mut tx = self.begin_write().await?;
         let row = sqlx::query(
             "SELECT url, proxy_url, queue_id, ignore_tls_errors, segments, resolver_plugin_id, \
-             cookies, referrer, extra_headers, queue_order FROM tasks WHERE id = $1",
+             cookies, referrer, extra_headers, queue_order, edit_properties FROM tasks WHERE id = $1",
         )
         .bind(&spec.mother_task_id)
         .fetch_one(&mut *tx)
@@ -5904,6 +5938,21 @@ impl Db {
         let referrer: String = row.try_get("referrer").unwrap_or_default();
         let extra_headers: String = row.try_get("extra_headers").unwrap_or_default();
         let base_order: i32 = row.try_get("queue_order").unwrap_or(0);
+        let properties: crate::task_edit::TaskProperties =
+            serde_json::from_str(row.try_get::<&str, _>("edit_properties")?)
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+        // Share browser provenance, not task-specific overrides.
+        let sibling_properties;
+        let edit_properties = if properties.browser_source.is_some() {
+            sibling_properties = serde_json::to_string(&crate::task_edit::TaskProperties {
+                browser_source: properties.browser_source,
+                ..Default::default()
+            })
+            .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
+            sibling_properties.as_str()
+        } else {
+            "{}"
+        };
 
         let now = chrono_now();
         sqlx::query(
@@ -5938,8 +5987,8 @@ impl Db {
             sqlx::query(
                 "INSERT INTO tasks (id, url, file_name, save_dir, status, segments, total_bytes, \
                  created_at, proxy_url, queue_id, checksum, ignore_tls_errors, queue_order, \
-                 group_id, resolver_item, resolver_plugin_id, cookies, referrer, extra_headers) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '', $11, $12, $13, $14, $15, $16, $17, $18)",
+                 group_id, resolver_item, resolver_plugin_id, cookies, referrer, extra_headers, edit_properties) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '', $11, $12, $13, $14, $15, $16, $17, $18, $19)",
             )
             .bind(&sib.id)
             .bind(&url)
@@ -5959,6 +6008,7 @@ impl Db {
             .bind(&cookies)
             .bind(&referrer)
             .bind(&extra_headers)
+            .bind(edit_properties)
             .execute(&mut *tx)
             .await?;
         }

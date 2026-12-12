@@ -7,10 +7,13 @@
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-use fluxdown_protocol::{AgentSnapshot, capture_link};
+use fluxdown_protocol::{
+    AgentSnapshot,
+    capture_link::{self, SystemOpenTarget},
+};
 
 /// 已解析的命令行。
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default)]
 pub struct LaunchOptions {
     /// 启动后最小化主窗口（自启动场景）。
     pub minimized: bool,
@@ -20,12 +23,12 @@ pub struct LaunchOptions {
     pub settings: bool,
     /// 直接打开新建下载窗口（agent 全局快捷键「新建下载」拉起；已有主实例时转交它处理）。
     pub new_download: bool,
+    /// 打开下载页的「失败」过滤器（托盘「失败下载」）。
+    pub failed_downloads: bool,
     /// 仅唤起已有 UI；绝不新建 UI 或启动本机后台服务。
     pub activate_existing: bool,
-    /// 需要交给 agent 的外部链接。
-    pub urls: Vec<String>,
-    /// 需要经 agent 上传后建任务的本机 `.torrent` 文件。
-    pub torrent_files: Vec<PathBuf>,
+    /// 需要按原顺序交给 agent 的外部链接和本机 `.torrent` 文件。
+    pub targets: Vec<SystemOpenTarget>,
     /// agent 静默建成单个任务后拉起界面时携带：该任务按用户开始处理（弹进度窗口）。
     pub progress_task: Option<String>,
     /// 应用内更新完成后由 agent / 安装器拉起：旧桌面进程仍在退出，需等其释放单实例锁，
@@ -47,19 +50,15 @@ impl LaunchOptions {
                 "--capture" => options.capture_only = true,
                 "--settings" => options.settings = true,
                 "--new-download" => options.new_download = true,
+                "--failed-downloads" => options.failed_downloads = true,
                 "--activate-existing" => options.activate_existing = true,
                 "--after-update" => options.after_update = true,
                 "--relaunch" => options.relaunch = true,
                 "--progress-task" => {
                     options.progress_task = args.next().filter(|task_id| !task_id.is_empty());
                 }
-                value if capture_link::is_capture_url(value) => options.urls.push(value.to_owned()),
-                value if value.starts_with("--") => {}
-                value => {
-                    if let Some(path) = torrent_path(value) {
-                        options.torrent_files.push(path);
-                    }
-                }
+                _ if arg.starts_with("--") => {}
+                _ => options.targets.extend(system_open_target(arg)),
             }
         }
         options
@@ -72,9 +71,9 @@ impl LaunchOptions {
             && !self.capture_only
             && !self.settings
             && !self.new_download
+            && !self.failed_downloads
             && !self.activate_existing
-            && self.urls.is_empty()
-            && self.torrent_files.is_empty()
+            && self.targets.is_empty()
     }
 
     /// 由 agent 拉起的确认 / 进度界面。agent 只在没有 UI 连接时这样拉起，此时仍持有单实例锁的
@@ -102,9 +101,17 @@ pub fn start_in_tray(snapshot: &AgentSnapshot) -> bool {
             .unwrap_or(false)
 }
 
+pub(crate) fn system_open_target(value: String) -> Option<SystemOpenTarget> {
+    if capture_link::is_capture_url(&value) {
+        Some(SystemOpenTarget::Link(value))
+    } else {
+        torrent_path(&value).map(SystemOpenTarget::Torrent)
+    }
+}
+
 /// `.torrent` 路径或 `file://` URL → 已存在的本机文件路径。
 #[must_use]
-pub fn torrent_path(value: &str) -> Option<PathBuf> {
+fn torrent_path(value: &str) -> Option<PathBuf> {
     capture_link::torrent_file_path(value).filter(|path| path.is_file())
 }
 
@@ -186,12 +193,15 @@ mod tests {
         );
         assert!(options.minimized);
         assert!(options.activate_existing);
-        assert_eq!(options.urls, vec!["magnet:?xt=urn:btih:abc"]);
+        assert!(matches!(
+            options.targets.as_slice(),
+            [SystemOpenTarget::Link(url)] if url == "magnet:?xt=urn:btih:abc"
+        ));
         let options =
             LaunchOptions::from_args(["--capture", "--progress-task", "task-1"].map(str::to_owned));
         assert!(options.capture_only);
         assert_eq!(options.progress_task.as_deref(), Some("task-1"));
-        assert!(options.torrent_files.is_empty());
+        assert!(options.targets.is_empty());
         let options = LaunchOptions::from_args(["--after-update"].map(str::to_owned));
         assert!(options.after_update);
         assert!(options.is_plain(), "after-update stays a plain launch");
@@ -199,10 +209,19 @@ mod tests {
         assert!(options.relaunch);
         assert!(!options.after_update, "relaunch must not claim an update");
         assert!(options.is_plain(), "relaunch stays a plain launch");
+        let options = LaunchOptions::from_args(["--failed-downloads"].map(str::to_owned));
+        assert!(options.failed_downloads);
+        assert!(
+            !options.is_plain(),
+            "explicit Failed navigation cannot minimize to tray"
+        );
         let file = std::env::temp_dir().join(format!("fluxdown-{}.torrent", std::process::id()));
         std::fs::write(&file, b"d8:announce0:e").expect("write");
         let options = LaunchOptions::from_args([file.display().to_string()]);
-        assert_eq!(options.torrent_files, vec![file.clone()]);
+        assert!(matches!(
+            options.targets.as_slice(),
+            [SystemOpenTarget::Torrent(path)] if path == &file
+        ));
         assert_eq!(
             torrent_path(&format!("file://{}", file.display())),
             Some(file.clone())

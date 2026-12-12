@@ -1,6 +1,8 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use fluxdown_protocol::method;
+use fluxdown_protocol::{
+    ApplicationErrorCode, RpcErrorData, capture_link::SystemOpenTarget, method,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio::{net::TcpStream, sync::mpsc};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
@@ -112,6 +114,25 @@ fn rpc_import_pause_failure_disconnect_and_resume_preserve_unsent_order() {
                 assert!(result.is_err(), "peer deliberately disconnects");
                 (command_rx, transport)
             });
+            // A full gateway lane rejects before admission. Report that failure to the
+            // caller, but allow the next create through without a manual resume.
+            let rejected = tokio::spawn(port.execute(create_command("lane-full")));
+            let queued = request(&mut peer, method::DAEMON_TASK_CREATE).await;
+            let data = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted);
+            peer.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0", "id": queued["id"],
+                    "error": fluxdown_protocol::RpcErrorObject::application("queue full", data.clone()),
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("queue rejection");
+            assert_eq!(rejected.await.expect("rejected create").err(), Some(data));
+            assert!(interruptions.borrow().is_none());
+            assert!(!client.submissions.subscribe().borrow().suspended());
             // Non-idempotent creates: an uncertain one is never retried and suspends the rest.
             let submit_port = port.clone();
             let submission = tokio::spawn(async move {
@@ -163,7 +184,10 @@ fn rpc_import_pause_failure_disconnect_and_resume_preserve_unsent_order() {
                 .await
                 .expect("interruption notification");
             assert_eq!(
-                interruptions.borrow_and_update().as_deref(),
+                interruptions
+                    .borrow_and_update()
+                    .as_ref()
+                    .and_then(|notice| notice.url.as_deref()),
                 Some("https://example.test/uncertain")
             );
             client.submissions.set_ready(false);
@@ -233,6 +257,8 @@ fn create_command(name: &str) -> DownloadsCommand {
         unattended: false,
         hint_file_size: None,
         name_hint: None,
+        name_is_hint: false,
+        browser_source: None,
         category_route: None,
     }))
 }
@@ -630,5 +656,374 @@ fn cancelled_unsent_create_many_is_skipped_by_the_transport() {
         })
         .await
         .expect("cancelled createMany test deadline");
+    });
+}
+
+#[test]
+fn mixed_capture_receipt_pauses_on_unknown_and_reports_unclaimed_not_added_urls() {
+    use crate::app::{CaptureSubmissionFailure, capture_calls, submit_captures_detached};
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, mut command_rx) = test_client(&runtime);
+            let port = AgentDownloadsPort::new(client.clone());
+            let (events, _event_rx) = mpsc::channel(1024);
+            let (socket, mut peer) = connected_pair().await;
+            let mut transport = SubmissionTransport::new(client.submissions.clone());
+            let mut interruptions = client.submissions.interruption.subscribe();
+            client.submissions.set_ready(true);
+            let connection = tokio::spawn(async move {
+                run_connected(
+                    socket,
+                    &mut command_rx,
+                    &events,
+                    Bootstrap {
+                        capture_batch: true,
+                        ..Bootstrap::at("mixed-capture", 0)
+                    },
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                )
+                .await
+            });
+
+            let submit = |name: &str| {
+                let captures = capture_calls(
+                    [
+                        SystemOpenTarget::Link(format!("https://example.test/{name}")),
+                        SystemOpenTarget::Torrent("/tmp/capture.torrent".into()),
+                    ],
+                    true,
+                )
+                .expect("capture");
+                submit_captures_detached(&client, captures)
+            };
+            let definite = submit("definite");
+            let sent = request(&mut peer, method::AGENT_CAPTURE_SUBMIT).await;
+            reply(&mut peer, &sent, json!({"rejected": 2, "unknown": 0})).await;
+            assert_eq!(
+                definite.await.expect("confirmed failure reported"),
+                Some(CaptureSubmissionFailure::BatchNotAdded(2))
+            );
+            assert!(!client.submissions.subscribe().borrow().suspended());
+            assert!(interruptions.borrow().is_none());
+
+            let uncertain = submit("uncertain");
+            let sent = request(&mut peer, method::AGENT_CAPTURE_SUBMIT).await;
+            reply(
+                &mut peer,
+                &sent,
+                json!({
+                    "rejected": 1, "unreportedRejected": 1, "unknown": 1,
+                    "unattempted": 5, "unreportedUnattempted": 2,
+                }),
+            )
+            .await;
+            assert_eq!(
+                uncertain.await.expect("unknown result reported"),
+                Some(CaptureSubmissionFailure::BatchUnknown { not_added: 3 })
+            );
+            interruptions.changed().await.expect("interruption notice");
+            assert!(interruptions.borrow_and_update().is_some());
+            assert!(client.submissions.subscribe().borrow().suspended());
+
+            let fresh = submit("fresh");
+            assert_no_request(&mut peer).await;
+            let resume = tokio::spawn(port.execute(DownloadsCommand::ResumeAll));
+            let sent = request(&mut peer, method::DAEMON_TASK_RESUME_ALL).await;
+            reply(&mut peer, &sent, json!({"ok": true})).await;
+            assert!(resume.await.expect("resume").is_ok());
+            let sent = request(&mut peer, method::AGENT_CAPTURE_SUBMIT).await;
+            assert_eq!(
+                sent["params"]["items"][0]["request"]["url"],
+                "https://example.test/fresh"
+            );
+            reply(&mut peer, &sent, json!({"rejected": 0})).await;
+            assert_eq!(fresh.await.expect("new submission completed"), None);
+            assert_no_request(&mut peer).await;
+            connection.abort();
+            assert!(connection.await.is_err_and(|error| error.is_cancelled()));
+        })
+        .await
+        .expect("mixed capture receipt test deadline");
+    });
+}
+
+#[test]
+fn legacy_system_open_sends_single_items_and_never_replays_an_unknown_torrent() {
+    use crate::app::{CaptureSubmissionFailure, capture_calls, submit_captures_detached};
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, mut command_rx) = test_client(&runtime);
+            let port = AgentDownloadsPort::new(client.clone());
+            let (events, _event_rx) = mpsc::channel(1024);
+            let (socket, mut peer) = connected_pair().await;
+            let mut transport = SubmissionTransport::new(client.submissions.clone());
+            let mut interruptions = client.submissions.interruption.subscribe();
+            let first_events = events.clone();
+            client.submissions.set_ready(true);
+            let connection = tokio::spawn(async move {
+                let result = run_connected(
+                    socket,
+                    &mut command_rx,
+                    &first_events,
+                    Bootstrap::at("legacy-capture", 0),
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                )
+                .await;
+                assert!(result.is_err());
+                (command_rx, transport)
+            });
+            let captures = capture_calls(
+                [
+                    SystemOpenTarget::Link(
+                        "fluxdown://download?url=https%3A%2F%2Fexample.test%2Fone&filename=one.zip"
+                            .into(),
+                    ),
+                    SystemOpenTarget::Link("magnet:?xt=urn:btih:two".into()),
+                    SystemOpenTarget::Torrent("/tmp/uncertain.torrent".into()),
+                    SystemOpenTarget::Torrent("/tmp/last.torrent".into()),
+                ],
+                true,
+            )
+            .expect("capture");
+            let finished = submit_captures_detached(&client, captures);
+            let first = request(&mut peer, method::AGENT_CAPTURE_SUBMIT).await;
+            assert_eq!(
+                first["params"],
+                json!({
+                    "silent": true, "association": null,
+                    "request": {"url": "https://example.test/one", "filename": "one.zip"},
+                }),
+            );
+            reply(&mut peer, &first, json!({"taskIds": ["first"]})).await;
+            let second = request(&mut peer, method::AGENT_CAPTURE_SUBMIT).await;
+            assert_eq!(
+                second["params"],
+                json!({
+                    "silent": true, "association": "magnet",
+                    "request": {"url": "magnet:?xt=urn:btih:two", "filename": ""},
+                }),
+            );
+            reject(&mut peer, &second).await;
+            let torrent = request(&mut peer, method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE).await;
+            assert_eq!(
+                torrent["params"],
+                json!({"silent": true, "association": "torrent", "path": "/tmp/uncertain.torrent"}),
+            );
+            drop(peer);
+            interruptions
+                .changed()
+                .await
+                .expect("lost reply interrupts");
+            assert_eq!(
+                interruptions
+                    .borrow_and_update()
+                    .as_ref()
+                    .and_then(|notice| notice.url.as_deref()),
+                Some("/tmp/uncertain.torrent"),
+            );
+            assert!(client.submissions.subscribe().borrow().suspended());
+            let (mut command_rx, mut transport) = connection.await.expect("disconnect");
+
+            let (socket, mut peer) = connected_pair().await;
+            let connection = tokio::spawn(async move {
+                run_connected(
+                    socket,
+                    &mut command_rx,
+                    &events,
+                    Bootstrap::at("legacy-capture-reconnected", 0),
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                )
+                .await
+            });
+            let resume = tokio::spawn(port.execute(DownloadsCommand::ResumeAll));
+            let sent = request(&mut peer, method::DAEMON_TASK_RESUME_ALL).await;
+            reply(&mut peer, &sent, json!({"ok": true})).await;
+            assert!(resume.await.expect("resume").is_ok());
+            let last = request(&mut peer, method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE).await;
+            assert_eq!(
+                last["params"],
+                json!({"silent": true, "association": "torrent", "path": "/tmp/last.torrent"}),
+            );
+            reply(&mut peer, &last, json!({"taskId": "last"})).await;
+            assert_eq!(
+                finished.await.expect("legacy capture completes"),
+                Some(CaptureSubmissionFailure::BatchUnknown { not_added: 1 }),
+            );
+            assert_no_request(&mut peer).await;
+            connection.abort();
+            assert!(connection.await.is_err_and(|error| error.is_cancelled()));
+        })
+        .await
+        .expect("legacy system-open test deadline");
+    });
+}
+
+#[test]
+fn legacy_torrent_unavailable_is_unknown_and_pauses_remaining_files() {
+    check_system_open_error_receipt(false, false, true, ApplicationErrorCode::Unavailable);
+}
+
+#[test]
+fn modern_torrent_unavailable_remains_a_definite_rejection() {
+    check_system_open_error_receipt(true, false, false, ApplicationErrorCode::Unavailable);
+}
+
+#[test]
+fn legacy_url_unavailable_is_reported_as_uncertain() {
+    check_system_open_error_receipt(false, true, false, ApplicationErrorCode::Unavailable);
+}
+
+#[test]
+fn legacy_wrapper_unavailable_pauses_later_torrent_chunk_without_replay() {
+    check_system_open_error_receipt(false, true, true, ApplicationErrorCode::Unavailable);
+}
+
+#[test]
+fn legacy_wrapper_conflict_pauses_mixed_open_until_resume() {
+    check_system_open_error_receipt(false, true, true, ApplicationErrorCode::Conflict);
+}
+
+fn check_system_open_error_receipt(
+    capture_batch: bool,
+    first_is_url: bool,
+    with_tail: bool,
+    error_code: ApplicationErrorCode,
+) {
+    use crate::app::{CaptureSubmissionFailure, capture_calls, submit_captures_detached};
+    use fluxdown_protocol::capture_link::SYSTEM_OPEN_BATCH_LIMIT;
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, mut command_rx) = test_client(&runtime);
+            let port = AgentDownloadsPort::new(client.clone());
+            let (events, _event_rx) = mpsc::channel(1024);
+            let (socket, mut peer) = connected_pair().await;
+            let mut transport = SubmissionTransport::new(client.submissions.clone());
+            let mut interruptions = client.submissions.interruption.subscribe();
+            client.submissions.set_ready(true);
+            let connection = tokio::spawn(async move {
+                run_connected(
+                    socket,
+                    &mut command_rx,
+                    &events,
+                    Bootstrap {
+                        capture_batch,
+                        ..Bootstrap::at("capture-error", 0)
+                    },
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                )
+                .await
+            });
+            let wrapper_links = if error_code == ApplicationErrorCode::Conflict {
+                2
+            } else {
+                SYSTEM_OPEN_BATCH_LIMIT
+            };
+            let first = if first_is_url && with_tail {
+                let wrapper = (0..wrapper_links)
+                    .map(|id| format!("https://example.test/{id}%0A"))
+                    .collect::<String>();
+                SystemOpenTarget::Link(format!("fluxdown://download?url={wrapper}"))
+            } else if first_is_url {
+                SystemOpenTarget::Link("https://example.test/0".to_owned())
+            } else {
+                SystemOpenTarget::Torrent("/tmp/uncertain.torrent".into())
+            };
+            let targets = std::iter::once(first).chain(
+                with_tail.then(|| SystemOpenTarget::Torrent("/tmp/remaining.torrent".into())),
+            );
+            let captures = capture_calls(targets, !first_is_url || with_tail).expect("capture");
+            let finished = submit_captures_detached(&client, captures);
+            let first_method = if first_is_url {
+                method::AGENT_CAPTURE_SUBMIT
+            } else {
+                method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE
+            };
+            let first = request(&mut peer, first_method).await;
+            if first_is_url {
+                let expected = if with_tail {
+                    (0..wrapper_links)
+                        .map(|id| format!("https://example.test/{id}\n"))
+                        .collect::<String>()
+                } else {
+                    "https://example.test/0".to_owned()
+                };
+                assert_eq!(
+                    first["params"],
+                    json!({"silent": true, "association": null, "request": {"url": expected, "filename": ""}}),
+                );
+            } else {
+                assert_eq!(first["params"]["path"], "/tmp/uncertain.torrent");
+            }
+            peer.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0", "id": first["id"],
+                    "error": {
+                        "code": -32000, "message": "capture failed",
+                        "data": RpcErrorData::new(
+                            error_code,
+                            error_code == ApplicationErrorCode::Unavailable,
+                        ),
+                    },
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("error reply");
+            if !with_tail {
+                let expected = if capture_batch {
+                    CaptureSubmissionFailure::Single
+                } else {
+                    CaptureSubmissionFailure::SingleUnknown
+                };
+                assert_eq!(
+                    finished.await.expect("capture receipt"),
+                    Some(expected)
+                );
+                assert!(!client.submissions.subscribe().borrow().suspended());
+                assert!(!interruptions.has_changed().expect("interruption receiver open"));
+            } else {
+                tokio::select! {
+                    changed = interruptions.changed() => changed.expect("lost reply interrupts"),
+                    unexpected = peer.next() => panic!("sent another request before resuming: {unexpected:?}"),
+                }
+                {
+                    let notice = interruptions.borrow_and_update();
+                    let notice = notice.as_ref().expect("interruption published");
+                    assert_eq!(
+                        notice.url.as_deref(),
+                        (!first_is_url).then_some("/tmp/uncertain.torrent")
+                    );
+                }
+                assert!(client.submissions.subscribe().borrow().suspended());
+                assert_no_request(&mut peer).await;
+                let resume = tokio::spawn(port.execute(DownloadsCommand::ResumeAll));
+                let sent = request(&mut peer, method::DAEMON_TASK_RESUME_ALL).await;
+                reply(&mut peer, &sent, json!({"ok": true})).await;
+                assert!(resume.await.expect("resume").is_ok());
+                let remaining = request(&mut peer, method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE).await;
+                assert_eq!(remaining["params"]["path"], "/tmp/remaining.torrent");
+                reply(&mut peer, &remaining, json!({"taskId": "remaining"})).await;
+                assert_eq!(
+                    finished.await.expect("capture receipt"),
+                    Some(CaptureSubmissionFailure::BatchUnknown { not_added: 0 })
+                );
+            }
+            assert_no_request(&mut peer).await;
+            connection.abort();
+            assert!(connection.await.is_err_and(|error| error.is_cancelled()));
+        })
+        .await
+        .expect("system-open error test deadline");
     });
 }

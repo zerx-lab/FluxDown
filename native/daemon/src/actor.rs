@@ -78,6 +78,8 @@ pub enum ActorOperation {
         hint_file_size: i64,
         /// 参照文件名（浏览器捕获的原始名），见 `DaemonCreateTaskParams::name_hint`。
         name_hint: String,
+        name_is_hint: bool,
+        browser_source: Option<fluxdown_protocol::daemon::BrowserSource>,
         unattended: bool,
         /// 分类目录路由，见 `DaemonCreateTaskParams::category_route`。
         category_route: Option<fluxdown_protocol::CategoryRouteDto>,
@@ -417,6 +419,7 @@ pub enum ActorResult {
     Unit,
     CleanedUnfinished(usize),
     Created(String),
+    ExistingTask(String),
     /// 清单建组：多条目为组，单条目为普通任务。
     GroupCreated(fluxdown_engine::download_manager::GroupCreation),
     /// 与 `CreateTasks` 的 `items` 逐条同序的结果。
@@ -1431,6 +1434,8 @@ async fn execute_operation(
             mut torrent_file_bytes,
             hint_file_size,
             name_hint,
+            name_is_hint,
+            browser_source,
             unattended,
             category_route,
         } => {
@@ -1453,9 +1458,9 @@ async fn execute_operation(
             }
             let save_dir = resolve_save_dir(&engine.db, request.save_dir).await?;
             let queue_id = resolve_queue_id(&engine.db, request.queue_id).await?;
-            let task_id = engine
+            let (task_id, inserted) = engine
                 .manager
-                .create_task(NewTaskSpec {
+                .create_task_with_receipt(NewTaskSpec {
                     url: request.url,
                     save_dir,
                     file_name: request.file_name,
@@ -1464,6 +1469,13 @@ async fn execute_operation(
                     referrer: request.referrer,
                     hint_file_size,
                     name_hint,
+                    name_is_hint,
+                    browser_source: browser_source.and_then(|source| {
+                        fluxdown_engine::task_edit::BrowserSource::from_urls(
+                            source.page_url.as_deref(),
+                            source.first_url.as_deref(),
+                        )
+                    }),
                     torrent_file_bytes,
                     proxy_url: request.proxy_url,
                     user_agent: request.user_agent,
@@ -1487,7 +1499,11 @@ async fn execute_operation(
                 })
                 .await
                 .ok_or_else(|| ActorError::Operation("failed to persist task".to_owned()))?;
-            return Ok(ActorResult::Created(task_id));
+            return Ok(if inserted {
+                ActorResult::Created(task_id)
+            } else {
+                ActorResult::ExistingTask(task_id)
+            });
         }
         ActorOperation::BrowserDownloadStart { params } => {
             let params = *params;
@@ -1855,6 +1871,8 @@ async fn execute_operation(
                     url: item.url,
                     save_dir: save_dir.clone(),
                     file_name: item.file_name,
+                    name_hint: item.name_hint.unwrap_or_default(),
+                    name_is_hint: item.name_is_hint,
                     segments: common.segments,
                     cookies: common.cookies.clone(),
                     referrer: common.referrer.clone(),
@@ -3674,10 +3692,12 @@ async fn resolve_save_dir(
 /// `field` 指向出问题的条目字段；`RpcErrorData` 不带文案，细节只进日志。
 fn create_task_outcome(outcome: BatchItemOutcome) -> CreateTaskOutcome {
     match outcome {
-        BatchItemOutcome::Created(task_id) => CreateTaskOutcome {
-            task_id: Some(task_id),
-            error: None,
-        },
+        BatchItemOutcome::Created(task_id) | BatchItemOutcome::Existing(task_id) => {
+            CreateTaskOutcome {
+                task_id: Some(task_id),
+                error: None,
+            }
+        }
         BatchItemOutcome::Rejected(rejection) => {
             let field = match rejection {
                 CreateRejection::BtDisabled
@@ -4454,6 +4474,8 @@ mod tests {
             torrent_file_bytes: torrent,
             hint_file_size: 0,
             name_hint: String::new(),
+            name_is_hint: false,
+            browser_source: None,
             unattended: false,
             category_route: None,
         };
@@ -5985,6 +6007,8 @@ mod tests {
         let item = |url: &str, checksum: &str| fluxdown_protocol::CreateTaskItem {
             url: url.to_owned(),
             file_name: String::new(),
+            name_hint: None,
+            name_is_hint: false,
             checksum: checksum.to_owned(),
         };
         let operation = || ActorOperation::CreateTasks {
@@ -6098,6 +6122,8 @@ mod tests {
         let item = |url: &str| fluxdown_protocol::CreateTaskItem {
             url: url.to_owned(),
             file_name: String::new(),
+            name_hint: None,
+            name_is_hint: false,
             checksum: String::new(),
         };
         let operation = ActorOperation::CreateTasks {
@@ -6113,6 +6139,12 @@ mod tests {
             items: vec![
                 item("http://127.0.0.1:1/photo.jpg"),
                 item("http://127.0.0.1:1/notes.txt"),
+                fluxdown_protocol::CreateTaskItem {
+                    url: "http://127.0.0.1:1/download?response-content-disposition=attachment%3B%20filename%3Da.zip".to_owned(),
+                    file_name: "Invoice".to_owned(),
+                    name_hint: Some("observed.jpg".to_owned()),
+                    ..Default::default()
+                },
             ],
             category_route: Some(fluxdown_protocol::CategoryRouteDto {
                 rules: vec![fluxdown_protocol::CategoryRuleDto {
@@ -6137,7 +6169,7 @@ mod tests {
                 .all(|r| r.task_id.is_some() && r.error.is_none())
         );
         let stored = engine.db.load_all_tasks().await.expect("load tasks");
-        assert_eq!(stored.len(), 2);
+        assert_eq!(stored.len(), 3);
         let save_dir_of = |url_tail: &str| {
             stored
                 .iter()
@@ -6152,6 +6184,12 @@ mod tests {
             save_dir_of("notes.txt").as_deref(),
             Some(base_text.as_str())
         );
+        let invoice = stored
+            .iter()
+            .find(|task| task.url.contains("response-content-disposition="))
+            .expect("Invoice task");
+        assert_eq!(invoice.file_name, "Invoice.jpg");
+        assert_eq!(invoice.save_dir, images_text);
 
         drop(engine);
         if let Err(error) = tokio::fs::remove_dir_all(dir).await {

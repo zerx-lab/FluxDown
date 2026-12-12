@@ -94,6 +94,7 @@ pub trait LinkTaskCreator: Send + Sync {
     async fn create_task_with_route(
         &self,
         request: CreateTaskRequest,
+        name_is_hint: bool,
         category_route: Option<fluxdown_protocol::CategoryRouteDto>,
     ) -> Result<String, ApiError>;
 }
@@ -115,6 +116,7 @@ impl LinkTaskCreator for DaemonTaskCreator {
     async fn create_task_with_route(
         &self,
         request: CreateTaskRequest,
+        name_is_hint: bool,
         category_route: Option<fluxdown_protocol::CategoryRouteDto>,
     ) -> Result<String, ApiError> {
         let created: Value = self
@@ -128,6 +130,8 @@ impl LinkTaskCreator for DaemonTaskCreator {
                     unattended: true,
                     hint_file_size: None,
                     name_hint: None,
+                    name_is_hint,
+                    browser_source: None,
                     category_route,
                 }),
             )
@@ -1361,6 +1365,7 @@ impl LinkService {
         url: &str,
         file_name: Option<&str>,
         save_dir: Option<&str>,
+        name_is_hint: bool,
     ) -> Result<String, LinkOpError> {
         let url = url.trim();
         if !valid_url(url) {
@@ -1404,7 +1409,7 @@ impl LinkService {
             }
         }
         Ok(manager
-            .dispatch(fingerprint, url, save_dir, file_name)
+            .dispatch(fingerprint, url, save_dir, file_name, name_is_hint)
             .await?)
     }
 
@@ -1495,6 +1500,7 @@ impl LinkService {
                         &params.url,
                         params.file_name.as_deref(),
                         params.save_dir.as_deref(),
+                        params.name_is_hint,
                     )
                     .await
                     .map(|task_id| LinkDispatchResult { task_id }),
@@ -1626,7 +1632,13 @@ impl LinkService {
         if !valid_url(url) {
             return Err(ApiError::BadRequest("invalid url".to_owned()));
         }
-        let file_name = task.file_name.trim();
+        let explicit_name = task.file_name.trim();
+        let (file_name, name_is_hint) = if explicit_name.is_empty() {
+            let hint = task.file_name_hint.as_deref().unwrap_or_default().trim();
+            (hint, !hint.is_empty())
+        } else {
+            (explicit_name, false)
+        };
         if !file_name.is_empty() && !valid_file_name(file_name) {
             return Err(ApiError::BadRequest("invalid fileName".to_owned()));
         }
@@ -1634,7 +1646,12 @@ impl LinkService {
             return Err(ApiError::BadRequest("invalid saveDir".to_owned()));
         }
         let task_id = self
-            .create_local_task(url, file_name, resolve_receive_dir(&task.save_dir))
+            .create_local_task(
+                url,
+                file_name,
+                resolve_receive_dir(&task.save_dir),
+                name_is_hint,
+            )
             .await?;
         Ok(request.seal_response(json!({ "taskId": task_id }).to_string().as_bytes()))
     }
@@ -1645,6 +1662,7 @@ impl LinkService {
         url: &str,
         file_name: &str,
         save_dir: Option<String>,
+        name_is_hint: bool,
     ) -> Result<String, ApiError> {
         let route = if save_dir.is_none() {
             self.events.inspect(|snapshot| {
@@ -1654,7 +1672,11 @@ impl LinkService {
             None
         };
         let first = build_task_request(url, file_name, save_dir.as_deref().unwrap_or_default())?;
-        match self.tasks.create_task_with_route(first, route).await {
+        match self
+            .tasks
+            .create_task_with_route(first, name_is_hint, route)
+            .await
+        {
             Ok(task_id) => Ok(task_id),
             Err(error) if save_dir.is_some() => {
                 tracing::warn!(
@@ -1665,7 +1687,11 @@ impl LinkService {
                     crate::category_dir::category_route(&snapshot.preferences.values)
                 });
                 self.tasks
-                    .create_task_with_route(build_task_request(url, file_name, "")?, route)
+                    .create_task_with_route(
+                        build_task_request(url, file_name, "")?,
+                        name_is_hint,
+                        route,
+                    )
                     .await
             }
             Err(error) => Err(error),
@@ -1777,9 +1803,10 @@ impl LinkService {
         url: &str,
         save_dir: Option<&str>,
         file_name: Option<&str>,
+        name_is_hint: bool,
     ) -> Result<String, ApiError> {
         self.api_manager()?;
-        self.dispatch(fingerprint, url, file_name, save_dir)
+        self.dispatch(fingerprint, url, file_name, save_dir, name_is_hint)
             .await
             .map_err(op_api_error)
     }

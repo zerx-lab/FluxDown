@@ -38,7 +38,7 @@
  */
 
 import * as nmh from "./native-messaging";
-import { captureReceiptData, captureReceiptsOf, type CaptureReceipt } from "./capture-receipts";
+import { captureReceiptData, captureReceiptsOf, hasQuietCaptureReceipt, type CaptureReceipt } from "./capture-receipts";
 import {
   getCachedSettings,
   peekCachedSettings,
@@ -93,7 +93,7 @@ async function localAvailable(withRetry: boolean): Promise<boolean> {
 
 /** fallback 模式下本机结果是否应改投远程：本机不可达，或 Android Intent 承载不了该请求。 */
 function shouldTryRemote(response: ApiResponse): boolean {
-  return !response.success && !response.deliveryUncertain && (
+  return !response.success && !response.deliveryUncertain && !response.unsafeToReplay && (
     response.deliveryNotSent === true ||
     (response.message !== undefined && ANDROID_UNSUPPORTED_MESSAGES.has(response.message))
   );
@@ -113,7 +113,7 @@ const NMH_UNREACHABLE_MESSAGES = new Set<string>([
 
 function isNmhUnreachable(response: ApiResponse): boolean {
   return (
-    !response.success &&
+    !response.success && !response.deliveryUncertain && !response.unsafeToReplay &&
     typeof response.message === "string" &&
     NMH_UNREACHABLE_MESSAGES.has(response.message)
   );
@@ -259,13 +259,14 @@ const TRACK_PAIR_FANOUT_CONCURRENCY = 6;
 
 /**
  * 服务端 /download/batch 把整批 URL 共用「首个非空」的 cookies/referrer/headers，
- * 且丢弃 filename/fileSize/mimeType/method/body/audioUrl。因此只有上下文完全相同、
+ * 且丢弃 filename/fileSize/mimeType/method/body/audioUrl/browserSource。因此只有上下文完全相同、
  * 且不带这些逐条字段的条目才能安全合并为一次批量 POST；其余逐条 POST /download，
  * 避免 A 站的 Cookie/Authorization 被发往批内其他主机。
  */
 function batchContextKey(item: BatchDownloadItem): string | null {
   if (
     item.audioUrl ||
+    item.browserSource ||
     item.filename ||
     item.mimeType ||
     item.method ||
@@ -319,35 +320,48 @@ async function remoteSendBatchPreservingAudio(
   // 整批只有一个请求时原样返回，保留 remote_auth_failed 等稳定 message 前缀。
   if (results.length === 1) return results[0];
 
-  // 部分成功聚合语义对齐 NMH legacy 路径的 "x/y items sent (z failed)"：
-  // 任一条目失败都不能让已经建好的任务被上层判定为「整批失败」进而重试
-  // （background.ts 收到 success:false 后 incrementStat("failed") + 失败
-  // 通知，用户手动重试会把已接受的条目重复创建）。批量 POST 是单个 HTTP
-  // 调用，拿不到内部逐条结果，只能按该次调用的成败整体计数。
   let succeeded = 0;
+  let unattempted = 0;
   let deliveryUncertain: true | undefined;
+  let incomplete: ApiResponse | undefined;
+  let quiet = true;
   const receipts: CaptureReceipt[] = [];
   results.forEach((result, i) => {
     const { indexes } = units[i];
-    if (result.success) succeeded += indexes.length;
-    if (result.deliveryUncertain) deliveryUncertain = true;
+    succeeded += result.acceptedBatchItems ?? result.captureReceipt?.accepted ?? (result.success ? indexes.length : 0);
+    unattempted += result.skippedBatchItems ?? result.captureReceipt?.unattempted ?? 0;
+    deliveryUncertain ||= result.deliveryUncertain;
+    quiet &&= hasQuietCaptureReceipt(result.data);
+    if (!result.success && (result.captureReceipt || result.deliveryUncertain)) {
+      if (!incomplete || result.deliveryUncertain) incomplete = result;
+    }
     for (const receipt of captureReceiptsOf(result.data)) {
       const itemIndex = indexes[receipt.itemIndex];
       if (itemIndex !== undefined) receipts.push({ id: receipt.id, itemIndex });
     }
   });
-  const data = captureReceiptData(receipts);
+  const data = captureReceiptData(receipts, quiet);
+  if (incomplete) {
+    return {
+      ...incomplete,
+      data,
+      deliveryUncertain,
+      unsafeToReplay: succeeded > 0 ? true : incomplete.unsafeToReplay,
+      acceptedBatchItems: succeeded || undefined,
+      skippedBatchItems: unattempted || undefined,
+    };
+  }
   const total = items.length;
   const failed = total - succeeded;
 
   if (succeeded === 0) {
     const firstFailureMessage =
       results.find((result) => !result.success)?.message ?? "All items failed";
-    return { success: false, message: `Batch failed: ${firstFailureMessage}`, deliveryUncertain, data };
+    return { success: false, message: `Batch failed: ${firstFailureMessage}`, data };
   }
   return {
     success: true,
-    deliveryUncertain,
+    acceptedBatchItems: succeeded,
     data,
     message: failed > 0
       ? `${succeeded}/${total} items sent (${failed} failed)`

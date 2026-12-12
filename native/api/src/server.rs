@@ -35,7 +35,7 @@ use crate::jsonrpc::handle_jsonrpc;
 use crate::jsonrpc_ws::run_session;
 use crate::mcp::handle_mcp;
 use crate::routes;
-use crate::service::{ApiError, ApiHost, LinkAuthReason, UNKNOWN_ENDPOINT_MESSAGE};
+use crate::service::{ApiError, ApiHost, CaptureReceipt, LinkAuthReason, UNKNOWN_ENDPOINT_MESSAGE};
 use crate::takeover::parse_batch;
 use fluxdown_protocol::daemon::{
     CreateGroupRequest, CreateGroupResponse, CreateTaskRequest, CreatedTask, DownloadRequest,
@@ -750,38 +750,41 @@ fn result_response(status: StatusCode, success: bool, message: &str) -> Response
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        if let ApiError::LinkAuth(reason) = &self {
-            return link_auth_failure(*reason);
-        }
-        if matches!(self, ApiError::CaptureQueueFull) {
-            return capture_refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &self.to_string(),
-                "queue_full",
-            );
-        }
-        let status = match &self {
+        let status = match self {
             ApiError::NotFound => StatusCode::NOT_FOUND,
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
-            ApiError::Unavailable | ApiError::CaptureQueueFull => StatusCode::SERVICE_UNAVAILABLE,
-            ApiError::Unauthorized | ApiError::LinkAuth(_) => StatusCode::UNAUTHORIZED,
-            ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        match &self {
-            ApiError::Internal(_) => {
-                tracing::error!(error = %self, "local API request failed");
-            }
             ApiError::Unavailable => {
                 tracing::warn!(error = %self, "local API host unavailable");
+                StatusCode::SERVICE_UNAVAILABLE
             }
-            ApiError::NotFound
-            | ApiError::BadRequest(_)
-            | ApiError::Conflict(_)
-            | ApiError::CaptureQueueFull
-            | ApiError::Unauthorized
-            | ApiError::LinkAuth(_) => {}
-        }
+            ApiError::CaptureQueueFull => {
+                return capture_refusal(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &self.to_string(),
+                    "queue_full",
+                );
+            }
+            ApiError::CaptureFailed { message, receipt } => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(CaptureUnavailable {
+                        success: false,
+                        message,
+                        code: None,
+                        data: Some(receipt),
+                    }),
+                )
+                    .into_response();
+            }
+            ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
+            ApiError::LinkAuth(reason) => return link_auth_failure(reason),
+            ApiError::Internal(_) => {
+                tracing::error!(error = %self, "local API request failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
         result_response(status, false, &self.to_string())
     }
 }
@@ -1440,6 +1443,7 @@ pub(crate) async fn api_link_device_tasks(
             &req.url,
             req.save_dir.as_deref(),
             req.file_name.as_deref(),
+            req.name_is_hint,
         )
         .await
     {
@@ -1457,6 +1461,18 @@ struct CaptureRefusal<'a> {
     success: bool,
     message: &'a str,
     code: &'static str,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct CaptureUnavailable {
+    success: bool,
+    message: String,
+    /// `queue_full` is the only replay-safe 503 response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
+    /// Partial or failed receipt from a silent submission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<CaptureReceipt>,
 }
 
 // Only pre-admission failures may authorize a client replay. In particular, don't
@@ -1480,18 +1496,18 @@ fn capture_refusal(status: StatusCode, message: &str, code: &'static str) -> Res
 
 /// 提交下载请求
 ///
-/// 提交单个外部下载请求，进入下载确认流程。
-/// 仅带 `capture_rejected` 的上述 4xx 或带 `queue_full` 的 503 证明未受理。回执不明请勿重发。
+/// 提交单个外部下载请求，进入下载确认流程或静默创建任务。
+/// 仅带 `capture_rejected` 的上述 4xx 或带 `queue_full` 的 503 证明未受理；其他失败的 `data` 可能包含静默接管收据，请勿自动重发。
 /// 支持未设置 `application/json` Content-Type 的脚本请求。
 #[utoipa::path(post, path = "/download", tag = "takeover",
     request_body = DownloadRequest,
     responses(
-        (status = 200, description = "已受理，返回接管事务或任务 ID", body = TakeoverReply),
+        (status = 200, description = "已受理，data 包含接管事务 ID 或静默接管收据", body = TakeoverReply),
         (status = 400, description = "载荷非法", body = CaptureRefusal),
         (status = 401, description = "token 无效", body = CaptureRefusal),
         (status = 403, description = "接管鉴权失败", body = CaptureRefusal),
         (status = 404, description = "接管未启用", body = CaptureRefusal),
-        (status = 503, description = "仅 queue_full 确认整批未受理，其余结果不明", body = CaptureRefusal),
+        (status = 503, description = "仅 queue_full 确认未受理；静默接管失败时可能包含收据", body = CaptureUnavailable),
     ),
     security(("tokenHeader" = []))
 )]
@@ -1522,15 +1538,15 @@ pub(crate) async fn takeover_download(
 ///
 /// 支持共享下载上下文的 `{"urls":[...]}` 与逐项下载上下文的 `{"items":[{...}]}`。
 /// 鉴权方式与 `/download` 相同。
-/// 仅带 `capture_rejected` 的上述 4xx 或带 `queue_full` 的 503 证明未受理。回执不明请勿重发。
+/// 仅带 `capture_rejected` 的上述 4xx 或带 `queue_full` 的 503 证明未受理；其他失败的 `data` 可能包含部分静默接管收据，请勿自动重发。
 #[utoipa::path(post, path = "/download/batch", tag = "takeover",
     responses(
-        (status = 200, description = "已受理，返回接管事务或任务 ID", body = TakeoverReply),
+        (status = 200, description = "已受理，data 包含接管事务 ID 或静默接管收据", body = TakeoverReply),
         (status = 400, description = "载荷非法", body = CaptureRefusal),
         (status = 401, description = "token 无效", body = CaptureRefusal),
         (status = 403, description = "接管鉴权失败", body = CaptureRefusal),
         (status = 404, description = "接管未启用", body = CaptureRefusal),
-        (status = 503, description = "仅 queue_full 确认整批未受理，其余结果不明", body = CaptureRefusal),
+        (status = 503, description = "仅 queue_full 确认整批未受理；静默接管失败时可能包含部分收据", body = CaptureUnavailable),
     ),
     security(("tokenHeader" = []))
 )]
@@ -1582,7 +1598,7 @@ fn takeover_response(message: &'static str, data: Value) -> Response {
 
 /// 查询接管事务状态
 ///
-/// 与 NMH `capture_status` 一致，未知事务 ID 返回 `unknown`。
+/// 与 NMH `capture_status` 一致：结局不明返回 `uncertain`，未知事务 ID 返回 `unknown`。
 /// 鉴权方式与 `/download` 相同。
 #[utoipa::path(post, path = "/download/status", tag = "takeover",
     request_body = CaptureStatusRequest,

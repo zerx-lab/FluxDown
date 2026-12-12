@@ -472,6 +472,7 @@ impl ManifestSelection {
             resolver_plugin_id: resolver_plugin_id.to_owned(),
             archive_metadata: None,
             category_route: None,
+            browser_source: None,
         })
     }
 }

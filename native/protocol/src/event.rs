@@ -561,6 +561,8 @@ pub enum AgentEvent {
     /// `flux.tasks.create` 新建）。一次性通知，不进快照；官方 UI 据此为单任务弹出进度窗口。
     /// 失败条目不在列表中。
     CaptureTasksStarted(Vec<String>),
+    /// A batch with one confirmed creation; a notice only, never a task-window intent.
+    CaptureBatchTasksStarted(Vec<String>),
     /// 外部来源恢复的已有任务（插件页面脚本经 `flux.tasks.resume`）。一次性通知，不进快照；
     /// 官方 UI 对单任务按「重新开始」规则（须见到命令后的新状态）弹出进度窗口。
     CaptureTasksResumed(Vec<String>),
@@ -827,6 +829,7 @@ pub fn apply_agent_event(snapshot: &mut AgentSnapshot, event: &AgentEvent) {
         AgentEvent::CloudNotifyChanged(state) => snapshot.cloud_notify.clone_from(state),
         AgentEvent::AssistantChanged(state) => snapshot.assistant.clone_from(state),
         AgentEvent::CaptureTasksStarted(_)
+        | AgentEvent::CaptureBatchTasksStarted(_)
         | AgentEvent::CaptureTasksResumed(_)
         | AgentEvent::SessionRevoked(_) => {}
     }

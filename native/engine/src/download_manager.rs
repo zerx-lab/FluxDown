@@ -3323,6 +3323,10 @@ pub struct NewTaskSpec {
     /// 参照文件名（浏览器捕获时浏览器定下的原始名；空 = 无）。`file_name` 是缺类型
     /// 扩展名的显式名时借它的扩展名补全，见 [`naming::complete_extension_offline`]。
     pub name_hint: String,
+    /// The supplied name was inferred by the capture source, not chosen by the user.
+    pub name_is_hint: bool,
+    /// Browser navigation metadata; not used as a request header.
+    pub browser_source: Option<crate::task_edit::BrowserSource>,
     /// 分段数（<=0 = 自动）。
     pub segments: i32,
     /// 浏览器 cookies（空 = 无）。
@@ -3425,8 +3429,10 @@ impl std::fmt::Display for CreateRejection {
 /// [`DownloadManager::create_tasks_batch`] 的单项结果（与入参同序）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BatchItemOutcome {
-    /// 新建成功的任务 ID；`dedup_same_url` 命中时为已有活跃任务的 ID。
+    /// A newly inserted task.
     Created(String),
+    /// An existing active task matched the URL.
+    Existing(String),
     /// 该项被拒绝，未创建任务。
     Rejected(CreateRejection),
 }
@@ -3482,6 +3488,8 @@ struct PreparedTask {
     origin_url: String,
     save_dir: String,
     file_name: String,
+    name_explicit: bool,
+    browser_source: Option<crate::task_edit::BrowserSource>,
     /// hint 稍后下载任务的 URL 推断占位名及其「推断」标记；随创建行一并落库。
     provisional_name: Option<(String, bool)>,
     segments: i32,
@@ -3550,6 +3558,8 @@ impl PreparedTask {
             url: &self.db_url,
             file_name,
             name_inferred,
+            name_explicit: self.name_explicit,
+            browser_source: self.browser_source.as_ref(),
             save_dir: &self.save_dir,
             segments: self.segments,
             status,
@@ -3714,6 +3724,8 @@ pub struct CreateGroupSpec {
     pub ignore_tls_errors: bool,
     /// 稍后下载：透传给每个成员的 [`NewTaskSpec::start_paused`]。
     pub start_paused: bool,
+    /// Display-only browser provenance shared by all selected members.
+    pub browser_source: Option<crate::task_edit::BrowserSource>,
     pub items: Vec<GroupItemSpec>,
     /// 预览时产出清单的插件 identity（`ResolvePreviewOutcome::plugin_id`），逐成员透传为
     /// [`NewTaskSpec::resolver_plugin_id`]。空 = 旧客户端，成员按预览同款规则
@@ -5770,7 +5782,7 @@ impl DownloadManager {
         };
 
         match out.result {
-            Ok(applied) => {
+            Ok(mut applied) => {
                 if let Some(metadata) = applied.as_ref().and_then(|result| {
                     result
                         .manifest
@@ -5810,6 +5822,27 @@ impl DownloadManager {
                         self.apply_manifest_fission(task, out.identity, res).await;
                     }
                     return;
+                }
+                if let Some(res) = applied.as_mut()
+                    && task.properties.name_explicit
+                    && task.group_id.is_empty()
+                    && !task.file_name.is_empty()
+                {
+                    // A request patch may contribute an extension, but never replace the stem.
+                    let patch_name = res
+                        .request
+                        .as_mut()
+                        .and_then(|request| request.file_name.take());
+                    res.file_name = Some(
+                        res.file_name
+                            .as_deref()
+                            .into_iter()
+                            .chain(patch_name.as_deref())
+                            .find_map(|name| {
+                                naming::complete_extension_from_name(&task.file_name, name)
+                            })
+                            .unwrap_or(task.file_name),
+                    );
                 }
                 // Ok(Some) = 改写；Ok(None) = 放行（用原 url）。
                 match out.kind {
@@ -6006,12 +6039,18 @@ impl DownloadManager {
 
         if manifest.items.len() == 1 {
             let item = &manifest.items[0];
+            let file_name = if task.properties.name_explicit && !task.file_name.is_empty() {
+                // The resolved variant, not the manifest's display name, determines the extension.
+                task.file_name.clone()
+            } else {
+                item.name.clone()
+            };
             let resolver_item = manifest_item_resolver_token(item);
             let (new_save_dir, item_route) = match &route {
                 Some(route) if item.path.is_empty() => (
                     route
                         .save_dir_for(
-                            &item.name,
+                            &file_name,
                             &task.url,
                             crate::category_route::source_address(&task.origin_url, &task.url),
                         )
@@ -6026,7 +6065,7 @@ impl DownloadManager {
                 .rewrite_task_for_item(
                     &task_id,
                     &new_save_dir,
-                    &item.name,
+                    &file_name,
                     item.size.unwrap_or(0).max(0),
                     item_route,
                 )
@@ -10954,12 +10993,18 @@ impl DownloadManager {
     /// 与 [`Self::create_tasks_batch`] 共用同一条「准备 → 落库 → 发布」流水线，
     /// 单个创建就是只含一项、无幂等记录的批次，创建事实以 `TaskChanged` 发布。
     pub async fn create_task(&mut self, spec: NewTaskSpec) -> Option<String> {
+        self.create_task_with_receipt(spec).await.map(|(id, _)| id)
+    }
+
+    /// Return the task ID and whether this request created it.
+    pub async fn create_task_with_receipt(&mut self, spec: NewTaskSpec) -> Option<(String, bool)> {
         match self
             .create_tasks_inner(None, vec![spec], CreationAnnounce::Single)
             .await
         {
             Ok(outcomes) => match outcomes.into_iter().next() {
-                Some(BatchItemOutcome::Created(task_id)) => Some(task_id),
+                Some(BatchItemOutcome::Created(task_id)) => Some((task_id, true)),
+                Some(BatchItemOutcome::Existing(task_id)) => Some((task_id, false)),
                 Some(BatchItemOutcome::Rejected(reason)) => {
                     log_info!("[manager] task creation rejected: {}", reason);
                     None
@@ -11515,7 +11560,7 @@ impl DownloadManager {
                     prepared.push(*task);
                 }
                 PrepareOutcome::Deduped(existing_id) => {
-                    outcomes.push(BatchItemOutcome::Created(existing_id));
+                    outcomes.push(BatchItemOutcome::Existing(existing_id));
                 }
                 PrepareOutcome::Rejected(reason) => {
                     outcomes.push(BatchItemOutcome::Rejected(reason));
@@ -11588,6 +11633,8 @@ impl DownloadManager {
             save_dir,
             file_name,
             name_hint,
+            name_is_hint,
+            browser_source,
             segments,
             cookies,
             referrer,
@@ -11613,6 +11660,7 @@ impl DownloadManager {
             save_site_auth,
             category_route,
         } = spec;
+        let name_explicit = !name_is_hint && !file_name.trim().is_empty() && group_id.is_empty();
         // thunder:// 是迅雷专有的 base64 封装协议，真实下载地址被包裹在
         // `AA`…`ZZ` 之间。先于站点鉴权匹配和协议判定解出真实地址，后续
         // 全部按解出的真实协议处理；显示仍用原始 thunder 链接（写入
@@ -11844,6 +11892,8 @@ impl DownloadManager {
             origin_url,
             save_dir,
             file_name,
+            name_explicit,
+            browser_source,
             provisional_name,
             segments,
             hint_file_size,
@@ -18353,6 +18403,7 @@ impl DownloadManager {
                     ignore_tls_errors: spec.ignore_tls_errors,
                     extra_headers: item.member_headers(&spec),
                     start_paused: spec.start_paused,
+                    browser_source: spec.browser_source.clone(),
                     group_id: group_id.clone(),
                     resolver_item: if direct {
                         String::new()
@@ -18430,6 +18481,7 @@ impl DownloadManager {
             url: item.member_url(spec),
             save_dir,
             file_name: item.file_name.clone(),
+            name_is_hint: true,
             segments: spec.segments,
             cookies: spec.cookies.clone(),
             referrer: spec.referrer.clone(),
@@ -18440,6 +18492,7 @@ impl DownloadManager {
             ignore_tls_errors: spec.ignore_tls_errors,
             extra_headers: item.member_headers(spec),
             start_paused: spec.start_paused,
+            browser_source: spec.browser_source.clone(),
             resolver_item: if direct {
                 String::new()
             } else {
@@ -18596,9 +18649,11 @@ impl DownloadManager {
         if naming::sanitize_filename(new_name) != new_name {
             return Err("invalid-name".to_string());
         }
+        let mut t = t;
+        t.properties.name_explicit = true;
         if t.file_clear_state.retains_path_only() {
             self.db
-                .rename_task_outputs(task_id, new_name, None, None, None)
+                .rename_task_outputs(&t, new_name, None, None, None)
                 .await
                 .map_err(|error| format!("db: {error}"))?;
         } else {
@@ -18741,7 +18796,7 @@ impl DownloadManager {
         };
         if let Err(error) = self
             .db
-            .rename_task_outputs(task_id, new_name, renamed(1), renamed(2), renamed(3))
+            .rename_task_outputs(t, new_name, renamed(1), renamed(2), renamed(3))
             .await
         {
             return Err(rollback_rename(&paths, &moved, format!("db: {error}")).await);

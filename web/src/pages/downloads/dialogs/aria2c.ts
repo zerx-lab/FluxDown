@@ -283,7 +283,7 @@ function stripContinuation(line: string): string | null {
  * 合并 aria2c 命令的续行（`\`+换行、Windows `^`+换行），只作用于 aria2c 命令内部；
  * 其余行逐字保留。必须先于按行解析进行。
  */
-export function joinContinuations(text: string): string {
+export function joinContinuations(text: string, preserveRows = false): string {
   const lines = text.split('\n')
   const needsJoin = lines.some((line) => commandArgs(line) !== null && stripContinuation(trimEnd(line)) !== null)
   if (!needsJoin) return text
@@ -311,6 +311,8 @@ export function joinContinuations(text: string): string {
       index += 1
     }
     out.push(merged)
+    // Generated out= options are tracked by their original editor row.
+    if (preserveRows) while (out.length < index) out.push('')
   }
   return out.join('\n')
 }

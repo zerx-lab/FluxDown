@@ -1549,7 +1549,16 @@ impl RemoteTaskService {
             })?;
         drop(_state);
         let mut request = json!({ "url": task.url });
-        let file_name = task.file_name.trim();
+        let explicit_name = task.file_name.trim();
+        let (file_name, name_is_hint) = if explicit_name.is_empty() {
+            task.file_name_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map_or(("", false), |name| (name, true))
+        } else {
+            (explicit_name, false)
+        };
         if !file_name.is_empty() {
             if !valid_file_name(file_name) {
                 return Err(CreateFailure::permanent(
@@ -1594,6 +1603,8 @@ impl RemoteTaskService {
                     unattended: true,
                     hint_file_size: None,
                     name_hint: None,
+                    name_is_hint,
+                    browser_source: None,
                     category_route,
                 }),
             )
@@ -2015,19 +2026,24 @@ impl RemoteTaskService {
             .file_name
             .as_deref()
             .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned);
-        let value = self
-            .cloud
-            .at_epoch(epoch)
-            .dispatch_remote(&json!({
-                "deviceId": local_device,
-                "toDevice": params.to_device,
-                "url": params.url,
-                "fileName": file_name,
-                "saveDir": save_dir,
-            }))
-            .await?;
+            .filter(|name| !name.is_empty());
+        let (file_name, file_name_hint) = if params.name_is_hint {
+            (None, file_name)
+        } else {
+            (file_name, None)
+        };
+        let mut body = json!({
+            "deviceId": local_device,
+            "toDevice": params.to_device,
+            "url": params.url,
+            "fileName": file_name,
+            "saveDir": save_dir,
+        });
+        // Old cloud servers may drop the hint; an old receiver must never mistake it for an override.
+        if let Some(name) = file_name_hint {
+            body["fileNameHint"] = json!(name);
+        }
+        let value = self.cloud.at_epoch(epoch).dispatch_remote(&body).await?;
         let task_value = value.get("task").cloned().unwrap_or(value);
         let task = serde_json::from_value::<RemoteTaskDto>(task_value)?;
         // 立即进入投影：UI 不必等云端推送。
@@ -5691,6 +5707,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cloud_dispatch_delivers_filename_intent_without_pinning_legacy_tasks() {
+        let harness = Harness::with_daemon("dispatch_name_intent", |router| {
+            router.route(
+                "/api/v1/tasks/dispatch",
+                post(|axum::Json(body): axum::Json<Value>| async move {
+                    let mut task = json!({
+                        "id": "queued",
+                        "fromDevice": body["deviceId"],
+                        "toDevice": body["toDevice"],
+                        "url": body["url"],
+                        "fileName": body["fileName"],
+                        "status": "pending",
+                    });
+                    // The older contract only forwards the fields above.
+                    if body["toDevice"] != "legacy"
+                        && let Some(name) = body.get("fileNameHint")
+                    {
+                        task["fileNameHint"] = name.clone();
+                    }
+                    axum::Json(json!({"task": task}))
+                }),
+            )
+        })
+        .await;
+        let epoch = harness.service.cloud.request_epoch();
+        for (device, name, is_hint) in [
+            ("modern", "browser.zip", true),
+            ("legacy", "browser.zip", true),
+            ("legacy", "chosen.zip", false),
+        ] {
+            let dispatched = harness
+                .service
+                .dispatch(RemoteDispatchParams {
+                    to_device: device.to_owned(),
+                    url: "https://example.com/link".to_owned(),
+                    file_name: Some(name.to_owned()),
+                    name_is_hint: is_hint,
+                    save_dir: None,
+                })
+                .await
+                .expect("dispatch download");
+            // The recording daemon replies without a task ID after capturing create parameters.
+            assert!(
+                harness
+                    .service
+                    .create_local_task(&dispatched.task, None, epoch)
+                    .await
+                    .is_err()
+            );
+        }
+        let calls = harness.daemon_calls.lock().await;
+        let names = calls
+            .iter()
+            .filter(|(method, _)| method == fluxdown_protocol::method::DAEMON_TASK_CREATE)
+            .map(|(_, params)| {
+                let params = params.as_ref().expect("create request");
+                (
+                    params["request"]["fileName"].as_str().unwrap_or_default(),
+                    params["nameIsHint"].as_bool().unwrap_or_default(),
+                )
+            });
+        assert!(names.eq([("browser.zip", true), ("", false), ("chosen.zip", false)]));
+        drop(calls);
+        harness.finish().await;
+    }
+
+    #[tokio::test]
     async fn dispatch_rejects_the_local_device_and_foreign_style_directories_before_calling_the_cloud()
      {
         let harness = Harness::new("dispatch", command_mock).await;
@@ -5700,6 +5783,7 @@ mod tests {
                 to_device: "device-1".to_owned(),
                 url: "https://example.com/a".to_owned(),
                 file_name: None,
+                name_is_hint: false,
                 save_dir: None,
             })
             .await;
@@ -5723,6 +5807,7 @@ mod tests {
                 to_device: "win".to_owned(),
                 url: "https://example.com/a".to_owned(),
                 file_name: None,
+                name_is_hint: false,
                 save_dir: Some("/mnt/data".to_owned()),
             })
             .await;

@@ -8,6 +8,7 @@ import type { DispatchTarget } from "@/utils/download-dispatch";
 import { extractCleanFilename } from "@/utils/filename";
 import { t } from "@/utils/i18n";
 import { candidateFilename, defaultCandidateVariant } from "@/utils/media-candidates";
+import { hasQuietCaptureReceipt } from "@/utils/capture-receipts";
 import type { BatchDownloadItem } from "@/utils/native-messaging";
 import { isAndroidPlatform } from "@/utils/platform";
 import { trackCaptureResponse } from "./capture-tracker";
@@ -135,6 +136,8 @@ async function sendBatch(
   tabId: number | undefined,
   channel: DispatchTarget | undefined,
   pageHost: string | undefined,
+  remaining = 0,
+  acceptedBefore = 0,
 ): Promise<SendResult> {
   // 相同视频轨 + 音频轨只允许创建一个任务；不同清晰度/编码的 URL 保留。
   const seen = new Set<string>();
@@ -164,7 +167,15 @@ async function sendBatch(
     if (sent > 0 && (await shouldNotifyChannel("local"))) {
       notify(t("notify.downloadSent"), t("notify.batchSentDetail", { count: String(sent) }));
     }
-    return { success: sent > 0, channel: "local" };
+    if (sent === 0) {
+      const message = [
+        acceptedBefore ? t("notify.batchSentDetail", { count: String(acceptedBefore) }) : undefined,
+        remaining ? t("notify.batchNotSubmitted", { count: String(remaining) }) : undefined,
+      ].filter(Boolean).join(" ") || undefined;
+      if (message) notify(t("notify.sendFailed"), message);
+      return { success: false, message, channel: "local" };
+    }
+    return { success: true, acceptedBatchItems: sent, channel: "local" };
   }
 
   // 预热 NMH：App 冷启动与下方逐项 cookie 收集（各 500ms 上限）并行
@@ -218,29 +229,48 @@ async function sendBatch(
 
   const response = await sendBatchDownloadRequest(batchItems, channel);
   trackCaptureResponse(response, items, "manual");
-  const deliveryUncertain = response.deliveryUncertain;
-  if (deliveryUncertain) {
-    notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
+  const receiptSkipped = response.captureReceipt?.unattempted ?? 0;
+  const skipped = (response.skippedBatchItems ?? receiptSkipped) + (response.success ? 0 : remaining);
+  const accepted = response.acceptedBatchItems ?? response.captureReceipt?.accepted ?? (response.success ? items.length : 0);
+  const totalAccepted = acceptedBefore + accepted;
+  const details = [
+    totalAccepted ? t("notify.batchSentDetail", { count: String(totalAccepted) }) : undefined,
+    skipped ? t("notify.batchNotSubmitted", { count: String(skipped) }) : undefined,
+  ].filter(Boolean).join(" ");
+  if (response.deliveryUncertain) {
+    const detail = t("notify.deliveryUncertainDetail");
+    const message = details ? `${details} ${detail}` : detail;
+    notify(t("notify.deliveryUncertain"), message);
+    return { success: response.success, deliveryUncertain: true, message, channel: response.channel, acceptedBatchItems: accepted };
   }
-  const notifyOk = !deliveryUncertain && await shouldNotifyChannel(response.channel);
+  const quietReceipt = hasQuietCaptureReceipt(response.data);
+  const notifyOk = !quietReceipt && await shouldNotifyChannel(response.channel);
   if (response.success) {
     await incrementStat("sent");
     maybeArmTaskPollForChannel(response.channel);
     if (notifyOk) {
-      notify(t("notify.downloadSent"), t("notify.batchSentDetail", { count: String(items.length) }));
+      notify(t("notify.downloadSent"), t("notify.batchSentDetail", { count: String(accepted) }));
     }
-    return { success: true, channel: response.channel, deliveryUncertain: response.deliveryUncertain };
+    return { success: true, acceptedBatchItems: accepted, channel: response.channel };
   }
   await incrementStat("failed");
-  if (notifyOk) {
-    notify(t("notify.sendFailed"), describeSendError(response.message));
+  if (details) {
+    const reason = response.message
+      ? t("notify.batchSubmitFailed", { message: response.message })
+      : t("notify.sendFailed");
+    const message = `${details} ${reason}`;
+    if (quietReceipt) {
+      const skippedOutsideReceipt = skipped - receiptSkipped;
+      if (skippedOutsideReceipt > 0) {
+        notify(t("notify.sendFailed"), t("notify.batchNotSubmitted", { count: String(skippedOutsideReceipt) }));
+      }
+    } else if (skipped || notifyOk) {
+      notify(t("notify.sendFailed"), message);
+    }
+    return { success: false, message, channel: response.channel };
   }
-  return {
-    success: false,
-    channel: response.channel,
-    message: response.message,
-    deliveryUncertain: response.deliveryUncertain,
-  };
+  if (notifyOk) notify(t("notify.sendFailed"), describeSendError(response.message));
+  return { success: false, message: response.message, channel: response.channel };
 }
 
 /** 资源行下载：只有一条走 sendToFluxDown（可携带完整认证与请求事务），多条走批量。 */
@@ -309,6 +339,8 @@ async function sendUrlChunk(
   referrer: string | undefined,
   tabId: number | undefined,
   channel: DispatchTarget | undefined,
+  remaining = 0,
+  acceptedBefore = 0,
   origin?: "magnet",
 ): Promise<SendResult> {
   const pageUrl = tabId !== undefined && tabId >= 0 ? getTabPageUrl(tabId) : "";
@@ -326,7 +358,10 @@ async function sendUrlChunk(
       pageHost,
       origin,
     });
-    return { success: result.success, message: result.message, channel: result.channel, deliveryUncertain: result.deliveryUncertain };
+    const message = !result.success && acceptedBefore
+      ? [t("notify.batchSentDetail", { count: String(acceptedBefore) }), result.message].filter(Boolean).join(" ")
+      : result.message;
+    return { success: result.success, deliveryUncertain: result.deliveryUncertain, message, channel: result.channel };
   }
 
   return sendBatch(
@@ -334,6 +369,8 @@ async function sendUrlChunk(
     tabId,
     channel,
     pageHost,
+    remaining,
+    acceptedBefore,
   );
 }
 
@@ -350,7 +387,7 @@ export function downloadInterceptedMagnet(
   referrer: string,
   tabId: number | undefined,
 ): Promise<SendResult> {
-  return sendUrlChunk([url.trim()], referrer, tabId, undefined, "magnet");
+  return sendUrlChunk([url.trim()], referrer, tabId, undefined, 0, 0, "magnet");
 }
 
 /** 把页面 URL 交给桌面端；命中解析插件时由桌面端选择清晰度。 */

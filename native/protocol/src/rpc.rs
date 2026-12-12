@@ -49,7 +49,8 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// `ErrorReason::{OfflineDeliveryMonthlyExceeded,OfflineDeliveryDailyExceeded}`（纯增量），
 /// v36 增加高负载自动限速游戏模式：`daemon.throttle.set`、`agent.gameMode.setManual`、
 /// `AgentSnapshot.gameMode` 与 `AgentEvent::GameModeChanged`。
-pub const PROTOCOL_VERSION: u32 = 36;
+/// v37 增加按客户端能力过滤的批量捕获通知 `AgentEvent::CaptureBatchTasksStarted`。
+pub const PROTOCOL_VERSION: u32 = 37;
 /// 旧客户端不能解析 v19 起的协议语义，必须在握手时拒绝混用。
 pub const MIN_PROTOCOL_VERSION: u32 = 19;
 /// 服务收到 `system.shutdown` 而退出时的 WebSocket 关闭原因：客户端据此停止重连与重拉。

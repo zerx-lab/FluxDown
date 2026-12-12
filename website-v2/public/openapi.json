@@ -3573,7 +3573,7 @@
           "takeover"
         ],
         "summary": "提交下载请求",
-        "description": "提交单个外部下载请求，进入下载确认流程。\n仅带 `capture_rejected` 的上述 4xx 或带 `queue_full` 的 503 证明未受理。回执不明请勿重发。\n支持未设置 `application/json` Content-Type 的脚本请求。",
+        "description": "提交单个外部下载请求，进入下载确认流程或静默创建任务。\n仅带 `capture_rejected` 的上述 4xx 或带 `queue_full` 的 503 证明未受理；其他失败的 `data` 可能包含静默接管收据，请勿自动重发。\n支持未设置 `application/json` Content-Type 的脚本请求。",
         "operationId": "takeover_download",
         "requestBody": {
           "content": {
@@ -3587,7 +3587,7 @@
         },
         "responses": {
           "200": {
-            "description": "已受理，返回接管事务或任务 ID",
+            "description": "已受理，data 包含接管事务 ID 或静默接管收据",
             "content": {
               "application/json": {
                 "schema": {
@@ -3637,11 +3637,11 @@
             }
           },
           "503": {
-            "description": "仅 queue_full 确认整批未受理，其余结果不明",
+            "description": "仅 queue_full 确认未受理；静默接管失败时可能包含收据",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CaptureRefusal"
+                  "$ref": "#/components/schemas/CaptureUnavailable"
                 }
               }
             }
@@ -3660,11 +3660,11 @@
           "takeover"
         ],
         "summary": "批量提交下载请求",
-        "description": "支持共享下载上下文的 `{\"urls\":[...]}` 与逐项下载上下文的 `{\"items\":[{...}]}`。\n鉴权方式与 `/download` 相同。\n仅带 `capture_rejected` 的上述 4xx 或带 `queue_full` 的 503 证明未受理。回执不明请勿重发。",
+        "description": "支持共享下载上下文的 `{\"urls\":[...]}` 与逐项下载上下文的 `{\"items\":[{...}]}`。\n鉴权方式与 `/download` 相同。\n仅带 `capture_rejected` 的上述 4xx 或带 `queue_full` 的 503 证明未受理；其他失败的 `data` 可能包含部分静默接管收据，请勿自动重发。",
         "operationId": "takeover_download_batch",
         "responses": {
           "200": {
-            "description": "已受理，返回接管事务或任务 ID",
+            "description": "已受理，data 包含接管事务 ID 或静默接管收据",
             "content": {
               "application/json": {
                 "schema": {
@@ -3714,11 +3714,11 @@
             }
           },
           "503": {
-            "description": "仅 queue_full 确认整批未受理，其余结果不明",
+            "description": "仅 queue_full 确认整批未受理；静默接管失败时可能包含部分收据",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CaptureRefusal"
+                  "$ref": "#/components/schemas/CaptureUnavailable"
                 }
               }
             }
@@ -3737,7 +3737,7 @@
           "takeover"
         ],
         "summary": "查询接管事务状态",
-        "description": "与 NMH `capture_status` 一致，未知事务 ID 返回 `unknown`。\n鉴权方式与 `/download` 相同。",
+        "description": "与 NMH `capture_status` 一致：结局不明返回 `uncertain`，未知事务 ID 返回 `unknown`。\n鉴权方式与 `/download` 相同。",
         "operationId": "takeover_status",
         "requestBody": {
           "content": {
@@ -3933,6 +3933,26 @@
           "seriesTitle": {
             "type": "string",
             "default": ""
+          }
+        }
+      },
+      "BrowserSource": {
+        "type": "object",
+        "description": "Browser-observed navigation, independent from the transmitted HTTP Referer.",
+        "properties": {
+          "firstUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "pageUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
           }
         }
       },
@@ -4382,6 +4402,76 @@
           }
         }
       },
+      "CaptureNameHints": {
+        "type": "object",
+        "description": "Display-only naming candidates for the download confirmation form.",
+        "properties": {
+          "linkText": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pageTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CaptureReceipt": {
+        "type": "object",
+        "description": "Confirmed and uncertain results of a silent external capture, including\nthe untouched tail when the daemon stopped accepting requests.",
+        "required": [
+          "taskIds",
+          "accepted",
+          "createdCount",
+          "creationUnknown",
+          "rejected",
+          "unknown",
+          "unattempted"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "createdCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "creationUnknown": {
+            "type": "integer",
+            "description": "Accepted by an older daemon that did not report whether it inserted a task.",
+            "minimum": 0
+          },
+          "outcomeUnknown": {
+            "type": "boolean"
+          },
+          "rejected": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "taskIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "unattempted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unknown": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unsafeToReplay": {
+            "type": "boolean"
+          }
+        }
+      },
       "CaptureRefusal": {
         "type": "object",
         "required": [
@@ -4412,6 +4502,39 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "CaptureUnavailable": {
+        "type": "object",
+        "required": [
+          "success",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`queue_full` is the only replay-safe 503 response."
+          },
+          "data": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CaptureReceipt",
+                "description": "Partial or failed receipt from a silent submission."
+              }
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
           }
         }
       },
@@ -4494,6 +4617,17 @@
               {
                 "$ref": "#/components/schemas/ArchiveMetadataDto",
                 "description": "Root metadata shared by all selected members, never per item."
+              }
+            ]
+          },
+          "browserSource": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BrowserSource",
+                "description": "Browser-observed navigation shared by all selected members."
               }
             ]
           },
@@ -4743,6 +4877,16 @@
               }
             ]
           },
+          "browserSource": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BrowserSource"
+              }
+            ]
+          },
           "cookies": {
             "type": "string"
           },
@@ -4781,6 +4925,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "nameHints": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CaptureNameHints",
+                "description": "Optional names observed by the browser. Never substitutes for `filename`."
+              }
             ]
           },
           "referrer": {
@@ -5014,6 +5169,10 @@
               "string",
               "null"
             ]
+          },
+          "nameIsHint": {
+            "type": "boolean",
+            "description": "Omitted or false means an explicitly provided `file_name`."
           },
           "saveDir": {
             "type": [

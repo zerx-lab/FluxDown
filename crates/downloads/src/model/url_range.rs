@@ -48,6 +48,7 @@ impl UrlRangeExpansion {
                 } else {
                     String::new()
                 },
+                file_name_prefilled: range.count == 1 && entry.file_name_prefilled,
                 checksum: if range.count == 1 {
                     std::mem::take(&mut entry.checksum)
                 } else {
@@ -101,6 +102,7 @@ fn manual_ranges_deduplicate_without_losing_preview_endpoints() {
     let parsed = super::new_download::parse_manual_input(
         "https://a/03.zip\n  out=first.zip\nhttps://a/[01-03].zip\nhttps://a/[01-03].zip",
         &Default::default(),
+        |_| false,
     );
     let urls: Vec<_> = parsed
         .entries
@@ -212,7 +214,7 @@ mod tests {
     };
 
     fn manual(text: &str) -> ParsedInput {
-        parse_manual_input(text, &HashSet::new())
+        parse_manual_input(text, &HashSet::new(), |_| false)
     }
 
     #[test]
@@ -323,14 +325,14 @@ mod tests {
         let capture = capture_entry(url, "captured.zip");
         let mut literals = HashSet::new();
         let text = append_entries("", [capture.clone()], &mut literals);
-        let captured = parse_manual_input(&text, &literals);
+        let captured = parse_manual_input(&text, &literals, |_| false);
         assert_eq!(captured.entries, vec![capture]);
         assert_eq!(captured.ranges.generated_count, 0);
 
         let url = "https://a/[001-003]";
         let imported = parse_entries(&format!("See: {url}.,\n  out=imported.zip"), true);
         let text = append_entries("https://b/file[7-8].zip", imported, &mut literals);
-        let parsed = parse_manual_input(&text, &literals);
+        let parsed = parse_manual_input(&text, &literals, |_| false);
         assert_eq!(parsed.entries.len(), 3);
         assert_eq!(parsed.entries[2].url, url);
         assert_eq!(parsed.entries[2].file_name, "imported.zip");
@@ -346,15 +348,25 @@ mod tests {
         assert_eq!(text, url);
         assert!(literals.is_empty());
         assert_eq!(
-            parse_manual_input(&text, &literals).ranges.generated_count,
+            parse_manual_input(&text, &literals, |_| false)
+                .ranges
+                .generated_count,
             2
         );
 
         let text = append_entries("", parse_entries(url, true), &mut literals);
-        assert_eq!(parse_manual_input(&text, &literals).entries[0].url, url);
+        assert_eq!(
+            parse_manual_input(&text, &literals, |_| false).entries[0].url,
+            url
+        );
         retain_literal_urls("https://b/other.zip", &mut literals);
         assert!(literals.is_empty());
-        assert_eq!(parse_manual_input(url, &literals).ranges.generated_count, 2);
+        assert_eq!(
+            parse_manual_input(url, &literals, |_| false)
+                .ranges
+                .generated_count,
+            2
+        );
     }
 
     #[test]
@@ -370,8 +382,8 @@ mod tests {
         );
         assert_eq!(requests.items.len(), 3);
         for item in &requests.items {
-            assert!(item.file_name.is_empty());
-            assert!(item.checksum.is_empty());
+            assert!(item.request.file_name.is_empty());
+            assert!(item.request.checksum.is_empty());
         }
         let singleton = manual("https://a/[001-001].zip\n  out=one.zip\n  checksum=sha-256=one");
         assert_eq!(
@@ -380,6 +392,7 @@ mod tests {
                 url: "https://a/001.zip".to_owned(),
                 file_name: "one.zip".to_owned(),
                 checksum: "sha-256=one".to_owned(),
+                ..UrlEntry::default()
             }]
         );
     }

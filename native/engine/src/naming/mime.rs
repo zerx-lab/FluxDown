@@ -69,43 +69,11 @@ pub fn mime_to_ext(content_type: &str) -> Option<&'static str> {
     }
 }
 
-/// `name` 末尾的「扩展名」（最后一个 `.` 之后）是否像真扩展名：1–10 位 ASCII 字母数字。
-///
-/// 用来在两个候选 URL 末段之间偏向带真扩展名的那个，避免路径段里的版本号小数点
-/// （GitHub codeload 重定向目标 `proton-11.0-1b`）被当成扩展名。
-pub fn has_plausible_extension(name: &str) -> bool {
-    match name.rfind('.') {
-        Some(pos) if pos + 1 < name.len() => {
-            let ext = &name[pos + 1..];
-            (1..=10).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric())
-        }
-        _ => false,
-    }
-}
-
-/// 动态页面 / 脚本端点常用的扩展名（小写）。这类名字描述的是「怎么生成内容」，而不是
-/// 内容本身（`download.php` 实际返回 zip），故可被类型证据替换。
-const SCRIPT_ENDPOINT_EXTENSIONS: &[&str] = &[
-    "php", "asp", "aspx", "jsp", "jspx", "cgi", "pl", "do", "action", "html", "htm", "shtml",
-];
-
-/// 名字的扩展名（不区分大小写）是否属于脚本端点扩展名。
-pub fn is_script_endpoint_name(name: &str) -> bool {
-    match name.rfind('.') {
-        Some(pos) => {
-            let ext = &name[pos + 1..];
-            SCRIPT_ENDPOINT_EXTENSIONS
-                .iter()
-                .any(|s| ext.eq_ignore_ascii_case(s))
-        }
-        None => false,
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{has_plausible_extension, is_script_endpoint_name, mime_to_ext};
+    use super::mime_to_ext;
+    use crate::naming::{has_plausible_extension, is_script_endpoint_name};
 
     #[test]
     fn mime_to_ext_common_types() {

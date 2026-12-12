@@ -1287,6 +1287,15 @@ impl DownloadView {
         self.refresh_tasks(cx);
     }
 
+    /// Open the existing Failed filter without a stale search from another view.
+    pub fn show_failed_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_search(window, cx);
+        self.select_sidebar_item(
+            SidebarSelection::Download(DownloadFilter::status(DownloadStatusFilter::Failed)),
+            cx,
+        );
+    }
+
     fn set_strings(&mut self, strings: DownloadStrings, cx: &mut Context<Self>) {
         self.strings = strings.clone();
         self.table_state.update(cx, |table, cx| {
@@ -1666,6 +1675,10 @@ impl DownloadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_search(window, cx);
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.table_state.update(cx, |table, cx| {

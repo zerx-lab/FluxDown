@@ -918,7 +918,16 @@ async fn relaunch_or_poll(
 
 fn fail_queued_commands(commands: &mut mpsc::Receiver<ClientCommand>) {
     while let Ok(command) = commands.try_recv() {
-        if command.ack.send(Err(unavailable_object())).is_err() {
+        let error =
+            unavailable_error().with_reason(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted);
+        if command
+            .ack
+            .send(Err(RpcErrorObject::application(
+                "daemon unavailable",
+                error,
+            )))
+            .is_err()
+        {
             tracing::trace!("queued daemon caller dropped its response receiver");
         }
     }
@@ -1255,7 +1264,11 @@ async fn run_connected(
     };
     let outcome = drive_link(&mut socket, commands, events, &mut link).await;
     for (id, ack) in link.pending {
-        if ack.send(Err(unavailable_object())).is_err() {
+        let error = unavailable_error().with_reason(fluxdown_protocol::ErrorReason::RpcReplyLost);
+        if ack
+            .send(Err(RpcErrorObject::application("daemon reply lost", error)))
+            .is_err()
+        {
             tracing::trace!(
                 id,
                 "pending daemon caller dropped its response receiver during disconnect"
@@ -1821,6 +1834,37 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
         };
         (client, receiver, super::SettleOnExit { settled, ready })
+    }
+
+    #[tokio::test]
+    async fn queued_command_drained_before_socket_send_is_not_submitted() {
+        let (client, mut commands, settle) = pending_client();
+        client
+            .connected
+            .store(true, std::sync::atomic::Ordering::Release);
+        settle.settle();
+        let mut queued = false;
+        let error = {
+            let call = client.call_with_delivery::<serde_json::Value, serde_json::Value>(
+                method::DAEMON_TASK_CREATE,
+                None,
+                Some(&mut queued),
+            );
+            tokio::pin!(call);
+            assert!(futures_util::poll!(&mut call).is_pending());
+            assert!(
+                !commands.is_empty(),
+                "the call is waiting on a queued request"
+            );
+            super::fail_queued_commands(&mut commands);
+            call.await.expect_err("drained command must fail")
+        };
+        assert!(queued, "the request reached the in-process queue");
+        assert_eq!(error.code, ApplicationErrorCode::Unavailable);
+        assert_eq!(
+            error.reason,
+            Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted)
+        );
     }
 
     #[tokio::test]

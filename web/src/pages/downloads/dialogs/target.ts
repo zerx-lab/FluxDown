@@ -75,15 +75,15 @@ export function pathExample(style: PathStyle | null): string {
   return style === 'windows' ? 'D:\\Downloads' : '/home/user/Downloads'
 }
 
-interface DispatchInput {
-  url: string
-  fileName?: string
-}
+type DispatchInput = Pick<RemoteDispatchParams, 'url' | 'fileName' | 'nameIsHint'>
 
-function optionalFields(input: DispatchInput, saveDir: string): { fileName?: string; saveDir?: string } {
-  const fields: { fileName?: string; saveDir?: string } = {}
+function optionalFields(input: DispatchInput, saveDir: string) {
+  const fields: Omit<RemoteDispatchParams, 'url' | 'toDevice'> = {}
   const name = input.fileName?.trim()
-  if (name) fields.fileName = name
+  if (name) {
+    fields.fileName = name
+    if (input.nameIsHint) fields.nameIsHint = true
+  }
   const dir = saveDir.trim()
   if (dir !== '') fields.saveDir = dir
   return fields

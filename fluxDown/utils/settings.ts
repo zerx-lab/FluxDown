@@ -3,6 +3,7 @@
  */
 
 import { browser } from "wxt/browser";
+import { hostOf } from "@/rules/url";
 import { normalizeDomainList } from "./domain-exclusion";
 import {
   DEFAULT_SITE_PROFILE,
@@ -507,6 +508,10 @@ export async function resetSettings(): Promise<void> {
  */
 export interface DownloadItemInfo {
   url: string;
+  /** The browser can report a redirect destination even without webRequest metadata. */
+  finalUrl?: string;
+  /** A distinct original request URL also participates in site exclusions. */
+  originalUrl?: string;
   fileSize?: number;
   mime?: string;
   filename?: string;
@@ -517,11 +522,14 @@ export interface DownloadItemInfo {
    */
   referrerUrl?: string;
   /**
-   * 发起下载的标签页当前页面 URL（来自 tab-state，不受 Referrer-Policy 影响）。
-   * 只用于站点配置判定：Nexus 等站点 `same-origin` 策略让跨域 CDN 下载没有 referrer，
-   * 「本站不接管」只能靠它命中。不得作为 Referer 发给引擎。
+   * 发起下载的标签页地址或来源 origin，不受 Referrer-Policy 影响。
+   * 跨域下载可能没有 referrer，此证据只用于匹配站点配置，不作为 Referer。
    */
   pageUrl?: string;
+  /** Request-correlated origin. Agreement without exact attribution can only prove an exclusion. */
+  requestPolicy?: { origin: string; exact: boolean };
+  /** 与下载请求关联的浏览器来源页，仅用于策略，不作为 Referer。 */
+  sourcePageUrl?: string;
 }
 
 /**
@@ -532,17 +540,28 @@ export function shouldIntercept(
   settings: FluxDownSettings,
   profiles: Record<string, SiteProfile> = {},
 ): boolean {
-  if (!settings.enabled) return false;
+  return downloadInterceptionDecision(item, settings, profiles) === "intercept";
+}
 
-  const { url, fileSize, mime, filename, referrerUrl, pageUrl } = item;
+/** A site exclusion is final, even if a later browser event has different metadata. */
+export function downloadInterceptionDecision(
+  item: DownloadItemInfo,
+  settings: FluxDownSettings,
+  profiles: Record<string, SiteProfile>,
+): "intercept" | "release" | "excluded" {
+  if (!settings.enabled) return "release";
+
+  const { url, originalUrl, fileSize, mime, filename, referrerUrl, pageUrl, sourcePageUrl, requestPolicy } = item;
 
   // #658：FluxDown 远程 Web UI（settings.remoteUrl 指向的 fluxdown_server）上发起
   // 的"下载已完成文件到本地"请求，不应被扩展再次拦截并回投同一远端，
   // 否则会形成持续创建任务的死循环。命中依据：下载来源页（referrer）或下载
   // URL 本身的 origin 与已配置的远程服务地址一致；或下载 URL 的路径就是
   // fluxdown_server 的文件导出端点（覆盖经反代/不同主机名访问 Web UI 的情况）。
-  if (isFluxDownServerDownload(url, referrerUrl, settings.remoteUrl)) {
-    return false;
+  const finalUrl = item.finalUrl !== url ? item.finalUrl : undefined;
+  if (isFluxDownServerDownload(url, referrerUrl, settings.remoteUrl) ||
+      (finalUrl && isFluxDownServerDownload(finalUrl, undefined, settings.remoteUrl))) {
+    return "release";
   }
 
   // 站点配置：下载 URL 主机、来源页（referrer）主机或发起标签页主机任一为 never 即放行
@@ -553,10 +572,10 @@ export function shouldIntercept(
     urlHost = new URL(url).hostname;
   } catch {
     // URL 解析失败，不拦截
-    return false;
+    return "release";
   }
   const hosts = [urlHost];
-  for (const source of [referrerUrl, pageUrl]) {
+  for (const source of [finalUrl, referrerUrl, pageUrl, sourcePageUrl]) {
     if (!source) continue;
     try {
       hosts.push(new URL(source).hostname);
@@ -566,8 +585,17 @@ export function shouldIntercept(
   }
   for (const host of hosts) {
     const { intercept } = profileFor(profiles, host).profile;
-    if (intercept === "never") return false;
+    if (intercept === "never") return "excluded";
     if (intercept === "always") forceIntercept = true;
+  }
+  if (originalUrl && originalUrl !== url) {
+    const originalHost = hostOf(originalUrl);
+    if (originalHost && profileFor(profiles, originalHost).profile.intercept === "never") return "excluded";
+  }
+  if (requestPolicy) {
+    const { intercept } = profileFor(profiles, new URL(requestPolicy.origin).hostname).profile;
+    if (intercept === "never") return "excluded";
+    if (requestPolicy.exact && intercept === "always") forceIntercept = true;
   }
 
   // 检查排除扩展名（#177）：优先级高于 customExtensions/BUILTIN_EXTENSIONS
@@ -576,7 +604,7 @@ export function shouldIntercept(
     settings.excludeExtensions.length > 0 &&
     matchByExtension(url, filename, settings.excludeExtensions)
   ) {
-    return false;
+    return "release";
   }
 
   // 检查文件大小下限（仅当文件大小已知时）
@@ -585,39 +613,39 @@ export function shouldIntercept(
     fileSize > 0 &&
     fileSize < settings.minFileSize
   ) {
-    return false;
+    return "release";
   }
 
   // === 按模式判断 ===
 
   if (forceIntercept || settings.interceptMode === "all") {
     // 「拦截所有」模式 / 站点强制接管：只要过了大小与排除扩展名过滤就拦截
-    return true;
+    return "intercept";
   }
 
   // === smart 模式（默认）===
   // 1. 先看扩展名匹配（URL 路径或 filename）
   if (matchByExtension(url, filename, effectiveExtensions(settings))) {
-    return true;
+    return "intercept";
   }
 
   // 2. 再看 MIME 类型匹配
   if (mime && matchByMime(mime, settings.interceptMimeTypes)) {
-    return true;
+    return "intercept";
   }
 
   // 3. 如果文件大小已知且超过阈值，但 MIME 未知，也拦截
   //    （很多动态下载链接没有扩展名，MIME 可能是 application/octet-stream 或空）
   if (fileSize !== undefined && fileSize >= settings.minFileSize) {
     if (mime && isWebResourceMime(mime)) {
-      return false;
+      return "release";
     }
-    return true;
+    return "intercept";
   }
 
   // 4. 如果 MIME 明确是网页资源类型（HTML/CSS/JS/小图片等），不拦截
   if (mime && isWebResourceMime(mime)) {
-    return false;
+    return "release";
   }
 
   // 5. 默认拦截 —— 浏览器既然触发了 downloads API 事件，
@@ -626,7 +654,7 @@ export function shouldIntercept(
   //    典型场景：按钮点击触发的动态下载（URL 无扩展名、MIME 未知/为空）。
   //    同类产品（IDM/FDM）在此场景下也会拦截。
   //    如果用户不想拦截特定站点，可通过排除域名列表处理。
-  return true;
+  return "intercept";
 }
 
 /**

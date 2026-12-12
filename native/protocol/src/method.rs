@@ -535,6 +535,7 @@ pub const AGENT_PLATFORM_BROWSER_EXTENSION_STATUS: &str = "agent.platform.browse
 pub const AGENT_PLATFORM_INSTALL_BROWSER_EXTENSION: &str = "agent.platform.installBrowserExtension";
 /// `SoundPreviewParams` → `{ "ok": true }`：由 agent 在本机播放一次提示音偏好值（`off` / `system` / `file:<绝对路径>`）。
 pub const AGENT_SOUND_PREVIEW: &str = "agent.sound.preview";
+/// With [`CAPABILITY_AGENT_SYSTEM_OPEN_BATCH`], also accepts a silent system-open `items` array.
 pub const AGENT_CAPTURE_SUBMIT: &str = "agent.capture.submit";
 /// 从本机 `.torrent` 文件建任务：agent 读文件、上传 daemon blob 后调用 `daemon.task.create`。
 pub const AGENT_CAPTURE_SUBMIT_TORRENT_FILE: &str = "agent.capture.submitTorrentFile";
@@ -590,6 +591,9 @@ pub const CAPABILITY_AGENT_BILLING: &str = "agent.billing";
 pub const CAPABILITY_AGENT_REFERRALS: &str = "agent.referrals";
 pub const CAPABILITY_AGENT_DEVICE_LINK: &str = "agent.deviceLink";
 pub const CAPABILITY_AGENT_EXTERNAL_CAPTURE: &str = "agent.externalCapture";
+/// This connection accepts the silent batch form of `agent.capture.submit`.
+/// Local torrent paths remain limited to desktop-host sessions.
+pub const CAPABILITY_AGENT_SYSTEM_OPEN_BATCH: &str = "agent.systemOpenBatch";
 /// 本连接可调用 `agent.platform.openTask` / `revealTask`，在 agent 所在主机上打开 / 定位任务
 /// 产物。按连接下发：Windows / macOS / Linux 桌面宿主恒有，嵌入式移动宿主没有；headless
 /// server 只给本机来源（见 agent `server_mode::ServerHandle::local_platform_permitted`）。
@@ -602,6 +606,8 @@ pub const CAPABILITY_AGENT_COPY_TASK_FILES: &str = "agent.copyTaskFiles";
 /// 宿主支持 FluxCloud 离线下载（`agent.offline.*`）；旧宿主没有，客户端据此隐藏入口。
 pub const CAPABILITY_AGENT_OFFLINE: &str = "agent.offline";
 pub const CAPABILITY_CLIENT_SELECTIONS: &str = "client.selections";
+/// Client understands the notice-only event for a batch with one confirmed creation.
+pub const CAPABILITY_CLIENT_CAPTURE_BATCH_NOTICES: &str = "client.captureBatchNotices";
 
 /// 规范ALL_METHODS。
 pub const ALL_METHODS: &[&str] = &[
@@ -1013,8 +1019,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
 /// 规范 `AGENT_CAPABILITIES`。
 ///
 /// 声明 agent 可能下发能力的规范全集（用于字面量断言与能力全景索引）。
-/// 注意：[`CAPABILITY_AGENT_OPEN_TASK_FILES`] / [`CAPABILITY_AGENT_COPY_TASK_FILES`] 属于连接级条件能力，
-/// 仅向本机来源或显式授权连接下发，服务级基线 hello 并不无条件包含它们。
+/// 连接级条件能力（打开、复制任务产物和批量系统打开）由各连接的 hello 按权限下发。
 pub const AGENT_CAPABILITIES: &[&str] = &[
     CAPABILITY_AGENT_GATEWAY,
     CAPABILITY_AGENT_AUTH,
@@ -1025,10 +1030,14 @@ pub const AGENT_CAPABILITIES: &[&str] = &[
     CAPABILITY_AGENT_REFERRALS,
     CAPABILITY_AGENT_DEVICE_LINK,
     CAPABILITY_AGENT_EXTERNAL_CAPTURE,
+    CAPABILITY_AGENT_SYSTEM_OPEN_BATCH,
     CAPABILITY_AGENT_OPEN_TASK_FILES,
     CAPABILITY_AGENT_COPY_TASK_FILES,
     CAPABILITY_AGENT_OFFLINE,
 ];
 
 /// 规范CLIENT_CAPABILITIES。
-pub const CLIENT_CAPABILITIES: &[&str] = &[CAPABILITY_CLIENT_SELECTIONS];
+pub const CLIENT_CAPABILITIES: &[&str] = &[
+    CAPABILITY_CLIENT_SELECTIONS,
+    CAPABILITY_CLIENT_CAPTURE_BATCH_NOTICES,
+];

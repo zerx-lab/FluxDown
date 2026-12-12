@@ -1386,19 +1386,32 @@ impl LinkManager {
         url: &str,
         save_dir: Option<&str>,
         file_name: Option<&str>,
+        name_is_hint: bool,
     ) -> LinkResult<String> {
         let record = self.active_record(fingerprint).await?;
         let conn = self.transport.connect(&record).await?;
-        // 明文序列化**一次**，加密**一次**——同一份密文字节既用于 MAC 也
-        // 用于发送，保证签名覆盖的字节与对端收到并校验的字节完全一致
-        // （Option 空值序列化为 ""，非 null，否则响应方 `LinkTaskRequest`
-        // (非 Option String) 反序列化会 400）。
-        let body_json = serde_json::json!({
-            "url": url,
-            "saveDir": save_dir.unwrap_or_default(),
-            "fileName": file_name.unwrap_or_default(),
-        });
-        let plaintext = serde_json::to_vec(&body_json).unwrap_or_default();
+        // MAC 与发送共用同一份序列化后的密文；旧版接收端仍按空串处理未指定的名字和目录。
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TaskPayload<'a> {
+            url: &'a str,
+            save_dir: &'a str,
+            file_name: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            file_name_hint: Option<&'a str>,
+        }
+        let plaintext = serde_json::to_vec(&TaskPayload {
+            url,
+            save_dir: save_dir.unwrap_or_default(),
+            // Older peers ignore fileNameHint and infer a name from an empty fileName.
+            file_name: if name_is_hint {
+                ""
+            } else {
+                file_name.unwrap_or_default()
+            },
+            file_name_hint: if name_is_hint { file_name } else { None },
+        })
+        .unwrap_or_default();
         let reply = self
             .post_sealed(
                 &record,

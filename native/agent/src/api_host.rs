@@ -149,6 +149,8 @@ impl ApiHost for AgentApiHost {
                     unattended: false,
                     hint_file_size: None,
                     name_hint: None,
+                    name_is_hint: false,
+                    browser_source: None,
                     category_route: None,
                 },
             )
@@ -222,10 +224,26 @@ impl ApiHost for AgentApiHost {
     }
 
     async fn submit_external(&self, requests: Vec<DownloadRequest>) -> Result<Value, ApiError> {
-        self.capture
-            .submit_many(requests, crate::capture::CaptureOrigin::External)
+        use crate::capture::{CaptureOrigin, CaptureSubmission};
+
+        match self
+            .capture
+            .submit_with_receipt(requests, CaptureOrigin::External)
             .await
-            .map_err(capture_error)
+        {
+            CaptureSubmission::Prompt(result) => result.map_err(capture_error),
+            CaptureSubmission::Quiet { receipt, error, .. } => match error {
+                None => Ok(json!(receipt)),
+                Some(error) => {
+                    let message = if receipt.outcome_unknown {
+                        crate::notification::english_text("captureBatchResultUnknown", None)
+                    } else {
+                        error.to_string()
+                    };
+                    Err(ApiError::CaptureFailed { message, receipt })
+                }
+            },
+        }
     }
 
     async fn capture_statuses(&self, ids: &[String]) -> Result<Map<String, Value>, ApiError> {
@@ -655,9 +673,10 @@ impl ApiHost for AgentApiHost {
         url: &str,
         save_dir: Option<&str>,
         file_name: Option<&str>,
+        name_is_hint: bool,
     ) -> Result<String, ApiError> {
         self.link
-            .api_dispatch(fingerprint, url, save_dir, file_name)
+            .api_dispatch(fingerprint, url, save_dir, file_name, name_is_hint)
             .await
     }
 }
@@ -732,7 +751,6 @@ fn engine_code_error(error: RpcErrorObject, codes: RenameCodes) -> ApiError {
 
 fn capture_error(error: CaptureError) -> ApiError {
     match error {
-        CaptureError::Daemon(_) => ApiError::Internal("download admission uncertain".to_owned()),
         CaptureError::Full => ApiError::CaptureQueueFull,
         other => ApiError::Internal(other.to_string()),
     }
@@ -752,26 +770,14 @@ mod tests {
     use fluxdown_api::service::ApiError;
     use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, RpcErrorObject};
 
-    use super::{
-        RenameCodes, blob_error, capture_error, conflict_revision, engine_code_error, object_error,
-    };
-    use crate::capture::{BlobError, CaptureError};
+    use super::{RenameCodes, blob_error, conflict_revision, engine_code_error, object_error};
+    use crate::capture::BlobError;
 
     fn internal(message: &str) -> RpcErrorObject {
         RpcErrorObject::application(
             message,
             RpcErrorData::new(ApplicationErrorCode::Internal, false),
         )
-    }
-
-    #[test]
-    fn uncertain_capture_error_is_not_mapped_to_an_http_rejection() {
-        // A silent multi-item admission can already have created earlier items.
-        let data = RpcErrorData::new(ApplicationErrorCode::Conflict, false);
-        assert!(matches!(
-            capture_error(CaptureError::Daemon(data)),
-            ApiError::Internal(_)
-        ));
     }
 
     #[test]

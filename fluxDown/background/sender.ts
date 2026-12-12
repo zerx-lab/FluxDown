@@ -6,6 +6,7 @@ import type { Browser } from "wxt/browser";
 import { profileFor } from "@/utils/site-profiles";
 import { sendDownloadRequest, warmupNativeHost, isUnreachableFailure } from "@/utils/download-dispatch";
 import type { DispatchTarget } from "@/utils/download-dispatch";
+import { hasQuietCaptureReceipt } from "@/utils/capture-receipts";
 import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 import { extractCleanFilename } from "@/utils/filename";
 import { t } from "@/utils/i18n";
@@ -40,6 +41,8 @@ export interface SendInput {
   url: string;
   referrer?: string;
   filename?: string;
+  nameHints?: DownloadRequest["nameHints"];
+  browserSource?: DownloadRequest["browserSource"];
   fileSize?: number;
   mimeType?: string;
   /** 重定向前的 URL：用于回退查找 headers。 */
@@ -327,6 +330,8 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   const request: DownloadRequest = {
     url,
     filename: filename || "",
+    ...(input.origin === "intercept" && input.nameHints ? { nameHints: input.nameHints } : {}),
+    ...(input.origin === "intercept" && input.browserSource ? { browserSource: input.browserSource } : {}),
     referrer: browserCapture ? capturedRequest?.sentHeaders?.referrer ?? "" : referrer || "",
     cookies: cookieString,
     headers: Object.keys(appHeaders).length ? appHeaders : undefined,
@@ -344,7 +349,8 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     channel: response.channel,
     data: response.data,
     captureTarget: response.captureTarget,
-    ...(response.message && !response.success ? { message: response.message } : {}),
+    ...(response.deliveryUncertain ? { message: t("notify.deliveryUncertainDetail") }
+      : response.message && !response.success ? { message: response.message } : {}),
     ...(response.deliveryUncertain ? { deliveryUncertain: response.deliveryUncertain } : {}),
     ...(response.deliveryNotSent ? { deliveryNotSent: response.deliveryNotSent } : {}),
   };
@@ -365,7 +371,8 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     if (automatic) await refreshAutomaticRoute();
     return outcome;
   }
-  const notifyOk = await shouldNotifyChannel(response.channel);
+  const quietReceipt = hasQuietCaptureReceipt(response.data);
+  const notifyOk = !quietReceipt && await shouldNotifyChannel(response.channel);
 
   if (response.success) {
     // 发送成功 → 本机 App 在线，立即解除可用性熔断；远程成功不代表本机在线。
@@ -385,13 +392,14 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   if (notifyOk) {
     notify(t("notify.sendFailed"), describeSendError(response.message));
   }
+  if (response.unsafeToReplay) return outcome;
   const rejected = !protocolLaunchFailed && !response.deliveryNotSent && !isUnreachableFailure(response);
   if (input.origin === "magnet") {
     if (!rejected && !protocolLaunchFailed) await refreshAutomaticRoute();
   } else {
     // Required headers are all settable; never retry by dropping any.
     const replay = !channel && !request.cookies && !request.audioUrl ? headers : null;
-    const failure = { input, rejected, protocolLaunchFailed, notified: notifyOk, replay };
+    const failure = { input, rejected, protocolLaunchFailed, notified: quietReceipt || notifyOk, replay };
     // Automatic browser recovery is part of the shared send, not a side effect
     // repeated by each download item waiting on that send.
     if (input.origin === "intercept" && !channel) await restoreFailedSend(outcome, failure);

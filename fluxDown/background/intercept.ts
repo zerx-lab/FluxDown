@@ -27,10 +27,12 @@ import {
   readDispositionHeader,
   resolveDownloadFilename,
 } from "@/utils/filename";
-import { shouldIntercept } from "@/utils/settings";
+import { downloadInterceptionDecision } from "@/utils/settings";
 import { t } from "@/utils/i18n";
 import type { DownloadItemInfo, FluxDownSettings } from "@/utils/settings";
 import { hasActiveBypass, isAppKnownDown } from "./breaker";
+import { browserDownloadSource } from "./browser-download-source";
+import { downloadNameHints } from "./download-name-hints";
 import { linkCapture } from "./link-capture";
 import { notify, sleep } from "./notify";
 import type { DispatchTarget } from "@/utils/download-dispatch";
@@ -143,6 +145,19 @@ function finalDownloadUrl(item: Browser.downloads.DownloadItem): string | undefi
   return "finalUrl" in item && typeof item.finalUrl === "string" ? item.finalUrl : undefined;
 }
 
+// Firefox reports the final channel URL in DownloadItem.url.
+function firstDownloadUrl(url: string, finalUrl: string): string | undefined {
+  return import.meta.env.FIREFOX && url === finalUrl ? undefined : url;
+}
+
+function takeDownloadEvidence(item: Browser.downloads.DownloadItem, url: string, referrer: string | undefined, request: RequestRecord) {
+  const first = firstDownloadUrl(item.url, url);
+  const browserSource = browserDownloadSource.takeDownload(first, url, referrer, item.startTime, request.requestId);
+  const hintUrl = first ?? request.originalUrl;
+  const nameHints = downloadNameHints.takeDownload(hintUrl, url, referrer, item.startTime, request.requestId);
+  return { nameHints, browserSource };
+}
+
 function matchDownloadRequest(
   item: Browser.downloads.DownloadItem,
   url: string,
@@ -154,7 +169,8 @@ function matchDownloadRequest(
   if (scopes.covers(item.url) || scopes.covers(url) ||
       (item.referrer && scopes.covers(item.referrer))) return undefined;
   const request = requestRecordCache.matchDownload(item, url);
-  return request?.sourcePageUrl && scopes.covers(request.sourcePageUrl) ? undefined : request;
+  return request && (scopes.covers(request.originalUrl) || (request.sourcePageUrl && scopes.covers(request.sourcePageUrl)))
+    ? undefined : request;
 }
 
 interface Takeover {
@@ -175,7 +191,7 @@ function trackCancellation(takeover: Takeover, cancel: () => Promise<boolean>): 
 function enrollObservedSiblings(takeover: Takeover, request: CapturedGetRequest, ownerId: number, scopes: ServiceWorkerScopes): void {
   // onCreated may have already started fallback timers for several items.
   // Enroll siblings now: admission must not depend on which timer resumes first.
-  const siblings = observedDownloads.get(request.originalUrl);
+  const siblings = observedDownloads.get(import.meta.env.FIREFOX ? request.url : request.originalUrl);
   if (!siblings) return;
   for (const observed of siblings.values()) {
     if (observed.id === ownerId || observed.state === "interrupted") continue;
@@ -293,16 +309,18 @@ async function waitForMeta(
   let item = originalItem;
   while (Date.now() < deadline) {
     if (handledDownloads.has(id)) return;
-    const url = finalDownloadUrl(item) || item.url;
-    if (matchDownloadRequest(item, url, scopes)?.response?.metadata) return item;
+    // Response headers can be complete before downloads.search exposes the
+    // item's referrer. Read the current item before deciding site policy.
     try {
       const [fresh] = await browser.downloads.search({ id });
       if (!fresh) return;
       item = fresh;
-      if (item.state !== "in_progress" || item.mime || item.filename) return item;
     } catch {
       // Firefox can temporarily fail to read a newly created item.
     }
+    const url = finalDownloadUrl(item) || finalDownloadUrl(originalItem) || originalItem.url;
+    if (item.state !== "in_progress" || item.mime || item.filename ||
+        matchDownloadRequest(item, url, scopes)?.response?.metadata) return item;
     await sleep(POLL_INTERVAL);
   }
   return item;
@@ -328,25 +346,38 @@ async function startFallbackInterception(
   if (!item || item.state === "interrupted" || handledDownloads.has(downloadId)) return;
 
   const target = finalDownloadUrl(item) || finalDownloadUrl(originalItem) || url;
+  const pendingPolicy = browserDownloadSource.pendingDownloadPolicy(target);
+  if (pendingPolicy) await pendingPolicy;
+  if (handledDownloads.has(downloadId)) return;
   const request = matchDownloadRequest(item, target, scopes);
-  if (!request) return;
 
   const dispositionFilename = await resolveResponseDispositionFilename(request);
-  const mime = item.mime || originalItem.mime || request.response?.mime;
-  const responseSize = request.response?.metadata?.contentLength;
+  const mime = item.mime || originalItem.mime || request?.response?.mime;
+  const responseSize = request?.response?.metadata?.contentLength;
+  const firstUrl = firstDownloadUrl(url, target);
+  const referrer = item.referrer || originalItem.referrer || undefined;
   const itemInfo: DownloadItemInfo = {
     url,
+    finalUrl: target,
+    originalUrl: request?.originalUrl,
     fileSize: item.fileSize > 0 ? item.fileSize
       : originalItem.fileSize > 0 ? originalItem.fileSize
       : responseSize && responseSize > 0 ? responseSize : -1,
     mime,
     filename: resolveDownloadFilename(dispositionFilename, item.filename || originalItem.filename, target, mime) || undefined,
-    referrerUrl: item.referrer || originalItem.referrer || undefined,
-    pageUrl: request.sourcePageUrl,
+    referrerUrl: referrer,
+    pageUrl: request?.sourcePageUrl,
+    requestPolicy: browserDownloadSource.peekDownloadPolicy(firstUrl, target, originalItem.startTime),
+    sourcePageUrl: browserDownloadSource.peekDownloadPage(firstUrl, target, referrer, originalItem.startTime),
   };
 
-  if (handledDownloads.has(downloadId) || hasActiveBypass(url) || isAppKnownDown() ||
-      matchDownloadRequest(item, target, scopes) !== request || !shouldIntercept(itemInfo, settings, profiles)) return;
+  if (handledDownloads.has(downloadId) || hasActiveBypass(url) || isAppKnownDown()) return;
+  const decision = downloadInterceptionDecision(itemInfo, settings, profiles);
+  if (decision === "excluded") {
+    browserDownloadSource.retireDownload(firstUrl, target, originalItem.startTime);
+    handledDownloads.set(downloadId, "released");
+  }
+  if (decision !== "intercept" || !request || matchDownloadRequest(item, target, scopes) !== request) return;
   await executeFallbackIntercept(item, target, itemInfo, request, scopes, settings);
 }
 
@@ -356,7 +387,7 @@ async function startFallbackInterception(
  * 先取消再发送：先发送会让浏览器下载在异步等待期间继续，小文件可能在 cancel 前完成，
  * 导致「双下载」；Firefox 没有 onDeterminingFilename，兜底层是唯一拦截路径，尤为明显。
  * 发送只需取消已生效，不必等抹除完成（抹除只清下载列表残留，Firefox 上需轮询等终态再重试确认）。
- * 若发送失败，通过 fallbackToBrowserDownload 重新发起浏览器下载。
+ * 只有明确未接管时，sender 才可能重新发起浏览器下载。
  */
 async function executeFallbackIntercept(
   item: Browser.downloads.DownloadItem,
@@ -395,6 +426,7 @@ async function executeFallbackIntercept(
       url,
       referrer: itemInfo.referrerUrl,
       filename: cleanFilename,
+      ...takeDownloadEvidence(item, url, itemInfo.referrerUrl, request),
       fileSize: itemInfo.fileSize,
       mimeType: itemInfo.mime,
       pageHost: urlHost(itemInfo.pageUrl || itemInfo.referrerUrl || ""),
@@ -478,6 +510,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     return;
   }
   const releaseToBrowser = () => {
+    browserDownloadSource.retireDownload(url, downloadUrl, downloadItem.startTime);
     handledDownloads.set(downloadItem.id, "released");
     if (!cancellationAttempted) resolveFilename();
   };
@@ -506,11 +539,15 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     return {
       itemInfo: {
         url,
+        finalUrl: downloadUrl,
+        originalUrl: request?.originalUrl,
         fileSize,
         mime,
         filename,
         referrerUrl: referrer,
         pageUrl: request?.sourcePageUrl,
+        requestPolicy: browserDownloadSource.peekDownloadPolicy(url, downloadUrl, downloadItem.startTime),
+        sourcePageUrl: browserDownloadSource.peekDownloadPage(url, downloadUrl, referrer, downloadItem.startTime),
       },
       referrer,
     };
@@ -561,6 +598,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
         url: downloadUrl,
         referrer,
         filename: cleanFilename,
+        ...(!manual ? takeDownloadEvidence(downloadItem, downloadUrl, referrer, capturedRequest) : {}),
         fileSize: itemInfo.fileSize,
         mimeType: itemInfo.mime,
         originalUrl: manual && downloadUrl !== url ? url : undefined,
@@ -630,12 +668,15 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
       }
 
       const [profiles, scopes] = await Promise.all([getCachedProfiles(), loadServiceWorkerScopes()]);
+      const pendingPolicy = browserDownloadSource.pendingDownloadPolicy(downloadUrl);
+      if (pendingPolicy) await pendingPolicy;
       if (!isFilenamePending()) return;
       const request = matchDownloadRequest(downloadItem, downloadUrl, scopes);
       const { itemInfo, referrer } = collectItemInfo(request);
-      if (!shouldIntercept(itemInfo, settings, profiles)) {
-        // 元数据不全时的「不拦截」不是最终结论：留给兜底层拿到完整元数据后重判
-        if (itemInfo.mime || itemInfo.filename) releaseToBrowser();
+      const decision = downloadInterceptionDecision(itemInfo, settings, profiles);
+      if (decision !== "intercept") {
+        // A site exclusion is final; other decisions may need fuller download metadata.
+        if (decision === "excluded" || itemInfo.mime || itemInfo.filename) releaseToBrowser();
         else handBackToFallback();
         return;
       }
@@ -741,7 +782,8 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
 
   const cachedSettings = peekCachedSettings();
   const cachedProfiles = peekCachedProfiles();
-  if (cachedSettings !== null && cachedProfiles !== null && cachedScopes !== null) {
+  if (cachedSettings !== null && cachedProfiles !== null && cachedScopes !== null &&
+      !browserDownloadSource.pendingDownloadPolicy(downloadUrl)) {
     if (
       !cachedSettings.enabled ||
       hasActiveBypass(url) ||
@@ -752,7 +794,8 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     }
 
     const { itemInfo, referrer } = collectItemInfo(matchingRequest ?? undefined);
-    if (shouldIntercept(itemInfo, cachedSettings, cachedProfiles)) {
+    const decision = downloadInterceptionDecision(itemInfo, cachedSettings, cachedProfiles);
+    if (decision === "intercept") {
       console.log("[FluxDown] Intercepting download (sync settings):", {
         url,
         downloadUrl,
@@ -767,7 +810,7 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
 
     // Complete metadata lets us immediately hand non-matching downloads back.
     // Otherwise wait for the same metadata/settings path used during cold start.
-    if (itemInfo.mime || itemInfo.filename) {
+    if (decision === "excluded" || itemInfo.mime || itemInfo.filename) {
       releaseToBrowser();
       return;
     }
@@ -920,13 +963,15 @@ const onDownloadHeadersBlocking = (
     details.originUrl || details.documentUrl || undefined;
   const itemInfo: DownloadItemInfo = {
     url: details.url,
+    originalUrl: capturedRequest.originalUrl,
     fileSize: contentLength > 0 ? contentLength : -1,
     mime: contentType || undefined,
     filename: dispositionFilename || undefined,
     referrerUrl: referrer,
     pageUrl: capturedRequest.sourcePageUrl,
   };
-  if (!shouldIntercept(itemInfo, settings, profiles)) return undefined;
+  if (browserDownloadSource.pendingDownloadPolicy(details.url) ||
+      downloadInterceptionDecision(itemInfo, settings, profiles) !== "intercept") return undefined;
   // Only a source-level listener can identify the exact response in a SW
   // scope. With no server IP it may still be synthetic, even if cached.
   if ((scopes.covers(details.url) || scopes.covers(capturedRequest.originalUrl) ||
@@ -944,7 +989,8 @@ const onDownloadHeadersBlocking = (
 
   // fire-and-forget：blocking 回调必须尽快返回（cancel 同步返回）；原始字节
   // 文件名需要发起页字符集先验时，异步取回后再重解码并发送。
-  // 发送失败时回退浏览器下载。
+  const nameHints = downloadNameHints.takeNavigation(details.requestId, details.tabId);
+  const browserSource = browserDownloadSource.takeNavigation(details);
   void (async () => {
     const decodedFilename = await decodeDispositionWithPageCharset(
       contentDisposition,
@@ -964,6 +1010,8 @@ const onDownloadHeadersBlocking = (
         url: details.url,
         referrer,
         filename: cleanFilename,
+        nameHints,
+        browserSource,
         fileSize: itemInfo.fileSize,
         mimeType: itemInfo.mime,
         capturedRequest,
@@ -1082,6 +1130,10 @@ const blockingHeadersEvent = browser.webRequest.onHeadersReceived as unknown as 
 export function setInterceptListenersActive(active: boolean): void {
   if (active === interceptListenersActive) return;
   interceptListenersActive = active;
+  if (!active) {
+    downloadNameHints.clear();
+    browserDownloadSource.clear();
+  }
   if (downloadsApi?.onDeterminingFilename) {
     if (active) downloadsApi.onDeterminingFilename.addListener(handleDeterminingFilename);
     else downloadsApi.onDeterminingFilename.removeListener(handleDeterminingFilename);

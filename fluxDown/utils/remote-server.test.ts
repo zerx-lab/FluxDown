@@ -90,14 +90,16 @@ test("unmarked proxy errors never authorize replay, even on authentication failu
   }
 });
 
-test("only explicit refusal markers make a 503 a definite admission refusal", async () => {
+test("legacy refusal markers still distinguish an unmarked HTTP 503 from confirmed refusal", async () => {
   const request = { url: "https://downloads.invalid/report" };
   const fetch = spyOn(globalThis, "fetch")
     .mockResolvedValueOnce(new Response("Service unavailable", { status: 503 }))
     .mockResolvedValueOnce(Response.json({ success: false, message: "queue full" }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ success: false, data: { rejected: 1 } }, { status: 503 }))
     .mockResolvedValueOnce(Response.json({ success: false, code: "queue_full" }, { status: 503 }))
     .mockResolvedValueOnce(Response.json({ success: false, code: "queue_full" }, { status: 502 }));
   try {
+    expect(await remoteSendDownloadRequest(request, config)).toMatchObject({ success: false, deliveryUncertain: true });
     expect(await remoteSendDownloadRequest(request, config)).toMatchObject({ success: false, deliveryUncertain: true });
     expect(await remoteSendDownloadRequest(request, config)).toMatchObject({ success: false, deliveryUncertain: true });
     expect(await remoteSendDownloadRequest(request, config)).toEqual({ success: false, message: "HTTP 503" });

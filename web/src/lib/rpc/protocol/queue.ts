@@ -1,6 +1,7 @@
 // 队列与任务组 DTO。
 
 import type { CategoryRouteDto } from "./agent";
+import type { BrowserSource } from "./task";
 
 export interface ArchiveMetadataDto {
   platform: string;
@@ -120,6 +121,7 @@ export interface CreateGroupRequest {
   archiveMetadata?: ArchiveMetadataDto;
   /** Only present when following classification; omit for explicit save directories. */
   categoryRoute?: CategoryRouteDto;
+  browserSource?: BrowserSource | null;
   items: GroupItemRequest[];
 }
 

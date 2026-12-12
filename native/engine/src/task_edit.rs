@@ -11,6 +11,42 @@ use std::collections::HashMap;
 
 pub(crate) mod storage;
 
+/// Browser provenance is display-only; it never becomes a request header or credentials.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BrowserSource {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_url: Option<String>,
+}
+
+impl BrowserSource {
+    /// Accept only browser navigation URLs usable as HTTP(S) links, never inline credentials.
+    pub fn from_urls(page_url: Option<&str>, first_url: Option<&str>) -> Option<Self> {
+        fn clean(raw: &str) -> Option<String> {
+            if raw.len() > 8192 {
+                return None;
+            }
+            let mut url = reqwest::Url::parse(raw).ok()?;
+            if !matches!(url.scheme(), "http" | "https")
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return None;
+            }
+            url.set_fragment(None);
+            (url.as_str().len() <= 8192).then(|| url.into())
+        }
+        let page_url = page_url.and_then(clean);
+        let first_url = first_url.and_then(clean);
+        (page_url.is_some() || first_url.is_some()).then_some(Self {
+            page_url,
+            first_url,
+        })
+    }
+}
+
 /// Per-task overrides. No passwords, cookies or header values belong here.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -23,6 +59,17 @@ pub struct TaskProperties {
     pub scheduled_at: i64,
     /// Reference to this task's own protected request material (never projected).
     pub(crate) credential_ref: String,
+    /// A resolver can complete the extension but cannot replace a user's own basename.
+    pub(crate) name_explicit: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_source: Option<BrowserSource>,
+}
+
+impl TaskProperties {
+    /// Whether the user explicitly chose the basename.
+    pub fn name_explicit(&self) -> bool {
+        self.name_explicit
+    }
 }
 
 /// A validated partial update; omitted fields retain their existing values.
@@ -320,6 +367,7 @@ pub(crate) async fn prepare(db: &Db, patch: EditTask) -> Result<PreparedEdit, St
             return Err("invalid-name".into());
         }
         updated.file_name = value.into();
+        updated.properties.name_explicit = true;
     }
     if let Some(value) = patch.save_dir {
         if value.trim().is_empty()

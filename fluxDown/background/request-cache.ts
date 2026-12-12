@@ -11,17 +11,40 @@ import type { DispositionHeader } from "@/utils/filename";
 import { getTabPageUrl } from "./tab-state";
 import { RequestRecordCache } from "./request-record";
 import type { CapturedRequestHeaders, RequestRecord } from "./request-record";
+import { browserDownloadSource } from "./browser-download-source";
+import { downloadNameHints } from "./download-name-hints";
+import { peekCachedSettings } from "./settings-cache";
 
 // 请求头缓存（Cookie / Authorization）；兼作「该 URL 确有网络请求」的证据（见 sawNetworkRequest）。
 export const requestHeaderCache = new Map<string, CapturedRequestHeaders>();
 
-export const requestRecordCache = new RequestRecordCache();
+export const requestRecordCache = new RequestRecordCache(import.meta.env.FIREFOX);
 const downloadRequestTypes = new Set<Browser.webRequest.OnSendHeadersDetails["type"]>(["main_frame", "sub_frame", "other"]);
+let observesRedirects = false;
+
+function observeRequest(details: Browser.webRequest.OnBeforeRequestDetails): void {
+  const pageUrl = getTabPageUrl(details.tabId);
+  browserDownloadSource.beginRequest(details, pageUrl);
+  const other = details.type === "other";
+  if (observesRedirects && details.method === "GET" && details.tabId >= 0 &&
+      (details.type === "main_frame" || (other && details.frameId === 0))) {
+    const { originUrl, documentUrl, initiator } = details as typeof details & {
+      originUrl?: string;
+      documentUrl?: string;
+      initiator?: string;
+    };
+    downloadNameHints.beginNavigation(
+      details.requestId, details.tabId, details.url, pageUrl, originUrl || documentUrl, initiator, other,
+    );
+  }
+}
 
 function onBeforeRequestHandler(
   details: Browser.webRequest.OnBeforeRequestDetails,
+  captureActive: boolean,
 ): Browser.webRequest.BlockingResponse | undefined {
   if (details.method !== "OPTIONS") {
+    if (captureActive) observeRequest(details);
     const body = details.requestBody;
     // The browser can deliver this event before cached tab state is restored.
     const sourcePageUrl = getTabPageUrl(details.tabId) ||
@@ -40,7 +63,17 @@ function onBeforeRequestHandler(
   return undefined;
 }
 
-function onBeforeRedirectHandler(details: Browser.webRequest.OnBeforeRedirectDetails): void {
+function onBeforeRedirectHandler(
+  details: Browser.webRequest.OnBeforeRedirectDetails,
+  captureActive: boolean,
+): void {
+  if (captureActive) {
+    browserDownloadSource.observeRedirect(details, details.redirectUrl);
+    if (details.tabId >= 0 && (details.type === "main_frame" ||
+        (details.type === "other" && details.frameId === 0 && details.method === "GET"))) {
+      downloadNameHints.observeRedirect(details.requestId);
+    }
+  }
   requestRecordCache.redirect(
     details.requestId,
     details.url,
@@ -285,7 +318,9 @@ export function extractCapturedAuth(
 }
 
 /** 同步注册 webRequest 监听与周期清理；由 startBackground 调用一次。 */
-export function installRequestCache(): void {
+export function installRequestCache(isInterceptActive: () => boolean): void {
+  // Keep capture disabled even when a settings change temporarily invalidates the cache.
+  const captureActive = () => isInterceptActive() && peekCachedSettings()?.enabled !== false;
   const navigationFilter: Browser.webRequest.RequestFilter = {
     urls: ["<all_urls>"],
     types: ["main_frame", "sub_frame"],
@@ -297,7 +332,7 @@ export function installRequestCache(): void {
   try {
     // Detect possible GET bodies without retaining any bytes or form fields.
     browser.webRequest.onBeforeRequest.addListener(
-      onBeforeRequestHandler as any,
+      (details) => onBeforeRequestHandler(details, captureActive()),
       downloadFilter,
       ["requestBody"] as any,
     );
@@ -312,7 +347,10 @@ export function installRequestCache(): void {
   }
 
   try {
-    browser.webRequest.onBeforeRedirect.addListener(onBeforeRedirectHandler, downloadFilter);
+    browser.webRequest.onBeforeRedirect.addListener(
+      (details) => onBeforeRedirectHandler(details, captureActive()), downloadFilter,
+    );
+    observesRedirects = true;
   } catch (e) {
     logWarn("[FluxDown] Failed to register onBeforeRedirect listener:", e);
   }
@@ -329,7 +367,19 @@ export function installRequestCache(): void {
     logWarn("[FluxDown] Failed to register navigation completion listener:", e);
   }
 
-  setInterval(() => requestRecordCache.prune(Date.now()), 30_000);
+  const finishSourceRequest = ({ requestId }: { requestId: string }) => browserDownloadSource.finishRequest(requestId);
+  try {
+    browser.webRequest.onCompleted.addListener(finishSourceRequest, downloadFilter);
+    browser.webRequest.onErrorOccurred.addListener(finishSourceRequest, downloadFilter);
+  } catch (e) {
+    logWarn("[FluxDown] Failed to register request completion listeners:", e);
+  }
+
+  setInterval(() => {
+    requestRecordCache.prune(Date.now());
+    downloadNameHints.pruneExpired();
+    browserDownloadSource.pruneExpired();
+  }, 30_000);
 
   // 只缓存可能产生下载 / 嗅探资源的请求类型：图片、脚本、样式、字体等占页面请求的绝大多数，
   // 带 extraHeaders 的监听会让浏览器为每个命中的请求多走一次请求头回调，且下载从不经由这些类型。

@@ -7,7 +7,9 @@ import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { parseContentDispositionFilename, readDispositionHeader } from "@/utils/filename";
 import { hostOf } from "@/rules/url";
-import { isDownloadContentType, urlHost } from "./intercept";
+import { isDownloadContentType, isInterceptActive, urlHost } from "./intercept";
+import { browserDownloadSource } from "./browser-download-source";
+import { downloadNameHints } from "./download-name-hints";
 import { extractAuthFromCache } from "./request-cache";
 import { recordRuleHit } from "./rule-hits";
 import { getEngine } from "./rules-store";
@@ -76,12 +78,28 @@ function sniffAllowed(tabId: number, pageUrl: string): boolean {
   return true;
 }
 
+function responsePolicyPage(details: Browser.webRequest.OnHeadersReceivedDetails): string | undefined | Promise<string | undefined> {
+  const cached = getTabPageUrl(details.tabId);
+  if (cached) return cached;
+  const { originUrl, initiator } = details as typeof details & { originUrl?: string; initiator?: string };
+  const browserOrigin = originUrl || initiator;
+  return browser.tabs.get(details.tabId).then((tab) => tab.url || browserOrigin, () => browserOrigin);
+}
+
 function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetails): void {
   // 只关注主框架导航（sub_frame、xhr 等交给正常 download 流程处理）
-  if (details.type !== "main_frame" || !details.responseHeaders) return;
-  const h = parseHeaders(details.responseHeaders);
-  const isAttachment = h.contentDisposition.toLowerCase().startsWith("attachment");
-  if (!isAttachment && !isDownloadContentType(h.contentType)) return;
+  if (details.type !== "main_frame") return;
+  const activeResponse = isInterceptActive() && details.statusCode >= 200 && details.statusCode < 300;
+  const h = details.responseHeaders ? parseHeaders(details.responseHeaders) : undefined;
+  const isAttachment = h?.contentDisposition.toLowerCase().startsWith("attachment") ?? false;
+  const downloadResponse = h !== undefined && (isAttachment || isDownloadContentType(h.contentType));
+  if (activeResponse) {
+    browserDownloadSource.observeResponse(details, downloadResponse,
+      downloadResponse && details.tabId >= 0 ? () => responsePolicyPage(details) : undefined);
+    // A navigation can become a browser download even without a known download MIME.
+    downloadNameHints.observeDownloadResponse(details.requestId, details.tabId, details.url);
+  }
+  if (!h || !downloadResponse) return;
 
   const dispositionFilename = parseContentDispositionFilename(
     h.contentDisposition,
@@ -110,9 +128,16 @@ function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetail
 }
 
 function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): void {
-  if (details.tabId < 0 || !details.responseHeaders) return;
+  if (isInterceptActive() && details.statusCode >= 200 && details.statusCode < 300 &&
+      details.method !== "OPTIONS" && (details.type === "sub_frame" || details.type === "other")) {
+    browserDownloadSource.observeResponse(details);
+    // Inline and unlisted MIME types can still become downloads. DownloadItem has no request ID.
+    downloadNameHints.observeDownloadResponse(details.requestId, details.tabId, details.url);
+  }
+  if (!details.responseHeaders) return;
   // 跳过非成功响应（重定向、客户端/服务器错误）
   if (details.statusCode < 200 || details.statusCode >= 400) return;
+  if (details.tabId < 0) return;
   const { documentUrl, originUrl } = details as Browser.webRequest.OnHeadersReceivedDetails & {
     documentUrl?: string;
     originUrl?: string;

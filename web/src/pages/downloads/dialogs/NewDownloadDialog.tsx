@@ -27,7 +27,7 @@ import { ManifestSelectDialog } from './ManifestSelectDialog'
 import type { ManifestBaseOptions } from './ManifestSelectDialog'
 import { DEFAULT_HASH_ALGORITHM, HASH_ALGORITHMS, MAX_THREADS, PROXY_CHOICES, THREAD_PRESETS } from './model'
 import type { DraftOptions, ProxyChoice, ThreadChoice, UrlDraft, UrlEntry } from './model'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, checksumSpec, customSegments, downloadFileName, entryToText, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseManualInput, proxyWire, threadChoiceFromSegments } from './model'
+import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, captureResolveParams, checksumSpec, customSegments, dispatchInput, downloadFileName, editUrlDraft, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseUrlDraft, proxyWire, threadChoiceFromSegments } from './model'
 import { applyHints, emptyHints, emptyTracking, hintsEqual, planFieldFill } from './aria2c'
 import type { FillTracking, RequestHints } from './aria2c'
 import { IMPORT_CHUNK_SIZE, importNotice, runImport } from './importRunner'
@@ -117,10 +117,11 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const categoryHistoryValue = useAgent((snapshot) => snapshot.preferences.values[CATEGORY_SAVE_DIR_HISTORY_PREF], undefined)
   const categoryHistory = useMemo(() => readCategorySaveDirHistory(categoryHistoryValue), [categoryHistoryValue])
 
-  const [{ text, literalUrls }, setUrlDraft] = useState<UrlDraft>(() => ({
+  const [urlDraft, setUrlDraft] = useState<UrlDraft>(() => ({
     text: session.initialUrls.join('\n'),
     literalUrls: new Set(session.initialUrls),
   }))
+  const { text } = urlDraft
   const [captures, setCaptures] = useState<PendingCaptureDto[]>([])
   const [saveDir, setSaveDir] = useState(context.saveDir)
   const [threads, setThreads] = useState<ThreadChoice>(() => threadChoiceFromSegments(context.segments))
@@ -156,7 +157,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const txtInput = useRef<HTMLInputElement>(null)
   const resolveToken = useRef(0)
 
-  const parsed = useMemo(() => parseManualInput(text, literalUrls), [text, literalUrls])
+  const parsed = useMemo(() => parseUrlDraft(urlDraft, captures), [urlDraft, captures])
   const entries = parsed.entries
 
   // aria2c 命令带出的 Cookie / UA / 请求头回填到高级字段（规则同桌面端，见 `aria2c.ts`）：
@@ -351,7 +352,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         }
       }
       setUrlDraft((current) => {
-        const draft = appendLiteralEntries(current, fresh.map((capture) => captureEntry(capture.url, capture.fileName)))
+        const draft = appendLiteralEntries(current, fresh.map((capture) => captureEntry(capture.url, capture.fileName, capture.transactionId)))
         // An existing URL line can also be used to confirm this newly arrived capture.
         const literalUrls = new Set(draft.literalUrls)
         for (const capture of fresh) {
@@ -526,10 +527,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       setRenameDraft(null)
       setChecksum('')
     }
-    setUrlDraft({
-      text: retained.map(entryToText).join('\n'),
-      literalUrls: new Set(retained.map((entry) => entry.url)),
-    })
+    setUrlDraft(appendLiteralEntries({ text: '', literalUrls: new Set() }, retained))
   }
 
   /** 逐条下发到云账号设备 / 已配对设备；成功的从文本框移除，失败的保留并逐条显示原因。 */
@@ -544,7 +542,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setCancelling(false)
     setProgress({ total: entries.length, done: 0, failed: 0, retry: null })
     const summary = await dispatchSequentially(entries, (entry) => {
-      const input = { url: entry.url, fileName: rename || entry.fileName }
+      const input = dispatchInput(entry, rename)
       return route.via === 'cloud'
         ? rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
         : rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir))
@@ -646,12 +644,10 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         continue
       }
       try {
-        await rpc.agent.capture.resolve({
-          transactionId: capture.transactionId,
-          accepted: true,
-          disableCategoryRoute: eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen.current, options.saveDir, context.saveDir) === null,
-          request,
-        })
+        await rpc.agent.capture.resolve(captureResolveParams(
+          capture.transactionId, entries[index], request, rename,
+          eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen.current, options.saveDir, context.saveDir) === null,
+        ))
         consumed.add(capture.transactionId)
       } catch (error) {
         retained.push({ index, error })
@@ -934,13 +930,18 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               spellCheck={false}
               autoFocus
               placeholder={t('newDownloadUrlPlaceholder')}
+              onInput={(event) => {
+                // React skips onChange when a selection is replaced with identical text.
+                if (event.currentTarget.value === text && urlDraft.prefills?.size) {
+                  const caret = event.currentTarget.selectionStart
+                  const inserted = (event.nativeEvent as InputEvent).data
+                  setUrlDraft((current) => editUrlDraft(current, text, caret, inserted))
+                }
+              }}
               onChange={(event) => {
-                const value = event.target.value
-                setUrlDraft((current) => {
-                  if (current.literalUrls.size === 0) return { ...current, text: value }
-                  const present = new Set(parseEntries(value, false).map((item) => item.url))
-                  return { text: value, literalUrls: new Set([...current.literalUrls].filter((url) => present.has(url))) }
-                })
+                const { value, selectionStart } = event.currentTarget
+                const inserted = (event.nativeEvent as InputEvent).data
+                setUrlDraft((current) => editUrlDraft(current, value, selectionStart, inserted))
               }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
@@ -1092,6 +1093,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                 autoCorrect="off"
                 autoCapitalize="none"
                 spellCheck={false}
+                onInput={(event) => {
+                  if (event.currentTarget.value === fileNameValue) setRenameDraft(fileNameValue)
+                }}
                 onChange={(event) => setRenameDraft(event.target.value)}
                 onBlur={(event) => {
                   // Keep the field blank while the user replaces its contents.

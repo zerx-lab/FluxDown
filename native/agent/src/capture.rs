@@ -7,10 +7,12 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use base64::Engine;
+use fluxdown_api::service::CaptureReceipt;
 use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, ApplicationErrorCode, CategoryRouteDto, CreateGroupRequest,
     CreateGroupResponse, CreateTaskRequest, DaemonCreateTaskParams, DownloadRequest,
     PendingCaptureDto, ResolvePreviewRequest, ResolvePreviewResponse, RpcErrorData,
+    capture_link::batch_urls,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -21,7 +23,7 @@ use crate::event_hub::AgentEventHub;
 use crate::shell::ShellState;
 
 /// 不小于 NMH 单批上限（1000），否则合法的整批多选会被确认队列整体拒绝。
-const CAPTURE_CAPACITY: usize = 1000;
+pub(crate) const CAPTURE_CAPACITY: usize = 1000;
 /// 已结束事务结局的保留数量；超出时丢弃最旧记录，仅供扩展轮询 `capture_status`。
 const CAPTURE_OUTCOME_CAPACITY: usize = 1024;
 
@@ -90,18 +92,16 @@ struct Confirming<'a> {
     capture: &'a CaptureService,
     id: &'a str,
     queued: bool,
-    accepted: bool,
+    outcome: Option<CaptureOutcome>,
 }
 
 impl Drop for Confirming<'_> {
     fn drop(&mut self) {
-        let outcome = if self.accepted {
-            CaptureOutcome::Accepted
-        } else if self.queued {
+        let outcome = self.outcome.unwrap_or(if self.queued {
             CaptureOutcome::Uncertain
         } else {
             CaptureOutcome::Failed
-        };
+        });
         self.capture.record_outcome(self.id, Some(outcome));
     }
 }
@@ -227,6 +227,26 @@ fn offered_save_dir(snapshot: &AgentSnapshot, policy: &ExternalPolicy) -> String
     }
 }
 
+struct CreatedCaptures {
+    receipt: CaptureReceipt,
+    error: Option<CaptureError>,
+}
+
+pub(crate) enum CaptureSubmission {
+    Prompt(Result<Value, CaptureError>),
+    Quiet {
+        receipt: CaptureReceipt,
+        error: Option<CaptureError>,
+        /// Whether the host took responsibility for reporting the confirmed results.
+        quiet: bool,
+    },
+}
+
+pub(crate) enum SystemOpenBatchPolicy {
+    Confirm(Option<CategoryRouteDto>),
+    Quiet { skip_selection: bool },
+}
+
 pub struct CaptureService {
     daemon: Arc<DaemonClient>,
     events: AgentEventHub,
@@ -300,6 +320,20 @@ impl CaptureService {
         requests: Vec<DownloadRequest>,
         origin: CaptureOrigin,
     ) -> Result<Value, CaptureError> {
+        match self.submit_with_receipt(requests, origin).await {
+            CaptureSubmission::Prompt(result) => result,
+            CaptureSubmission::Quiet { error, receipt, .. } => match error {
+                Some(error) => Err(error),
+                None => Ok(json!(receipt)),
+            },
+        }
+    }
+
+    pub(crate) async fn submit_with_receipt(
+        &self,
+        requests: Vec<DownloadRequest>,
+        origin: CaptureOrigin,
+    ) -> CaptureSubmission {
         let requests = requests
             .into_iter()
             .flat_map(split_batch)
@@ -312,40 +346,83 @@ impl CaptureService {
             )
         });
         if requests.is_empty() {
-            return Ok(json!({ "taskIds": [] }));
+            return CaptureSubmission::Prompt(Ok(json!({ "taskIds": [] })));
         }
-        if origin == CaptureOrigin::SystemOpen && policy.silent {
-            return self
-                .create_all(requests, None, policy.skip_selection, None)
-                .await;
+        if !policy.silent || origin == CaptureOrigin::Prompt {
+            let result = self
+                .enqueue(requests, route.as_ref())
+                .await
+                .map(|ids| json!({ "transactionIds": ids }));
+            return CaptureSubmission::Prompt(result);
         }
-        if origin == CaptureOrigin::External && policy.silent {
-            let save_dir = policy.remembered_save_dir.as_deref();
-            return self
-                .create_all(
-                    requests,
-                    save_dir,
-                    policy.skip_selection,
-                    route.as_ref().filter(|_| policy.auto_category),
-                )
-                .await;
+        let external = origin == CaptureOrigin::External;
+        let requested = requests.len();
+        let CreatedCaptures { receipt, error } = self
+            .create_all(
+                requests,
+                policy.remembered_save_dir.as_deref().filter(|_| external),
+                policy.skip_selection,
+                route.as_ref().filter(|_| external && policy.auto_category),
+                origin == CaptureOrigin::SystemOpen || requested == 1,
+            )
+            .await;
+        let quiet = self.shell.record_quiet_batch(
+            requested - receipt.unknown - receipt.creation_unknown,
+            receipt.created_count,
+        );
+        CaptureSubmission::Quiet {
+            receipt,
+            error,
+            quiet,
         }
-        self.enqueue(requests, route.as_ref()).await
     }
 
-    /// 直接建任务（不经确认）。建成的任务随后以 [`AgentEvent::CaptureTasksStarted`] 通知官方
-    /// UI；单任务按两个窗口开关登记冷启动意图，批量请求不自动拉起下载提示窗口。
+    pub(crate) fn system_open_batch_policy(&self) -> SystemOpenBatchPolicy {
+        self.events.inspect(|snapshot| {
+            let preferences = &snapshot.preferences.values;
+            let policy = ExternalPolicy::from_preferences(preferences);
+            if policy.silent {
+                SystemOpenBatchPolicy::Quiet {
+                    skip_selection: policy.skip_selection,
+                }
+            } else {
+                SystemOpenBatchPolicy::Confirm(crate::category_dir::category_route(preferences))
+            }
+        })
+    }
+
+    /// Keep the results of each expanded quiet link even if a later create fails.
+    pub(crate) async fn submit_quiet_system_open_batch_link(
+        &self,
+        request: DownloadRequest,
+        skip_selection: bool,
+    ) -> CaptureReceipt {
+        let CreatedCaptures { receipt, error } = self
+            .create_all(split_batch(request), None, skip_selection, None, false)
+            .await;
+        if let Some(error) = error {
+            tracing::debug!(%error, "system-open batch link stopped early");
+        }
+        receipt
+    }
+
+    /// Preserve task-window intents for singleton captures without turning a partial batch into one.
     async fn create_all(
         &self,
         requests: Vec<DownloadRequest>,
         fallback_save_dir: Option<&str>,
         unattended: bool,
         route: Option<&CategoryRouteDto>,
-    ) -> Result<Value, CaptureError> {
-        let single_request = requests.len() == 1;
-        let mut task_ids = Vec::with_capacity(requests.len());
-        let mut started = Vec::with_capacity(requests.len());
-        let mut outcome = Ok(());
+        allow_windows: bool,
+    ) -> CreatedCaptures {
+        let requested = requests.len();
+        let single_request = requested == 1;
+        let mut receipt = CaptureReceipt {
+            task_ids: Vec::with_capacity(requested),
+            ..Default::default()
+        };
+        let mut started = Vec::new();
+        let mut error = None;
         for request in requests {
             let plan = CategoryPlan::of(&request, route);
             let mut create = captured_create_request(request);
@@ -357,28 +434,53 @@ impl CaptureService {
                     }
                 }
             }
-            let created = match self.create(create, None, unattended, None).await {
+            let mut queued = false;
+            let created = match self
+                .create(create, None, unattended, Some(&mut queued))
+                .await
+            {
                 Ok(created) => created,
-                Err(error) => {
-                    outcome = Err(error);
+                Err(err) => {
+                    receipt.outcome_unknown = err.outcome_unknown(queued);
+                    receipt.unknown = usize::from(receipt.outcome_unknown);
+                    receipt.rejected = usize::from(!receipt.outcome_unknown);
+                    receipt.unattempted = requested - receipt.accepted - 1;
+                    receipt.unsafe_to_replay = receipt.accepted != 0 || receipt.outcome_unknown;
+                    error = Some(err);
                     break;
                 }
             };
-            let task_id = created.get("taskId").cloned().unwrap_or(Value::Null);
-            if let Some(id) = task_id.as_str() {
-                started.push(id.to_owned());
+            receipt.accepted += 1;
+            let task_id = created["taskId"].as_str();
+            if let Some(id) = task_id {
+                receipt.task_ids.push(id.to_owned());
             }
-            task_ids.push(task_id);
+            match created["created"].as_bool() {
+                Some(true) => {
+                    receipt.created_count += 1;
+                    if let Some(id) = task_id {
+                        started.push(id.to_owned());
+                    }
+                }
+                Some(false) => {}
+                None => receipt.creation_unknown += 1,
+            }
         }
-        // 批量只成功首项后失败，也不能被 UI 误认为单任务用户意图。
-        if !started.is_empty() && (single_request || started.len() > 1) {
-            if single_request && let [task_id] = started.as_slice() {
+        if !started.is_empty() {
+            let window_intent = allow_windows && single_request;
+            if window_intent && let [task_id] = started.as_slice() {
                 self.shell.launch_for_task_windows(task_id);
             }
-            self.events
-                .publish(AgentEvent::CaptureTasksStarted(started));
+            // Keep the existing multi-ID notice, but never let one success
+            // from a batch masquerade as a single-download window intent.
+            let event = if window_intent || started.len() > 1 {
+                AgentEvent::CaptureTasksStarted(started)
+            } else {
+                AgentEvent::CaptureBatchTasksStarted(started)
+            };
+            self.events.publish(event);
         }
-        outcome.map(|()| json!({ "taskIds": task_ids }))
+        CreatedCaptures { receipt, error }
     }
 
     /// 插件页面脚本调用开始的任务（`daemon.plugin.pageInvoke` 应答）按单任务静默捕获同一规则
@@ -417,31 +519,64 @@ impl CaptureService {
         &self,
         requests: Vec<DownloadRequest>,
         route: Option<&CategoryRouteDto>,
-    ) -> Result<Value, CaptureError> {
-        let transaction_ids = {
-            let mut pending = self.pending.lock().await;
-            if pending.len() + requests.len() > CAPTURE_CAPACITY {
-                return Err(CaptureError::Full);
+    ) -> Result<Vec<String>, CaptureError> {
+        let mut pending = self.pending.lock().await;
+        let mut transaction_ids = Vec::new();
+        Self::enqueue_wrapper(&mut pending, requests, route, &mut transaction_ids)?;
+        self.publish_pending(&pending);
+        Ok(transaction_ids)
+    }
+
+    /// Each wrapper must fit atomically, but publish the resulting queue only once.
+    pub(crate) async fn enqueue_system_open_batch(
+        &self,
+        wrappers: Vec<DownloadRequest>,
+        route: Option<&CategoryRouteDto>,
+    ) -> (Vec<String>, usize) {
+        if wrappers.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let mut pending = self.pending.lock().await;
+        let mut transaction_ids = Vec::new();
+        let mut rejected = 0;
+        for wrapper in wrappers {
+            let requests = split_batch(wrapper);
+            let count = requests.len();
+            if Self::enqueue_wrapper(&mut pending, requests, route, &mut transaction_ids).is_err() {
+                rejected += count;
             }
-            let mut transaction_ids = Vec::with_capacity(requests.len());
-            for request in requests {
-                let category = CategoryPlan::of(&request, route);
-                let mut public = pending_capture_dto(&request);
-                if let Some(plan) = &category {
-                    public.save_dir.clone_from(&plan.prefill);
-                }
-                transaction_ids.push(public.transaction_id.clone());
-                pending.push_back(CaptureTransaction {
-                    public,
-                    request,
-                    category,
-                    group_creation: None,
-                });
+        }
+        if !transaction_ids.is_empty() {
+            self.publish_pending(&pending);
+        }
+        (transaction_ids, rejected)
+    }
+
+    fn enqueue_wrapper(
+        pending: &mut VecDeque<CaptureTransaction>,
+        requests: Vec<DownloadRequest>,
+        route: Option<&CategoryRouteDto>,
+        transaction_ids: &mut Vec<String>,
+    ) -> Result<(), CaptureError> {
+        if pending.len() + requests.len() > CAPTURE_CAPACITY {
+            return Err(CaptureError::Full);
+        }
+        transaction_ids.reserve(requests.len());
+        for request in requests {
+            let category = CategoryPlan::of(&request, route);
+            let mut public = pending_capture_dto(&request);
+            if let Some(plan) = &category {
+                public.save_dir.clone_from(&plan.prefill);
             }
-            transaction_ids
-        };
-        self.publish().await;
-        Ok(json!({ "transactionIds": transaction_ids }))
+            transaction_ids.push(public.transaction_id.clone());
+            pending.push_back(CaptureTransaction {
+                public,
+                request,
+                category,
+                group_creation: None,
+            });
+        }
+        Ok(())
     }
 
     /// 用户选定的本机 `.torrent`（已上传为 daemon blob）直接建任务；`options.unattended`
@@ -492,7 +627,7 @@ impl CaptureService {
             .ok_or(CaptureError::NotFound)?
             .request
             .clone();
-        let request = merge_confirmed_request(captured, confirmed).request;
+        let request = merge_confirmed_request(captured, confirmed, false).request;
         if !supports_manifest(&request) {
             return Ok(ResolvePreviewResponse {
                 name: String::new(),
@@ -516,7 +651,7 @@ impl CaptureService {
         Ok(preview)
     }
 
-    /// 最终选择建组：无效条目不占用事务；daemon 失败可重试，成功后单次消费。
+    /// 最终选择建组：无效条目不占用事务；确定失败可重试，成功或结局不明时消费事务。
     ///
     /// 创建工作独立存活于调用者：UI 取消等待不能解除尚在运行的 single-flight 锁。
     /// 同一事务创建期间，包括旧 `resolve` 在内的再次确认/拒绝都返回 Conflict。
@@ -569,11 +704,21 @@ impl CaptureService {
         let transaction_id = transaction_id.to_owned();
         tokio::spawn(async move {
             let _claim = claim;
-            let created: CreateGroupResponse = service
+            let mut queued = false;
+            let created: Result<CreateGroupResponse, CaptureError> = service
                 .daemon
-                .call(fluxdown_protocol::method::DAEMON_GROUP_CREATE, Some(request))
+                .call_with_delivery(
+                    fluxdown_protocol::method::DAEMON_GROUP_CREATE,
+                    Some(request),
+                    Some(&mut queued),
+                )
                 .await
-                .map_err(CaptureError::Daemon)?;
+                .map_err(CaptureError::Daemon);
+            let outcome = match &created {
+                Ok(_) => CaptureOutcome::Accepted,
+                Err(error) if error.outcome_unknown(queued) => CaptureOutcome::Uncertain,
+                Err(_) => return created,
+            };
             {
                 let mut pending = service.pending.lock().await;
                 let index = pending
@@ -581,9 +726,10 @@ impl CaptureService {
                     .position(|transaction| transaction.public.transaction_id == transaction_id)
                     .ok_or(CaptureError::NotFound)?;
                 pending.remove(index).ok_or(CaptureError::NotFound)?;
-                service.record_outcome(&transaction_id, Some(CaptureOutcome::Accepted));
+                service.record_outcome(&transaction_id, Some(outcome));
             }
             service.publish().await;
+            let created = created?;
             if let Some(save_auth) = save_auth
                 && let Err(error) = service
                     .daemon
@@ -614,6 +760,7 @@ impl CaptureService {
         accepted: bool,
         failed: bool,
         disable_category_route: bool,
+        file_name_explicit: bool,
         confirmed: Option<CreateTaskRequest>,
     ) -> Result<Value, CaptureError> {
         let outcome = if accepted {
@@ -630,7 +777,7 @@ impl CaptureService {
             return Ok(json!({ "accepted": false }));
         }
         let mut spec = match confirmed {
-            Some(confirmed) => merge_confirmed_request(request, confirmed),
+            Some(confirmed) => merge_confirmed_request(request, confirmed, file_name_explicit),
             None => captured_create_request(request),
         };
         if !disable_category_route && let Some(plan) = category {
@@ -649,13 +796,17 @@ impl CaptureService {
             capture: self,
             id: transaction_id,
             queued: false,
-            accepted: false,
+            outcome: None,
         };
         let created = self
             .create(spec, None, false, Some(&mut confirming.queued))
-            .await?;
-        confirming.accepted = true;
-        Ok(created)
+            .await;
+        confirming.outcome = match &created {
+            Ok(_) => Some(CaptureOutcome::Accepted),
+            Err(error) if error.not_submitted() => Some(CaptureOutcome::Failed),
+            Err(_) => None,
+        };
+        created
     }
 
     async fn create(
@@ -674,6 +825,8 @@ impl CaptureService {
                     unattended,
                     hint_file_size: spec.hint_file_size,
                     name_hint: spec.name_hint,
+                    name_is_hint: spec.name_is_hint,
+                    browser_source: spec.browser_source,
                     category_route: spec.category_route,
                 }),
                 queued,
@@ -683,8 +836,17 @@ impl CaptureService {
     }
 
     async fn publish(&self) {
-        self.events
-            .publish(AgentEvent::PendingCapturesChanged(self.list().await));
+        let pending = self.pending.lock().await;
+        self.publish_pending(&pending);
+    }
+
+    fn publish_pending(&self, pending: &VecDeque<CaptureTransaction>) {
+        self.events.publish(AgentEvent::PendingCapturesChanged(
+            pending
+                .iter()
+                .map(|transaction| transaction.public.clone())
+                .collect(),
+        ));
     }
 }
 
@@ -767,10 +929,10 @@ pub(crate) fn merge_offline_request(
         http_password: form.http_password,
         save_site_auth: false,
     };
-    merge_confirmed_request(captured, confirmed).request
+    merge_confirmed_request(captured, confirmed, false).request
 }
 
-/// 捕获请求 → UI 可见摘要：只暴露头名与是否带 Cookie，不含任何值。
+/// Summarize request context for the UI without exposing header values or the body.
 fn pending_capture_dto(request: &DownloadRequest) -> PendingCaptureDto {
     let mut header_names = request
         .headers
@@ -785,16 +947,50 @@ fn pending_capture_dto(request: &DownloadRequest) -> PendingCaptureDto {
         .iter()
         .flatten()
         .any(|(name, value)| name.eq_ignore_ascii_case("cookie") && !value.trim().is_empty());
+    let has_cookies = !request.cookies.trim().is_empty() || cookie_header;
+    let plain_get = request
+        .method
+        .as_deref()
+        .is_none_or(|method| method.eq_ignore_ascii_case("GET"))
+        && request.body.is_none()
+        && request.audio_url.is_none()
+        && request.referrer.trim().is_empty()
+        && !has_cookies
+        && request
+            .headers
+            .as_ref()
+            .is_none_or(|headers| headers.is_empty());
+    let name_hints = request.name_hints.as_ref().and_then(|hints| {
+        let bounded = |hint: Option<&str>| {
+            let hint: String = hint?
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(256)
+                .collect();
+            let trimmed = hint.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let page_title = bounded(hints.page_title.as_deref());
+        let link_text = bounded(hints.link_text.as_deref());
+        (page_title.is_some() || link_text.is_some()).then_some(
+            fluxdown_protocol::CaptureNameHints {
+                page_title,
+                link_text,
+            },
+        )
+    });
     PendingCaptureDto {
         transaction_id: Uuid::new_v4().to_string(),
         url: request.url.clone(),
         file_name: request.filename.clone(),
+        name_hints,
         created_at_unix_ms: now_unix_ms(),
         file_size: request.file_size.unwrap_or(0).max(0),
         referrer: request.referrer.clone(),
         save_dir: request.save_dir.clone(),
-        has_cookies: !request.cookies.trim().is_empty() || cookie_header,
+        has_cookies,
         header_names,
+        plain_get,
     }
 }
 
@@ -803,20 +999,15 @@ fn pending_capture_dto(request: &DownloadRequest) -> PendingCaptureDto {
 /// 对不上的普通链接而丢掉 Cookie / Referer / 请求头。单 URL 原样保留；多 URL 只共享
 /// Cookie / Referer / 请求头 / 保存目录，文件名 / method / body / 音频轨 / 大小是单请求语义，丢弃。
 fn split_batch(request: DownloadRequest) -> Vec<DownloadRequest> {
-    let urls = request
-        .url
-        .lines()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    if urls.len() <= 1 {
+    if batch_urls(&request.url).nth(1).is_none() {
         return vec![request];
     }
-    urls.into_iter()
+    batch_urls(&request.url)
         .map(|url| DownloadRequest {
-            url,
+            url: url.to_owned(),
             filename: String::new(),
+            name_hints: None,
+            browser_source: None,
             save_dir: request.save_dir.clone(),
             referrer: request.referrer.clone(),
             cookies: request.cookies.clone(),
@@ -837,6 +1028,8 @@ struct CaptureCreate {
     hint_file_size: Option<i64>,
     /// 表单改了名时，浏览器定下的原始名：用户名缺扩展名时引擎借它的扩展名补全。
     name_hint: Option<String>,
+    name_is_hint: bool,
+    browser_source: Option<fluxdown_protocol::daemon::BrowserSource>,
     /// 由 [`CategoryPlan::apply`] 设置；`None` = 保存目录即最终目录。
     category_route: Option<CategoryRouteDto>,
 }
@@ -869,6 +1062,8 @@ fn captured_create_request(request: DownloadRequest) -> CaptureCreate {
         },
         hint_file_size,
         name_hint: None,
+        name_is_hint: true,
+        browser_source: request.browser_source,
         category_route: None,
     }
 }
@@ -890,10 +1085,12 @@ fn referrer_edited(form: &str, captured: &str) -> bool {
 fn merge_confirmed_request(
     captured: DownloadRequest,
     mut confirmed: CreateTaskRequest,
+    file_name_explicit: bool,
 ) -> CaptureCreate {
     let CaptureCreate {
         request: base,
         hint_file_size,
+        browser_source,
         ..
     } = captured_create_request(captured);
     confirmed.url = base.url;
@@ -901,6 +1098,8 @@ fn merge_confirmed_request(
     confirmed.body = base.body;
     confirmed.audio_url = base.audio_url;
     confirmed.torrent_b64 = None;
+    let name_is_hint = confirmed.file_name.trim().is_empty()
+        || (!file_name_explicit && confirmed.file_name.trim() == base.file_name.trim());
     let name_hint = if confirmed.file_name.trim().is_empty() {
         confirmed.file_name = base.file_name;
         None
@@ -927,6 +1126,8 @@ fn merge_confirmed_request(
         request: confirmed,
         hint_file_size,
         name_hint,
+        name_is_hint,
+        browser_source,
         category_route: None,
     }
 }
@@ -958,11 +1159,16 @@ fn merge_group_request(
     mut request: CreateGroupRequest,
     context: &CreateTaskRequest,
 ) -> Result<CreateGroupRequest, CaptureError> {
-    let base = captured_create_request(captured).request;
+    let CaptureCreate {
+        request: base,
+        browser_source,
+        ..
+    } = captured_create_request(captured);
     if !supports_manifest(&base) {
         return Err(CaptureError::InvalidGroup);
     }
     request.source_url = base.url;
+    request.browser_source = browser_source;
     fill_if_blank(&mut request.cookies, base.cookies);
     let referrer_edited = referrer_edited(&request.referrer, &base.referrer);
     fill_if_blank(&mut request.referrer, base.referrer);
@@ -1056,6 +1262,20 @@ pub enum CaptureError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Platform(#[from] crate::platform::PlatformError),
+}
+
+impl CaptureError {
+    fn not_submitted(&self) -> bool {
+        matches!(self, Self::Daemon(error)
+            if error.reason == Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted))
+    }
+
+    fn outcome_unknown(&self, queued: bool) -> bool {
+        !self.not_submitted()
+            && matches!(self, Self::Daemon(error)
+                if error.reason == Some(fluxdown_protocol::ErrorReason::RpcReplyLost)
+                    || (queued && matches!(error.code, ApplicationErrorCode::Unavailable | ApplicationErrorCode::Timeout)))
+    }
 }
 
 /// daemon 专用二进制上传端点（`POST /blobs/{torrents|plugins}`）的客户端。
@@ -1185,7 +1405,7 @@ pub enum BlobError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1303,10 +1523,24 @@ mod tests {
             ))
         });
         let after_queue = service_with_daemon(json!({}), Arc::new(unavailable));
-        for (capture, expected) in [(&disconnected, "failed"), (&after_queue, "uncertain")] {
+        let drained = service_with_daemon(
+            json!({}),
+            Arc::new(crate::daemon_client::DaemonClient::answering(|_| {
+                Err(RpcErrorObject::application(
+                    "daemon unavailable",
+                    RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                        .with_reason(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted),
+                ))
+            })),
+        );
+        for (capture, expected) in [
+            (&disconnected, "failed"),
+            (&drained, "failed"),
+            (&after_queue, "uncertain"),
+        ] {
             let id = queued_capture(capture, captured()).await;
             assert!(matches!(
-                capture.resolve(&id, true, false, false, None).await,
+                capture.resolve(&id, true, false, false, false, None).await,
                 Err(CaptureError::Daemon(error))
                     if error.code == ApplicationErrorCode::Unavailable
             ));
@@ -1314,6 +1548,44 @@ mod tests {
                 capture.statuses(std::slice::from_ref(&id)).await[&id],
                 expected
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_capture_receipt_distinguishes_drained_command_from_lost_reply() {
+        use fluxdown_protocol::ErrorReason;
+
+        for (reason, unknown) in [
+            (ErrorReason::RpcRequestNotSubmitted, false),
+            (ErrorReason::RpcReplyLost, true),
+        ] {
+            let daemon = crate::daemon_client::DaemonClient::answering(move |_| {
+                Err(RpcErrorObject::application(
+                    "daemon unavailable",
+                    RpcErrorData::new(ApplicationErrorCode::Unavailable, true).with_reason(reason),
+                ))
+            });
+            let capture = service_with_daemon(
+                json!({ "download.silent_download": true }),
+                Arc::new(daemon),
+            );
+            let submission = capture
+                .submit_with_receipt(vec![captured(), captured()], CaptureOrigin::External)
+                .await;
+            let super::CaptureSubmission::Quiet {
+                receipt,
+                error: Some(_),
+                ..
+            } = submission
+            else {
+                panic!("expected failed silent capture");
+            };
+            assert_eq!(receipt.accepted, 0);
+            assert_eq!(receipt.rejected, usize::from(!unknown));
+            assert_eq!(receipt.unknown, usize::from(unknown));
+            assert_eq!(receipt.unattempted, 1);
+            assert_eq!(receipt.outcome_unknown, unknown);
+            assert_eq!(receipt.unsafe_to_replay, unknown);
         }
     }
 
@@ -1327,7 +1599,7 @@ mod tests {
         for index in 0..=super::CAPTURE_OUTCOME_CAPACITY {
             let id = queued_capture(&capture, captured()).await;
             capture
-                .resolve(&id, true, false, false, None)
+                .resolve(&id, true, false, false, false, None)
                 .await
                 .expect("daemon received the capture");
             if index < 2 {
@@ -1504,6 +1776,7 @@ mod tests {
                             true,
                             false,
                             true,
+                            false,
                             Some(form(json!({
                                 "url": "https://example.com/a.bin",
                                 "saveDir": "/category"
@@ -1567,6 +1840,8 @@ mod tests {
         DownloadRequest {
             url: "https://example.com/a.bin".to_owned(),
             filename: "a.bin".to_owned(),
+            name_hints: None,
+            browser_source: None,
             save_dir: "/captured".to_owned(),
             referrer: "https://example.com/page".to_owned(),
             cookies: "sid=1".to_owned(),
@@ -1642,8 +1917,9 @@ mod tests {
             "userAgent": "Form/2",
             "headers": { "authorization": "Bearer form", "accept": "form/type" },
         }));
-        let preview =
-            into_preview_request(merge_confirmed_request(get_capture(), context.clone()).request);
+        let preview = into_preview_request(
+            merge_confirmed_request(get_capture(), context.clone(), false).request,
+        );
         assert_eq!(preview.url, captured().url);
         assert_eq!(preview.cookies, "sid=1");
         assert_eq!(preview.referrer, captured().referrer);
@@ -1663,7 +1939,25 @@ mod tests {
         selected
             .extra_headers
             .insert("accept".to_owned(), "selected/type".to_owned());
-        let merged = merge_group_request(get_capture(), selected, &context).expect("merge group");
+        selected.browser_source = Some(fluxdown_protocol::daemon::BrowserSource {
+            page_url: Some("https://form.example/".to_owned()),
+            first_url: None,
+        });
+        let mut captured_request = get_capture();
+        captured_request.browser_source = Some(fluxdown_protocol::daemon::BrowserSource {
+            page_url: Some("https://original.example/downloads".to_owned()),
+            first_url: Some("https://original.example/start".to_owned()),
+        });
+        let merged =
+            merge_group_request(captured_request, selected, &context).expect("merge group");
+        let wire = serde_json::to_value(&merged).expect("serialize group request");
+        assert_eq!(
+            wire["browserSource"],
+            json!({
+                "pageUrl": "https://original.example/downloads",
+                "firstUrl": "https://original.example/start",
+            })
+        );
         assert_eq!(merged.source_url, captured().url);
         assert_eq!(merged.save_dir, "/selected");
         assert_eq!(merged.queue_id, "selected-queue");
@@ -1738,11 +2032,11 @@ mod tests {
             ));
             assert_eq!(capture.list().await.len(), 1);
             capture
-                .resolve(&id, false, false, false, None)
+                .resolve(&id, false, false, false, false, None)
                 .await
                 .expect("legacy rejection");
             assert!(matches!(
-                capture.resolve(&id, false, false, false, None).await,
+                capture.resolve(&id, false, false, false, false, None).await,
                 Err(CaptureError::NotFound)
             ));
         }
@@ -1765,14 +2059,14 @@ mod tests {
 
         let id = queued_capture(&capture, get_capture()).await;
         capture
-            .resolve(&id, false, true, false, None)
+            .resolve(&id, false, true, false, false, None)
             .await
             .expect("release as failed");
         assert_eq!(status(capture.clone(), id.clone()).await, "failed");
 
         let id = queued_capture(&capture, get_capture()).await;
         capture
-            .resolve(&id, false, false, false, None)
+            .resolve(&id, false, false, false, false, None)
             .await
             .expect("user rejection");
         assert_eq!(status(capture.clone(), id).await, "rejected");
@@ -1824,7 +2118,7 @@ mod tests {
             assert_eq!(capture.list().await.len(), 1);
         }
         capture
-            .resolve(&id, false, false, false, None)
+            .resolve(&id, false, false, false, false, None)
             .await
             .expect("transaction remains rejectable");
     }
@@ -1834,9 +2128,9 @@ mod tests {
         tokio::sync::oneshot::Sender<Result<Value, RpcErrorData>>,
     );
 
-    type TestSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+    pub(crate) type TestSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
-    async fn socket_request(socket: &mut TestSocket) -> RpcRequest {
+    pub(crate) async fn socket_request(socket: &mut TestSocket) -> RpcRequest {
         loop {
             let frame = socket
                 .next()
@@ -1849,7 +2143,7 @@ mod tests {
         }
     }
 
-    async fn socket_response(socket: &mut TestSocket, response: RpcResponse) {
+    pub(crate) async fn socket_response(socket: &mut TestSocket, response: RpcResponse) {
         socket
             .send(tokio_tungstenite::tungstenite::Message::Text(
                 serde_json::to_string(&response)
@@ -1859,12 +2153,10 @@ mod tests {
             .await
             .expect("send response");
     }
-
-    async fn authenticate_test_daemon(socket: &mut TestSocket, token: &str) {
+    pub(crate) async fn prove_test_daemon(socket: &mut TestSocket, token: &str) {
         use fluxdown_protocol::handshake::{
             AuthChallengeParams, AuthProveParams, server_proof, verify_client_proof,
         };
-        use fluxdown_protocol::{ServiceHello, ServiceRole, Snapshot, SnapshotBody};
 
         let challenge = socket_request(socket).await;
         let params: AuthChallengeParams =
@@ -1895,7 +2187,17 @@ mod tests {
             RpcResponse::success(prove.id, json!({ "authenticated": true })),
         )
         .await;
+    }
+
+    pub(crate) async fn send_test_daemon_hello(
+        socket: &mut TestSocket,
+        version: &str,
+        capabilities: Vec<String>,
+    ) {
+        use fluxdown_protocol::{ServiceHello, ServiceRole};
+
         let hello = socket_request(socket).await;
+        assert_eq!(hello.method, fluxdown_protocol::method::SYSTEM_HELLO);
         socket_response(
             socket,
             RpcResponse::success(
@@ -1903,15 +2205,21 @@ mod tests {
                 serde_json::to_value(ServiceHello::new(
                     ServiceRole::Daemon,
                     "daemon",
-                    "test",
+                    version,
                     "capture-test",
-                    Vec::new(),
+                    capabilities,
                 ))
                 .expect("hello"),
             ),
         )
         .await;
+    }
+
+    pub(crate) async fn send_test_daemon_snapshot(socket: &mut TestSocket) {
+        use fluxdown_protocol::{Snapshot, SnapshotBody};
+
         let snapshot = socket_request(socket).await;
+        assert_eq!(snapshot.method, fluxdown_protocol::method::SYSTEM_SNAPSHOT);
         socket_response(
             socket,
             RpcResponse::success(
@@ -1925,6 +2233,12 @@ mod tests {
             ),
         )
         .await;
+    }
+
+    pub(crate) async fn authenticate_test_daemon(socket: &mut TestSocket, token: &str) {
+        prove_test_daemon(socket, token).await;
+        send_test_daemon_hello(socket, "test", Vec::new()).await;
+        send_test_daemon_snapshot(socket).await;
     }
 
     /// 真实 agent RPC 传输，测试控制 daemon 完成时间与失败结果来覆盖事务状态转换。
@@ -2009,6 +2323,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lost_confirmation_reply_finishes_capture_without_allowing_browser_fallback() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (capture, mut calls, _events, stop, server) = daemon_service().await;
+            for (group_create, expected_method) in [
+                (false, fluxdown_protocol::method::DAEMON_TASK_CREATE),
+                (true, fluxdown_protocol::method::DAEMON_GROUP_CREATE),
+            ] {
+                let id = queued_capture(&capture, get_capture()).await;
+                let worker = tokio::spawn({
+                    let capture = Arc::clone(&capture);
+                    let id = id.clone();
+                    async move {
+                        if group_create {
+                            capture
+                                .create_group(&id, group(), form(json!({ "url": "" })))
+                                .await
+                                .map(|_| ())
+                        } else {
+                            capture
+                                .resolve(&id, true, false, false, false, None)
+                                .await
+                                .map(|_| ())
+                        }
+                    }
+                });
+                let (request, reply) = calls.recv().await.expect("create call");
+                assert_eq!(request.method, expected_method);
+                reply
+                    .send(Err(RpcErrorData::new(
+                        ApplicationErrorCode::Unavailable,
+                        true,
+                    )
+                    .with_reason(fluxdown_protocol::ErrorReason::RpcReplyLost)))
+                    .expect("send outcome");
+                assert!(matches!(
+                    worker.await.expect("join capture"),
+                    Err(CaptureError::Daemon(error))
+                        if error.reason == Some(fluxdown_protocol::ErrorReason::RpcReplyLost)
+                ));
+                assert_eq!(
+                    capture.statuses(std::slice::from_ref(&id)).await[&id],
+                    "uncertain"
+                );
+                assert!(matches!(
+                    capture.resolve(&id, false, false, false, false, None).await,
+                    Err(CaptureError::NotFound)
+                ));
+            }
+            stop.send(()).expect("stop daemon");
+            server.await.expect("join daemon");
+        })
+        .await
+        .expect("confirmation outcome deadline");
+    }
+
+    #[tokio::test]
     async fn capture_notifications_preserve_single_intents_and_batch_boundaries() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (capture, mut calls, daemon_events, stop, server) = daemon_service().await;
@@ -2019,40 +2389,40 @@ mod tests {
                 },
             ));
             let (mut events, _) = capture.events.subscribe_and_snapshot();
-            let single = {
-                let capture = Arc::clone(&capture);
-                tokio::spawn(async move {
-                    capture
-                        .submit(get_capture(), CaptureOrigin::SystemOpen)
-                        .await
-                })
-            };
-            let (request, reply) = calls.recv().await.expect("single create");
-            assert_eq!(
-                request.method,
-                fluxdown_protocol::method::DAEMON_TASK_CREATE
-            );
-            reply
-                .send(Ok(json!({ "taskId": "single" })))
-                .expect("created single");
-            single
-                .await
-                .expect("single caller")
-                .expect("single capture");
-            assert!(matches!(
-                &events.try_recv().expect("single notification").event,
-                ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if *ids == ["single"]
-            ));
+            for origin in [CaptureOrigin::SystemOpen, CaptureOrigin::External] {
+                let single = {
+                    let capture = Arc::clone(&capture);
+                    tokio::spawn(async move { capture.submit(get_capture(), origin).await })
+                };
+                let (request, reply) = calls.recv().await.expect("single create");
+                assert_eq!(
+                    request.method,
+                    fluxdown_protocol::method::DAEMON_TASK_CREATE
+                );
+                reply
+                    .send(Ok(json!({ "taskId": "single", "created": true })))
+                    .expect("created single");
+                single
+                    .await
+                    .expect("single caller")
+                    .expect("single capture");
+                assert!(matches!(
+                    &events.try_recv().expect("single notification").event,
+                    ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if *ids == ["single"]
+                ));
+            }
 
-            for fail_second in [false, true] {
+            for (origin, fail_second) in [
+                (CaptureOrigin::SystemOpen, false),
+                (CaptureOrigin::SystemOpen, true),
+                (CaptureOrigin::External, false),
+                (CaptureOrigin::External, true),
+            ] {
                 let batch = {
                     let capture = Arc::clone(&capture);
                     tokio::spawn(async move {
                         capture
-                            .submit_many(
-                                vec![get_capture(), get_capture()],
-                                CaptureOrigin::SystemOpen,
-                            )
+                            .submit_many(vec![get_capture(), get_capture()], origin)
                             .await
                     })
                 };
@@ -2062,7 +2432,7 @@ mod tests {
                     fluxdown_protocol::method::DAEMON_TASK_CREATE
                 );
                 reply
-                    .send(Ok(json!({ "taskId": "first" })))
+                    .send(Ok(json!({ "taskId": "first", "created": true })))
                     .expect("first created");
                 let (request, reply) = calls.recv().await.expect("batch second create");
                 assert_eq!(
@@ -2080,16 +2450,14 @@ mod tests {
                         batch.await.expect("batch caller"),
                         Err(CaptureError::Daemon(_))
                     ));
-                    assert!(
-                        matches!(
-                            events.try_recv(),
-                            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-                        ),
-                        "partial batch must not become a single-task window intent"
-                    );
+                    assert!(matches!(
+                        &events.try_recv().expect("partial batch notification").event,
+                        ServiceEvent::Agent(AgentEvent::CaptureBatchTasksStarted(ids))
+                            if *ids == ["first"]
+                    ));
                 } else {
                     reply
-                        .send(Ok(json!({ "taskId": "second" })))
+                        .send(Ok(json!({ "taskId": "second", "created": true })))
                         .expect("second created");
                     batch.await.expect("batch caller").expect("batch capture");
                     assert!(matches!(
@@ -2106,6 +2474,63 @@ mod tests {
         })
         .await
         .expect("capture notification lifecycle");
+    }
+
+    #[tokio::test]
+    async fn silent_external_singleton_replays_task_window_intent_after_snapshot() {
+        use fluxdown_protocol::method::{DAEMON_SELECTION_SUBSCRIBE, DAEMON_TASK_CREATE};
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut capture, mut calls, _daemon_events, stop, server) = daemon_service().await;
+            let shell = crate::shell::ShellState::new(
+                crate::shell::TrayAvailability::Unavailable(
+                    fluxdown_protocol::TrayUnavailableReason::NoHost,
+                ),
+                Arc::clone(&capture.daemon),
+                capture.events.clone(),
+            );
+            Arc::get_mut(&mut capture).expect("unshared service").shell = Arc::clone(&shell);
+            capture.events.publish(AgentEvent::PreferencesChanged(
+                fluxdown_protocol::AgentPreferencesDto {
+                    revision: 1,
+                    values: preferences(json!({
+                        (SILENT_DOWNLOAD_PREF): true,
+                        "desktop.progress_window": false,
+                        "desktop.completion_window": true,
+                    })),
+                },
+            ));
+
+            // The UI has sent hello but has not subscribed to events or taken its snapshot.
+            tokio::join!(shell.ui_connected(), async {
+                let (request, reply) = calls.recv().await.expect("selection subscription");
+                assert_eq!(request.method, DAEMON_SELECTION_SUBSCRIBE);
+                reply.send(Ok(json!({"ok": true}))).expect("reply");
+            });
+            let (result, ()) = tokio::join!(
+                capture.submit(get_capture(), CaptureOrigin::External),
+                async {
+                    let (request, reply) = calls.recv().await.expect("silent create");
+                    assert_eq!(request.method, DAEMON_TASK_CREATE);
+                    reply
+                        .send(Ok(json!({"taskId": "external", "created": true})))
+                        .expect("created task");
+                },
+            );
+            result.expect("external capture");
+
+            let (mut events, _) = capture.events.subscribe_and_snapshot();
+            shell.ui_snapshot_ready();
+            assert!(matches!(
+                &events.try_recv().expect("late UI received the task intent").event,
+                ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if *ids == ["external"]
+            ));
+
+            stop.send(()).expect("stop test daemon");
+            server.await.expect("daemon server");
+        })
+        .await
+        .expect("external task-window replay deadline");
     }
 
     /// 系统打开的磁力 / `.torrent` 文件：仅「免打扰下载」与「跳过二次选择」同时开启才 `unattended`。
@@ -2292,7 +2717,7 @@ mod tests {
                 assert!(!wire.contains(secret), "{secret}");
             }
             assert_eq!(capture.list().await[0].transaction_id, id);
-            capture.resolve(&id, false, false, false, None).await.expect("still rejectable");
+            capture.resolve(&id, false, false, false, false, None).await.expect("still rejectable");
             assert!(calls.try_recv().is_err(), "preview did not create any task");
             stop.send(()).expect("stop test daemon");
             drop(capture);
@@ -2322,7 +2747,7 @@ mod tests {
             assert_eq!(request.method, fluxdown_protocol::method::DAEMON_GROUP_CREATE);
             for accepted in [false, true] {
                 assert!(matches!(
-                    capture.resolve(&id, accepted, false, false, Some(form(json!({ "url": "" })))).await,
+                    capture.resolve(&id, accepted, false, false, false, Some(form(json!({ "url": "" })))).await,
                     Err(CaptureError::Busy)
                 ));
             }
@@ -2349,7 +2774,7 @@ mod tests {
                 Err(CaptureError::NotFound)
             ));
             assert!(matches!(
-                capture.resolve(&id, true, false, false, None).await,
+                capture.resolve(&id, true, false, false, false, None).await,
                 Err(CaptureError::NotFound)
             ));
             assert!(calls.try_recv().is_err(), "no duplicate group or ordinary task");
@@ -2434,6 +2859,54 @@ mod tests {
     }
 
     #[test]
+    fn pending_summary_distinguishes_plain_get_from_other_requests() {
+        let mut request = DownloadRequest {
+            referrer: String::new(),
+            cookies: String::new(),
+            headers: None,
+            ..get_capture()
+        };
+        assert!(pending_capture_dto(&request).plain_get);
+        request.method = Some("POST".into());
+        assert!(!pending_capture_dto(&request).plain_get);
+        request.method = Some("get".into());
+        assert!(pending_capture_dto(&request).plain_get);
+        request.body = Some(RequestBody::Urlencoded {
+            raw: "secret=hidden".into(),
+        });
+        let summary = pending_capture_dto(&request);
+        assert!(!summary.plain_get);
+        assert!(
+            !serde_json::to_string(&summary)
+                .unwrap()
+                .contains("secret=hidden")
+        );
+        request.body = None;
+        request.headers = Some(HashMap::from([("Cookie".into(), String::new())]));
+        assert!(!pending_capture_dto(&request).plain_get);
+    }
+
+    #[test]
+    fn pending_summary_keeps_browser_title_and_link_separate_from_server_name() {
+        let request = DownloadRequest {
+            name_hints: Some(fluxdown_protocol::CaptureNameHints {
+                page_title: Some(format!("  {}  ", "公".repeat(300))),
+                link_text: Some("  Notice\u{0000}.pdf  ".into()),
+            }),
+            ..captured()
+        };
+        let public = pending_capture_dto(&request);
+        assert_eq!(public.file_name, "a.bin");
+        let hints = public.name_hints.expect("browser candidates");
+        assert_eq!(hints.link_text.as_deref(), Some("Notice.pdf"));
+        assert_eq!(
+            hints.page_title.as_deref().expect("title").chars().count(),
+            254
+        );
+        assert_eq!(captured_create_request(request).request.file_name, "a.bin");
+    }
+
+    #[test]
     fn declared_file_size_becomes_a_create_hint_only_when_positive() {
         let with_size = |size: Option<i64>| DownloadRequest {
             file_size: size,
@@ -2451,22 +2924,44 @@ mod tests {
             );
         }
         // 表单确认沿用捕获方声明的大小。
-        let merged = merge_confirmed_request(with_size(Some(4096)), form(json!({ "url": "" })));
+        let merged =
+            merge_confirmed_request(with_size(Some(4096)), form(json!({ "url": "" })), false);
         assert_eq!(merged.hint_file_size, Some(4096));
-        let merged = merge_confirmed_request(with_size(None), form(json!({ "url": "" })));
+        let merged = merge_confirmed_request(with_size(None), form(json!({ "url": "" })), false);
         assert_eq!(merged.hint_file_size, None);
     }
 
     #[test]
     fn renamed_form_carries_captured_name_as_extension_hint() {
-        let renamed =
-            merge_confirmed_request(captured(), form(json!({ "url": "", "fileName": "123" })));
+        let renamed = merge_confirmed_request(
+            captured(),
+            form(json!({ "url": "", "fileName": "123" })),
+            false,
+        );
         assert_eq!(renamed.request.file_name, "123");
         assert_eq!(renamed.name_hint.as_deref(), Some("a.bin"));
+        assert!(!renamed.name_is_hint);
         // 表单未改名：沿用捕获名本身，无需参照。
-        let kept = merge_confirmed_request(captured(), form(json!({ "url": "" })));
+        let kept = merge_confirmed_request(captured(), form(json!({ "url": "" })), false);
         assert_eq!(kept.request.file_name, "a.bin");
         assert_eq!(kept.name_hint, None);
+        assert!(kept.name_is_hint);
+        let echoed = merge_confirmed_request(
+            captured(),
+            form(json!({ "url": "", "fileName": "a.bin" })),
+            false,
+        );
+        assert!(
+            echoed.name_is_hint,
+            "a client echo of the browser name is not a rename"
+        );
+        let chosen = merge_confirmed_request(
+            captured(),
+            form(json!({ "url": "", "fileName": "a.bin" })),
+            true,
+        );
+        assert_eq!(chosen.request.file_name, "a.bin");
+        assert!(!chosen.name_is_hint);
     }
 
     #[test]
@@ -2479,6 +2974,7 @@ mod tests {
                 "segments": 8,
                 "startPaused": true,
             })),
+            false,
         )
         .request;
         assert_eq!(merged.url, "https://example.com/a.bin");
@@ -2521,6 +3017,7 @@ mod tests {
                 "httpPassword": "secret",
                 "saveSiteAuth": true,
             })),
+            false,
         )
         .request;
         assert_eq!(merged.file_name, "renamed.bin");
@@ -2570,6 +3067,7 @@ mod tests {
         let merged = merge_confirmed_request(
             captured_with_referer_header(),
             form(json!({ "url": "", "referrer": "https://edited.example/other" })),
+            false,
         )
         .request;
         assert_eq!(merged.referrer, "https://edited.example/other");
@@ -2582,6 +3080,7 @@ mod tests {
                 "referrer": "https://edited.example/other",
                 "headers": { "Referer": "https://explicit.example/" },
             })),
+            false,
         )
         .request;
         assert_eq!(
@@ -2601,6 +3100,7 @@ mod tests {
             let merged = merge_confirmed_request(
                 captured_with_referer_header(),
                 form(json!({ "url": "", "referrer": referrer })),
+                false,
             )
             .request;
             assert_eq!(
