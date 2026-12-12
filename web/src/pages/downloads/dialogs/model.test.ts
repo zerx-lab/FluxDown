@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, downloadFileName, entryToText, parseEntries, parseManualInput } from './model'
+import { activeRename, appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, captureNameSuggestions, capturedReferrer, downloadFileName, editUrlDraft, entryToText, isProvisionalName, parseEntries, parseManualInput } from './model'
 import type { DraftOptions } from './model'
 
 describe('captureEntry', () => {
@@ -14,6 +14,55 @@ describe('captureEntry', () => {
     expect(captureEntry('https://x.example/%B6%D4.zip', '对.zip').fileName).toBe('对.zip')
     expect(captureEntry('https://x.example/%B6%D4.zip', '%B6%D4.zip').fileName).toBe('')
     expect(captureEntry('https://x.example/', 'index.html').fileName).toBe('index.html')
+  })
+})
+
+describe('captureNameSuggestions', () => {
+  const url = 'https://a.example/fetch%2Epdf?download=abc.zip'
+  const capture = { url, transactionId: 'tx', fileName: 'scan.pdf', nameHints: { linkText: '公告/修订:\u0085  第 2.1 期 ', pageTitle: 'Notice.docx' } }
+
+  test('keeps the captured type and cleans control characters and unsafe path separators', () => {
+    expect(captureNameSuggestions({ ...capture, fileName: 'C:\\Downloads\\scan.PDF', plainGet: true }, 'result.zip')).toEqual([
+      { label: 'downloadNameFromLinkText', fileName: '公告_修订_  第 2.1 期.PDF', extension: '.PDF' },
+      { label: 'downloadNameFromPageTitle', fileName: 'Notice.docx.PDF', extension: '.PDF' },
+    ])
+    const archive = { ...capture, fileName: '/home/a.tar.gz', nameHints: { linkText: 'مرحبا  e\u0301.Tar.Gz', pageTitle: 'مرحبا  e\u0301.Tar.Gz' } }
+    expect(captureNameSuggestions(archive)).toEqual([{ label: 'downloadNameFromLinkText', fileName: 'مرحبا  e\u0301.Tar.Gz', extension: '.Tar.Gz' }])
+  })
+
+  test('does not infer a type from an unrelated anonymous response, script, version or query', () => {
+    const item = { url, fileName: '.hidden', nameHints: { linkText: ' . \t ... ', pageTitle: 'Notice' } }
+    expect(captureNameSuggestions(undefined)).toEqual([])
+    expect(captureNameSuggestions({ url, fileName: 'file.zip' })).toEqual([])
+    expect(captureNameSuggestions(item, 'public.zip')).toEqual([{ label: 'downloadNameFromPageTitle', fileName: 'Notice', extension: '' }])
+    const plain = { ...item, plainGet: true }
+    expect(captureNameSuggestions(plain)[0].fileName).toBe('Notice')
+    expect(captureNameSuggestions(plain, 'public.zip')[0].fileName).toBe('Notice.zip')
+    expect(captureNameSuggestions(plain, 'index.PHP')[0].fileName).toBe('Notice.pdf')
+    expect(captureNameSuggestions({ ...plain, fileName: 'v2.1', url: 'https://a/fetch.aspx?name=abc.zip' }, '')[0].fileName).toBe('Notice')
+  })
+
+  test('choosing a suggestion applies only to the current single capture', () => {
+    const entry = captureEntry(url, capture.fileName)
+    const [suggestion] = captureNameSuggestions(capture)
+    const choice = { fileName: suggestion.fileName, transactionId: capture.transactionId }
+    expect(downloadFileName([entry], activeRename(choice, capture), capture.fileName, null).override).toBe('公告_修订_  第 2.1 期.pdf')
+    expect(downloadFileName([entry, captureEntry('https://b/', '')], choice.fileName, '', null).override).toBe('')
+    expect(activeRename(choice, { transactionId: 'replacement' })).toBeNull()
+    expect(activeRename(choice, undefined)).toBeNull()
+  })
+
+  test('an unchanged capture prefill is a hint, but entering the same name explicitly overrides it', () => {
+    const entry = captureEntry(url, capture.fileName)
+    const draft = appendLiteralEntries({ text: '', literalUrls: new Set() }, [entry], true)
+    const override = (value: string | null) => downloadFileName([entry], value, capture.fileName, null).override
+    expect(isProvisionalName(entry, override(null), draft.capturePrefills)).toBe(true)
+    expect(isProvisionalName(entry, override('  scan.pdf '), draft.capturePrefills)).toBe(false)
+    expect(isProvisionalName(entry, override('  '), draft.capturePrefills)).toBe(true)
+    const manual = appendLiteralEntries({ text: entryToText(entry), literalUrls: new Set() }, [entry], true)
+    expect(isProvisionalName(entry, '', manual.capturePrefills)).toBe(false)
+    const edited = editUrlDraft(draft, `${url}\n  out=other.pdf`)
+    expect(isProvisionalName(entry, '', editUrlDraft(edited, draft.text).capturePrefills)).toBe(false)
   })
 })
 

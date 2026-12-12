@@ -26,8 +26,8 @@ import { FsPickerDialog } from './FsPickerDialog'
 import { ManifestSelectDialog } from './ManifestSelectDialog'
 import type { ManifestBaseOptions } from './ManifestSelectDialog'
 import { DEFAULT_HASH_ALGORITHM, HASH_ALGORITHMS, MAX_THREADS, PROXY_CHOICES, THREAD_PRESETS } from './model'
-import type { DraftOptions, ProxyChoice, ThreadChoice, UrlDraft, UrlEntry } from './model'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, checksumSpec, customSegments, downloadFileName, entryToText, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseManualInput, proxyWire, threadChoiceFromSegments } from './model'
+import type { DraftOptions, ProxyChoice, RenameDraft, ThreadChoice, UrlDraft, UrlEntry } from './model'
+import { activeRename, appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, captureNameSuggestions, capturedReferrer, checksumSpec, customSegments, downloadFileName, editUrlDraft, entryToText, isHttpUrl, isMagnetUrl, isProvisionalName, manualProxyUrl, parseEntries, parseManualInput, proxyWire, threadChoiceFromSegments } from './model'
 import { applyHints, emptyHints, emptyTracking, hintsEqual, planFieldFill } from './aria2c'
 import type { FillTracking, RequestHints } from './aria2c'
 import { IMPORT_CHUNK_SIZE, importNotice, runImport } from './importRunner'
@@ -117,7 +117,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const categoryHistoryValue = useAgent((snapshot) => snapshot.preferences.values[CATEGORY_SAVE_DIR_HISTORY_PREF], undefined)
   const categoryHistory = useMemo(() => readCategorySaveDirHistory(categoryHistoryValue), [categoryHistoryValue])
 
-  const [{ text, literalUrls }, setUrlDraft] = useState<UrlDraft>(() => ({
+  const [{ text, literalUrls, capturePrefills }, setUrlDraft] = useState<UrlDraft>(() => ({
     text: session.initialUrls.join('\n'),
     literalUrls: new Set(session.initialUrls),
   }))
@@ -125,7 +125,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const [saveDir, setSaveDir] = useState(context.saveDir)
   const [threads, setThreads] = useState<ThreadChoice>(() => threadChoiceFromSegments(context.segments))
   const [customThreads, setCustomThreads] = useState(context.segments > 0 ? String(context.segments) : '')
-  const [renameDraft, setRenameDraft] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState<RenameDraft>(null)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [httpUser, setHttpUser] = useState('')
   const [httpPassword, setHttpPassword] = useState('')
@@ -208,7 +208,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const canSubmit = !busy && !parsed.rangeLimitExceeded && count > 0 && (target ? remoteDirCheck === 'ok' : saveDir.trim() !== '')
 
   const firstEntry = entries[0]
-  const captureFileName = firstEntry ? captures.find((capture) => capture.url === firstEntry.url)?.fileName.trim() ?? '' : ''
+  const firstCapture = firstEntry ? captures.find((capture) => capture.url === firstEntry.url) : undefined
+  const singleCapture = count === 1 ? firstCapture : undefined
+  const captureFileName = firstCapture?.fileName.trim() ?? ''
   const explicitFileName = firstEntry?.fileName.trim() || captureFileName
   const probeUrl = localReady && !target && count === 1 && !explicitFileName && isHttpUrl(firstEntry.url) ? firstEntry.url : ''
   const [fileProbe, setFileProbe] = useState<{ url: string; fileName: string } | null>(null)
@@ -226,7 +228,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     }
   }, [probeUrl])
   const activeProbe = fileProbe?.url === probeUrl ? fileProbe : null
-  const { value: fileNameValue, override: rename } = downloadFileName(entries, renameDraft, captureFileName, activeProbe)
+  const { value: fileNameValue, override: rename } = downloadFileName(entries, activeRename(renameDraft, singleCapture), captureFileName, activeProbe)
 
   // Task matches take precedence, using the complete host table rather than the visible download rows.
   const tasksLoading = useTasksLoading()
@@ -351,7 +353,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         }
       }
       setUrlDraft((current) => {
-        const draft = appendLiteralEntries(current, fresh.map((capture) => captureEntry(capture.url, capture.fileName)))
+        const draft = appendLiteralEntries(current, fresh.map((capture) => captureEntry(capture.url, capture.fileName)), true)
         // An existing URL line can also be used to confirm this newly arrived capture.
         const literalUrls = new Set(draft.literalUrls)
         for (const capture of fresh) {
@@ -406,6 +408,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   }, [session.injections, saveDir, context.queueId, parsed.rangeLimitExceeded, target, busy])
 
   // ── 站点凭据自动回填 ──
+  const [anonymousSite, setAnonymousSite] = useState<string | null>(null)
   const authDirty = useRef(false)
   const authFilled = useRef(false)
   const usesBrowserAuth =
@@ -413,6 +416,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const siteTarget = count === 1 && isHttpUrl(entries[0].url) && !usesBrowserAuth ? entries[0].url : null
 
   useEffect(() => {
+    setAnonymousSite(null)
     if (authDirty.current) return
     if (siteTarget === null) {
       if (authFilled.current) {
@@ -428,6 +432,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         .match({ url: siteTarget })
         .then((credential) => {
           if (cancelled || authDirty.current) return
+          if (!credential) setAnonymousSite(siteTarget)
           if (credential) {
             setHttpUser(credential.user)
             setHttpPassword(credential.pass)
@@ -445,6 +450,13 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       clearTimeout(timer)
     }
   }, [siteTarget])
+
+  const allowAnonymousName = singleCapture?.plainGet && localReady && !target && !ignoreTls &&
+    anonymousSite === singleCapture.url && proxyChoice === 'follow' && !httpUser.trim() &&
+    !cookie.trim() && !userAgent.trim() && !referrer.trim() && headers.every((row) => !row.key.trim()) &&
+    queues.every((queue) => !queue.defaultUserAgent || queue.defaultUserAgent === config.global_user_agent)
+  const anonymousName = allowAnonymousName ? activeProbe?.fileName ?? '' : undefined
+  const nameSuggestions = useMemo(() => captureNameSuggestions(singleCapture, anonymousName), [singleCapture, anonymousName])
 
   // ── 表单动作 ──
   const changeThreads = (next: ThreadChoice) => {
@@ -529,6 +541,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setUrlDraft({
       text: retained.map(entryToText).join('\n'),
       literalUrls: new Set(retained.map((entry) => entry.url)),
+      capturePrefills: capturePrefills && new Map(retained.filter((entry) => isProvisionalName(entry, '', capturePrefills)).map((entry) => [entry.url, entry.fileName])),
     })
   }
 
@@ -544,7 +557,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setCancelling(false)
     setProgress({ total: entries.length, done: 0, failed: 0, retry: null })
     const summary = await dispatchSequentially(entries, (entry) => {
-      const input = { url: entry.url, fileName: rename || entry.fileName }
+      const input = { url: entry.url, fileName: rename || entry.fileName, nameIsHint: isProvisionalName(entry, rename, capturePrefills) }
       return route.via === 'cloud'
         ? rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
         : rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir))
@@ -646,9 +659,13 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         continue
       }
       try {
+        const provisional = isProvisionalName(entries[index], options.rename, capturePrefills)
+        // Let the agent supply this capture's original name, including on hosts without an explicitness flag.
+        if (singleCapture && provisional && request.fileName === capture.fileName.trim()) request.fileName = ''
         await rpc.agent.capture.resolve({
           transactionId: capture.transactionId,
           accepted: true,
+          fileNameExplicit: !!request.fileName?.trim() && !provisional,
           disableCategoryRoute: eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen.current, options.saveDir, context.saveDir) === null,
           request,
         })
@@ -936,11 +953,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               placeholder={t('newDownloadUrlPlaceholder')}
               onChange={(event) => {
                 const value = event.target.value
-                setUrlDraft((current) => {
-                  if (current.literalUrls.size === 0) return { ...current, text: value }
-                  const present = new Set(parseEntries(value, false).map((item) => item.url))
-                  return { text: value, literalUrls: new Set([...current.literalUrls].filter((url) => present.has(url))) }
-                })
+                setUrlDraft((current) => editUrlDraft(current, value))
               }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
@@ -1098,6 +1111,21 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                   if (event.currentTarget.value.trim() === '') setRenameDraft(null)
                 }}
               />
+              {singleCapture && nameSuggestions.map(({ label, fileName, extension }) => (
+                <Button
+                  key={label}
+                  className="w-full min-w-0 justify-start text-start"
+                  title={fileName}
+                  disabled={busy}
+                  onClick={() => setRenameDraft({ transactionId: singleCapture.transactionId, fileName })}
+                >
+                  <span className="max-w-[45%] shrink-0 truncate text-xs text-text-tertiary">{t(label)}</span>
+                  <bdi className="flex min-w-0" dir="ltr">
+                    <span className="truncate whitespace-pre" dir="auto">{extension ? fileName.slice(0, -extension.length) : fileName}</span>
+                    <span className="shrink-0">{extension}</span>
+                  </bdi>
+                </Button>
+              ))}
             </FormField>
           ) : null}
 

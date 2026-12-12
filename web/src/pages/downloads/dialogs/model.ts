@@ -3,7 +3,7 @@
 
 import { emptyHints, joinContinuations, parseCommand, rustTrim, startsWithLink } from './aria2c'
 import type { ParsedInput, RequestHints } from './aria2c'
-import type { CreateTaskItem, CreateTaskRequest } from '../../../lib/rpc'
+import type { CreateTaskItem, CreateTaskRequest, PendingCaptureDto } from '../../../lib/rpc'
 import { MAX_TASK_SEGMENTS } from '../../../lib/threadsRisk'
 
 /** 一条解析出的下载条目（aria2 风格：URL + 可选 `out=` / `checksum=` 选项行）。 */
@@ -89,6 +89,52 @@ export function downloadFileName(
   const entry = entries[0]
   const suggestion = entry.fileName || captureName || (probe?.url === entry.url ? probe.fileName : '') || linkEntryName(entry.url)
   return { value: suggestion, override: '' }
+}
+
+/** A browser suggestion belongs to one transaction, unlike a manually entered rename. */
+export type RenameDraft = string | { transactionId: string; fileName: string } | null
+
+export function activeRename(draft: RenameDraft, capture?: Pick<PendingCaptureDto, 'transactionId'>): string | null {
+  if (draft === null || typeof draft === 'string') return draft
+  return draft.transactionId === capture?.transactionId ? draft.fileName : null
+}
+
+// Script endpoints and numeric version fragments are not evidence of the downloaded type.
+function referenceExtension(name: string): string {
+  const base = rustTrim(name).split(/[/\\]/).pop() ?? ''
+  const suffix = /\.[a-zA-Z0-9]{1,10}$/.exec(base)
+  if (!suffix || !suffix.index || !/[a-zA-Z]/.test(suffix[0])) return ''
+  if (/^\.(?:php|asp|aspx|jsp|jspx|cgi|pl|do|action|html|htm|shtml)$/i.test(suffix[0])) return ''
+  const start = suffix.index
+  return start > 4 && asciiLower(base.slice(start - 4, start)) === '.tar' ? base.slice(start - 4) : suffix[0]
+}
+
+type NameSuggestion = { label: 'downloadNameFromLinkText' | 'downloadNameFromPageTitle'; fileName: string; extension: string }
+
+export function captureNameSuggestions(
+  capture: Pick<PendingCaptureDto, 'fileName' | 'url' | 'nameHints' | 'plainGet'> | undefined,
+  anonymousProbe?: string,
+): NameSuggestion[] {
+  if (!capture?.nameHints) return []
+  let extension = referenceExtension(capture.fileName)
+  // Without positive evidence of equivalent requests, an anonymous URL can refer to a different file.
+  if (!extension && capture.plainGet && anonymousProbe !== undefined) {
+    extension = referenceExtension(anonymousProbe) || referenceExtension(safeDecode(urlFileSegment(capture.url) ?? '') ?? '')
+  }
+  const suggestions: NameSuggestion[] = []
+  const candidates = [
+    ['downloadNameFromLinkText', capture.nameHints.linkText],
+    ['downloadNameFromPageTitle', capture.nameHints.pageTitle],
+  ] as const
+  for (const [label, candidate] of candidates) {
+    if (!candidate) continue
+    const stem = rustTrim(candidate.replace(/\p{Cc}/gu, '')).replace(/[/\\:*?"<>|]/g, '_')
+    if (/^[.\p{White_Space}]*$/u.test(stem)) continue
+    const fileName = extension && asciiLower(stem.slice(-extension.length)) !== asciiLower(extension) ? stem + extension : stem
+    if (suggestions.some((item) => item.fileName === fileName)) continue
+    suggestions.push({ label, fileName, extension: extension ? fileName.slice(-extension.length) : referenceExtension(fileName) })
+  }
+  return suggestions
 }
 
 const LEADING_URL = /^(?:https?|ftp):\/\/\S+/i
@@ -248,11 +294,14 @@ export function entryToText(item: UrlEntry): string {
 export interface UrlDraft {
   text: string
   literalUrls: ReadonlySet<string>
+  /** Only untouched out= lines inserted by a capture are provisional. */
+  capturePrefills?: ReadonlyMap<string, string>
 }
 
 /** Only newly inserted entries become literal; a skipped duplicate does not change a manual range. */
-export function appendLiteralEntries(draft: UrlDraft, entries: Iterable<UrlEntry>): UrlDraft {
+export function appendLiteralEntries(draft: UrlDraft, entries: Iterable<UrlEntry>, fromCapture = false): UrlDraft {
   let literalUrls: Set<string> | undefined
+  let capturePrefills: Map<string, string> | undefined
   const seen = new Set(parseEntries(draft.text, false).map((item) => item.url))
   let text = draft.text.replace(/\s+$/, '')
   for (const item of entries) {
@@ -262,10 +311,32 @@ export function appendLiteralEntries(draft: UrlDraft, entries: Iterable<UrlEntry
       literalUrls ??= new Set(draft.literalUrls)
       literalUrls.add(item.url)
     }
+    if (fromCapture && item.fileName) {
+      capturePrefills ??= new Map(draft.capturePrefills)
+      capturePrefills.set(item.url, item.fileName)
+    }
     if (text !== '') text += '\n'
     text += entryToText(item)
   }
-  return { text, literalUrls: literalUrls ?? draft.literalUrls }
+  return { text, literalUrls: literalUrls ?? draft.literalUrls, capturePrefills: capturePrefills ?? draft.capturePrefills }
+}
+
+export function editUrlDraft(current: UrlDraft, text: string): UrlDraft {
+  if (!current.literalUrls.size && !current.capturePrefills?.size) return { ...current, text }
+  const literalUrls = new Set<string>()
+  let capturePrefills: Map<string, string> | undefined
+  for (const item of parseEntries(text, false)) {
+    if (current.literalUrls.has(item.url)) literalUrls.add(item.url)
+    if (current.capturePrefills?.get(item.url) === item.fileName) {
+      capturePrefills ??= new Map()
+      capturePrefills.set(item.url, item.fileName)
+    }
+  }
+  return { text, literalUrls, capturePrefills }
+}
+
+export function isProvisionalName(entry: UrlEntry, rename: string, prefills?: ReadonlyMap<string, string>): boolean {
+  return !rename && !!entry.fileName && prefills?.get(entry.url) === entry.fileName
 }
 
 export type ProxyChoice = 'follow' | 'direct' | 'system' | 'globalManual' | 'custom'
