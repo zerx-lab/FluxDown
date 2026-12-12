@@ -146,7 +146,7 @@ export function SidePanelApp(): JSX.Element {
     try {
       const res = await downloadSelection(view, selection);
       if (res?.cancelled) showToast(t("remote.manualCancelled"));
-      else if (res?.warning) showToast(res.warning);
+      else if (res?.warning || res?.deliveryUncertain) showToast(res.warning || t("notify.deliveryUncertainDetail"));
       else if (res?.success) showToast(t("list.sent"), "success");
       else showToast(res?.message || t("list.sendFailed"), "error");
     } catch {

@@ -139,7 +139,7 @@ async function resolveTabId(sender: Sender, explicit?: number): Promise<number |
   }
 }
 
-/** Download replay metadata requires a source tab, not whichever tab is now active. */
+/** Download replay needs the source tab, never whichever tab is active now. */
 function downloadTabId(sender: Sender, explicit?: number): number | undefined {
   if (sender.url?.startsWith(browser.runtime.getURL("/"))) {
     return typeof explicit === "number" && explicit >= 0 ? explicit : undefined;
@@ -388,7 +388,7 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
     const [settings, profiles] = await Promise.all([getCachedSettings(), getCachedProfiles()]);
     const pageUrl = sender.tab?.url || sender.url;
     if (isLikelyDownloadClick(href, req.download === true, pageUrl, settings, profiles)) {
-      warmupNativeHost();
+      warmupNativeHost(true);
     }
     return { ok: true };
   },

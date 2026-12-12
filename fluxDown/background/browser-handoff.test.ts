@@ -7,12 +7,6 @@ import {
   isSkippedBrowserHandoffItem,
   shouldNotifyFallbackOnArchiveFailure,
 } from "@/utils/download-source";
-import {
-  carryAcrossRedirect,
-  lookupRequestRecord,
-  recordCapturedRequest,
-  type RequestRecordCache,
-} from "./request-record";
 
 describe("browser-handoff helpers", () => {
   test("isBrowserOnlyScheme matches blob: and data: case-insensitively", () => {
@@ -22,28 +16,6 @@ describe("browser-handoff helpers", () => {
     expect(isBrowserOnlyScheme("https://example.com/file.pdf")).toBe(false);
     expect(isBrowserOnlyScheme("http://example.com/file.pdf")).toBe(false);
     expect(isBrowserOnlyScheme("magnet:?xt=urn:btih:123")).toBe(false);
-  });
-
-  test("302/303 redirect after POST does not carry POST to final GET download URL", () => {
-    const cache: RequestRecordCache = new Map();
-    const postUrl = "https://service.example/submit";
-    const getUrl = "https://cdn.example/files/report.pdf";
-    recordCapturedRequest(cache, postUrl, "POST", undefined, 1000);
-    carryAcrossRedirect(cache, postUrl, getUrl, 302, 1001);
-    carryAcrossRedirect(cache, postUrl, getUrl, 303, 1002);
-
-    expect(lookupRequestRecord(cache, postUrl).method).toBe("POST");
-    expect(lookupRequestRecord(cache, getUrl).method).toBeUndefined();
-  });
-
-  test("307/308 redirect preserves POST method on final URL", () => {
-    const cache: RequestRecordCache = new Map();
-    const postUrl = "https://service.example/submit";
-    const redirectUrl = "https://service.example/v2/submit";
-    recordCapturedRequest(cache, postUrl, "POST", undefined, 1000);
-    carryAcrossRedirect(cache, postUrl, redirectUrl, 307, 1001);
-
-    expect(lookupRequestRecord(cache, redirectUrl).method).toBe("POST");
   });
 
   test("isBrowserDownloadReadyToStart defers while Chrome Save As dialog is open", () => {

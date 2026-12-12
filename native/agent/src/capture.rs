@@ -46,14 +46,11 @@ const LAST_SAVE_DIR_PREF: &str = "download.last_save_dir";
 
 /// 确认事务的结局，供浏览器扩展判断被拒 / 失败后的回退。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CaptureOutcome {
+pub(crate) enum CaptureOutcome {
     Accepted,
     Rejected,
     Failed,
     Uncertain,
-    /// 已出队、仍在处理（云端离线下载建任务要一次云端往返）：对扩展仍报 `pending`，
-    /// 否则扩展把 `unknown` 当作结束而错过随后的 `failed`。
-    InFlight,
 }
 
 fn task_create_definitely_rejected(error: &CaptureError) -> bool {
@@ -76,8 +73,38 @@ impl CaptureOutcome {
             Self::Rejected => "rejected",
             Self::Failed => "failed",
             Self::Uncertain => "uncertain",
-            Self::InFlight => "pending",
         }
+    }
+}
+
+#[derive(Default)]
+struct CaptureOutcomes {
+    in_flight: HashSet<String>,
+    settled: VecDeque<(String, CaptureOutcome)>,
+}
+
+impl CaptureOutcomes {
+    fn record(&mut self, id: &str, outcome: Option<CaptureOutcome>) {
+        let Some(outcome) = outcome else {
+            self.in_flight.insert(id.to_owned());
+            return;
+        };
+        let id = self.in_flight.take(id).unwrap_or_else(|| id.to_owned());
+        if self.settled.len() >= CAPTURE_OUTCOME_CAPACITY {
+            self.settled.pop_front();
+        }
+        self.settled.push_back((id, outcome));
+    }
+
+    fn status(&self, id: &str) -> &'static str {
+        if self.in_flight.contains(id) {
+            return "pending";
+        }
+        self.settled
+            .iter()
+            .rev()
+            .find(|(outcome_id, _)| outcome_id == id)
+            .map_or("unknown", |(_, outcome)| outcome.as_str())
     }
 }
 
@@ -216,12 +243,6 @@ struct RouteSuggestion {
     error: Option<&'static str>,
 }
 
-#[derive(Default)]
-struct CaptureOutcomes {
-    terminal: VecDeque<(String, CaptureOutcome)>,
-    in_flight: HashSet<String>,
-}
-
 pub struct CaptureService {
     daemon: Arc<DaemonClient>,
     events: AgentEventHub,
@@ -230,7 +251,7 @@ pub struct CaptureService {
     /// 静默建成单个任务且没有就绪 UI 时按需拉起官方 UI 承载进度 / 完成提示（待确认捕获的
     /// 拉起由外壳控制循环按快照电平触发，见 `shell::prompt_launch`）。
     shell: Arc<ShellState>,
-    /// 最近的事务结局（最新在队尾）；std 锁只在内存操作期间短持有，不跨 await。
+    /// 处理中与最近的已结束事务分别保留，避免处理中占用最终结局的容量。
     outcomes: std::sync::Mutex<CaptureOutcomes>,
 }
 
@@ -282,20 +303,11 @@ impl CaptureService {
         }
     }
 
-    fn record_outcome(&self, id: &str, outcome: CaptureOutcome) {
-        let mut outcomes = self
-            .outcomes
+    fn record_outcome(&self, id: &str, outcome: Option<CaptureOutcome>) {
+        self.outcomes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if outcome == CaptureOutcome::InFlight {
-            outcomes.in_flight.insert(id.to_owned());
-            return;
-        }
-        outcomes.in_flight.remove(id);
-        if outcomes.terminal.len() >= CAPTURE_OUTCOME_CAPACITY {
-            outcomes.terminal.pop_front();
-        }
-        outcomes.terminal.push_back((id.to_owned(), outcome));
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(id, outcome);
     }
 
     /// 按事务 ID 查询状态：待确认为 `pending`，已结束取最新结局，查不到为 `unknown`。
@@ -310,16 +322,10 @@ impl CaptureService {
                 let status = if pending
                     .iter()
                     .any(|transaction| transaction.public.transaction_id == *id)
-                    || outcomes.in_flight.contains(id)
                 {
                     "pending"
                 } else {
-                    outcomes
-                        .terminal
-                        .iter()
-                        .rev()
-                        .find(|(outcome_id, _)| outcome_id == id)
-                        .map_or("unknown", |(_, outcome)| outcome.as_str())
+                    outcomes.status(id)
                 };
                 (id.clone(), Value::from(status))
             })
@@ -356,6 +362,7 @@ impl CaptureService {
             self.events.begin_capture()
         }
         .ok_or(CaptureError::Stopping)?;
+        let deadline = capture_deadline();
         let mut split = Vec::with_capacity(requests.len());
         for request in requests {
             split_batch(request, &mut split)?;
@@ -405,7 +412,6 @@ impl CaptureService {
         }
 
         let service = Arc::clone(self);
-        let deadline = capture_deadline();
         tokio::spawn(async move {
             // The receipt waiter can disconnect; the admitted work owns its guard.
             let _work = work;
@@ -444,108 +450,126 @@ impl CaptureService {
     ) -> Result<Value, CaptureError> {
         let routed = suggestions.is_some();
         let single = requests.len() == 1;
+        // An offered row can be resolved before this batch returns. Its ID is
+        // still needed so the browser can observe the recorded outcome.
+        let mut offered = suggestions.as_ref().map_or_else(
+            || vec![false; requests.len()],
+            |suggestions| {
+                suggestions
+                    .iter()
+                    .map(|suggestion| suggestion.error.is_some())
+                    .collect()
+            },
+        );
         let ids = self
             .enqueue_routed(requests, route.as_ref(), suggestions, true)
             .await?;
-        let mut task_ids = Vec::new();
+        let slots: HashMap<_, _> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (id.as_str(), index))
+            .collect();
+        let mut task_ids = vec![Value::Null; ids.len()];
         let mut dispatched = 0;
         let mut failed = 0;
         let mut uncertain = 0;
-        let mut deferred = 0;
         for (index, id) in ids.iter().enumerate() {
             if Instant::now() >= deadline {
                 break;
             }
-            let Some(target) = self
-                .pending
-                .lock()
-                .await
-                .iter()
-                .find(|tx| tx.settling_silently && tx.public.transaction_id == *id)
-                .map(|tx| tx.public.suggested_target.clone())
-            else {
-                continue;
-            };
-            if let Some(target) = target {
-                match self.resolve_route(id, target, None, Some(deadline)).await {
-                    Ok(result) if result["deliveryStatus"] == "uncertain" => uncertain += 1,
-                    Ok(_) => dispatched += 1,
-                    Err(CaptureError::NotDelivered) => {
-                        deferred += 1;
-                        break;
-                    }
-                    // A definite rejection is offered for confirmation by resolve_route.
-                    Err(_) => {}
-                }
-                continue;
-            }
-
-            let request = {
+            let item = {
                 let pending = self.pending.lock().await;
                 pending
                     .iter()
-                    .find(|tx| tx.public.transaction_id == *id)
-                    .map(|tx| tx.request.clone())
+                    .find(|tx| tx.settling_silently && tx.public.transaction_id == *id)
+                    .map(|tx| match &tx.public.suggested_target {
+                        Some(target) => Err(target.clone()),
+                        None => Ok(tx.request.clone()),
+                    })
             };
-            let Some(request) = request else { continue };
+            let request = match item {
+                None => continue,
+                Some(Ok(request)) => request,
+                Some(Err(target)) => {
+                    match self.resolve_route(id, target, None, Some(deadline)).await {
+                        Ok(routing::RouteOutcome::Dispatched) => dispatched += 1,
+                        Ok(routing::RouteOutcome::Uncertain) => uncertain += 1,
+                        Ok(routing::RouteOutcome::Offered(error)) => {
+                            offered[index] = true;
+                            if matches!(error, CaptureError::NotDelivered) {
+                                break;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    continue;
+                }
+            };
+
             let created = self
                 .create_one(request, origin, &policy, route.as_ref(), deadline)
                 .await;
             let mut pending = self.pending.lock().await;
-            let outcome = match created {
+            match created {
                 Ok(result) => {
-                    if let Some(task_id) = result["taskId"].as_str() {
-                        task_ids.push(task_id.to_owned());
-                    }
-                    CaptureOutcome::Accepted
+                    task_ids[index] = result.get("taskId").cloned().unwrap_or(Value::Null);
                 }
                 Err(CaptureError::NotDelivered) if !routed && index == 0 => {
-                    // This entire plain batch is still private and untouched.
-                    // An explicit no-delivery reply can safely hand it back to the sender.
-                    pending.retain(|tx| !ids.contains(&tx.public.transaction_id));
+                    // The whole plain batch is still private and untouched.
+                    pending.retain(|tx| !slots.contains_key(tx.public.transaction_id.as_str()));
                     return Err(CaptureError::NotDelivered);
                 }
                 // Retain unwritten requests after any earlier delivery or routing prompt.
                 Err(CaptureError::NotDelivered) => break,
-                Err(error) if task_create_definitely_rejected(&error) => {
-                    failed += 1;
-                    CaptureOutcome::Failed
-                }
-                Err(_) => {
-                    uncertain += 1;
-                    CaptureOutcome::Uncertain
-                }
-            };
-            pending.retain(|tx| tx.public.transaction_id != *id);
-            self.record_outcome(id, outcome);
-        }
-        {
-            let mut pending = self.pending.lock().await;
-            // Unattempted requests keep their original queue order and context.
-            let owned: HashSet<_> = ids.iter().map(String::as_str).collect();
-            for row in pending.iter_mut().filter(|row| {
-                row.settling_silently && owned.contains(row.public.transaction_id.as_str())
-            }) {
-                row.settling_silently = false;
-                deferred += 1;
+                Err(error) if task_create_definitely_rejected(&error) => failed += 1,
+                Err(_) => uncertain += 1,
             }
-            if deferred > 0 {
+            // No transaction ID was issued for this private row. Do not let
+            // silent results displace outcomes that clients actually poll.
+            pending.retain(|tx| tx.public.transaction_id != *id);
+        }
+        let pending_count = {
+            let mut pending = self.pending.lock().await;
+            let mut newly_visible = false;
+            let mut count = 0;
+            for row in pending.iter_mut() {
+                if let Some(&index) = slots.get(row.public.transaction_id.as_str()) {
+                    newly_visible |= row.settling_silently;
+                    row.settling_silently = false;
+                    offered[index] = true;
+                    count += 1;
+                }
+            }
+            if newly_visible {
                 self.publish_pending(&pending);
             }
+            count
+        };
+        if single || !routed {
+            let started = task_ids
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if single {
+                self.announce_page_started(&started, &[]);
+            } else if started.len() > 1 {
+                self.events
+                    .publish(AgentEvent::CaptureTasksStarted(started));
+            }
         }
-        if single {
-            self.announce_page_started(&task_ids, &[]);
-        } else if !routed && task_ids.len() > 1 {
-            self.events
-                .publish(AgentEvent::CaptureTasksStarted(task_ids.clone()));
-        }
+        let transaction_ids: Vec<_> = ids
+            .into_iter()
+            .zip(offered)
+            .map(|(id, offered)| offered.then_some(id))
+            .collect();
         Ok(json!({
-            "transactionIds": ids,
+            "transactionIds": transaction_ids,
             "taskIds": task_ids,
             "dispatchedCount": dispatched,
             "failedCount": failed,
             "uncertainCount": uncertain,
-            "pendingCount": deferred,
+            "pendingCount": pending_count,
         }))
     }
 
@@ -804,7 +828,7 @@ impl CaptureService {
                     .position(|transaction| transaction.public.transaction_id == transaction_id)
                     .ok_or(CaptureError::NotFound)?;
                 pending.remove(index).ok_or(CaptureError::NotFound)?;
-                service.record_outcome(&transaction_id, CaptureOutcome::Accepted);
+                service.record_outcome(&transaction_id, Some(CaptureOutcome::Accepted));
             }
             service.publish().await;
             if let Some(save_auth) = save_auth
@@ -844,31 +868,35 @@ impl CaptureService {
             } else {
                 CaptureOutcome::Rejected
             };
-            self.take_pending(transaction_id, outcome, PendingUse::Confirmation)
+            self.take_pending(transaction_id, Some(outcome), PendingUse::Confirmation)
                 .await?;
             return Ok(json!({ "accepted": false }));
         }
         let work = self.events.begin_capture().ok_or(CaptureError::Stopping)?;
         let deadline = capture_deadline();
-        let (request, category, retryable, claim) = {
+        let (request, category, claim) = {
             let mut pending = self.pending.lock().await;
-            let transaction = pending
-                .iter_mut()
-                .find(|tx| !tx.settling_silently && tx.public.transaction_id == transaction_id)
+            let index = pending
+                .iter()
+                .position(|tx| !tx.settling_silently && tx.public.transaction_id == transaction_id)
                 .ok_or(CaptureError::NotFound)?;
-            let claim = transaction
-                .group_creation
-                .get_or_insert_with(Default::default)
-                .clone()
-                .try_lock_owned()
-                .map_err(|_| CaptureError::Busy)?;
-            let retryable = transaction.public.retains_after_rejection();
-            (
-                transaction.request.clone(),
-                transaction.category.clone(),
-                retryable,
-                claim,
-            )
+            let transaction = &mut pending[index];
+            if transaction.public.retains_after_rejection() {
+                let claim = transaction
+                    .group_creation
+                    .get_or_insert_with(Default::default)
+                    .clone()
+                    .try_lock_owned()
+                    .map_err(|_| CaptureError::Busy)?;
+                (
+                    transaction.request.clone(),
+                    transaction.category.clone(),
+                    Some(claim),
+                )
+            } else {
+                let transaction = self.consume_locked(&mut pending, index, None)?;
+                (transaction.request, transaction.category, None)
+            }
         };
         let mut spec = match confirmed {
             Some(confirmed) => merge_confirmed_request(request, confirmed),
@@ -890,28 +918,31 @@ impl CaptureService {
         let id = transaction_id.to_owned();
         tokio::spawn(async move {
             let _work = work;
-            let _claim = claim;
             let created = service.create(spec, None, false, deadline).await;
             let outcome = match &created {
                 Ok(_) => CaptureOutcome::Accepted,
-                Err(CaptureError::NotDelivered) => return created,
-                Err(error) if task_create_definitely_rejected(error) => {
-                    if retryable {
-                        return created;
-                    }
-                    CaptureOutcome::Failed
+                Err(error)
+                    if claim.is_some()
+                        && (matches!(error, CaptureError::NotDelivered)
+                            || task_create_definitely_rejected(error)) =>
+                {
+                    return created;
                 }
+                Err(CaptureError::NotDelivered) => CaptureOutcome::Failed,
                 Err(_) => CaptureOutcome::Uncertain,
             };
-            let mut pending = service.pending.lock().await;
-            pending.retain(|tx| tx.public.transaction_id != id);
-            service.record_outcome(&id, outcome);
-            service.publish_pending(&pending);
-            if outcome == CaptureOutcome::Uncertain {
-                Ok(json!({"accepted": true, "deliveryStatus": "uncertain"}))
+            if let Some(_claim) = claim {
+                let mut pending = service.pending.lock().await;
+                pending.retain(|tx| tx.public.transaction_id != id);
+                service.record_outcome(&id, Some(outcome));
+                service.publish_pending(&pending);
+                if outcome == CaptureOutcome::Uncertain {
+                    return Ok(json!({"accepted": true, "deliveryStatus": "uncertain"}));
+                }
             } else {
-                created
+                service.record_outcome(&id, Some(outcome));
             }
+            created
         })
         .await
         .map_err(|_| {
@@ -968,39 +999,47 @@ enum PendingUse {
 }
 
 impl CaptureService {
-    /// 取出事务并发布队列变更；在同一把锁内记下结局，查询不会看到短暂的 `unknown`。
+    /// 原子地取出确认事务并记录处理中或最终状态；正在建组的事务回 `Busy`。
     async fn take_pending(
         &self,
         transaction_id: &str,
-        outcome: CaptureOutcome,
+        outcome: Option<CaptureOutcome>,
         purpose: PendingUse,
     ) -> Result<CaptureTransaction, CaptureError> {
-        let transaction = {
-            let mut pending = self.pending.lock().await;
-            let index = pending
-                .iter()
-                .position(|transaction| {
-                    !transaction.settling_silently
-                        && transaction.public.transaction_id == transaction_id
-                })
-                .ok_or(CaptureError::NotFound)?;
-            if matches!(purpose, PendingUse::Offline)
-                && pending[index].public.routing_error.as_deref() == Some(CONTEXT_REQUIRED)
-            {
-                return Err(CaptureError::LocalContextRequired);
-            }
-            if pending[index]
-                .group_creation
-                .as_ref()
-                .is_some_and(|lock| lock.try_lock().is_err())
-            {
-                return Err(CaptureError::Busy);
-            }
-            let transaction = pending.remove(index).ok_or(CaptureError::NotFound)?;
-            self.record_outcome(transaction_id, outcome);
-            transaction
-        };
-        self.publish().await;
+        let mut pending = self.pending.lock().await;
+        let index = pending
+            .iter()
+            .position(|transaction| {
+                !transaction.settling_silently
+                    && transaction.public.transaction_id == transaction_id
+            })
+            .ok_or(CaptureError::NotFound)?;
+        if matches!(purpose, PendingUse::Offline)
+            && pending[index].public.routing_error.as_deref() == Some(CONTEXT_REQUIRED)
+        {
+            return Err(CaptureError::LocalContextRequired);
+        }
+        self.consume_locked(&mut pending, index, outcome)
+    }
+
+    fn consume_locked(
+        &self,
+        pending: &mut VecDeque<CaptureTransaction>,
+        index: usize,
+        outcome: Option<CaptureOutcome>,
+    ) -> Result<CaptureTransaction, CaptureError> {
+        if pending[index]
+            .group_creation
+            .as_ref()
+            .is_some_and(|lock| lock.try_lock().is_err())
+        {
+            return Err(CaptureError::Busy);
+        }
+        let transaction = pending
+            .remove(index)
+            .expect("capture index points to a pending row");
+        self.record_outcome(&transaction.public.transaction_id, outcome);
+        self.publish_pending(pending);
         Ok(transaction)
     }
 
@@ -1010,23 +1049,13 @@ impl CaptureService {
         &self,
         transaction_id: &str,
     ) -> Result<DownloadRequest, CaptureError> {
-        self.take_pending(
-            transaction_id,
-            CaptureOutcome::InFlight,
-            PendingUse::Offline,
-        )
-        .await
-        .map(|transaction| transaction.request)
+        self.take_pending(transaction_id, None, PendingUse::Offline)
+            .await
+            .map(|transaction| transaction.request)
     }
 
-    /// 离线任务建成记 `accepted`，否则记 `failed`（浏览器扩展据此回退到浏览器下载）。
-    pub(crate) fn settle_offline(&self, transaction_id: &str, created: bool) {
-        let outcome = if created {
-            CaptureOutcome::Accepted
-        } else {
-            CaptureOutcome::Failed
-        };
-        self.record_outcome(transaction_id, outcome);
+    pub(crate) fn settle_offline(&self, transaction_id: &str, outcome: CaptureOutcome) {
+        self.record_outcome(transaction_id, Some(outcome));
     }
 }
 
@@ -1688,20 +1717,69 @@ mod tests {
                     .expect("daemon reply");
             }
             let result = worker.await.expect("worker").expect("batch receipt");
-            let ids: Vec<String> =
-                serde_json::from_value(result["transactionIds"].clone()).unwrap();
+            let pending_id = capture.list().await[0].transaction_id.clone();
+            assert_eq!(result["transactionIds"], json!([pending_id, null, null]));
+            assert_eq!(result["taskIds"], json!([null, null, null]));
             assert_eq!(result["failedCount"], 1);
             assert_eq!(result["uncertainCount"], 1);
-            let statuses = capture.statuses(&ids).await;
-            assert_eq!(statuses[&ids[0]], "pending");
-            assert_eq!(statuses[&ids[1]], "failed");
-            assert_eq!(statuses[&ids[2]], "uncertain");
+            assert_eq!(result["pendingCount"], 1);
+            assert_eq!(
+                capture.statuses(std::slice::from_ref(&pending_id)).await[&pending_id],
+                "pending"
+            );
             stop.send(()).expect("stop test daemon");
             drop(capture);
             server.await.expect("daemon server");
         })
         .await
         .expect("mixed batch lifecycle");
+    }
+
+    #[tokio::test]
+    async fn batch_receipt_keeps_the_id_of_a_prompt_rejected_before_reply() {
+        let (daemon, mut calls) = crate::daemon_client::DaemonClient::controlled_capture_calls();
+        let capture = service_with_daemon(
+            json!({
+                "download.silent_download": true,
+                "download.capture_device_rules": "zip=link:missing",
+            }),
+            daemon,
+        );
+        let worker = {
+            let capture = capture.clone();
+            tokio::spawn(async move {
+                let requests = ["waiting.zip", "later.bin"]
+                    .into_iter()
+                    .map(|name| {
+                        serde_json::from_value(json!({
+                            "url": format!("https://example.com/{name}")
+                        }))
+                        .unwrap()
+                    })
+                    .collect();
+                capture
+                    .submit_many(requests, CaptureOrigin::External)
+                    .await
+                    .unwrap()
+            })
+        };
+
+        let later = calls.recv().await.expect("later silent item in flight");
+        let id = capture.list().await.remove(0).transaction_id;
+        capture
+            .resolve(&id, false, false, false, None)
+            .await
+            .unwrap();
+        later.send(Ok(json!({"taskId": "later"}))).unwrap();
+
+        let receipt = worker.await.unwrap();
+        assert_eq!(receipt["transactionIds"], json!([id, null]));
+        assert_eq!(receipt["taskIds"], json!([null, "later"]));
+        assert_eq!(receipt["pendingCount"], 0);
+        assert_eq!(
+            capture.statuses(std::slice::from_ref(&id)).await[&id],
+            "rejected"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1739,15 +1817,22 @@ mod tests {
         shutdown.await;
         assert_eq!(receipt["dispatchedCount"], 0);
         assert_eq!(receipt["uncertainCount"], 1);
-        assert_eq!(receipt["pendingCount"], 2);
-        assert_eq!(receipt["taskIds"], json!([]));
-        let ids: Vec<String> = serde_json::from_value(receipt["transactionIds"].clone()).unwrap();
+        assert_eq!(receipt["pendingCount"], 3);
+        assert_eq!(receipt["taskIds"], json!([null, null, null, null]));
         let rows = capture.list().await;
-        let pending: Vec<_> = rows.iter().map(|row| row.transaction_id.as_str()).collect();
-        assert_eq!(pending, [ids[0].as_str(), ids[2].as_str(), ids[3].as_str()]);
-        let statuses = capture.statuses(&ids).await;
-        assert_eq!(statuses[&ids[1]], "uncertain");
-        assert_eq!(statuses[&ids[2]], "pending");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            receipt["transactionIds"],
+            json!([
+                rows[0].transaction_id,
+                null,
+                rows[1].transaction_id,
+                rows[2].transaction_id,
+            ])
+        );
+        assert!(rows[0].url.ends_with("waiting.zip"));
+        assert!(rows[1].url.ends_with("next.bin"));
+        assert!(rows[2].url.ends_with("last.bin"));
         assert!(
             calls.try_recv().is_err(),
             "unattempted items were never sent"
@@ -1759,7 +1844,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mixed_batch_retains_all_999_terminal_local_outcomes() {
+    async fn mixed_batch_keeps_positions_for_all_999_terminal_local_items() {
         let daemon =
             crate::daemon_client::DaemonClient::answering(|_| Ok(json!({"taskId": "accepted"})));
         let capture = service_with_daemon(
@@ -1780,10 +1865,14 @@ mod tests {
             .submit_many(requests, CaptureOrigin::External)
             .await
             .unwrap();
-        let ids: Vec<String> = serde_json::from_value(receipt["transactionIds"].clone()).unwrap();
-        let statuses = capture.statuses(&ids).await;
-        assert_eq!(statuses[&ids[0]], "pending");
-        assert!(ids[1..].iter().all(|id| statuses[id] == "accepted"));
+        let rows = capture.list().await;
+        assert_eq!(rows.len(), 1);
+        let mut expected_transactions = vec![Value::Null; 1000];
+        expected_transactions[0] = json!(rows[0].transaction_id);
+        let mut expected_tasks = vec![json!("accepted"); 1000];
+        expected_tasks[0] = Value::Null;
+        assert_eq!(receipt["transactionIds"], json!(expected_transactions));
+        assert_eq!(receipt["taskIds"], json!(expected_tasks));
     }
 
     #[tokio::test]
@@ -1840,12 +1929,20 @@ mod tests {
     async fn local_confirmation_preserves_the_guard_after_its_waiter_drops() {
         let (daemon, mut calls) = crate::daemon_client::DaemonClient::controlled_capture_calls();
         let capture = service_with_daemon(json!({}), daemon);
-        let id = queued_capture(&capture, get_capture()).await;
+        let mut request = get_capture();
+        request.save_dir.clear();
+        let id = queued_capture(&capture, request).await;
         let waiter = {
             let capture = capture.clone();
+            let id = id.clone();
             tokio::spawn(async move { capture.resolve(&id, true, false, false, None).await })
         };
         let command = calls.recv().await.unwrap();
+        assert!(capture.list().await.is_empty());
+        assert_eq!(
+            capture.statuses(std::slice::from_ref(&id)).await[&id],
+            "pending"
+        );
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
         assert!(capture.events.try_pause_captures().is_none());
@@ -1854,7 +1951,10 @@ mod tests {
         assert!(futures_util::poll!(&mut shutdown).is_pending());
         command.send(Ok(json!({"taskId":"created"}))).unwrap();
         shutdown.await;
-        assert!(capture.list().await.is_empty());
+        assert_eq!(
+            capture.statuses(std::slice::from_ref(&id)).await[&id],
+            "accepted"
+        );
     }
 
     #[tokio::test]
@@ -2020,6 +2120,62 @@ mod tests {
         let result = capture.submit(captured(), CaptureOrigin::SystemOpen).await;
         assert!(matches!(result, Err(CaptureError::NotDelivered)));
         assert!(capture.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmed_capture_distinguishes_daemon_failure_before_and_after_queueing() {
+        let disconnected = service(json!({}));
+        let unavailable = crate::daemon_client::DaemonClient::answering(|_| {
+            Err(RpcErrorObject::application(
+                "daemon unavailable",
+                RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
+            ))
+        });
+        let after_queue = service_with_daemon(json!({}), unavailable);
+        for (capture, expected) in [(&disconnected, "failed"), (&after_queue, "uncertain")] {
+            let mut request = captured();
+            request.save_dir.clear();
+            let id = queued_capture(capture, request).await;
+            let result = capture.resolve(&id, true, false, false, None).await;
+            if expected == "failed" {
+                assert!(matches!(result, Err(CaptureError::NotDelivered)));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(CaptureError::Daemon(error))
+                        if error.code == ApplicationErrorCode::Unavailable
+                ));
+            }
+            assert_eq!(
+                capture.statuses(std::slice::from_ref(&id)).await[&id],
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmation_retains_the_latest_terminal_statuses_by_transaction() {
+        let daemon = crate::daemon_client::DaemonClient::answering(|_| {
+            Ok(json!({ "taskId": "local-task" }))
+        });
+        let capture = service_with_daemon(json!({}), daemon);
+        let mut oldest = Vec::new();
+        for index in 0..=super::CAPTURE_OUTCOME_CAPACITY {
+            let id = queued_capture(&capture, captured()).await;
+            capture
+                .resolve(&id, true, false, false, None)
+                .await
+                .expect("daemon received the capture");
+            if index < 2 {
+                oldest.push(id);
+            }
+            if index + 1 == super::CAPTURE_OUTCOME_CAPACITY {
+                assert_eq!(capture.statuses(&oldest).await[&oldest[0]], "accepted");
+            }
+        }
+        let statuses = capture.statuses(&oldest).await;
+        assert_eq!(statuses[&oldest[0]], "unknown");
+        assert_eq!(statuses[&oldest[1]], "accepted");
     }
 
     #[tokio::test]
@@ -2452,7 +2608,7 @@ mod tests {
         assert!(capture.list().await.is_empty());
         // 出队后、云端往返结束前：扩展仍看到 pending，不会把它当作结束。
         assert_eq!(status(capture.clone(), id.clone()).await, "pending");
-        capture.settle_offline(&id, false);
+        capture.settle_offline(&id, super::CaptureOutcome::Failed);
         assert_eq!(status(capture.clone(), id.clone()).await, "failed");
 
         let id = queued_capture(&capture, get_capture()).await;
@@ -2769,7 +2925,7 @@ mod tests {
                         )))
                         .expect("second rejected");
                     let partial = batch.await.expect("batch caller").expect("partial receipt");
-                    assert_eq!(partial["taskIds"], json!(["first"]));
+                    assert_eq!(partial["taskIds"], json!(["first", null]));
                     assert_eq!(partial["failedCount"], 1);
                     assert!(
                         matches!(

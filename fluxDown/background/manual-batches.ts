@@ -12,7 +12,7 @@ interface BatchDispatch {
   chooseTarget(channel?: SendChannel): Promise<Target | null>;
   sendCandidate(tabId: number, candidateId: string, variantId: string | undefined, target: Target): Promise<SendResult>;
   sendResources(tabId: number, resourceIds: string[], target: Target): Promise<SendResult>;
-  sendUrlChunk(urls: string[], pageUrl: string | undefined, tabId: number | undefined, target: Target): Promise<SendResult>;
+  sendUrlChunk(urls: string[], referrer: string | undefined, tabId: number | undefined, target: Target): Promise<SendResult>;
 }
 
 export function createManualBatches({ chooseTarget, sendCandidate, sendResources, sendUrlChunk }: BatchDispatch) {
@@ -23,40 +23,54 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
       if (target === null) return CANCELLED_SELECTION;
 
       let failure: SendResult | undefined;
+      let deliveryUncertain: true | undefined;
       let warning: string | undefined;
       for (const { candidateId, variantId } of candidates) {
         const result = await sendCandidate(tabId, candidateId, variantId, target);
-        if (!result.success) failure ??= result;
+        deliveryUncertain ||= result.deliveryUncertain;
         warning ??= result.warning;
+        if (!result.success) failure ??= result;
       }
       if (resourceIds.length > 0) {
         const result = await sendResources(tabId, resourceIds, target);
-        if (!result.success) failure ??= result;
+        deliveryUncertain ||= result.deliveryUncertain;
         warning ??= result.warning;
+        if (!result.success) failure ??= result;
       }
-      return failure ?? (warning ? { success: true, warning } : { success: true });
+      const result = failure ?? { success: true };
+      return {
+        ...result,
+        ...(deliveryUncertain ? { deliveryUncertain } : {}),
+        ...(warning ? { warning } : {}),
+      };
     },
 
     async downloadManualUrls(
       urls: string[],
-      pageUrl: string | undefined,
+      referrer: string | undefined,
       tabId: number | undefined,
       channel?: SendChannel,
     ): Promise<SendResult> {
-      const unique = [...new Set(urls.map((url) => url.trim()).filter(Boolean))];
-      if (unique.length === 0) return { success: false, message: "No items" };
+      const uniqueUrls = [...new Set(urls.map((url) => url.trim()).filter(Boolean))];
+      if (uniqueUrls.length === 0) return { success: false, message: "No items" };
       const target = await chooseTarget(channel);
       if (target === null) return CANCELLED_SELECTION;
 
-      if (unique.length <= BATCH_LIMIT) return sendUrlChunk(unique, pageUrl, tabId, target);
+      if (uniqueUrls.length <= BATCH_LIMIT) return sendUrlChunk(uniqueUrls, referrer, tabId, target);
       let result: SendResult = { success: true };
+      let deliveryUncertain: true | undefined;
       let warning: string | undefined;
-      for (let i = 0; i < unique.length; i += BATCH_LIMIT) {
-        result = await sendUrlChunk(unique.slice(i, i + BATCH_LIMIT), pageUrl, tabId, target);
-        if (!result.success) return result;
+      for (let i = 0; i < uniqueUrls.length; i += BATCH_LIMIT) {
+        result = await sendUrlChunk(uniqueUrls.slice(i, i + BATCH_LIMIT), referrer, tabId, target);
+        deliveryUncertain ||= result.deliveryUncertain;
         warning ??= result.warning;
+        if (!result.success) break;
       }
-      return warning ? { ...result, warning } : result;
+      return {
+        ...result,
+        ...(deliveryUncertain ? { deliveryUncertain } : {}),
+        ...(warning ? { warning } : {}),
+      };
     },
   };
 }

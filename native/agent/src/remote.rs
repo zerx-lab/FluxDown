@@ -1979,6 +1979,14 @@ impl RemoteTaskService {
         &self,
         params: RemoteDispatchParams,
     ) -> Result<RemoteDispatchResult, RemoteError> {
+        self.dispatch_with_delivery(params, None).await
+    }
+
+    pub(crate) async fn dispatch_with_delivery(
+        &self,
+        params: RemoteDispatchParams,
+        may_have_sent: Option<&mut bool>,
+    ) -> Result<RemoteDispatchResult, RemoteError> {
         let epoch = self.cloud.request_epoch();
         let local_device = self.local_device_id().await;
         if params.to_device == local_device {
@@ -2020,13 +2028,16 @@ impl RemoteTaskService {
         let value = self
             .cloud
             .at_epoch(epoch)
-            .dispatch_remote(&json!({
-                "deviceId": local_device,
-                "toDevice": params.to_device,
-                "url": params.url,
-                "fileName": file_name,
-                "saveDir": save_dir,
-            }))
+            .dispatch_remote(
+                &json!({
+                    "deviceId": local_device,
+                    "toDevice": params.to_device,
+                    "url": params.url,
+                    "fileName": file_name,
+                    "saveDir": save_dir,
+                }),
+                may_have_sent,
+            )
             .await?;
         let task_value = value.get("task").cloned().unwrap_or(value);
         let task = serde_json::from_value::<RemoteTaskDto>(task_value)?;
@@ -3244,6 +3255,7 @@ mod tests {
     #[tokio::test]
     async fn silent_suffix_rule_drops_only_browser_replay_hints() {
         use crate::capture::{CaptureOrigin, CaptureService};
+        use axum::http::StatusCode;
 
         let harness = Harness::new("capture_suffix_route", |router| {
             router.route(
@@ -3252,13 +3264,27 @@ mod tests {
                     |State(state): State<Arc<RemoteMockState>>,
                      axum::Json(request): axum::Json<Value>| async move {
                         state.commands.lock().await.push(request.clone());
-                        axum::Json(json!({
-                            "id": "routed-task",
-                            "url": request["url"],
-                            "fromDevice": request["deviceId"],
-                            "toDevice": request["toDevice"],
-                            "status": "pending",
-                        }))
+                        let (status, body) = match request["url"].as_str() {
+                            Some("https://example.test/offline.zip") => (
+                                StatusCode::CONFLICT,
+                                json!({"code": "target_device_offline"}),
+                            ),
+                            Some("https://example.test/proxy.zip") => (
+                                StatusCode::NOT_FOUND,
+                                json!({"message": "proxy has no upstream route"}),
+                            ),
+                            _ => (
+                                StatusCode::OK,
+                                json!({
+                                    "id": "routed-task",
+                                    "url": request["url"],
+                                    "fromDevice": request["deviceId"],
+                                    "toDevice": request["toDevice"],
+                                    "status": "pending",
+                                }),
+                            ),
+                        };
+                        (status, axum::Json(body))
                     },
                 ),
             )
@@ -3309,6 +3335,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(receipt["dispatchedCount"], 1);
+        assert_eq!(receipt["transactionIds"], json!([null]));
         assert!(capture.list().await.is_empty());
 
         let request = serde_json::from_value(json!({
@@ -3329,15 +3356,34 @@ mod tests {
             pending[0].routing_error.as_deref(),
             Some("captureRoutingContextRequired")
         );
+        let offline_url = "https://example.test/offline.zip";
+        let proxy_url = "https://example.test/proxy.zip";
+        let requests = [offline_url, proxy_url]
+            .into_iter()
+            .map(|url| serde_json::from_value(json!({"url": url})).unwrap())
+            .collect();
+        let receipt = capture
+            .submit_many(requests, CaptureOrigin::External)
+            .await
+            .unwrap();
+        let pending = capture.list().await;
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[1].url, offline_url);
+        assert_eq!(
+            receipt["transactionIds"],
+            json!([pending[1].transaction_id, null])
+        );
+        assert_eq!(receipt["pendingCount"], 1);
+        assert_eq!(receipt["uncertainCount"], 1);
         assert_eq!(
             *harness.mock.commands.lock().await,
-            vec![json!({
+            [url, offline_url, proxy_url].map(|url| json!({
                 "deviceId": "device-1",
                 "toDevice": "phone",
                 "url": url,
                 "fileName": null,
                 "saveDir": null,
-            })]
+            }))
         );
         drop(capture);
         harness.finish().await;

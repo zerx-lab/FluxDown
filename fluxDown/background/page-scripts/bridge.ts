@@ -15,7 +15,7 @@ import {
   MAX_MEDIA_ITEMS,
   MAX_MESSAGE_BYTES,
 } from "./wire";
-import type { BridgeMediaItem, BridgeOp, BridgeResponse } from "./wire";
+import type { BridgeDownloadResult, BridgeMediaItem, BridgeOp, BridgeResponse } from "./wire";
 
 /** 发送方（`runtime.MessageSender` 的子集）。 */
 export interface BridgeSender {
@@ -30,6 +30,7 @@ export interface DownloadCall {
   url: string;
   filename?: string;
   referrer: string;
+  pageReferrer?: true;
   headers: Record<string, string>;
   tabId?: number;
 }
@@ -56,7 +57,7 @@ export interface BridgeDeps {
   identityForToken(token: string): Promise<string | null>;
   now(): number;
   extensionId: string;
-  download(call: DownloadCall): Promise<{ ok: boolean; message?: string }>;
+  download(call: DownloadCall): Promise<BridgeDownloadResult>;
   addMedia(call: AddMediaCall): Promise<number>;
   invoke(identity: string, name: string, args: unknown, pageUrl: string): Promise<InvokeOutcome>;
   storage: BridgeStorage;
@@ -113,6 +114,7 @@ export interface ValidatedDownload {
   url: string;
   filename?: string;
   referrer: string;
+  pageReferrer?: true;
   headers: Record<string, string>;
 }
 
@@ -152,7 +154,8 @@ export function validateDownload(request: unknown, defaultReferrer: string): Che
       headers[lower] = value;
     }
   }
-  return { ok: true, value: { url: url.value, ...(filename ? { filename } : {}), referrer, headers } };
+  return { ok: true, value: { url: url.value, ...(filename ? { filename } : {}), referrer,
+    ...(r.referrer === undefined ? { pageReferrer: true } : {}), headers } };
 }
 
 /**

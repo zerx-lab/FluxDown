@@ -85,6 +85,7 @@ export async function androidSendBatchDownloadRequest(items: BatchDownloadItem[]
     if (await openIntent(intent)) sent++;
   }
   if (sent === 0) return { success: false, message: "android_handoff_failed" };
+  // Some intents already reached the browser; never send the batch again through another transport.
   if (sent < intents.length) return { success: true, data: { failedCount: intents.length - sent } };
   return { success: true };
 }

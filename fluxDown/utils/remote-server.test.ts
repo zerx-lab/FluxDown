@@ -1,97 +1,107 @@
 import { expect, spyOn, test } from "bun:test";
 import {
   REMOTE_MANAGEMENT_UNAVAILABLE,
+  remoteCaptureStatus,
   remoteListTasks,
   remoteRemoveTask,
-  remoteSendBatchPreservingAudio,
+  remoteSendBatchDownloadRequest,
   remoteSendDownloadRequest,
   remoteVerify,
 } from "./remote-server";
 
 const config = { remoteUrl: "https://fluxdown.invalid/proxy", remoteToken: "example-key" };
 
-test("a single remote capture can be acknowledged with an uncertain outcome", async () => {
-  const data = { dispatchedCount: 0, failedCount: 0, uncertainCount: 1 };
+test("remote admission preserves receipts for single and structured batch requests", async () => {
+  const item = { url: "https://downloads.invalid/report", method: "POST", headers: { "X-Report": "one" },
+    saveDir: "/downloads/report", routingHints: { pageReferrer: true } };
+  const receipt = { transactionIds: [null, "capture-3"], dispatchedCount: 1, pendingCount: 1, failedCount: 0, uncertainCount: 0 };
   const fetch = spyOn(globalThis, "fetch")
-    .mockResolvedValueOnce(Response.json({ success: true, message: "download accepted", data }))
+    .mockResolvedValueOnce(Response.json({ success: true, data: { transactionIds: ["capture-1"] } }))
+    .mockResolvedValueOnce(Response.json({ success: true, data: receipt }));
+  try {
+    expect((await remoteSendDownloadRequest(item, config)).data).toEqual({ transactionIds: ["capture-1"] });
+    const items = [item, { url: "https://downloads.invalid/video", audioUrl: "https://downloads.invalid/audio" }];
+    expect((await remoteSendBatchDownloadRequest(items, config)).data).toEqual(receipt);
+    expect(fetch.mock.calls[1]?.[0]).toBe(`${config.remoteUrl}/download/batch`);
+    expect(JSON.parse(String(fetch.mock.calls[1]?.[1]?.body))).toEqual({ items });
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+test("remote capture status polls the admitting server without following redirects", async () => {
+  const data = { statuses: { "capture-1": "pending", missing: "unknown" } };
+  const fetch = spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json({ success: true, data }));
+  try {
+    const transactionIds = ["capture-1", "missing"];
+    expect(await remoteCaptureStatus(transactionIds, config)).toMatchObject({ success: true, data });
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(url).toBe(`${config.remoteUrl}/download/status`);
+    const headers = new Headers(init?.headers);
+    expect(headers.get("X-FluxDown-Client")).toBe("extension");
+    expect(headers.get("X-FluxDown-Token")).toBe(config.remoteToken);
+    expect(init?.redirect).toBe("error");
+    expect(JSON.parse(String(init?.body))).toEqual({ transactionIds });
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+test("remote admission distinguishes ambiguous delivery from a definite refusal", async () => {
+  const request = { url: "https://downloads.invalid/report" };
+  const fetch = spyOn(globalThis, "fetch")
+    .mockRejectedValueOnce(new Error("connection reset"))
+    .mockResolvedValueOnce(new Response(null, { status: 502 }))
+    .mockResolvedValueOnce(new Response("<html></html>"))
+    .mockResolvedValueOnce(Response.json({ success: false, code: "capture_rejected" }, { status: 401 }))
     .mockResolvedValueOnce(Response.json({ success: true, message: "download accepted" }));
   try {
-    const request = { url: "https://example.com/file" };
+    for (let n = 0; n < 3; n += 1) {
+      expect(await remoteSendDownloadRequest(request, config)).toMatchObject({
+        success: false,
+        deliveryUncertain: true,
+      });
+    }
     expect(await remoteSendDownloadRequest(request, config)).toEqual({
-      success: true, message: "download accepted", data,
+      success: false,
+      message: "remote_auth_failed",
     });
-    expect(await remoteSendDownloadRequest(request, config)).toEqual({
-      success: true, message: "download accepted",
-    });
-    expect(fetch.mock.calls.map(([url]) => url)).toEqual(Array(2).fill(`${config.remoteUrl}/download`));
+    expect(await remoteSendDownloadRequest(request, config)).toMatchObject({ success: true });
   } finally {
     fetch.mockRestore();
   }
 });
 
-test("a gateway timeout is not proof that the capture was rejected", async () => {
-  const fetch = spyOn(globalThis, "fetch")
-    .mockResolvedValueOnce(new Response("Gateway Timeout", { status: 504 }));
+test("unmarked proxy errors never authorize replay, even on authentication failures", async () => {
+  const item = { url: "https://downloads.invalid/report" };
+  const fetch = spyOn(globalThis, "fetch");
   try {
-    expect(await remoteSendDownloadRequest({ url: "https://example.com/file" }, config)).toMatchObject({
-      success: false, delivery: "uncertain",
-    });
-    expect(fetch).toHaveBeenCalledTimes(1);
+    for (const status of [400, 401, 403, 404]) {
+      fetch.mockResolvedValueOnce(Response.json({ success: false, message: "edge error" }, { status }))
+        .mockResolvedValueOnce(Response.json({ success: false, code: "capture_rejected" }, { status }));
+      expect(await remoteSendDownloadRequest(item, config)).toMatchObject({ success: false, deliveryUncertain: true });
+      const refused = await remoteSendBatchDownloadRequest([item], config);
+      expect(refused.success).toBe(false);
+      expect(refused.deliveryUncertain).toBeUndefined();
+    }
   } finally {
     fetch.mockRestore();
   }
 });
 
-test("mixed remote batch fan-out merges per-request receipts without replaying acknowledged items", async () => {
+test("only explicit refusal markers make a 503 a definite admission refusal", async () => {
+  const request = { url: "https://downloads.invalid/report" };
   const fetch = spyOn(globalThis, "fetch")
-    .mockResolvedValueOnce(Response.json({
-      success: true, data: { dispatchedCount: 0, failedCount: 1, uncertainCount: 0, pendingCount: 1 },
-    }))
-    .mockResolvedValueOnce(Response.json({
-      success: true, data: { dispatchedCount: 0, failedCount: 0, uncertainCount: 1 },
-    }))
-    .mockResolvedValueOnce(Response.json({ success: false, message: "unsupported" }, { status: 400 }))
-    .mockRejectedValueOnce(new Error("connection closed"));
-  const items = [
-    { url: "https://example.com/file-a" },
-    { url: "https://example.com/file-b" },
-    { url: "https://example.com/video", audioUrl: "https://example.com/audio" },
-    { url: "https://example.com/unsupported", filename: "unsupported.bin" },
-    { url: "https://example.com/unknown", filename: "unknown.bin" },
-  ];
+    .mockResolvedValueOnce(new Response("Service unavailable", { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ success: false, message: "queue full" }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ success: false, code: "queue_full" }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ success: false, code: "queue_full" }, { status: 502 }));
   try {
-    expect(await remoteSendBatchPreservingAudio(items, config)).toEqual({
-      success: true,
-      message: "3/5 items sent (2 failed)",
-      data: { dispatchedCount: 0, failedCount: 2, uncertainCount: 2, pendingCount: 1 },
-    });
-    expect(fetch.mock.calls.map(([url, options]) => [url, JSON.parse(String(options?.body))])).toEqual([
-      [`${config.remoteUrl}/download/batch`, { items: items.slice(0, 2) }],
-      [`${config.remoteUrl}/download`, items[2]],
-      [`${config.remoteUrl}/download`, items[3]],
-      [`${config.remoteUrl}/download`, items[4]],
-    ]);
-  } finally {
-    fetch.mockRestore();
-  }
-});
-
-test("remote fan-out preserves each capture directory and does not replay a lost batch receipt", async () => {
-  const items = [
-    { url: "https://example.com/a.zip", saveDir: "/first", routingHints: { pageReferrer: true, contextUnknown: true } },
-    { url: "https://example.com/b.zip", saveDir: "/second" },
-  ];
-  const fetch = spyOn(globalThis, "fetch")
-    .mockRejectedValueOnce(new Error("first response lost"))
-    .mockRejectedValueOnce(new Error("second response lost"));
-  try {
-    expect(await remoteSendBatchPreservingAudio(items, config)).toMatchObject({
-      success: true,
-      data: { dispatchedCount: 0, failedCount: 0, uncertainCount: 2 },
-    });
-    expect(fetch.mock.calls.map(([url, options]) => [url, JSON.parse(String(options?.body))])).toEqual(
-      items.map((item) => [`${config.remoteUrl}/download`, item]),
-    );
+    expect(await remoteSendDownloadRequest(request, config)).toMatchObject({ success: false, deliveryUncertain: true });
+    expect(await remoteSendDownloadRequest(request, config)).toMatchObject({ success: false, deliveryUncertain: true });
+    expect(await remoteSendDownloadRequest(request, config)).toEqual({ success: false, message: "HTTP 503" });
+    expect(await remoteSendBatchDownloadRequest([request], config)).toMatchObject({ success: false, deliveryUncertain: true });
   } finally {
     fetch.mockRestore();
   }

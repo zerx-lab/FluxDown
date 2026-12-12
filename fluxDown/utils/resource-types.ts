@@ -60,6 +60,8 @@ export interface DetectedResource {
   isAttachment?: boolean;
   /** 资源请求的 Cookie（webRequest 嗅探时捕获，下载时传递给 FluxDown） */
   cookies?: string;
+  /** The browser did not expose the complete observed request context. */
+  contextUnknown?: boolean;
   /** 资源请求的自定义头（Authorization 等，webRequest 嗅探时捕获） */
   headers?: Record<string, string>;
   /** 命中的嗅探规则 id（入库时由规则引擎记录，诊断面板展示）。 */

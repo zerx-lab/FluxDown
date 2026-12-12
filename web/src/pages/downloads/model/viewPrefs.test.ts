@@ -1,13 +1,14 @@
 import { describe, expect, test } from 'bun:test'
 import { parseTimestampSecs } from './task'
 import type { DownloadTaskView, TaskState } from './task'
-import { compareNatural, compareViews, defaultViewPrefs, nextHeaderSort, parseViewPrefs, smartTier } from './viewPrefs'
+import { compareNatural, compareViews, defaultSortDir, defaultViewPrefs, nextHeaderSort, parseViewPrefs, smartTier } from './viewPrefs'
 import type { ViewPrefs, ViewSortKey } from './viewPrefs'
 
 interface Spec {
   key: string
   state?: TaskState
   createdAtSecs?: number
+  completedAtSecs?: number
   queueOrder?: number
   queueKey?: number | null
   boosted?: boolean
@@ -23,6 +24,7 @@ const view = (spec: Spec): DownloadTaskView => {
   return {
     state: 'completed',
     createdAtSecs: 0,
+    completedAtSecs: 0,
     queueOrder: 0,
     queueKey: null,
     boosted: false,
@@ -150,6 +152,23 @@ describe('非智能排序键', () => {
     for (const sort_dir of ['asc', 'desc'] as const) {
       expect(order({ sort_key: 'size', sort_dir }, items())).toEqual(['newSameSecond', 'new', 'old'])
     }
+  })
+
+  test('completion time is explicit, defaults to newest, and keeps missing and ties in place', () => {
+    const defaults = defaultViewPrefs()
+    expect(defaults.sort_key).toBe('smart')
+    const prefs = { ...defaults, sort_key: 'completed_at' as const, sort_dir: defaultSortDir('completed_at') }
+    expect([prefs.sort_key, prefs.sort_dir]).toEqual(['completed_at', 'desc'])
+    expect(parseViewPrefs(JSON.stringify(prefs))).toEqual(prefs)
+    const specs: Spec[] = [
+      { key: 'old', createdAtSecs: 12, completedAtSecs: 10 },
+      { key: 'undated', createdAtSecs: 20 },
+      { key: 'tie-b', createdAtSecs: 1, queueOrder: 4, completedAtSecs: 30 },
+      { key: 'tie-a', createdAtSecs: 1, queueOrder: 4, completedAtSecs: 30 },
+      { key: 'early-insert', createdAtSecs: 1, queueOrder: 1, completedAtSecs: 30 },
+    ]
+    expect(order(prefs, specs)).toEqual(['tie-a', 'tie-b', 'early-insert', 'old', 'undated'])
+    expect(order({ ...prefs, sort_dir: 'asc' }, specs)).toEqual(['old', 'tie-a', 'tie-b', 'early-insert', 'undated'])
   })
 
   test('size / progress / speed / created 按方向排序', () => {

@@ -9,7 +9,6 @@ import type { DispatchTarget } from "@/utils/download-dispatch";
 export const linkCapture = new LinkCaptureRegistry<DispatchTarget>({
   extensionId: browser.runtime.id,
   download: (url) => browser.downloads.download({ url }),
-  cancel: (downloadId) => browser.downloads.cancel(downloadId),
   erase: (downloadId) => browser.downloads.erase({ id: downloadId }),
 });
 

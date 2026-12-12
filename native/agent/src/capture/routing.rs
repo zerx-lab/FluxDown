@@ -138,9 +138,6 @@ impl CaptureService {
                         fluxdown_link::LinkError::NotPaired
                         | fluxdown_link::LinkError::PeerOutdated
                         | fluxdown_link::LinkError::IdentityMismatch(_)
-                        | fluxdown_link::LinkError::ClockSkew
-                        | fluxdown_link::LinkError::Unauthorized
-                        | fluxdown_link::LinkError::BadPayload(_)
                         | fluxdown_link::LinkError::Unreachable
                         | fluxdown_link::LinkError::Unavailable,
                     )),
@@ -153,25 +150,23 @@ impl CaptureService {
                 Err(_) => false,
             }
         } else if let Some(id) = target.strip_prefix("cloud:") {
+            let mut may_have_sent = false;
             match dispatch
                 .remote
-                .dispatch(RemoteDispatchParams {
-                    to_device: id.to_owned(),
-                    url: request.url.trim().to_owned(),
-                    file_name: name.map(str::to_owned),
-                    save_dir: save_dir.map(str::to_owned),
-                })
+                .dispatch_with_delivery(
+                    RemoteDispatchParams {
+                        to_device: id.to_owned(),
+                        url: request.url.trim().to_owned(),
+                        file_name: name.map(str::to_owned),
+                        save_dir: save_dir.map(str::to_owned),
+                    },
+                    Some(&mut may_have_sent),
+                )
                 .await
             {
                 Ok(_) => true,
-                Err(error @ crate::remote::RemoteError::InvalidArgument { .. }) => {
-                    return Err(CaptureError::Daemon(error.into_rpc_error()));
-                }
-                Err(crate::remote::RemoteError::Cloud(error))
-                    if !error.unreachable
-                        && matches!(error.status, Some(400 | 401 | 403 | 404 | 422)) =>
-                {
-                    let mut data = error.to_rpc_error();
+                Err(error) if !may_have_sent => {
+                    let mut data = error.into_rpc_error();
                     if !matches!(
                         data.code,
                         ApplicationErrorCode::InvalidArgument
@@ -192,6 +187,12 @@ impl CaptureService {
     }
 }
 
+pub(super) enum RouteOutcome {
+    Dispatched,
+    Uncertain,
+    Offered(CaptureError),
+}
+
 impl CaptureService {
     pub(crate) async fn resolve_routed(
         self: &Arc<Self>,
@@ -199,7 +200,14 @@ impl CaptureService {
         target: String,
         form: Option<CreateTaskRequest>,
     ) -> Result<Value, CaptureError> {
-        self.resolve_route(transaction_id, target, form, None).await
+        match self
+            .resolve_route(transaction_id, target, form, None)
+            .await?
+        {
+            RouteOutcome::Dispatched => Ok(json!({"accepted": true})),
+            RouteOutcome::Uncertain => Ok(json!({"accepted": true, "deliveryStatus": "uncertain"})),
+            RouteOutcome::Offered(error) => Err(error),
+        }
     }
 
     pub(super) async fn resolve_route(
@@ -208,7 +216,7 @@ impl CaptureService {
         target: String,
         form: Option<CreateTaskRequest>,
         silent_deadline: Option<tokio::time::Instant>,
-    ) -> Result<Value, CaptureError> {
+    ) -> Result<RouteOutcome, CaptureError> {
         // A silent route already owns its batch's guard. Only manual confirmation
         // acquires a new one, and that guard moves into the detached worker.
         let work = if silent_deadline.is_none() {
@@ -305,24 +313,27 @@ impl CaptureService {
                     }
                     drop(claim);
                     service.publish_pending(&pending);
-                    return Err(error);
+                    return Ok(RouteOutcome::Offered(error));
                 }
             };
             pending.retain(|tx| tx.public.transaction_id != id);
-            service.record_outcome(
-                &id,
-                if delivered {
-                    CaptureOutcome::Accepted
-                } else {
-                    CaptureOutcome::Uncertain
-                },
-            );
+            // Silent rows have never issued a confirmation ID to a client.
+            if silent_deadline.is_none() {
+                service.record_outcome(
+                    &id,
+                    Some(if delivered {
+                        CaptureOutcome::Accepted
+                    } else {
+                        CaptureOutcome::Uncertain
+                    }),
+                );
+            }
             drop(claim);
             service.publish_pending(&pending);
-            Ok(if !delivered {
-                json!({"accepted": true, "deliveryStatus": "uncertain"})
+            Ok(if delivered {
+                RouteOutcome::Dispatched
             } else {
-                json!({"accepted": true})
+                RouteOutcome::Uncertain
             })
         })
         .await

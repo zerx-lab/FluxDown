@@ -73,7 +73,7 @@ export function LinkGrabber(props: { tabId: number; pageUrl: string }): JSX.Elem
         tabId: props.tabId,
       });
       if (res?.cancelled) showToast(t("remote.manualCancelled"));
-      else if (res?.warning) showToast(res.warning);
+      else if (res?.warning || res?.deliveryUncertain) showToast(res.warning || t("notify.deliveryUncertainDetail"));
       else if (res?.success) showToast(t("links.sent", { count: String(urls.length) }), "success");
       else showToast(res?.message || t("list.sendFailed"), "error");
     } catch {

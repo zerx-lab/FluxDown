@@ -1,30 +1,30 @@
 /**
  * 自动拦截发送的短窗去重（#1048）。
  *
- * 部分 Chromium 分支对一次点击会产生两个 download item（第二个是无 Referer 的 `Sec-Fetch-Dest: empty`
- * 重发），按 download id 的互斥拦不住，于是同一 URL 被投递两次：第二个任务只剩默认 UA，
- * 对需要来源页鉴权的站点会下到错误页。
+ * Chromium 分支可能为同一网络事务产生多个 download item；以网络请求 ID 区分独立事务。
+ * 未捕获网络事务的自动发送仍按 URL 去重。
  *
- * 同一 key 在发送中或成功 / 交付未确认后的短窗内再次发送，直接复用第一次的结果。
- * 明确未交付或被拒绝的请求不缓存，后续发送可以重试。
+ * 同一 key 在「发送进行中」或「成功 / 投递不确定后的窗口期内」再次发送，直接复用第一次的结果。
+ * 明确失败的结果不缓存，后续发送可以重试。
  */
-
-import type { ApiResponse } from "@/utils/native-messaging";
-
-type Outcome = Pick<ApiResponse, "success" | "delivery">;
 
 interface Entry<T> {
   promise: Promise<T>;
-  /** 成功或交付未确认的时间；undefined = 仍在发送中。 */
+  /** 发送落定的时间；undefined = 仍在发送中。 */
   settledAt?: number;
 }
 
-export interface SendDeduper<T extends Outcome> {
+interface DedupeOutcome {
+  success: boolean;
+  deliveryUncertain?: true;
+}
+
+export interface SendDeduper<T extends DedupeOutcome> {
   /** 复用窗口内的发送结果，否则调用 `send`。`reused` 表示命中了去重。 */
   run(key: string, send: () => Promise<T>): { promise: Promise<T>; reused: boolean };
 }
 
-export function createSendDeduper<T extends Outcome>(
+export function createSendDeduper<T extends DedupeOutcome>(
   windowMs: number,
   now: () => number = Date.now,
 ): SendDeduper<T> {
@@ -50,11 +50,8 @@ export function createSendDeduper<T extends Outcome>(
       // send() 同步段内就占位：onCreated / onDeterminingFilename 同一 tick 到达的第二次调用也能命中。
       entry.promise = send().then(
         (outcome) => {
-          if (outcome.success || outcome.delivery === "uncertain" || outcome.delivery === "partial") {
-            entry.settledAt = now();
-          } else {
-            forget();
-          }
+          if (outcome.success || outcome.deliveryUncertain) entry.settledAt = now();
+          else forget();
           return outcome;
         },
         (error: unknown) => {
@@ -68,11 +65,7 @@ export function createSendDeduper<T extends Outcome>(
   };
 }
 
-/**
- * 去重键 = 方法 + URL + 请求体。同一端点（OA / 导出接口）的不同表单 POST 是不同下载，
- * 只按 URL 去重会把第二个下载当成重复、复用第一次的成功结果，调用方随即取消浏览器下载项，
- * 用户的第二个下载被静默丢弃。`record` 取自 `lookupRequestRecord`（GET 不回传 method）。
- */
-export function interceptDedupeKey(url: string, record: { method?: string; body?: unknown }): string {
-  return `${record.method ?? "GET"} ${url} ${JSON.stringify(record.body ?? null)}`;
+/** Separate network transactions can yield distinct downloads even with identical inputs. */
+export function interceptDedupeKey(url: string, record?: { requestId: string }): string {
+  return JSON.stringify([url, record?.requestId]);
 }

@@ -252,9 +252,11 @@ export interface SendResult {
   success: boolean;
   /** 用户取消选择目标，尚未投递。 */
   cancelled?: true;
-  message?: string;
-  /** The app handled the request, but some deliveries failed or remain unconfirmed. Do not replay. */
+  /** 已经可能投递，不能自动回退或再次发送。 */
+  deliveryUncertain?: true;
+  /** Acknowledgment is not necessarily dispatch; ask the user to check before retrying. */
   warning?: string;
+  message?: string;
   channel?: SendChannel;
   /** 桌面端直接建好的任务 ID；交给桌面确认框（尚未建任务）或批量发送时为空。 */
   taskId?: string;

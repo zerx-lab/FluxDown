@@ -421,8 +421,10 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
       if (res?.cancelled) {
         setState("idle");
         showToast(t("remote.manualCancelled"));
-      } else if (res?.warning) flash("error", res.warning);
-      else if (res?.success) flash("done");
+      } else if (res?.warning || res?.deliveryUncertain) {
+        setState("idle");
+        showToast(res.warning || t("notify.deliveryUncertainDetail"));
+      } else if (res?.success) flash("done");
       else flash("error", res?.message);
     } catch (e) {
       flash("error", e instanceof Error ? e.message : undefined);

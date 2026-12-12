@@ -3,7 +3,6 @@
 //! 端点语义：请求进入宿主的「外部下载」流程（桌面端弹快速下载确认框），
 //! 与浏览器扩展 NMH 走完全相同的处理路径。
 
-use serde::Deserialize;
 use serde_json::Value;
 
 use fluxdown_protocol::daemon::{CaptureRoutingHints, DownloadRequest};
@@ -12,9 +11,9 @@ use fluxdown_protocol::daemon::{CaptureRoutingHints, DownloadRequest};
 ///
 /// 支持两种形态：
 /// - `{ "urls": ["u1","u2"], "saveDir": "", "referrer": "", "cookies": "", "headers": {} }`
-/// - `{ "items": [ { ...DownloadRequest }, ... ] }`（每项保留自己的文件名和请求上下文）
+/// - `{ "items": [ { ...DownloadRequest }, ... ] }`：逐项保留下载上下文和顺序。
 ///
-/// 只有旧的 `urls` 格式把共享字段附在换行连接的 URL 上，由捕获服务拆分。
+/// 只有旧版 `urls` 形态使用换行连接，由宿主拆分共享字段的请求。
 pub(crate) fn parse_batch(body: &[u8]) -> Result<Vec<DownloadRequest>, String> {
     let mut v: Value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
 
@@ -49,21 +48,23 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<Vec<DownloadRequest>, String> {
         return Ok(vec![request]);
     }
 
-    // 形态 B：items 数组（每项是一个 DownloadRequest）
-    if let Some(items) = v.get("items").and_then(|i| i.as_array()) {
-        let parsed: Vec<DownloadRequest> = items
-            .iter()
-            .map(DownloadRequest::deserialize)
-            .collect::<Result<_, _>>()
-            .map_err(|error| format!("invalid batch item: {error}"))?;
+    if let Some(items) = v.get_mut("items").filter(|items| items.is_array()) {
+        let mut parsed: Vec<DownloadRequest> = serde_json::from_value(items.take())
+            .map_err(|e| format!("invalid download items: {e}"))?;
         if parsed.is_empty() {
             return Err("items is empty".to_string());
         }
-        if parsed.iter().any(|request| {
-            let url = request.url.trim();
-            url.is_empty() || url.contains(['\r', '\n'])
-        }) {
-            return Err("each batch item must contain one URL".to_string());
+        for (index, item) in parsed.iter_mut().enumerate() {
+            let trimmed_start = item.url.trim_start();
+            let start = item.url.len() - trimmed_start.len();
+            let url = trimmed_start.trim_end();
+            if url.is_empty() || url.contains(['\r', '\n']) {
+                return Err(format!("item {} must contain one URL", index + 1));
+            }
+            item.url.truncate(start + url.len());
+            if start != 0 {
+                drop(item.url.drain(..start));
+            }
         }
         return Ok(parsed);
     }
@@ -79,9 +80,9 @@ mod tests {
     #[test]
     fn parse_batch_urls_form_joins_and_carries_shared_fields() {
         let body = br#"{"urls":["https://a.com/1.zip","https://b.com/2.zip"],"saveDir":"D:/dl","referrer":"https://p.com/","cookies":"s=1"}"#;
-        let requests = parse_batch(body).unwrap();
-        let [dl] = requests.as_slice() else {
-            panic!("legacy URLs share one context");
+        let parsed = parse_batch(body).unwrap();
+        let [dl] = parsed.as_slice() else {
+            panic!("expected one legacy request")
         };
         assert_eq!(dl.url, "https://a.com/1.zip\nhttps://b.com/2.zip");
         assert_eq!(dl.save_dir, "D:/dl");
@@ -129,7 +130,16 @@ mod tests {
 
     #[test]
     fn parse_batch_rejects_invalid_input() {
-        let cases: &[&[u8]] = &[br#"{"urls":[]}"#, br#"{}"#, b"not json"];
+        let cases: &[&[u8]] = &[
+            br#"{"urls":[]}"#,
+            br#"{"items":[]}"#,
+            br#"{"items":[{"url":"https://a/one.zip"},{}]}"#,
+            br#"{"items":[{"url":" "}]}"#,
+            br#"{"items":[{"url":"https://a/one.zip\nhttps://a/two.zip"}]}"#,
+            br#"{"items":[{"url":"https://a/one.zip\rhttps://a/two.zip"}]}"#,
+            br#"{}"#,
+            b"not json",
+        ];
         for body in cases {
             assert!(parse_batch(body).is_err(), "expected error for {body:?}");
         }

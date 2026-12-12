@@ -1,14 +1,13 @@
 /**
  * 响应头嗅探：
- * 1. 主框架导航响应：下载类响应缓存到 responseDownloadCache（供拦截层使用），并加入嗅探列表；
+ * 1. 主框架导航响应：下载类响应加入嗅探列表；
  * 2. media / xhr / object / other / sub_frame 响应：交给规则引擎 `classifyResponse` 判定。
  */
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { parseContentDispositionFilename, readDispositionHeader } from "@/utils/filename";
 import { hostOf } from "@/rules/url";
-import { isDownloadContentType, responseDownloadCache, urlHost } from "./intercept";
-import type { ResponseDownloadInfo } from "./intercept";
+import { isDownloadContentType, urlHost } from "./intercept";
 import { extractAuthFromCache } from "./request-cache";
 import { recordRuleHit } from "./rule-hits";
 import { getEngine } from "./rules-store";
@@ -89,23 +88,7 @@ function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetail
     h.dispositionByteCarrier,
     { host: urlHost(details.url) },
   );
-  const info: ResponseDownloadInfo = {
-    url: details.url,
-    contentType: h.contentType,
-    contentLength: h.contentLength,
-    dispositionFilename,
-    disposition: h.contentDisposition
-      ? { text: h.contentDisposition, byteCarrier: h.dispositionByteCarrier }
-      : undefined,
-    tabId: details.tabId,
-    ts: Date.now(),
-  };
-  responseDownloadCache.set(details.url, info);
-  // 60 秒后自动清理
-  setTimeout(() => responseDownloadCache.delete(details.url), 60_000);
-
-  // 同时把 main_frame 下载资源加入嗅探面板（responseDownloadCache 服务于下载拦截，
-  // 不受嗅探开关影响，仅面板入口受控）。
+  // 把 main_frame 下载资源加入嗅探面板。
   if (details.tabId < 0 || !sniffAllowed(details.tabId, details.url)) return;
   const auth = extractAuthFromCache(details.requestId, details.url);
   ingestResources(
@@ -122,7 +105,7 @@ function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetail
         isAttachment,
       },
     ],
-    { frameId: details.frameId, cookies: auth.cookies, headers: auth.headers },
+    { frameId: details.frameId, cookies: auth.cookies, headers: auth.headers, contextUnknown: auth.contextUnknown },
   );
 }
 
@@ -184,6 +167,7 @@ function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): 
       ruleIds: decision.decision === "resource" ? [decision.rule.id] : undefined,
       cookies: auth.cookies,
       headers: auth.headers,
+      contextUnknown: auth.contextUnknown,
     },
   );
 }

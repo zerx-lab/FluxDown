@@ -94,16 +94,6 @@ const GROUP_OPTIONS: [ViewGroupBy; 8] = [
     ViewGroupBy::Content,
 ];
 
-const SORT_OPTIONS: [ViewSortKey; 7] = [
-    ViewSortKey::Smart,
-    ViewSortKey::Created,
-    ViewSortKey::Name,
-    ViewSortKey::Size,
-    ViewSortKey::Progress,
-    ViewSortKey::Speed,
-    ViewSortKey::Status,
-];
-
 fn group_by_key(group_by: ViewGroupBy) -> &'static str {
     match group_by {
         ViewGroupBy::None => "viewGroupNone",
@@ -121,6 +111,7 @@ fn sort_key_key(sort_key: ViewSortKey) -> &'static str {
     match sort_key {
         ViewSortKey::Smart => "viewSortSmart",
         ViewSortKey::Created => "viewSortCreated",
+        ViewSortKey::CompletedAt => "downloadSortCompletedAt",
         ViewSortKey::Name => "viewSortName",
         ViewSortKey::Size => "viewSortSize",
         ViewSortKey::Progress => "viewSortProgress",
@@ -956,7 +947,7 @@ fn group_page(menu: &ViewMenuContext<'_>, style: MenuStyle, cx: &App) -> Vec<Any
 fn sort_page(menu: &ViewMenuContext<'_>, style: MenuStyle, cx: &App) -> Vec<AnyElement> {
     let prefs = menu.table_state.read(cx).delegate().prefs();
     let (current_key, current_dir) = (prefs.sort_key, prefs.sort_dir);
-    let mut rows = SORT_OPTIONS
+    let mut rows = ViewSortKey::OPTIONS
         .into_iter()
         .map(|sort_key| {
             let view = menu.view.clone();

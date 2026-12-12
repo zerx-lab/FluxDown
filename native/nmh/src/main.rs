@@ -409,19 +409,27 @@ fn write_message_frame(writer: &mut impl Write, data: &[u8]) -> io::Result<()> {
     writer.flush()
 }
 
-/// A length-prefix failure cannot deliver a complete frame. Once the body
-/// write is attempted, an I/O failure does not prove how much the agent read.
 #[derive(Debug)]
 enum AppWriteError {
-    Unwritten(io::Error),
+    NotStarted(io::Error),
     Uncertain(io::Error),
 }
 
+/// The first write can prove no bytes were accepted; `write_all` cannot report partial progress.
 fn write_app_frame(writer: &mut impl Write, data: &[u8]) -> Result<(), AppWriteError> {
+    let header = (data.len() as u32).to_le_bytes();
+    let written = loop {
+        match writer.write(&header) {
+            Ok(0) => return Err(AppWriteError::NotStarted(io::ErrorKind::WriteZero.into())),
+            Ok(written) => break written,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(AppWriteError::NotStarted(error)),
+        }
+    };
     writer
-        .write_all(&(data.len() as u32).to_le_bytes())
-        .map_err(AppWriteError::Unwritten)?;
-    writer.write_all(data).map_err(AppWriteError::Uncertain)
+        .write_all(&header[written..])
+        .and_then(|()| writer.write_all(data))
+        .map_err(AppWriteError::Uncertain)
 }
 
 // ---------------------------------------------------------------------------
@@ -477,7 +485,8 @@ mod pipe {
         }
 
         pub fn write_message(&mut self, data: &[u8]) -> Result<(), super::AppWriteError> {
-            // Do not FlushFileBuffers: named pipe writes go directly to the kernel.
+            // Named pipe writes go straight to the kernel buffer. FlushFileBuffers would
+            // block waiting for the receiver to read, so do not flush.
             super::write_app_frame(&mut self.file, data)
         }
 
@@ -1012,6 +1021,18 @@ fn connect_with_auto_launch(last_launch: &mut Option<Instant>) -> Option<pipe::P
     None
 }
 
+/// Open a request connection without launching for liveness/query actions.
+fn connect_for_request(
+    is_no_launch: bool,
+    last_launch: &mut Option<Instant>,
+) -> Option<pipe::PipeHandle> {
+    if is_no_launch {
+        connect_direct().ok()
+    } else {
+        connect_with_auto_launch(last_launch)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Main loop
 // ---------------------------------------------------------------------------
@@ -1246,21 +1267,15 @@ fn serve(raw: &[u8], link: &mut AppLink) -> io::Result<()> {
     let action = parsed.as_ref().map_or("", |m| m.action.as_str());
     let is_no_launch = is_no_launch_action(action);
 
-    let connect = |last_launch: &mut Option<Instant>| {
-        if is_no_launch {
-            connect_direct().ok()
-        } else {
-            connect_with_auto_launch(last_launch)
-        }
-    };
     if link.pipe.is_none() {
-        link.pipe = connect(&mut link.last_launch);
+        link.pipe = connect_for_request(is_no_launch, &mut link.last_launch);
     }
 
     // "warmup" is answered locally — its only job is to get the App
     // launched and the pipe connected as early as possible. Never
     // forwarded to the App, so the App-side protocol is untouched.
-    // A cached handle may be stale; the next real message detects that on write.
+    // Warmup does not probe a cached handle; the next request can reconnect if its write
+    // never started.
     if action == "warmup" {
         return if link.pipe.is_some() {
             respond_status(true, "warmed", msg_id)
@@ -1269,25 +1284,29 @@ fn serve(raw: &[u8], link: &mut AppLink) -> io::Result<()> {
         };
     }
 
-    // Keep the legacy liveness reply for pollers; mutating actions require
-    // proof that there was no write before they can be safely replayed.
-    let unwritten = if matches!(
-        action,
-        "download" | "batch_download" | "task_op" | "open_file" | "reveal_file"
-    ) {
-        "native_request_not_delivered"
-    } else {
-        "app_not_running"
+    // Older extensions treat only app_not_reached as safe to retry or fall back
+    // for captures; app_not_running means the download may already have started.
+    let (not_delivered, delivery_uncertain) = match action {
+        "download" | "batch_download" => ("app_not_reached", "app_not_running"),
+        "task_op" | "open_file" | "reveal_file" => {
+            ("native_request_not_delivered", "native_delivery_uncertain")
+        }
+        _ => ("app_not_running", "native_delivery_uncertain"),
     };
+
+    // Take the handle out; only put it back after receiving the reply.
     let Some(mut p) = link.pipe.take() else {
-        return respond_status(false, unwritten, msg_id);
+        return respond_status(false, not_delivered, msg_id);
     };
+
+    // A stale connection can fail before accepting any bytes. Retry only in that case,
+    // and only once. After a partial write or a missing reply, delivery is uncertain.
     let written = match p.write_message(raw) {
-        Err(AppWriteError::Unwritten(error)) => {
-            log(&format!("pipe frame header failed ({error}), reconnecting"));
+        Err(AppWriteError::NotStarted(error)) => {
+            log(&format!("pipe write did not start ({error}), reconnecting"));
             drop(p);
-            let Some(fresh) = connect(&mut link.last_launch) else {
-                return respond_status(false, unwritten, msg_id);
+            let Some(fresh) = connect_for_request(is_no_launch, &mut link.last_launch) else {
+                return respond_status(false, not_delivered, msg_id);
             };
             p = fresh;
             p.write_message(raw)
@@ -1296,17 +1315,17 @@ fn serve(raw: &[u8], link: &mut AppLink) -> io::Result<()> {
     };
     match written {
         Ok(()) => {}
-        Err(AppWriteError::Unwritten(error)) => {
+        Err(AppWriteError::NotStarted(error)) => {
             log(&format!(
-                "pipe frame header failed after reconnect ({error})"
+                "pipe write after reconnect did not start ({error})"
             ));
-            return respond_status(false, unwritten, msg_id);
+            return respond_status(false, not_delivered, msg_id);
         }
         Err(AppWriteError::Uncertain(error)) => {
             log(&format!(
-                "pipe frame body write failed ({error}), not replaying"
+                "pipe write failed after starting ({error}), dropping connection"
             ));
-            return respond_status(false, "native_delivery_uncertain", msg_id);
+            return respond_status(false, delivery_uncertain, msg_id);
         }
     }
 
@@ -1319,7 +1338,7 @@ fn serve(raw: &[u8], link: &mut AppLink) -> io::Result<()> {
         }
         Err(e) => {
             log(&format!("pipe read failed ({}), dropping connection", e));
-            respond_status(false, "native_delivery_uncertain", msg_id)
+            respond_status(false, delivery_uncertain, msg_id)
         }
     }
 }
@@ -1330,7 +1349,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_header_write_failure_allows_the_relay_to_retry() {
+    fn broken_pipe_allows_retry_only_before_the_first_byte() {
         struct DisconnectAfter {
             accepted: usize,
         }
@@ -1351,13 +1370,15 @@ mod tests {
         }
 
         assert!(matches!(
-            write_app_frame(&mut DisconnectAfter { accepted: 2 }, b"request"),
-            Err(AppWriteError::Unwritten(_))
+            write_app_frame(&mut DisconnectAfter { accepted: 0 }, b"request"),
+            Err(AppWriteError::NotStarted(error)) if error.kind() == io::ErrorKind::BrokenPipe
         ));
-        assert!(matches!(
-            write_app_frame(&mut DisconnectAfter { accepted: 5 }, b"request"),
-            Err(AppWriteError::Uncertain(_))
-        ));
+        for accepted in [2, 5] {
+            assert!(matches!(
+                write_app_frame(&mut DisconnectAfter { accepted }, b"request"),
+                Err(AppWriteError::Uncertain(error)) if error.kind() == io::ErrorKind::BrokenPipe
+            ));
+        }
     }
 
     #[test]
@@ -1579,6 +1600,21 @@ mod tests {
                 } else {
                     Ok(())
                 }
+            }
+        }
+
+        #[test]
+        fn write_zero_leaves_an_app_frame_unsent_only_if_no_bytes_were_written() {
+            let mut output = [0; 5];
+            assert!(matches!(
+                write_app_frame(&mut &mut output[..0], b"{}"),
+                Err(AppWriteError::NotStarted(error)) if error.kind() == io::ErrorKind::WriteZero
+            ));
+            for accepted in [2, 4, 5] {
+                assert!(matches!(
+                    write_app_frame(&mut &mut output[..accepted], b"{}"),
+                    Err(AppWriteError::Uncertain(error)) if error.kind() == io::ErrorKind::WriteZero
+                ));
             }
         }
 

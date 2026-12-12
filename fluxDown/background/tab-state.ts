@@ -376,6 +376,7 @@ export interface IngestContext {
   frameId?: number;
   ruleIds?: string[];
   cookies?: string;
+  contextUnknown?: boolean;
   headers?: Record<string, string>;
 }
 
@@ -493,15 +494,16 @@ function mergeResource(
     existing.detectedAt = Date.now();
     existing.cookies = ctx.cookies;
     existing.headers = ctx.headers;
+    existing.contextUnknown = ctx.contextUnknown;
     changed = true;
-  }
-  if (ctx.cookies !== undefined && ctx.cookies !== existing.cookies) {
-    existing.cookies = ctx.cookies;
-    changed = true;
-  }
-  if (ctx.headers && Object.keys(ctx.headers).length > 0 && !existing.headers) {
-    existing.headers = ctx.headers;
-    changed = true;
+  } else if (ctx.contextUnknown !== undefined) {
+    if (ctx.cookies !== existing.cookies || ctx.headers !== existing.headers ||
+        ctx.contextUnknown !== existing.contextUnknown) {
+      existing.cookies = ctx.cookies;
+      existing.headers = ctx.headers;
+      existing.contextUnknown = ctx.contextUnknown;
+      changed = true;
+    }
   }
   if (mergeRuleIds(existing, ctx.ruleIds)) changed = true;
   // 只在 API JSON 里出现过的地址后来被页面真正请求：按真实请求重新评估可信度。
@@ -580,6 +582,7 @@ export function ingestResources(
       confidence: computeConfidence(type, size, payload.detectedBy, payload.isAttachment),
       isAttachment: payload.isAttachment,
       cookies: ctx.cookies,
+      contextUnknown: ctx.contextUnknown,
       headers: ctx.headers && Object.keys(ctx.headers).length > 0 ? ctx.headers : undefined,
       ruleIds: ctx.ruleIds && ctx.ruleIds.length > 0 ? [...ctx.ruleIds] : undefined,
       frameId: ctx.frameId,

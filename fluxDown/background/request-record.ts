@@ -1,62 +1,197 @@
 /**
- * 导航请求事务（method + body）记录的纯逻辑：按 URL 缓存、跨重定向传递、发送时查找。
+ * 按请求 ID 记录各跳的 method、正文标记、请求头及最终响应；下载项按响应线索保守匹配。
  * webRequest 监听接线见 `request-cache.ts`。
  */
 
-export type CapturedBody =
-  | { kind: "formData"; fields: Record<string, string[]> }
-  | { kind: "raw"; bytesB64: string; contentType?: string };
+const REQUEST_TTL_MS = 60_000;
+// DownloadItem has no request ID. Only consider responses immediately before
+// the item started (not when its listener happened to run).
+const DOWNLOAD_RESPONSE_WINDOW_MS = 250;
+
+export interface CapturedRequestHeaders {
+  cookies: string;
+  headers: Record<string, string>;
+  ts: number;
+  navigationPreload: boolean;
+  cookiesHidden?: boolean;
+  incomplete?: boolean;
+  referrer?: string;
+}
+
+export interface DownloadResponseMetadata {
+  tabId: number;
+  contentLength?: number;
+  disposition?: { text: string; byteCarrier: boolean };
+}
 
 export interface RequestRecord {
+  requestId: string;
   url: string;
+  originalUrl: string;
   method: string;
-  body?: CapturedBody;
+  hasBody?: true;
+  bodyObserved?: true;
+  sentHeaders?: CapturedRequestHeaders;
+  pendingRedirect?: true;
+  response?: { time: number; mime?: string; metadata?: DownloadResponseMetadata };
+  sourcePageUrl?: string;
+  requestTime: number;
   ts: number;
 }
 
-export type RequestRecordCache = Map<string, RequestRecord>;
+export type CapturedGetRequest = RequestRecord & { method: "GET"; hasBody?: never; bodyObserved: true };
 
-/**
- * 记录一次非 GET（或带体）的导航请求。307/308 跳转后的下一跳浏览器可能不再给出
- * requestBody，此时沿用 [`carryAcrossRedirect`] 带过来的同方法请求体。
- */
-export function recordCapturedRequest(
-  cache: RequestRecordCache,
-  url: string,
-  method: string,
-  body: CapturedBody | undefined,
-  now: number,
-): void {
-  const previous = cache.get(url);
-  const keptBody = body ?? (previous?.method === method ? previous.body : undefined);
-  cache.set(url, { url, method, body: keptBody, ts: now });
+export function isBodylessGet(request: RequestRecord | null | undefined): request is CapturedGetRequest {
+  return !!request && request.method === "GET" && request.bodyObserved === true && !request.hasBody;
 }
 
-/**
- * 重定向时传递请求事务：只有 307 / 308 保持原方法与请求体；301 / 302 / 303 后
- * 浏览器改发 GET（Fetch 规范），目标 URL 不能继承跳转前的 POST——否则引擎会对
- * 只收 GET 的直链（如 file.xiecdn.com）发 POST 而被断开连接，且 POST 任务不可恢复。
- */
-export function carryAcrossRedirect(
-  cache: RequestRecordCache,
-  fromUrl: string,
-  toUrl: string,
-  statusCode: number,
-  now: number,
-): void {
-  if (statusCode !== 307 && statusCode !== 308) return;
-  const record = cache.get(fromUrl);
-  if (!record) return;
-  cache.set(toUrl, { ...record, url: toUrl, ts: now });
-}
+export class RequestRecordCache {
+  private readonly byId = new Map<string, RequestRecord>();
+  private readonly byOriginalUrl = new Map<string, Set<RequestRecord>>();
 
-/** 取出下载 URL 自身的 (method, body)；GET 不回传（默认值，节省 NM 协议字节）。 */
-export function lookupRequestRecord(
-  cache: RequestRecordCache,
-  url: string,
-): { method?: string; body?: CapturedBody } {
-  const record = cache.get(url);
-  if (!record) return {};
-  const method = record.method !== "GET" ? record.method : undefined;
-  return { method, body: record.body };
+  getForRequest(url: string, requestId: string): RequestRecord | undefined {
+    const record = this.byId.get(requestId);
+    return record?.url === url ? record : undefined;
+  }
+
+  /** Only a recent matching response identifies a candidate, not just a request sent to the URL. */
+  matchDownload(
+    item: { url: string; startTime?: string; mime?: string },
+    url: string,
+    now = Date.now(),
+  ): RequestRecord | undefined {
+    const records = this.byOriginalUrl.get(item.url);
+    if (!records || !item.startTime) return undefined;
+    const started = Date.parse(item.startTime);
+    if (!Number.isFinite(started)) return undefined;
+    let matched: RequestRecord | undefined;
+    for (const record of records) {
+      if (now - record.ts > REQUEST_TTL_MS) continue;
+      const response = record.response;
+      if (!response) {
+        // A request that started on the same URL could have reached this
+        // destination via an unobserved redirect or cache revalidation.
+        // Only a request known to occur later can be ruled out.
+        if (Math.floor(record.requestTime) > started) continue;
+        return undefined;
+      }
+      if (record.url !== url) continue;
+      const delay = started - Math.floor(response.time);
+      if (delay < 0 || delay > DOWNLOAD_RESPONSE_WINDOW_MS) continue;
+      if (item.mime && response.mime && item.mime.toLowerCase() !== response.mime) continue;
+      if (matched) return undefined;
+      matched = record;
+    }
+    return matched;
+  }
+
+  /** Retire this transaction without evicting another request at the same URL. */
+  claim(record: RequestRecord): boolean {
+    return this.delete(record);
+  }
+
+  record(
+    requestId: string,
+    url: string,
+    method: string,
+    hasBody: true | undefined,
+    now: number,
+    requestTime = now,
+    sourcePageUrl?: string,
+  ): void {
+    const previous = this.getForRequest(url, requestId);
+    if (previous?.pendingRedirect && previous.method === method) {
+      // Browsers can omit requestBody on the next hop of a 307/308.
+      hasBody ??= previous.hasBody;
+    }
+    this.set({
+      requestId, url, originalUrl: previous?.originalUrl ?? url, method, hasBody, bodyObserved: true,
+      requestTime: previous?.requestTime ?? requestTime, sourcePageUrl: previous ? previous.sourcePageUrl : sourcePageUrl, ts: now,
+    });
+  }
+
+  recordHeaders(
+    requestId: string,
+    url: string,
+    method: string,
+    sentHeaders: CapturedRequestHeaders | undefined,
+    requestTime = sentHeaders?.ts ?? Date.now(),
+  ): void {
+    const previous = this.getForRequest(url, requestId);
+    const hasBody = previous?.method === method ? previous.hasBody : undefined;
+    this.set({
+      requestId, url, originalUrl: previous?.originalUrl ?? url, method, hasBody, bodyObserved: previous?.method === method ? previous.bodyObserved : undefined, sentHeaders,
+      requestTime: previous?.requestTime ?? requestTime, sourcePageUrl: previous?.sourcePageUrl, ts: sentHeaders?.ts ?? Date.now(),
+    });
+  }
+
+  recordResponse(
+    requestId: string,
+    url: string,
+    method: string,
+    time: number,
+    mime: string | undefined,
+    now: number,
+    metadata?: DownloadResponseMetadata,
+  ): void {
+    const record = this.getForRequest(url, requestId);
+    if (!record || record.method !== method || record.pendingRedirect || record.response) return;
+    record.response = { time, mime, metadata };
+    record.ts = now;
+  }
+
+  redirect(
+    requestId: string,
+    fromUrl: string,
+    toUrl: string,
+    method: string,
+    statusCode: number,
+    now: number,
+  ): void {
+    const previous = this.getForRequest(fromUrl, requestId);
+    if (!previous) return;
+    // Do not propagate a body across a redirect that can change the method.
+    const hasBody = (statusCode === 307 || statusCode === 308) && previous.method === method
+      ? previous.hasBody : undefined;
+    this.set({
+      requestId, url: toUrl, originalUrl: previous.originalUrl, method, hasBody,
+      pendingRedirect: true, requestTime: previous.requestTime, sourcePageUrl: previous.sourcePageUrl, ts: now,
+    });
+  }
+
+  private delete(record: RequestRecord): boolean {
+    if (this.byId.get(record.requestId) !== record) return false;
+    this.byId.delete(record.requestId);
+    const records = this.byOriginalUrl.get(record.originalUrl);
+    if (records?.delete(record) && records.size === 0) this.byOriginalUrl.delete(record.originalUrl);
+    return true;
+  }
+
+  clear(): void {
+    this.byId.clear();
+    this.byOriginalUrl.clear();
+  }
+
+  prune(now: number): void {
+    for (const record of this.byId.values()) {
+      if (now - record.ts > REQUEST_TTL_MS) this.delete(record);
+    }
+    if (this.byId.size > 1000) {
+      // Evict all candidates for a URL together rather than making an
+      // ambiguous match look unique just because we ran out of cache space.
+      for (const records of this.byOriginalUrl.values()) {
+        if (this.byId.size <= 800) break;
+        for (const record of records) this.delete(record);
+      }
+    }
+  }
+
+  private set(record: RequestRecord): void {
+    const previous = this.byId.get(record.requestId);
+    if (previous) this.delete(previous);
+    this.byId.set(record.requestId, record);
+    const records = this.byOriginalUrl.get(record.originalUrl);
+    if (records) records.add(record);
+    else this.byOriginalUrl.set(record.originalUrl, new Set([record]));
+  }
 }

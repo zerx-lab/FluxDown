@@ -85,9 +85,11 @@ export function HandoffCard({ handoff: h, canChoosePageTarget, tabId }: {
       if (res?.cancelled) {
         showToast(t("remote.manualCancelled"));
       } else if (res?.success) {
-        if (res.warning) showToast(res.warning);
+        if (res.warning || res.deliveryUncertain) showToast(res.warning || t("notify.deliveryUncertainDetail"));
         if (res.taskId) setResolving(res.taskId);
-        else if (!res.warning) showToast(t(res.channel === "remote" ? "notify.downloadSent" : "handoff.sent"), "success");
+        else if (!res.warning && !res.deliveryUncertain) showToast(t(res.channel === "remote" ? "notify.downloadSent" : "handoff.sent"), "success");
+      } else if (res?.warning || res?.deliveryUncertain) {
+        showToast(res.warning || t("notify.deliveryUncertainDetail"));
       } else showToast(res?.message || t("list.sendFailed"), "error");
     } catch {
       showToast(t("list.sendFailed"), "error");

@@ -11,10 +11,9 @@
  *   - "off"（默认）：直透 NMH，行为与远程功能上线前完全一致。
  *   - "always"：直透远程 HTTP；warmupNativeHost 变为 no-op（远程通道无冷启动
  *     问题，无需预热），checkFluxDownAvailable* 改为 remotePing。
- *   - "fallback"：优先 NMH；仅当 NMH 失败原因是"不可达"（连接层/超时，而非
- *     App 主动业务拒绝）或调用抛异常时，才改投远程——避免把一次已被 App
- *     明确拒绝的请求（如参数非法）无意义地在远程重试一遍。可用性探测取
- *     "NMH ping 或 remote ping 任一成功"。
+ *   - "fallback"：优先 NMH；仅确认请求还未送达或 Android Intent 无法承载时改投远程。
+ *     已发送但没有回执时不重放；探测确认只有远程可达时，后续自动接管直接走远程。
+ *     可用性探测取 "NMH ping 或 remote ping 任一成功"。
  *
  * remoteUrl 未配置或当前地址/token 未验证时，远程通道视为不可用，路由退化为
  * "off"。需要远程且凭据齐全时先自动补验；失败后 30 秒内不重复等待网络超时，
@@ -39,6 +38,7 @@
  */
 
 import * as nmh from "./native-messaging";
+import { CaptureReceiptBatch } from "./capture-receipts";
 import {
   getCachedSettings,
   peekCachedSettings,
@@ -50,7 +50,7 @@ import type {
 } from "./native-messaging";
 import {
   remoteSendDownloadRequest,
-  remoteSendBatchPreservingAudio,
+  remoteSendBatchDownloadRequest,
   remotePing,
 } from "./remote-server";
 import type { RemoteServerConfig } from "./remote-server";
@@ -63,12 +63,20 @@ import {
   androidSendDownloadRequest,
 } from "@/background/android-handoff";
 
+// In fallback mode a fresh automatic capture can use a healthy remote directly
+// after the local retry probe failed. This never changes an in-flight send or a manual choice.
+const LOCAL_RETRY_COOLDOWN_MS = 30_000;
+let preferredRemote: { verified: string; until: number } | undefined;
 // ──────────────────────────────────────────────────────────────
 // 本机通道：桌面 = NMH；Android（浏览器没有 Native Messaging）= Intent 唤起 FluxDown App。
 // ──────────────────────────────────────────────────────────────
 
 async function localSend(request: DownloadRequest): Promise<ApiResponse> {
-  return (await isAndroidPlatform()) ? androidSendDownloadRequest(request) : nmh.nmhSendDownloadRequest(request);
+  const response = (await isAndroidPlatform())
+    ? await androidSendDownloadRequest(request)
+    : await nmh.nmhSendDownloadRequest(request);
+  if (response.success) preferredRemote = undefined;
+  return response;
 }
 
 async function localSendBatch(items: BatchDownloadItem[]): Promise<ApiResponse> {
@@ -85,22 +93,22 @@ async function localAvailable(withRetry: boolean): Promise<boolean> {
 
 /** fallback 模式下本机结果是否应改投远程：本机不可达，或 Android Intent 承载不了该请求。 */
 function shouldTryRemote(response: ApiResponse): boolean {
-  return (
-    !response.success &&
-    (response.delivery === "not_delivered" ||
-      (response.delivery === undefined &&
-        response.message !== undefined &&
-        ANDROID_UNSUPPORTED_MESSAGES.has(response.message)))
+  return !response.success && !response.deliveryUncertain && (
+    response.deliveryNotSent === true ||
+    (response.message !== undefined && ANDROID_UNSUPPORTED_MESSAGES.has(response.message))
   );
 }
 
-// 查询类调用仍使用这些文案判断连接状态。下载改投只看上面的交付结论。
+// NMH 侧代表"不可达"（连接层/瞬态失败）而非 App 业务拒绝的 message 集合，
+// 与 nmh-shared.ts 的连接层失败（SharedFailure）及中继应答的 app_not_running 一一对应。
+// 可用性诊断还需识别超时与断开；它们不是改投远程的依据。
 const NMH_UNREACHABLE_MESSAGES = new Set<string>([
   "native_messaging_unavailable", // connectNative() 不可用/抛异常
   "timeout", // 请求超时无响应
   "port disconnected", // NMH 进程连接中断
   "postMessage failed", // 端口写入失败
-  "app_not_running", // 旧中继：无连接或回执丢失
+  "app_not_running", // NMH 明确回报 App 未运行
+  "app_not_reached", // relay did not open a pipe, so it could not forward the request
   "native_request_not_delivered",
   "native_delivery_uncertain",
 ]);
@@ -114,7 +122,8 @@ function isNmhUnreachable(response: ApiResponse): boolean {
 }
 
 /**
- * 失败是否属于连接问题，而非明确业务拒绝。仅供连接诊断，不决定写入是否发生。
+ * 失败是否属于「不可达/超时」（请求可能已送达、也可能没送达），而非 App/远端的
+ * 明确业务拒绝。上层据此决定回退前是否需要保守探活以防双下载。
  */
 export function isUnreachableFailure(response: ApiResponse): boolean {
   return (
@@ -140,12 +149,23 @@ export async function effectiveRemoteMode(): Promise<RemoteMode> {
 
 interface RoutingConfig {
   mode: RemoteMode;
+  verified: string;
   remote: RemoteServerConfig;
 }
 
 /** 给路由结果盖上实际处理通道的戳（供上层按通道分流通知等行为） */
 function stamp(response: ApiResponse, channel: "local" | "remote"): ApiResponse {
   return { ...response, channel };
+}
+
+type RemoteDispatchTarget = RemoteServerConfig & { manualServerId?: string };
+
+function stampRemote(response: ApiResponse, target: RemoteDispatchTarget): ApiResponse {
+  return {
+    ...response,
+    channel: "remote",
+    captureTarget: { remoteUrl: target.remoteUrl, manualServerId: target.manualServerId },
+  };
 }
 
 function remoteConfigOf(settings: FluxDownSettings): RemoteServerConfig {
@@ -158,6 +178,7 @@ function remoteConfigOf(settings: FluxDownSettings): RemoteServerConfig {
 function toRoutingConfig(settings: FluxDownSettings): RoutingConfig {
   return {
     mode: settings.remoteVerified ? settings.remoteMode : "off",
+    verified: settings.remoteVerified ?? "",
     remote: {
       remoteUrl: settings.remoteUrl?.trim() ?? "",
       remoteToken: settings.remoteToken ?? "",
@@ -170,24 +191,29 @@ function effectiveMode(cfg: RoutingConfig): RemoteMode {
   return cfg.remote.remoteUrl ? cfg.mode : "off";
 }
 
+function prefersRemote(cfg: RoutingConfig): boolean {
+  return preferredRemote?.verified === cfg.verified && Date.now() < preferredRemote.until;
+}
+
 /** 显式指定通道时（UI 的「发到本机 / 发到远程」）绕过 remoteMode 路由。 */
 export type DispatchChannel = "local" | "remote";
-export type DispatchTarget = DispatchChannel | RemoteServerConfig;
+export type DispatchTarget = DispatchChannel | RemoteDispatchTarget;
 
 export async function sendDownloadRequest(
   request: DownloadRequest,
   channel?: DispatchTarget,
+  automatic = false,
 ): Promise<ApiResponse> {
-  if (channel === "local" || (channel === undefined && request.routingHints?.contextUnknown === true)) {
+  if (channel === "local" || (channel === undefined && request.routingHints?.contextUnknown)) {
     return stamp(await localSend(request), "local");
   }
   if (typeof channel === "object") {
-    return stamp(await remoteSendDownloadRequest(request, channel), "remote");
+    return stampRemote(await remoteSendDownloadRequest(request, channel), channel);
   }
   if (channel === "remote") {
     const remote = remoteConfigOf(await getRoutingSettings());
     if (!remote.remoteUrl) return stamp({ success: false, message: "remote_not_configured" }, "remote");
-    return stamp(await remoteSendDownloadRequest(request, remote), "remote");
+    return stampRemote(await remoteSendDownloadRequest(request, remote), remote);
   }
   const cfg = toRoutingConfig(await getRoutingSettings());
   const mode = effectiveMode(cfg);
@@ -195,31 +221,158 @@ export async function sendDownloadRequest(
   if (mode === "off") {
     return stamp(await localSend(request), "local");
   }
-  if (mode === "always") {
-    return stamp(await remoteSendDownloadRequest(request, cfg.remote), "remote");
+  if (mode === "always" || (automatic && prefersRemote(cfg))) {
+    return stampRemote(await remoteSendDownloadRequest(request, cfg.remote), cfg.remote);
   }
 
   const result = await localSend(request);
-  if (!shouldTryRemote(result)) {
-    return stamp(result, "local");
+  return shouldTryRemote(result)
+    ? stampRemote(await remoteSendDownloadRequest(request, cfg.remote), cfg.remote)
+    : stamp(result, "local");
+}
+
+/**
+ * 固定并发度分批执行一组异步任务，返回结果顺序与输入顺序一致。用于给
+ * `remoteSendBatchPreservingAudio` 的音轨条目逐条 POST 加并发闸门——批量
+ * 入口对条数唯一的约束是 NMH 侧的 1000（`MAX_BATCH_ITEMS`），远程路径此前
+ * 没有任何闸门，用户「全选」多清晰度面板会瞬间发起数十~上百条并发连接，
+ * 容易撞连接数/限流并让 `DOWNLOAD_TIMEOUT_MS` 虚假超时。
+ */
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  async function worker(): Promise<void> {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index]);
+    }
   }
-  return stamp(await remoteSendDownloadRequest(request, cfg.remote), "remote");
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, items.length) }, () => worker()),
+  );
+  return results;
+}
+
+const TRACK_PAIR_FANOUT_CONCURRENCY = 6;
+
+/**
+ * 服务端 /download/batch 把整批 URL 共用「首个非空」的 cookies/referrer/headers，
+ * 且旧版不会保留逐条元数据（例如 saveDir、routingHints、method/body、audioUrl）。
+ * 只有上下文完全相同且没有逐条元数据的条目才能合并；其余逐条 POST /download，
+ * 避免 A 站的 Cookie/Authorization 被发往批内其他主机。
+ */
+function batchContextKey(item: BatchDownloadItem): string | null {
+  if (
+    item.audioUrl ||
+    item.filename ||
+    item.mimeType ||
+    item.method ||
+    item.body ||
+    item.saveDir ||
+    item.routingHints ||
+    (item.fileSize !== undefined && item.fileSize !== 0)
+  ) {
+    return null;
+  }
+  return JSON.stringify([
+    item.cookies ?? "",
+    item.referrer ?? "",
+    Object.entries(item.headers ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)),
+  ]);
+}
+
+async function remoteSendBatchPreservingAudio(
+  items: BatchDownloadItem[],
+  cfg: RemoteServerConfig,
+): Promise<ApiResponse> {
+  const groups = new Map<string, number[]>();
+  const singles: number[] = [];
+  items.forEach((item, index) => {
+    const key = batchContextKey(item);
+    if (key === null) {
+      singles.push(index);
+      return;
+    }
+    const group = groups.get(key);
+    if (group) group.push(index);
+    else groups.set(key, [index]);
+  });
+  // 单条成组没有合并收益，走单条端点（保留 filename 之外的全部字段）。
+  const units: Array<{ indexes: number[]; run: () => Promise<ApiResponse> }> = [];
+  for (const indexes of groups.values()) {
+    if (indexes.length === 1) singles.push(indexes[0]);
+    else units.push({
+      indexes,
+      run: () => remoteSendBatchDownloadRequest(indexes.map((index) => items[index]), cfg),
+    });
+  }
+  for (const index of singles) {
+    units.push({ indexes: [index], run: () => remoteSendDownloadRequest(items[index], cfg) });
+  }
+
+  // 各单元互相独立，受统一并发闸门约束（见 mapWithConcurrency）。
+  const results = await mapWithConcurrency(
+    units,
+    TRACK_PAIR_FANOUT_CONCURRENCY,
+    (unit) => unit.run(),
+  );
+  // 整批只有一个请求时原样返回，保留 remote_auth_failed 等稳定 message 前缀。
+  if (results.length === 1) return results[0];
+
+  // 部分成功聚合语义对齐 NMH legacy 路径的 "x/y items sent (z failed)"：
+  // 任一条目失败都不能让已经建好的任务被上层判定为「整批失败」进而重试
+  // （background.ts 收到 success:false 后 incrementStat("failed") + 失败
+  // 通知，用户手动重试会把已接受的条目重复创建）。批量 POST 是单个 HTTP
+  // 调用，拿不到内部逐条结果，只能按该次调用的成败整体计数。
+  let succeeded = 0;
+  let deliveryUncertain: true | undefined;
+  const receipts = new CaptureReceiptBatch(items.length);
+  results.forEach((result, i) => {
+    const { indexes } = units[i];
+    if (result.success) succeeded += indexes.length;
+    if (result.deliveryUncertain) deliveryUncertain = true;
+    receipts.add(result.data, indexes.length, (index) => indexes[index]);
+    if (!result.success) receipts.addCounts(result.deliveryUncertain
+      ? { uncertainCount: indexes.length }
+      : { failedCount: indexes.length });
+  });
+  const data = receipts.data();
+  const total = items.length;
+  const failed = total - succeeded;
+
+  if (succeeded === 0) {
+    const firstFailureMessage =
+      results.find((result) => !result.success)?.message ?? "All items failed";
+    return { success: false, message: `Batch failed: ${firstFailureMessage}`, deliveryUncertain, data };
+  }
+  return {
+    success: true,
+    deliveryUncertain,
+    data,
+    message: failed > 0
+      ? `${succeeded}/${total} items sent (${failed} failed)`
+      : `${succeeded} items sent`,
+  };
 }
 
 export async function sendBatchDownloadRequest(
   items: BatchDownloadItem[],
   channel?: DispatchTarget,
 ): Promise<ApiResponse> {
-  if (channel === "local" || (channel === undefined && items.some((item) => item.routingHints?.contextUnknown === true))) {
+  if (channel === "local" || (channel === undefined && items.some((item) => item.routingHints?.contextUnknown))) {
     return stamp(await localSendBatch(items), "local");
   }
   if (typeof channel === "object") {
-    return stamp(await remoteSendBatchPreservingAudio(items, channel), "remote");
+    return stampRemote(await remoteSendBatchPreservingAudio(items, channel), channel);
   }
   if (channel === "remote") {
     const remote = remoteConfigOf(await getRoutingSettings());
     if (!remote.remoteUrl) return stamp({ success: false, message: "remote_not_configured" }, "remote");
-    return stamp(await remoteSendBatchPreservingAudio(items, remote), "remote");
+    return stampRemote(await remoteSendBatchPreservingAudio(items, remote), remote);
   }
   const cfg = toRoutingConfig(await getRoutingSettings());
   const mode = effectiveMode(cfg);
@@ -228,28 +381,25 @@ export async function sendBatchDownloadRequest(
     return stamp(await localSendBatch(items), "local");
   }
   if (mode === "always") {
-    return stamp(
-      await remoteSendBatchPreservingAudio(items, cfg.remote),
-      "remote",
-    );
+    return stampRemote(await remoteSendBatchPreservingAudio(items, cfg.remote), cfg.remote);
   }
 
   const result = await localSendBatch(items);
-  if (!shouldTryRemote(result)) {
-    return stamp(result, "local");
-  }
-  return stamp(await remoteSendBatchPreservingAudio(items, cfg.remote), "remote");
+  return shouldTryRemote(result)
+    ? stampRemote(await remoteSendBatchPreservingAudio(items, cfg.remote), cfg.remote)
+    : stamp(result, "local");
 }
 
 /**
  * 预热链路（同步 fire-and-forget，见文件头缓存策略说明）。
- * 远程 HTTP 通道无冷启动问题，仅当已确认 "always" 模式时才 no-op；
- * 缓存未命中或 "off"/"fallback" 一律照常预热 NMH。
+ * 选择远程 HTTP 通道时无需预热本机。
+ * 缓存未命中直接预热；fallback 自动接管如果已确认应先走远程则跳过。
  */
-export function warmupNativeHost(): void {
+export function warmupNativeHost(automatic = false): void {
   const cached = peekCachedSettings();
   const cfg = cached ? toRoutingConfig(cached) : null;
-  if (cfg && effectiveMode(cfg) === "always") return;
+  const mode = cfg ? effectiveMode(cfg) : "off";
+  if (mode === "always" || (automatic && cfg && mode === "fallback" && prefersRemote(cfg))) return;
   // Android 没有 Native Messaging，本机通道是 Intent，无需预热。
   if (peekAndroidPlatform() === true) return;
 
@@ -298,6 +448,7 @@ export async function checkFluxDownAvailableWithRetry(): Promise<boolean> {
   const cfg = toRoutingConfig(await getRoutingSettings());
   const mode = effectiveMode(cfg);
 
+  if (mode !== "fallback") preferredRemote = undefined;
   if (mode === "off") {
     return localAvailable(true);
   }
@@ -312,5 +463,8 @@ export async function checkFluxDownAvailableWithRetry(): Promise<boolean> {
       .then((r) => r.success === true)
       .catch(() => false),
   ]);
+  preferredRemote = !nmhUp && remoteUp
+    ? { verified: cfg.verified, until: Date.now() + LOCAL_RETRY_COOLDOWN_MS }
+    : undefined;
   return nmhUp || remoteUp;
 }

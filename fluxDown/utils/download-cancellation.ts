@@ -1,58 +1,84 @@
+const CONFIRM_TIMEOUT_MS = 1_000;
+const POLL_INTERVAL_MS = 50;
+
 /**
- * Start cancelling a browser download before resolving its filename pipeline.
- *
- * Chrome's filename pipeline waits for suggest. Request cancellation before
- * releasing that pipeline so Save As can never be scheduled for a download that
- * FluxDown takes over.
- *
- * `downloads.cancel` takes effect synchronously in the browser, and Chrome
- * rejects `suggest` for a download that is no longer in progress with
- * "Download must be in progress" — reported as an unchecked `runtime.lastError`
- * because the binding gives us no callback. So suggest is only released while
- * the download is still in progress. The state query is issued right after the
- * cancel request; the browser handles extension calls in order, so it observes
- * the post-cancel state without waiting for the cancel reply. An interrupted
- * download's pending filename decision is dropped by Chrome (erase removes the
- * item; otherwise its determiner timeout ends it).
- *
- * Resolves as soon as the cancellation settles. Erasing only removes the
- * cancelled entry from the browser's download list, so it runs in the
- * background instead of delaying the hand-off to FluxDown.
+ * Request cancellation before releasing Chrome's filename pipeline and wait
+ * for positive interruption evidence. A resolved cancel may be a no-op for
+ * a completed item, and Firefox can take time to publish the interruption.
  */
 export async function cancelBeforeFilenameResolution(
   downloadId: number,
   cancel: (downloadId: number) => Promise<void>,
   erase: (query: { id: number }) => Promise<unknown>,
-  resolveFilename: () => void,
+  resolveFilename: (() => void) | undefined,
   stateOf: (downloadId: number) => Promise<string | undefined>,
 ): Promise<boolean> {
-  let cancellation: Promise<void>;
-  try {
-    cancellation = cancel(downloadId);
-  } catch {
-    resolveFilename();
+  let finished = false;
+  let state: string | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), CONFIRM_TIMEOUT_MS);
+  });
+
+  const releaseFilename = () => {
+    // Chrome drops the pipeline on interruption and rejects late suggestions.
+    if (state !== "interrupted" && state !== "complete") {
+      const suggest = resolveFilename;
+      resolveFilename = undefined;
+      suggest?.();
+    }
+  };
+
+  const readState = async () => {
+    try {
+      state = await stateOf(downloadId);
+    } catch {
+      state = undefined;
+    }
+  };
+
+  const confirm = async () => {
+    const cancellation = (async () => {
+      try {
+        await cancel(downloadId);
+        return true;
+      } catch (error) {
+        console.debug("[FluxDown] failed to cancel download:", downloadId, error);
+        return false;
+      }
+    })();
+    if (resolveFilename) {
+      // Query immediately: the browser may wait for suggest before replying
+      // to cancel. Release only an active or unreadable pipeline.
+      await readState();
+      if (finished) return false;
+      releaseFilename();
+      if (state === "complete") return false;
+    }
+    if (!(await cancellation) || finished) return false;
+    while (!finished) {
+      if (state !== "interrupted") await readState();
+      if (state === "interrupted") return true;
+      if (state === "complete") return false;
+      if (!finished) await new Promise<void>((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+    }
     return false;
-  }
+  };
 
-  stateOf(downloadId).then(
-    (state) => {
-      if (state === "in_progress") resolveFilename();
-    },
-    // Unknown state: release the pipeline rather than risk holding it.
-    () => resolveFilename(),
-  );
-
+  let confirmed: boolean;
   try {
-    await cancellation;
-  } catch {
-    return false;
+    confirmed = await Promise.race([confirm(), deadline]);
+  } finally {
+    finished = true;
+    clearTimeout(timer);
+    releaseFilename();
   }
-
-  Promise.resolve()
-    .then(() => erase({ id: downloadId }))
-    .catch((error: unknown) => {
-      // The cancellation succeeded; a leftover history entry is cosmetic.
-      console.debug("[FluxDown] failed to erase cancelled download:", downloadId, error);
-    });
-  return true;
+  if (confirmed) {
+    Promise.resolve()
+      .then(() => erase({ id: downloadId }))
+      .catch((error: unknown) => {
+        console.debug("[FluxDown] failed to erase cancelled download:", downloadId, error);
+      });
+  }
+  return confirmed;
 }

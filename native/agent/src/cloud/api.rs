@@ -106,9 +106,29 @@ impl CloudApi {
             .await
     }
 
-    pub async fn dispatch_remote<P: Serialize>(&self, body: &P) -> Result<Value, CloudError> {
-        self.authed(Method::POST, "/api/v1/tasks/dispatch", Some(body))
-            .await
+    pub(crate) async fn dispatch_remote<P: Serialize>(
+        &self,
+        body: &P,
+        may_have_sent: Option<&mut bool>,
+    ) -> Result<Value, CloudError> {
+        const PATH: &str = "/api/v1/tasks/dispatch";
+        if let Some(may_have_sent) = may_have_sent {
+            self.client
+                .authenticated_create_epoch(
+                    PATH,
+                    body,
+                    self.request_epoch(),
+                    None,
+                    may_have_sent,
+                    |error| {
+                        error.status == Some(409)
+                            && error.code.as_deref() == Some("target_device_offline")
+                    },
+                )
+                .await
+        } else {
+            self.authed(Method::POST, PATH, Some(body)).await
+        }
     }
 
     pub async fn command_remote<P: Serialize>(
@@ -856,29 +876,36 @@ impl CloudApi {
             .await
     }
 
-    /// 离线下载 `/api/v1/offline/*`（需登录）：路径与正文由 `crate::offline` 组装并校验；`epoch`
-    /// 由调用方取一次，后续写本机绑定时用同一纪元确认会话没被换。`timeout` 给上传种子这类大请求体
-    /// 单独的总超时（含 401 刷新后的重放）。
-    pub(crate) async fn offline_request<P: Serialize, R: serde::de::DeserializeOwned>(
+    /// 离线下载 `/api/v1/offline/*` 的无正文请求；后续写本机绑定时用同一纪元确认会话没被换。
+    pub(crate) async fn offline_request<R: serde::de::DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
-        body: Option<&P>,
+        epoch: super::client::RequestEpoch,
+    ) -> Result<R, CloudError> {
+        self.client
+            .authenticated_epoch(method, path, None::<&()>, epoch)
+            .await
+    }
+
+    pub(crate) async fn offline_create<P: Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &P,
         epoch: super::client::RequestEpoch,
         timeout: Option<std::time::Duration>,
+        may_have_sent: &mut bool,
     ) -> Result<R, CloudError> {
-        match timeout {
-            Some(timeout) => {
-                self.client
-                    .authenticated_timeout_epoch(method, path, body, epoch, timeout)
-                    .await
-            }
-            None => {
-                self.client
-                    .authenticated_epoch(method, path, body, epoch)
-                    .await
-            }
-        }
+        self.client
+            .authenticated_create_epoch(
+                path,
+                body,
+                epoch,
+                timeout,
+                may_have_sent,
+                CloudError::is_offline_create_refusal,
+            )
+            .await
     }
 }
 

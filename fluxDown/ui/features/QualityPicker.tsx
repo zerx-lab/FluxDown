@@ -36,8 +36,10 @@ export function QualityPicker(props: QualityPickerProps): JSX.Element {
       if (res?.cancelled) {
         showToast(t("remote.manualCancelled"));
       } else if (res?.success) {
-        if (res.warning) showToast(res.warning);
+        if (res.warning || res.deliveryUncertain) showToast(res.warning || t("notify.deliveryUncertainDetail"));
         props.onDone?.();
+      } else if (res?.warning || res?.deliveryUncertain) {
+        showToast(res.warning || t("notify.deliveryUncertainDetail"));
       } else {
         showToast(res?.message || t("list.sendFailed"), "error");
       }

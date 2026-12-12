@@ -9,7 +9,7 @@ use fluxdown_protocol::daemon::{
     BtGuardCloudStatusDto, BtGuardCountsDto, BtGuardEntriesListParams, BtGuardEntryDto,
     BtGuardStateDto, BtGuardStatsDto, CreateTaskRequest, DownloadRequest, QueueDto, TaskDto,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -495,11 +495,8 @@ impl ApiHost for BareHost {
     async fn list_queues(&self) -> Result<Vec<QueueDto>, ApiError> {
         Ok(Vec::new())
     }
-    async fn submit_external(
-        &self,
-        _requests: Vec<DownloadRequest>,
-    ) -> Result<Option<crate::service::ExternalDownloadReceipt>, ApiError> {
-        Ok(None)
+    async fn submit_external(&self, _requests: Vec<DownloadRequest>) -> Result<Value, ApiError> {
+        Ok(Value::Null)
     }
     async fn get_config(&self) -> Result<HashMap<String, String>, ApiError> {
         Ok(HashMap::new())

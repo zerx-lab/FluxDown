@@ -203,8 +203,8 @@ mod tests {
         async fn submit_external(
             &self,
             _requests: Vec<DownloadRequest>,
-        ) -> Result<Option<crate::service::ExternalDownloadReceipt>, ApiError> {
-            Ok(None)
+        ) -> Result<Value, ApiError> {
+            Ok(Value::Null)
         }
     }
 

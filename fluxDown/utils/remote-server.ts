@@ -28,7 +28,7 @@ export interface RemoteServerConfig {
   remoteUrl: string;
   /** 鉴权 token（server 端强制校验，恒非空） */
   remoteToken: string;
-  /** Explicit destinations must not forward credentials or request bodies on redirects. */
+  /** Do not follow redirects on credentialed admissions or verification requests. */
   rejectRedirects?: boolean;
 }
 
@@ -45,35 +45,18 @@ export interface RemotePingResult extends ApiResponse {
   version?: string;
 }
 
-interface RemoteDownloadReceipt {
-  dispatchedCount: number;
-  failedCount: number;
-  uncertainCount: number;
-  pendingCount?: number;
-}
-
-interface RemoteDownloadResult extends ApiResponse {
-  data?: RemoteDownloadReceipt;
-}
-
-function isCount(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function isDownloadReceipt(data: unknown): data is RemoteDownloadReceipt {
-  return !!data && typeof data === "object"
-    && "dispatchedCount" in data && isCount(data.dispatchedCount)
-    && "failedCount" in data && isCount(data.failedCount)
-    && "uncertainCount" in data && isCount(data.uncertainCount)
-    && (!("pendingCount" in data) || isCount(data.pendingCount));
-}
-
 function buildHeaders(cfg: RemoteServerConfig): HeadersInit {
   return {
     "Content-Type": "application/json",
     "X-FluxDown-Client": "extension",
     "X-FluxDown-Token": cfg.remoteToken,
   };
+}
+
+function postFailure(message: string, deliveryUncertain: boolean): ApiResponse {
+  return deliveryUncertain
+    ? { success: false, message, deliveryUncertain: true }
+    : { success: false, message };
 }
 
 /**
@@ -84,228 +67,86 @@ function buildHeaders(cfg: RemoteServerConfig): HeadersInit {
  *   - "remote_not_configured"：remoteUrl 为空
  *   - "remote_auth_failed"：HTTP 401/403（token 错误）
  *   - "remote_unreachable"：fetch 抛异常（网络错误/超时/DNS 失败等）
- *   - "remote_bad_response"：回执无法确认（如网关超时或 SSO 反代登录页）
+ *   - "remote_bad_response"：2xx 但不是 FluxDown 的 JSON 应答（如 SSO 反代登录页）
  *   - 其余：服务端业务返回的失败信息（HTTP 状态非 2xx 或 body.success=false）
  */
 async function postJson(
   url: string,
   cfg: RemoteServerConfig,
   body: unknown,
-  timeoutMs: number,
-): Promise<RemoteDownloadResult> {
+  kind: "admission" | "status" = "admission",
+): Promise<ApiResponse> {
   if (!cfg.remoteUrl) {
     return { success: false, message: "remote_not_configured" };
   }
 
+  const isAdmission = kind === "admission";
   let resp: Response;
   try {
     resp = await fetch(url, {
       method: "POST",
       headers: buildHeaders(cfg),
       body: JSON.stringify(body),
-      redirect: cfg.rejectRedirects ? "error" : "follow",
-      signal: AbortSignal.timeout(timeoutMs),
+      redirect: "error",
+      signal: AbortSignal.timeout(isAdmission ? DOWNLOAD_TIMEOUT_MS : PING_TIMEOUT_MS),
     });
   } catch (err) {
-    return { success: false, message: `remote_unreachable: ${String(err)}`, delivery: "uncertain" };
+    return postFailure(`remote_unreachable: ${String(err)}`, isAdmission);
   }
 
-  if (resp.status >= 500) {
-    // A proxy error can arrive after the download host already accepted the request.
-    return { success: false, message: `remote_bad_response: HTTP ${resp.status}`, delivery: "uncertain" };
-  }
-
-  if (resp.status === 401 || resp.status === 403) {
-    return { success: false, message: "remote_auth_failed" };
-  }
-
-  // SSO 反代在会话过期时会 302 到登录页，fetch 跟随后得到 200 text/html；
-  // 服务端真实响应恒为 {success,message} JSON，因此只认显式 success===true。
+  // A response from a redirect target cannot prove the original refused the
+  // download, even when the new response is a 401/403.
   if (resp.redirected) {
-    return { success: false, message: "remote_bad_response: redirected", delivery: "uncertain" };
+    return postFailure("remote_bad_response: redirected", isAdmission);
   }
 
-  const data = await resp.json().catch(() => null) as Record<
-    string,
-    unknown
-  > | null;
+  const reply = await resp.json().catch(() => null) as Record<string, unknown> | null;
 
-  if (!resp.ok) {
-    return {
-      success: false,
-      message:
-        typeof data?.message === "string"
-          ? data.message
-          : `HTTP ${resp.status}`,
-    };
+  if (!resp.ok || reply?.success !== true) {
+    const authRefusal = resp.status === 401 || resp.status === 403;
+    // Only an explicit FluxDown pre-admission rejection proves that no task
+    // was created. A proxy error or an old host's unmarked 5xx cannot.
+    const refused = reply?.success === false && (
+      (resp.status === 503 && reply.code === "queue_full") ||
+      (reply.code === "capture_rejected" && (authRefusal || resp.status === 400 || resp.status === 404))
+    );
+    const message = authRefusal
+      ? "remote_auth_failed"
+      : typeof reply?.message === "string"
+        ? reply.message
+        : resp.ok ? "remote_bad_response: not a FluxDown JSON reply" : `HTTP ${resp.status}`;
+    return postFailure(message, isAdmission && !refused);
   }
 
-  if (data?.success === false && typeof data.message === "string") {
-    return { success: false, message: data.message };
-  }
-  if (data?.success !== true) {
-    return { success: false, message: "remote_bad_response: not a FluxDown JSON reply", delivery: "uncertain" };
-  }
-
-  const result: RemoteDownloadResult = {
+  return {
     success: true,
-    message: typeof data.message === "string" ? data.message : undefined,
+    message: typeof reply.message === "string" ? reply.message : undefined,
+    data: reply.data,
   };
-  if (isDownloadReceipt(data.data)) result.data = data.data;
-  return result;
 }
 
 /** 投递单个下载请求到远程服务器：POST {remoteUrl}/download */
 export async function remoteSendDownloadRequest(
   req: DownloadRequest,
   cfg: RemoteServerConfig,
-): Promise<RemoteDownloadResult> {
-  return postJson(`${cfg.remoteUrl}/download`, cfg, req, DOWNLOAD_TIMEOUT_MS);
+): Promise<ApiResponse> {
+  return postJson(`${cfg.remoteUrl}/download`, cfg, req);
 }
 
 /** 批量投递下载请求：POST {remoteUrl}/download/batch，body 为 {items:[...]} */
 export async function remoteSendBatchDownloadRequest(
   items: BatchDownloadItem[],
   cfg: RemoteServerConfig,
-): Promise<RemoteDownloadResult> {
-  return postJson(
-    `${cfg.remoteUrl}/download/batch`,
-    cfg,
-    { items },
-    DOWNLOAD_TIMEOUT_MS,
-  );
+): Promise<ApiResponse> {
+  return postJson(`${cfg.remoteUrl}/download/batch`, cfg, { items });
 }
 
-/** Run independent HTTP units without flooding the remote server. */
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  concurrency: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let next = 0;
-  async function worker(): Promise<void> {
-    while (next < items.length) {
-      const index = next++;
-      results[index] = await fn(items[index]);
-    }
-  }
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, items.length) }, () => worker()),
-  );
-  return results;
-}
-
-const TRACK_PAIR_FANOUT_CONCURRENCY = 6;
-
-/**
- * 旧版服务端 /download/batch 把整批 URL 共用「首个非空」的 cookies/referrer/headers，
- * 且丢弃 filename/fileSize/mimeType/method/body/audioUrl。因此只有上下文完全相同、
- * 且不带这些逐条字段的条目才能安全合并为一次批量 POST；其余逐条 POST /download，
- * 避免 A 站的 Cookie/Authorization 被发往批内其他主机。
- */
-function batchContextKey(item: BatchDownloadItem): string | null {
-  if (
-    item.audioUrl ||
-    item.filename ||
-    item.mimeType ||
-    item.method ||
-    item.body ||
-    item.routingHints ||
-    (item.fileSize !== undefined && item.fileSize !== 0)
-  ) {
-    return null;
-  }
-  return JSON.stringify([
-    item.cookies ?? "",
-    item.referrer ?? "",
-    item.saveDir ?? "",
-    Object.entries(item.headers ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)),
-  ]);
-}
-
-export async function remoteSendBatchPreservingAudio(
-  items: BatchDownloadItem[],
+/** Poll the HTTP server that admitted the capture, using its takeover credentials. */
+export async function remoteCaptureStatus(
+  transactionIds: string[],
   cfg: RemoteServerConfig,
-): Promise<RemoteDownloadResult> {
-  const groups = new Map<string, BatchDownloadItem[]>();
-  const singles: BatchDownloadItem[] = [];
-  for (const item of items) {
-    const key = batchContextKey(item);
-    if (key === null) {
-      singles.push(item);
-      continue;
-    }
-    const group = groups.get(key);
-    if (group) group.push(item);
-    else groups.set(key, [item]);
-  }
-  const units: Array<{ size: number; run: () => Promise<RemoteDownloadResult> }> = [];
-  for (const group of groups.values()) {
-    if (group.length === 1) singles.push(group[0]);
-    else
-      units.push({
-        size: group.length,
-        run: () => remoteSendBatchDownloadRequest(group, cfg),
-      });
-  }
-  for (const item of singles) {
-    units.push({ size: 1, run: () => remoteSendDownloadRequest(item, cfg) });
-  }
-
-  const results = await mapWithConcurrency(
-    units,
-    TRACK_PAIR_FANOUT_CONCURRENCY,
-    (unit) => unit.run(),
-  );
-  // Preserve stable error prefixes and the receipt for a single HTTP unit.
-  if (results.length === 1) return results[0];
-
-  // Acknowledged units must not be retried, even if every item has a terminal
-  // issue. Missing HTTP acknowledgments still count toward the delivery warning
-  // in a partially acknowledged batch.
-  let acknowledged = 0;
-  let hasReceipt = false;
-  const receipt: RemoteDownloadReceipt = {
-    dispatchedCount: 0,
-    failedCount: 0,
-    uncertainCount: 0,
-  };
-  for (const [i, result] of results.entries()) {
-    const size = units[i].size;
-    if (!result.success) {
-      hasReceipt = true;
-      if (result.delivery === "uncertain") {
-        receipt.uncertainCount += size;
-      } else {
-        receipt.failedCount += size;
-      }
-      continue;
-    }
-    acknowledged += size;
-    if (result.data) {
-      hasReceipt = true;
-      receipt.dispatchedCount += result.data.dispatchedCount;
-      receipt.failedCount += result.data.failedCount;
-      receipt.uncertainCount += result.data.uncertainCount;
-      if (result.data.pendingCount) receipt.pendingCount = (receipt.pendingCount ?? 0) + result.data.pendingCount;
-    }
-  }
-
-  if (acknowledged === 0 && receipt.uncertainCount === 0) {
-    return { success: false, message: `Batch failed: ${results[0]?.message ?? "All items failed"}` };
-  }
-  const total = items.length;
-  const failed = total - acknowledged;
-  return {
-    success: true,
-    message: acknowledged === 0
-      ? "delivery could not be confirmed"
-      : failed > 0
-        ? `${acknowledged}/${total} items sent (${failed} failed)`
-        : `${acknowledged} items sent`,
-    ...(hasReceipt && { data: receipt }),
-  };
+): Promise<ApiResponse> {
+  return postJson(`${cfg.remoteUrl}/download/status`, cfg, { transactionIds }, "status");
 }
 
 type RemoteTask = Omit<import("./native-messaging").TaskBrief, "speed">;

@@ -84,11 +84,26 @@ pub(crate) enum RequestBody {
     },
 }
 
+struct CreateDelivery<'a> {
+    may_have_sent: &'a mut bool,
+    endpoint_refused: fn(&CloudError) -> bool,
+}
+
+fn cloud_http_builder() -> reqwest::ClientBuilder {
+    crate::tls::client_builder(crate::tls::HttpVersion::Any)
+        .user_agent(format!("FluxDown/{}", fluxdown_protocol::APP_VERSION))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Some(TCP_KEEPALIVE))
+}
+
 #[derive(Clone)]
 pub struct CloudClient {
     default_base_url: String,
     base_url: Arc<RwLock<String>>,
     http: Arc<LazyHttpClient>,
+    create_http: Arc<LazyHttpClient>,
     stream_http: Arc<LazyHttpClient>,
     /// WebSocket 握手专用：Upgrade 只存在于 HTTP/1.1，禁用 ALPN 协商 h2。
     ws_http: Arc<LazyHttpClient>,
@@ -141,13 +156,12 @@ impl CloudClient {
         store: Arc<StateStore>,
     ) -> Result<Self, CloudError> {
         validate_base_url(&base_url)?;
-        let http = LazyHttpClient::new(|| {
-            crate::tls::client_builder(crate::tls::HttpVersion::Any)
-                .user_agent(format!("FluxDown/{}", fluxdown_protocol::APP_VERSION))
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(15))
-                .pool_idle_timeout(Duration::from_secs(15))
-                .tcp_keepalive(Some(TCP_KEEPALIVE))
+        let http = LazyHttpClient::new(cloud_http_builder);
+        let create_http = LazyHttpClient::new(|| {
+            // 不允许重定向重发建任务，也不能拿重定向目的地的拒绝判断原请求未受理。
+            cloud_http_builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
         });
         // SSE 长连接：TCP keepalive 让内核尽早发现半开连接（合盖唤醒 / NAT 静默断流），
         // 与应用层空闲看门狗互为补充。
@@ -172,6 +186,7 @@ impl CloudClient {
             base_url: Arc::new(RwLock::new(default_base_url.clone())),
             default_base_url,
             http: Arc::new(http),
+            create_http: Arc::new(create_http),
             stream_http: Arc::new(stream_http),
             ws_http: Arc::new(ws_http),
             state,
@@ -348,7 +363,7 @@ impl CloudClient {
         body: Option<RequestBody>,
         epoch: RequestEpoch,
     ) -> Result<R, CloudError> {
-        self.authenticated_body_timeout_epoch(method, path, body, epoch, None)
+        self.authenticated_body_timeout_epoch(method, path, body, epoch, None, None)
             .await
     }
 
@@ -372,6 +387,33 @@ impl CloudClient {
             body.map(RequestBody::Json),
             epoch,
             Some(timeout),
+            None,
+        )
+        .await
+    }
+
+    /// 跟踪一次创建请求是否可能已送达；刷新令牌失败不算发过创建请求。
+    pub(crate) async fn authenticated_create_epoch<P: Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &P,
+        epoch: RequestEpoch,
+        timeout: Option<Duration>,
+        may_have_sent: &mut bool,
+        endpoint_refused: fn(&CloudError) -> bool,
+    ) -> Result<R, CloudError> {
+        let body =
+            serde_json::to_value(body).map_err(|error| CloudError::invalid(error.to_string()))?;
+        self.authenticated_body_timeout_epoch(
+            Method::POST,
+            path,
+            Some(RequestBody::Json(body)),
+            epoch,
+            timeout,
+            Some(CreateDelivery {
+                may_have_sent,
+                endpoint_refused,
+            }),
         )
         .await
     }
@@ -383,28 +425,58 @@ impl CloudClient {
         body: Option<RequestBody>,
         epoch: RequestEpoch,
         timeout: Option<Duration>,
+        mut delivery: Option<CreateDelivery<'_>>,
     ) -> Result<R, CloudError> {
         let attempted = self.fresh_access_token(epoch).await?;
-        let response = self
+        let mut response = self
             .send_body_once(
                 method.clone(),
                 path,
                 body.clone(),
                 Some(&attempted),
                 timeout,
+                delivery
+                    .as_mut()
+                    .map(|delivery| &mut *delivery.may_have_sent),
             )
             .await?;
-        if response.status() != StatusCode::UNAUTHORIZED {
-            let result = decode(response).await;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            if delivery.is_some() {
+                let error = response_error(response).await;
+                // A proxy's 401 cannot prove the original create was refused.
+                if !error.is_create_auth_refusal() {
+                    drop(self.lock_epoch(epoch).await?);
+                    return Err(error);
+                }
+            } else {
+                drop(response);
+            }
+            if let Some(delivery) = &mut delivery {
+                *delivery.may_have_sent = false;
+            }
+            let replay_token = self.refreshed_access_token(&attempted, epoch).await?;
             drop(self.lock_epoch(epoch).await?);
-            return result;
+            response = self
+                .send_body_once(
+                    method,
+                    path,
+                    body,
+                    Some(&replay_token),
+                    timeout,
+                    delivery
+                        .as_mut()
+                        .map(|delivery| &mut *delivery.may_have_sent),
+                )
+                .await?;
         }
-        let replay_token = self.refreshed_access_token(&attempted, epoch).await?;
-        drop(self.lock_epoch(epoch).await?);
-        let replay = self
-            .send_body_once(method, path, body, Some(&replay_token), timeout)
-            .await?;
-        let result = decode(replay).await;
+        let result = decode(response).await;
+        if let Some(delivery) = delivery
+            && result.as_ref().is_err_and(|error| {
+                error.is_create_auth_refusal() || (delivery.endpoint_refused)(error)
+            })
+        {
+            *delivery.may_have_sent = false;
+        }
         drop(self.lock_epoch(epoch).await?);
         result
     }
@@ -1146,8 +1218,15 @@ impl CloudClient {
         body: Option<Value>,
         bearer: Option<&str>,
     ) -> Result<reqwest::Response, CloudError> {
-        self.send_body_once(method, path, body.map(RequestBody::Json), bearer, None)
-            .await
+        self.send_body_once(
+            method,
+            path,
+            body.map(RequestBody::Json),
+            bearer,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn send_body_once(
@@ -1157,13 +1236,17 @@ impl CloudClient {
         body: Option<RequestBody>,
         bearer: Option<&str>,
         timeout: Option<Duration>,
+        mut may_have_sent: Option<&mut bool>,
     ) -> Result<reqwest::Response, CloudError> {
         let (device_id, device_name, platform) = self.device_identity().await;
-        let client = self
-            .http
-            .get()
-            .await
-            .map_err(|error| CloudError::local(format!("cloud HTTP client: {error:#}")))?;
+        let client = if may_have_sent.is_some() {
+            &self.create_http
+        } else {
+            &self.http
+        }
+        .get()
+        .await
+        .map_err(|error| CloudError::local(format!("cloud HTTP client: {error:#}")))?;
         let mut request = client
             .request(method, format!("{}{}", self.current_base_url(), path))
             .header("X-FluxDown-Device-Id", device_id)
@@ -1189,10 +1272,21 @@ impl CloudClient {
             None => {}
         }
         let sent_at = unix_ms();
-        let response = request
-            .send()
-            .await
+        let request = request
+            .build()
             .map_err(|error| CloudError::network(error_chain(&error)))?;
+        if let Some(sent) = may_have_sent.as_deref_mut() {
+            *sent = true;
+        }
+        let response = client.execute(request).await.map_err(|error| {
+            // 创建客户端不跟随重定向；连接未建立时并未发出请求。
+            if let Some(sent) = may_have_sent
+                && error.is_connect()
+            {
+                *sent = false;
+            }
+            CloudError::network(error_chain(&error))
+        })?;
         self.observe_server_clock(&response, sent_at, unix_ms());
         Ok(response)
     }
@@ -1483,6 +1577,24 @@ pub struct CloudError {
 }
 
 impl CloudError {
+    fn is_create_auth_refusal(&self) -> bool {
+        self.status == Some(401) && self.code.as_deref() == Some("unauthorized")
+    }
+
+    /// 只接受明确的离线创建拒绝，不以超时、非契约代理错误或 5xx 证明未受理。
+    pub(super) fn is_offline_create_refusal(&self) -> bool {
+        matches!(
+            (self.status, self.code.as_deref()),
+            (
+                Some(403),
+                Some("offline_disabled" | "offline_quota_exceeded" | "offline_content_blocked"),
+            ) | (
+                Some(422),
+                Some("offline_source_invalid" | "offline_source_unsupported"),
+            )
+        )
+    }
+
     /// 握手被判定为「不支持 WebSocket」：调用方据此粘性回退 SSE。
     pub(crate) fn is_websocket_unsupported(&self) -> bool {
         self.code.as_deref() == Some(WEBSOCKET_UNSUPPORTED)

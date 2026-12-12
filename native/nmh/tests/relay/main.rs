@@ -1,7 +1,5 @@
-//! End-to-end relay lifetime tests: the built relay talks to a stand-in App endpoint (a Unix
-//! socket under a private `HOME`), driven through stdin/stdout like a browser would.
-//!
-//! Only `ping` is sent: it is a no-launch action, so the relay never tries to start a real App.
+//! End-to-end relay tests: the built relay talks to a stand-in App endpoint (a Unix socket under
+//! a private `HOME`), driven through stdin/stdout like a browser would.
 
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -73,13 +71,14 @@ fn write_frame(writer: &mut impl Write, value: &Value) -> std::io::Result<()> {
     writer.flush()
 }
 
-/// Stand-in for the agent's NMH endpoint: answers pings and drops batch replies. Dropping it closes
-/// the listener and every connection, like the App's process exiting (the socket file stays
-/// behind, as after a crash).
+/// Stand-in for the agent's NMH endpoint: answers pings but closes the request connection
+/// without answering downloads. Dropping it closes the listener and every connection, like
+/// the App's process exiting (the socket file stays behind, as after a crash).
 struct FakeApp {
     stop: Arc<AtomicBool>,
     connections: Arc<Mutex<Vec<UnixStream>>>,
     accept: Option<JoinHandle<()>>,
+    received_downloads: Arc<AtomicUsize>,
 }
 
 impl FakeApp {
@@ -90,9 +89,11 @@ impl FakeApp {
         listener.set_nonblocking(true).expect("nonblocking accept");
         let stop = Arc::new(AtomicBool::new(false));
         let connections = Arc::new(Mutex::new(Vec::new()));
+        let received_downloads = Arc::new(AtomicUsize::new(0));
         let accept = thread::spawn({
             let stop = Arc::clone(&stop);
             let connections = Arc::clone(&connections);
+            let received_downloads = Arc::clone(&received_downloads);
             move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
@@ -102,7 +103,8 @@ impl FakeApp {
                                 .lock()
                                 .expect("connections")
                                 .push(stream.try_clone().expect("clone connection"));
-                            thread::spawn(move || answer_pings(stream));
+                            let received_downloads = Arc::clone(&received_downloads);
+                            thread::spawn(move || serve_connection(stream, &received_downloads));
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(5));
@@ -116,6 +118,7 @@ impl FakeApp {
             stop,
             connections,
             accept: Some(accept),
+            received_downloads,
         }
     }
 
@@ -161,14 +164,17 @@ impl Drop for FakeApp {
     }
 }
 
-fn answer_pings(mut stream: UnixStream) {
+fn serve_connection(mut stream: UnixStream, received_downloads: &AtomicUsize) {
     while let Some(frame) = read_frame(&mut stream) {
         let request: Value = serde_json::from_slice(&frame).expect("request is JSON");
-        if request["action"] == "batch_download" {
-            // The agent consumed the complete request but lost its reply.
+        if matches!(
+            request["action"].as_str(),
+            Some("download" | "batch_download")
+        ) {
+            received_downloads.fetch_add(1, Ordering::SeqCst);
             stream
                 .shutdown(Shutdown::Both)
-                .expect("close accepted batch connection");
+                .expect("lose download reply");
             return;
         }
         let reply = json!({ "success": true, "message": "pong", "msg_id": request["msg_id"] });
@@ -307,13 +313,30 @@ fn a_relay_stays_while_the_app_is_still_reachable() {
 #[test]
 fn a_missing_batch_receipt_is_uncertain_even_if_the_agent_remains_available() {
     let home = Home::new();
-    let _app = FakeApp::start(&home);
+    let app = FakeApp::start(&home);
     let mut relay = Relay::spawn(&home);
+
     assert_eq!(
         relay.request(json!({ "action": "batch_download", "msg_id": 1, "items": [] })),
-        json!({ "success": false, "message": "native_delivery_uncertain", "msg_id": 1 })
+        app_not_running(1)
     );
     assert_eq!(relay.ping(2), pong(2));
+    assert_eq!(app.received_downloads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_download_with_a_lost_reply_is_not_reported_unsent_or_replayed() {
+    let home = Home::new();
+    let app = FakeApp::start(&home);
+    let mut relay = Relay::spawn(&home);
+
+    assert_eq!(relay.ping(1), pong(1));
+    assert_eq!(
+        relay.request(json!({ "action": "download", "msg_id": 2 })),
+        app_not_running(2)
+    );
+    assert_eq!(relay.ping(3), pong(3));
+    assert_eq!(app.received_downloads.load(Ordering::SeqCst), 1);
 }
 
 #[test]

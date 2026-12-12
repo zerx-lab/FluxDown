@@ -25,6 +25,7 @@ import type { PageScriptStore } from "./store";
 import { buildStatus } from "./status";
 import { createPageScriptSync } from "./sync";
 import type { PageScriptSync, SyncCaps, SyncTrigger, UserScriptsApi } from "./sync";
+import type { BridgeDownloadResult } from "./wire";
 import { logWarn } from "@/utils/error-log";
 
 const SYNC_ALARM = "fluxdown-page-scripts-sync";
@@ -64,18 +65,24 @@ const browserScripts: UserScriptsApi = {
 
 // ===== 桥能力 =====
 
-async function download(call: DownloadCall): Promise<{ ok: boolean; message?: string }> {
+async function download(call: DownloadCall): Promise<BridgeDownloadResult> {
   const outcome = await sendToFluxDown({
     url: call.url,
     filename: call.filename,
     referrer: call.referrer,
+    pageReferrer: call.pageReferrer,
+    tabId: call.tabId,
     // 页面脚本提供的头已在 bridge 按白名单校验。
     storedHeaders: call.headers,
-    tabId: call.tabId,
     fileSize: 0,
     pageHost: hostOf(call.referrer),
   });
-  return outcome.success ? { ok: true, message: outcome.warning } : { ok: false, message: describeSendError(outcome.message) };
+  return {
+    ok: outcome.success,
+    ...(outcome.warning ? { message: outcome.warning }
+      : !outcome.success ? { message: describeSendError(outcome.message) } : {}),
+    ...(outcome.deliveryUncertain ? { deliveryUncertain: true } : {}),
+  };
 }
 
 async function addMedia(call: AddMediaCall): Promise<number> {
