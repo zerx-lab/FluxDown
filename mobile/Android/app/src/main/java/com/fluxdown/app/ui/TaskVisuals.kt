@@ -31,10 +31,11 @@ fun Category?.fileCategory(): FileCategory = when (this?.builtinType) {
 }
 
 /**
- * 图块图标：分类的 icon（用户在分类编辑器里选的，内置分类同样生效）。
+ * 目录优先显示文件夹；文件使用分类的 icon（用户在分类编辑器里选的，内置分类同样生效）。
  * 无分类、或 BT 任务落在仍是默认「文件」图标的 other 分类时，沿用 file / magnet。
  */
-fun Category?.tileIcon(task: Task): ImageVector = tileIcon(bt = task.protocol == TaskProtocol.Bt)
+fun Category?.tileIcon(task: Task): ImageVector =
+    if (task.isDirectory) FluxIcons.Folder else tileIcon(bt = task.protocol == TaskProtocol.Bt)
 
 fun Category?.tileIcon(bt: Boolean): ImageVector = when {
     this == null -> fileTileIcon(FileCategory.Other, bt)

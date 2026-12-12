@@ -79,6 +79,8 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
     public var groupId: String
     public var rssSourceId: String
     public var fileMissing: Bool
+    /// 主机确认的目录产物，不从协议或文件名推断。
+    public var isDirectory: Bool
     public var autoRoute: String
     public var sourceBytes: SourceBytes
     public var uploadedBytes: Int64
@@ -112,6 +114,7 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
         groupId: String = "",
         rssSourceId: String = "",
         fileMissing: Bool = false,
+        isDirectory: Bool = false,
         autoRoute: String = "",
         sourceBytes: SourceBytes = SourceBytes(),
         uploadedBytes: Int64 = 0,
@@ -139,6 +142,7 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
         self.groupId = groupId
         self.rssSourceId = rssSourceId
         self.fileMissing = fileMissing
+        self.isDirectory = isDirectory
         self.autoRoute = autoRoute
         self.sourceBytes = sourceBytes
         self.uploadedBytes = uploadedBytes

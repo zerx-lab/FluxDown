@@ -25,7 +25,7 @@ use crate::db::{CreateBatchRecord, Db, DbError, NewTaskRow};
 use crate::downloader::{
     self, ActiveRequestIdentity, DownloadParams, ProgressUpdate, SegmentProgressInfo,
 };
-use crate::events::{EngineEvent, EventSink};
+use crate::events::{EngineEvent, EventSink, TaskDirectoryUpdate};
 use crate::ftp_downloader;
 use crate::hls_downloader;
 use crate::logger::{log_info, log_warn};
@@ -991,19 +991,19 @@ async fn directory_has_real_data(path: &Path) -> bool {
     }
 }
 
-/// 文件跟踪：探测单个路径是否已丢失。`Some(true)`=确证不存在、`Some(false)`=
-/// 存在、`None`=不可判定（I/O 错误 / 超时 / 权限）。调用方对 `None` 保持原
+/// 文件跟踪：返回（已丢失，是否为目录），`None` 表示本次无法判断。
+/// 出现 I/O 错误、超时或权限不足时保持原
 /// 标志不变，避免把「临时不可访问」误判为「已删除」（防误报）；掉盘等瞬时
 /// 误报由「双向自愈」（下轮探到存在即翻回）兜底。
-async fn probe_missing(path: &Path) -> Option<bool> {
+async fn probe_artifact(path: &Path) -> Option<(bool, bool)> {
     match tokio::time::timeout(
         std::time::Duration::from_secs(FILE_SCAN_STAT_TIMEOUT_SECS),
-        tokio::fs::try_exists(path),
+        tokio::fs::metadata(path),
     )
     .await
     {
-        Ok(Ok(true)) => Some(false),
-        Ok(Ok(false)) => Some(true),
+        Ok(Ok(metadata)) => Some((false, metadata.is_dir())),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Some((true, false)),
         _ => None,
     }
 }
@@ -1098,22 +1098,45 @@ async fn scan_missing_files(
                 return None;
             }
             Some(async move {
-                let missing = probe_missing(&path).await?;
-                (missing != t.file_missing).then_some((t.task_id, missing))
+                let (missing, is_directory) = probe_artifact(&path).await?;
+                (missing != t.file_missing || (!missing && is_directory != t.is_directory))
+                    .then_some((t, missing, is_directory))
             })
         });
 
     // 先收齐全部探测结果，再一次事务写回。逐条独立 UPDATE 在「外置盘掉线」
     // 这类上万条同时翻转的场景下是上万次独立事务（写锁往返 + WAL 追加）。
-    let probed: Vec<(String, bool)> = futures_util::stream::iter(probe_futures)
+    let probes = futures_util::stream::iter(probe_futures)
         .buffered(FILE_SCAN_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
+        .filter_map(std::future::ready);
+    tokio::pin!(probes);
+    let mut directory_updates = Vec::new();
+    let mut missing_updates = Vec::new();
+    while let Some((task, missing, is_directory)) = probes.next().await {
+        let missing_changed = task.file_missing != missing;
+        if !missing && task.is_directory != is_directory {
+            if missing_changed {
+                missing_updates.push((task.task_id.clone(), missing));
+            }
+            directory_updates.push(TaskDirectoryUpdate {
+                task_id: task.task_id,
+                save_dir: task.save_dir,
+                file_name: task.file_name,
+                is_directory,
+            });
+        } else if missing_changed {
+            missing_updates.push((task.task_id, missing));
+        }
+    }
+    match db.update_tasks_directory(directory_updates).await {
+        Ok(updates) if !updates.is_empty() => {
+            emit_directory_updates(&db, sink.as_ref(), updates).await;
+        }
+        Ok(_) => {}
+        Err(error) => log_info!("[file-scan] directory update error: {error:#}"),
+    }
     // 已离开 status=3 的行（扫描期间被删/重下）在库层被跳过，不进 changes。
-    let changes = match db.update_tasks_file_missing(&probed).await {
+    let changes = match db.update_tasks_file_missing(&missing_updates).await {
         Ok(c) => c,
         Err(e) => {
             log_info!("[file-scan] batch update error: {}", e);
@@ -1141,6 +1164,13 @@ async fn scan_missing_files(
         // 事件照常发：UI 先看到 file_missing 状态变化，随后收到删除确认。
         sink.emit(EngineEvent::FileMissingChanged(changes));
     }
+}
+
+async fn emit_directory_updates(db: &Db, sink: &dyn EventSink, updates: Vec<TaskDirectoryUpdate>) {
+    // A full snapshot may already have read the old flag. Let it publish first;
+    // snapshots that read after the commit already include the correction.
+    let _order = db.lock_event_order().await;
+    sink.emit(EngineEvent::TaskDirectoriesChanged(updates));
 }
 
 /// Returns true only when `name` is safe to join onto a base directory for
@@ -17384,6 +17414,10 @@ impl DownloadManager {
             .await
             .map_err(db_error)?;
         self.db
+            .update_task_directory(&task_id, plan.is_directory)
+            .await
+            .map_err(db_error)?;
+        self.db
             .save_torrent_file_bytes(&task_id, &plan.torrent_bytes)
             .await
             .map_err(db_error)?;
@@ -21939,7 +21973,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // 文件跟踪（FluxDown #11）：task_target_path / probe_missing / scan_missing_files
+    // 文件跟踪（FluxDown #11）：task_target_path / probe_artifact / scan_missing_files
     // -------------------------------------------------------------------------
 
     /// FluxDown #11：空名与路径穿越/绝对路径必须解析为 `None`——无法安全判定
@@ -22017,13 +22051,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probe_missing_reports_existing_file_as_present() {
+    async fn probe_artifact_reports_existing_regular_file_as_present() {
         let dir = unique_filetrack_test_dir("probe_file");
         std::fs::create_dir_all(&dir).expect("create test dir");
         let file = dir.join("movie.mp4");
         std::fs::write(&file, b"data").expect("write test file");
 
-        assert_eq!(probe_missing(&file).await, Some(false));
+        assert_eq!(probe_artifact(&file).await, Some((false, false)));
 
         if let Err(error) = std::fs::remove_dir_all(&dir)
             && error.kind() != std::io::ErrorKind::NotFound
@@ -22034,14 +22068,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probe_missing_reports_deleted_file_as_missing() {
+    async fn probe_artifact_reports_deleted_file_as_missing() {
         let dir = unique_filetrack_test_dir("probe_deleted");
         std::fs::create_dir_all(&dir).expect("create test dir");
         let file = dir.join("movie.mp4");
         std::fs::write(&file, b"data").expect("write test file");
         std::fs::remove_file(&file).expect("delete test file");
 
-        assert_eq!(probe_missing(&file).await, Some(true));
+        assert_eq!(probe_artifact(&file).await, Some((true, false)));
 
         if let Err(error) = std::fs::remove_dir_all(&dir)
             && error.kind() != std::io::ErrorKind::NotFound
@@ -22054,13 +22088,13 @@ mod tests {
     /// BT 单顶层目录任务的目标路径是目录而非文件；目录存在也必须判定为
     /// "未丢失"。
     #[tokio::test]
-    async fn probe_missing_treats_existing_directory_as_present() {
+    async fn probe_artifact_reports_existing_directory_as_present() {
         let dir = unique_filetrack_test_dir("probe_dir");
         std::fs::create_dir_all(&dir).expect("create test dir");
         let target = dir.join("Torrent Folder");
         std::fs::create_dir_all(&target).expect("create target dir");
 
-        assert_eq!(probe_missing(&target).await, Some(false));
+        assert_eq!(probe_artifact(&target).await, Some((false, true)));
 
         if let Err(error) = std::fs::remove_dir_all(&dir)
             && error.kind() != std::io::ErrorKind::NotFound
@@ -24326,6 +24360,45 @@ mod tests {
         mgr.shutdown().await;
         if let Err(error) = std::fs::remove_dir_all(&work) {
             tracing::debug!(%error, "BT local seed test directory cleanup skipped");
+        }
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_folder_seed_is_published_as_a_directory() {
+        let (work, port) = bt_test_dir("local_folder_seed");
+        let folder = work.join("folder.mp4");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("payload.bin"), b"payload").unwrap();
+        let bytes = crate::bt_local_seed::build_torrent(&folder, &Default::default())
+            .await
+            .unwrap();
+        let plan = crate::bt_local_seed::plan_local_seed(&folder, bytes).unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let sink = Arc::new(RecordingSink::new());
+        let mut manager = bt_test_manager(db.clone(), &work, bt_test_config(port));
+        manager.sink = sink.clone();
+        let id = manager
+            .create_local_seed(
+                plan,
+                MAIN_QUEUE_ID.to_owned(),
+                crate::bt_local_seed::LocalSeedOptions {
+                    skip_check: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let first = sink.events().into_iter().find_map(|event| match event {
+            EngineEvent::TaskChanged(task) if task.task_id == id => Some(task),
+            _ => None,
+        });
+        assert!(first.is_some_and(|task| task.status == 3 && task.is_directory));
+        assert!(db.load_task_by_id(&id).await.unwrap().unwrap().is_directory);
+        manager.shutdown().await;
+        if let Err(error) = std::fs::remove_dir_all(&work) {
+            tracing::debug!(%error, "BT local folder seed test directory cleanup skipped");
         }
     }
 
@@ -28538,6 +28611,96 @@ mod tests {
             // Windows 上 DB 句柄可能仍持有目录；清理不改变行为断言结果。
             crate::logger::report_warning("download-manager-test", "remove test directory", &error);
         }
+    }
+
+    #[tokio::test]
+    async fn scan_missing_files_publishes_real_directory_kind_not_filename_guess() {
+        let dir = unique_filetrack_test_dir("journey-directory-kind");
+        std::fs::create_dir_all(dir.join("course.mp4")).unwrap();
+        std::fs::write(dir.join("README"), b"ordinary file").unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let save_dir = dir.to_string_lossy().into_owned();
+        insert_task_at_status(&db, "directory", &save_dir, "course.mp4", 3).await;
+        insert_task_at_status(&db, "file", &save_dir, "README", 3).await;
+        let sink = Arc::new(RecordingSink::new());
+        scan_missing_files(
+            db.clone(),
+            sink.clone(),
+            Arc::new(AtomicBool::new(false)),
+            false,
+            noop_cleanup_tx(),
+        )
+        .await;
+        assert!(
+            db.load_task_by_id("directory")
+                .await
+                .unwrap()
+                .unwrap()
+                .is_directory
+        );
+        assert!(
+            !db.load_task_by_id("file")
+                .await
+                .unwrap()
+                .unwrap()
+                .is_directory
+        );
+        assert!(sink.events().iter().any(|event| matches!(event,
+            EngineEvent::TaskDirectoriesChanged(updates)
+                if updates.iter().any(|update| update.task_id == "directory" && update.is_directory))));
+        let before = sink.events().len();
+        scan_missing_files(
+            db.clone(),
+            sink.clone(),
+            Arc::new(AtomicBool::new(false)),
+            false,
+            noop_cleanup_tx(),
+        )
+        .await;
+        assert_eq!(
+            sink.events().len(),
+            before,
+            "unchanged scans must stay silent"
+        );
+        db.pool().close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn directory_correction_follows_in_flight_task_snapshot() {
+        let db = Db::connect("sqlite::memory:").await.expect("database");
+        let sink = RecordingSink::new();
+        insert_task_at_status(&db, "directory", "/tmp", "folder", 3).await;
+
+        let snapshot_order = db.lock_event_order().await;
+        let old_tasks = db.load_all_tasks().await.expect("read in-flight snapshot");
+        let updates = db
+            .update_tasks_directory(vec![TaskDirectoryUpdate {
+                task_id: "directory".to_owned(),
+                save_dir: "/tmp".to_owned(),
+                file_name: "folder".to_owned(),
+                is_directory: true,
+            }])
+            .await
+            .expect("commit directory correction");
+        let mut correction = std::pin::pin!(emit_directory_updates(&db, &sink, updates));
+        assert!(
+            futures_util::poll!(&mut correction).is_pending(),
+            "the correction must not overtake the in-flight snapshot",
+        );
+
+        sink.emit(EngineEvent::TasksSnapshot(old_tasks));
+        drop(snapshot_order);
+        correction.await;
+
+        let events = sink.events();
+        assert!(matches!(
+            events.as_slice(),
+            [EngineEvent::TasksSnapshot(tasks), EngineEvent::TaskDirectoriesChanged(changes)]
+                if matches!(tasks.as_slice(), [task] if !task.is_directory)
+                    && matches!(changes.as_slice(), [change]
+                        if change.task_id == "directory" && change.is_directory)
+        ));
     }
 
     #[tokio::test]

@@ -7044,6 +7044,10 @@
             "type": "boolean",
             "description": "是否显式忽略 HTTPS 证书错误。默认 false（严格验证）。"
           },
+          "isDirectory": {
+            "type": "boolean",
+            "description": "The completed primary artifact is a directory; never inferred from its name."
+          },
           "originUrl": {
             "type": "string",
             "description": "展示用原始来源链接（空 = 用 `url`）。`.torrent` 任务的 `url` 是\n`torrent-file://local` 哨兵，客户端「复制链接」应优先取本字段。"

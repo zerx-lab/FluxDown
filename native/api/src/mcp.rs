@@ -473,6 +473,7 @@ mod tests {
             checksum: String::new(),
             ignore_tls_errors: false,
             file_missing: false,
+            is_directory: false,
             completed_at: String::new(),
             file_hash: String::new(),
             referrer: String::new(),

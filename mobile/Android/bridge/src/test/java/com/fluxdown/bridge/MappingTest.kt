@@ -386,6 +386,12 @@ class MappingTest {
         sections = emptyMap(),
     )
 
+    @Test
+    fun taskMappingPreservesDirectoryFlag() {
+        assertFalse(task(status = 3, seeding = 0).toCore().isDirectory)
+        assertTrue(task(status = 3, seeding = 0, isDirectory = true).toCore().isDirectory)
+    }
+
     private fun task(
         status: Int,
         seeding: Int,
@@ -394,10 +400,12 @@ class MappingTest {
         btDownloadLimitBps: Long = 0,
         seedUploadLimitBps: Long = 0,
         btSuperSeeding: Boolean = false,
+        isDirectory: Boolean = false,
     ) = TaskDto(
         taskId = "t1", url = "https://example.com/a.bin", originUrl = "", fileName = "a.bin", saveDir = "/data",
         status = status, downloadedBytes = 5, totalBytes = 10, errorMessage = "", createdAt = 1_700_000_000,
-        completedAt = 0, queueId = "main", groupId = "", rssSourceId = "", fileMissing = false, autoRoute = "",
+        completedAt = 0, queueId = "main", groupId = "", rssSourceId = "", fileMissing = false,
+        isDirectory = isDirectory, autoRoute = "",
         sourceCdn = 1, sourceProxy = 2, sourceNic = 3, uploadedBytes = 0, seedingStatus = seeding,
         seedingMessage = "", seedingTimeSecs = 0,
         btSequential = btSequential, btFirstLastPiecesFirst = btFirstLastPiecesFirst,

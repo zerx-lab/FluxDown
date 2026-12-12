@@ -1132,6 +1132,17 @@ struct DownloadsRowModelTests {
         #expect(first.list == second.list)
     }
 
+    @Test func directoryOverridesMisleadingExtensionAndBtFallback() throws {
+        for (name, kind) in [("Season.mkv", FileKind.video), ("seed.torrent", .torrent), ("Season", .torrent)] {
+            var task = makeTask("a", .completed, name: name, url: "magnet:?xt=urn:btih:1")
+            let file = try firstItem(derive(makeState([task])))
+            #expect(file.kind == kind)
+            task.isDirectory = true
+            let directory = try firstItem(derive(makeState([task])))
+            #expect(directory.kind == .directory)
+        }
+    }
+
     @Test func btMagnetWithUnknownExtensionUsesTorrentIcon() throws {
         let item = try firstItem(derive(makeState([makeTask("a", .paused, name: "linux", url: "magnet:?xt=urn:btih:1")])))
         #expect(item.kind == .torrent)

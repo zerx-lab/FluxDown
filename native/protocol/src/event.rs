@@ -140,6 +140,28 @@ impl DaemonSnapshot {
             .and_then(|index| self.tasks.get(index))
     }
 
+    /// Correct a completed row's directory flag only if the scanned path still matches.
+    pub fn update_task_directory(
+        &mut self,
+        task_id: &str,
+        save_dir: &str,
+        file_name: &str,
+        is_directory: bool,
+    ) -> bool {
+        let Some(task) = self.task_mut(task_id) else {
+            return false;
+        };
+        if task.status != 3
+            || task.save_dir != save_dir
+            || task.file_name != file_name
+            || task.is_directory == is_directory
+        {
+            return false;
+        }
+        task.is_directory = is_directory;
+        true
+    }
+
     /// Prepare repeated task lookups after a snapshot clone or replacement.
     pub fn ensure_task_index(&mut self) {
         self.ensure_index();
