@@ -2658,12 +2658,15 @@ mod tests {
         let refused = send(DISPATCH_PATH).await;
         let cancelled = send(OFFLINE_TASKS_PATH).await;
         server.abort();
-        let _ = server.await;
+        let server_result = server.await;
         drop(client);
         drop(store);
         tokio::fs::remove_dir_all(dir)
             .await
             .expect("remove state directory");
+        if let Err(error) = server_result {
+            assert!(error.is_cancelled(), "HTTP/2 server failed: {error}");
+        }
         assert!(matches!(refused, Err(CloudRequestFailure::NotDelivered(_))));
         assert!(matches!(cancelled, Err(CloudRequestFailure::Uncertain(_))));
         assert_eq!(requests.load(Ordering::Relaxed), 2);

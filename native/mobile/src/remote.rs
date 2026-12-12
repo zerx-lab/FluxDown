@@ -277,8 +277,10 @@ struct Outgoing {
 impl Outgoing {
     fn begin_write(self) -> String {
         // Mark immediately before the socket send; enqueuing alone cannot deliver it.
-        if let Some(started) = self.write_started {
-            let _ = started.send(());
+        if let Some(started) = self.write_started
+            && started.send(()).is_err()
+        {
+            tracing::trace!("dispatch caller dropped before socket write");
         }
         self.text
     }
