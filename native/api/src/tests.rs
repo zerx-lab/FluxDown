@@ -780,6 +780,7 @@ async fn download_without_client_header_returns_403() {
         ))
         .await;
     assert_eq!(resp.status, 403);
+    assert_eq!(resp.json()["code"], "capture_rejected");
     assert!(server.host.submitted().is_empty());
 }
 
@@ -828,7 +829,35 @@ async fn download_wrong_token_returns_401() {
         ))
         .await;
     assert_eq!(resp.status, 401);
+    assert_eq!(resp.json()["code"], "capture_rejected");
     assert!(server.host.submitted().is_empty());
+}
+
+#[tokio::test]
+async fn only_pre_admission_errors_authorize_replay() {
+    let server = TestServer::start(MockHost::new(), |_| {}).await;
+    for (path, body) in [
+        (routes::DOWNLOAD, r#"{"url":" "}"#),
+        (routes::DOWNLOAD_BATCH, r#"{"items":[]}"#),
+    ] {
+        let headers = &[("X-FluxDown-Client", "extension")];
+        let invalid = server.send(&request("POST", path, headers, body)).await;
+        assert_eq!(invalid.status, 400);
+        assert_eq!(invalid.json()["code"], "capture_rejected");
+    }
+    assert!(server.host.submitted().is_empty());
+    server.host.inner.lock().unwrap().submit_error =
+        Some(ApiError::BadRequest("host error".into()));
+    let resp = server
+        .send(&request(
+            "POST",
+            routes::DOWNLOAD_BATCH,
+            &[("X-FluxDown-Client", "extension")],
+            r#"{"items":[{"url":"https://example.com/file"}]}"#,
+        ))
+        .await;
+    assert_eq!(resp.status, 400);
+    assert!(resp.json().get("code").is_none());
 }
 
 #[tokio::test]
@@ -2215,6 +2244,7 @@ async fn takeover_disabled_returns_404_but_ping_still_ok() {
         ))
         .await;
     assert_eq!(download_resp.status, 404);
+    assert_eq!(download_resp.json()["code"], "capture_rejected");
     let ping_resp = server.send(&request("GET", routes::PING, &[], "")).await;
     assert_eq!(ping_resp.status, 200);
 }

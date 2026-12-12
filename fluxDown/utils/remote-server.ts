@@ -108,7 +108,7 @@ async function postJson(
     // was created. A proxy error or an old host's unmarked 5xx cannot.
     const refused = reply?.success === false && (
       (resp.status === 503 && reply.code === "queue_full") ||
-      (reply.code == null && (authRefusal || resp.status === 400 || resp.status === 404))
+      (reply.code === "capture_rejected" && (authRefusal || resp.status === 400 || resp.status === 404))
     );
     const message = authRefusal
       ? "remote_auth_failed"

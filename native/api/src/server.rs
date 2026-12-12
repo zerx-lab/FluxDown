@@ -671,7 +671,7 @@ async fn browser_origin_guard(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     if guard.enforce_host && !host.as_deref().is_some_and(host_is_loopback) {
-        return result_response(StatusCode::FORBIDDEN, false, "Forbidden host");
+        return guard_rejection(req.uri().path(), StatusCode::FORBIDDEN, "Forbidden host");
     }
     if is_browser_guarded_path(req.uri().path())
         && !guard.state.config.cors_enabled()
@@ -681,7 +681,7 @@ async fn browser_origin_guard(
             .to_str()
             .is_ok_and(|origin| origin_allowed_for_local(origin, host.as_deref()));
         if !allowed {
-            return result_response(StatusCode::FORBIDDEN, false, "Forbidden origin");
+            return guard_rejection(req.uri().path(), StatusCode::FORBIDDEN, "Forbidden origin");
         }
     }
     next.run(req).await
@@ -715,15 +715,23 @@ async fn route_group_guard(
         None
     };
     if group.is_some_and(|group| !state.config.route_enabled(group)) {
-        return unknown_endpoint().await;
+        return guard_rejection(path, StatusCode::NOT_FOUND, UNKNOWN_ENDPOINT_MESSAGE);
     }
     if state.config.require_token
         && matches!(group, Some(RouteGroup::Takeover | RouteGroup::JsonRpc))
         && state.config.token.is_empty()
     {
-        return result_response(StatusCode::FORBIDDEN, false, SETUP_REQUIRED_MESSAGE);
+        return guard_rejection(path, StatusCode::FORBIDDEN, SETUP_REQUIRED_MESSAGE);
     }
     next.run(req).await
+}
+
+fn guard_rejection(path: &str, status: StatusCode, message: &str) -> Response {
+    if matches!(path, routes::DOWNLOAD | routes::DOWNLOAD_BATCH) {
+        reject_capture(status, message)
+    } else {
+        result_response(status, false, message)
+    }
 }
 
 async fn unknown_endpoint() -> Response {
@@ -746,12 +754,11 @@ impl IntoResponse for ApiError {
             return link_auth_failure(*reason);
         }
         if matches!(self, ApiError::CaptureQueueFull) {
-            return (
+            return capture_refusal(
                 StatusCode::SERVICE_UNAVAILABLE,
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(json!({"success": false, "message": self.to_string(), "code": "queue_full"})),
-            )
-                .into_response();
+                &self.to_string(),
+                "queue_full",
+            );
         }
         let status = match &self {
             ApiError::NotFound => StatusCode::NOT_FOUND,
@@ -1445,17 +1452,46 @@ pub(crate) async fn api_link_device_tasks(
 // 脚本接管端点
 // ---------------------------------------------------------------------------
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct CaptureRefusal<'a> {
+    success: bool,
+    message: &'a str,
+    code: &'static str,
+}
+
+// Only pre-admission failures may authorize a client replay. In particular, don't
+// infer this from the status of a host error after a partially accepted batch.
+fn reject_capture(status: StatusCode, message: &str) -> Response {
+    capture_refusal(status, message, "capture_rejected")
+}
+
+fn capture_refusal(status: StatusCode, message: &str, code: &'static str) -> Response {
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(CaptureRefusal {
+            success: false,
+            message,
+            code,
+        }),
+    )
+        .into_response()
+}
+
 /// 提交下载请求
 ///
 /// 提交单个外部下载请求，进入下载确认流程。
+/// 仅带 `capture_rejected` 的上述 4xx 或带 `queue_full` 的 503 证明未受理。回执不明请勿重发。
 /// 支持未设置 `application/json` Content-Type 的脚本请求。
 #[utoipa::path(post, path = "/download", tag = "takeover",
     request_body = DownloadRequest,
     responses(
-        (status = 200, description = "已受理，进入快速下载确认流程", body = fluxdown_protocol::daemon::ResultMessage),
-        (status = 400, description = "载荷非法或缺少 url", body = fluxdown_protocol::daemon::ResultMessage),
-        (status = 401, description = "token 无效", body = fluxdown_protocol::daemon::ResultMessage),
-        (status = 403, description = "缺少 X-FluxDown-Client 头", body = fluxdown_protocol::daemon::ResultMessage),
+        (status = 200, description = "已受理，返回接管事务或任务 ID", body = TakeoverReply),
+        (status = 400, description = "载荷非法", body = CaptureRefusal),
+        (status = 401, description = "token 无效", body = CaptureRefusal),
+        (status = 403, description = "接管鉴权失败", body = CaptureRefusal),
+        (status = 404, description = "接管未启用", body = CaptureRefusal),
+        (status = 503, description = "仅 queue_full 确认整批未受理，其余结果不明", body = CaptureRefusal),
     ),
     security(("tokenHeader" = []))
 )]
@@ -1465,20 +1501,19 @@ pub(crate) async fn takeover_download(
     body: Bytes,
 ) -> Response {
     if let Err((code, msg)) = check_takeover_auth(&headers, &state.config.token.get()) {
-        return result_response(status_from(code), false, msg);
+        return reject_capture(status_from(code), msg);
     }
     let dl: DownloadRequest = match serde_json::from_slice(&body) {
         Ok(dl) => dl,
         Err(e) => {
-            return result_response(
+            return reject_capture(
                 StatusCode::BAD_REQUEST,
-                false,
                 &format!("invalid download payload: {e}"),
             );
         }
     };
     if dl.url.trim().is_empty() {
-        return result_response(StatusCode::BAD_REQUEST, false, "url is required");
+        return reject_capture(StatusCode::BAD_REQUEST, "url is required");
     }
     submit_external(&state, vec![dl]).await
 }
@@ -1487,11 +1522,15 @@ pub(crate) async fn takeover_download(
 ///
 /// 支持共享下载上下文的 `{"urls":[...]}` 与逐项下载上下文的 `{"items":[{...}]}`。
 /// 鉴权方式与 `/download` 相同。
+/// 仅带 `capture_rejected` 的上述 4xx 或带 `queue_full` 的 503 证明未受理。回执不明请勿重发。
 #[utoipa::path(post, path = "/download/batch", tag = "takeover",
     responses(
         (status = 200, description = "已受理，返回接管事务或任务 ID", body = TakeoverReply),
-        (status = 400, description = "载荷非法", body = fluxdown_protocol::daemon::ResultMessage),
-        (status = 503, description = "仅 code: queue_full（确认队列已满）确认整批未受理"),
+        (status = 400, description = "载荷非法", body = CaptureRefusal),
+        (status = 401, description = "token 无效", body = CaptureRefusal),
+        (status = 403, description = "接管鉴权失败", body = CaptureRefusal),
+        (status = 404, description = "接管未启用", body = CaptureRefusal),
+        (status = 503, description = "仅 queue_full 确认整批未受理，其余结果不明", body = CaptureRefusal),
     ),
     security(("tokenHeader" = []))
 )]
@@ -1501,11 +1540,11 @@ pub(crate) async fn takeover_download_batch(
     body: Bytes,
 ) -> Response {
     if let Err((code, msg)) = check_takeover_auth(&headers, &state.config.token.get()) {
-        return result_response(status_from(code), false, msg);
+        return reject_capture(status_from(code), msg);
     }
     match parse_batch(&body) {
         Ok(requests) => submit_external(&state, requests).await,
-        Err(e) => result_response(StatusCode::BAD_REQUEST, false, &e),
+        Err(e) => reject_capture(StatusCode::BAD_REQUEST, &e),
     }
 }
 

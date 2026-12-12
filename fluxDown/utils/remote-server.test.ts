@@ -54,7 +54,7 @@ test("remote admission distinguishes ambiguous delivery from a definite refusal"
     .mockRejectedValueOnce(new Error("connection reset"))
     .mockResolvedValueOnce(new Response(null, { status: 502 }))
     .mockResolvedValueOnce(new Response("<html></html>"))
-    .mockResolvedValueOnce(Response.json({ success: false }, { status: 401 }))
+    .mockResolvedValueOnce(Response.json({ success: false, code: "capture_rejected" }, { status: 401 }))
     .mockResolvedValueOnce(Response.json({ success: true, message: "download accepted" }));
   try {
     for (let n = 0; n < 3; n += 1) {
@@ -68,6 +68,23 @@ test("remote admission distinguishes ambiguous delivery from a definite refusal"
       message: "remote_auth_failed",
     });
     expect(await remoteSendDownloadRequest(request, config)).toMatchObject({ success: true });
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+test("unmarked proxy errors never authorize replay, even on authentication failures", async () => {
+  const item = { url: "https://downloads.invalid/report" };
+  const fetch = spyOn(globalThis, "fetch");
+  try {
+    for (const status of [400, 401, 403, 404]) {
+      fetch.mockResolvedValueOnce(Response.json({ success: false, message: "edge error" }, { status }))
+        .mockResolvedValueOnce(Response.json({ success: false, code: "capture_rejected" }, { status }));
+      expect(await remoteSendDownloadRequest(item, config)).toMatchObject({ success: false, deliveryUncertain: true });
+      const refused = await remoteSendBatchDownloadRequest([item], config);
+      expect(refused.success).toBe(false);
+      expect(refused.deliveryUncertain).toBeUndefined();
+    }
   } finally {
     fetch.mockRestore();
   }
