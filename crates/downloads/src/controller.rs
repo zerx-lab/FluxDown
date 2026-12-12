@@ -324,6 +324,8 @@ pub enum DownloadsCommand {
     DefaultFileExists {
         file_name: String,
     },
+    /// Advisory duplicate URL and destination checks for the single-link download draft.
+    PreflightCreate(fluxdown_protocol::TaskCreatePreflightParams),
     /// 经 FluxCloud 把链接下发到账号内另一台设备（`agent.remote.dispatch`）。
     RemoteDispatch(RemoteDispatchParams),
     /// 下发到局域网已配对设备（`agent.link.dispatch`）。
@@ -413,6 +415,8 @@ pub enum DownloadsResult {
     BtGuardEvidence(BtGuardEvidence),
     /// Rare, metadata-heavy payload stays boxed so every command result remains small.
     Preview(Box<fluxdown_protocol::ResolvePreviewResponse>),
+    /// Read-only advisory result for [`DownloadsCommand::PreflightCreate`].
+    CreatePreflight(fluxdown_protocol::TaskCreatePreflightResult),
     /// `FileIcon` 的 PNG 字节。
     FileIcon(Vec<u8>),
     /// `CreateMany` 的逐条结果（与请求条目同序）。

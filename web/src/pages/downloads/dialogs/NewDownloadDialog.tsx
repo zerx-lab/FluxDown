@@ -18,7 +18,7 @@ import { exportTaskInfo, taskInfoHeader } from '../model/actions'
 import { cloudPresenceKnown } from '../../../lib/cloud-presence'
 import { describeUploadError } from '../../../lib/rpcErrorText'
 import { ThreadsRiskCallout } from '../../../lib/ThreadsRiskCallout'
-import type { AgentSnapshot, CloudDevice, JsonValue, LinkDeviceInfo, PendingCaptureDto, QueueDto, ResolvePreviewResponse } from '../../../lib/rpc'
+import type { AgentSnapshot, CloudDevice, DaemonPreflightCreateResult, JsonValue, LinkDeviceInfo, PendingCaptureDto, QueueDto, ResolvePreviewResponse } from '../../../lib/rpc'
 import { UserAgentPresetControl } from '../../userAgent/UserAgentPresetControl'
 import { Button, Dialog, DialogFooter, FieldError, FieldHint, FieldLabel, Form, FormField, FormRow, Icon, Input, InputWithAction, OptionGroup, OptionRow, Select, Spinner, Switch, Textarea, toast } from '../../../ui'
 import type { MenuEntry } from '../../../ui'
@@ -27,7 +27,7 @@ import { ManifestSelectDialog } from './ManifestSelectDialog'
 import type { ManifestBaseOptions } from './ManifestSelectDialog'
 import { DEFAULT_HASH_ALGORITHM, HASH_ALGORITHMS, MAX_THREADS, PROXY_CHOICES, THREAD_PRESETS } from './model'
 import type { DraftOptions, ProxyChoice, ThreadChoice, UrlDraft, UrlEntry } from './model'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, checksumSpec, customSegments, downloadFileName, entryToText, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseManualInput, proxyWire, threadChoiceFromSegments } from './model'
+import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, checkDraftPreflight, checksumSpec, customSegments, downloadFileName, draftPreflight, entryToText, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseManualInput, proxyWire, threadChoiceFromSegments } from './model'
 import { applyHints, emptyHints, emptyTracking, hintsEqual, planFieldFill } from './aria2c'
 import type { FillTracking, RequestHints } from './aria2c'
 import { IMPORT_CHUNK_SIZE, importNotice, runImport } from './importRunner'
@@ -236,7 +236,8 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     const task = daemon.tasks.find((item) => item.url === duplicateUrl || item.originUrl === duplicateUrl)
     return task ? task.fileName || duplicateUrl : null
   }, null)
-  const defaultDownloadDir = config.default_save_dir
+  const runtimeSaveDir = useDaemon((daemon) => daemon.runtimeStats.saveDir, '')
+  const defaultDownloadDir = config.default_save_dir || runtimeSaveDir
   const recognizedFileName = rename || explicitFileName || activeProbe?.fileName || ''
   const fileCheck = useMemo(
     () => duplicateUrl && duplicateTaskName === null && recognizedFileName !== ''
@@ -262,12 +263,6 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       clearTimeout(timer)
     }
   }, [fileCheck])
-  const duplicateHint = duplicateTaskName !== null
-    ? t('newDownloadDuplicateLink', { name: duplicateTaskName })
-    : fileMatch && fileMatch.check === fileCheck
-      ? t('newDownloadDefaultFileExists', { name: fileMatch.name })
-      : null
-
   // ── 分类下拉：Auto 模式下目录框跟随识别出的文件名（规则见 `lib/categoryRoute.ts`）──
   const categoriesPref = useAgent((snapshot) => snapshot.preferences.values[CUSTOM_CATEGORIES_PREF_KEY], undefined)
   const categories = useMemo(() => categoriesFromPreference(categoriesPref), [categoriesPref])
@@ -281,7 +276,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   /** 程序最近一次写入目录框的值（自动跟随 / 切换模式 / 捕获预填）；目录框与之不等即视为用户手改。 */
   const lastWrittenDir = useRef<string | null>(null)
   /** 用户直接编辑/浏览选择后明确优先于自动路由，包括目录恰为默认或分类目录。 */
-  const saveDirManuallyChosen = useRef(false)
+  const [saveDirManuallyChosen, setSaveDirManuallyChosen] = useState(false)
   const categoryShown = !target
   const predictedUrl = entries[0]?.url ?? ''
   useEffect(() => {
@@ -301,7 +296,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const predictedDir = categoryRoute ? routeSaveDir(categoryRoute, recognizedFileName, predictedUrl) : null
   useEffect(() => {
     if (!categoryShown || categoryMode.kind !== 'auto') return
-    const next = autoFollowDir(saveDir, context.saveDir, lastWrittenDir.current, predictedDir, saveDirManuallyChosen.current)
+    const next = autoFollowDir(saveDir, context.saveDir, lastWrittenDir.current, predictedDir, saveDirManuallyChosen)
     if (next === null) return
     lastWrittenDir.current = next
     if (next !== saveDir) setSaveDir(next)
@@ -310,22 +305,63 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   useEffect(() => {
     if (categoryMode.kind !== 'category' || categoryOptions.some((category) => category.id === categoryMode.id)) return
     setCategoryMode({ kind: 'auto' })
-    saveDirManuallyChosen.current = false
+    setSaveDirManuallyChosen(false)
     const next = modeDir({ kind: 'auto' }, categoryOptions, context.saveDir, predictedDir)
     lastWrittenDir.current = next
     setSaveDir(next)
   }, [categoryMode, categoryOptions, context.saveDir, predictedDir])
   const pickCategory = (mode: CategoryPickMode) => {
-    saveDirManuallyChosen.current = false
+    setSaveDirManuallyChosen(false)
     setCategoryMode(mode)
     const next = modeDir(mode, categoryOptions, context.saveDir, predictedDir)
     lastWrittenDir.current = next
     setSaveDir(next)
   }
   const chooseSaveDir = (dir: string) => {
-    saveDirManuallyChosen.current = true
+    setSaveDirManuallyChosen(true)
     setSaveDir(dir)
   }
+
+  const preflightVisible = localReady && !busy && manifest === null && !pickerOpen
+  const preflightUrl = count === 1 ? firstEntry.url : ''
+  const preflightTarget = target?.value ?? LOCAL_TARGET
+  const preflightRoute = preflightVisible && preflightTarget === LOCAL_TARGET && preflightUrl
+    ? eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen, saveDir, context.saveDir)
+    : null
+  const preflight = useMemo(() => draftPreflight({
+    visible: preflightVisible,
+    target: preflightTarget,
+    url: preflightUrl,
+    fileName: recognizedFileName,
+    saveDir,
+    offeredDir: context.saveDir,
+    route: preflightRoute,
+  }), [preflightVisible, preflightTarget, preflightUrl, recognizedFileName, saveDir, context.saveDir, preflightRoute])
+  const duplicateKnown = duplicateTaskName !== null
+  // A live task appearing and then disappearing must not revive an older answer for the same URL.
+  const scope = useMemo(() => ({ preflight, duplicateKnown }), [preflight, duplicateKnown])
+  const [preflightReply, setPreflightReply] = useState<{ scope: typeof scope; result: DaemonPreflightCreateResult } | null>(null)
+  const preflightResult = preflightReply?.scope === scope ? preflightReply.result : null
+  useEffect(() => {
+    const { preflight } = scope
+    if (!preflight) return
+    const controller = new AbortController()
+    const timer = setTimeout(() => {
+      void checkDraftPreflight(preflight, rpc.daemon.task.preflightCreate, controller.signal, (result) => {
+        setPreflightReply({ scope, result })
+      })
+    }, DOWNLOAD_LOOKUP_DEBOUNCE_MS)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [scope])
+
+  const duplicateHint = duplicateTaskName !== null
+    ? t('newDownloadDuplicateLink', { name: duplicateTaskName })
+    : fileMatch && fileMatch.check === fileCheck && !(preflightResult?.fileConflict && preflight?.saveDir === defaultDownloadDir)
+      ? t('newDownloadDefaultFileExists', { name: fileMatch.name })
+      : null
 
   // ── 外部捕获并入表单 ──
   const capturesRef = useRef<PendingCaptureDto[]>([])
@@ -345,7 +381,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         if (dir) {
           // 非默认 / 分类目录的捕获目录是显式选择；不得再被 Auto 路由覆盖。
           const followsRoute = categoryRoute !== null && routeFollows(categoryRoute, dir, context.saveDir)
-          saveDirManuallyChosen.current = !followsRoute && dir !== context.saveDir
+          setSaveDirManuallyChosen(!followsRoute && dir !== context.saveDir)
           if (followsRoute || dir === context.saveDir) lastWrittenDir.current = dir
           setSaveDir(dir)
         }
@@ -506,7 +542,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       const next = recordSaveDir(readSaveDirHistory(prefs[SAVE_DIR_HISTORY_PREF]), dir)
       if (next) values[SAVE_DIR_HISTORY_PREF] = next
       // 分类记忆：有分类键且目录框被手改时，记到该分类名下。
-      if (memoryCategoryId && saveDirManuallyChosen.current) {
+      if (memoryCategoryId && saveDirManuallyChosen) {
         const nextByCategory = recordCategorySaveDir(readCategorySaveDirHistory(prefs[CATEGORY_SAVE_DIR_HISTORY_PREF]), memoryCategoryId, dir)
         if (nextByCategory) values[CATEGORY_SAVE_DIR_HISTORY_PREF] = nextByCategory
       }
@@ -604,7 +640,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         )
         if (token !== resolveToken.current) return // 用户取消了探测
         if (!preview.error && preview.items.length > 0) {
-          const followed = eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen.current, options.saveDir, context.saveDir)
+          const followed = eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen, options.saveDir, context.saveDir)
           // Group creation accepts categoryRoute; retain the form's base directory and routing policy.
           setManifest({
             preview,
@@ -649,7 +685,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         await rpc.agent.capture.resolve({
           transactionId: capture.transactionId,
           accepted: true,
-          disableCategoryRoute: eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen.current, options.saveDir, context.saveDir) === null,
+          disableCategoryRoute: eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen, options.saveDir, context.saveDir) === null,
           request,
         })
         consumed.add(capture.transactionId)
@@ -674,7 +710,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       let { common } = batch
       // 分类路由：只对本机提交生效；目录仍是表单初始值 / 分类目录时交给引擎按文件名定落点；
       // 分类下拉选了「不分类」/ 指定分类时用户已显式定目录，不路由。
-      const followed = eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen.current, options.saveDir, context.saveDir)
+      const followed = eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen, options.saveDir, context.saveDir)
       if (followed) common = { ...common, saveDir: routeBaseDir(followed, options.saveDir, context.saveDir) }
       const controller = new AbortController()
       importAbort.current = controller
@@ -1076,6 +1112,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                   </Button>
                 }
               />
+              {preflightResult?.fileConflict === true ? (
+                <FieldHint className="text-warning"><span role="status">{t('downloadPreflightFileExists')}</span></FieldHint>
+              ) : null}
             </FormField>
           )}
 
@@ -1098,6 +1137,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                   if (event.currentTarget.value.trim() === '') setRenameDraft(null)
                 }}
               />
+              {preflightResult?.activeDuplicate === true && duplicateTaskName === null ? (
+                <FieldHint className="text-warning"><span role="status">{t('downloadPreflightDuplicate')}</span></FieldHint>
+              ) : null}
             </FormField>
           ) : null}
 

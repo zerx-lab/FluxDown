@@ -336,7 +336,7 @@ fn duplicate_scope_from_snapshot(snapshot: &AgentSnapshot) -> Option<(&[TaskDto]
         .get("default_save_dir")
         .map(String::as_str)
         .filter(|path| !path.trim().is_empty())
-        .unwrap_or_default();
+        .unwrap_or(&daemon.runtime_stats.save_dir);
     Some((&daemon.tasks, default_dir))
 }
 
@@ -769,6 +769,10 @@ mod presence_tests {
             ..AgentSnapshot::default()
         };
         snapshot.daemon.runtime_stats.save_dir = "old runtime sample".to_owned();
+        assert_eq!(
+            duplicate_scope_from_snapshot(&snapshot).map(|(_, dir)| dir),
+            Some("old runtime sample")
+        );
         snapshot.daemon.config.values.insert(
             "default_save_dir".to_owned(),
             r"D:\下载  2026\📦".to_owned(),

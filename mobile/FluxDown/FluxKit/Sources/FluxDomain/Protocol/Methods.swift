@@ -22,6 +22,7 @@ public enum HostMethod {
     /// 任务整个生命周期的持久化速度曲线与统计（`{taskId}` → `TaskSpeedHistory?`，`null` = 无记录）。
     public static let daemonTaskSpeedHistory = "daemon.task.speedHistory"
     public static let daemonTaskCreate = "daemon.task.create"
+    public static let daemonTaskPreflightCreate = "daemon.task.preflightCreate"
     public static let daemonTaskPause = "daemon.task.pause"
     public static let daemonTaskResume = "daemon.task.resume"
     public static let daemonTaskRename = "daemon.task.rename"

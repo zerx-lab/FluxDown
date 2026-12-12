@@ -21,6 +21,7 @@ export const METHOD = {
   /** eD2K 任务实况（`TaskIdParams` → `Ed2kStatusDto`）：详情页来源 / 网络标签轮询；非 eD2K 任务 `invalidArgument`。 */
   DAEMON_TASK_ED2K_STATUS: 'daemon.task.ed2kStatus',
   DAEMON_TASK_CREATE: 'daemon.task.create',
+  DAEMON_TASK_PREFLIGHT_CREATE: 'daemon.task.preflightCreate',
   /** 批量建任务（`DaemonCreateTasksParams`）：整块一个事务、一次 `tasksChanged` 事件，按 `batchId` 幂等。 */
   DAEMON_TASK_CREATE_MANY: 'daemon.task.createMany',
   DAEMON_TASK_SAVE_HTML: 'daemon.task.saveHtml',
