@@ -2291,6 +2291,68 @@ async fn single_stream_empty_response_still_completes_as_empty_file() {
 }
 
 #[tokio::test]
+async fn missing_registered_outputs_never_claim_destination_files() {
+    use crate::task_edit::{EditTask, snapshot};
+
+    let (selector, _answers) = FakeSelector::new(false);
+    let mut fx = fixture(
+        "missing_registered",
+        1,
+        selector,
+        FileExistsBehavior::Rename,
+    )
+    .await;
+    let occupied = fx.dir.join("occupied");
+    let next = fx.dir.join("next");
+    std::fs::create_dir(&occupied).unwrap();
+    for name in [
+        "track.m4a",
+        "track.m4a.fdownloading",
+        "subtitles.srt",
+        "movie.mp4.fdownloading",
+    ] {
+        let mut spec = fx.spec("movie.mp4");
+        spec.start_paused = true;
+        let id = fx.mgr.create_task(spec).await.unwrap();
+        if name == "movie.mp4.fdownloading" {
+            fx.db.record_http_partial(&id, name).await.unwrap();
+        } else {
+            fx.db.update_task_status(&id, 3, "").await.unwrap();
+            match name {
+                "track.m4a" => fx.db.record_audio_output(&id, name).await.unwrap(),
+                "track.m4a.fdownloading" => fx.db.record_audio_partial(&id, name).await.unwrap(),
+                _ => fx.db.add_task_artifact(&id, name).await.unwrap(),
+            }
+            fx.write_existing("movie.mp4", b"video");
+        }
+        let unrelated = occupied.join(name);
+        std::fs::write(&unrelated, b"unrelated").unwrap();
+        let revision = snapshot(&fx.db, &id).await.unwrap().revision;
+        let patch = |dir: &Path| EditTask {
+            task_id: id.clone(),
+            expected_revision: revision.clone(),
+            save_dir: Some(dir.to_str().unwrap().to_owned()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            fx.mgr.begin_task_edit(patch(&occupied)).await,
+            Err(error) if error == "missing-source-file"
+        ));
+        assert!(!occupied.join("movie.mp4").exists());
+        fx.write_existing(name, b"restored");
+        let TaskEditStep::Started(job) = fx.mgr.begin_task_edit(patch(&next)).await.unwrap() else {
+            panic!("restored output should move with the video");
+        };
+        fx.mgr.finish_task_edit(job.await).await.unwrap();
+        assert_eq!(std::fs::read(next.join(name)).unwrap(), b"restored");
+        fx.mgr.delete_task(&id, true).await.unwrap();
+        assert!(!next.join(name).exists());
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"unrelated");
+    }
+    std::fs::remove_dir_all(fx.dir).unwrap();
+}
+
+#[tokio::test]
 async fn hls_delete_only_removes_registered_audio_outputs() {
     let (selector, _answers) = FakeSelector::new(false);
     let mut fx = fixture("audio_cleanup", 1, selector, FileExistsBehavior::Rename).await;

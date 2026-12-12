@@ -145,9 +145,12 @@ test('browser-only artifacts cannot be redownloaded from the host', () => {
   expect(canRedownload(view({ url: 'https://example.test/report.pdf', originUrl: 'data:text/plain,hi' }))).toBe(false)
 })
 
-test('only a bodyless completed download can be recreated while its file is intact', () => {
+test('re-download requires a replayable request even when the file is missing', () => {
   const url = 'https://example.test/report.pdf'
-  expect(canRedownload(view({ url }))).toBe(true)
-  expect(canRedownload(view({ url, requestMethod: 'POST' }))).toBe(false)
-  expect(canRedownload(view({ url, requestMethod: 'POST', fileMissing: true }))).toBe(true)
+  for (const state of ['completed', 'failed'] as const) {
+    for (const fileMissing of [false, true]) {
+      expect(canRedownload(view({ url, state, fileMissing }))).toBe(true)
+      expect(canRedownload(view({ url, state, fileMissing, requestMethod: 'POST' }))).toBe(false)
+    }
+  }
 })

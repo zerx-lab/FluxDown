@@ -239,8 +239,8 @@ export function canRedownload(view: DownloadTaskView): boolean {
   return (
     view.source === 'local' &&
     (view.state === 'completed' || view.state === 'failed') &&
-    // Recreating an intact completed download cannot replay a captured request body.
-    !(view.state === 'completed' && !view.fileMissing && view.requestMethod !== '') &&
+    // Failed tasks require recreation; completion discards the captured request body.
+    view.requestMethod === '' &&
     !isBrowserOnlyUrl(view.url) &&
     !isBrowserOnlyUrl(view.originUrl) &&
     !view.url.startsWith('torrent-file://')

@@ -52,6 +52,7 @@ mod bt_archive;
 #[cfg(feature = "bt")]
 mod bt_storage_ops;
 mod group_dirs;
+mod rename;
 #[cfg(feature = "plugins")]
 mod resolve_route;
 mod retention_grace;
@@ -18692,7 +18693,7 @@ impl DownloadManager {
         old: &Path,
         new: &Path,
         source_present: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         async fn is_case_alias(
             old: &Path,
             new: &Path,
@@ -18754,7 +18755,7 @@ impl DownloadManager {
         }
 
         match tokio::fs::symlink_metadata(new).await {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(format!("rename: {error}")),
             Ok(target)
                 if source_present
@@ -18762,7 +18763,7 @@ impl DownloadManager {
                         .await
                         .map_err(|error| format!("rename: {error}"))? =>
             {
-                Ok(())
+                Ok(true)
             }
             Ok(_) => Err("target-exists".into()),
         }
@@ -18772,13 +18773,13 @@ impl DownloadManager {
         let task_id = &t.task_id;
         async fn rollback_rename(
             paths: &[Option<(&Path, &Path)>; 4],
-            moved: &[bool; 4],
+            moved: &[Option<rename::Source>; 4],
             mut primary: String,
         ) -> String {
             for (index, pair) in paths.iter().enumerate().rev() {
-                if moved[index]
+                if let Some(source) = &moved[index]
                     && let Some((old, new)) = pair
-                    && let Err(error) = tokio::fs::rename(new, old).await
+                    && let Err(error) = source.publish(new, old).await
                 {
                     crate::logger::report_error(
                         "download-manager",
@@ -18798,15 +18799,17 @@ impl DownloadManager {
         let dir = PathBuf::from(&t.save_dir);
         let old_path = dir.join(&t.file_name);
         let new_path = dir.join(new_name);
-        let old_temp = (t.status != 3).then(|| download_temp_path(&t.save_dir, &t.file_name));
-        let new_temp = old_temp
-            .as_ref()
-            .map(|_| download_temp_path(&t.save_dir, new_name));
+        let old_temp = download_temp_path(&t.save_dir, &t.file_name);
+        let reservation = ReservedTempPath::try_new(
+            &self.reserved_temp_paths,
+            download_temp_path(&t.save_dir, new_name),
+        )
+        .ok_or("target-exists")?;
         let safe_source = is_safe_file_name(&t.file_name);
         let [audio, audio_partial] = self.registered_audio_moves(t, &dir, new_name).await?;
         let paths: [Option<(&Path, &Path)>; 4] = [
             Some((&old_path, &new_path)),
-            old_temp.as_deref().zip(new_temp.as_deref()),
+            Some((&old_temp, &reservation.path)),
             audio
                 .as_ref()
                 .map(|(old, new)| (old.as_path(), new.as_path())),
@@ -18814,20 +18817,23 @@ impl DownloadManager {
                 .as_ref()
                 .map(|(old, new)| (old.as_path(), new.as_path())),
         ];
-        let mut present = [false; 4];
-        let mut moved = [false; 4];
+        let mut planned: [Option<rename::Source>; 4] = std::array::from_fn(|_| None);
+        let mut moved = std::array::from_fn(|_| None);
         // Validate every destination before moving any source.
         for (index, pair) in paths.iter().enumerate() {
             if let Some((old, new)) = pair
                 && old != new
             {
-                present[index] = safe_source
+                // A finished task no longer owns the old partial, but another
+                // worker's destination partial must still block the rename.
+                let present = safe_source
+                    && (index != 1 || t.status != 3)
                     && tokio::fs::try_exists(old)
                         .await
                         .map_err(|error| format!("rename: {error}"))?;
                 // Primary names must also be unoccupied for a DB-only rename.
                 if index >= 2 {
-                    if !present[index] {
+                    if !present {
                         continue;
                     }
                     let excluded = std::slice::from_ref(task_id);
@@ -18843,20 +18849,32 @@ impl DownloadManager {
                         return Err("target-exists".into());
                     }
                 }
-                Self::check_rename_destination(old, new, present[index]).await?;
+                let alias = Self::check_rename_destination(old, new, present).await?;
+                if present {
+                    planned[index] = Some(
+                        rename::Source::open(old, alias)
+                            .await
+                            .map_err(|e| format!("rename: {e}"))?,
+                    );
+                }
             }
         }
         for (index, pair) in paths.iter().enumerate() {
-            if present[index]
+            if let Some(source) = planned[index].take()
                 && let Some((old, new)) = pair
             {
-                if let Err(error) = tokio::fs::rename(old, new).await {
-                    return Err(rollback_rename(&paths, &moved, format!("rename: {error}")).await);
+                if let Err(error) = source.publish(old, new).await {
+                    let message = if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        "target-exists".to_owned()
+                    } else {
+                        format!("rename: {error}")
+                    };
+                    return Err(rollback_rename(&paths, &moved, message).await);
                 }
-                moved[index] = true;
+                moved[index] = Some(source);
             }
         }
-        let renamed: [_; 4] = std::array::from_fn(|i| if moved[i] { paths[i] } else { None });
+        let renamed: [_; 4] = std::array::from_fn(|i| moved[i].as_ref().and(paths[i]));
         if let Err(error) = self
             .db
             .rename_task_outputs(task_id, new_name, &renamed)
@@ -22114,10 +22132,10 @@ mod tests {
         ))
     }
 
-    struct FiletrackTestDir(PathBuf);
+    pub(super) struct FiletrackTestDir(pub(super) PathBuf);
 
     impl FiletrackTestDir {
-        fn new(tag: &str) -> Self {
+        pub(super) fn new(tag: &str) -> Self {
             let dir = unique_filetrack_test_dir(tag);
             std::fs::create_dir(&dir).expect("create test directory");
             Self(dir)
@@ -27740,7 +27758,23 @@ mod tests {
         )
         .expect("construct manager");
 
-        // 完成任务：最终文件迁移。
+        let partial = dir.join(format!("new.bin{}", downloader::TEMP_EXT));
+        let reservation =
+            super::ReservedTempPath::try_new(&mgr.reserved_temp_paths, partial.clone())
+                .expect("reserve destination");
+        assert_eq!(
+            mgr.rename_task("r-done", "new.bin").await.unwrap_err(),
+            "target-exists"
+        );
+        drop(reservation);
+        std::fs::write(&partial, b"another download").unwrap();
+        assert_eq!(
+            mgr.rename_task("r-done", "new.bin").await.unwrap_err(),
+            "target-exists"
+        );
+        assert_eq!(std::fs::read(&partial).unwrap(), b"another download");
+        assert_eq!(std::fs::read(dir.join("old.bin")).unwrap(), b"data");
+        std::fs::remove_file(partial).unwrap();
         mgr.rename_task("r-done", "new.bin").await.expect("rename");
         assert!(!dir.join("old.bin").exists(), "old final must be gone");
         assert!(dir.join("new.bin").exists(), "new final must exist");

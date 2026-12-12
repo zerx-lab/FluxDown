@@ -301,7 +301,7 @@ impl DownloadManager {
         }
         let mut candidates = Vec::new();
         if !old.file_name.is_empty() && (require_primary || !super::is_bt_url(&old.url)) {
-            candidates.push((old_path.clone(), new_path.clone()));
+            candidates.push((old_path, new_path.clone(), require_primary));
         }
         #[cfg(feature = "bt")]
         if super::is_bt_url(&old.url) {
@@ -311,27 +311,37 @@ impl DownloadManager {
                 .map_err(|e| format!("move: {e:#}"))?
             {
                 if !require_primary || name != old.file_name {
-                    candidates.push((old_dir.join(&name), new_dir.join(name)));
+                    candidates.push((old_dir.join(&name), new_dir.join(name), false));
                 }
             }
         }
-        if !super::is_bt_url(&old.url) {
-            // A completed task no longer owns an inferred video partial.
-            if !require_primary && !old.file_name.is_empty() {
-                candidates.push((
-                    super::download_temp_path(&old.save_dir, &old.file_name),
-                    super::download_temp_path(&new.save_dir, &new.file_name),
-                ));
+        // A completed task no longer owns an inferred video partial.
+        if !super::is_bt_url(&old.url) && !require_primary && !old.file_name.is_empty() {
+            candidates.push((
+                super::download_temp_path(&old.save_dir, &old.file_name),
+                super::download_temp_path(&new.save_dir, &new.file_name),
+                false,
+            ));
+        }
+        // Registrations are relative to save_dir. Skipping a missing source would
+        // transfer ownership to an unrelated file in the destination directory.
+        let mut register = |(source, target)| {
+            if let Some((_, _, required)) =
+                candidates.iter_mut().find(|(path, _, _)| *path == source)
+            {
+                *required = true;
+            } else {
+                candidates.push((source, target, true));
             }
+        };
+        if !super::is_bt_url(&old.url) {
             for pair in self
                 .registered_audio_moves(old, &new_dir, &new.file_name)
                 .await?
                 .into_iter()
                 .flatten()
             {
-                if !candidates.iter().any(|(source, _)| source == &pair.0) {
-                    candidates.push(pair);
-                }
+                register(pair);
             }
         }
         for name in self
@@ -343,10 +353,7 @@ impl DownloadManager {
             if !is_safe_file_name(&name) {
                 return Err("invalid-artifact-name".into());
             }
-            let pair = (old_dir.join(&name), new_dir.join(&name));
-            if !candidates.iter().any(|(source, _)| source == &pair.0) {
-                candidates.push(pair);
-            }
+            register((old_dir.join(&name), new_dir.join(&name)));
         }
         let mut pairs = Vec::new();
         let resolved_target = resolve_directory(&new_dir).await?;
@@ -360,7 +367,7 @@ impl DownloadManager {
         {
             return Err("target-exists".into());
         }
-        for (source, target) in candidates {
+        for (source, target, required) in candidates {
             if source == target {
                 continue;
             }
@@ -407,8 +414,20 @@ impl DownloadManager {
                     pairs.push((source, target));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if require_primary && source == old_path {
+                    if required {
                         return Err("missing-source-file".into());
+                    }
+                    // A paused task can own the video partial even before its first byte.
+                    if !super::is_bt_url(&old.url) && target != new_path {
+                        let owned = self
+                            .db
+                            .load_cleanup_task(&old.task_id)
+                            .await
+                            .map_err(|e| format!("db: {e:#}"))?
+                            .ok_or("not-found")?;
+                        if super::owns_main_partial(&owned, None) {
+                            return Err("missing-source-file".into());
+                        }
                     }
                 }
                 Err(e) => return Err(format!("move: {e}")),

@@ -13,9 +13,9 @@ use std::process::{Command, ExitStatus, Stdio};
 use fluxdown_protocol::browser_extension::BrowserKind;
 use fluxdown_protocol::shell_open::{
     EXIT_NOT_FOUND, EXIT_OK, EXIT_OK_STORE_ONLY, EXIT_UNSUPPORTED, INSTALL_BROWSER_EXTENSION_ARG,
-    OPEN_DIR_ARG, OPEN_TASK_ARG, REVEAL_TASK_ARG,
+    OPEN_DIR_ARG,
 };
-use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, TaskDto, method};
+use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData};
 
 use crate::agent_client::AgentClient;
 
@@ -29,18 +29,7 @@ pub(crate) async fn task(
     task_id: String,
     reveal: bool,
 ) -> Result<(), RpcErrorData> {
-    let task: TaskDto = client
-        .call(
-            method::DAEMON_TASK_GET,
-            Some(serde_json::json!({ "taskId": task_id })),
-        )
-        .await?;
-    let flag = if reveal {
-        REVEAL_TASK_ARG
-    } else {
-        OPEN_TASK_ARG
-    };
-    run([flag.to_owned(), task.save_dir, task.file_name]).await
+    run(crate::downloads_port::shell_task_args(client, task_id, reveal).await?).await
 }
 
 /// 用系统默认的目录处理程序打开已存在的目录。

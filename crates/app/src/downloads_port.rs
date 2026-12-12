@@ -254,18 +254,42 @@ impl DownloadsPort for AgentDownloadsPort {
     }
 }
 
+async fn persisted_task(
+    client: &AgentClient,
+    task_id: String,
+) -> Result<fluxdown_protocol::TaskDto, fluxdown_protocol::RpcErrorData> {
+    client
+        .call(
+            method::DAEMON_TASK_GET,
+            Some(json!({ "taskId": task_id, "persisted": true })),
+        )
+        .await
+}
+
+#[cfg(any(windows, test))]
+pub(crate) async fn shell_task_args(
+    client: &AgentClient,
+    task_id: String,
+    reveal: bool,
+) -> Result<[String; 3], fluxdown_protocol::RpcErrorData> {
+    use fluxdown_protocol::shell_open::{OPEN_TASK_ARG, REVEAL_TASK_ARG};
+
+    let task = persisted_task(client, task_id).await?;
+    let flag = if reveal {
+        REVEAL_TASK_ARG
+    } else {
+        OPEN_TASK_ARG
+    };
+    Ok([flag.to_owned(), task.save_dir, task.file_name])
+}
+
 impl AgentDownloadsPort {
     fn execute_rpc(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
         let client = self.client.clone();
         Box::pin(async move {
             let (method, params) = match command {
                 DownloadsCommand::ReadPersistedTask { task_id } => {
-                    let task = client
-                        .call(
-                            method::DAEMON_TASK_GET,
-                            Some(json!({ "taskId": task_id, "persisted": true })),
-                        )
-                        .await?;
+                    let task = persisted_task(&client, task_id).await?;
                     return Ok(DownloadsResult::PersistedTask(Box::new(task)));
                 }
                 DownloadsCommand::TaskEditInfo { task_id } => {

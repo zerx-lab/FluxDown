@@ -226,6 +226,40 @@ fn test_client(
 }
 
 #[test]
+fn windows_open_and_reveal_use_committed_paths_before_projection_catches_up() {
+    use fluxdown_protocol::shell_open::{OPEN_TASK_ARG, REVEAL_TASK_ARG};
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    runtime.block_on(async {
+        let (client, mut commands) = test_client(&runtime);
+        for (reveal, flag) in [(false, OPEN_TASK_ARG), (true, REVEAL_TASK_ARG)] {
+            let lookup = crate::downloads_port::shell_task_args(&client, "t".into(), reveal);
+            let respond = async {
+                let command = commands.recv().await.unwrap();
+                assert_eq!(command.method, method::DAEMON_TASK_GET);
+                let params = command.params.unwrap();
+                assert_eq!(params["taskId"], "t");
+                let (dir, name) = if params["persisted"] == true {
+                    (r"C:\moved", "new.mp4")
+                } else {
+                    (r"C:\old", "old.mp4")
+                };
+                command
+                    .ack
+                    .send(Ok(json!({
+                        "taskId": "t", "url": "https://example.test/movie",
+                        "fileName": name, "saveDir": dir, "status": 3,
+                        "downloadedBytes": 1, "totalBytes": 1, "createdAt": "1"
+                    })))
+                    .unwrap();
+            };
+            let (args, ()) = tokio::join!(lookup, respond);
+            assert_eq!(args.unwrap(), [flag, r"C:\moved", "new.mp4"]);
+        }
+    });
+}
+
+#[test]
 fn edit_rpc_distinguishes_pre_dispatch_rejection_from_lost_reply() {
     use fluxdown_protocol::{
         ApplicationErrorCode, EditTaskParams, RequestId, RpcErrorData, RpcErrorObject, RpcResponse,
