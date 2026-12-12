@@ -905,12 +905,15 @@ pub(crate) fn build_offline_items(
 mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
 
-    use fluxdown_protocol::PendingCaptureDto;
+    use fluxdown_protocol::{
+        CategoryRouteDto, CreateTaskItem, CreateTaskRequest, PendingCaptureDto,
+    };
 
     use super::{
         DraftOptions, OfflineDraft, ProxyChoice, ThreadChoice, UrlEntry, append_entries,
-        build_offline_items, build_requests, capture_entry, captured_referrer, checksum_spec,
-        custom_segments, detect_ua_preset, manual_proxy_url, parse_entries, parse_input,
+        build_offline_items, build_requests, capture_entry, capture_task_request,
+        captured_referrer, checksum_spec, custom_segments, detect_ua_preset, manual_proxy_url,
+        parse_entries, parse_input, remove_resolved_capture_lines,
     };
 
     #[test]
@@ -1014,15 +1017,15 @@ mod tests {
     }
 
     #[test]
-    fn grouped_captures_use_current_category_rules_instead_of_stale_prefills() {
+    fn grouped_captures_use_current_category_rules_instead_of_stale_prefills()
+    -> serde_json::Result<()> {
         let current: CategoryRouteDto = serde_json::from_value(serde_json::json!({
             "rules": [
                 { "matchMode": "extension", "extensions": ["zip"], "saveDir": "/Archives" },
                 { "matchMode": "url", "urlPattern": "https://example.test/work/*", "saveDir": "/Work" },
                 { "matchMode": "extension", "extensions": ["mp4"], "saveDir": "/Videos" }
             ]
-        }))
-        .unwrap();
+        }))?;
         let common = CreateTaskRequest {
             save_dir: "/Work".to_owned(),
             cookies: "session=test".to_owned(),
@@ -1074,6 +1077,7 @@ mod tests {
             capture_task_request(&common, item, &explicit, "/Downloads", Some(&current), true);
         assert_eq!(request.save_dir, "/Explicit");
         assert!(disabled);
+        Ok(())
     }
 
     #[test]
