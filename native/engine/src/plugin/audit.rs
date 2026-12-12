@@ -3,7 +3,6 @@
 //! 写入走无界 mpsc + 插件 runtime 上的后台任务：每 2 s 或攒满 100 条落一批，累计写入
 //! 500 条做一次保留清理；没有事件时不触碰数据库（空闲静默）。
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -390,7 +389,7 @@ impl PluginBridge for AuditingBridge {
     async fn run_ffmpeg(
         &self,
         plugin_id: &str,
-        jail_root: PathBuf,
+        jail_root: crate::intercept::FileScope,
         spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
         let target = argv_target(&spec.args);
@@ -406,7 +405,7 @@ impl PluginBridge for AuditingBridge {
     async fn run_ffprobe(
         &self,
         plugin_id: &str,
-        jail_root: PathBuf,
+        jail_root: crate::intercept::FileScope,
         spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
         let target = argv_target(&spec.args);

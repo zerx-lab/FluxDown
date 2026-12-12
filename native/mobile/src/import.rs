@@ -604,6 +604,7 @@ mod tests {
             save_site_auth: false,
             unattended: false,
             offered_save_dir: None,
+            fresh_download: false,
         }
     }
 

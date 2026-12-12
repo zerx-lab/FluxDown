@@ -163,6 +163,10 @@ pub struct TaskInfo {
     /// 仅对 status=3 语义有效，默认 false。
     pub file_missing: bool,
     pub file_clear_state: FileClearState,
+    /// Whether the completed primary artifact is a directory, as observed by the engine.
+    pub is_directory: bool,
+    /// The completed task points to a verified existing file.
+    pub duplicate_download: bool,
     /// 任务结束时间，Unix seconds 时间戳（空 = 尚未完成）。
     /// 记录下载真正完成（status→3）的时刻，不含插件 hook 后处理耗时。
     pub completed_at: String,

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio_util::sync::CancellationToken;
 
 /// 在途作业登记表；每类作业各持一张。
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct TaskJobs {
     running: Arc<Mutex<HashMap<String, CancellationToken>>>,
 }
@@ -36,6 +36,15 @@ impl TaskJobs {
             .contains_key(task_id)
     }
 
+    pub(crate) fn running_ids(&self) -> Vec<String> {
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// 取消该任务的在途作业（没有则无操作）。
     pub(crate) fn cancel(&self, task_id: &str) {
         let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
@@ -54,6 +63,7 @@ impl TaskJobs {
 }
 
 /// 作业登记凭据：释放（完成或调用方丢弃 future）即取消并注销。
+#[derive(Debug)]
 pub(crate) struct TaskJobGuard {
     jobs: TaskJobs,
     task_id: String,

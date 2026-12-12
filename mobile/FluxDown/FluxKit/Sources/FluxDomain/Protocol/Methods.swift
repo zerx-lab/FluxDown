@@ -30,6 +30,7 @@ public enum HostMethod {
     /// 修改任务线程数（`SetTaskSegmentsParams`），已下进度保留；完成或不存在的任务返回 `not-found`。
     public static let daemonTaskSetSegments = "daemon.task.setSegments"
     public static let daemonTaskDelete = "daemon.task.delete"
+    public static let daemonTaskRestartFile = "daemon.task.restartFile"
     public static let daemonTaskPauseAll = "daemon.task.pauseAll"
     public static let daemonTaskResumeAll = "daemon.task.resumeAll"
     public static let daemonTaskRescan = "daemon.task.rescan"

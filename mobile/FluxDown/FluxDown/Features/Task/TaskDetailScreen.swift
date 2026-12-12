@@ -421,7 +421,7 @@ private struct TaskDetailHero: View {
     private var statusLine: some View {
         HStack(spacing: 8) {
             StatusBadge(
-                text: TaskDetailText.statusWord(visual, queuePosition: model.queuePosition),
+                text: TaskDetailText.statusWord(visual, queuePosition: model.queuePosition, duplicateDownload: task.duplicateDownload),
                 tone: visual.badgeTone,
                 systemImage: visual.systemImage
             )
@@ -495,7 +495,7 @@ private struct TaskDetailHero: View {
     }
 
     private var spokenValue: String {
-        var parts = [TaskDetailText.statusWord(visual, queuePosition: model.queuePosition)]
+        var parts = [TaskDetailText.statusWord(visual, queuePosition: model.queuePosition, duplicateDownload: task.duplicateDownload)]
         if let progress = model.progress { parts.append(Format.percent(progress)) }
         if visual == .downloading {
             parts.append("\(L("infoSpeed")) \(Format.speedOrZero(model.speedDown).description)")

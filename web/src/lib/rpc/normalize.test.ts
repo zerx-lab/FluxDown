@@ -33,6 +33,8 @@ const DEFAULTS = {
   checksum: '',
   ignoreTlsErrors: false,
   fileMissing: false,
+  isDirectory: false,
+  duplicateDownload: false,
   completedAt: '',
   fileHash: '',
   referrer: '',
@@ -71,6 +73,8 @@ describe('normalizeTask', () => {
         errorMessage: 'boom',
         queueId: 'later',
         ignoreTlsErrors: true,
+        status: 3,
+        duplicateDownload: true,
         seedRatioLimitMilli: -1,
         seedTimeLimitMinutes: 0,
         seedUploadLimitBps: 1024,
@@ -82,6 +86,7 @@ describe('normalizeTask', () => {
     expect(task.errorMessage).toBe('boom')
     expect(task.queueId).toBe('later')
     expect(task.ignoreTlsErrors).toBe(true)
+    expect(task.duplicateDownload).toBe(true)
     expect(task.seedRatioLimitMilli).toBe(-1)
     expect(task.seedTimeLimitMinutes).toBe(0)
     expect(task.seedPostRatioLimitMilli).toBe(-2)
@@ -105,6 +110,11 @@ describe('normalizeTask', () => {
     const set = normalizeTask(wire('t', { btDownloadLimitBps: 512_000, btSuperSeeding: true }))
     expect(set.btDownloadLimitBps).toBe(512_000)
     expect(set.btSuperSeeding).toBe(true)
+  })
+
+  test('directory evidence survives normalization; older hosts never infer it from BT or a suffix', () => {
+    expect(normalizeTask(wire('old', { url: 'magnet:?xt=x', fileName: 'Folder' })).isDirectory).toBe(false)
+    expect(normalizeTask(wire('dir', { isDirectory: true, fileName: 'Folder.zip' })).isDirectory).toBe(true)
   })
 
   test('幂等：已补齐的任务再归一化内容不变', () => {

@@ -4,7 +4,6 @@
 //! dyn 兼容论证同 `selection.rs`：`Engine` 以 `Arc<dyn>` 存字段跨任务共享。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -585,9 +584,8 @@ pub struct YtdlpAvailability {
 pub struct HostContext {
     /// manifest `permissions` 是否含 `"ffmpeg"`——决定是否注入 `flux.ffmpeg` 门面。
     pub ffmpeg_permitted: bool,
-    /// ffmpeg 允许读写的牢笼根（通常为任务 `save_dir`）。`None` = 无牢笼
-    /// （resolve / 无产物事件）→ `flux.ffmpeg.run` 一律被拒。
-    pub ffmpeg_root: Option<PathBuf>,
+    /// Host-supplied working directory or isolated remux workspace. `None` disallows tool execution.
+    pub ffmpeg_root: Option<crate::intercept::FileScope>,
     /// manifest `permissions` 是否含 `"ytdlp"`——决定是否注入 `flux.ytdlp` 门面。
     /// yt-dlp 的文件牢笼由 bridge 自持（每插件 scratch 目录），故此处只需授权门，
     /// 无需牢笼根：resolve 与全部 hook 上下文下授权即可用（区别于 ffmpeg）。
@@ -1022,7 +1020,7 @@ pub trait PluginBridge: Send + Sync {
     async fn run_ffmpeg(
         &self,
         _plugin_id: &str,
-        _jail_root: PathBuf,
+        _jail_root: crate::intercept::FileScope,
         _spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
         Err(PluginError::Runtime("此 bridge 不支持 ffmpeg".to_string()))
@@ -1034,7 +1032,7 @@ pub trait PluginBridge: Send + Sync {
     async fn run_ffprobe(
         &self,
         _plugin_id: &str,
-        _jail_root: PathBuf,
+        _jail_root: crate::intercept::FileScope,
         _spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
         Err(PluginError::Runtime("此 bridge 不支持 ffprobe".to_string()))

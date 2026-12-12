@@ -114,13 +114,20 @@ impl Drop for FileServer {
 async fn serve_file(mut stream: TcpStream) -> std::io::Result<()> {
     let (head, _) = read_request(&mut stream).await?;
     let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
-    let method = parts.next().unwrap_or_default().to_owned();
-    let path = parts.next().unwrap_or_default().to_owned();
-    if !path.starts_with("/fast") {
-        return stream
-            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await;
-    }
+    let method = parts.next().unwrap_or_default();
+    // Each task must complete with its own filename, not reuse a preceding payload.
+    let seed = match parts.next() {
+        Some("/fast1.bin") => 0,
+        Some("/fast2.bin") => 1,
+        Some("/fast3.bin") => 2,
+        _ => {
+            return stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    };
     let range = header(&head, "range").and_then(|value| {
         let spec = value.strip_prefix("bytes=")?.to_owned();
         let (start, end) = spec.split_once('-')?;
@@ -149,7 +156,9 @@ async fn serve_file(mut stream: TcpStream) -> std::io::Result<()> {
     if method.eq_ignore_ascii_case("HEAD") {
         return Ok(());
     }
-    let body: Vec<u8> = (start..=end).map(byte_at).collect();
+    let body: Vec<u8> = (start..=end)
+        .map(|offset| byte_at(offset).wrapping_add(seed))
+        .collect();
     stream.write_all(&body).await?;
     stream.shutdown().await
 }
@@ -343,6 +352,7 @@ fn create_request(url: String) -> CreateTaskRequestDto {
         save_site_auth: false,
         unattended: false,
         offered_save_dir: None,
+        fresh_download: false,
     }
 }
 

@@ -99,6 +99,8 @@ export interface TaskDto {
   saveDir: string;
   /** 0 待处理 / 1 下载中 / 2 已暂停 / 3 已完成 / 4 出错 / 5 准备中，见 {@link TASK_STATUS}。 */
   status: number;
+  /** 自动 SHA-256 去重复用了已有文件；缺省 false，任务仍为已完成。 */
+  duplicateDownload: boolean;
   downloadedBytes: number;
   totalBytes: number;
   errorMessage: string;
@@ -115,6 +117,8 @@ export interface TaskDto {
   ignoreTlsErrors: boolean;
   /** 已完成任务的目标文件是否已被删除/移动。 */
   fileMissing: boolean;
+  /** True only when the engine has confirmed a directory product; absent on older hosts = false. */
+  isDirectory: boolean;
   /** 下载完成时刻 Unix 秒（字符串，空 = 尚未完成）。 */
   completedAt: string;
   /** 落盘文件哈希，格式 `algo=hex`（小写；空 = 尚未计算）。只对 status=3 有意义。 */
@@ -286,6 +290,8 @@ export interface DaemonCreateTaskParams {
   /** 一次性 blob 引用（与 `request.torrentB64` 互斥）。 */
   torrentBlobId?: string | null;
   unattended?: boolean;
+  /** Explicit Re-download: fetch bytes instead of adopting an existing artifact. */
+  freshDownload?: boolean;
   /** 已知文件大小（字节，>0 才生效）。 */
   hintFileSize?: number | null;
   /** 参照文件名（浏览器捕获的原始名）：显式名缺扩展名时借它的扩展名补全。 */
@@ -340,12 +346,16 @@ export interface TaskVerifyResult {
 export interface DaemonTaskHashParams {
   taskId: string;
   algorithm: string;
+  /** 提供时主机重新读盘核对。裸十六进制；长度取决于所选算法。 */
+  expectedHex?: string;
 }
 
 /** `daemon.task.hash` 结果。 */
 export interface TaskHashResult {
   /** 记入任务的哈希，格式同 `TaskDto.fileHash`。 */
   fileHash: string;
+  /** 仅核对模式有值；false 表示已成功读盘但摘要不一致。 */
+  matches?: boolean;
 }
 
 /** `daemon.task.createMany` 单次调用的条目上限（`CREATE_TASKS_MAX_ITEMS`）；更大的导入须按块拆分。 */

@@ -6,6 +6,8 @@ import com.fluxdown.core.host.HostEvent
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.host.HostSession as HostPort
 import com.fluxdown.core.host.HostSignal
+import com.fluxdown.core.host.redownloadTask
+import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskStatus
 import com.fluxdown.core.protocol.AgentPreferences
 import com.fluxdown.core.protocol.HostSection
@@ -18,6 +20,7 @@ import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.nio.file.Files
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -134,6 +137,40 @@ class LocalHostSmokeTest {
             val downloaded = File(root, "downloads-a/smoke.bin")
             assertTrue("downloaded file exists: $downloaded", downloaded.isFile)
             assertEquals(payload.size.toLong(), downloaded.length())
+            assertArrayEquals(payload, downloaded.readBytes())
+
+            val digest = MessageDigest.getInstance("SHA-256").digest(payload).joinToString("") { "%02x".format(it) }
+            val duplicate = host.createTask(
+                CreateTaskRequest(url = url(), fileName = "duplicate.bin", checksum = "sha256=$digest"),
+            )
+            withTimeout(step) { host.signals.first { isCompleted(it, duplicate) } }
+            assertFalse(File(downloaded.parentFile, "duplicate.bin").exists())
+            // A stale snapshot may not include duplicateDownload. Only the
+            // daemon can decide whether it is safe to recreate the task.
+            val restarted = host.redownloadTask(
+                Task(
+                    taskId = duplicate, url = url(), originUrl = "", fileName = downloaded.name,
+                    saveDir = downloaded.parentFile!!.absolutePath, status = TaskStatus.Completed,
+                    downloadedBytes = downloaded.length(), totalBytes = downloaded.length(),
+                ),
+            )
+            assertEquals(duplicate, restarted)
+            withTimeout(step) { host.signals.first { isCompleted(it, restarted) } }
+            assertArrayEquals(payload, downloaded.readBytes())
+
+            // Leave another eligible copy so matching bytes alone are not
+            // enough to complete the replacement.
+            host.delete(taskId, deleteFiles = false)
+            val replacement = host.createTask(
+                CreateTaskRequest(
+                    url = url(),
+                    fileName = "fresh.bin",
+                    checksum = "sha256=$digest",
+                    freshDownload = true,
+                ),
+            )
+            withTimeout(step) { host.signals.first { isCompleted(it, replacement) } }
+            assertArrayEquals(payload, File(root, "downloads-a/fresh.bin").readBytes())
             assertArrayEquals(payload, downloaded.readBytes())
         } finally {
             host.close()

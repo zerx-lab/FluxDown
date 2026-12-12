@@ -3,6 +3,7 @@
 use crate::{
     auth,
     db::{Db, DbError},
+    file_exists::ExistsDecision,
     model::TaskInfo,
 };
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,9 @@ pub struct TaskProperties {
     pub scheduled_at: i64,
     /// Reference to this task's own protected request material (never projected).
     pub(crate) credential_ref: String,
+    /// An explicit Re-download must not adopt any local artifact, including after a restart.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) fresh_download: bool,
 }
 
 /// A validated partial update; omitted fields retain their existing values.
@@ -214,7 +218,15 @@ pub async fn snapshot(db: &Db, task_id: &str) -> Result<EditSnapshot, String> {
         .await
         .map_err(|e| format!("credentials: {e:#}"))?;
     let revision = revision(&task, &context).map_err(|e| format!("db: {e:#}"))?;
-    let capabilities = capabilities(&task);
+    let mut capabilities = capabilities(&task);
+    if task.status == 3
+        && db.get_exists_decision(task_id).await.map_or(true, |value| {
+            ExistsDecision::from_db(&value).has_unowned_path()
+        })
+    {
+        capabilities.storage = false;
+        capabilities.rename = false;
+    }
     let mut headers = context.2;
     for (name, value) in &mut headers {
         if secret_header(name) {
@@ -494,23 +506,53 @@ impl Db {
             .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
         let headers = serde_json::to_string(&edit.headers)
             .map_err(|_| DbError::InvalidConfig("task headers encoding failed".into()))?;
+        let name_changed = edit.original.file_name != edit.updated.file_name;
+        let dir_changed = edit.original.save_dir != edit.updated.save_dir;
+        let moved_partial = moved
+            .iter()
+            .filter_map(|(from, to)| Some((from.file_name()?.to_str()?, to.file_name()?.to_str()?)))
+            .find(|(from, to)| {
+                from.strip_suffix(crate::downloader::TEMP_EXT)
+                    == Some(edit.original.file_name.as_str())
+                    && to.strip_suffix(crate::downloader::TEMP_EXT)
+                        == Some(edit.updated.file_name.as_str())
+            });
         let mut tx = self.pool().begin().await?;
         // An unchanged field must not overwrite a name concurrently bound by the start prelude.
+        // Keep the collision decision on metadata-only edits and keep adopted outputs unowned.
         let result = sqlx::query("UPDATE tasks SET name_inferred = CASE WHEN $11 AND file_name <> $1 THEN 0 ELSE name_inferred END,
             category_route = CASE WHEN $12 AND save_dir <> $2 THEN '' ELSE category_route END,
             file_name = CASE WHEN $11 THEN $1 ELSE file_name END,
             save_dir = CASE WHEN $12 THEN $2 ELSE save_dir END,
             proxy_url = $3, segments = $4, edit_properties = $5,
-            cookies = $6, referrer = $7, extra_headers = $8, exists_decision = '', bt_download_limit_bps = $9
+            cookies = $6, referrer = $7, extra_headers = $8,
+            exists_decision = CASE WHEN NOT ($11 OR $12)
+                OR (status = 3 AND exists_decision IN ($13, $14)) THEN exists_decision ELSE '' END,
+            bt_download_limit_bps = $9
             WHERE id = $10")
             .bind(&edit.updated.file_name).bind(&edit.updated.save_dir).bind(&edit.updated.proxy_url)
             .bind(edit.updated.segments).bind(props).bind(&edit.cookies).bind(&edit.referrer).bind(headers)
             .bind(edit.updated.bt_download_limit_bps).bind(&edit.updated.task_id)
-            .bind(edit.original.file_name != edit.updated.file_name)
-            .bind(edit.original.save_dir != edit.updated.save_dir)
+            .bind(name_changed).bind(dir_changed)
+            .bind(ExistsDecision::Skip.as_db()).bind(ExistsDecision::Reuse.as_db())
             .execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             return Err(sqlx::Error::RowNotFound.into());
+        }
+        if name_changed || dir_changed {
+            if let Some((old_partial, new_partial)) = moved_partial {
+                sqlx::query("UPDATE tasks SET http_partial_name = $1 WHERE id = $2 AND http_partial_name = $3")
+                    .bind(new_partial)
+                    .bind(&edit.updated.task_id)
+                    .bind(old_partial)
+                    .execute(&mut *tx)
+                    .await?;
+            } else {
+                sqlx::query("UPDATE tasks SET http_partial_name = '' WHERE id = $1")
+                    .bind(&edit.updated.task_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         for (old, new) in moved {
             Self::rename_registered_artifact(&mut tx, &edit.updated.task_id, old, new).await?;

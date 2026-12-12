@@ -13,6 +13,10 @@ import com.fluxdown.core.model.SelectionRequest
 import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskGroup
 import com.fluxdown.core.model.TaskRuntime
+import com.fluxdown.core.protocol.HostMethod
+import com.fluxdown.core.protocol.boolOrNull
+import com.fluxdown.core.protocol.callJson
+import com.fluxdown.core.protocol.jsonObject
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -70,6 +74,24 @@ interface HostSession {
     suspend fun call(method: String, paramsJson: String? = null): String
 }
 
+/** 共享或缺失的文件由主机原地重启；仅当主机确认可重建时才新建任务。 */
+suspend fun HostSession.redownloadTask(task: Task): String {
+    val recreate = callJson(
+        HostMethod.daemonTaskRestartFile,
+        jsonObject("taskId" to task.taskId, "recreateIfPresent" to true),
+    ).boolOrNull ?: throw HostException(HostErrorCode.Internal, message = "daemon.task.restartFile: expected boolean")
+    if (!recreate) return task.taskId
+    return createTask(
+        CreateTaskRequest(
+            url = task.url,
+            fileName = task.fileName,
+            saveDir = task.saveDir,
+            queueId = task.queueId,
+            freshDownload = true,
+        ),
+    )
+}
+
 /** `CreateTaskRequest` 的移动端子集（N1 / N2）；空串 = 由引擎推断 / 跟随全局。 */
 data class CreateTaskRequest(
     val url: String,
@@ -93,6 +115,7 @@ data class CreateTaskRequest(
     val offeredSaveDir: String? = null,
     /** 免打扰外部捕获：跳过 BT 文件 / 画质 / 变体二次选择（同 `daemon.task.create.unattended`）。 */
     val unattended: Boolean = false,
+    val freshDownload: Boolean = false,
 )
 
 /** 主机推送给 UI 仓库的信号（对应 UniFFI `HostSignal`）。 */

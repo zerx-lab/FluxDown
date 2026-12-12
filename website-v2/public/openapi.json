@@ -3567,6 +3567,127 @@
         ]
       }
     },
+    "/api/v1/tasks/{id}/verify": {
+      "post": {
+        "tags": [
+          "management"
+        ],
+        "summary": "核对下载完成后的文件哈希",
+        "description": "重新读取已完成任务的单个磁盘文件，仅保存实际摘要，不更改任务的下载校验和。\n不支持包含多个落盘文件的任务。这不是 BitTorrent 分片校验。\n\n`algorithm` 支持 `md5`、`sha1`、`sha256` 和 `sha512`。\n`expectedHex` 是对应长度的裸十六进制摘要，不区分大小写，忽略前后空白。",
+        "operationId": "api_verify_task_hash",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "任务 ID（UUID）",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyTaskHashRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "已完成核对，matches 表示是否匹配",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerifyTaskHashResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "载荷或摘要非法，或任务没有可核对的已完成单个文件",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultMessage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "token 无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultMessage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "服务端未配置 token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultMessage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "任务不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultMessage"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "正在计算哈希，或核对期间任务或文件发生变化",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultMessage"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "核对失败，或后端未提供核对结果",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultMessage"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "下载服务暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultMessage"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "tokenHeader": []
+          }
+        ]
+      }
+    },
     "/download": {
       "post": {
         "tags": [
@@ -7022,6 +7143,10 @@
             "type": "integer",
             "format": "int64"
           },
+          "duplicateDownload": {
+            "type": "boolean",
+            "description": "Completed by associating this record with a verified existing file."
+          },
           "errorMessage": {
             "type": "string"
           },
@@ -7043,6 +7168,10 @@
           "ignoreTlsErrors": {
             "type": "boolean",
             "description": "是否显式忽略 HTTPS 证书错误。默认 false（严格验证）。"
+          },
+          "isDirectory": {
+            "type": "boolean",
+            "description": "The completed primary artifact is a directory; never inferred from its name."
           },
           "originUrl": {
             "type": "string",
@@ -7204,6 +7333,38 @@
             "type": "integer",
             "format": "int64",
             "description": "`ProxyMode::Auto` 下经候选代理路径（系统代理或手动代理）。"
+          }
+        }
+      },
+      "VerifyTaskHashRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/tasks/{id}/verify` 及 MCP `download_verify` 的摘要参数。",
+        "required": [
+          "algorithm",
+          "expectedHex"
+        ],
+        "properties": {
+          "algorithm": {
+            "type": "string"
+          },
+          "expectedHex": {
+            "type": "string"
+          }
+        }
+      },
+      "VerifyTaskHashResponse": {
+        "type": "object",
+        "description": "下载产物的实际摘要及与期望值比较的结果。",
+        "required": [
+          "fileHash",
+          "matches"
+        ],
+        "properties": {
+          "fileHash": {
+            "type": "string"
+          },
+          "matches": {
+            "type": "boolean"
           }
         }
       }

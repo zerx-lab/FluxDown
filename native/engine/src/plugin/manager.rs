@@ -6,15 +6,20 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use std::{fs, io};
 
 use serde::Deserialize;
 use tokio::sync::RwLock;
 
 use crate::db::Db;
+#[cfg(feature = "bt")]
+use crate::download_manager::content_reuse::overlaps_protected_paths;
+use crate::download_manager::content_reuse::paths_overlap;
 use crate::events::{EngineEvent, EventSink};
+use crate::file_hash::{FileIdentity, file_identity};
 use crate::logger::log_info;
 use crate::rss::parser::{ParsedFeed, ParsedItem};
 use crate::subscription::{
@@ -406,6 +411,282 @@ struct FailedPlugin {
     error: PluginError,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct CompletionHookOutputs(Arc<CompletionHookState>);
+
+#[derive(Default)]
+struct CompletionHookState {
+    paths: Mutex<Vec<Arc<Path>>>,
+    tools: Mutex<Vec<Arc<ToolWriteScope>>>,
+    finished: tokio::sync::Notify,
+}
+
+// Register before releasing the publication gate. Until the first actual
+// conflict check, an uninspected scope prevents opportunistic reuse without
+// walking the user's download tree.
+struct ToolWriteScope {
+    work: PathBuf,
+    area: tokio::sync::OnceCell<ToolWriteArea>,
+}
+
+impl ToolWriteScope {
+    async fn inspect(&self) -> io::Result<&ToolWriteArea> {
+        self.area
+            .get_or_try_init(|| async {
+                let work = self.work.clone();
+                tokio::task::spawn_blocking(move || ToolWriteArea::observe(work)).await?
+            })
+            .await
+    }
+}
+
+/// Relative tool arguments and implicit outputs stay under the working
+/// directory. Also account for existing aliases that can write outside it.
+pub(super) struct ToolWriteArea {
+    pub(super) roots: Vec<PathBuf>,
+    aliases: HashSet<FileIdentity>,
+}
+
+impl ToolWriteArea {
+    pub(super) fn observe(work: PathBuf) -> io::Result<Self> {
+        let mut area = Self {
+            roots: vec![work.clone()],
+            aliases: HashSet::new(),
+        };
+        let mut directories = vec![work];
+        let mut visited = HashSet::new();
+        while let Some(dir) = directories.pop() {
+            if !visited.insert(dir.clone()) {
+                continue;
+            }
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let metadata = entry.metadata()?;
+                #[cfg(windows)]
+                let is_alias = {
+                    use std::os::windows::fs::MetadataExt as _;
+                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                };
+                #[cfg(not(windows))]
+                let is_alias = metadata.is_symlink();
+                // Track a file symlink's target path as well as its current
+                // identity: a later publication could replace the target.
+                // Unresolved aliases cannot be classified safely.
+                let (path, metadata) = if is_alias {
+                    let resolved = fs::canonicalize(path)?;
+                    if !resolved.starts_with(&area.roots[0]) && !area.roots.contains(&resolved) {
+                        area.roots.push(resolved.clone());
+                    }
+                    let metadata = fs::metadata(&resolved)?;
+                    (resolved, metadata)
+                } else {
+                    (path, metadata)
+                };
+                if metadata.is_dir() {
+                    directories.push(path);
+                } else if let Some(identity) = file_identity(&path, &metadata, !is_alias)? {
+                    area.aliases.insert(identity);
+                }
+            }
+        }
+        Ok(area)
+    }
+
+    pub(super) async fn contains(&self, path: &Path) -> io::Result<bool> {
+        for root in &self.roots {
+            if paths_overlap(root, path).await {
+                return Ok(true);
+            }
+        }
+        if self.aliases.is_empty() {
+            return Ok(false);
+        }
+        let path = path.to_owned();
+        let identity = tokio::task::spawn_blocking(move || {
+            let metadata = fs::metadata(&path)?;
+            file_identity(&path, &metadata, false)
+        })
+        .await?;
+        match identity {
+            Ok(identity) => Ok(identity.is_some_and(|identity| self.aliases.contains(&identity))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl CompletionHookOutputs {
+    pub(crate) fn protect(&self, path: PathBuf) -> CompletionHookOutput {
+        let path = Arc::<Path>::from(path);
+        self.0
+            .paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(path.clone());
+        CompletionHookOutput {
+            path,
+            state: self.0.clone(),
+        }
+    }
+
+    pub(super) fn protect_tool(&self, work: PathBuf) -> ToolWriteLease {
+        let scope = Arc::new(ToolWriteScope {
+            work,
+            area: tokio::sync::OnceCell::new(),
+        });
+        self.0
+            .tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(scope.clone());
+        ToolWriteLease {
+            scope,
+            state: self.0.clone(),
+        }
+    }
+
+    // BT publication must distinguish actual conflicts from unrelated tools.
+    // A tool can start during inspection, so recheck while holding the same
+    // gate the bridge takes to register its lease.
+    #[cfg(feature = "bt")]
+    pub(crate) async fn lock_for_move<'a>(
+        &self,
+        db: &'a Db,
+    ) -> io::Result<tokio::sync::MutexGuard<'a, ()>> {
+        loop {
+            let publication = db.lock_reuse_publication().await;
+            let finished = self.0.finished.notified();
+            let pending = self
+                .0
+                .tools
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .find(|scope| scope.area.get().is_none())
+                .cloned();
+            let Some(scope) = pending else {
+                return Ok(publication);
+            };
+            drop(publication);
+            if let Err(error) = scope.inspect().await {
+                // If the tree is inaccessible, wait for the writer to retire
+                // rather than guessing at aliases or failing an unrelated BT job.
+                tracing::debug!(%error, "waiting for uninspectable plugin tool to finish");
+                finished.await;
+            }
+        }
+    }
+
+    fn live_tools(&self) -> Vec<Arc<ToolWriteScope>> {
+        self.0
+            .tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn live_paths(&self) -> Vec<Arc<Path>> {
+        self.0
+            .paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) async fn contains(&self, path: &Path) -> bool {
+        for root in self.live_paths() {
+            if paths_overlap(&root, path).await {
+                return true;
+            }
+        }
+        for scope in self.live_tools() {
+            let Some(area) = scope.area.get() else {
+                return true;
+            };
+            if area.contains(path).await.unwrap_or(true) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(feature = "bt")]
+    pub(crate) async fn overlaps(&self, path: &Path) -> bool {
+        if overlaps_protected_paths(self.live_paths(), path).await {
+            return true;
+        }
+        for scope in self.live_tools() {
+            let Some(area) = scope.area.get() else {
+                return true;
+            };
+            if area.contains(path).await.unwrap_or(true) {
+                return true;
+            }
+            for root in &area.roots {
+                if paths_overlap(path, root).await {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) async fn wait_for(&self, path: &Path) {
+        loop {
+            let finished = self.0.finished.notified();
+            if !self.contains(path).await {
+                return;
+            }
+            finished.await;
+        }
+    }
+}
+
+pub(crate) struct CompletionHookOutput {
+    path: Arc<Path>,
+    state: Arc<CompletionHookState>,
+}
+
+impl Drop for CompletionHookOutput {
+    fn drop(&mut self) {
+        self.state
+            .paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|path| !Arc::ptr_eq(path, &self.path));
+        self.state.finished.notify_waiters();
+    }
+}
+
+pub(super) struct ToolWriteLease {
+    scope: Arc<ToolWriteScope>,
+    state: Arc<CompletionHookState>,
+}
+
+impl ToolWriteLease {
+    pub(super) async fn inspect(&self) -> io::Result<&ToolWriteArea> {
+        self.scope.inspect().await
+    }
+}
+
+impl Drop for ToolWriteLease {
+    fn drop(&mut self) {
+        self.state
+            .tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|scope| !Arc::ptr_eq(scope, &self.scope));
+        self.state.finished.notify_waiters();
+    }
+}
+
 /// 插件管理器。
 pub struct PluginManager {
     runtime: Arc<dyn ScriptRuntime>,
@@ -474,6 +755,27 @@ fn with_tried_routes(error: PluginError, failed: &[crate::auto_proxy::RoutePath]
         }
         other => other,
     }
+}
+
+fn notification_hook_matches(plugin: &LoadedPlugin, event: &str, url: &str) -> bool {
+    plugin.manifest.hooks.as_ref().is_some_and(|hooks| {
+        hooks.events.iter().any(|name| name == event)
+            && hooks.match_decl.as_ref().is_none_or(|decl| {
+                decl.urls
+                    .iter()
+                    .any(|pattern| super::manifest::url_glob_match(pattern, url))
+            })
+    })
+}
+
+fn completion_writer(plugin: &LoadedPlugin) -> bool {
+    plugin.enabled
+        && plugin.manifest.has_permission(PERMISSION_FFMPEG)
+        && plugin
+            .manifest
+            .hooks
+            .as_ref()
+            .is_some_and(|hooks| hooks.events.iter().any(|event| event == "onDone"))
 }
 
 impl PluginManager {
@@ -1582,7 +1884,34 @@ impl PluginManager {
     /// 通知平面：遍历声明该事件且 match 命中的启用插件，逐个在插件 runtime 上 spawn
     /// invoke_hook。**全部 fire-and-forget，本函数立即返回**。
     pub async fn notify(self: &Arc<Self>, event: PluginEvent) {
-        self.dispatch_notification(event, None).await;
+        let snapshot = self.plugins.read().await.clone();
+        self.dispatch_notification(event, &snapshot, None);
+    }
+
+    /// The manager must discard the staged hash before spawning writers. Use
+    /// the same snapshot to make that decision and dispatch the notification.
+    pub(crate) async fn completion_notification(
+        self: &Arc<Self>,
+        event: PluginEvent,
+    ) -> (bool, impl FnOnce() + use<>) {
+        let snapshot = self.plugins.read().await.clone();
+        let writes = snapshot.iter().any(|plugin| {
+            completion_writer(plugin) && notification_hook_matches(plugin, "onDone", event.url())
+        });
+        let manager = self.clone();
+        (writes, move || {
+            manager.dispatch_notification(event, &snapshot, None)
+        })
+    }
+
+    pub(crate) async fn has_completion_writers(&self) -> bool {
+        self.plugins.read().await.iter().any(completion_writer)
+    }
+
+    pub(crate) async fn completion_writer_matches(&self, url: &str) -> bool {
+        self.plugins.read().await.iter().any(|plugin| {
+            completion_writer(plugin) && notification_hook_matches(plugin, "onDone", url)
+        })
     }
 
     pub(crate) async fn track_failure_notification(
@@ -1590,20 +1919,37 @@ impl PluginManager {
         event: PluginEvent,
     ) -> Vec<tokio::task::JoinHandle<()>> {
         let mut pending = Vec::new();
-        self.dispatch_notification(event, Some(&mut pending)).await;
+        let snapshot = self.plugins.read().await.clone();
+        self.dispatch_notification(event, &snapshot, Some(&mut pending));
         pending
     }
 
-    async fn dispatch_notification(
+    fn dispatch_notification(
         self: &Arc<Self>,
         event: PluginEvent,
+        snapshot: &[LoadedPlugin],
         mut pending: Option<&mut Vec<tokio::task::JoinHandle<()>>>,
     ) {
-        let snapshot = self.plugins.read().await.clone();
         let ev_name = event.declared_name();
-        let url = event.url().to_string();
-        for idx in 0..snapshot.len() {
-            let p = &snapshot[idx];
+        let url = event.url();
+        let ffmpeg_root = match &event {
+            PluginEvent::Done { file_path, .. } => {
+                Path::new(file_path).parent().map(Path::to_path_buf)
+            }
+            _ => None,
+        };
+        // The whole hook can run multiple external tools writing in its jail.
+        // Register one lease before spawning any writers and hold it until the
+        // last writer returns, including while it waits for a runtime slot.
+        let completion_output = ffmpeg_root
+            .as_ref()
+            .filter(|_| {
+                snapshot
+                    .iter()
+                    .any(|p| completion_writer(p) && notification_hook_matches(p, ev_name, url))
+            })
+            .map(|root| Arc::new(self.db.completion_hook_outputs.protect(root.clone())));
+        for p in snapshot {
             if !p.enabled {
                 continue;
             }
@@ -1618,21 +1964,7 @@ impl PluginManager {
                     pending.push(work);
                 }
             }
-            let Some(hooks) = &p.manifest.hooks else {
-                continue;
-            };
-            if !hooks.events.iter().any(|e| e == ev_name) {
-                continue;
-            }
-            // match.urls（缺省 = 全匹配）。
-            let matches = match &hooks.match_decl {
-                Some(m) => m
-                    .urls
-                    .iter()
-                    .any(|pat| super::manifest::url_glob_match(pat, &url)),
-                None => true,
-            };
-            if !matches {
+            if !notification_hook_matches(p, ev_name, url) {
                 continue;
             }
 
@@ -1648,15 +1980,13 @@ impl PluginManager {
             let ffmpeg_permitted = p.manifest.has_permission(PERMISSION_FFMPEG);
             let ytdlp_permitted = p.manifest.has_permission(PERMISSION_YTDLP);
             let auth_permitted = p.manifest.has_permission(PERMISSION_AUTH);
-            let ffmpeg_root = match &event {
-                PluginEvent::Done { file_path, .. } => {
-                    Path::new(file_path).parent().map(Path::to_path_buf)
-                }
-                _ => None,
-            };
+            let completion_output = completion_output
+                .as_ref()
+                .filter(|_| ffmpeg_permitted)
+                .cloned();
             let host = HostContext {
                 ffmpeg_permitted,
-                ffmpeg_root,
+                ffmpeg_root: ffmpeg_root.clone().map(Into::into),
                 ytdlp_permitted,
                 auth_permitted,
                 private_network_allowed: p.dev,
@@ -1714,6 +2044,7 @@ impl PluginManager {
                         .invoke_hook(&script, event, settings_json, bridge, budget, host)
                         .await;
                 }
+                drop(completion_output);
                 if let Some(tid) = &activity_task_id {
                     sink.emit(EngineEvent::PluginHookActivity {
                         task_id: tid.clone(),

@@ -270,7 +270,7 @@ pub struct FinalizeCtx<'a> {
     pub audio_path: Option<String>,
 }
 
-/// `remux` 阶段上下文：媒体字节全部落盘后、引擎合并 / 转封装之前。路径均相对 `save_dir`。
+/// `remux` 阶段上下文：媒体落盘后调用，路径均相对工作区 `save_dir`。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemuxCtx<'a> {
@@ -337,7 +337,7 @@ pub struct FinalizeResult {
 #[serde(rename_all = "camelCase", default)]
 pub struct RemuxResult {
     pub fail: Option<String>,
-    /// 插件自产成品（相对 `save_dir`）。
+    /// 插件自产成品（相对工作区 `save_dir`，接受 `scratch_dir` 内或工作区根目录的文件）。
     pub output: Option<String>,
     /// 仅配合 `output`：最终文件名。
     pub file_name: Option<String>,

@@ -170,6 +170,19 @@ pub fn sync_egress(p: &DownloadParams) {
     }
 }
 
+/// Host-selected filesystem scope for a file-based interceptor.
+#[derive(Clone, Debug)]
+pub enum FileScope {
+    Directory(std::path::PathBuf),
+    Remux(Arc<crate::media_output::RemuxWorkspace>),
+}
+
+impl From<std::path::PathBuf> for FileScope {
+    fn from(path: std::path::PathBuf) -> Self {
+        Self::Directory(path)
+    }
+}
+
 /// 引擎调用插件拦截器的唯一入口。
 #[async_trait::async_trait]
 pub trait TaskInterceptor: Send + Sync {
@@ -198,7 +211,7 @@ pub trait TaskInterceptor: Send + Sync {
         identity: &str,
         stage: InterceptStage,
         arg_json: String,
-        file_root: Option<std::path::PathBuf>,
+        file_root: Option<FileScope>,
     ) -> Result<Option<String>, String>;
 }
 
@@ -220,7 +233,7 @@ impl TaskInterceptor for NoopInterceptor {
         _identity: &str,
         _stage: InterceptStage,
         _arg_json: String,
-        _file_root: Option<std::path::PathBuf>,
+        _file_root: Option<FileScope>,
     ) -> Result<Option<String>, String> {
         Ok(None)
     }

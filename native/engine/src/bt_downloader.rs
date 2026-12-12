@@ -3367,6 +3367,7 @@ fn dedup_name_in_dir(
     )
 }
 
+#[derive(Clone, Copy)]
 struct CompletionLayoutInput<'a> {
     save_dir: &'a Path,
     stage_dir: &'a Path,
@@ -3401,6 +3402,12 @@ struct CompletionLayout {
     moves: Vec<CompletionMove>,
     top_level_name: String,
     task_owned_container: bool,
+}
+
+struct PlannedCompletion {
+    layout: CompletionLayout,
+    overwrite_dsts: HashSet<PathBuf>,
+    leases: Vec<Arc<Path>>,
 }
 
 /// Compute the layout for moving downloaded files from staging to save_dir.
@@ -3998,6 +4005,128 @@ fn path_has_expected_file_len(path: &Path, expected_len: u64) -> bool {
     std::fs::metadata(path)
         .map(|m| m.is_file() && m.len() == expected_len)
         .unwrap_or(false)
+}
+
+async fn record_completion_kind(db: &Db, id: &str, path: &Path) -> Result<(), DownloadError> {
+    let kind = tokio::fs::metadata(path).await?;
+    db.update_task_directory(id, kind.is_dir()).await?;
+    Ok(())
+}
+
+async fn completion_path_busy(db: &Db, path: &Path) -> bool {
+    let busy = db.is_bt_move_path(path).await || db.intermediate_outputs.overlaps(path).await;
+    #[cfg(feature = "plugins")]
+    let busy = busy || db.completion_hook_outputs.overlaps(path).await;
+    busy
+}
+
+async fn plan_completion_outputs(
+    db: &Db,
+    input: CompletionLayoutInput<'_>,
+) -> Result<Option<PlannedCompletion>, DownloadError> {
+    use crate::download_manager::content_reuse::linked_path_in;
+
+    let _publication = db.lock_bt_publication().await?;
+    let busy = |path: &Path| {
+        DownloadError::Other(format!("file operations are busy at {}", path.display()))
+    };
+    let linked = |path: &Path| {
+        DownloadError::Other(format!(
+            "cannot replace a file referenced by a completed download: {}",
+            path.display()
+        ))
+    };
+
+    // A lease on the directory itself blocks all numbered alternatives.
+    if db.moving_outputs.contains(input.save_dir).await
+        || db.intermediate_outputs.contains(input.save_dir).await
+    {
+        return Err(busy(input.save_dir));
+    }
+    #[cfg(feature = "plugins")]
+    if db.completion_hook_outputs.contains(input.save_dir).await {
+        return Err(busy(input.save_dir));
+    }
+    if completion_path_busy(db, input.stage_dir).await {
+        return Err(busy(input.stage_dir));
+    }
+
+    let links = db.reused_file_paths().await?;
+    if linked_path_in(&links, input.stage_dir, &[]).await {
+        return Err(linked(input.stage_dir));
+    }
+    let mut claimed = Cow::Borrowed(input.claimed);
+    let mut reuse_top = input.reuse_top;
+    let layout = loop {
+        let Some(layout) = compute_completion_layout(CompletionLayoutInput {
+            claimed: &claimed,
+            reuse_top,
+            ..input
+        })?
+        else {
+            return Ok(None);
+        };
+        if layout.task_owned_container {
+            break layout;
+        }
+        let mut retry = false;
+        for item in &layout.moves {
+            if completion_path_busy(db, &item.dst).await
+                || linked_path_in(&links, &item.dst, &[]).await
+            {
+                let name = output::file_name(&item.dst)?;
+                if !claimed.to_mut().insert(name.to_lowercase()) {
+                    return Err(busy(&item.dst));
+                }
+                retry = true;
+            }
+        }
+        if !retry {
+            break layout;
+        }
+        reuse_top = None;
+    };
+
+    let mut paths = vec![input.stage_dir.to_owned()];
+    let mut overwrite_dsts = HashSet::new();
+    if layout.task_owned_container {
+        let top = input.save_dir.join(&layout.top_level_name);
+        if completion_path_busy(db, &top).await {
+            return Err(busy(&top));
+        }
+        if input.allow_overwrite && top.is_file() {
+            if linked_path_in(&links, &top, &[]).await {
+                return Err(linked(&top));
+            }
+            overwrite_dsts.insert(top.clone());
+        }
+        paths.push(top);
+    } else {
+        paths.extend(layout.moves.iter().map(|item| item.dst.clone()));
+    }
+    for item in &layout.moves {
+        // A previously moved, verified destination can be used when the
+        // source is missing. Never replace a linked child during retry.
+        if item.src.exists() {
+            if layout.task_owned_container
+                && (input.allow_overwrite || input.reuse_top.is_some())
+                && linked_path_in(&links, &item.dst, &[]).await
+            {
+                return Err(linked(&item.dst));
+            }
+            if input.allow_overwrite && item.dst.is_file() {
+                overwrite_dsts.insert(item.dst.clone());
+            }
+        }
+    }
+    db.ensure_no_path_edits(paths.iter().map(PathBuf::as_path))
+        .await
+        .map_err(DownloadError::Other)?;
+    Ok(Some(PlannedCompletion {
+        layout,
+        overwrite_dsts,
+        leases: db.moving_outputs.protect_many(paths),
+    }))
 }
 
 fn move_completion_item(
@@ -6924,12 +7053,12 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             #[cfg(windows)]
             let mut wrote_sidecar = false;
             let has_staging = stage_dir.exists();
-            let (completed_name, all_moves_succeeded, move_failure_reason) = if !has_staging {
+            let completion = if !has_staging {
                 // No staging dir at all — resumed download that was already
                 // moved in a previous session, or existing_handle path where
                 // output_folder == save_dir.  The DB file_name is already
                 // correct; just return resolved_name for the signal.
-                (resolved_name.clone(), true, None)
+                (resolved_name.clone(), true, None, Vec::new())
             } else {
                 let sentinel_key = format!("bt_completion_top_{}", task_id);
                 // 「文件已存在时」全局行为(config `file_exists_behavior`,默认
@@ -6977,51 +7106,43 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                         }
                         set
                     };
-                    let layout = compute_completion_layout(CompletionLayoutInput {
-                        save_dir: &save_path,
-                        stage_dir: &stage_dir,
-                        selected_files: &selected_files,
-                        all_selected,
-                        is_multi_file_torrent,
-                        custom_name: &custom_name,
-                        torrent_root_name: &resolved_name,
-                        reuse_top: reuse_top.as_deref(),
-                        allow_overwrite,
-                        claimed: &claimed,
-                    })?;
-                    match layout {
-                        None => None,
-                        Some(layout) => {
-                            if reuse_top.as_deref() != Some(layout.top_level_name.as_str()) {
-                                db.set_config(&sentinel_key, &layout.top_level_name).await?;
+                    let plan = plan_completion_outputs(
+                        &db,
+                        CompletionLayoutInput {
+                            save_dir: &save_path,
+                            stage_dir: &stage_dir,
+                            selected_files: &selected_files,
+                            all_selected,
+                            is_multi_file_torrent,
+                            custom_name: &custom_name,
+                            torrent_root_name: &resolved_name,
+                            reuse_top: reuse_top.as_deref(),
+                            allow_overwrite,
+                            claimed: &claimed,
+                        },
+                    )
+                    .await;
+                    match plan {
+                        Ok(Some(plan)) => {
+                            if reuse_top.as_deref() != Some(plan.layout.top_level_name.as_str()) {
+                                db.set_config(&sentinel_key, &plan.layout.top_level_name)
+                                    .await?;
                             }
-                            // overwrite 模式:锁内快照「规划时点已作为普通文件存在
-                            // 且被保留原名」的 dst(含容器顶层名)。移动阶段只删除
-                            // 这份快照里的路径——规划后才出现的并发产物不在其列,
-                            // 决不误删。`m.src.exists()` 守卫排除重试中「上次已成功
-                            // 移动」的 dst(那是本任务产物,PriorSuccess 逻辑接管)。
-                            let overwrite_dsts: HashSet<PathBuf> = if allow_overwrite {
-                                let mut set = HashSet::new();
-                                let top = save_path.join(&layout.top_level_name);
-                                if top.is_file() {
-                                    set.insert(top);
-                                }
-                                for m in &layout.moves {
-                                    if m.src.exists() && m.dst.is_file() {
-                                        set.insert(m.dst.clone());
-                                    }
-                                }
-                                set
-                            } else {
-                                HashSet::new()
-                            };
-                            Some((layout, retrying_completion, overwrite_dsts))
+                            Ok(Some((plan, retrying_completion)))
                         }
+                        Ok(None) => Ok(None),
+                        Err(error) => Err(error),
                     }
                 };
                 'completion_plan: {
                     match planned_completion {
-                        None => {
+                        Err(error) => (
+                            resolved_name.clone(),
+                            false,
+                            Some(error.to_string()),
+                            Vec::new(),
+                        ),
+                        Ok(None) => {
                             // Empty selection — should not happen in practice.
                             log_info!(
                                 "[BT] task={} completion: empty selection, falling back to resolved_name='{}'",
@@ -7032,15 +7153,25 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                 resolved_name.clone(),
                                 false,
                                 Some("empty file selection".to_owned()),
+                                Vec::new(),
                             )
                         }
-                        Some((layout, retrying_completion, overwrite_dsts)) => {
+                        Ok(Some((
+                            PlannedCompletion {
+                                layout,
+                                overwrite_dsts,
+                                leases,
+                            },
+                            retrying_completion,
+                        ))) => {
                             let move_count = layout.moves.len();
                             // 前置预检目标父目录：在跑分钟级的全量 SHA1 校验之前先验证
                             // 目标路径合法且可创建，非法路径/只读卷/权限不足等硬错 0 秒失败（#1349）。
                             let preflight_moves = layout.moves.clone();
                             let preflight_overwrites = overwrite_dsts.clone();
+                            let preflight_leases = leases.clone();
                             let preflight_outcome = tokio::task::spawn_blocking(move || {
+                                let _leases = preflight_leases;
                                 preflight_completion_destinations(
                                     &preflight_moves,
                                     &preflight_overwrites,
@@ -7072,6 +7203,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                         layout.top_level_name,
                                         false,
                                         Some(reason),
+                                        leases,
                                     );
                                 }
                             };
@@ -7310,24 +7442,13 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     );
                                 }
                             }
-                            // Reacquire the completion lock for the actual move/update
-                            // phase. The sentinel written above remains the claim while
-                            // hashing ran without blocking unrelated BT completions.
-                            let _move_guard = shared_bt.lock_completion_move().await;
+                            // Path leases protect the staging and output paths
+                            // throughout the move and DB publication.
                             let CompletionLayout {
                                 moves,
                                 top_level_name,
                                 task_owned_container,
                             } = layout;
-                            // 完成移动是阻塞的 std::fs rename / 跨设备递归复制。bt-runtime
-                            // 是 multi_thread（worker_threads = cpu_cores.clamp(2,8)），在其
-                            // async worker 上直接阻塞会占用一个 worker，跨设备多 GB 复制时
-                            // 拖慢其他 BT 任务的进度轮询/暂停响应。把整段移动循环搬进
-                            // spawn_blocking（卸载到专用阻塞线程）,再 .await 句柄;`_move_guard`
-                            // 仍在外层持有,跨越此 await,保留 move/update phase 的序列化语义
-                            // (BUG-BT-COMPLETION-MOVE-BLOCKING)。
-                            // 首个 dst 的名字即 top_level_name（已落 DB file_name）；
-                            // 容器布局与单文件布局无额外顶层产物。
                             let flat_artifact_names: Vec<String> = if task_owned_container {
                                 Vec::new()
                             } else {
@@ -7343,7 +7464,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                     .collect()
                             };
                             let tid_for_move = task_id.clone();
+                            let worker_leases = leases.clone();
                             let move_result = tokio::task::spawn_blocking(move || {
+                            let _leases = worker_leases;
                             let mut succeeded = 0usize;
                             let mut first_error: Option<String> = None;
                             // overwrite 模式:先删规划时点快照到的旧最终文件(仍是
@@ -7475,11 +7598,13 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             } else {
                                 shared_bt.clear_verified_staging(&task_id).await;
                             }
-                            (top_level_name, all_ok, first_error)
+                            (top_level_name, all_ok, first_error, leases)
                         }
                     }
                 }
             };
+            let (completed_name, all_moves_succeeded, move_failure_reason, _completion_paths) =
+                completion;
 
             // 移动失败兜底:数据仍在 staging,绝不能标已完成。
             //
@@ -7528,6 +7653,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             // 全部移动成功:此刻文件确已落到 save_dir,才写 STATUS_COMPLETED 并
             // 发完成信号——file_name 指向真实存在的磁盘名。
             // Completion is committed below, after the seeding transition also succeeds.
+
+            // The selected layout can be a single file even for multi-file metadata.
+            record_completion_kind(&db, &task_id, &save_path.join(&completed_name)).await?;
 
             // Compute the upload stats that accompany the completed signal.
             let uploaded_bytes = db.get_task_uploaded_bytes(&task_id).await?;
@@ -9529,6 +9657,7 @@ mod tests {
                     "an internal delete keeps the registered picking"
                 );
             });
+            shared_bt.shutdown();
             drop(shared_bt);
             std::fs::remove_dir_all(root).expect("remove piece picking fixture");
         }
@@ -10563,6 +10692,180 @@ mod tests {
         {
             crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
         }
+    }
+
+    #[tokio::test]
+    async fn bt_completion_records_the_actual_output_kind_before_rescan() {
+        let root = unique_test_dir("completion_kind");
+        std::fs::create_dir_all(root.join("album")).unwrap();
+        std::fs::write(root.join("track"), b"audio").unwrap();
+        let db = crate::db::Db::connect("sqlite::memory:").await.unwrap();
+        for (name, directory) in [("album", true), ("track", false)] {
+            db.insert_task(
+                name,
+                "magnet:?xt=test",
+                name,
+                &root.to_string_lossy(),
+                1,
+                5,
+                "",
+                "",
+                "",
+                1,
+            )
+            .await
+            .unwrap();
+            db.update_task_directory(name, !directory).await.unwrap();
+            super::record_completion_kind(&db, name, &root.join(name))
+                .await
+                .unwrap();
+            db.update_task_status(name, 3, "").await.unwrap();
+            assert_eq!(
+                db.load_task_by_id(name)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_directory,
+                directory
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bt_completion_leases_protect_claim_and_allow_unrelated_publication() {
+        let root = unique_test_dir("fresh_completion_claim");
+        let stage = root.join(".stage");
+        let outputs = ["output.bin", "second.bin"];
+        std::fs::create_dir_all(&stage).unwrap();
+        for name in outputs {
+            std::fs::write(stage.join(name), b"payload").unwrap();
+        }
+        let db = crate::db::Db::connect("sqlite::memory:").await.unwrap();
+        let selected = outputs.map(|name| super::CompletionFileSpec {
+            relative_path: name.into(),
+            len: 7,
+        });
+        let plan = super::plan_completion_outputs(
+            &db,
+            super::CompletionLayoutInput {
+                save_dir: &root,
+                stage_dir: &stage,
+                selected_files: &selected,
+                all_selected: false,
+                is_multi_file_torrent: true,
+                custom_name: "",
+                torrent_root_name: "output.bin",
+                reuse_top: None,
+                allow_overwrite: false,
+                claimed: &HashSet::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // A no-replace move briefly owns an empty claim at its final path.
+        for name in outputs {
+            std::fs::File::create_new(root.join(name)).unwrap();
+        }
+        let incoming = root.join("other.part");
+        std::fs::write(&incoming, b"other download").unwrap();
+        let policy = crate::file_exists::OverwritePolicy::Any;
+        let avoid = HashSet::new();
+        for name in outputs {
+            assert!(matches!(
+                crate::downloader::claim_final_name(&db, &incoming, &root, name, &policy, &avoid)
+                    .await,
+                Err(crate::downloader::DownloadError::Io(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+        }
+        let chosen = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            crate::downloader::claim_final_name(
+                &db,
+                &incoming,
+                &root,
+                "other.bin",
+                &policy,
+                &avoid,
+            ),
+        )
+        .await
+        .expect("unrelated publisher must not wait for BT completion")
+        .unwrap();
+        assert_eq!(std::fs::read(root.join(chosen)).unwrap(), b"other download");
+        for name in outputs {
+            std::fs::rename(stage.join(name), root.join(name)).unwrap();
+        }
+        drop(plan);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bt_flat_overwrite_chooses_another_name_for_reused_output() {
+        let root = unique_test_dir("linked_flat_overwrite");
+        let stage = root.join(".stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("a.bin"), b"torrent").unwrap();
+        std::fs::write(root.join("a.bin"), b"referenced").unwrap();
+        std::fs::write(root.join("a (1).bin"), b"collision").unwrap();
+
+        let db = crate::db::Db::connect("sqlite::memory:").await.unwrap();
+        let dir = root.to_string_lossy();
+        db.insert_task(
+            "reference",
+            "https://example.test/a",
+            "a.bin",
+            &dir,
+            1,
+            10,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await
+        .unwrap();
+        db.set_exists_decision(
+            "reference",
+            crate::file_exists::ExistsDecision::Reuse.as_db(),
+        )
+        .await
+        .unwrap();
+        db.update_task_status("reference", 3, "").await.unwrap();
+
+        let plan = super::plan_completion_outputs(
+            &db,
+            super::CompletionLayoutInput {
+                save_dir: &root,
+                stage_dir: &stage,
+                selected_files: &[super::CompletionFileSpec {
+                    relative_path: "a.bin".into(),
+                    len: 7,
+                }],
+                all_selected: true,
+                is_multi_file_torrent: false,
+                custom_name: "",
+                torrent_root_name: "a.bin",
+                reuse_top: None,
+                allow_overwrite: true,
+                claimed: &HashSet::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(plan.overwrite_dsts.is_empty());
+        assert_eq!(plan.layout.top_level_name, "a (2).bin");
+        let item = &plan.layout.moves[0];
+        super::move_completion_item(&item.src, &item.dst, item.expected_len, false, false, false)
+            .unwrap();
+        assert_eq!(std::fs::read(&item.dst).unwrap(), b"torrent");
+        assert_eq!(std::fs::read(root.join("a.bin")).unwrap(), b"referenced");
+        assert_eq!(std::fs::read(root.join("a (1).bin")).unwrap(), b"collision");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

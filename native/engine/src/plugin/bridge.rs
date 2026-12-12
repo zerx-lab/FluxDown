@@ -29,15 +29,20 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
+use crate::download_manager::task_target_path;
+use crate::intercept::FileScope;
 use crate::logger::{log_error, log_info, log_warn};
 use crate::multi_nic::is_fake_ip;
 use crate::proxy_config::ProxyConfig;
 
 use super::call_egress::{CallEgress, NetObserver};
+use super::manager::ToolWriteLease;
 use super::runtime::{
     BridgeHttpRequest, BridgeHttpResponse, FfmpegAvailability, FfmpegOutcome, FfmpegSpec,
     PluginBridge, PluginError, PluginLogLevel, YtdlpAvailability, YtdlpOutcome, YtdlpSpec,
@@ -1454,7 +1459,7 @@ impl PluginBridge for EngineBridge {
     async fn run_ffmpeg(
         &self,
         _plugin_id: &str,
-        jail_root: PathBuf,
+        jail_root: FileScope,
         spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
         // 生效 ffmpeg（manual→managed→system；不触网）。`-nostdin` 前置。
@@ -1468,6 +1473,7 @@ impl PluginBridge for EngineBridge {
             jail_root,
             spec,
             &["-nostdin"],
+            Some(&self.db),
         )
         .await
     }
@@ -1475,7 +1481,7 @@ impl PluginBridge for EngineBridge {
     async fn run_ffprobe(
         &self,
         _plugin_id: &str,
-        jail_root: PathBuf,
+        jail_root: FileScope,
         spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
         // 生效 ffprobe（手动 ffmpeg 同目录 / 托管 / 系统 PATH；随 ffmpeg 组件一并安装）。
@@ -1486,7 +1492,21 @@ impl PluginBridge for EngineBridge {
             .ok_or_else(|| {
                 PluginError::Runtime("ffprobe 未安装或不可用（随 ffmpeg 组件一并安装）".to_string())
             })?;
-        run_jailed_tool(&self.ffmpeg_sema, "ffprobe", &bin, jail_root, spec, &[]).await
+        // Normally probing only reads, but -o and -report can write files.
+        let writes = spec
+            .args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-o" | "-report"));
+        run_jailed_tool(
+            &self.ffmpeg_sema,
+            "ffprobe",
+            &bin,
+            jail_root,
+            spec,
+            &[],
+            writes.then_some(&self.db),
+        )
+        .await
     }
 
     async fn ytdlp_available(&self) -> Option<YtdlpAvailability> {
@@ -1714,6 +1734,46 @@ fn reqwest_error_detail(error: &reqwest::Error) -> String {
     detail
 }
 
+// Implicit outputs (for example segment templates) make an argv scan
+// insufficient. Reserve the work tree before checking for existing conflicts;
+// without one, there is no reason to enumerate unrelated files or aliases.
+async fn reserve_tool_writes(
+    db: &Db,
+    tool: &str,
+    work: &Path,
+) -> Result<ToolWriteLease, PluginError> {
+    let error = |error: &dyn std::fmt::Display| PluginError::Runtime(format!("{tool}: {error}"));
+    let (lease, moving) = {
+        let _publication = db.lock_reuse_publication().await;
+        let lease = db.completion_hook_outputs.protect_tool(work.to_owned());
+        (lease, db.moving_outputs.has_live_paths())
+    };
+    let links = db.reused_file_paths().await.map_err(|err| error(&err))?;
+    if moving || !links.is_empty() {
+        let area = lease.inspect().await.map_err(|err| error(&err))?;
+        if moving {
+            for root in &area.roots {
+                if db.is_bt_move_path(root).await {
+                    return Err(PluginError::Runtime(format!(
+                        "{tool}: a file move is in progress at {}",
+                        root.display()
+                    )));
+                }
+            }
+        }
+        for (_, dir, name) in links {
+            if let Some(path) = task_target_path(&dir, &name)
+                && area.contains(&path).await.map_err(|err| error(&err))?
+            {
+                return Err(PluginError::Runtime(format!(
+                    "{tool} cannot write in a directory containing a file used by another download"
+                )));
+            }
+        }
+    }
+    Ok(lease)
+}
+
 /// 在牢笼内执行受管外部工具（ffmpeg / ffprobe）的共用管线：参数校验（封网 +
 /// 封越牢）→ 牢笼 canonicalize + 可选 subdir 禁逃逸 → 超时裁剪 → 全局并发限流
 /// （`ffmpeg_sema`）→ off-actor 子进程（`prefix` 前置注入、stdin=null、
@@ -1721,11 +1781,12 @@ fn reqwest_error_detail(error: &reqwest::Error) -> String {
 #[allow(clippy::too_many_arguments)]
 async fn run_jailed_tool(
     sema: &Arc<Semaphore>,
-    tool: &str,
+    tool: &'static str,
     bin: &Path,
-    jail_root: PathBuf,
+    file_scope: FileScope,
     spec: FfmpegSpec,
     prefix: &[&str],
+    publication_db: Option<&Db>,
 ) -> Result<FfmpegOutcome, PluginError> {
     // 1) 参数校验（封网 + 封越牢路径；近乎全量 CLI）。
     if spec.args.is_empty() {
@@ -1740,7 +1801,11 @@ async fn run_jailed_tool(
     crate::ffmpeg_args::validate(&spec.args).map_err(PluginError::InvalidOutput)?;
 
     // 2) 工作目录：牢笼根（canonicalize）+ 可选安全 subdir，禁逃逸。
-    let jail = tokio::fs::canonicalize(&jail_root)
+    let jail_root = match &file_scope {
+        FileScope::Directory(root) => root.as_path(),
+        FileScope::Remux(workspace) => workspace.root(),
+    };
+    let jail = tokio::fs::canonicalize(jail_root)
         .await
         .map_err(|e| PluginError::Runtime(format!("{tool} 牢笼根无效: {e}")))?;
     let work = match spec.subdir.as_deref() {
@@ -1775,51 +1840,111 @@ async fn run_jailed_tool(
         .min(FFMPEG_MAX_TIMEOUT);
 
     // 4) 并发限流。
-    let _permit = sema
+    let permit = sema
         .clone()
         .acquire_owned()
         .await
         .map_err(|_| PluginError::Runtime(format!("{tool} semaphore closed")))?;
 
-    // 5) 启动。`prefix` 前置注入；stdin=null；kill_on_drop 保超时/取消时清进程。
+    let write_lease = if let Some(db) = publication_db
+        && matches!(&file_scope, FileScope::Directory(_))
+    {
+        Some(reserve_tool_writes(db, tool, &work).await?)
+    } else {
+        None
+    };
+
+    // The supervisor owns the lease until the child is reaped, even if the
+    // hook times out or drops the bridge call before the child exits.
     let mut cmd = Command::new(bin);
     apply_full_path_env(&mut cmd).await;
     crate::proc::no_console_window(&mut cmd);
-    cmd.current_dir(&work)
+    cmd.current_dir(work)
+        .env_remove("FFREPORT")
         .args(prefix)
         .args(&spec.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = cmd
-        .spawn()
-        .map_err(|e| PluginError::Runtime(format!("启动 {tool} 失败: {e}")))?;
-    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(PluginError::Runtime(format!("{tool} 执行失败: {e}"))),
-        Err(_) => {
-            // 超时：future 被 drop → kill_on_drop 杀子进程。
-            return Ok(FfmpegOutcome {
-                code: -1,
-                stdout: String::new(),
-                stderr: String::new(),
-                timed_out: true,
-                truncated_stdout: false,
-                truncated_stderr: false,
-            });
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _write_lease = write_lease;
+        // The child and its lazy inputs may outlive the JS future that started it.
+        let scope = file_scope;
+        if cancel.is_cancelled() {
+            return Err(PluginError::Runtime(format!("{tool} cancelled")));
         }
-    };
-    let (stdout, truncated_stdout) = truncate_utf8(&output.stdout, FFMPEG_STDOUT_CAP);
-    let (stderr, truncated_stderr) = truncate_utf8(&output.stderr, FFMPEG_STDERR_CAP);
-    Ok(FfmpegOutcome {
-        code: output.status.code().unwrap_or(-1),
-        stdout,
-        stderr,
-        timed_out: false,
-        truncated_stdout,
-        truncated_stderr,
+        if let FileScope::Remux(workspace) = &scope {
+            tokio::select! {
+                () = cancel.cancelled() => return Err(PluginError::Runtime(format!("{tool} cancelled"))),
+                prepared = workspace.prepare() => prepared.map_err(|error| {
+                    PluginError::Runtime(format!("{tool} could not stage remux inputs: {error}"))
+                })?,
+            }
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| PluginError::Runtime(format!("启动 {tool} 失败: {e}")))?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let output = tokio::select! {
+            result = tokio::time::timeout(timeout, async {
+                tokio::try_join!(child.wait(), read_tool_output(stdout), read_tool_output(stderr))
+            }) => result,
+            () = cancel.cancelled() => {
+                child.kill().await.map_err(|e| {
+                    PluginError::Runtime(format!("{tool} 停止失败: {e}"))
+                })?;
+                return Err(PluginError::Runtime(format!("{tool} cancelled")));
+            }
+        };
+        let (status, stdout, stderr) = match output {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                if let Err(kill_error) = child.kill().await {
+                    tracing::debug!(%kill_error, tool, "Failed to stop jailed tool after process I/O error");
+                }
+                return Err(PluginError::Runtime(format!("{tool} 执行失败: {error}")));
+            }
+            Err(_) => {
+                child
+                    .kill()
+                    .await
+                    .map_err(|e| PluginError::Runtime(format!("{tool} 停止失败: {e}")))?;
+                return Ok(FfmpegOutcome {
+                    code: -1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: true,
+                    truncated_stdout: false,
+                    truncated_stderr: false,
+                });
+            }
+        };
+        let (stdout, truncated_stdout) = truncate_utf8(&stdout, FFMPEG_STDOUT_CAP);
+        let (stderr, truncated_stderr) = truncate_utf8(&stderr, FFMPEG_STDERR_CAP);
+        Ok(FfmpegOutcome {
+            code: status.code().unwrap_or(-1),
+            stdout,
+            stderr,
+            timed_out: false,
+            truncated_stdout,
+            truncated_stderr,
+        })
     })
+    .await
+    .map_err(|error| PluginError::Runtime(format!("{tool} supervisor failed: {error}")))?
+}
+
+async fn read_tool_output(mut pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(pipe) = &mut pipe {
+        pipe.read_to_end(&mut bytes).await?;
+    }
+    Ok(bytes)
 }
 
 /// UTF-8 有损转换 + 按字符边界截断到 `cap` 字节。返回 `(文本, 是否截断)`。
@@ -2400,6 +2525,199 @@ mod tests {
             retry_tx,
             std::env::temp_dir(),
         )?)
+    }
+
+    #[cfg(all(unix, feature = "bt"))]
+    #[tokio::test]
+    async fn active_tool_blocks_aliases_but_not_unrelated_bt_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("fluxdown-tool-bt-{}", uuid::Uuid::new_v4()));
+        let work = root.join("work");
+        let outside = root.join("outside");
+        let original = root.join("original.bin");
+        let unrelated = root.join("unrelated.bin");
+        tokio::fs::create_dir_all(&work).await?;
+        tokio::fs::create_dir(&outside).await?;
+        tokio::fs::write(&original, b"shared").await?;
+        tokio::fs::write(&unrelated, b"other").await?;
+        tokio::fs::hard_link(&original, work.join("alias.bin")).await?;
+        std::os::unix::fs::symlink(&outside, work.join("linked"))?;
+
+        let bridge = test_bridge().await?;
+        let db = &bridge.db;
+        let hooks = &db.completion_hook_outputs;
+        let lease = super::reserve_tool_writes(db, "ffmpeg", &work).await?;
+        assert!(hooks.contains(&original).await);
+        let publication = hooks.lock_for_move(db).await?;
+        assert!(!hooks.overlaps(&unrelated).await);
+        assert!(hooks.overlaps(&original).await);
+        assert!(hooks.overlaps(&outside).await);
+        drop(publication);
+        drop(lease);
+        assert!(!hooks.overlaps(&original).await);
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completion_ffmpeg_blocks_reuse_writes_but_remux_uses_private_workspace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{FfmpegSpec, PluginBridge};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root =
+            std::env::temp_dir().join(format!("fluxdown-ffmpeg-reuse-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&root).await?;
+        let ffmpeg = root.join("ffmpeg");
+        tokio::fs::write(
+            &ffmpeg,
+            "#!/bin/sh\n\
+             [ \"$1\" = -version ] && exit 0\n\
+             if [ \"$#\" -gt 2 ]; then\n\
+               cat \"$2\" \"$3\" > \"$4\" && printf 'scratch' > original.bin && printf 'scratch' > \"$2\"\n\
+             else\n\
+               printf 'changed' > \"$2\"\n\
+             fi\n",
+        )
+        .await?;
+        tokio::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).await?;
+        let bridge = test_bridge().await?;
+        bridge
+            .db
+            .set_config("component.ffmpeg.path", &ffmpeg.to_string_lossy())
+            .await?;
+        let spec = FfmpegSpec {
+            args: vec!["original.bin".into()],
+            ..Default::default()
+        };
+        let path = root.join("original.bin");
+        // A self-loop reliably fails traversal even when running as root.
+        // With no protected files it has nothing to do with this output.
+        let unrelated = root.join("unrelated");
+        std::os::unix::fs::symlink("unrelated", &unrelated)?;
+        let run = bridge
+            .run_ffmpeg("test@completion", root.clone().into(), spec.clone())
+            .await?;
+        assert_eq!(run.code, 0);
+        assert_eq!(tokio::fs::read(&path).await?, b"changed");
+        tokio::fs::remove_file(unrelated).await?;
+
+        tokio::fs::write(&path, b"data").await?;
+        let save_dir = root.to_string_lossy();
+        bridge
+            .db
+            .insert_task(
+                "reuse",
+                "https://example.com/new.bin",
+                "new.bin",
+                &save_dir,
+                1,
+                4,
+                "",
+                "",
+                "",
+                1,
+            )
+            .await?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        assert!(
+            bridge
+                .db
+                .complete_reused_file(
+                    "reuse",
+                    (&save_dir, "original.bin"),
+                    4,
+                    "sha256=3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7",
+                    crate::file_exists::ExistsDecision::None,
+                    &cancel,
+                )
+                .await?
+        );
+        let err = bridge
+            .run_ffmpeg("test@completion", root.clone().into(), spec)
+            .await
+            .expect_err("the linked file must not be writable through the hook");
+        assert!(err.to_string().contains("used by another download"));
+        assert_eq!(tokio::fs::read(&path).await?, b"data");
+
+        let outputs = root.join("outputs");
+        tokio::fs::create_dir(&outputs).await?;
+        let spec = FfmpegSpec {
+            args: vec!["result.bin".into()],
+            subdir: Some("outputs".into()),
+            ..Default::default()
+        };
+        let run = bridge
+            .run_ffmpeg("test@completion", root.clone().into(), spec.clone())
+            .await?;
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        assert_eq!(
+            tokio::fs::read(outputs.join("result.bin")).await?,
+            b"changed"
+        );
+        assert_eq!(tokio::fs::read(&path).await?, b"data");
+
+        tokio::fs::remove_file(outputs.join("result.bin")).await?;
+        tokio::fs::hard_link(&path, outputs.join("result.bin")).await?;
+        let err = bridge
+            .run_ffmpeg("test@completion", root.clone().into(), spec.clone())
+            .await
+            .expect_err("a hard-link alias must not make the adopted bytes writable");
+        assert!(err.to_string().contains("used by another download"));
+        tokio::fs::remove_file(outputs.join("result.bin")).await?;
+        std::os::unix::fs::symlink(&path, outputs.join("result.bin"))?;
+        let err = bridge
+            .run_ffmpeg("test@completion", root.clone().into(), spec)
+            .await
+            .expect_err("a symlink must not make the adopted bytes writable");
+        assert!(err.to_string().contains("used by another download"));
+        assert_eq!(tokio::fs::read(&path).await?, b"data");
+
+        let video = root.join("video.ts");
+        let audio = root.join("audio.m4a");
+        tokio::fs::write(&video, b"video").await?;
+        tokio::fs::write(&audio, b"audio").await?;
+        let workspace = crate::media_output::RemuxWorkspace::new(
+            &bridge.db,
+            "remux",
+            &root,
+            &video,
+            Some(&audio),
+            &cancel,
+        )
+        .await?;
+        let work_path = workspace.root().to_owned();
+        let product = format!(
+            "{}/out.mp4",
+            crate::media_output::RemuxWorkspace::OUTPUT_DIR
+        );
+        let spec = FfmpegSpec {
+            args: vec![
+                workspace.video().to_owned(),
+                workspace.audio().expect("audio path").to_owned(),
+                product.clone(),
+            ],
+            ..Default::default()
+        };
+        let run = bridge
+            .run_ffmpeg(
+                "test@remux",
+                super::FileScope::Remux(workspace.clone()),
+                spec,
+            )
+            .await?;
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        assert_eq!(
+            tokio::fs::read(work_path.join(product)).await?,
+            b"videoaudio"
+        );
+        assert_eq!(tokio::fs::read(&path).await?, b"data");
+        assert_eq!(tokio::fs::read(&video).await?, b"video");
+        drop(workspace);
+        assert!(!tokio::fs::try_exists(work_path).await?);
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
     }
 
     #[tokio::test]

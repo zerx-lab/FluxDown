@@ -177,11 +177,12 @@ pub enum DownloadsCommand {
     VerifyTask {
         task_id: String,
     },
-    /// 已完成任务的文件哈希（`daemon.task.hash`，慢方法）：结果为
-    /// [`DownloadsResult::TaskHash`]；同一任务计算在途时为 `conflict`。
+    /// 已完成任务的文件哈希（`daemon.task.hash`，慢方法）。提供期望值时由主机读盘核对。
+    /// 结果为 [`DownloadsResult::TaskHash`]；同一任务计算在途时为 `conflict`。
     HashTask {
         task_id: String,
         algorithm: String,
+        expected_hex: Option<String>,
     },
     /// BT 任务的分享材料（`daemon.task.torrentShare`）：结果为
     /// [`DownloadsResult::TorrentShare`]。
@@ -419,7 +420,7 @@ pub enum DownloadsResult {
     CreateMany(fluxdown_protocol::DaemonCreateTasksResult),
     /// `VerifyTask` 的校验报告。
     TaskVerify(fluxdown_protocol::TaskVerifyResult),
-    /// `HashTask` 写入的文件哈希（`algo=hex`）。
+    /// `HashTask` 写入的文件哈希（`algo=hex`）及可选的主机核对结果。
     TaskHash(fluxdown_protocol::TaskHashResult),
     /// `TorrentShare` 的磁力链接与（按需）已解码的 `.torrent` 字节。
     TorrentShare(TorrentShare),

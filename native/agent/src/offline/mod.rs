@@ -720,6 +720,7 @@ impl OfflineService {
             request,
             torrent_blob_id: None,
             unattended: true,
+            fresh_download: false,
             hint_file_size: i64::try_from(size).ok().filter(|size| *size > 0),
             name_hint: None,
             category_route,

@@ -102,6 +102,7 @@ export interface FluxLogger {
 export interface FluxTask {
   /** Synchronous; only effective inside `onError` (ignored with a warning elsewhere). */
   requestRetry(opts?: { delayMs?: number }): void;
+  /** Registers a file already in the task's download directory, not the private remux workspace. */
   recordArtifact(name: string): Promise<void>;
 }
 
@@ -727,17 +728,17 @@ export interface OutputPlan {
 /**
  * `remux` stage (HLS / DASH only): all media bytes are on disk, the engine has not merged or
  * remuxed yet. `flux.ffmpeg` / `flux.ffprobe` (with the `ffmpeg` permission) and
- * `flux.task.recordArtifact` work here with `saveDir` as their working directory, so every
- * path argument must be relative to it.
+ * `flux.task.recordArtifact` are available here. The media tools run in a private
+ * workspace, with paths relative to `saveDir`.
  */
 export interface RemuxContext {
   stage: "remux";
   task: InterceptTask;
-  /** Absolute; working directory (jail root) of `flux.ffmpeg` / `flux.ffprobe` in this stage. */
+  /** Absolute private working directory for the media tools and declarative `ffmpegArgs`. The download directory is `task.saveDir`. */
   saveDir: string;
-  /** Relative to `saveDir`: the video (or only) track file. */
+  /** Video (or only) track, staged for the media tools; relative to `saveDir`. */
   video: string;
-  /** Relative to `saveDir`: the separate audio track file, or `null`. */
+  /** Separate audio track, staged for the media tools; relative to `saveDir`. */
   audio: string | null;
   /** Real container of `video`, sniffed from its header. */
   sourceFormat: RemuxSourceFormat;
@@ -884,10 +885,9 @@ export interface RemuxResult {
   /** Fail the task with this message. */
   fail?: string;
   /**
-   * Relative to `saveDir`: a finished file the plugin produced (a regular file inside
-   * `saveDir`, not a symlink escape, not `video` / `audio`). The engine claims the final name
-   * without overwriting, renames it, and deletes the `video` / `audio` inputs. The first
-   * plugin returning `output` wins; later plugins are not called.
+   * Relative to `saveDir`: a finished regular file in `scratchDir` or directly
+   * at the workspace root. The engine claims the final name without overwriting,
+   * renames the file, and removes the original tracks. The first plugin returning `output` wins.
    */
   output?: string;
   /**
@@ -901,8 +901,9 @@ export interface RemuxResult {
   format?: string;
   /**
    * Declarative: replaces the engine's default `-map … -c copy`. The engine runs
-   * `ffmpeg -y -i <video> [-i <audio>] <ffmpegArgs> -f <format> <temp output>` in `saveDir`
-   * with the `flux.ffmpeg` argument rules (at most 512 entries). Needs the `ffmpeg` permission.
+   * `ffmpeg -y -i <video> [-i <audio>] <ffmpegArgs> -f <format> <temp output>`
+   * in the private workspace and publishes only the engine's output. The `flux.ffmpeg`
+   * argument rules apply (at most 512 entries). Needs the `ffmpeg` permission.
    */
   ffmpegArgs?: string[];
 }

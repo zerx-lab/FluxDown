@@ -32,6 +32,7 @@ use std::time::Duration;
 use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 
+use crate::download_manager::content_reuse::ReusePublication;
 use crate::downloader::{DownloadError, DownloadParams, ProgressUpdate, SegmentProgressInfo};
 use crate::ed2k::client::{ClientConfig, Ed2kClient, Source, shared_client};
 use crate::ed2k::link::{Ed2kLink, parse_ed2k_link};
@@ -549,9 +550,9 @@ impl SourceBoard<'_> {
 pub async fn run_ed2k_download(params: DownloadParams) {
     let task_id_log = params.task_id.clone();
     let result = async {
-        let outcome = run_ed2k_download_inner(&params).await?;
+        let (total, final_name, _landed) = run_ed2k_download_inner(&params).await?;
         params.db.update_task_status(&params.task_id, 3, "").await?;
-        Ok::<_, DownloadError>(outcome)
+        Ok::<_, DownloadError>((total, final_name))
     }
     .await;
     match result {
@@ -619,7 +620,9 @@ pub async fn run_ed2k_download(params: DownloadParams) {
 }
 
 /// 内层实现：返回下载总字节数或错误。
-async fn run_ed2k_download_inner(params: &DownloadParams) -> Result<(i64, String), DownloadError> {
+async fn run_ed2k_download_inner(
+    params: &DownloadParams,
+) -> Result<(i64, String, Arc<Path>), DownloadError> {
     let link = parse_ed2k_link(&params.url)?;
     let total_bytes = link.total_bytes;
     let part_size = hash::PART_SIZE;
@@ -674,17 +677,8 @@ async fn run_ed2k_download_inner(params: &DownloadParams) -> Result<(i64, String
                 "0-byte file root hash mismatch".into(),
             ));
         }
-        let avoid: HashSet<String> = params
-            .db
-            .list_active_sibling_file_names(&params.save_dir, &task_id)
-            .await?
-            .into_iter()
-            .map(|n| n.to_lowercase())
-            .collect();
-        let final_name =
-            finalize_rename(&temp_path, save_dir, &file_name, &params.overwrite, &avoid).await?;
-        persist_final_name(params, &task_id, &file_name, &final_name, 0).await?;
-        return Ok((0, final_name));
+        let (final_name, landed) = publish_output(params, &temp_path, &file_name, 0).await?;
+        return Ok((0, final_name, landed));
     }
 
     if params
@@ -1345,38 +1339,54 @@ async fn run_ed2k_download_inner(params: &DownloadParams) -> Result<(i64, String
 
     match outcome {
         Ok(total) => {
-            let avoid: HashSet<String> = params
-                .db
-                .list_active_sibling_file_names(&params.save_dir, &task_id)
-                .await?
-                .into_iter()
-                .map(|n| n.to_lowercase())
-                .collect();
-            let final_name =
-                finalize_rename(&temp_path, save_dir, &file_name, &params.overwrite, &avoid)
-                    .await?;
-            persist_final_name(params, &task_id, &file_name, &final_name, total).await?;
-            Ok((total, final_name))
+            let (final_name, landed) =
+                publish_output(params, &temp_path, &file_name, total).await?;
+            Ok((total, final_name, landed))
         }
         Err(e) => Err(e),
     }
 }
 
-/// Persist the actual landed filename before publishing completion.
-async fn persist_final_name(
+/// Register a collision-selected name before releasing the publication guard.
+async fn publish_output(
     params: &DownloadParams,
-    task_id: &str,
+    temp: &Path,
     planned: &str,
-    final_name: &str,
     total_bytes: i64,
-) -> Result<(), DownloadError> {
-    if final_name != planned {
-        params
-            .db
-            .update_task_file_info(task_id, final_name, total_bytes)
-            .await?;
+) -> Result<(String, Arc<Path>), DownloadError> {
+    let avoid = params
+        .db
+        .list_active_sibling_file_names(&params.save_dir, &params.task_id)
+        .await?
+        .into_iter()
+        .map(|name| name.to_lowercase())
+        .collect();
+    let save_dir = Path::new(&params.save_dir);
+    let file = tokio::fs::OpenOptions::new().write(true).open(temp).await?;
+    file.sync_all().await?;
+    drop(file);
+    let publication = ReusePublication::lock(&params.db).await;
+    let final_name = finalize_rename(
+        &publication,
+        temp,
+        save_dir,
+        planned,
+        &params.overwrite,
+        &avoid,
+    )
+    .await?;
+    let landed = save_dir.join(&final_name);
+    if let Err(error) = params
+        .db
+        .update_task_file_info(&params.task_id, &final_name, total_bytes)
+        .await
+    {
+        if let Err(rollback) = crate::downloader::claim_rename(&landed, temp).await {
+            crate::logger::report_error("ed2k-download", "roll back output publication", &rollback);
+        }
+        return Err(error.into());
     }
-    Ok(())
+    Ok((final_name, publication.protect_intermediate(landed)))
 }
 
 /// 进度旁路任务的 RAII 守卫：任何退出路径都终止内存快照上报。
@@ -1623,25 +1633,29 @@ pub async fn finalize_and_verify(
     Ok(())
 }
 
-/// 完成落盘：`sync_all` + 原子占名 rename temp→final，返回实际落盘的文件名。
+/// 完成落盘：原子占名 rename temp→final，返回实际落盘的文件名。
 ///
-/// 占名语义见 [`crate::downloader::claim_final_name`]：不覆盖同名旧文件，
+/// `create_new` 占名不覆盖同名旧文件，
 /// overwrite 模式只对原名删除旧文件后重试一次，其余重新 dedup 换名（避开
 /// 兄弟任务已预订的 `avoid`）。
 async fn finalize_rename(
+    publication: &ReusePublication<'_>,
     temp: &Path,
     save_dir: &Path,
     name: &str,
     overwrite: &crate::file_exists::OverwritePolicy,
     avoid: &HashSet<String>,
 ) -> Result<String, DownloadError> {
-    let file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .open(temp)
-        .await
-        .map_err(DownloadError::Io)?;
-    file.sync_all().await.map_err(DownloadError::Io)?;
-    crate::downloader::claim_final_name(temp, save_dir, name, overwrite, avoid).await
+    crate::downloader::claim_output_name_locked(
+        publication,
+        temp,
+        save_dir,
+        name,
+        overwrite,
+        avoid,
+        false,
+    )
+    .await
 }
 
 /// 确定本任务使用的文件名：manager 传入的名字（已 dedup / 用户自定义 / 已预订临时路径）
@@ -1798,7 +1812,12 @@ mod tests {
             .await
             .unwrap_or_else(|error| panic!("test fixture write failed: {error}"));
 
+        let db = crate::db::Db::connect("sqlite::memory:")
+            .await
+            .expect("database");
+        let publication = super::ReusePublication::lock(&db).await;
         let Ok(chosen) = super::finalize_rename(
+            &publication,
             &temp,
             &dir,
             "movie.iso",
@@ -1827,6 +1846,7 @@ mod tests {
             .await
             .unwrap_or_else(|error| panic!("test fixture write failed: {error}"));
         let Ok(chosen2) = super::finalize_rename(
+            &publication,
             &temp2,
             &dir,
             "movie.iso",

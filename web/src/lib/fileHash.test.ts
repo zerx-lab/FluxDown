@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { fileHashDisplay, fileHashMatchesChecksum, hashAlgorithmLabel } from './fileHash'
+import {
+  expectedHashLength, fileHashDisplay, fileHashMatchesChecksum, fileHashVerificationMatch, hashAlgorithmLabel, isExpectedHash,
+} from './fileHash'
 
 const HEX = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
 const HEX_UPPER = '0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF'
@@ -32,6 +34,41 @@ describe('fileHashMatchesChecksum', () => {
     expect(fileHashMatchesChecksum(`sha1=${MD5}`, `SHA-1=sha-1:${MD5}`)).toBe(true)
     expect(fileHashMatchesChecksum(`sha256=${HEX}`, 'sha256=sha256:')).toBe(null)
   })
+})
+
+describe('fileHashVerificationMatch', () => {
+  const verifiedHash = `sha256=${HEX}`
+  const previousHash = `sha256=${OTHER}`
+
+  test('waits for the task update when the verification reply arrives first', () => {
+    const reply = { fileHash: verifiedHash, matches: true }
+    expect(fileHashVerificationMatch(previousHash, reply)).toBeNull()
+    expect(fileHashVerificationMatch(verifiedHash, reply)).toBe(true)
+  })
+
+  test('waits for the host verdict when the task update arrives first', () => {
+    expect(fileHashVerificationMatch(verifiedHash)).toBeNull()
+    expect(fileHashVerificationMatch(verifiedHash, { fileHash: verifiedHash, matches: false })).toBe(false)
+  })
+
+  test('does not display a prior verification verdict beside a newer or hidden digest', () => {
+    for (const matches of [true, false]) {
+      const reply = { fileHash: verifiedHash, matches }
+      expect(fileHashVerificationMatch(`sha256=${'ab'.repeat(32)}`, reply)).toBeNull()
+      expect(fileHashVerificationMatch(`sha512=${SHA512}`, reply)).toBeNull()
+      expect(fileHashVerificationMatch(null, reply)).toBeNull()
+    }
+  })
+})
+
+test('post-download input accepts bare hex of exactly the chosen length', () => {
+  expect(isExpectedHash('sha256', `  ${HEX_UPPER}\t`)).toBe(true)
+  expect(isExpectedHash('sha512', SHA512)).toBe(true)
+  expect(isExpectedHash('sha1', 'a'.repeat(expectedHashLength('sha1') - 1))).toBe(false)
+  expect(isExpectedHash('md5', HEX)).toBe(false)
+  expect(isExpectedHash('md5', '０'.repeat(32))).toBe(false)
+  expect(isExpectedHash('sha256', `sha256:${HEX}`)).toBe(false)
+  expect(isExpectedHash('sha256', `${HEX.slice(0, -2)} a`)).toBe(false)
 })
 
 describe('fileHashDisplay', () => {

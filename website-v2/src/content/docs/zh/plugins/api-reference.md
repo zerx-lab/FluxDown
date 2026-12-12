@@ -199,7 +199,7 @@ GPUI 新建下载窗口在创建任务前，会对单个本地 GET 链接做预�
 
 ### `intercept(ctx)`
 
-任务拦截器入口，仅当清单声明了 `interceptors.entry`（且 `permissions` 含 `"intercept"`）时才会被调用。同一个全局函数处理所有已订阅的阶段，按 `ctx.stage` 分派（`prepare`、`probed`、`refresh`、`selectVariant`、`selectPeriod`、`segments`、`liveSegments`、`remux`、`finalize`、`failed`）。返回 `null` / `undefined` 表示不做改动。上下文、返回值与 `RequestPatch` 规则见[拦截器指南](/docs/zh/plugins/interceptors-guide/)；TypeScript 中使用 `fluxdown-plugin-sdk/runtime` 的 `defineInterceptors`。调用与 resolve 共用并发池和熔断；声明了 `ffmpeg` 或 `ytdlp` 权限的插件在 `remux` 与 `finalize` 阶段的调用使用更长的后处理预算。`remux` 中 `flux.ffmpeg` / `flux.ffprobe` 与 `flux.task.recordArtifact` 同样可用，牢笼根为 `ctx.saveDir`。
+任务拦截器入口，仅当清单声明了 `interceptors.entry`（且 `permissions` 含 `"intercept"`）时才会被调用。同一个全局函数处理所有已订阅的阶段，按 `ctx.stage` 分派（`prepare`、`probed`、`refresh`、`selectVariant`、`selectPeriod`、`segments`、`liveSegments`、`remux`、`finalize`、`failed`）。返回 `null` / `undefined` 表示不做改动。上下文、返回值与 `RequestPatch` 规则见[拦截器指南](/docs/zh/plugins/interceptors-guide/)；TypeScript 中使用 `fluxdown-plugin-sdk/runtime` 的 `defineInterceptors`。调用与 resolve 共用并发池和熔断；声明了 `ffmpeg` 或 `ytdlp` 权限的插件在 `remux` 与 `finalize` 阶段的调用使用更长的后处理预算。`remux` 中 `flux.ffmpeg` / `flux.ffprobe` 在 `ctx.saveDir` 内工作，而 `flux.task.recordArtifact` 登记 `ctx.task.saveDir` 中的文件。
 
 ### `authenticate(ctx)`
 
@@ -473,7 +473,7 @@ try {
 
 ### `flux.task.recordArtifact(name)`
 
-`await flux.task.recordArtifact('video.srt')`——把你的 `onDone` 钩子在下载文件旁边创建的文件登记为该任务的**衍生产物**：用户删除任务**并删除文件**时，该产物会一并删除。仅限 `onDone`；其他位置调用会以 `flux.task.recordArtifact 仅 onDone 钩子可用` reject。
+`await flux.task.recordArtifact('video.srt')`——将下载文件旁已存在的文件登记为任务的**衍生产物**。用户删除任务**并删除文件**时，该产物会一并删除。可在 `onDone` 钩子及 `remux`、`finalize` 拦截阶段调用；其他位置调用会以 `flux.task.recordArtifact 仅 onDone 钩子可用` reject。
 
 `name` 必须是任务保存目录下的裸文件名：
 
@@ -481,7 +481,7 @@ try {
 - 以任务主文件的主干（不含扩展名的部分）开头——无关文件无法被登记；
 - 该文件必须已存在于保存目录。
 
-违规会以 `recordArtifact: …` reject。请先写出文件（通常用 `flux.ffmpeg.run`），再登记。
+违规会以 `recordArtifact: …` reject。在 `remux` 阶段检查的是 `ctx.task.saveDir`，而非独立工作区 `ctx.saveDir`。要定稿工作区内的成品，请改为将它作为 `output` 返回。
 
 ### `flux.ffmpeg`
 

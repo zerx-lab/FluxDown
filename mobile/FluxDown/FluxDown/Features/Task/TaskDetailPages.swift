@@ -52,7 +52,7 @@ struct TaskDetailGeneralPage: View {
 
         KeyValueRow(
             key: L("infoStatus"),
-            value: TaskDetailText.statusWord(visual, queuePosition: model.queuePosition),
+            value: TaskDetailText.statusWord(visual, queuePosition: model.queuePosition, duplicateDownload: task.duplicateDownload),
             tone: visual.badgeTone == .neutral ? nil : visual.badgeTone
         )
         if task.totalBytes > 0 {

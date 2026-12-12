@@ -398,7 +398,7 @@ private fun StatusLine(model: DetailModel) {
     val type = FluxTheme.type
     val task = model.task
     val visual = model.visual
-    val word = statusWord(visual, model.queuePosition)
+    val word = statusWord(visual, model.queuePosition, task.duplicateDownload)
     val wordColor = when (visual) {
         TaskVisualState.Downloading -> c.accentHi
         TaskVisualState.Failed -> c.coralText

@@ -368,7 +368,10 @@ pub(super) async fn restart(rpc: &impl ToolRpc, tasks: &[TaskView]) -> Result<Ou
         }
         // 守护进程已删除任务及其文件:按原请求重建。
         let request = recreate_request(task);
-        let params = json!({ "request": encode(method::DAEMON_TASK_CREATE, &request)? });
+        let params = json!({
+            "request": encode(method::DAEMON_TASK_CREATE, &request)?,
+            "freshDownload": true,
+        });
         match rpc.call(method::DAEMON_TASK_CREATE, params).await {
             Ok(created) => out.applied.push(json!({
                 "taskId": task.task_id,
@@ -727,6 +730,7 @@ mod tests {
         assert_eq!(restart.len(), 1);
         assert_eq!(restart[0]["recreateIfPresent"], true);
         let create = mock.calls_of(method::DAEMON_TASK_CREATE);
+        assert_eq!(create[0]["freshDownload"], true);
         assert_eq!(create[0]["request"]["url"], "https://origin.example/f");
         assert_eq!(create[0]["request"]["checksum"], "sha256=ab");
         assert_eq!(create[0]["request"]["saveDir"], "/dl");

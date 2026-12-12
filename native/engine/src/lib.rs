@@ -356,6 +356,9 @@ impl Engine {
         // 空 queue_id 任务——必须先于宿主的 `manager.load_queues()`。
         db.seed_builtin_queues().await?;
         download_manager::recover_pending_file_clears(&db).await?;
+        if let Err(error) = db.recover_deleted_remux_scratch().await {
+            logger::report_warning("engine", "recover deleted remux scratch", &error);
+        }
         // 组 GC：清理无成员的孤儿组行（重启后一次性清理；无事件——首次
         // send_all_groups 由宿主主动调用触发，此处不广播）。
         if let Err(error) = db.gc_empty_groups().await {
