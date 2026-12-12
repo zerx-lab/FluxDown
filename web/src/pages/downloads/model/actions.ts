@@ -249,6 +249,8 @@ export function redownloadViews(views: readonly DownloadTaskView[]): Promise<boo
     views.filter(canRedownload).map((view) => async () => {
       const dto = view.dto
       if (!dto) return
+      const recreate = await rpc.daemon.task.restartFile({ taskId: dto.taskId, recreateIfPresent: true })
+      if (recreate !== true) return
       const request: CreateTaskRequest = {
         url: dto.originUrl === '' ? dto.url : dto.originUrl,
         fileName: dto.fileName,
@@ -263,7 +265,6 @@ export function redownloadViews(views: readonly DownloadTaskView[]): Promise<boo
         ignoreTlsErrors: dto.ignoreTlsErrors,
         startPaused: false,
       }
-      await rpc.daemon.task.delete({ taskId: dto.taskId, deleteFiles: true })
       await rpc.daemon.task.create({ request, freshDownload: true })
     }),
   )

@@ -1765,6 +1765,13 @@ impl Db {
         // 落盘文件的哈希记录（`algo=hex`，空 = 未计算）；维护规则见 `update_task_status`。
         self.add_column_if_missing("tasks", "file_hash", "TEXT NOT NULL DEFAULT ''")
             .await?;
+        for ddl in [
+            "CREATE INDEX IF NOT EXISTS idx_reuse_size ON tasks(total_bytes, completed_at DESC) WHERE status = 3 AND file_missing NOT IN (2, 4)",
+            "CREATE INDEX IF NOT EXISTS idx_reuse_hash ON tasks(file_hash, completed_at DESC) WHERE status = 3 AND file_missing NOT IN (2, 4)",
+            "CREATE INDEX IF NOT EXISTS idx_unfinished_tracks ON tasks(id) WHERE status <> 3 AND file_missing NOT IN (2, 4)",
+        ] {
+            sqlx::query(ddl).execute(&self.pool).await?;
+        }
         // 队列内启动顺序（0 = 未显式排序，按 created_at 先来先启动）。
         self.add_column_if_missing("tasks", "queue_order", "INTEGER NOT NULL DEFAULT 0")
             .await?;
@@ -2570,7 +2577,9 @@ impl Db {
         let result = sqlx::query(
             "UPDATE tasks SET file_hash = $1
              WHERE id = $2 AND status = 3 AND completed_at = $3 AND file_missing = 0
-                 AND save_dir = $4 AND file_name = $5",
+                 AND save_dir = $4 AND file_name = $5 AND is_directory = 0
+                 AND NOT EXISTS (SELECT 1 FROM task_artifacts
+                                 WHERE task_id = $2 AND file_name <> $5)",
         )
         .bind(file_hash)
         .bind(id)
@@ -4580,6 +4589,16 @@ impl Db {
         self.reuse_publication.lock().await
     }
 
+    #[cfg(feature = "bt")]
+    pub(crate) async fn lock_bt_publication(
+        &self,
+    ) -> std::io::Result<tokio::sync::MutexGuard<'_, ()>> {
+        #[cfg(feature = "plugins")]
+        return self.completion_hook_outputs.lock_for_move(self).await;
+        #[cfg(not(feature = "plugins"))]
+        Ok(self.lock_reuse_publication().await)
+    }
+
     /// A disk move is copying or committing this path (or overlaps a
     /// directory containing it). Mutators check under the publication gate.
     pub(crate) async fn is_bt_move_path(&self, path: &Path) -> bool {
@@ -4690,35 +4709,74 @@ impl Db {
         .await?)
     }
 
+    pub(crate) async fn can_search_reuse(&self, id: &str) -> Result<bool, DbError> {
+        Ok(sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM tasks WHERE id = $1 AND exists_decision = ''
+               AND group_id = '' AND resolver_item = '' AND manifest_singleton = 0",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .is_some())
+    }
+
     pub(crate) async fn reuse_candidate_paths(
         &self,
         excluded: &str,
         digest: Option<&str>,
-        matching_hash_only: bool,
+        size: Option<u64>,
     ) -> Result<Vec<(String, String)>, DbError> {
-        let known_hash = digest.map(|digest| {
-            crate::file_hash::hash_spec(crate::file_hash::HashAlgorithm::Sha256, digest)
-        });
-        let query = if matching_hash_only {
-            "SELECT save_dir, file_name FROM tasks
-             WHERE status = 3 AND id <> $1 AND file_name <> '' AND file_hash = $2
-               AND file_missing NOT IN (2, 4)
-             ORDER BY completed_at DESC"
-        } else {
-            "SELECT save_dir, file_name FROM (
-                 SELECT save_dir, file_name, file_hash, completed_at FROM tasks
-                   WHERE status = 3 AND id <> $1 AND file_name <> '' AND file_missing NOT IN (2, 4)
-                 UNION ALL
-                 SELECT t.save_dir, a.file_name, '', t.completed_at FROM task_artifacts a
-                   JOIN tasks t ON t.id = a.task_id
-                   WHERE t.status = 3 AND t.id <> $1 AND t.file_missing NOT IN (2, 4)
-             ) AS artifacts ORDER BY CASE WHEN file_hash = $2 THEN 0 ELSE 1 END, completed_at DESC"
-        };
-        Ok(sqlx::query_as(query)
+        // Probe the two indexes independently: ordering by a CASE over a union
+        // would sort every completed download for every incoming file.
+        let mut paths = Vec::new();
+        if let Some(digest) = digest {
+            let hash = crate::file_hash::hash_spec(crate::file_hash::HashAlgorithm::Sha256, digest);
+            paths = sqlx::query_as(
+                "SELECT save_dir, file_name FROM tasks WHERE status = 3 AND id <> $1
+                 AND file_name <> '' AND file_missing NOT IN (2, 4) AND file_hash = $2
+                 ORDER BY completed_at DESC LIMIT 16",
+            )
             .bind(excluded)
-            .bind(known_hash)
+            .bind(hash)
             .fetch_all(&self.pool)
-            .await?)
+            .await?;
+        }
+        if let Some(size) = size.and_then(|n| i64::try_from(n).ok()) {
+            // Completed rows can still have the initial unknown size (0).
+            // Only probe that bucket for an explicit digest. Each lookup stays
+            // index-ordered, and check_file verifies actual length and SHA-256.
+            let unknown = (digest.is_some() && size != 0).then_some(0);
+            for bytes in std::iter::once(size).chain(unknown) {
+                let candidates = sqlx::query_as::<_, (String, String)>(
+                    "SELECT save_dir, file_name FROM tasks WHERE status = 3 AND id <> $1
+                     AND file_name <> '' AND file_missing NOT IN (2, 4) AND total_bytes = $2
+                     ORDER BY completed_at DESC LIMIT 32",
+                )
+                .bind(excluded)
+                .bind(bytes)
+                .fetch_all(&self.pool)
+                .await?;
+                let matched = paths.len();
+                for path in candidates {
+                    if !paths[..matched].contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+            // Artifact sizes are not recorded. Bound the input *before* joining
+            // rather than using the size of the parent as the artifact size.
+            let artifacts = sqlx::query_as::<_, (String, String)>(
+                "SELECT t.save_dir, a.file_name FROM
+                 (SELECT task_id, file_name FROM task_artifacts LIMIT 16) a
+                 JOIN tasks t ON t.id = a.task_id
+                 WHERE t.status = 3 AND t.id <> $1 AND t.file_missing NOT IN (2, 4)",
+            )
+            .bind(excluded)
+            .fetch_all(&self.pool)
+            .await?;
+            paths.extend(artifacts);
+        }
+        Ok(paths)
     }
 
     pub(crate) async fn reused_file_paths(&self) -> Result<Vec<(String, String, String)>, DbError> {
@@ -4730,17 +4788,16 @@ impl Db {
         .await?)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn complete_reused_file(
         &self,
         id: &str,
-        save_dir: &str,
-        name: &str,
+        destination: (&str, &str),
         size: i64,
         file_hash: &str,
         expected_decision: crate::file_exists::ExistsDecision,
         cancel: &CancellationToken,
     ) -> Result<bool, DbError> {
+        let (save_dir, name) = destination;
         if cancel.is_cancelled() {
             return Ok(false);
         }
@@ -8358,8 +8415,7 @@ mod tests {
                 assert!(
                     !db.complete_reused_file(
                         id,
-                        save_dir,
-                        file_name,
+                        (save_dir, file_name),
                         42,
                         &digest,
                         crate::file_exists::ExistsDecision::None,
@@ -8372,8 +8428,7 @@ mod tests {
             assert!(
                 db.complete_reused_file(
                     id,
-                    "/archive/series",
-                    "episode.m4a",
+                    ("/archive/series", "episode.m4a"),
                     42,
                     &digest,
                     crate::file_exists::ExistsDecision::None,
@@ -9530,6 +9585,18 @@ mod tests {
             .expect("commit"),
         );
         assert_eq!(load(db.clone()).await.file_hash, "sha1=bb");
+        db.add_task_artifact("h1", "sidecar.bin").await.unwrap();
+        assert!(
+            !db.commit_task_file_hash(
+                "h1",
+                &done.completed_at,
+                (&done.save_dir, &done.file_name),
+                "sha1=cc",
+            )
+            .await
+            .unwrap(),
+            "a late companion invalidates single-file verification"
+        );
 
         db.update_task_status("h1", 1, "").await.expect("restart");
         assert_eq!(load(db.clone()).await.file_hash, "");
@@ -10032,8 +10099,7 @@ mod tests {
         assert!(
             db.complete_reused_file(
                 &id,
-                "/tmp",
-                "big.bin",
+                ("/tmp", "big.bin"),
                 5,
                 &format!("sha256={}", "0".repeat(64)),
                 crate::file_exists::ExistsDecision::None,

@@ -166,19 +166,12 @@ final class TaskActions {
         dialog = .redownload(task)
     }
 
-    /// 删除任务与已有文件后按原参数重建（GPUI `DownloadsCommand::Redownload` 同语义）。
+    /// 由主机判断是原地重启还是重建。
     func redownload(_ task: DownloadTask) {
         run(onSuccess: { [toasts] in
             toasts.show(text: L("mobileDownloadStarted"), tone: .success, systemImage: FluxSymbol.retry)
         }) { session throws(HostError) in
-            try await session.delete(task.taskId, deleteFiles: true)
-            _ = try await session.createTask(CreateTaskRequest(
-                url: task.url,
-                fileName: task.fileName,
-                saveDir: task.saveDir,
-                queueId: task.queueId,
-                freshDownload: true
-            ))
+            _ = try await session.redownloadTask(task)
         }
     }
 

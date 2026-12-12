@@ -303,7 +303,7 @@ async fn add(
         .unwrap()
 }
 
-async fn completed(engine: &mut Engine, done: &mut mpsc::Receiver<TaskDone>, id: &str) -> TaskInfo {
+async fn terminal(engine: &mut Engine, done: &mut mpsc::Receiver<TaskDone>, id: &str) -> TaskInfo {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let next = done.recv().await.unwrap();
@@ -315,7 +315,11 @@ async fn completed(engine: &mut Engine, done: &mut mpsc::Receiver<TaskDone>, id:
     })
     .await
     .expect("download reached a terminal state");
-    let task = engine.db.load_task_by_id(id).await.unwrap().unwrap();
+    engine.db.load_task_by_id(id).await.unwrap().unwrap()
+}
+
+async fn completed(engine: &mut Engine, done: &mut mpsc::Receiver<TaskDone>, id: &str) -> TaskInfo {
+    let task = terminal(engine, done, id).await;
     assert_eq!(task.status, 3, "{}", task.error_message);
     task
 }
@@ -1242,6 +1246,15 @@ async fn staged_reuse_preserves_verified_sha512_checksum() {
 
 #[tokio::test]
 async fn redownloading_the_last_duplicate_cannot_overwrite_the_original() {
+    redownload_last_duplicate(false).await;
+}
+
+#[tokio::test]
+async fn failed_redownload_of_the_last_duplicate_preserves_the_original() {
+    redownload_last_duplicate(true).await;
+}
+
+async fn redownload_last_duplicate(checksum_must_fail: bool) {
     use std::sync::atomic::AtomicBool;
 
     let (work, mut engine, mut done) = fixture().await;
@@ -1276,7 +1289,11 @@ async fn redownloading_the_last_duplicate_cannot_overwrite_the_original() {
         &server,
         &dir,
         "duplicate.bin",
-        String::new(),
+        if checksum_must_fail {
+            checksum()
+        } else {
+            String::new()
+        },
         false,
     )
     .await;
@@ -1285,6 +1302,7 @@ async fn redownloading_the_last_duplicate_cannot_overwrite_the_original() {
     assert_eq!(path(&task), original);
 
     changed.store(true, Ordering::Relaxed);
+    engine.manager.set_max_auto_retries(0);
     engine
         .manager
         .set_file_exists_behavior(FileExistsBehavior::Overwrite);
@@ -1295,11 +1313,25 @@ async fn redownloading_the_last_duplicate_cannot_overwrite_the_original() {
             .await
             .unwrap()
     );
-    let copy = completed(&mut engine, &mut done, &duplicate).await;
+    let copy = terminal(&mut engine, &mut done, &duplicate).await;
     assert!(!copy.duplicate_download);
     assert_ne!(path(&copy), original);
     assert_eq!(tokio::fs::read(&original).await.unwrap(), DATA);
-    assert_eq!(tokio::fs::read(path(&copy)).await.unwrap(), DIFFERENT);
+    let owner = engine.db.load_task_by_id(&owner).await.unwrap().unwrap();
+    assert_eq!(owner.status, 3);
+    assert_eq!(path(&owner), original);
+    if checksum_must_fail {
+        assert_eq!(copy.status, 4, "{}", copy.error_message);
+        assert!(
+            copy.error_message.contains("checksum"),
+            "{}",
+            copy.error_message
+        );
+        assert!(!path(&copy).exists());
+    } else {
+        assert_eq!(copy.status, 3, "{}", copy.error_message);
+        assert_eq!(tokio::fs::read(path(&copy)).await.unwrap(), DIFFERENT);
+    }
     engine.manager.shutdown().await;
 }
 

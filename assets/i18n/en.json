@@ -3656,7 +3656,7 @@
   "mobileMovedToQueueNamed": "Moved to queue · {name}",
   "mobileDeleteNTitle": "Delete {n} tasks?",
   "mobileDeleteNMessage": "Choose whether to also delete the downloaded files. This cannot be undone.",
-  "mobileRedownloadMessage": "This deletes the task and any downloaded file, then downloads \"{fileName}\" again from the original link.",
+  "mobileRedownloadMessage": "Download \"{fileName}\" again from the original link? The previous file will be deleted unless another task shares it.",
   "mobileChangeUrl": "Change Source",
   "mobileChangeUrlDone": "Download source updated",
   "mobileShareLink": "Share Link",

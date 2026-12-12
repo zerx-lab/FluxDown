@@ -1442,6 +1442,11 @@ pub(crate) mod tests {
         for (output, content) in [
             ("stream.M3U8", playlist.as_slice()),
             ("playlist.bin", playlist.as_slice()),
+            ("list.txt", b"segment.ts\n".as_slice()),
+            (
+                "output/list.txt",
+                b"\"segment,000.ts\",0.000000,1.500000\r\n".as_slice(),
+            ),
             ("movie.FFCONCAT", b"file 'segment.ts'\n".as_slice()),
             (
                 "concat.bin",
@@ -1472,6 +1477,9 @@ pub(crate) mod tests {
                 .expect("invalid products fall back to engine remux");
             assert!(matches!(decision, RemuxDecision::Plan(_)), "{output}");
         }
+        let segment = workspace.root().join("segment.ts");
+        drop(workspace);
+        assert!(!segment.exists());
     }
 
     #[tokio::test]

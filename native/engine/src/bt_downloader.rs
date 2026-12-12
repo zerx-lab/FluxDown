@@ -4007,6 +4007,12 @@ fn path_has_expected_file_len(path: &Path, expected_len: u64) -> bool {
         .unwrap_or(false)
 }
 
+async fn record_completion_kind(db: &Db, id: &str, path: &Path) -> Result<(), DownloadError> {
+    let kind = tokio::fs::metadata(path).await?;
+    db.update_task_directory(id, kind.is_dir()).await?;
+    Ok(())
+}
+
 async fn completion_path_busy(db: &Db, path: &Path) -> bool {
     let busy = db.is_bt_move_path(path).await || db.intermediate_outputs.overlaps(path).await;
     #[cfg(feature = "plugins")]
@@ -4020,7 +4026,7 @@ async fn plan_completion_outputs(
 ) -> Result<Option<PlannedCompletion>, DownloadError> {
     use crate::download_manager::content_reuse::linked_path_in;
 
-    let _publication = db.lock_reuse_publication().await;
+    let _publication = db.lock_bt_publication().await?;
     let busy = |path: &Path| {
         DownloadError::Other(format!("file operations are busy at {}", path.display()))
     };
@@ -7648,6 +7654,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
             // 发完成信号——file_name 指向真实存在的磁盘名。
             // Completion is committed below, after the seeding transition also succeeds.
 
+            // The selected layout can be a single file even for multi-file metadata.
+            record_completion_kind(&db, &task_id, &save_path.join(&completed_name)).await?;
+
             // Compute the upload stats that accompany the completed signal.
             let uploaded_bytes = db.get_task_uploaded_bytes(&task_id).await?;
             let completed_uploaded_bytes = stats
@@ -10683,6 +10692,44 @@ mod tests {
         {
             crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
         }
+    }
+
+    #[tokio::test]
+    async fn bt_completion_records_the_actual_output_kind_before_rescan() {
+        let root = unique_test_dir("completion_kind");
+        std::fs::create_dir_all(root.join("album")).unwrap();
+        std::fs::write(root.join("track"), b"audio").unwrap();
+        let db = crate::db::Db::connect("sqlite::memory:").await.unwrap();
+        for (name, directory) in [("album", true), ("track", false)] {
+            db.insert_task(
+                name,
+                "magnet:?xt=test",
+                name,
+                &root.to_string_lossy(),
+                1,
+                5,
+                "",
+                "",
+                "",
+                1,
+            )
+            .await
+            .unwrap();
+            db.update_task_directory(name, !directory).await.unwrap();
+            super::record_completion_kind(&db, name, &root.join(name))
+                .await
+                .unwrap();
+            db.update_task_status(name, 3, "").await.unwrap();
+            assert_eq!(
+                db.load_task_by_id(name)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_directory,
+                directory
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

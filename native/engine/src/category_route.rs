@@ -1683,8 +1683,7 @@ mod tests {
         assert!(
             db.complete_reused_file(
                 "other",
-                aliased_dir,
-                name,
+                (aliased_dir, name),
                 7,
                 &format!("sha256={}", "0".repeat(64)),
                 crate::file_exists::ExistsDecision::None,

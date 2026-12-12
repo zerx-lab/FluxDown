@@ -262,10 +262,9 @@ impl ReuseSession {
         let (tx, rx) = oneshot::channel();
         match find(
             db,
-            &self.default_dir,
+            (&self.default_dir, &self.gate),
             task_id,
             ReuseQuery::Expected { digest, size },
-            &self.gate,
             cancel,
             tx,
         )
@@ -291,10 +290,9 @@ impl ReuseSession {
         let (tx, rx) = oneshot::channel();
         let Some(found) = find(
             db,
-            &self.default_dir,
+            (&self.default_dir, &self.gate),
             task_id,
             ReuseQuery::Staged { path, size },
-            &self.gate,
             cancel,
             tx,
         )
@@ -599,13 +597,11 @@ struct ReuseSearch {
     stage: Option<(String, VerifiedFile)>,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn find(
     db: &Db,
-    default_dir: &str,
+    (default_dir, gate): (&str, &Arc<Semaphore>),
     task_id: &str,
     query: ReuseQuery<'_>,
-    gate: &Arc<Semaphore>,
     cancel: &CancellationToken,
     reply: oneshot::Sender<ReuseReply>,
 ) -> Option<Result<ReuseSearch, FileHashError>> {
@@ -614,7 +610,7 @@ async fn find(
         ReuseQuery::Staged { path, size } => (None, Some(path), Some(size)),
     };
     let history = match db
-        .reuse_candidate_paths(task_id, expected.as_deref(), size.is_none())
+        .reuse_candidate_paths(task_id, expected.as_deref(), size)
         .await
     {
         Ok(paths) => paths,
@@ -732,7 +728,10 @@ fn search(
         return Ok(None);
     };
     let mut dirs = vec![entries];
-    while let Some(dir) = dirs.last_mut() {
+    // Unregistered files have no index. Reuse is opportunistic: a miss must
+    // not turn each download into a recursive scan of an entire NAS volume.
+    for _ in 0..128 {
+        let Some(dir) = dirs.last_mut() else { break };
         if cancel.is_cancelled() {
             return Ok(None);
         }
@@ -994,8 +993,7 @@ impl DownloadManager {
             .db
             .complete_reused_file(
                 task_id,
-                &candidate.save_dir,
-                &candidate.file_name,
+                (&candidate.save_dir, &candidate.file_name),
                 candidate.size,
                 &file_hash,
                 candidate.expected_decision,
@@ -1774,8 +1772,7 @@ mod tests {
         assert!(
             db.complete_reused_file(
                 "reuse",
-                &destination.to_string_lossy(),
-                name,
+                (&destination.to_string_lossy(), name),
                 6,
                 &crate::file_hash::hash_spec(HashAlgorithm::Sha256, &digest),
                 ExistsDecision::None,
@@ -1825,13 +1822,12 @@ mod tests {
             let (reply, _) = oneshot::channel();
             find(
                 &db,
-                dir,
+                (dir, &gate),
                 "reuse",
                 ReuseQuery::Expected {
                     digest: &candidate.digest,
                     size: Some(size),
                 },
-                &gate,
                 &cancel,
                 reply,
             )
@@ -1921,7 +1917,7 @@ mod tests {
             .await
             .expect("clear outcome");
         let matching = db
-            .reuse_candidate_paths("new", Some(&digest), true)
+            .reuse_candidate_paths("new", Some(&digest), None)
             .await
             .expect("hash query");
         assert_eq!(
@@ -1929,7 +1925,7 @@ mod tests {
             vec![("owned".to_owned(), "primary.bin".to_owned())]
         );
         let all = db
-            .reuse_candidate_paths("new", Some(&digest), false)
+            .reuse_candidate_paths("new", Some(&digest), Some(8))
             .await
             .expect("history query");
         assert_eq!(
@@ -1938,6 +1934,41 @@ mod tests {
                 ("owned".to_owned(), "primary.bin".to_owned()),
                 ("owned".to_owned(), "artifact.bin".to_owned()),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unique_downloads_do_not_fetch_unrelated_reuse_history() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        for n in 0..512 {
+            db.insert_task(
+                &format!("old-{n}"),
+                "https://example.com/a",
+                "a.bin",
+                "history",
+                1,
+                n + 1,
+                "",
+                "",
+                "",
+                3,
+            )
+            .await
+            .unwrap();
+        }
+        for size in 1024..1040 {
+            assert!(
+                db.reuse_candidate_paths("new", None, Some(size))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            db.reuse_candidate_paths("new", None, Some(42))
+                .await
+                .unwrap(),
+            [("history".to_owned(), "a.bin".to_owned())]
         );
     }
 

@@ -417,8 +417,27 @@ pub(crate) struct CompletionHookOutputs(Arc<CompletionHookState>);
 #[derive(Default)]
 struct CompletionHookState {
     paths: Mutex<Vec<Arc<Path>>>,
-    tools: Mutex<Vec<Arc<ToolWriteArea>>>,
+    tools: Mutex<Vec<Arc<ToolWriteScope>>>,
     finished: tokio::sync::Notify,
+}
+
+// Register before releasing the publication gate. Until the first actual
+// conflict check, an uninspected scope prevents opportunistic reuse without
+// walking the user's download tree.
+struct ToolWriteScope {
+    work: PathBuf,
+    area: tokio::sync::OnceCell<ToolWriteArea>,
+}
+
+impl ToolWriteScope {
+    async fn inspect(&self) -> io::Result<&ToolWriteArea> {
+        self.area
+            .get_or_try_init(|| async {
+                let work = self.work.clone();
+                tokio::task::spawn_blocking(move || ToolWriteArea::observe(work)).await?
+            })
+            .await
+    }
 }
 
 /// Relative tool arguments and implicit outputs stay under the working
@@ -449,27 +468,30 @@ impl ToolWriteArea {
                 let entry = entry?;
                 let path = entry.path();
                 let metadata = entry.metadata()?;
-                let is_symlink = metadata.is_symlink();
-                let metadata = if is_symlink {
-                    match fs::metadata(&path) {
-                        Ok(metadata) => metadata,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                        Err(error) => return Err(error),
+                #[cfg(windows)]
+                let is_alias = {
+                    use std::os::windows::fs::MetadataExt as _;
+                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                };
+                #[cfg(not(windows))]
+                let is_alias = metadata.is_symlink();
+                // Track a file symlink's target path as well as its current
+                // identity: a later publication could replace the target.
+                // Unresolved aliases cannot be classified safely.
+                let (path, metadata) = if is_alias {
+                    let resolved = fs::canonicalize(path)?;
+                    if !resolved.starts_with(&area.roots[0]) && !area.roots.contains(&resolved) {
+                        area.roots.push(resolved.clone());
                     }
+                    let metadata = fs::metadata(&resolved)?;
+                    (resolved, metadata)
                 } else {
-                    metadata
+                    (path, metadata)
                 };
                 if metadata.is_dir() {
-                    let root = if is_symlink {
-                        fs::canonicalize(path)?
-                    } else {
-                        path
-                    };
-                    if !root.starts_with(&area.roots[0]) && !area.roots.contains(&root) {
-                        area.roots.push(root.clone());
-                    }
-                    directories.push(root);
-                } else if let Some(identity) = file_identity(&path, &metadata, !is_symlink)? {
+                    directories.push(path);
+                } else if let Some(identity) = file_identity(&path, &metadata, !is_alias)? {
                     area.aliases.insert(identity);
                 }
             }
@@ -514,20 +536,55 @@ impl CompletionHookOutputs {
         }
     }
 
-    pub(super) fn protect_tool(&self, area: ToolWriteArea) -> ToolWriteLease {
-        let area = Arc::new(area);
+    pub(super) fn protect_tool(&self, work: PathBuf) -> ToolWriteLease {
+        let scope = Arc::new(ToolWriteScope {
+            work,
+            area: tokio::sync::OnceCell::new(),
+        });
         self.0
             .tools
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(area.clone());
+            .push(scope.clone());
         ToolWriteLease {
-            area,
+            scope,
             state: self.0.clone(),
         }
     }
 
-    fn live_tools(&self) -> Vec<Arc<ToolWriteArea>> {
+    // BT publication must distinguish actual conflicts from unrelated tools.
+    // A tool can start during inspection, so recheck while holding the same
+    // gate the bridge takes to register its lease.
+    #[cfg(feature = "bt")]
+    pub(crate) async fn lock_for_move<'a>(
+        &self,
+        db: &'a Db,
+    ) -> io::Result<tokio::sync::MutexGuard<'a, ()>> {
+        loop {
+            let publication = db.lock_reuse_publication().await;
+            let finished = self.0.finished.notified();
+            let pending = self
+                .0
+                .tools
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .find(|scope| scope.area.get().is_none())
+                .cloned();
+            let Some(scope) = pending else {
+                return Ok(publication);
+            };
+            drop(publication);
+            if let Err(error) = scope.inspect().await {
+                // If the tree is inaccessible, wait for the writer to retire
+                // rather than guessing at aliases or failing an unrelated BT job.
+                tracing::debug!(%error, "waiting for uninspectable plugin tool to finish");
+                finished.await;
+            }
+        }
+    }
+
+    fn live_tools(&self) -> Vec<Arc<ToolWriteScope>> {
         self.0
             .tools
             .lock()
@@ -549,7 +606,10 @@ impl CompletionHookOutputs {
                 return true;
             }
         }
-        for area in self.live_tools() {
+        for scope in self.live_tools() {
+            let Some(area) = scope.area.get() else {
+                return true;
+            };
             if area.contains(path).await.unwrap_or(true) {
                 return true;
             }
@@ -562,7 +622,10 @@ impl CompletionHookOutputs {
         if overlaps_protected_paths(self.live_paths(), path).await {
             return true;
         }
-        for area in self.live_tools() {
+        for scope in self.live_tools() {
+            let Some(area) = scope.area.get() else {
+                return true;
+            };
             if area.contains(path).await.unwrap_or(true) {
                 return true;
             }
@@ -603,8 +666,14 @@ impl Drop for CompletionHookOutput {
 }
 
 pub(super) struct ToolWriteLease {
-    area: Arc<ToolWriteArea>,
+    scope: Arc<ToolWriteScope>,
     state: Arc<CompletionHookState>,
+}
+
+impl ToolWriteLease {
+    pub(super) async fn inspect(&self) -> io::Result<&ToolWriteArea> {
+        self.scope.inspect().await
+    }
 }
 
 impl Drop for ToolWriteLease {
@@ -613,7 +682,7 @@ impl Drop for ToolWriteLease {
             .tools
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|area| !Arc::ptr_eq(area, &self.area));
+            .retain(|scope| !Arc::ptr_eq(scope, &self.scope));
         self.state.finished.notify_waiters();
     }
 }

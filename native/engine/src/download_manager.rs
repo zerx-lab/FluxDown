@@ -3345,8 +3345,8 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             crate::intercept::InterceptStage::Finalize,
         );
     if allow_reuse {
-        allow_reuse = match params.db.get_exists_decision(&task_id).await {
-            Ok(decision) => decision.is_empty(),
+        allow_reuse = match params.db.can_search_reuse(&task_id).await {
+            Ok(eligible) => eligible,
             Err(error) => {
                 tracing::warn!(%error, "could not read file-exists decision for SHA-256 reuse");
                 false
@@ -20409,7 +20409,7 @@ impl DownloadManager {
             .await
             .map_err(|error| FileHashError::Failed(format!("{error:#}")))?
             .ok_or(FileHashError::NotFound)?;
-        if task.status != 3 || task.file_missing {
+        if task.status != 3 || task.file_missing || task.is_directory {
             return Err(FileHashError::NotEligible);
         }
         if self.active_tasks.contains_key(task_id) || self.bt_move_running(task_id) {
@@ -20452,6 +20452,22 @@ impl DownloadManager {
             tokio::select! {
                 () = token.cancelled() => return outcome,
                 () = completion_hooks.wait_for(&path) => {}
+            }
+            // onDone may have registered a companion while the primary was leased.
+            #[cfg(feature = "plugins")]
+            match db
+                .has_other_task_artifacts(&outcome.task_id, &outcome.file_name)
+                .await
+            {
+                Ok(false) => {}
+                Ok(true) => {
+                    outcome.result = Err(FileHashError::NotEligible);
+                    return outcome;
+                }
+                Err(error) => {
+                    outcome.result = Err(FileHashError::Failed(format!("{error:#}")));
+                    return outcome;
+                }
             }
             let _permit = tokio::select! {
                 permit = gate.acquire_owned() => match permit {
@@ -22774,6 +22790,40 @@ mod tests {
         if let Err(error) = std::fs::remove_dir_all(&dir) {
             eprintln!("cleanup {}: {error}", dir.display());
         }
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn file_hash_rechecks_companions_after_completion_hook() {
+        use crate::file_hash::{FileHashError, HashAlgorithm};
+
+        let dir = FiletrackTestDir::new("hash_after_hook");
+        let path = dir.0.join("video.bin");
+        std::fs::write(&path, b"video").unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        insert_task_at_status(&db, "video", &dir.0.to_string_lossy(), "video.bin", 3).await;
+        let manager = sched_manager(&db, 1);
+        let writer = db.completion_hook_outputs.protect(path);
+        let check = manager
+            .file_hash_future("video", HashAlgorithm::Sha256, None)
+            .await
+            .unwrap();
+        tokio::pin!(check);
+        assert!(futures_util::poll!(&mut check).is_pending());
+        db.add_task_artifact("video", "captions.srt").await.unwrap();
+        drop(writer);
+        assert!(matches!(
+            check.await.result,
+            Err(FileHashError::NotEligible)
+        ));
+        assert!(
+            db.load_task_by_id("video")
+                .await
+                .unwrap()
+                .unwrap()
+                .file_hash
+                .is_empty()
+        );
     }
 
     /// 手动计算（`daemon.task.hash`，详情打开即算）与自动计算共用一个闸门：闸门被占用时
@@ -26835,8 +26885,7 @@ mod tests {
         assert!(
             db.complete_reused_file(
                 "duplicate",
-                &alias_dir,
-                "shared.bin",
+                (&alias_dir, "shared.bin"),
                 12,
                 &format!("sha256={}", "0".repeat(64)),
                 crate::file_exists::ExistsDecision::None,
@@ -29041,8 +29090,7 @@ mod tests {
             assert!(
                 db.complete_reused_file(
                     &owner,
-                    &alias.to_string_lossy(),
-                    &sidecar,
+                    (&alias.to_string_lossy(), &sidecar),
                     5,
                     &format!("sha256={}", "0".repeat(64)),
                     crate::file_exists::ExistsDecision::None,
@@ -31044,8 +31092,7 @@ mod tests {
         assert!(
             db.complete_reused_file(
                 id,
-                save_dir,
-                "existing.bin",
+                (save_dir, "existing.bin"),
                 16,
                 &format!("sha256={}", "0".repeat(64)),
                 crate::file_exists::ExistsDecision::None,

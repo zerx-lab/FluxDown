@@ -875,7 +875,10 @@ async fn acquire_move_paths(
 
     // Register both endpoints atomically against reuse and other mutators,
     // then let unrelated paths publish while the blocking copy is underway.
-    let _publication = db.lock_reuse_publication().await;
+    let _publication = db
+        .lock_bt_publication()
+        .await
+        .map_err(|error| format!("cannot check BT move aliases: {error}"))?;
     let links = db
         .reused_file_paths()
         .await

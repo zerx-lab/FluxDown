@@ -24,6 +24,7 @@ import com.fluxdown.app.shell.LocalAppearance
 import com.fluxdown.core.host.HostErrorCode
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.host.HostSession
+import com.fluxdown.core.host.redownloadTask
 import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskProtocol
 import com.fluxdown.core.model.TaskStatus
@@ -252,7 +253,7 @@ class TaskActions(
     fun canRedownload(task: Task): Boolean =
         (task.status == TaskStatus.Completed || task.status == TaskStatus.Failed) && !task.url.startsWith("torrent-file://")
 
-    /** 重新下载需确认：删除任务与已有文件后按原参数重建（GPUI `DownloadsCommand::Redownload` 同语义）。 */
+    /** 重新下载需确认；由主机判断是原地重启还是重建。 */
     fun confirmRedownload(task: Task) {
         if (!guard()) return
         if (!canRedownload(task)) {
@@ -276,16 +277,7 @@ class TaskActions(
     private fun redownload(task: Task) = run({
         overlays.toast(s(R.string.mobileDownloadStarted), FluxToastKind.Accent, FluxIcons.RotateCw)
     }) {
-        delete(task.taskId, true)
-        createTask(
-            com.fluxdown.core.host.CreateTaskRequest(
-                url = task.url,
-                fileName = task.fileName,
-                saveDir = task.saveDir,
-                queueId = task.queueId,
-                freshDownload = true,
-            ),
-        )
+        redownloadTask(task)
     }
 
     fun rename(task: Task) {

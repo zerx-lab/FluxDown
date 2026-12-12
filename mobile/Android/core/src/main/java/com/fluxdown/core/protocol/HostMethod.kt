@@ -31,6 +31,7 @@ object HostMethod {
     /** 切换 BT 选片（`SetTaskPiecePickingParams`）：省略的字段保持不变；非 BT 或不存在返回 `not-found`。 */
     const val daemonTaskSetPiecePicking = "daemon.task.setPiecePicking"
     const val daemonTaskDelete = "daemon.task.delete"
+    const val daemonTaskRestartFile = "daemon.task.restartFile"
     const val daemonTaskPauseAll = "daemon.task.pauseAll"
     const val daemonTaskResumeAll = "daemon.task.resumeAll"
     const val daemonTaskRescan = "daemon.task.rescan"

@@ -13,6 +13,10 @@ import com.fluxdown.core.model.SelectionRequest
 import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskGroup
 import com.fluxdown.core.model.TaskRuntime
+import com.fluxdown.core.protocol.HostMethod
+import com.fluxdown.core.protocol.boolOrNull
+import com.fluxdown.core.protocol.callJson
+import com.fluxdown.core.protocol.jsonObject
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -68,6 +72,24 @@ interface HostSession {
     // 通用通道：任意 `daemon.*` / `agent.*` 方法（其它前缀抛 InvalidArgument）。
     /** [paramsJson] 与返回值都是协议 serde wire 的 JSON 文本（camelCase）；无结果时返回 `"null"`。 */
     suspend fun call(method: String, paramsJson: String? = null): String
+}
+
+/** 共享或缺失的文件由主机原地重启；仅当主机确认可重建时才新建任务。 */
+suspend fun HostSession.redownloadTask(task: Task): String {
+    val recreate = callJson(
+        HostMethod.daemonTaskRestartFile,
+        jsonObject("taskId" to task.taskId, "recreateIfPresent" to true),
+    ).boolOrNull ?: throw HostException(HostErrorCode.Internal, message = "daemon.task.restartFile: expected boolean")
+    if (!recreate) return task.taskId
+    return createTask(
+        CreateTaskRequest(
+            url = task.url,
+            fileName = task.fileName,
+            saveDir = task.saveDir,
+            queueId = task.queueId,
+            freshDownload = true,
+        ),
+    )
 }
 
 /** `CreateTaskRequest` 的移动端子集（N1 / N2）；空串 = 由引擎推断 / 跟随全局。 */

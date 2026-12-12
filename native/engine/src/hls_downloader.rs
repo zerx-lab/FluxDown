@@ -3018,8 +3018,7 @@ async fn finalize_recording_inner(
         p,
         &dest_path,
         &steps,
-        workspace.as_ref(),
-        ffmpeg.as_deref(),
+        (workspace.as_ref(), ffmpeg.as_deref()),
         cancel,
         separate_audio.is_some(),
         &avoid,
@@ -3193,13 +3192,14 @@ struct Converted {
 /// 把已定稿的单轨 `src` 按 `steps` 转封装 / 改扩展名,按占名协议落到 `<stem>.<ext>`。
 /// 无需改动、取消或失败时返回 `None`(保留 `src` 按原名完成)。转封装产物不删除 `src`,
 /// 由调用方在落库后清理。
-#[allow(clippy::too_many_arguments)]
 async fn convert_single(
     p: &DownloadParams,
     src: &Path,
     steps: &[crate::media_output::Step],
-    workspace: Option<&Arc<crate::media_output::RemuxWorkspace>>,
-    ffmpeg: Option<&Path>,
+    (workspace, ffmpeg): (
+        Option<&Arc<crate::media_output::RemuxWorkspace>>,
+        Option<&Path>,
+    ),
     cancel: &tokio_util::sync::CancellationToken,
     companion_audio: bool,
     avoid: &std::collections::HashSet<String>,

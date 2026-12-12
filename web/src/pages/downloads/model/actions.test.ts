@@ -124,8 +124,30 @@ describe('Re-download', () => {
     jest.restoreAllMocks()
   })
 
-  test('requests a fresh transfer after deleting the old task', async () => {
-    spyOn(rpc.daemon.task, 'delete').mockImplementation(async () => ({ ok: true }))
+  test('leaves a shared output alone when the daemon restarted the task or refused the restart', async () => {
+    const calls: unknown[] = []
+    spyOn(rpc.daemon.task, 'delete').mockImplementation(async () => {
+      calls.push('delete')
+      return { ok: true }
+    })
+    spyOn(rpc.daemon.task, 'create').mockImplementation(async () => {
+      calls.push('create')
+      return { taskId: 'new' }
+    })
+    spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async (params) => {
+      calls.push(params)
+      if (calls.length > 1) throw new Error('restart refused')
+      return false
+    })
+
+    expect(await redownloadViews([finished])).toBe(true)
+    expect(await redownloadViews([finished])).toBe(false)
+    const restart = { taskId: dto.taskId, recreateIfPresent: true }
+    expect(calls).toEqual([restart, restart])
+  })
+
+  test('requests a fresh transfer only when the daemon authorized recreation', async () => {
+    spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async () => true)
     const creates: Parameters<typeof rpc.daemon.task.create>[0][] = []
     spyOn(rpc.daemon.task, 'create').mockImplementation(async (params) => {
       creates.push(params)

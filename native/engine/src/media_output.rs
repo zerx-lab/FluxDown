@@ -1387,7 +1387,7 @@ fn is_manifest_header(head: &[u8]) -> bool {
         return rest.first().is_none_or(u8::is_ascii_whitespace);
     }
     if !head.starts_with(b"<") {
-        return false;
+        return is_segment_list(head);
     }
     let mut xml = NsReader::from_reader(head);
     loop {
@@ -1408,6 +1408,36 @@ fn is_manifest_header(head: &[u8]) -> bool {
             _ => return false,
         }
     }
+}
+
+// FFmpeg's flat and CSV segment lists have no magic or fixed extension.
+// Inspect the entry itself, not the proposed final name or the existence of
+// sidecars: the referenced segments may already have been cleaned up.
+fn is_segment_list(head: &[u8]) -> bool {
+    let Some(line) = head.split(|b| matches!(b, b'\r' | b'\n')).next() else {
+        return false;
+    };
+    let Ok(line) = std::str::from_utf8(line.trim_ascii()) else {
+        return false;
+    };
+    if line.is_empty() || line.chars().any(char::is_control) {
+        return false;
+    }
+    // Split from the right: the quoted filename may itself contain commas.
+    if let Some((prefix, end)) = line.rsplit_once(',')
+        && let Some((name, start)) = prefix.rsplit_once(',')
+        && !name.trim().is_empty()
+        && [start, end]
+            .iter()
+            .all(|s| s.trim().parse::<f64>().is_ok_and(f64::is_finite))
+    {
+        return true;
+    }
+    let name = line.split(['?', '#']).next().unwrap_or_default();
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// 相对路径安全：非空、无控制字符、非绝对 / 盘符、无空段 / `.` / `..`。
@@ -2048,6 +2078,25 @@ mod tests {
             assert!(warning.unwrap().contains("additional files"), "{sidecar}");
         }
 
+        // A muxer can reference already-staged files without writing a new
+        // sidecar. The source is still usable when the workspace goes away.
+        let staged = workspace.root().join(workspace.video());
+        let segment = global
+            .with_override(Some("txt"), Some("segment"), None, false)
+            .unwrap()
+            .unwrap();
+        for list in ["segment000.ts\n", "\"segment,000.ts\",0.000000,1.500000\n"] {
+            std::fs::write(&staged, list).unwrap();
+            let (result, warning) = produce(
+                &inputs,
+                &plan_steps(&segment, &global, SourceFormat::Mp4, false, true),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, Produced::Keep { ext: Some("mp4") }));
+            assert!(warning.unwrap().contains("self-contained"));
+        }
+
         // A format override can select a dependent muxer even without custom args.
         let playlist = global
             .with_override(Some("m3u8"), Some("hls"), None, false)
@@ -2067,6 +2116,8 @@ mod tests {
         );
         assert!(!save.join("stats.log").exists());
         drop(workspace);
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(&published).unwrap(), b"video");
         std::fs::remove_dir_all(save).unwrap();
     }
 }

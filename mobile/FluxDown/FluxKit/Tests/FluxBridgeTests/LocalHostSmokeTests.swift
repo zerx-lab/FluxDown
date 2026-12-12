@@ -58,10 +58,24 @@ struct LocalHostSmokeTests {
         let file = URL(fileURLWithPath: saveDir).appendingPathComponent("smoke.bin")
         #expect(try Data(contentsOf: file) == Self.payload)
 
+        let digest = SHA256.hash(data: Self.payload).map { String(format: "%02x", $0) }.joined()
+        let url = "http://127.0.0.1:\(server.port)/smoke.bin"
+        let duplicate = try await host.createTask(CreateTaskRequest(
+            url: url, fileName: "duplicate.bin", checksum: "sha256=\(digest)"
+        ))
+        #expect(await awaitCompletion(duplicate))
+        #expect(!FileManager.default.fileExists(atPath: file.deletingLastPathComponent().appendingPathComponent("duplicate.bin").path))
+        // The snapshot can predate the duplicate flag. Only the daemon can authorize recreation.
+        let restarted = try await host.redownloadTask(DownloadTask(
+            taskId: duplicate, url: url, fileName: file.lastPathComponent, saveDir: saveDir, status: .completed
+        ))
+        #expect(restarted == duplicate)
+        #expect(await awaitCompletion(restarted))
+        #expect(try Data(contentsOf: file) == Self.payload)
+
         // Leave an eligible local copy after removal so matching bytes alone
         // are not enough to complete the replacement.
         try await host.delete(taskId, deleteFiles: false)
-        let digest = SHA256.hash(data: Self.payload).map { String(format: "%02x", $0) }.joined()
         let replacement = try await host.createTask(CreateTaskRequest(
             url: "http://127.0.0.1:\(server.port)/smoke.bin",
             fileName: "fresh.bin",

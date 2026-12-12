@@ -6,6 +6,8 @@ import com.fluxdown.core.host.HostEvent
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.host.HostSession as HostPort
 import com.fluxdown.core.host.HostSignal
+import com.fluxdown.core.host.redownloadTask
+import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskStatus
 import com.fluxdown.core.protocol.AgentPreferences
 import com.fluxdown.core.protocol.HostSection
@@ -137,10 +139,28 @@ class LocalHostSmokeTest {
             assertEquals(payload.size.toLong(), downloaded.length())
             assertArrayEquals(payload, downloaded.readBytes())
 
+            val digest = MessageDigest.getInstance("SHA-256").digest(payload).joinToString("") { "%02x".format(it) }
+            val duplicate = host.createTask(
+                CreateTaskRequest(url = url(), fileName = "duplicate.bin", checksum = "sha256=$digest"),
+            )
+            withTimeout(step) { host.signals.first { isCompleted(it, duplicate) } }
+            assertFalse(File(downloaded.parentFile, "duplicate.bin").exists())
+            // A stale snapshot may not include duplicateDownload. Only the
+            // daemon can decide whether it is safe to recreate the task.
+            val restarted = host.redownloadTask(
+                Task(
+                    taskId = duplicate, url = url(), originUrl = "", fileName = downloaded.name,
+                    saveDir = downloaded.parentFile!!.absolutePath, status = TaskStatus.Completed,
+                    downloadedBytes = downloaded.length(), totalBytes = downloaded.length(),
+                ),
+            )
+            assertEquals(duplicate, restarted)
+            withTimeout(step) { host.signals.first { isCompleted(it, restarted) } }
+            assertArrayEquals(payload, downloaded.readBytes())
+
             // Leave another eligible copy so matching bytes alone are not
             // enough to complete the replacement.
             host.delete(taskId, deleteFiles = false)
-            val digest = MessageDigest.getInstance("SHA-256").digest(payload).joinToString("") { "%02x".format(it) }
             val replacement = host.createTask(
                 CreateTaskRequest(
                     url = url(),

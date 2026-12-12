@@ -206,6 +206,9 @@ const task = {
     call<OkResult>(METHOD.DAEMON_TASK_ADD_WEB_SEED, params),
   reannounce: (params: TaskIdParams) => call<OkResult>(METHOD.DAEMON_TASK_REANNOUNCE, params),
   delete: (params: TaskDeleteParams) => call<OkResult>(METHOD.DAEMON_TASK_DELETE, params),
+  /** Only `true` authorizes creation; otherwise the daemon restarted the existing task. */
+  restartFile: (params: TaskIdParams & { recreateIfPresent: true }) =>
+    call<boolean>(METHOD.DAEMON_TASK_RESTART_FILE, params),
   pauseAll: () => call<OkResult>(METHOD.DAEMON_TASK_PAUSE_ALL),
   resumeAll: () => call<OkResult>(METHOD.DAEMON_TASK_RESUME_ALL),
   /** 重新扫描已完成任务的目标文件是否仍存在。 */

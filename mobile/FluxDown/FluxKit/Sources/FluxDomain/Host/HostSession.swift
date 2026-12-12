@@ -55,7 +55,25 @@ public protocol HostSession: AnyObject, Sendable {
     func call(_ method: String, params: Data?) async throws(HostError) -> Data
 }
 
+private struct RestartFileParams: Encodable {
+    let taskId: String
+    let recreateIfPresent = true
+}
+
 public extension HostSession {
+    /// 共享或缺失的文件由主机原地重启；仅当主机确认可重建时才新建任务。
+    func redownloadTask(_ task: DownloadTask) async throws(HostError) -> String {
+        let recreate: Bool = try await call(HostMethod.daemonTaskRestartFile, params: RestartFileParams(taskId: task.taskId))
+        guard recreate else { return task.taskId }
+        return try await createTask(CreateTaskRequest(
+            url: task.url,
+            fileName: task.fileName,
+            saveDir: task.saveDir,
+            queueId: task.queueId,
+            freshDownload: true
+        ))
+    }
+
     /// 类型化调用：编码参数、调用、解码结果；编解码失败为 `HostError(.internal)`。
     func call<R: Decodable>(_ method: String, params: (some Encodable)?) async throws(HostError) -> R {
         let data = try await call(method, params: encodeParams(params, method: method))

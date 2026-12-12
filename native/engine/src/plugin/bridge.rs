@@ -35,14 +35,14 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
-use crate::download_manager::{content_reuse::ReusePublication, task_target_path};
+use crate::download_manager::task_target_path;
 use crate::intercept::FileScope;
 use crate::logger::{log_error, log_info, log_warn};
 use crate::multi_nic::is_fake_ip;
 use crate::proxy_config::ProxyConfig;
 
 use super::call_egress::{CallEgress, NetObserver};
-use super::manager::ToolWriteArea;
+use super::manager::ToolWriteLease;
 use super::runtime::{
     BridgeHttpRequest, BridgeHttpResponse, FfmpegAvailability, FfmpegOutcome, FfmpegSpec,
     PluginBridge, PluginError, PluginLogLevel, YtdlpAvailability, YtdlpOutcome, YtdlpSpec,
@@ -1734,6 +1734,46 @@ fn reqwest_error_detail(error: &reqwest::Error) -> String {
     detail
 }
 
+// Implicit outputs (for example segment templates) make an argv scan
+// insufficient. Reserve the work tree before checking for existing conflicts;
+// without one, there is no reason to enumerate unrelated files or aliases.
+async fn reserve_tool_writes(
+    db: &Db,
+    tool: &str,
+    work: &Path,
+) -> Result<ToolWriteLease, PluginError> {
+    let error = |error: &dyn std::fmt::Display| PluginError::Runtime(format!("{tool}: {error}"));
+    let (lease, moving) = {
+        let _publication = db.lock_reuse_publication().await;
+        let lease = db.completion_hook_outputs.protect_tool(work.to_owned());
+        (lease, db.moving_outputs.has_live_paths())
+    };
+    let links = db.reused_file_paths().await.map_err(|err| error(&err))?;
+    if moving || !links.is_empty() {
+        let area = lease.inspect().await.map_err(|err| error(&err))?;
+        if moving {
+            for root in &area.roots {
+                if db.is_bt_move_path(root).await {
+                    return Err(PluginError::Runtime(format!(
+                        "{tool}: a file move is in progress at {}",
+                        root.display()
+                    )));
+                }
+            }
+        }
+        for (_, dir, name) in links {
+            if let Some(path) = task_target_path(&dir, &name)
+                && area.contains(&path).await.map_err(|err| error(&err))?
+            {
+                return Err(PluginError::Runtime(format!(
+                    "{tool} cannot write in a directory containing a file used by another download"
+                )));
+            }
+        }
+    }
+    Ok(lease)
+}
+
 /// 在牢笼内执行受管外部工具（ffmpeg / ffprobe）的共用管线：参数校验（封网 +
 /// 封越牢）→ 牢笼 canonicalize + 可选 subdir 禁逃逸 → 超时裁剪 → 全局并发限流
 /// （`ffmpeg_sema`）→ off-actor 子进程（`prefix` 前置注入、stdin=null、
@@ -1806,35 +1846,10 @@ async fn run_jailed_tool(
         .await
         .map_err(|_| PluginError::Runtime(format!("{tool} semaphore closed")))?;
 
-    // Implicit outputs (for example segment templates) make an argv scan
-    // insufficient. Protect the actual writable subtree and existing aliases.
     let write_lease = if let Some(db) = publication_db
         && matches!(&file_scope, FileScope::Directory(_))
     {
-        let publication = ReusePublication::lock(db).await;
-        let error =
-            |error: &dyn std::fmt::Display| PluginError::Runtime(format!("{tool}: {error}"));
-        let scope = work.clone();
-        let area = tokio::task::spawn_blocking(move || ToolWriteArea::observe(scope))
-            .await
-            .map_err(|err| error(&err))?
-            .map_err(|err| error(&err))?;
-        for root in &area.roots {
-            publication
-                .ensure_not_moving(root)
-                .await
-                .map_err(|err| error(&err))?;
-        }
-        for (_, dir, name) in db.reused_file_paths().await.map_err(|err| error(&err))? {
-            if let Some(path) = task_target_path(&dir, &name)
-                && area.contains(&path).await.map_err(|err| error(&err))?
-            {
-                return Err(PluginError::Runtime(format!(
-                    "{tool} cannot write in a directory containing a file used by another download"
-                )));
-            }
-        }
-        Some(db.completion_hook_outputs.protect_tool(area))
+        Some(reserve_tool_writes(db, tool, &work).await?)
     } else {
         None
     };
@@ -2512,6 +2527,38 @@ mod tests {
         )?)
     }
 
+    #[cfg(all(unix, feature = "bt"))]
+    #[tokio::test]
+    async fn active_tool_blocks_aliases_but_not_unrelated_bt_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("fluxdown-tool-bt-{}", uuid::Uuid::new_v4()));
+        let work = root.join("work");
+        let outside = root.join("outside");
+        let original = root.join("original.bin");
+        let unrelated = root.join("unrelated.bin");
+        tokio::fs::create_dir_all(&work).await?;
+        tokio::fs::create_dir(&outside).await?;
+        tokio::fs::write(&original, b"shared").await?;
+        tokio::fs::write(&unrelated, b"other").await?;
+        tokio::fs::hard_link(&original, work.join("alias.bin")).await?;
+        std::os::unix::fs::symlink(&outside, work.join("linked"))?;
+
+        let bridge = test_bridge().await?;
+        let db = &bridge.db;
+        let hooks = &db.completion_hook_outputs;
+        let lease = super::reserve_tool_writes(db, "ffmpeg", &work).await?;
+        assert!(hooks.contains(&original).await);
+        let publication = hooks.lock_for_move(db).await?;
+        assert!(!hooks.overlaps(&unrelated).await);
+        assert!(hooks.overlaps(&original).await);
+        assert!(hooks.overlaps(&outside).await);
+        drop(publication);
+        drop(lease);
+        assert!(!hooks.overlaps(&original).await);
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn completion_ffmpeg_blocks_reuse_writes_but_remux_uses_private_workspace()
@@ -2545,11 +2592,16 @@ mod tests {
             ..Default::default()
         };
         let path = root.join("original.bin");
+        // A self-loop reliably fails traversal even when running as root.
+        // With no protected files it has nothing to do with this output.
+        let unrelated = root.join("unrelated");
+        std::os::unix::fs::symlink("unrelated", &unrelated)?;
         let run = bridge
             .run_ffmpeg("test@completion", root.clone().into(), spec.clone())
             .await?;
         assert_eq!(run.code, 0);
         assert_eq!(tokio::fs::read(&path).await?, b"changed");
+        tokio::fs::remove_file(unrelated).await?;
 
         tokio::fs::write(&path, b"data").await?;
         let save_dir = root.to_string_lossy();
@@ -2574,8 +2626,7 @@ mod tests {
                 .db
                 .complete_reused_file(
                     "reuse",
-                    &save_dir,
-                    "original.bin",
+                    (&save_dir, "original.bin"),
                     4,
                     "sha256=3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7",
                     crate::file_exists::ExistsDecision::None,
@@ -2610,9 +2661,16 @@ mod tests {
         tokio::fs::remove_file(outputs.join("result.bin")).await?;
         tokio::fs::hard_link(&path, outputs.join("result.bin")).await?;
         let err = bridge
-            .run_ffmpeg("test@completion", root.clone().into(), spec)
+            .run_ffmpeg("test@completion", root.clone().into(), spec.clone())
             .await
             .expect_err("a hard-link alias must not make the adopted bytes writable");
+        assert!(err.to_string().contains("used by another download"));
+        tokio::fs::remove_file(outputs.join("result.bin")).await?;
+        std::os::unix::fs::symlink(&path, outputs.join("result.bin"))?;
+        let err = bridge
+            .run_ffmpeg("test@completion", root.clone().into(), spec)
+            .await
+            .expect_err("a symlink must not make the adopted bytes writable");
         assert!(err.to_string().contains("used by another download"));
         assert_eq!(tokio::fs::read(&path).await?, b"data");
 
