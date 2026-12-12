@@ -353,6 +353,18 @@ impl DaemonService {
                 }))
             }
             method::DAEMON_TASK_CREATE => self.create_task(params).await,
+            method::DAEMON_TASK_CREATE_FROM_TORRENT => {
+                #[cfg(feature = "bt")]
+                {
+                    self.create_from_torrent(params).await
+                }
+                #[cfg(not(feature = "bt"))]
+                {
+                    Err(unsupported_error(
+                        "torrent import requires BitTorrent support",
+                    ))
+                }
+            }
             method::DAEMON_TASK_BROWSER_START => {
                 let params =
                     parse_params::<fluxdown_protocol::DaemonBrowserDownloadStartParams>(params)?;
@@ -2217,19 +2229,28 @@ impl DaemonService {
             method::DAEMON_SELECTION_RESOLVE => {
                 let resolution = parse_params::<SelectionResolutionDto>(params)?;
                 self.selections.resolve(resolution).map_err(|error| {
-                    let code = match error {
-                        crate::selection::SelectionError::NotFound => {
-                            ApplicationErrorCode::NotFound
+                    use crate::selection::SelectionError;
+                    let data = match error {
+                        SelectionError::NotFound => {
+                            RpcErrorData::new(ApplicationErrorCode::NotFound, false)
                         }
-                        crate::selection::SelectionError::Conflict => {
-                            ApplicationErrorCode::Conflict
+                        SelectionError::Conflict => {
+                            RpcErrorData::new(ApplicationErrorCode::Conflict, false)
                         }
-                        crate::selection::SelectionError::InvalidOutcome
-                        | crate::selection::SelectionError::HlsCancel => {
-                            ApplicationErrorCode::InvalidArgument
+                        SelectionError::InvalidOutcome | SelectionError::HlsCancel => {
+                            RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
+                        }
+                        SelectionError::InvalidSaveDir => {
+                            let mut data =
+                                RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
+                                    .with_reason(
+                                        fluxdown_protocol::ErrorReason::SaveDirUnavailable,
+                                    );
+                            data.field = Some("saveDir".to_owned());
+                            data
                         }
                     };
-                    RpcErrorObject::application(error.to_string(), RpcErrorData::new(code, false))
+                    RpcErrorObject::application(error.to_string(), data)
                 })?;
                 Ok(json!({ "ok": true }))
             }
@@ -2237,6 +2258,63 @@ impl DaemonService {
                 "method is not supported by this daemon build",
                 RpcErrorData::new(ApplicationErrorCode::Unsupported, false),
             )),
+        }
+    }
+
+    #[cfg(feature = "bt")]
+    async fn create_from_torrent(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {
+        self.demo_forbid("torrent attachments")?;
+        let params = parse_params::<fluxdown_protocol::DaemonCreateFromTorrentParams>(params)?;
+        let task = self.task(&params.task_id).ok_or_else(not_found)?;
+        let bytes = crate::torrent_import::read_completed_torrent(&task).await?;
+        if !self.task(&params.task_id).is_some_and(|current| {
+            current.status == 3
+                && !current.file_missing
+                && current.file_name == task.file_name
+                && current.save_dir == task.save_dir
+        }) {
+            return Err(RpcErrorObject::application(
+                "the source torrent task changed while reading its artifact",
+                RpcErrorData::new(ApplicationErrorCode::Conflict, false),
+            ));
+        }
+        let request = fluxdown_protocol::CreateTaskRequest {
+            url: format!("torrent-file://{}", task.file_name),
+            file_name: String::new(),
+            save_dir: task.save_dir,
+            queue_id: task.queue_id,
+            segments: 0,
+            cookies: String::new(),
+            referrer: String::new(),
+            proxy_url: String::new(),
+            user_agent: String::new(),
+            checksum: String::new(),
+            ignore_tls_errors: false,
+            headers: None,
+            torrent_b64: None,
+            method: None,
+            body: None,
+            audio_url: None,
+            start_paused: false,
+            http_user: String::new(),
+            http_password: String::new(),
+            save_site_auth: false,
+        };
+        match self
+            .actor
+            .execute(ActorOperation::CreateTask {
+                request: Box::new(request),
+                torrent_file_bytes: bytes,
+                hint_file_size: 0,
+                name_hint: String::new(),
+                unattended: false,
+                category_route: None,
+            })
+            .await
+        {
+            Ok(ActorResult::Created(task_id)) => Ok(json!({ "taskId": task_id })),
+            Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+            Err(error) => Err(actor_error(error)),
         }
     }
 
@@ -4180,7 +4258,9 @@ mod tests {
         method_name == fluxdown_protocol::method::DAEMON_GROUP_RESOLVE_PREVIEW
             || method_name.starts_with("daemon.plugin.")
             || method_name.starts_with("daemon.component.")
-            || (cfg!(not(feature = "bt")) && method_name.starts_with("daemon.bt.guard."))
+            || (cfg!(not(feature = "bt"))
+                && (method_name.starts_with("daemon.bt.guard.")
+                    || method_name == fluxdown_protocol::method::DAEMON_TASK_CREATE_FROM_TORRENT))
     }
 }
 

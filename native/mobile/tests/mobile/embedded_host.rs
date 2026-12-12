@@ -139,6 +139,14 @@ async fn embedded_agent_serves_an_agent_snapshot_over_a_local_connection() {
     let connection = connect(&agent).await;
     assert_eq!(connection.hello().role, ServiceRole::Agent);
     assert_eq!(connection.hello().protocol_version, PROTOCOL_VERSION);
+    assert_eq!(
+        connection
+            .hello()
+            .capabilities
+            .iter()
+            .any(|cap| cap == method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT),
+        cfg!(feature = "p2p")
+    );
 
     let response = connection
         .call(call_request(
@@ -167,6 +175,23 @@ async fn embedded_agent_serves_an_agent_snapshot_over_a_local_connection() {
             .await,
     );
     assert_eq!(pong, json!({ "ok": true }));
+
+    let import = connection
+        .call(call_request(
+            RequestId::Integer(8),
+            method::DAEMON_TASK_CREATE_FROM_TORRENT,
+            Some(json!({ "taskId": "missing" })),
+        ))
+        .await;
+    let RpcResponse::Failure(failure) = import else {
+        panic!("import unexpectedly accepted a missing artifact");
+    };
+    let expected = if cfg!(feature = "p2p") {
+        ApplicationErrorCode::NotFound
+    } else {
+        ApplicationErrorCode::Unsupported
+    };
+    assert_eq!(failure.error.data.map(|data| data.code), Some(expected));
 
     drop(connection);
     agent.shutdown().await;

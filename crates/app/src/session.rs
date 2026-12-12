@@ -12,8 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxdown_protocol::{
-    AgentEvent, AgentSnapshot, DaemonEvent, EventFrame, FrameVerdict, RpcErrorData, ServiceEvent,
-    Snapshot, SnapshotBody, accepted_runtime_status, apply_agent_event, judge_frame,
+    AgentEvent, AgentSnapshot, CompletedTaskWindowResume, DaemonEvent, EventFrame, FrameVerdict,
+    RpcErrorData, ServiceEvent, Snapshot, SnapshotBody, TaskWindowLaunch, WsServerMsg,
+    accepted_runtime_status, apply_agent_event, judge_frame,
 };
 use gpui::{App, Context, Entity, EventEmitter};
 
@@ -58,6 +59,142 @@ pub struct AgentSession {
     cold_start_grace_armed: bool,
     /// 当前连接的 agent 在 `system.hello` 里通告的能力；尚未连上过为空。
     capabilities: Vec<String>,
+    completed_resumes: CompletedResumes,
+    ui_ready: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TaskLaunchBootstrap {
+    Waiting,
+    Legacy,
+    Settled,
+}
+
+impl TaskLaunchBootstrap {
+    fn connected(negotiated: bool, delivered: bool) -> Self {
+        match (negotiated, delivered) {
+            (false, _) => Self::Legacy,
+            (true, false) => Self::Waiting,
+            (true, true) => Self::Settled,
+        }
+    }
+
+    pub(crate) fn legacy_task(self, task_id: String) -> Option<String> {
+        (self == Self::Legacy).then_some(task_id)
+    }
+}
+
+#[derive(Default)]
+struct CompletedResumes {
+    pending: Vec<CompletedTaskWindowResume>,
+    tasks_sampled_through: u64,
+}
+
+impl CompletedResumes {
+    fn replace_snapshot(&mut self, snapshot: &Snapshot, same_epoch: bool) {
+        self.tasks_sampled_through = snapshot.sequence;
+        let Some(body) = agent_body(snapshot).filter(|_| same_epoch) else {
+            self.pending.clear();
+            return;
+        };
+        // A reconnect skips frames up to the replacement snapshot. Status alone
+        // cannot distinguish two completed runs of the same task.
+        self.pending.retain(|proof| {
+            proof.sequence.is_some()
+                && body.task_window_completed_runs.get(&proof.task_id) == Some(&proof.run_id)
+        });
+    }
+
+    fn enqueue(&mut self, proof: CompletedTaskWindowResume) {
+        if !self
+            .pending
+            .iter()
+            .any(|entry| entry.run_id == proof.run_id)
+        {
+            self.pending.push(proof);
+        }
+    }
+
+    fn tables_loaded(&mut self, sampled_through: u64) {
+        self.tasks_sampled_through = self.tasks_sampled_through.max(sampled_through);
+    }
+
+    fn observe(&mut self, frame: &EventFrame) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let ServiceEvent::Agent(event) = &frame.event else {
+            return;
+        };
+        if event.replaces_daemon_snapshot() {
+            self.pending.retain(|proof| {
+                proof
+                    .sequence
+                    .is_some_and(|sequence| sequence >= frame.sequence)
+            });
+            return;
+        }
+        self.pending.retain(|proof| {
+            let Some(sequence) = proof.sequence else {
+                return true;
+            };
+            if frame.sequence <= sequence {
+                return true;
+            }
+            let id = &proof.task_id;
+            !match event {
+                AgentEvent::Daemon(DaemonEvent::TaskChanged(task)) => {
+                    &task.task_id == id && task.status != 3
+                }
+                AgentEvent::Daemon(DaemonEvent::TasksChanged(tasks)) => tasks
+                    .iter()
+                    .any(|task| &task.task_id == id && task.status != 3),
+                AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TaskProgress {
+                    task_id,
+                    status,
+                    ..
+                })) => task_id == id && *status != 3,
+                AgentEvent::Daemon(DaemonEvent::TaskDeleted { task_id }) => task_id == id,
+                AgentEvent::Daemon(DaemonEvent::TasksDeleted { task_ids }) => task_ids.contains(id),
+                AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TasksSnapshot { tasks })) => {
+                    !tasks
+                        .iter()
+                        .any(|task| &task.task_id == id && task.status == 3)
+                }
+                _ => false,
+            }
+        });
+    }
+
+    fn can_resolve(&self, snapshot: &Snapshot) -> bool {
+        self.pending.iter().any(|proof| {
+            proof
+                .sequence
+                .is_none_or(|sequence| sequence <= snapshot.sequence)
+        }) && snapshot.sequence >= self.tasks_sampled_through
+            && agent_body(snapshot).is_some_and(|body| !body.daemon.tables_loading())
+    }
+
+    fn resolve(&mut self, snapshot: &Snapshot) -> Vec<CompletedTaskWindowResume> {
+        if !self.can_resolve(snapshot) {
+            return Vec::new();
+        }
+        let Some(body) = agent_body(snapshot) else {
+            return Vec::new();
+        };
+        self.pending
+            .extract_if(.., |proof| {
+                proof
+                    .sequence
+                    .is_none_or(|sequence| sequence <= snapshot.sequence)
+            })
+            .filter(|proof| {
+                body.daemon
+                    .task(&proof.task_id)
+                    .is_some_and(|task| task.status == 3)
+            })
+            .collect()
+    }
 }
 
 impl EventEmitter<SessionSignal> for AgentSession {}
@@ -74,6 +211,8 @@ impl AgentSession {
             offline_notified: false,
             offline_generation: 0,
             cold_start_grace_armed: false,
+            completed_resumes: CompletedResumes::default(),
+            ui_ready: false,
         };
         session.schedule_offline_notice(OFFLINE_NOTICE_GRACE, cx);
         session
@@ -143,14 +282,35 @@ impl AgentSession {
         self.capabilities.iter().any(|item| item == capability)
     }
 
+    pub(crate) fn task_launch_bootstrap(&self) -> TaskLaunchBootstrap {
+        if self.current_agent_snapshot().is_none() {
+            return if self.offline_notified {
+                TaskLaunchBootstrap::Settled
+            } else {
+                TaskLaunchBootstrap::Waiting
+            };
+        }
+        TaskLaunchBootstrap::connected(
+            self.supports(fluxdown_protocol::method::CAPABILITY_CLIENT_UI_READY),
+            self.ui_ready && self.completed_resumes.pending.is_empty(),
+        )
+    }
+
     /// 把一批客户端事件逐个转为 [`SessionSignal`] 广播。
     pub fn ingest(&mut self, events: Vec<AgentClientEvent>, cx: &mut Context<Self>) {
         for event in events {
             match event {
                 AgentClientEvent::Snapshot(snapshot) => {
+                    self.ui_ready = false;
                     self._client
                         .submissions
                         .set_ready(agent_body(&snapshot).is_some_and(|body| body.daemon_connected));
+                    let same_epoch = self
+                        .latest
+                        .as_ref()
+                        .is_some_and(|old| old.epoch == snapshot.epoch);
+                    self.completed_resumes
+                        .replace_snapshot(&snapshot, same_epoch);
                     let snapshot = Arc::new(*snapshot);
                     self.tray_downloads_sequence = snapshot.sequence;
                     self.latest = Some(Arc::clone(&snapshot));
@@ -170,6 +330,7 @@ impl AgentSession {
                         .map(|snapshot| apply_frame(Arc::make_mut(snapshot), &mut frame))
                     {
                         Some(Ok(true)) if !self.stale => {
+                            self.completed_resumes.observe(&frame);
                             if tray_changed {
                                 self.tray_downloads_sequence = frame.sequence;
                             }
@@ -189,14 +350,23 @@ impl AgentSession {
                     }
                 }
                 AgentClientEvent::Capabilities(capabilities) => self.capabilities = capabilities,
+                AgentClientEvent::UiReady(launches) => {
+                    self.ui_ready = true;
+                    self.deliver_task_launches(launches, cx);
+                }
+                AgentClientEvent::CaptureLaunches(launches) => {
+                    self.deliver_task_launches(launches, cx);
+                }
                 AgentClientEvent::Stale => self.go_stale(cx),
                 AgentClientEvent::TablesLoaded(loaded) => {
+                    let sampled_through = loaded.tasks_sampled_through;
                     let installed = self
                         .latest
                         .as_mut()
                         .is_some_and(|snapshot| install_tables(Arc::make_mut(snapshot), *loaded));
                     match self.latest.as_ref() {
                         Some(snapshot) if installed => {
+                            self.completed_resumes.tables_loaded(sampled_through);
                             if !self.stale {
                                 cx.emit(SessionSignal::Snapshot(Arc::clone(snapshot)));
                             }
@@ -230,7 +400,63 @@ impl AgentSession {
                 }
             }
         }
+        if !self.stale
+            && self
+                .latest
+                .as_deref()
+                .is_some_and(|snapshot| self.completed_resumes.can_resolve(snapshot))
+        {
+            // Recheck on the entity when the preceding projection signals have
+            // reached the progress-window tracker, not a captured older row.
+            let session = cx.entity();
+            App::defer(cx, move |cx| {
+                let proofs = session.update(cx, |session, cx| {
+                    if session.stale {
+                        return Vec::new();
+                    }
+                    let proofs = session.latest.as_deref().map_or_else(Vec::new, |snapshot| {
+                        session.completed_resumes.resolve(snapshot)
+                    });
+                    cx.notify();
+                    proofs
+                });
+                for proof in proofs {
+                    crate::progress_windows::completed_external_resume(proof, cx);
+                }
+            });
+        }
         cx.notify();
+    }
+
+    fn deliver_task_launches(
+        &mut self,
+        mut launches: Vec<TaskWindowLaunch>,
+        cx: &mut Context<Self>,
+    ) {
+        for launch in launches.extract_if(.., |launch| {
+            matches!(launch, TaskWindowLaunch::CompletedResume(_))
+        }) {
+            if let TaskWindowLaunch::CompletedResume(proof) = launch {
+                self.completed_resumes.enqueue(proof);
+            }
+        }
+        if launches.is_empty() {
+            return;
+        }
+        // Let preceding snapshot and replay signals populate the window tracker first.
+        App::defer(cx, move |cx| {
+            for launch in launches {
+                match launch {
+                    TaskWindowLaunch::Started(id) => {
+                        crate::progress_windows::user_started_on_launch(id, cx);
+                    }
+                    TaskWindowLaunch::Resumed(id) => {
+                        crate::progress_windows::external_resumed(id, cx);
+                    }
+                    TaskWindowLaunch::CompletedResume(_) => unreachable!(),
+                }
+            }
+        });
     }
 
     /// 连接中断：立即停止并帧，但只在宽限内仍未恢复时才告知视图。
@@ -270,6 +496,9 @@ impl AgentSession {
         self._client.submissions.set_ready(false);
         self.stale = true;
         self.offline_notified = true;
+        // The existing grace timer preserves proofs across a quick reconnect.
+        // Once it expires, no undelivered proof may keep a windowless UI alive.
+        self.completed_resumes.pending.clear();
         self.offline_generation = self.offline_generation.wrapping_add(1);
         if let Some(snapshot) = self.latest.as_mut()
             && let SnapshotBody::Agent(body) = &mut Arc::make_mut(snapshot).body
@@ -482,11 +711,15 @@ forward_consumer!(
 #[cfg(test)]
 mod tests {
     use fluxdown_protocol::{
-        AgentEvent, DaemonEvent, EventFrame, ServiceEvent, Snapshot, SnapshotBody, TaskRuntimeDto,
+        AgentEvent, CompletedTaskWindowResume, DaemonEvent, EventFrame, ServiceEvent, Snapshot,
+        SnapshotBody, TaskRuntimeDto,
     };
 
-    use super::{apply_frame, install_tables};
-    use crate::agent_client::TablesLoaded;
+    use super::{
+        AgentSession, CompletedResumes, OFFLINE_NOTICE_GRACE, TaskLaunchBootstrap, apply_frame,
+        install_tables,
+    };
+    use crate::agent_client::{AgentClientEvent, TablesLoaded, detached_test_client};
 
     fn runtime_frame(epoch: &str, sequence: u64, active: u32) -> EventFrame {
         EventFrame {
@@ -691,6 +924,274 @@ mod tests {
         }
     }
 
+    #[test]
+    fn delayed_ready_proof_cannot_repeat_a_dismissed_cold_launch_toast() {
+        use fluxdown_ui_downloads::{
+            ProgressWindowEffect, ProgressWindowPrefs, ProgressWindowTracker, StartOrigin,
+            WindowContext,
+        };
+
+        let preferences = ProgressWindowPrefs {
+            progress: false,
+            completion: true,
+        };
+        let snapshot = completed_task_snapshot(3, 7);
+        let mut tracker = ProgressWindowTracker::default();
+        let snapshot_received = TaskLaunchBootstrap::connected(true, false);
+        if let Some(id) = snapshot_received.legacy_task("task".to_owned()) {
+            tracker.arm_created(&id, StartOrigin::External);
+        }
+        let early_toast = tracker.observe("task", 3, WindowContext::default(), preferences);
+        // If an early toast was shown, it has already been dismissed here.
+        // Neither an open window nor its cooldown can mask a second effect.
+        let mut proofs = CompletedResumes::default();
+        proofs.enqueue(resume_proof());
+        let [proof]: [CompletedTaskWindowResume; 1] = proofs
+            .resolve(&snapshot)
+            .try_into()
+            .expect("ready completion proof");
+        assert!(tracker.arm_completed_resume(&proof.task_id, proof.run_id));
+        let ready_toast = tracker.observe("task", 3, WindowContext::default(), preferences);
+        assert_eq!(
+            (early_toast, ready_toast),
+            (None, Some(ProgressWindowEffect::OpenCompletion))
+        );
+
+        let legacy = TaskLaunchBootstrap::connected(false, false);
+        let id = legacy
+            .legacy_task("legacy".to_owned())
+            .expect("old agent uses the CLI ID");
+        assert!(tracker.arm_created(&id, StartOrigin::External));
+        assert_eq!(
+            tracker.observe(&id, 3, WindowContext::default(), preferences),
+            Some(ProgressWindowEffect::OpenCompletion)
+        );
+    }
+
+    #[gpui::test]
+    fn cold_launch_proof_survives_quick_reconnect_but_expires_with_offline_grace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use fluxdown_protocol::TaskWindowLaunch;
+        use gpui::AppContext as _;
+        use std::sync::Arc;
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("detached client runtime"),
+        );
+        let client = detached_test_client(&runtime);
+        let session = cx.new(|cx| AgentSession::new(client, cx));
+        session.update(cx, |session, cx| {
+            session.ingest(
+                vec![
+                    AgentClientEvent::Capabilities(vec![
+                        fluxdown_protocol::method::CAPABILITY_CLIENT_UI_READY.to_owned(),
+                    ]),
+                    AgentClientEvent::Snapshot(Box::new(completed_task_snapshot(2, 5))),
+                    AgentClientEvent::UiReady(vec![TaskWindowLaunch::CompletedResume(
+                        resume_proof(),
+                    )]),
+                    AgentClientEvent::Stale,
+                ],
+                cx,
+            );
+            assert_eq!(
+                session.task_launch_bootstrap(),
+                TaskLaunchBootstrap::Waiting
+            );
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(OFFLINE_NOTICE_GRACE / 2);
+        cx.run_until_parked();
+
+        let mut reconnect = completed_task_snapshot(3, 8);
+        let SnapshotBody::Agent(body) = &mut reconnect.body else {
+            panic!("agent snapshot");
+        };
+        body.task_window_completed_runs
+            .insert("task".to_owned(), "a:6".to_owned());
+        body.daemon = body.daemon.paged_header();
+        session.update(cx, |session, cx| {
+            session.ingest(vec![AgentClientEvent::Snapshot(Box::new(reconnect))], cx);
+        });
+        // The first disconnect's timer must not expire a proof still waiting
+        // for the replacement connection's task page.
+        cx.executor().advance_clock(OFFLINE_NOTICE_GRACE);
+        cx.run_until_parked();
+        session.update(cx, |session, cx| {
+            assert_eq!(session.completed_resumes.pending, [resume_proof()]);
+            session.ingest(vec![AgentClientEvent::Stale], cx);
+            assert_eq!(
+                session.task_launch_bootstrap(),
+                TaskLaunchBootstrap::Waiting
+            );
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(OFFLINE_NOTICE_GRACE);
+        cx.run_until_parked();
+        session.update(cx, |session, _| {
+            assert!(session.completed_resumes.pending.is_empty());
+            assert_eq!(
+                session.task_launch_bootstrap(),
+                TaskLaunchBootstrap::Settled
+            );
+        });
+    }
+
+    fn resume_proof() -> CompletedTaskWindowResume {
+        CompletedTaskWindowResume {
+            task_id: "task".to_owned(),
+            run_id: "a:6".to_owned(),
+            sequence: Some(7),
+        }
+    }
+
+    fn completed_task_snapshot(status: i32, sequence: u64) -> Snapshot {
+        let mut snapshot = source_snapshot("a", sequence);
+        let SnapshotBody::Agent(body) = &mut snapshot.body else {
+            unreachable!();
+        };
+        body.daemon.tasks[0].status = status;
+        snapshot
+    }
+
+    fn project_task_status(
+        snapshot: &mut Snapshot,
+        proofs: &mut CompletedResumes,
+        sequence: u64,
+        status: i32,
+    ) {
+        let mut task = task_fixture("task");
+        task.status = status;
+        let mut frame = daemon_event_frame(sequence, DaemonEvent::TaskChanged(task));
+        assert_eq!(apply_frame(snapshot, &mut frame), Ok(true));
+        proofs.observe(&frame);
+    }
+
+    #[test]
+    fn completed_resume_waits_for_the_matching_projected_completion() {
+        let mut snapshot = completed_task_snapshot(2, 5);
+        let mut proofs = CompletedResumes::default();
+        proofs.enqueue(resume_proof());
+        assert!(
+            proofs.resolve(&snapshot).is_empty(),
+            "the paused row is older than the proof"
+        );
+        project_task_status(&mut snapshot, &mut proofs, 6, 1);
+        assert!(proofs.resolve(&snapshot).is_empty());
+        project_task_status(&mut snapshot, &mut proofs, 7, 3);
+        assert_eq!(proofs.resolve(&snapshot), [resume_proof()]);
+        assert!(proofs.resolve(&snapshot).is_empty());
+    }
+
+    #[test]
+    fn completed_resume_waits_for_replayed_pages_and_rejects_a_different_run() {
+        for replacement in [false, true] {
+            let mut snapshot = completed_task_snapshot(2, 5);
+            let mut proofs = CompletedResumes::default();
+            proofs.enqueue(resume_proof());
+            let mut reload = daemon_event_frame(
+                6,
+                DaemonEvent::TablesReloading {
+                    tasks: Some(1),
+                    queue: None,
+                },
+            );
+            assert_eq!(apply_frame(&mut snapshot, &mut reload), Ok(true));
+            proofs.observe(&reload);
+            assert!(proofs.resolve(&snapshot).is_empty());
+
+            let mut completed = task_fixture("task");
+            completed.status = 3;
+            let loaded = TablesLoaded {
+                epoch: "a".to_owned(),
+                sequence: 6,
+                tasks_sampled_through: 9,
+                tasks: Some(vec![completed]),
+                queue: None,
+            };
+            proofs.tables_loaded(loaded.tasks_sampled_through);
+            assert!(install_tables(&mut snapshot, loaded));
+            // The completed page row is sampled ahead of the event replay.
+            project_task_status(&mut snapshot, &mut proofs, 7, 3);
+            assert!(proofs.resolve(&snapshot).is_empty());
+            project_task_status(
+                &mut snapshot,
+                &mut proofs,
+                8,
+                if replacement { 1 } else { 3 },
+            );
+            project_task_status(&mut snapshot, &mut proofs, 9, 3);
+            if replacement {
+                assert!(
+                    proofs.resolve(&snapshot).is_empty(),
+                    "a later completed row cannot consume the earlier run's proof"
+                );
+            } else {
+                assert_eq!(proofs.resolve(&snapshot), [resume_proof()]);
+            }
+        }
+    }
+
+    #[test]
+    fn completed_resume_survives_same_run_reconnect_but_not_replacement() {
+        for run in ["a:6", "a:9"] {
+            let mut proofs = CompletedResumes::default();
+            proofs.enqueue(resume_proof());
+            let mut snapshot = completed_task_snapshot(3, 10);
+            let SnapshotBody::Agent(body) = &mut snapshot.body else {
+                unreachable!();
+            };
+            body.task_window_completed_runs
+                .insert("task".to_owned(), run.to_owned());
+            proofs.replace_snapshot(&snapshot, true);
+            assert_eq!(!proofs.resolve(&snapshot).is_empty(), run == "a:6");
+        }
+    }
+
+    #[test]
+    fn completed_resume_does_not_cross_an_unproven_daemon_replacement() {
+        for replace_from_agent in [true, false] {
+            let mut snapshot = completed_task_snapshot(2, 5);
+            let mut proofs = CompletedResumes::default();
+            proofs.enqueue(resume_proof());
+            project_task_status(&mut snapshot, &mut proofs, 6, 1);
+            project_task_status(&mut snapshot, &mut proofs, 7, 3);
+            // The socket is replaying a load, so the old proof is still pending
+            // when the new daemon projects a different run of the same task.
+            proofs.tables_loaded(9);
+            assert!(proofs.resolve(&snapshot).is_empty());
+            let replacement = fluxdown_protocol::DaemonSnapshot {
+                tasks: vec![task_fixture("task")],
+                ..Default::default()
+            }
+            .paged_header();
+            let mut frame =
+                daemon_event_frame(8, DaemonEvent::SnapshotReplaced(replacement.clone()));
+            if replace_from_agent {
+                frame.event = ServiceEvent::Agent(AgentEvent::DaemonSnapshotReplaced(replacement));
+            }
+            assert_eq!(apply_frame(&mut snapshot, &mut frame), Ok(true));
+            proofs.observe(&frame);
+            let mut completed = task_fixture("task");
+            completed.status = 3;
+            assert!(install_tables(
+                &mut snapshot,
+                TablesLoaded {
+                    epoch: "a".to_owned(),
+                    sequence: 8,
+                    tasks_sampled_through: 9,
+                    tasks: Some(vec![completed]),
+                    queue: None,
+                }
+            ));
+            project_task_status(&mut snapshot, &mut proofs, 9, 3);
+            assert!(proofs.resolve(&snapshot).is_empty());
+        }
+    }
+
     /// 重载宣告让投影进入加载态（空表不被当成完整表）；表装入前游标对不上的载入被拒绝，
     /// 装入后加载态解除、其后的帧照常折叠。
     #[test]
@@ -714,6 +1215,7 @@ mod tests {
         let wrong_cursor = TablesLoaded {
             epoch: "a".to_owned(),
             sequence: 5,
+            tasks_sampled_through: 5,
             tasks: Some(vec![task_fixture("x")]),
             queue: None,
         };
@@ -721,6 +1223,7 @@ mod tests {
         let wrong_epoch = TablesLoaded {
             epoch: "b".to_owned(),
             sequence: 6,
+            tasks_sampled_through: 6,
             tasks: Some(vec![task_fixture("x")]),
             queue: None,
         };
@@ -736,6 +1239,7 @@ mod tests {
         let loaded = TablesLoaded {
             epoch: "a".to_owned(),
             sequence: 6,
+            tasks_sampled_through: 6,
             tasks: Some(vec![
                 task_fixture("a"),
                 task_fixture("b"),

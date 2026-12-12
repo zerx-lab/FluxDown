@@ -385,6 +385,9 @@ pub struct AgentSnapshot {
     /// AI 助手配置与进行中 / 最近结束的执行（未登录时为空）。
     #[serde(default)]
     pub assistant: crate::AssistantStateDto,
+    /// Agent-local completion identities used to validate outstanding desktop proofs on resync.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub task_window_completed_runs: BTreeMap<String, String>,
 }
 
 impl AgentSnapshot {
@@ -412,6 +415,7 @@ impl AgentSnapshot {
             update: self.update.clone(),
             cloud_notify: self.cloud_notify.clone(),
             assistant: self.assistant.clone(),
+            task_window_completed_runs: self.task_window_completed_runs.clone(),
         }
     }
 }
@@ -570,6 +574,37 @@ pub enum AgentEvent {
     SessionRevoked(crate::ErrorReason),
 }
 
+/// A queued desktop task-window intent returned by the UI readiness handshake.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "taskId", rename_all = "camelCase")]
+pub enum TaskWindowLaunch {
+    Started(String),
+    Resumed(String),
+    CompletedResume(CompletedTaskWindowResume),
+}
+
+impl TaskWindowLaunch {
+    #[must_use]
+    pub fn task_id(&self) -> &str {
+        match self {
+            Self::Started(id) | Self::Resumed(id) => id,
+            Self::CompletedResume(resume) => &resume.task_id,
+        }
+    }
+}
+
+/// Evidence that a queued external resume already finished before UI delivery.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletedTaskWindowResume {
+    pub task_id: String,
+    pub run_id: String,
+    /// The agent projection had applied the completion by this event sequence.
+    /// Absent on agents that did not send a projection cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
+}
+
 /// `service.event` notification 的事件主体。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -629,6 +664,15 @@ impl DaemonEvent {
 }
 
 impl AgentEvent {
+    /// A replacement snapshot does not prove that a task stayed in the same run.
+    #[must_use]
+    pub fn replaces_daemon_snapshot(&self) -> bool {
+        matches!(
+            self,
+            Self::DaemonSnapshotReplaced(_) | Self::Daemon(DaemonEvent::SnapshotReplaced(_))
+        )
+    }
+
     /// 广播 / 线上形态：见 [`DaemonEvent::into_wire`]；`DaemonSnapshotReplaced` 同样去掉表。
     #[must_use]
     pub fn into_wire(self) -> Self {
@@ -656,10 +700,25 @@ impl ServiceEvent {
     /// 本事件是否要求接收方分页重载表。
     #[must_use]
     pub fn reloads_tables(&self) -> bool {
-        match self {
-            Self::Daemon(event) => event.reloads_tables(),
-            Self::Agent(event) => event.reloads_tables(),
-        }
+        self.table_reload_totals().is_some()
+    }
+
+    /// Task and queue totals for the next paging round, if this event starts one.
+    #[must_use]
+    pub fn table_reload_totals(&self) -> Option<(Option<u64>, Option<u64>)> {
+        let (tasks, queue) = match self {
+            Self::Daemon(DaemonEvent::SnapshotReplaced(snapshot))
+            | Self::Agent(AgentEvent::DaemonSnapshotReplaced(snapshot))
+            | Self::Agent(AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(snapshot))) => {
+                (snapshot.task_total, snapshot.queue_total)
+            }
+            Self::Daemon(DaemonEvent::TablesReloading { tasks, queue })
+            | Self::Agent(AgentEvent::Daemon(DaemonEvent::TablesReloading { tasks, queue })) => {
+                (*tasks, *queue)
+            }
+            _ => return None,
+        };
+        (tasks.is_some() || queue.is_some()).then_some((tasks, queue))
     }
 }
 
@@ -768,6 +827,9 @@ pub fn apply_queue_order(
 
 /// 将同源 agent 增量应用于完整 DTO 投影；daemon 与桌面会话共享此规则。
 pub fn apply_agent_event(snapshot: &mut AgentSnapshot, event: &AgentEvent) {
+    if event.replaces_daemon_snapshot() {
+        snapshot.task_window_completed_runs.clear();
+    }
     match event {
         AgentEvent::Daemon(event) => apply_daemon_event(&mut snapshot.daemon, event),
         AgentEvent::DaemonSnapshotReplaced(daemon) => snapshot.daemon.clone_from(daemon),

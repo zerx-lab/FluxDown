@@ -15,6 +15,8 @@ pub mod bt_config;
 /// BitTorrent 会话与下载实现（librqbit）。仅 `bt` feature 下编译。
 #[cfg(feature = "bt")]
 pub mod bt_downloader;
+#[cfg(feature = "bt")]
+pub(crate) mod bt_durability;
 /// BT 防吸血（peer 行为检测 / 封禁账本 / 云名单应用）。与 `bt` feature 同门控。
 #[cfg(feature = "bt")]
 pub mod bt_guard;

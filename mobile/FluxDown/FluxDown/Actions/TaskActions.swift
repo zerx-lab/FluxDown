@@ -3,6 +3,16 @@ import FluxUI
 import SwiftUI
 import UIKit
 
+#if FULL_FLAVOR
+extension HostState {
+    func canCreateFromTorrent(_ task: DownloadTask) -> Bool {
+        has(HostCapability.daemonCreateFromTorrent) &&
+            config["bt_enabled"] != "false" &&
+            task.canCreateFromTorrent
+    }
+}
+#endif
+
 /// 需要确认 / 输入的任务对话框（由根视图的 `.taskActionDialogs()` 统一呈现）。
 /// 删除确认不在此列：它由触发视图挂载的 alert 承担（见 `taskDeleteHost()`）。
 nonisolated enum TaskDialog: Identifiable {
@@ -145,6 +155,25 @@ final class TaskActions {
             }
         }
     }
+
+    #if FULL_FLAVOR
+    func canCreateFromTorrent(_ task: DownloadTask) -> Bool {
+        store.state.canCreateFromTorrent(task)
+    }
+
+    func createFromTorrent(_ task: DownloadTask) {
+        guard canCreateFromTorrent(task) else { return }
+        run { [toasts] session throws(HostError) in
+            let confirmed = try await TorrentImport.createOnce { () async throws(HostError) in
+                let _: CreatedTask = try await session.call(
+                    HostMethod.daemonTaskCreateFromTorrent,
+                    params: TaskIdParams(taskId: task.taskId)
+                )
+            }
+            if !confirmed { TorrentImport.warnUnconfirmed(toasts) }
+        }
+    }
+    #endif
 
     /// 可重新下载：已完成 / 失败，且 url 不是 `torrent-file://` 哨兵（GPUI `redownload_commands` 同规则）；
     /// store 构建不含 P2P，magnet / ed2k 任务也不可重新下载。

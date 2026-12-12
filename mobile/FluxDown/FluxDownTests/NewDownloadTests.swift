@@ -145,33 +145,33 @@ struct BtFileTreeTests {
         BtFile(index: 3, path: "a/one.bin", size: 4000),
     ]
 
-    @Test func foldersFirstThenFilesAndSizesAccumulate() {
+    @Test func foldersFirstInOriginalSiblingOrderAndSizesAccumulate() throws {
         let root = buildBtTree(files)
         let rows = flattenBtTree(root, collapsed: [])
-        #expect(rows.map(\.id) == ["d:a", "d:a/x", "f:2", "f:3", "d:B", "f:1", "f:0"])
+        #expect(rows.map(\.id) == ["d:B", "f:1", "d:a", "d:a/x", "f:2", "f:3", "f:0"])
         #expect(root.size == 4321)
-        guard case let .folder(a) = root.children[0] else {
-            Issue.record("expected folder")
-            return
-        }
+        let a = try folder("a", in: root)
         #expect(a.indices.sorted() == [2, 3])
         #expect(a.size == 4300)
     }
 
     @Test func collapsedFolderHidesDescendants() {
         let rows = flattenBtTree(buildBtTree(files), collapsed: ["a"])
-        #expect(rows.map(\.id) == ["d:a", "d:B", "f:1", "f:0"])
+        #expect(rows.map(\.id) == ["d:B", "f:1", "d:a", "f:0"])
     }
 
-    @Test func triStateFolder() {
-        let root = buildBtTree(files)
-        guard case let .folder(a) = root.children[0] else {
-            Issue.record("expected folder")
-            return
-        }
+    @Test func triStateFolder() throws {
+        let a = try folder("a", in: buildBtTree(files))
         #expect(btFolderState(a, selected: []) == .off)
         #expect(btFolderState(a, selected: [2]) == .mixed)
         #expect(btFolderState(a, selected: [2, 3]) == .on)
+    }
+
+    private func folder(_ path: String, in root: BtFolderNode) throws -> BtFolderNode {
+        try #require(root.children.lazy.compactMap { node -> BtFolderNode? in
+            guard case let .folder(folder) = node, folder.path == path else { return nil }
+            return folder
+        }.first)
     }
 
     @Test func defaultCollapseOnlyForLargeLists() {

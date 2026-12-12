@@ -1,15 +1,19 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { canCopyTaskFiles, canOpenTaskFile, canRevealTaskFile, isDownloadable } from './actions'
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from 'bun:test'
+import { canCopyTaskFiles, canOpenTaskFile, canRevealTaskFile, createFromTorrent, isDownloadable } from './actions'
 import type { DownloadTaskView } from './task'
-import { CAPABILITY_AGENT_COPY_TASK_FILES, CAPABILITY_AGENT_OPEN_TASK_FILES, rpcStore } from '../../../lib/rpc'
-import type { ServiceHello } from '../../../lib/rpc'
+import { CAPABILITY_AGENT_COPY_TASK_FILES, CAPABILITY_AGENT_OPEN_TASK_FILES, CAPABILITY_DAEMON_CREATE_FROM_TORRENT, METHOD, PROTOCOL_VERSION, RpcError, rpc, rpcStore } from '../../../lib/rpc'
+import type { AgentSnapshot, ServiceHello } from '../../../lib/rpc'
+import { t } from '../../../i18n'
+import { transportError } from '../../../lib/rpc/error'
+import { dismissToast, readToasts } from '../../../ui/toast'
+import { buildTaskMenu } from '../table/menus'
 
 function mockHello(capabilities: string[]): ServiceHello {
   return {
     role: 'agent',
     serviceName: 'fluxdown-agent',
     serviceVersion: '0.1.0',
-    protocolVersion: 1,
+    protocolVersion: PROTOCOL_VERSION,
     instanceId: 'test',
     capabilities,
   }
@@ -106,5 +110,89 @@ describe('actions task file permissions', () => {
       expect(canCopyTaskFiles([view({}), view({ taskId: 't2', state: 'downloading' })])).toBe(false)
       expect(canCopyTaskFiles([view({}), view({ taskId: 't2', source: 'remote' })])).toBe(false)
     })
+  })
+})
+
+describe('create from a completed torrent', () => {
+  const torrent = view({ name: 'report.torrent', protocol: 'http', url: 'https://e.com/report.torrent', originUrl: '' })
+  const buildMenu = () => buildTaskMenu({
+    t, views: [torrent], showDetail: () => undefined,
+  })
+
+  beforeEach(() => {
+    rpcStore.update((state) => ({
+      ...state, hello: mockHello([CAPABILITY_DAEMON_CREATE_FROM_TORRENT]),
+    }), true)
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+    rpcStore.reset()
+    for (const item of readToasts()) dismissToast(item.id)
+  })
+
+  const uncertainReplies = [
+    ['a client timeout', transportError('request timed out', 'timeout', METHOD.DAEMON_TASK_CREATE_FROM_TORRENT)],
+    ['a reply lost by the agent', new RpcError({
+      code: -32000,
+      message: 'daemon disconnected',
+      data: { code: 'unavailable', reason: 'rpcReplyLost', retryable: true },
+    })],
+  ] as const
+
+  for (const [description, error] of uncertainReplies) {
+    test(`warns that an import may have been added and does not resubmit after ${description}`, async () => {
+      let submissions = 0
+      spyOn(rpc.daemon.task, 'createFromTorrent').mockImplementation(async () => {
+        submissions++
+        throw error
+      })
+      await createFromTorrent(torrent)
+      expect(submissions).toBe(1)
+      expect(readToasts()).toMatchObject([{ kind: 'warning', text: t('torrentImportUnconfirmed') }])
+    })
+  }
+
+  test('same-protocol hosts without the capability hide import and reject a stale menu click', () => {
+    const entry = buildMenu().find((item) => item.key === 'create-from-torrent')
+    if (entry?.type !== 'item') throw new Error('The capable host should offer torrent import')
+    let submissions = 0
+    spyOn(rpc.daemon.task, 'createFromTorrent').mockImplementation(async () => {
+      submissions++
+      return { taskId: 'new-import' }
+    })
+
+    rpcStore.update((state) => ({ ...state, hello: mockHello([]) }), true)
+
+    expect(buildMenu().some((item) => item.key === 'create-from-torrent')).toBe(false)
+    entry.onSelect()
+    expect(submissions).toBe(0)
+  })
+
+  test('disabling BitTorrent hides import and blocks a click from an already-open menu', () => {
+    const importEntry = buildMenu().find((entry) => entry.key === 'create-from-torrent')
+    if (importEntry?.type !== 'item') throw new Error('Torrent import was missing before BitTorrent was disabled')
+    let submissions = 0
+    spyOn(rpc.daemon.task, 'createFromTorrent').mockImplementation(async () => {
+      submissions++
+      return { taskId: 'new-import' }
+    })
+    const snapshot = { daemon: { config: { revision: 2, values: { bt_enabled: 'false' } } } } as unknown as AgentSnapshot
+    rpcStore.update((state) => ({ ...state, snapshot }), true)
+
+    const keys = buildMenu().map((entry) => entry.key)
+    expect(keys.includes('create-from-torrent')).toBe(false)
+    expect(keys.includes('download-file')).toBe(true)
+    importEntry.onSelect()
+    expect(submissions).toBe(0)
+  })
+
+  test('keeps the daemon rejection and its details when the torrent artifact is invalid', async () => {
+    const message = 'the torrent artifact is not a bounded regular file'
+    spyOn(rpc.daemon.task, 'createFromTorrent').mockImplementation(async () => {
+      throw new RpcError({ code: -32000, message, data: { code: 'invalidArgument', retryable: false } })
+    })
+    await createFromTorrent(torrent)
+    expect(readToasts()).toMatchObject([{ kind: 'error', text: `${t('localServiceInvalidArgument')}: ${message}` }])
   })
 })

@@ -3661,6 +3661,7 @@ dependencies = [
  "fluxdown_protocol",
  "fs2",
  "futures-util",
+ "libc",
  "mimalloc",
  "serde",
  "serde_json",
@@ -3669,6 +3670,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "windows-sys 0.59.0",
  "winresource",
  "zip",
 ]
@@ -3721,6 +3723,7 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx",
  "suppaftp",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",

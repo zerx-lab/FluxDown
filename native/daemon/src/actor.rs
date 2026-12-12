@@ -5276,6 +5276,196 @@ mod tests {
         assert_eq!(segments.len(), 1, "keep original checkpoint");
     }
 
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn completed_torrent_rpc_verifies_artifact_and_requests_file_selection() {
+        use std::{sync::Arc, time::Duration};
+
+        use fluxdown_engine::{
+            Engine, EngineConfig,
+            bt_config::BtConfig,
+            bt_local_seed::{TorrentBuildOptions, build_torrent},
+        };
+        use fluxdown_protocol::{
+            DaemonEvent, RequestId, RpcRequest, RpcResponse, SelectionKind, ServiceEvent, method,
+        };
+        use serde_json::json;
+
+        let dir =
+            std::env::temp_dir().join(format!("fluxdown-import-rpc-{}", uuid::Uuid::new_v4()));
+        let files = dir.join("payload");
+        tokio::fs::create_dir_all(&files).await.unwrap();
+        for name in ["first.txt", "second.txt"] {
+            tokio::fs::write(files.join(name), name).await.unwrap();
+        }
+        let torrent = build_torrent(
+            &files,
+            &TorrentBuildOptions {
+                private: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        tokio::fs::remove_dir_all(files).await.unwrap();
+        tokio::fs::write(dir.join("downloaded.torrent"), &torrent)
+            .await
+            .unwrap();
+        let save_dir = dir.to_string_lossy().into_owned();
+        let address = std::net::TcpListener::bind(("::", 0)).unwrap();
+        let port = address.local_addr().unwrap().port();
+        drop(address);
+        let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
+        let mut frames = events.subscribe();
+        let selections = crate::selection::DaemonSelection::new(events.clone());
+        selections.subscribe("artifact-test".into());
+        let mut engine = Engine::new(
+            EngineConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: save_dir.clone(),
+                app_data_dir: save_dir.clone(),
+                bt_config: BtConfig {
+                    enable_dht: false,
+                    enable_upnp: false,
+                    enable_utp: false,
+                    enable_lsd: false,
+                    port_start: port,
+                    port_end: port,
+                    ..Default::default()
+                },
+                proxy_config: Default::default(),
+                user_agent: String::new(),
+                data_dir_override: Some(dir.clone()),
+                database_url: None,
+            },
+            Arc::new(crate::event_hub::DaemonEngineEventSink(events.clone())),
+            Arc::new(selections.clone()),
+        )
+        .await
+        .unwrap();
+        let db = engine.db.clone();
+        let original_checksum = format!("md5={:032x}", 1);
+        db.insert_task(
+            "artifact",
+            "https://example.invalid/downloaded.torrent",
+            "downloaded.torrent",
+            &save_dir,
+            1,
+            i64::try_from(torrent.len()).unwrap(),
+            "",
+            "",
+            &original_checksum,
+            1,
+        )
+        .await
+        .unwrap();
+        db.update_task_status("artifact", 3, "").await.unwrap();
+        let source = db.load_task_by_id("artifact").await.unwrap().unwrap();
+        events.publish(DaemonEvent::TaskChanged(
+            fluxdown_engine_protocol::task_info_to_dto(source),
+        ));
+        let receivers = crate::runtime::take_engine_receivers(&mut engine).unwrap();
+        let (actor, actor_task) = super::spawn_actor(
+            engine,
+            receivers,
+            selections.clone(),
+            events.clone(),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let blobs = Arc::new(
+            crate::blob_store::BlobStore::open(dir.join("blobs"))
+                .await
+                .unwrap(),
+        );
+        let service = crate::service::DaemonService::new(
+            crate::service_hello("artifact-test", Vec::new()),
+            events,
+            selections.clone(),
+            blobs,
+            actor.clone(),
+            db.clone(),
+            dir.clone(),
+            #[cfg(feature = "plugins")]
+            None,
+        );
+        let call = |method, params| {
+            service.call(
+                "artifact-test",
+                true,
+                RpcRequest::new(RequestId::Integer(1), method, Some(params)),
+            )
+        };
+        let artifact = dir.join("downloaded.torrent");
+        tokio::fs::write(&artifact, b"<html>Download authorization expired</html>")
+            .await
+            .unwrap();
+        let rejected = call(
+            method::DAEMON_TASK_CREATE_FROM_TORRENT,
+            json!({ "taskId": "artifact" }),
+        )
+        .await;
+        let tasks_after_rejection = db.load_all_tasks().await.unwrap();
+        tokio::fs::write(&artifact, &torrent).await.unwrap();
+
+        let imported = call(
+            method::DAEMON_TASK_CREATE_FROM_TORRENT,
+            json!({
+                "taskId": "artifact",
+            }),
+        )
+        .await;
+        let selection = if matches!(&imported, RpcResponse::Success(_)) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Ok(frame) = frames.recv().await {
+                    if let ServiceEvent::Daemon(DaemonEvent::SelectionPending(selection)) =
+                        &frame.event
+                    {
+                        return Some(selection.clone());
+                    }
+                }
+                None
+            })
+            .await
+            .expect("wait for file selection")
+        } else {
+            None
+        };
+        actor.shutdown().await.unwrap();
+        actor_task.await.unwrap();
+        drop(service);
+        db.close().await;
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+
+        let RpcResponse::Failure(rejected) = rejected else {
+            panic!("invalid torrent metainfo should fail before creating a task: {rejected:?}");
+        };
+        let data = rejected.error.data.unwrap();
+        assert_eq!(
+            data.code,
+            fluxdown_protocol::ApplicationErrorCode::InvalidArgument
+        );
+        assert_eq!(data.field.as_deref(), Some("taskId"));
+        assert_eq!(tasks_after_rejection.len(), 1);
+        assert_eq!(tasks_after_rejection[0].task_id, "artifact");
+
+        let RpcResponse::Success(imported) = imported else {
+            panic!("completed torrent should be imported: {imported:?}");
+        };
+        let selection = selection.expect("selection event");
+        assert_eq!(imported.result["taskId"], selection.task_id);
+        let SelectionKind::Bt {
+            files,
+            save_dir: selected_dir,
+        } = selection.kind
+        else {
+            panic!("import should offer BitTorrent file selection");
+        };
+        assert_eq!(selected_dir, save_dir);
+        assert_eq!(files.len(), 2);
+    }
+
     /// `daemon.task.delete`：文件删不掉时回报「任务已保留」而不是成功，任务记录与文件都在
     /// （#986：此前单任务删除吞掉清理失败，客户端误以为已删除）。
     #[tokio::test]

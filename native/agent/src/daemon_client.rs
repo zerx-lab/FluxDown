@@ -28,7 +28,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -353,6 +353,7 @@ const STARTUP_CALL_WAIT: Duration = Duration::from_secs(30);
 pub struct DaemonClient {
     commands: mpsc::Sender<ClientCommand>,
     connected: Arc<AtomicBool>,
+    torrent_import: watch::Sender<bool>,
     /// 首次连接已有结论（连上过，或重连任务已终止）：此后断线期间的调用立即失败。
     settled: Arc<AtomicBool>,
     ready: Arc<Notify>,
@@ -389,6 +390,7 @@ impl DaemonClient {
         let (commands, command_rx) = mpsc::channel(64);
         let (events, event_rx) = mpsc::channel(1024);
         let connected = Arc::new(AtomicBool::new(false));
+        let torrent_import = watch::Sender::new(false);
         let settled = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(Notify::new());
         let http = config.http.clone();
@@ -398,6 +400,7 @@ impl DaemonClient {
             command_rx,
             events,
             connected.clone(),
+            torrent_import.clone(),
             SettleOnExit {
                 settled: settled.clone(),
                 ready: ready.clone(),
@@ -406,9 +409,11 @@ impl DaemonClient {
         if stop_on_cancel {
             let stop = cancel.clone();
             let connected = connected.clone();
+            let torrent_import = torrent_import.clone();
             tokio::spawn(async move {
                 tokio::select! {
                     () = stop.cancelled() => {
+                        torrent_import.send_if_modified(std::mem::take);
                         connected.store(false, Ordering::Release);
                         http.clear();
                     }
@@ -422,6 +427,7 @@ impl DaemonClient {
             Self {
                 commands,
                 connected,
+                torrent_import,
                 settled,
                 ready,
                 cancel,
@@ -434,6 +440,11 @@ impl DaemonClient {
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
+    }
+
+    /// Whether the active, authenticated daemon advertises completed torrent import.
+    pub(crate) fn torrent_import_support(&self) -> watch::Receiver<bool> {
+        self.torrent_import.subscribe()
     }
 
     /// 提交类型化 RPC 调用。首次连上之前等待就绪（有上限）；之后断线期间立即失败。
@@ -567,6 +578,7 @@ impl DaemonClient {
         Self {
             commands,
             connected: Arc::new(AtomicBool::new(false)),
+            torrent_import: watch::Sender::new(false),
             settled: Arc::new(AtomicBool::new(true)),
             ready: Arc::new(Notify::new()),
             cancel: CancellationToken::new(),
@@ -593,6 +605,7 @@ impl DaemonClient {
         let client = Self {
             commands,
             connected: Arc::new(AtomicBool::new(true)),
+            torrent_import: watch::Sender::new(false),
             settled: Arc::new(AtomicBool::new(true)),
             ready: Arc::new(Notify::new()),
             cancel: CancellationToken::new(),
@@ -616,6 +629,7 @@ impl DaemonClient {
         Self {
             commands,
             connected: Arc::new(AtomicBool::new(true)),
+            torrent_import: watch::Sender::new(false),
             settled: Arc::new(AtomicBool::new(true)),
             ready: Arc::new(Notify::new()),
             cancel: CancellationToken::new(),
@@ -651,6 +665,7 @@ async fn run_client(
     mut commands: mpsc::Receiver<ClientCommand>,
     events: mpsc::Sender<DaemonClientEvent>,
     connected: Arc<AtomicBool>,
+    torrent_import: watch::Sender<bool>,
     settle: SettleOnExit,
 ) {
     let backoff = [1_u64, 2, 5, 15, 30];
@@ -675,12 +690,24 @@ async fn run_client(
             Err(error) => (None, Err(error)),
         };
         let error = match outcome {
-            Ok((socket, snapshot, buffered)) => {
+            Ok(ConnectedDaemon {
+                socket,
+                hello,
+                snapshot,
+                buffered,
+            }) => {
                 attempt = 0;
                 supervisor.clear_crash_streak();
                 polled_child = None;
                 startup_polls = 0;
                 connected.store(true, Ordering::Release);
+                let supported = hello
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT);
+                if supported {
+                    torrent_import.send_replace(true);
+                }
                 settle.settle();
                 let snapshot_cursor = (snapshot.epoch.clone(), snapshot.sequence);
                 if events
@@ -688,24 +715,23 @@ async fn run_client(
                     .await
                     .is_err()
                 {
+                    torrent_import.send_if_modified(std::mem::take);
                     connected.store(false, Ordering::Release);
                     config.http.clear();
                     return;
                 }
-                if run_connected(socket, &mut commands, &events, snapshot_cursor, buffered)
-                    .await
-                    .is_err()
-                    && events.send(DaemonClientEvent::Stale).await.is_err()
-                {
-                    tracing::debug!("daemon event consumer closed during disconnect");
-                    connected.store(false, Ordering::Release);
-                    config.http.clear();
-                    fail_queued_commands(&mut commands);
-                    return;
-                }
+                let disconnected =
+                    run_connected(socket, &mut commands, &events, snapshot_cursor, buffered)
+                        .await
+                        .is_err();
+                torrent_import.send_if_modified(std::mem::take);
                 connected.store(false, Ordering::Release);
                 config.http.clear();
                 fail_queued_commands(&mut commands);
+                if disconnected && events.send(DaemonClientEvent::Stale).await.is_err() {
+                    tracing::debug!("daemon event consumer closed during disconnect");
+                    return;
+                }
                 None
             }
             Err(error) => Some(error),
@@ -1078,6 +1104,13 @@ async fn wait_until_stopped(target: &DaemonTarget, timeout: Duration) {
     }
 }
 
+struct ConnectedDaemon {
+    socket: Socket,
+    hello: ServiceHello,
+    snapshot: Snapshot,
+    buffered: Vec<EventFrame>,
+}
+
 /// 建立到 daemon 的已认证、已握手连接并载入任务表；握手（建连 / 认证 / hello / 快照头）整体
 /// 受 [`HANDSHAKE_TIMEOUT`] 约束，任务表分页载入只受每页 [`TABLE_PAGE_TIMEOUT`] 约束（页数随
 /// 任务数增长）。任何一步失败都撤销会话 HTTP 访问参数。
@@ -1085,7 +1118,7 @@ async fn connect(
     config: &DaemonClientConfig,
     target: &DaemonTarget,
     reject_outdated: bool,
-) -> Result<(Socket, Snapshot, Vec<EventFrame>), ConnectError> {
+) -> Result<ConnectedDaemon, ConnectError> {
     let result = match tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         establish(config, target, reject_outdated),
@@ -1100,11 +1133,19 @@ async fn connect(
         ))),
     };
     let result = match result {
-        Ok((mut socket, snapshot, mut buffered)) => {
-            load_snapshot_tables(&mut socket, snapshot, &mut buffered)
-                .await
-                .map(|snapshot| (socket, snapshot, buffered))
-        }
+        Ok(ConnectedDaemon {
+            mut socket,
+            hello,
+            snapshot,
+            mut buffered,
+        }) => load_snapshot_tables(&mut socket, snapshot, &mut buffered)
+            .await
+            .map(|snapshot| ConnectedDaemon {
+                socket,
+                hello,
+                snapshot,
+                buffered,
+            }),
         Err(error) => Err(error),
     };
     if result.is_err() {
@@ -1162,7 +1203,7 @@ async fn establish(
     config: &DaemonClientConfig,
     target: &DaemonTarget,
     reject_outdated: bool,
-) -> Result<(Socket, Snapshot, Vec<EventFrame>), ConnectError> {
+) -> Result<ConnectedDaemon, ConnectError> {
     let token = config.load_token().await?;
     let mut socket = open_socket(target).await?;
     let mut buffered = Vec::new();
@@ -1221,7 +1262,12 @@ async fn establish(
     if !matches!(snapshot.body, SnapshotBody::Daemon(_)) {
         return Err(ConnectError::Fatal(protocol_error()));
     }
-    Ok((socket, snapshot, buffered))
+    Ok(ConnectedDaemon {
+        socket,
+        hello: service,
+        snapshot,
+        buffered,
+    })
 }
 
 /// 连接建立后一条链路的可变状态：事件游标、待处理帧队列与在途命令。
@@ -1255,7 +1301,11 @@ async fn run_connected(
     };
     let outcome = drive_link(&mut socket, commands, events, &mut link).await;
     for (id, ack) in link.pending {
-        if ack.send(Err(unavailable_object())).is_err() {
+        let error = unavailable_error().with_reason(fluxdown_protocol::ErrorReason::RpcReplyLost);
+        if ack
+            .send(Err(RpcErrorObject::application("daemon reply lost", error)))
+            .is_err()
+        {
             tracing::trace!(
                 id,
                 "pending daemon caller dropped its response receiver during disconnect"
@@ -1816,6 +1866,7 @@ mod tests {
         let client = DaemonClient {
             commands,
             connected: Arc::new(AtomicBool::new(false)),
+            torrent_import: tokio::sync::watch::Sender::new(false),
             settled: settled.clone(),
             ready: ready.clone(),
             cancel: tokio_util::sync::CancellationToken::new(),
@@ -2080,7 +2131,12 @@ mod tests {
             let target = fixed(&url);
             let (tx, mut rx) = tokio::sync::mpsc::channel(16);
             let (command_tx, mut commands) = tokio::sync::mpsc::channel(1);
-            let (socket, snapshot, buffered) = super::connect(&config, &target, true)
+            let super::ConnectedDaemon {
+                socket,
+                snapshot,
+                buffered,
+                ..
+            } = super::connect(&config, &target, true)
                 .await
                 .unwrap_or_else(|_| panic!("connect"));
             assert!(
@@ -2110,7 +2166,12 @@ mod tests {
             };
             assert_eq!((first.sequence, second.sequence), (6, 7));
             assert!(rx.try_recv().is_err(), "gap event must not be delivered");
-            let (socket, snapshot, buffered) = super::connect(&config, &target, true)
+            let super::ConnectedDaemon {
+                socket,
+                snapshot,
+                buffered,
+                ..
+            } = super::connect(&config, &target, true)
                 .await
                 .unwrap_or_else(|_| panic!("reconnect"));
             assert_eq!((snapshot.epoch.as_str(), snapshot.sequence), ("b", 20));
@@ -2323,7 +2384,12 @@ mod tests {
             });
 
             let config = super::DaemonClientConfig::new(url.clone(), TOKEN);
-            let (socket, snapshot, buffered) = super::connect(&config, &fixed(&url), true)
+            let super::ConnectedDaemon {
+                socket,
+                snapshot,
+                buffered,
+                ..
+            } = super::connect(&config, &fixed(&url), true)
                 .await
                 .unwrap_or_else(|_| panic!("connect"));
             let SnapshotBody::Daemon(mut daemon) = snapshot.body else {
@@ -2451,7 +2517,12 @@ mod tests {
                 .await;
             });
             let config = super::DaemonClientConfig::new(url.clone(), TOKEN);
-            let (socket, snapshot, buffered) = super::connect(&config, &fixed(&url), true)
+            let super::ConnectedDaemon {
+                socket,
+                snapshot,
+                buffered,
+                ..
+            } = super::connect(&config, &fixed(&url), true)
                 .await
                 .unwrap_or_else(|_| panic!("connect"));
             let (tx, _rx) = tokio::sync::mpsc::channel(16);
@@ -2536,7 +2607,12 @@ mod tests {
                 assert_eq!(params.id, measure.id);
             });
             let config = super::DaemonClientConfig::new(url.clone(), TOKEN);
-            let (socket, snapshot, buffered) = super::connect(&config, &fixed(&url), true)
+            let super::ConnectedDaemon {
+                socket,
+                snapshot,
+                buffered,
+                ..
+            } = super::connect(&config, &fixed(&url), true)
                 .await
                 .unwrap_or_else(|_| panic!("connect"));
             let (tx, _rx) = tokio::sync::mpsc::channel(16);
@@ -2619,9 +2695,10 @@ mod tests {
                 ws
             });
             let config = super::DaemonClientConfig::new(url.clone(), TOKEN);
-            let (_socket, snapshot, _buffered) = super::connect(&config, &fixed(&url), true)
-                .await
-                .unwrap_or_else(|_| panic!("oversized snapshot must not break the handshake"));
+            let super::ConnectedDaemon { snapshot, .. } =
+                super::connect(&config, &fixed(&url), true)
+                    .await
+                    .unwrap_or_else(|_| panic!("oversized snapshot must not break the handshake"));
             let SnapshotBody::Daemon(daemon) = snapshot.body else {
                 panic!("daemon snapshot");
             };

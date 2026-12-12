@@ -228,12 +228,17 @@ impl DownloadsPort for AgentDownloadsPort {
                     .complete_control(revision, resume, result.is_ok());
             }
             if submission
-                && result.as_ref().is_err_and(|error| {
-                    matches!(
+                && result.as_ref().is_err_and(|error| match error.reason {
+                    Some(
+                        fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted
+                        | fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing,
+                    ) => false,
+                    Some(fluxdown_protocol::ErrorReason::RpcReplyLost) => true,
+                    _ => matches!(
                         error.code,
                         fluxdown_protocol::ApplicationErrorCode::Unavailable
                             | fluxdown_protocol::ApplicationErrorCode::Timeout
-                    )
+                    ),
                 })
             {
                 // The server may have committed this command. Never retry it;
@@ -460,6 +465,10 @@ impl AgentDownloadsPort {
                         },
                     ));
                 }
+                DownloadsCommand::CreateFromTorrent { task_id } => (
+                    method::DAEMON_TASK_CREATE_FROM_TORRENT,
+                    json!({ "taskId": task_id }),
+                ),
                 DownloadsCommand::SeedLocal(params) => {
                     (method::DAEMON_TASK_SEED_LOCAL, serialize(*params)?)
                 }

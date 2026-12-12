@@ -51,6 +51,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 sqlx = { version = "0.9", default-features = false, features = ["derive", "runtime-tokio", "tls-rustls-ring-webpki", "sqlite", "postgres", "any"] }
 suppaftp = { version = "6", default-features = false }
+tempfile = { version = "3.27", optional = true }
 thiserror = "2.0"
 tokio = { version = "1.45.0", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "fs", "net", "io-util", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
@@ -98,7 +99,7 @@ components = ["dep:zip"]
 # 其余协议行为不变。
 default = ["bt", "ed2k"]
 # BitTorrent：librqbit 会话、做种、tracker 订阅、种子元数据探测。
-bt = ["dep:librqbit"]
+bt = ["dep:librqbit", "dep:tempfile"]
 # 离线下载节点的有界窗口 BT 取数（`bt_window`）：独立会话关闭上传（fork 的 `disable-upload`，
 # 只多出一个默认 false 的会话选项，桌面会话不受影响）。只有 offline_worker 开启。
 bt-window = ["bt", "librqbit/disable-upload"]

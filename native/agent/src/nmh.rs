@@ -455,6 +455,7 @@ impl NmhService {
                 Ok(params) => params,
                 Err(error) => return PipeResponse::error(msg_id, error.to_string()),
             };
+        let resume_after = self.capture.task_window_cursor();
         match self
             .daemon
             .call_detailed::<_, fluxdown_protocol::PluginPageInvokeResultDto>(
@@ -464,8 +465,11 @@ impl NmhService {
             .await
         {
             Ok(result) => {
-                self.capture
-                    .announce_page_started(&result.created_task_ids, &result.resumed_task_ids);
+                self.capture.announce_page_started(
+                    &result.created_task_ids,
+                    &result.resumed_task_ids,
+                    Some(resume_after),
+                );
                 PipeResponse::ok_data(msg_id, "ok", serde_json::json!({ "value": result.value }))
             }
             Err(error) => PipeResponse::error(msg_id, error.message),
@@ -505,8 +509,11 @@ impl NmhService {
             .await
         {
             Ok(created) => {
-                self.capture
-                    .announce_page_started(std::slice::from_ref(&created.task_id), &[]);
+                self.capture.announce_page_started(
+                    std::slice::from_ref(&created.task_id),
+                    &[],
+                    None,
+                );
                 PipeResponse::ok_data(
                     msg_id,
                     "browser download started",

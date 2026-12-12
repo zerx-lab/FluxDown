@@ -10,12 +10,14 @@ import {
   CAPABILITY_AGENT_COPY_TASK_FILES,
   CAPABILITY_AGENT_OPEN_TASK_FILES,
   CAPABILITY_AGENT_REMOTE_BATCH,
+  CAPABILITY_DAEMON_CREATE_FROM_TORRENT,
   RpcError,
   downloadTaskFile,
   rpc,
   rpcStore,
 } from '../../../lib/rpc'
 import type { CreateTaskRequest, RemoteCommandParams } from '../../../lib/rpc'
+import { TRANSPORT_ERROR_CODE } from '../../../lib/rpc/error'
 import { confirmDialog, toast } from '../../../ui'
 import { toastRpcError } from '../../../lib/rpcToast'
 import { rpcErrorKind, rpcErrorText } from '../../../lib/rpcErrorText'
@@ -354,6 +356,31 @@ export function canCopyUrls(views: readonly DownloadTaskView[]): boolean {
 /** 「复制磁力链接 / 导出 .torrent」：单选的本地 BT 任务（任意状态）。 */
 export const canShareTorrent = (views: readonly DownloadTaskView[]): boolean =>
   views.length === 1 && views.every((view) => view.source === 'local' && view.protocol === 'bt')
+
+/** Check the negotiated capability and live host setting for both menu and submission. */
+export function canCreateFromTorrent(view: DownloadTaskView): boolean {
+  const { hello, snapshot } = rpcStore.peek()
+  return hello?.capabilities.includes(CAPABILITY_DAEMON_CREATE_FROM_TORRENT) === true &&
+    snapshot?.daemonConnected !== false && snapshot?.daemon.config.values.bt_enabled !== 'false' &&
+    view.source === 'local' && view.state === 'completed' && !view.fileMissing &&
+    view.protocol !== 'bt' && /^[^/\\\0]+\.torrent$/i.test(view.name)
+}
+
+/** PendingSelections brings the new task into the existing SelectionHost flow. */
+export async function createFromTorrent(view: DownloadTaskView): Promise<void> {
+  if (!canCreateFromTorrent(view)) return
+  try {
+    await rpc.daemon.task.createFromTorrent({ taskId: view.taskId })
+  } catch (error) {
+    if (error instanceof RpcError && (
+      error.reason === 'rpcReplyLost' || (error.code === TRANSPORT_ERROR_CODE && error.is('timeout'))
+    )) {
+      toast.key('torrentImportUnconfirmed', 'warning')
+    } else {
+      toastRpcError(error)
+    }
+  }
+}
 
 export async function copyMagnet(view: DownloadTaskView): Promise<void> {
   try {

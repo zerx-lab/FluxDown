@@ -17,6 +17,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.core.content.FileProvider
 import com.fluxdown.app.R
+import com.fluxdown.app.feature.newtask.TorrentImport
 import com.fluxdown.app.i18n.str
 import com.fluxdown.app.nav.AppNavigator
 import com.fluxdown.app.nav.SheetRoute
@@ -31,11 +32,14 @@ import com.fluxdown.core.protocol.BtFilePriority
 import com.fluxdown.core.protocol.BtFilePriorityChange
 import com.fluxdown.core.protocol.BtTaskFile
 import com.fluxdown.core.protocol.BtTaskLimits
+import com.fluxdown.core.protocol.HostCapability
 import com.fluxdown.core.protocol.HostMethod
 import com.fluxdown.core.protocol.btFilePriorityChange
 import com.fluxdown.core.protocol.callUnit
+import com.fluxdown.core.protocol.has
 import com.fluxdown.core.protocol.jsonObject
 import com.fluxdown.core.protocol.jsonObjectOmitNulls
+import com.fluxdown.core.store.HostState
 import com.fluxdown.core.store.HostStore
 import com.fluxdown.fluxui.controls.FluxField
 import com.fluxdown.fluxui.icons.FluxIcons
@@ -52,6 +56,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+internal fun HostState.canCreateFromTorrent(task: Task): Boolean =
+    has(HostCapability.daemonCreateFromTorrent) &&
+        config["bt_enabled"] != "false" &&
+        task.canCreateFromTorrent
 
 internal enum class LocalFileAvailability {
     Pending, RegularFile, Unavailable;
@@ -287,6 +296,19 @@ class TaskActions(
         )
     }
 
+    private fun canCreateFromTorrent(task: Task) = store.state.value.canCreateFromTorrent(task)
+
+    fun createFromTorrent(task: Task) {
+        if (!canCreateFromTorrent(task)) return
+        val owner = session()
+        run {
+            val confirmed = TorrentImport.createOnce {
+                owner.callUnit(HostMethod.daemonTaskCreateFromTorrent, jsonObject("taskId" to task.taskId))
+            }
+            if (!confirmed) TorrentImport.warnUnconfirmed(context, overlays)
+        }
+    }
+
     fun rename(task: Task) {
         if (!guard()) return
         overlays.showDialog(
@@ -444,6 +466,7 @@ class TaskActions(
             if (items.isNotEmpty() && size > beforeEdit) add(FluxMenuItem.Divider)
             addAll(items)
         }
+        if (canCreateFromTorrent(task)) add(FluxMenuItem.Action(s(R.string.createFromTorrentAction), { createFromTorrent(task) }, FluxIcons.Magnet))
         if (canRedownload(task)) add(FluxMenuItem.Action(s(R.string.redownloadTask), { confirmRedownload(task) }, FluxIcons.RotateCw))
         add(FluxMenuItem.Action(s(R.string.copyUrl), { copyLink(task) }, FluxIcons.Copy))
         add(FluxMenuItem.Action(s(R.string.mobileShareLink), { shareLink(task) }, FluxIcons.Share2))

@@ -3,18 +3,18 @@
 //! 全部复用 [`run_socket`](super::run_socket) 的同一套实现。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use fluxdown_protocol::{
     ApplicationErrorCode, EventFrame, RequestId, RpcErrorData, RpcErrorObject, RpcRequest,
     RpcResponse, ServiceHello, ServiceRole, validate_first_request,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::session_auth::SessionContext;
-use super::{GatewayService, RequestLanes, declares_selection_ui};
+use super::{GatewayService, RequestLanes, declares_selection_ui, wait_torrent_import_change};
 use crate::event_pump::{EventPump, EventReader, MAX_PENDING_FRAMES, PumpEnd};
 
 type Waiters = Mutex<HashMap<RequestId, oneshot::Sender<RpcResponse>>>;
@@ -25,6 +25,9 @@ pub enum LocalEventError {
     /// 消费速度落后于事件产生（或合并后积压超限），事件流中断：调用方必须用新的连接重新取快照。
     #[error("local event stream lagged behind by {skipped} frames")]
     Lagged { skipped: u64 },
+    /// Forwarded capabilities changed: take a new hello and snapshot on a new connection.
+    #[error("local agent capabilities changed")]
+    CapabilitiesChanged,
     /// agent 已关闭，不会再有事件。
     #[error("local agent connection closed")]
     Closed,
@@ -36,6 +39,8 @@ pub enum LocalEventError {
 /// `ui_disconnected` 记账并收尾请求通道。
 pub struct LocalConnection {
     hello: ServiceHello,
+    torrent_import: tokio::sync::Mutex<watch::Receiver<bool>>,
+    advertised_torrent_import: bool,
     service: Arc<GatewayService>,
     lanes: Option<RequestLanes>,
     waiters: Arc<Waiters>,
@@ -45,7 +50,6 @@ pub struct LocalConnection {
     _pump: EventPump,
     cancel: CancellationToken,
     ui_client: bool,
-    snapshot_ready: AtomicBool,
     /// `Drop` 可能发生在任意线程（如 FFI 对象被宿主语言的 GC 线程释放）：收尾任务投递到创建
     /// 连接的 runtime。
     runtime: tokio::runtime::Handle,
@@ -69,8 +73,12 @@ impl GatewayService {
         pump.attach(receiver, MAX_PENDING_FRAMES);
         let waiters = Arc::new(Waiters::default());
         tokio::spawn(route_responses(responses, Arc::clone(&waiters)));
+        let torrent_import = self.daemon.torrent_import_support();
+        let advertised_torrent_import = *torrent_import.borrow();
         Ok(LocalConnection {
-            hello: self.session_hello(true),
+            hello: self.session_hello(true, advertised_torrent_import),
+            torrent_import: tokio::sync::Mutex::new(torrent_import),
+            advertised_torrent_import,
             service: Arc::clone(self),
             lanes: Some(lanes),
             waiters,
@@ -79,7 +87,6 @@ impl GatewayService {
             _pump: pump,
             cancel,
             ui_client,
-            snapshot_ready: AtomicBool::new(false),
             runtime: tokio::runtime::Handle::current(),
         })
     }
@@ -95,8 +102,6 @@ impl LocalConnection {
     /// 与 WebSocket 相同的通道语义：同一通道内按到达顺序处理，慢通道不阻塞其它通道。
     /// 响应的 `id` 恒为调用方给出的 `id`（同一连接上并发的重复 `id` 也不会串线）。
     pub async fn call(&self, mut request: RpcRequest) -> RpcResponse {
-        let initial_snapshot =
-            self.ui_client && request.method == fluxdown_protocol::method::SYSTEM_SNAPSHOT;
         let wire_id = RequestId::Integer(self.next_id.fetch_add(1, Ordering::Relaxed));
         let caller_id = std::mem::replace(&mut request.id, wire_id.clone());
         let (waiter, response) = oneshot::channel();
@@ -110,16 +115,7 @@ impl LocalConnection {
             return with_id(rejected, caller_id);
         }
         match response.await {
-            Ok(response) => {
-                if initial_snapshot
-                    && matches!(&response, RpcResponse::Success(_))
-                    && !self.snapshot_ready.swap(true, Ordering::AcqRel)
-                {
-                    // 事件订阅早于快照请求，重放晚于快照生成；与 WebSocket 路径相同。
-                    self.service.local.shell.ui_snapshot_ready();
-                }
-                with_id(response, caller_id)
-            }
+            Ok(response) => with_id(response, caller_id),
             Err(_) => with_id(unavailable(wire_id), caller_id),
         }
     }
@@ -128,9 +124,13 @@ impl LocalConnection {
     /// （帧的 `previous` 声明覆盖区间，用 [`judge_frame`](fluxdown_protocol::judge_frame) 判定）；
     /// 合并后仍积压超限或广播落后时返回 `Lagged`，必须重新 `connect` 取快照。
     pub async fn next_event(&self) -> Result<EventFrame, LocalEventError> {
+        let mut torrent_import = self.torrent_import.lock().await;
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(LocalEventError::Closed),
+            () = wait_torrent_import_change(&mut torrent_import, self.advertised_torrent_import) => {
+                Err(LocalEventError::CapabilitiesChanged)
+            }
             frame = self.events.next() => frame.map_err(|end| match end {
                 PumpEnd::Lagged { skipped } => LocalEventError::Lagged { skipped },
                 PumpEnd::Overflow { pending } => LocalEventError::Lagged {
@@ -147,9 +147,7 @@ impl LocalConnection {
         let ui_client = self.ui_client;
         self.ui_client = false;
         if ui_client {
-            self.service
-                .ui_disconnected(self.snapshot_ready.load(Ordering::Acquire))
-                .await;
+            self.service.ui_disconnected().await;
         }
         if let Some(lanes) = lanes {
             lanes.shutdown().await;
@@ -161,14 +159,13 @@ impl Drop for LocalConnection {
     fn drop(&mut self) {
         let lanes = self.lanes.take();
         let ui_client = self.ui_client;
-        let was_ready = self.snapshot_ready.load(Ordering::Acquire);
         if lanes.is_none() && !ui_client {
             return;
         }
         let service = Arc::clone(&self.service);
         self.runtime.spawn(async move {
             if ui_client {
-                service.ui_disconnected(was_ready).await;
+                service.ui_disconnected().await;
             }
             if let Some(lanes) = lanes {
                 lanes.shutdown().await;

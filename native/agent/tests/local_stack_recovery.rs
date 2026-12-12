@@ -6,16 +6,21 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use fluxdown_protocol::{
+    CLOSE_REASON_CAPABILITIES_CHANGED, CLOSE_REASON_SERVICE_QUIT, ServiceHello, ServiceRole, method,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, header};
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 const TOKEN_WAIT: Duration = Duration::from_secs(30);
 const RECOVERY_WAIT: Duration = Duration::from_secs(15);
+const DAEMON_START_HOLD: &str = "hold-test-daemon-start";
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -52,34 +57,43 @@ async fn client_observes_daemon_stale_recovery_and_agent_restart_state_restorati
         &agent_token_file,
     ));
     let token = wait_for_token(&agent_token_file, TOKEN_WAIT).await;
-    let mut client = connect_agent(agent_address, &token).await;
-    hello(&mut client, 1).await;
-    let initial = wait_snapshot(&mut client, 2, RECOVERY_WAIT, |snapshot| {
-        daemon_connected(snapshot)
-    })
-    .await;
+    let (client, initial) = connect_ready_agent(agent_address, &token).await;
     let initial_daemon_pid = wait_for_daemon_pid(&daemon_pid_file, None, RECOVERY_WAIT).await;
     let initial_revision = daemon_revision(&initial);
 
+    // Keep the replacement from handshaking before a fresh client observes the
+    // stale projection; the supervisor still owns the restart.
+    let hold = root.join(DAEMON_START_HOLD);
+    std::fs::write(&hold, []).expect("hold the replacement daemon startup");
+
     send_signal(initial_daemon_pid, "KILL");
-    wait_snapshot(&mut client, 10, RECOVERY_WAIT, |snapshot| {
+    expect_close(client, CLOSE_REASON_CAPABILITIES_CHANGED, RECOVERY_WAIT).await;
+    let mut stale_client = connect_agent(agent_address, &token).await;
+    assert!(!hello(&mut stale_client).await);
+    wait_snapshot(&mut stale_client, 2, RECOVERY_WAIT, |snapshot| {
         !daemon_connected(snapshot)
     })
     .await;
+    std::fs::remove_file(hold).expect("allow the replacement daemon to start");
     let replacement_pid =
         wait_for_daemon_pid(&daemon_pid_file, Some(initial_daemon_pid), RECOVERY_WAIT).await;
     assert_ne!(replacement_pid, initial_daemon_pid);
-    let recovered = wait_snapshot(&mut client, 20, RECOVERY_WAIT, |snapshot| {
-        daemon_connected(snapshot)
-    })
+    expect_close(
+        stale_client,
+        CLOSE_REASON_CAPABILITIES_CHANGED,
+        RECOVERY_WAIT,
+    )
     .await;
+    let mut client = connect_agent(agent_address, &token).await;
+    assert!(hello(&mut client).await);
+    let recovered = wait_snapshot(&mut client, 20, RECOVERY_WAIT, daemon_connected).await;
     assert!(daemon_revision(&recovered) >= initial_revision);
 
     let revision = daemon_revision(&recovered);
     let patched = rpc_call(
         &mut client,
         30,
-        fluxdown_protocol::method::DAEMON_CONFIG_PATCH,
+        method::DAEMON_CONFIG_PATCH,
         Some(json!({
             "expectedRevision": revision,
             "values": {"max_concurrent_tasks": "9"}
@@ -111,13 +125,16 @@ async fn client_observes_daemon_stale_recovery_and_agent_restart_state_restorati
         agent_address,
         &agent_token_file,
     ));
-    let mut restarted_client = connect_agent(agent_address, &token).await;
-    hello(&mut restarted_client, 40).await;
-    let restored = wait_snapshot(&mut restarted_client, 41, RECOVERY_WAIT, |snapshot| {
-        daemon_connected(snapshot)
-            && daemon_config_value(snapshot, "max_concurrent_tasks") == Some("9")
-    })
-    .await;
+    let (restarted_client, restored) = connect_ready_agent(agent_address, &token).await;
+    assert_eq!(
+        daemon_config_value(&restored, "max_concurrent_tasks"),
+        Some("9")
+    );
+    assert_eq!(
+        wait_for_daemon_pid(&daemon_pid_file, None, RECOVERY_WAIT).await,
+        replacement_pid,
+        "restarting the agent must reuse the running daemon"
+    );
     assert!(daemon_revision(&restored) > revision);
 
     drop(restarted_client);
@@ -142,8 +159,6 @@ async fn client_observes_daemon_stale_recovery_and_agent_restart_state_restorati
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires FLUXDOWN_TEST_DAEMON_BIN=<absolute fluxdownd path>"]
 async fn rss_image_proxy_denial_survives_daemon_and_agent_transports() {
-    use fluxdown_protocol::method;
-
     let daemon_binary = PathBuf::from(
         std::env::var_os("FLUXDOWN_TEST_DAEMON_BIN").expect("FLUXDOWN_TEST_DAEMON_BIN is required"),
     );
@@ -187,9 +202,7 @@ async fn rss_image_proxy_denial_survives_daemon_and_agent_transports() {
         &token_file,
     ));
     let token = wait_for_token(&token_file, TOKEN_WAIT).await;
-    let mut socket = connect_agent(address, &token).await;
-    hello(&mut socket, 1).await;
-    let snapshot = wait_snapshot(&mut socket, 2, RECOVERY_WAIT, daemon_connected).await;
+    let (mut socket, snapshot) = connect_ready_agent(address, &token).await;
     let created = rpc_call(
         &mut socket,
         100,
@@ -336,49 +349,25 @@ async fn assert_full_quit(scheduled: bool) {
         &agent_token_file,
     ));
     let token = wait_for_token(&agent_token_file, TOKEN_WAIT).await;
-    let mut client = connect_agent(agent_address, &token).await;
-    hello(&mut client, 1).await;
-    wait_snapshot(&mut client, 2, RECOVERY_WAIT, daemon_connected).await;
+    let (mut client, _) = connect_ready_agent(agent_address, &token).await;
     let daemon_pid = wait_for_daemon_pid(&daemon_pid_file, None, RECOVERY_WAIT).await;
 
     if scheduled {
         let accepted = rpc_call(
             &mut client,
             3,
-            fluxdown_protocol::method::AGENT_POWER_ARM,
+            method::AGENT_POWER_ARM,
             Some(json!({"delaySecs": 1, "action": "quit"})),
         )
         .await;
         assert_eq!(accepted["result"]["armed"], json!(true), "{accepted}");
     } else {
         let mut control = connect_agent(agent_address, &token).await;
-        let accepted = rpc_call(
-            &mut control,
-            1,
-            fluxdown_protocol::method::SYSTEM_SHUTDOWN,
-            None,
-        )
-        .await;
+        let accepted = rpc_call(&mut control, 1, method::SYSTEM_SHUTDOWN, None).await;
         assert_eq!(accepted["result"]["ok"], json!(true), "{accepted}");
     }
 
-    let close_reason = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            match client.next().await {
-                Some(Ok(Message::Close(frame))) => {
-                    return frame.map(|frame| frame.reason.to_string());
-                }
-                Some(Ok(_)) => {}
-                Some(Err(_)) | None => return None,
-            }
-        }
-    })
-    .await
-    .expect("agent closed the UI connection");
-    assert_eq!(
-        close_reason.as_deref(),
-        Some(fluxdown_protocol::CLOSE_REASON_SERVICE_QUIT)
-    );
+    expect_close(client, CLOSE_REASON_SERVICE_QUIT, Duration::from_secs(30)).await;
     // The close frame is ordered after release of the daemon lease, not after PID reaping.
     let lease = std::fs::OpenOptions::new()
         .read(true)
@@ -503,8 +492,9 @@ impl Drop for StackGuard {
 fn create_daemon_wrapper(root: &Path, daemon: &Path, pid_file: &Path) -> PathBuf {
     let wrapper = root.join("fluxdownd-test-wrapper.sh");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nexec '{}' \"$@\"\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nwhile [ -f '{}' ]; do sleep 0.05; done\nexec '{}' \"$@\"\n",
         pid_file.display(),
+        root.join(DAEMON_START_HOLD).display(),
         daemon.display()
     );
     std::fs::write(&wrapper, script).expect("write daemon wrapper");
@@ -614,22 +604,68 @@ async fn connect_agent(address: std::net::SocketAddr, token: &str) -> Socket {
     }
 }
 
-async fn hello(socket: &mut Socket, id: i64) {
-    let response = rpc_call(
+async fn connect_ready_agent(address: std::net::SocketAddr, token: &str) -> (Socket, Value) {
+    let mut socket = connect_agent(address, token).await;
+    if !hello(&mut socket).await {
+        // The real daemon advertises torrent import. A cold agent can reply
+        // before authenticating it; complete the initial snapshot, then obey
+        // the gateway's renegotiation close before sending any commands.
+        let response = rpc_call(&mut socket, 2, method::SYSTEM_SNAPSHOT, None).await;
+        assert!(
+            response.get("result").is_some(),
+            "initial snapshot: {response}"
+        );
+        expect_close(socket, CLOSE_REASON_CAPABILITIES_CHANGED, RECOVERY_WAIT).await;
+        socket = connect_agent(address, token).await;
+        assert!(
+            hello(&mut socket).await,
+            "the replacement hello must advertise torrent import"
+        );
+    }
+    let snapshot = wait_snapshot(&mut socket, 3, RECOVERY_WAIT, daemon_connected).await;
+    (socket, snapshot)
+}
+
+async fn hello(socket: &mut Socket) -> bool {
+    let mut response = rpc_call(
         socket,
-        id,
-        fluxdown_protocol::method::SYSTEM_HELLO,
+        1,
+        method::SYSTEM_HELLO,
         Some(json!({
             "clientName": "local-stack-recovery-test",
             "clientVersion": "test",
             "minProtocolVersion": fluxdown_protocol::MIN_PROTOCOL_VERSION,
             "maxProtocolVersion": fluxdown_protocol::PROTOCOL_VERSION,
             "requestedRole": "agent",
-            "capabilities": [fluxdown_protocol::method::CAPABILITY_CLIENT_SELECTIONS]
+            "capabilities": [method::CAPABILITY_CLIENT_SELECTIONS]
         })),
     )
     .await;
-    assert_eq!(response["result"]["role"], json!("agent"));
+    let hello: ServiceHello =
+        serde_json::from_value(response["result"].take()).expect("agent hello");
+    assert_eq!(hello.role, ServiceRole::Agent);
+    hello
+        .capabilities
+        .iter()
+        .any(|item| item == method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT)
+}
+
+async fn expect_close(mut socket: Socket, reason: &str, timeout: Duration) {
+    let close = tokio::time::timeout(timeout, async {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Close(Some(frame)))) => return frame,
+                Some(Ok(Message::Close(None))) => panic!("agent close had no reason"),
+                Some(Ok(_)) => {}
+                Some(Err(error)) => panic!("agent WebSocket failed: {error}"),
+                None => panic!("agent WebSocket ended before sending a close frame"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("agent did not close the UI connection with {reason}"));
+    assert_eq!(close.code, CloseCode::Away);
+    assert_eq!(close.reason.as_str(), reason);
 }
 
 async fn wait_snapshot(
@@ -640,10 +676,10 @@ async fn wait_snapshot(
 ) -> Value {
     let deadline = Instant::now() + timeout;
     loop {
-        let response = rpc_call(socket, id, fluxdown_protocol::method::SYSTEM_SNAPSHOT, None).await;
-        let snapshot = &response["result"];
-        if predicate(snapshot) {
-            return snapshot.clone();
+        let mut response = rpc_call(socket, id, method::SYSTEM_SNAPSHOT, None).await;
+        let snapshot = response["result"].take();
+        if predicate(&snapshot) {
+            return snapshot;
         }
         assert!(
             Instant::now() < deadline,
@@ -691,7 +727,7 @@ async fn rpc_call(socket: &mut Socket, id: i64, method: &str, params: Option<Val
 fn daemon_connected(snapshot: &Value) -> bool {
     snapshot["body"]["snapshot"]["daemonConnected"]
         .as_bool()
-        .unwrap_or(false)
+        .expect("daemon connection state in agent snapshot")
 }
 
 fn daemon_revision(snapshot: &Value) -> u64 {

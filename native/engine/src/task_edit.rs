@@ -484,17 +484,82 @@ pub(crate) fn validate_proxy(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TaskEditCommitError {
+    #[error(transparent)]
+    Rejected(#[from] DbError),
+    #[error(transparent)]
+    Unconfirmed(sqlx::Error),
+}
+
 impl Db {
     pub(crate) async fn commit_task_edit(
         &self,
         edit: &PreparedEdit,
-        moved: &[(std::path::PathBuf, std::path::PathBuf)],
+        plan: Option<&mut storage::MovePlan>,
+    ) -> Result<(), TaskEditCommitError> {
+        #[cfg(feature = "bt")]
+        let mut plan = plan;
+        #[cfg(feature = "bt")]
+        if let Some(plan) = plan.as_deref_mut()
+            && let Some((key, old, new)) = plan
+                .flat
+                .replacement(self, &edit.updated.task_id, &plan.old_dir, &plan.new_dir)
+                .await
+                .map_err(DbError::InvalidConfig)?
+        {
+            let cleanup = plan
+                .arm_flat_cleanup()
+                .map_err(|e| DbError::InvalidConfig(format!("move journal: {e}")))?;
+            let mut write = self.durable_storage_write().await?;
+            let result = async {
+                let mut tx = write.begin().await.map_err(DbError::from)?;
+                Self::apply_task_edit(&mut tx, edit, Some(&*plan)).await?;
+                let updated =
+                    sqlx::query("UPDATE config SET value = $1 WHERE key = $2 AND value = $3")
+                        .bind(new)
+                        .bind(key)
+                        .bind(old)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(DbError::from)?;
+                if updated.rows_affected() != 1 {
+                    return Err(DbError::InvalidConfig(
+                        "flat torrent ownership journal changed during task edit".into(),
+                    )
+                    .into());
+                }
+                let armed = sqlx::query("UPDATE config SET value = $1 WHERE key = $2")
+                    .bind(cleanup)
+                    .bind(plan.key())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(DbError::from)?;
+                if armed.rows_affected() != 1 {
+                    return Err(DbError::InvalidConfig("missing task edit journal".into()).into());
+                }
+                tx.commit().await.map_err(TaskEditCommitError::Unconfirmed)
+            }
+            .await;
+            // Restore the checked-out connection without losing the
+            // distinction between a rejected and an unconfirmed edit.
+            return write.finish(Ok(result)).await?;
+        }
+
+        let mut tx = self.pool().begin().await.map_err(DbError::from)?;
+        Self::apply_task_edit(&mut tx, edit, plan.as_deref()).await?;
+        tx.commit().await.map_err(TaskEditCommitError::Unconfirmed)
+    }
+
+    async fn apply_task_edit(
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        edit: &PreparedEdit,
+        plan: Option<&storage::MovePlan>,
     ) -> Result<(), DbError> {
         let props = serde_json::to_string(&edit.updated.properties)
             .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
         let headers = serde_json::to_string(&edit.headers)
             .map_err(|_| DbError::InvalidConfig("task headers encoding failed".into()))?;
-        let mut tx = self.pool().begin().await?;
         // An unchanged field must not overwrite a name concurrently bound by the start prelude.
         let result = sqlx::query("UPDATE tasks SET name_inferred = CASE WHEN $11 AND file_name <> $1 THEN 0 ELSE name_inferred END,
             category_route = CASE WHEN $12 AND save_dir <> $2 THEN '' ELSE category_route END,
@@ -508,24 +573,25 @@ impl Db {
             .bind(edit.updated.bt_download_limit_bps).bind(&edit.updated.task_id)
             .bind(edit.original.file_name != edit.updated.file_name)
             .bind(edit.original.save_dir != edit.updated.save_dir)
-            .execute(&mut *tx).await?;
+            .execute(&mut **tx).await?;
         if result.rows_affected() != 1 {
             return Err(sqlx::Error::RowNotFound.into());
         }
-        for (old, new) in moved {
-            Self::rename_registered_artifact(&mut tx, &edit.updated.task_id, old, new).await?;
+        if let Some(plan) = plan {
+            for (old, new) in &plan.pairs {
+                Self::rename_registered_artifact(tx, &edit.updated.task_id, old, new).await?;
+            }
         }
         if let Some(profile) = &edit.profile {
-            insert_inline_credential(&mut tx, profile).await?;
+            insert_inline_credential(tx, profile).await?;
         } else if !edit.original.properties.credential_ref.is_empty()
             && let Some((id, site)) = edit.original.properties.credential_ref.split_once("::")
         {
             sqlx::query("DELETE FROM config WHERE key = $1")
                 .bind(format!("plugin.{id}.auth.{site}"))
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 }

@@ -239,6 +239,13 @@ pub enum ErrorReason {
     SyncCredentialRequired,
     /// 云同步补填：本设备的下载服务不支持该类内容（版本过旧或功能未编入），无法创建。
     SyncFeatureMissing,
+    /// The RPC was sent but the connection closed before a reply arrived.
+    /// A mutating request may already have taken effect.
+    RpcReplyLost,
+    /// The peer rejected the RPC before submitting it for execution.
+    RpcRequestNotSubmitted,
+    /// The peer rejected the RPC while draining for a capability refresh.
+    RpcCapabilitiesRefreshing,
     /// 对端发送了本端不认识的原因。
     #[serde(other)]
     Unknown,

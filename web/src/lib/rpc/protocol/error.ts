@@ -125,6 +125,9 @@ export type ErrorReason =
   | 'syncInvalidHeaders'
   | 'syncCredentialRequired'
   | 'syncFeatureMissing'
+  | 'rpcReplyLost'
+  | 'rpcRequestNotSubmitted'
+  | 'rpcCapabilitiesRefreshing'
   | 'storageUnavailable'
   | 'unknown';
 

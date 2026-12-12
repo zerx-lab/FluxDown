@@ -41,7 +41,7 @@ pub struct ActivateMessage {
     /// 打开新建下载窗口（`--new-download`）。
     #[serde(default)]
     pub new_download: bool,
-    /// agent 为静默建成的任务拉起界面时携带（`--progress-task`）：主实例按用户开始处理该任务。
+    /// Task-window launch hint; only a legacy agent needs the CLI ID to arm the task.
     #[serde(default)]
     pub progress_task: Option<String>,
 }

@@ -21,6 +21,7 @@ export const METHOD = {
   /** eD2K 任务实况（`TaskIdParams` → `Ed2kStatusDto`）：详情页来源 / 网络标签轮询；非 eD2K 任务 `invalidArgument`。 */
   DAEMON_TASK_ED2K_STATUS: 'daemon.task.ed2kStatus',
   DAEMON_TASK_CREATE: 'daemon.task.create',
+  DAEMON_TASK_CREATE_FROM_TORRENT: 'daemon.task.createFromTorrent',
   /** 批量建任务（`DaemonCreateTasksParams`）：整块一个事务、一次 `tasksChanged` 事件，按 `batchId` 幂等。 */
   DAEMON_TASK_CREATE_MANY: 'daemon.task.createMany',
   DAEMON_TASK_SAVE_HTML: 'daemon.task.saveHtml',
@@ -384,6 +385,7 @@ export const CAPABILITY_DAEMON_COMPONENTS = 'daemon.components';
 export const CAPABILITY_DAEMON_WEBHOOKS = 'daemon.webhooks';
 export const CAPABILITY_DAEMON_SELECTIONS = 'daemon.selections';
 export const CAPABILITY_DAEMON_FILES = 'daemon.files';
+export const CAPABILITY_DAEMON_CREATE_FROM_TORRENT = 'daemon.createFromTorrent';
 export const CAPABILITY_AGENT_GATEWAY = 'agent.gateway';
 export const CAPABILITY_AGENT_AUTH = 'agent.auth';
 export const CAPABILITY_AGENT_SYNC = 'agent.sync';

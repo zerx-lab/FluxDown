@@ -26,7 +26,7 @@ pub struct LaunchOptions {
     pub urls: Vec<String>,
     /// 需要经 agent 上传后建任务的本机 `.torrent` 文件。
     pub torrent_files: Vec<PathBuf>,
-    /// agent 静默建成单个任务后拉起界面时携带：该任务按用户开始处理（弹进度窗口）。
+    /// Agent task-window launch; the ID is a fallback for agents without a readiness claim.
     pub progress_task: Option<String>,
     /// 应用内更新完成后由 agent / 安装器拉起：旧桌面进程仍在退出，需等其释放单实例锁，
     /// 且就绪后提示已更新（不影响「普通启动」判定）。

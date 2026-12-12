@@ -353,6 +353,15 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                 game_mode_status,
                 game_mode: game_mode_port,
                 on_user_started: Some(Rc::new(crate::progress_windows::user_started)),
+                supports_create_from_torrent: Some(Rc::new(|cx| {
+                    let session = Desktop::global(cx).session.read(cx);
+                    session
+                        .current_agent_snapshot()
+                        .is_some_and(|snapshot| snapshot.daemon_connected)
+                        && session.supports(
+                            fluxdown_protocol::method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT,
+                        )
+                })),
                 run_plugin_command: Some(crate::plugin_contributions::command_runner()),
                 plugin_tab_view: Some(crate::plugin_contributions::tab_view_factory()),
             };

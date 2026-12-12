@@ -189,6 +189,10 @@ pub enum DownloadsCommand {
         task_id: String,
         include_torrent: bool,
     },
+    /// Create a BT task from a completed torrent artifact on the service host.
+    CreateFromTorrent {
+        task_id: String,
+    },
     /// BT 任务文件表（`daemon.task.btFiles`），详情「文件」页签轮询；结果为
     /// [`DownloadsResult::BtFiles`]。
     BtFiles {

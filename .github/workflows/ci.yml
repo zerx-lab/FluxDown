@@ -87,6 +87,7 @@ jobs:
               - 'mobile/Android/**'
               - 'native/**'
               - 'crates/i18n/**'
+              - 'crates/downloads/tests/fixtures/bt_selection_cases.json'
               - 'third_party/**'
               - 'assets/logo/**'
               - 'assets/i18n/**'

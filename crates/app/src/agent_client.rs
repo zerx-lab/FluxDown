@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 use fluxdown_protocol::error::RSS_IMAGE_PROXY_UNVERIFIABLE_HEADER;
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
-    AgentEvent, ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, DaemonEvent, EventFrame,
-    FrameVerdict, QueueOrderEntryDto, RequestId, RpcErrorData, RpcNotification, RpcRequest,
-    RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot, SnapshotBody, TablePage,
-    TableSync, TaskDto, judge_frame,
+    AgentEvent, ApplicationErrorCode, CLOSE_REASON_CAPABILITIES_CHANGED, CLOSE_REASON_SERVICE_QUIT,
+    CompletedTaskWindowResume, ErrorReason, EventFrame, FrameVerdict, QueueOrderEntryDto,
+    RequestId, RpcErrorData, RpcNotification, RpcRequest, RpcResponse, ServiceEvent, ServiceHello,
+    ServiceRole, Snapshot, SnapshotBody, TablePage, TableSync, TaskDto, TaskWindowLaunch,
+    judge_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -44,6 +45,7 @@ const HANDSHAKE_EVENT_BUFFER_LIMIT: usize = 65_536;
 /// （23 万任务约 115 页，不会被握手的 15s 总时限误杀），只有「一页迟迟不来」才判定失败并
 /// 整体重连重新载入。
 const TABLE_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const UI_READY_ID: i64 = 3;
 
 type Socket = WebSocketStream<AgentStream>;
 
@@ -54,6 +56,10 @@ pub enum AgentClientEvent {
     Snapshot(Box<Snapshot>),
     Event(Box<EventFrame>),
     Stale,
+    /// Live task-window launches recovered while the projection was reloading.
+    CaptureLaunches(Vec<TaskWindowLaunch>),
+    /// Bootstrap owns task-window launches after readiness, even when the claim is empty.
+    UiReady(Vec<TaskWindowLaunch>),
     /// 本进程刚拉起了 agent（后台服务冷启动）：首个快照要等 agent 装配完成。
     ServiceStarting,
     Fatal(RpcErrorData),
@@ -73,6 +79,8 @@ pub struct TablesLoaded {
     pub epoch: String,
     /// 基准帧序号（载入触发时的投影游标）。
     pub sequence: u64,
+    /// Newest server cursor sampled by the installed task pages.
+    pub tasks_sampled_through: u64,
     /// `Some` = 任务表已载入（按 id 升序）。
     pub tasks: Option<Vec<TaskDto>>,
     /// `Some` = 队列位置表已载入（按 `order` 升序）。
@@ -82,6 +90,7 @@ pub struct TablesLoaded {
 /// 一轮在途的表分页载入（握手后，或连接中收到 `reloads_tables()` 帧）。
 struct TableLoad {
     sync: TableSync,
+    tasks_sampled_through: u64,
     /// 在途页请求的 id；`None` = 尚未发出。
     request: Option<i64>,
     /// 在途页请求的超时时刻。
@@ -91,6 +100,7 @@ struct TableLoad {
 impl TableLoad {
     fn new(sync: TableSync) -> Self {
         Self {
+            tasks_sampled_through: sync.base_sequence(),
             sync,
             request: None,
             deadline: tokio::time::Instant::now() + TABLE_PAGE_TIMEOUT,
@@ -118,6 +128,7 @@ impl ClientCommand {
             | method::DAEMON_TASK_SEED_LOCAL
             | method::DAEMON_GROUP_CREATE
             | method::AGENT_CAPTURE_CREATE_GROUP
+            | method::DAEMON_TASK_CREATE_FROM_TORRENT
             | method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE => true,
             method::AGENT_CAPTURE_RESOLVE => {
                 self.params
@@ -148,6 +159,7 @@ impl SubmissionTransport {
 
 struct PendingCommand {
     ack: oneshot::Sender<Result<Value, RpcErrorData>>,
+    torrent_import: bool,
     _admission: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
@@ -587,6 +599,12 @@ async fn run_client(
                     ),
                     SnapshotBody::Daemon(_) => (0, None),
                 };
+                let create_from_torrent = capabilities
+                    .iter()
+                    .any(|capability| capability == method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT);
+                let acknowledge_ui_ready = capabilities
+                    .iter()
+                    .any(|capability| capability == method::CAPABILITY_CLIENT_UI_READY);
                 if events
                     .send(AgentClientEvent::Capabilities(capabilities))
                     .await
@@ -609,6 +627,8 @@ async fn run_client(
                         cursor,
                         buffered,
                         tables,
+                        create_from_torrent,
+                        acknowledge_ui_ready,
                     },
                     PreferenceWrites::new(preferences_revision),
                     &mut submission_transport,
@@ -1081,7 +1101,7 @@ async fn handshake(
         "minProtocolVersion": fluxdown_protocol::MIN_PROTOCOL_VERSION,
         "maxProtocolVersion": fluxdown_protocol::PROTOCOL_VERSION,
         "requestedRole": "agent",
-        "capabilities": [method::CAPABILITY_CLIENT_SELECTIONS]
+        "capabilities": [method::CAPABILITY_CLIENT_SELECTIONS, method::CAPABILITY_CLIENT_UI_READY]
     });
     let hello_value = call_on_socket(
         &mut socket,
@@ -1140,6 +1160,8 @@ struct Bootstrap {
     buffered: Vec<EventFrame>,
     /// 快照头带待载入标记时的分页载入；`None` = 表已完整。
     tables: Option<TableSync>,
+    create_from_torrent: bool,
+    acknowledge_ui_ready: bool,
 }
 
 impl Bootstrap {
@@ -1150,6 +1172,8 @@ impl Bootstrap {
             cursor: (epoch.to_owned(), sequence),
             buffered: Vec::new(),
             tables: None,
+            create_from_torrent: false,
+            acknowledge_ui_ready: false,
         }
     }
 }
@@ -1166,6 +1190,8 @@ async fn run_connected(
         cursor: snapshot_cursor,
         buffered,
         tables,
+        create_from_torrent,
+        mut acknowledge_ui_ready,
     } = bootstrap;
     let mut next_id = 10_i64;
     let mut pending = HashMap::<i64, PendingCommand>::new();
@@ -1198,16 +1224,39 @@ async fn run_connected(
         &mut preference_writes,
     )
     .await?;
+    let mut end = Err(());
+    let mut ui_ready_deadline = None;
+    let mut owns_capture_launches = !acknowledge_ui_ready;
+    let mut refreshing_capabilities = false;
     loop {
+        if !refreshing_capabilities && acknowledge_ui_ready && load.is_none() {
+            acknowledge_ui_ready = false;
+            let request = RpcRequest::new(
+                RequestId::Integer(UI_READY_ID),
+                method::SYSTEM_PING,
+                Some(serde_json::json!({ "uiReady": true })),
+            );
+            let Ok(text) = serde_json::to_string(&request) else {
+                break;
+            };
+            if socket.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+            ui_ready_deadline = Some(tokio::time::Instant::now() + TABLE_PAGE_TIMEOUT);
+        }
         tokio::select! {
-            admission = submissions.gate.admit(), if !submissions.unsent.is_empty() => {
-                let admission = admission.map_err(|error| {
-                    log::error!("submission transport admission failed: {:?}", error.code);
-                })?;
+            admission = submissions.gate.admit(), if !refreshing_capabilities && !submissions.unsent.is_empty() => {
+                let Ok(admission) = admission else { break; };
                 let Some(command) = submissions.unsent.pop_front() else { continue; };
                 if command.ack.is_closed() {
                     // 调用方已取消（future 被丢弃）：未发出的提交不再发送，释放准入。
                     log::debug!("skipping cancelled unsent submission {}", command.method);
+                    continue;
+                }
+                if command.method == method::DAEMON_TASK_CREATE_FROM_TORRENT && !create_from_torrent {
+                    drop(command.ack.send(Err(RpcErrorData::new(
+                        ApplicationErrorCode::Unsupported, false,
+                    ))));
                     continue;
                 }
                 let id = next_id;
@@ -1216,8 +1265,11 @@ async fn run_connected(
                     break;
                 }
             }
-            command = commands.recv() => {
-                let Some(command) = command else { return Ok(SessionEnd::ClientDropped); };
+            command = commands.recv(), if !refreshing_capabilities => {
+                let Some(command) = command else {
+                    end = Ok(SessionEnd::ClientDropped);
+                    break;
+                };
                 if command.is_submission() {
                     submissions.unsent.push_back(command);
                     continue;
@@ -1228,8 +1280,12 @@ async fn run_connected(
                     break;
                 }
             }
-            () = table_load_timeout(load.as_ref().map(|active| active.deadline)) => {
+            () = table_load_timeout(load.as_ref().map(|active| active.deadline)), if !refreshing_capabilities => {
                 log::warn!("table page request timed out after {TABLE_PAGE_TIMEOUT:?}; resyncing");
+                break;
+            }
+            () = table_load_timeout(ui_ready_deadline), if !refreshing_capabilities => {
+                log::warn!("UI readiness acknowledgement timed out; reconnecting");
                 break;
             }
             incoming = socket.next() => {
@@ -1238,12 +1294,14 @@ async fn run_connected(
                     Some(Ok(Message::Close(Some(frame))))
                         if frame.reason.as_str() == CLOSE_REASON_SERVICE_QUIT =>
                     {
-                        for (_, command) in pending.drain() {
-                            if command.ack.send(Err(unavailable_error())).is_err() {
-                                log::trace!("agent request receiver released before service shutdown");
-                            }
-                        }
-                        return Ok(SessionEnd::ServiceQuit);
+                        end = Ok(SessionEnd::ServiceQuit);
+                        break;
+                    }
+                    Some(Ok(Message::Close(Some(frame))))
+                        if frame.reason.as_str() == CLOSE_REASON_CAPABILITIES_CHANGED =>
+                    {
+                        refreshing_capabilities = true;
+                        break;
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
                     _ => break,
@@ -1253,6 +1311,14 @@ async fn run_connected(
                 {
                     let Some(params) = notification.params else { break; };
                     let Ok(mut frame) = serde_json::from_value::<EventFrame>(params) else { break; };
+                    if refreshing_capabilities {
+                        // The projection will be replaced after close; do not start another
+                        // table load or let its backlog prevent draining admitted RPC replies.
+                        if owns_capture_launches {
+                            recover_capture_frame(frame, &mut cursor, events).await;
+                        }
+                        continue;
+                    }
                     // 载入期间：只缓冲、不应用（载入完成后按序回放）。
                     if let Some(active) = load.as_mut() {
                         if let Err(error) = active.sync.push_frame(frame) {
@@ -1262,8 +1328,8 @@ async fn run_connected(
                         continue;
                     }
                     preference_writes.overlay_frame(&mut frame);
-                    let reload = reload_totals(&frame.event);
-                    let accepted = forward_event(frame, &mut cursor, events).await?;
+                    let reload = frame.event.table_reload_totals();
+                    let Ok(accepted) = forward_event(frame, &mut cursor, events).await else { break; };
                     if accepted
                         && let Some((tasks, queue)) = reload
                     {
@@ -1276,10 +1342,36 @@ async fn run_connected(
                     }
                     continue;
                 }
-                let response = serde_json::from_str::<RpcResponse>(&text).map_err(|_| ())?;
+                let Ok(response) = serde_json::from_str::<RpcResponse>(&text) else { break; };
                 match response {
                     RpcResponse::Success(success) => {
                         if let RequestId::Integer(id) = success.id {
+                            if id == UI_READY_ID && ui_ready_deadline.take().is_some() {
+                                #[derive(serde::Deserialize)]
+                                #[serde(rename_all = "camelCase")]
+                                struct UiReadyReply {
+                                    task_window_ids: Vec<String>,
+                                    task_window_launches: Option<Vec<TaskWindowLaunch>>,
+                                    #[serde(default)]
+                                    completed_task_window_resumes: Vec<CompletedTaskWindowResume>,
+                                }
+                                let Ok(reply) = serde_json::from_value::<UiReadyReply>(success.result)
+                                else { break; };
+                                owns_capture_launches = true;
+                                let mut launches = reply.task_window_launches.unwrap_or_else(|| {
+                                    reply.task_window_ids.into_iter().map(TaskWindowLaunch::Started).collect()
+                                });
+                                // A confirmed later run owns the completed row, not an older
+                                // start that happened to be queued for the same task ID.
+                                for completed in reply.completed_task_window_resumes {
+                                    launches.retain(|launch| launch.task_id() != completed.task_id);
+                                    launches.push(TaskWindowLaunch::CompletedResume(completed));
+                                }
+                                if events.send(AgentClientEvent::UiReady(launches)).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
                             if let Some(active) = load.as_mut().filter(|active| active.request == Some(id)) {
                                 active.request = None;
                                 let accepted = serde_json::from_value::<TablePage>(success.result)
@@ -1287,6 +1379,10 @@ async fn run_connected(
                                         log::warn!("malformed table page: {error}");
                                     })
                                     .and_then(|page| {
+                                        if page.section == fluxdown_protocol::TableSection::Tasks {
+                                            active.tasks_sampled_through =
+                                                active.tasks_sampled_through.max(page.sequence);
+                                        }
                                         active.sync.accept(page).map_err(|error| {
                                             log::warn!("table page rejected: {error:?}");
                                         })
@@ -1307,7 +1403,23 @@ async fn run_connected(
                         }
                     }
                     RpcResponse::Failure(failure) => {
+                        if !refreshing_capabilities
+                            && failure.error.data.as_ref().is_some_and(|data| {
+                                data.reason == Some(ErrorReason::RpcCapabilitiesRefreshing)
+                            })
+                        {
+                            refreshing_capabilities = true;
+                            if let Some(active) = load.take()
+                                && owns_capture_launches
+                            {
+                                recover_capture_launches(active.sync, &mut cursor, events).await;
+                            }
+                        }
                         if let Some(RequestId::Integer(id)) = failure.id {
+                            if id == UI_READY_ID && ui_ready_deadline.take().is_some() {
+                                if refreshing_capabilities { continue; }
+                                break;
+                            }
                             if load.as_ref().is_some_and(|active| active.request == Some(id)) {
                                 log::warn!("table page request failed: {:?}", failure.error.data.as_ref().map(|data| data.code));
                                 break;
@@ -1324,12 +1436,59 @@ async fn run_connected(
             }
         }
     }
+    // A ready connection may already be reloading tables when it is asked to
+    // reconnect. Its flushed launch events are not part of the next snapshot.
+    if refreshing_capabilities
+        && owns_capture_launches
+        && let Some(active) = load
+    {
+        recover_capture_launches(active.sync, &mut cursor, events).await;
+    }
     for (_, command) in pending {
-        if command.ack.send(Err(unavailable_error())).is_err() {
+        let error = interrupted_command(&command);
+        if command.ack.send(Err(error)).is_err() {
             log::trace!("agent request response receiver already released");
         }
     }
-    Err(())
+    end
+}
+
+async fn recover_capture_launches(
+    sync: TableSync,
+    cursor: &mut (String, u64),
+    events: &mpsc::Sender<AgentClientEvent>,
+) {
+    for frame in sync.into_parts().backlog {
+        if !recover_capture_frame(frame, cursor, events).await {
+            break;
+        }
+    }
+}
+
+async fn recover_capture_frame(
+    frame: EventFrame,
+    cursor: &mut (String, u64),
+    events: &mpsc::Sender<AgentClientEvent>,
+) -> bool {
+    match judge_frame(&cursor.0, cursor.1, &frame) {
+        FrameVerdict::Skip => return true,
+        FrameVerdict::Resync => return false,
+        FrameVerdict::Accept => cursor.1 = frame.sequence,
+    }
+    let event = match frame.event {
+        ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if ids.len() == 1 => {
+            AgentClientEvent::CaptureLaunches(
+                ids.into_iter().map(TaskWindowLaunch::Started).collect(),
+            )
+        }
+        ServiceEvent::Agent(AgentEvent::CaptureTasksResumed(ids)) if ids.len() == 1 => {
+            AgentClientEvent::CaptureLaunches(
+                ids.into_iter().map(TaskWindowLaunch::Resumed).collect(),
+            )
+        }
+        _ => return true,
+    };
+    events.send(event).await.is_ok()
 }
 
 async fn send_command(
@@ -1341,6 +1500,7 @@ async fn send_command(
     admission: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<(), ()> {
     preference_writes.stage(id, &command.method, command.params.as_ref());
+    let torrent_import = command.method == method::DAEMON_TASK_CREATE_FROM_TORRENT;
     let request = RpcRequest::new(RequestId::Integer(id), command.method, command.params);
     let text = serde_json::to_string(&request).map_err(|error| {
         log::error!("could not encode agent command: {error}");
@@ -1349,6 +1509,7 @@ async fn send_command(
         id,
         PendingCommand {
             ack: command.ack,
+            torrent_import,
             _admission: admission,
         },
     );
@@ -1358,25 +1519,6 @@ async fn send_command(
         .map_err(|error| {
             log::debug!("agent command send failed: {error}");
         })
-}
-
-/// 本事件要求分页重载表时的 `(任务总数, 队列位置总数)`（见 [`ServiceEvent::reloads_tables`]）。
-fn reload_totals(event: &ServiceEvent) -> Option<(Option<u64>, Option<u64>)> {
-    if !event.reloads_tables() {
-        return None;
-    }
-    match event {
-        ServiceEvent::Daemon(DaemonEvent::SnapshotReplaced(header))
-        | ServiceEvent::Agent(AgentEvent::DaemonSnapshotReplaced(header))
-        | ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(header))) => {
-            Some((header.task_total, header.queue_total))
-        }
-        ServiceEvent::Daemon(DaemonEvent::TablesReloading { tasks, queue })
-        | ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TablesReloading { tasks, queue })) => {
-            Some((*tasks, *queue))
-        }
-        _ => None,
-    }
 }
 
 async fn table_load_timeout(deadline: Option<tokio::time::Instant>) {
@@ -1397,7 +1539,7 @@ async fn replay(
     let mut frames = frames.into_iter();
     while let Some(mut frame) = frames.next() {
         preference_writes.overlay_frame(&mut frame);
-        let reload = reload_totals(&frame.event);
+        let reload = frame.event.table_reload_totals();
         let accepted = forward_event(frame, cursor, events).await?;
         let Some((tasks, queue)) = reload.filter(|_| accepted) else {
             continue;
@@ -1458,6 +1600,7 @@ async fn advance_load(
             .send(AgentClientEvent::TablesLoaded(Box::new(TablesLoaded {
                 epoch,
                 sequence,
+                tasks_sampled_through: current.tasks_sampled_through,
                 tasks: loaded.tasks,
                 queue: loaded.queue,
             })))
@@ -1619,6 +1762,15 @@ fn unavailable_error() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
 }
 
+fn interrupted_command(command: &PendingCommand) -> RpcErrorData {
+    if command.torrent_import {
+        RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
+            .with_reason(ErrorReason::RpcReplyLost)
+    } else {
+        unavailable_error()
+    }
+}
+
 fn internal_error() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::Internal, false)
 }
@@ -1638,6 +1790,11 @@ pub enum AgentClientError {
 #[cfg(test)]
 #[path = "agent_client_submission_tests.rs"]
 mod submission_tests;
+
+#[cfg(test)]
+pub(crate) fn detached_test_client(runtime: &Arc<tokio::runtime::Runtime>) -> Arc<AgentClient> {
+    submission_tests::test_client(runtime).0
+}
 
 #[cfg(test)]
 #[path = "agent_client_connect_tests.rs"]

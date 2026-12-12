@@ -7,9 +7,9 @@
 
 use std::path::PathBuf;
 
-use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData};
+use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, RpcErrorData};
 use fluxdown_ui_components::toast;
-use gpui::{AppContext as _, ClipboardItem, Context, Window};
+use gpui::{App, AppContext as _, ClipboardItem, Context, Window};
 use gpui_component::{WindowExt as _, notification::Notification};
 
 use crate::{
@@ -24,6 +24,66 @@ use crate::{
 const MAX_FILE_STEM_CHARS: usize = 150;
 
 impl DownloadView {
+    pub(crate) fn torrent_import_enabled(&self, cx: &App) -> bool {
+        self.controller.config_str("bt_enabled") != "false"
+            && self
+                .host
+                .supports_create_from_torrent
+                .as_ref()
+                .is_some_and(|supports| supports(cx))
+    }
+
+    pub(crate) fn on_create_from_torrent_selected(
+        &mut self,
+        _: &crate::actions::CreateFromTorrentSelected,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.torrent_import_enabled(cx) {
+            return;
+        }
+        let selected = self.table_state.read(cx).delegate().selected_keys();
+        let [key] = selected.as_slice() else { return };
+        if !task_menu_facts_for(self.controller.store(), key)
+            .is_some_and(|facts| facts.can_create_from_torrent())
+        {
+            return;
+        }
+        let pending = self
+            .controller
+            .execute(DownloadsCommand::CreateFromTorrent {
+                task_id: key.task_id().to_owned(),
+            });
+        let on_started = self.host.on_user_started.clone();
+        let work = cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            if let (Ok(result), Some(hook)) = (&result, &on_started) {
+                for id in result.created_task_ids() {
+                    cx.update(|cx| {
+                        hook(
+                            crate::model::progress_window::UserStartIntent::Created(id),
+                            cx,
+                        );
+                    });
+                }
+            }
+            if let Err(error) = this.update(cx, |this, cx| {
+                let translator = this.translator.read(cx);
+                this.last_error = result.as_ref().err().map(|error| {
+                    if error.reason == Some(ErrorReason::RpcReplyLost) {
+                        translator.text("torrentImportUnconfirmed").into()
+                    } else {
+                        error_text(translator, error).into()
+                    }
+                });
+                cx.notify();
+            }) {
+                eprintln!("download view closed before torrent import result: {error:#}");
+            }
+        });
+        work.detach();
+    }
+
     /// 右键 / 应用菜单「复制磁力链接」。
     pub(crate) fn on_copy_magnet_selected(
         &mut self,
@@ -189,6 +249,142 @@ fn torrent_file_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::torrent_file_name;
+
+    #[test]
+    fn torrent_import_checks_support_and_reports_creation_after_the_window_closes() {
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+            sync::{Arc, Mutex},
+            time::Duration,
+        };
+
+        use fluxdown_protocol::{
+            AgentEvent, AgentSnapshot, DaemonConfigSnapshot, DaemonEvent, DaemonSnapshot,
+            ServiceEvent, TaskDto,
+        };
+        use fluxdown_ui_i18n::I18nCatalog;
+        use gpui::{AppContext as _, BackgroundExecutor, TestApp};
+        use gpui_component::Root;
+
+        use crate::{
+            actions::CreateFromTorrentSelected,
+            components::task_table::SelectModifiers,
+            controller::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture},
+            model::{RowKey, progress_window::UserStartIntent},
+            pages::downloads::{DownloadHostActions, DownloadView},
+        };
+
+        struct ImportPort {
+            requests: Mutex<Vec<String>>,
+            executor: BackgroundExecutor,
+        }
+
+        impl DownloadsPort for ImportPort {
+            fn execute(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
+                if let DownloadsCommand::CreateFromTorrent { task_id } = command {
+                    self.requests.lock().expect("requests").push(task_id);
+                    let executor = self.executor.clone();
+                    return Box::pin(async move {
+                        executor.timer(Duration::from_secs(1)).await;
+                        Ok(DownloadsResult::Value(
+                            serde_json::json!({"taskId": "imported"}),
+                        ))
+                    });
+                }
+                Box::pin(async { Ok(DownloadsResult::Unit) })
+            }
+        }
+
+        let mut app = TestApp::new();
+        let port = Arc::new(ImportPort {
+            requests: Mutex::default(),
+            executor: app.update(|cx| cx.background_executor().clone()),
+        });
+        let started = Rc::new(RefCell::new(Vec::new()));
+        let translator = app.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+            let catalog = I18nCatalog::load_embedded().expect("catalog");
+            cx.new(|_| catalog.translator("en"))
+        });
+        let mut downloads = None;
+        let mut window = app.open_window(|window, cx| {
+            let view = cx.new(|cx| DownloadView::new(translator, port.clone(), window, cx));
+            downloads = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let downloads = downloads.expect("download view");
+        let supported = Rc::new(Cell::new(true));
+        let task = serde_json::from_value::<TaskDto>(serde_json::json!({
+            "taskId": "source", "url": "https://example.test/file.torrent", "fileName": "file.torrent",
+            "saveDir": "/downloads", "status": 3, "downloadedBytes": 1, "totalBytes": 1,
+            "errorMessage": "", "createdAt": "1", "proxyUrl": "", "queueId": "main", "checksum": ""
+        }))
+        .expect("completed torrent artifact");
+        let config = |revision, enabled: bool| DaemonConfigSnapshot {
+            revision,
+            values: [("bt_enabled".to_owned(), enabled.to_string())].into(),
+        };
+        window.update(|_, window, cx| {
+            downloads.update(cx, |view, cx| {
+                view.set_host_actions(DownloadHostActions {
+                    supports_create_from_torrent: Some(Rc::new({
+                        let supported = supported.clone();
+                        move |_| supported.get()
+                    })),
+                    on_user_started: Some(Rc::new({
+                        let started = started.clone();
+                        move |intent, _| {
+                            if let UserStartIntent::Created(id) = intent {
+                                started.borrow_mut().push(id);
+                            }
+                        }
+                    })),
+                    ..DownloadHostActions::default()
+                });
+                view.replace_snapshot(
+                    &AgentSnapshot {
+                        daemon_connected: true,
+                        daemon: DaemonSnapshot {
+                            tasks: vec![task],
+                            config: config(1, false),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                view.table_state.update(cx, |table, _| {
+                    table
+                        .delegate_mut()
+                        .select_task(RowKey::Local("source".into()), SelectModifiers::default());
+                });
+                view.on_create_from_torrent_selected(&CreateFromTorrentSelected, window, cx);
+                assert!(port.requests.lock().expect("requests").is_empty());
+
+                supported.set(false);
+                view.apply_event(
+                    &ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::ConfigChanged(config(
+                        2, true,
+                    )))),
+                    cx,
+                );
+                view.on_create_from_torrent_selected(&CreateFromTorrentSelected, window, cx);
+                assert!(port.requests.lock().expect("requests").is_empty());
+                supported.set(true);
+                view.on_create_from_torrent_selected(&CreateFromTorrentSelected, window, cx);
+            });
+        });
+        assert_eq!(&*port.requests.lock().expect("requests"), &["source"]);
+        app.run_until_parked();
+        assert!(started.borrow().is_empty());
+        window.update(|_, window, _| window.remove_window());
+        drop(downloads);
+        app.advance_clock(Duration::from_secs(1));
+        app.run_until_parked();
+        assert_eq!(&*started.borrow(), &["imported"]);
+    }
 
     #[test]
     fn file_name_replaces_reserved_characters() {

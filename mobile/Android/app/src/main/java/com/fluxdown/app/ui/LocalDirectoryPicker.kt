@@ -76,9 +76,9 @@ import java.nio.file.InvalidPathException
 
 /** 列目录 / 建目录的超时：卡住的 FUSE / 拔出的 SD 卡不能让界面一直转圈。 */
 private const val LIST_TIMEOUT_MS = 8_000L
-private const val WRITE_TIMEOUT_MS = 10_000L
+internal const val WRITE_TIMEOUT_MS = 10_000L
 
-private sealed interface IoOutcome<out T> {
+internal sealed interface IoOutcome<out T> {
     class Done<T>(val value: T) : IoOutcome<T>
     class Failed(val error: Exception) : IoOutcome<Nothing>
     data object TimedOut : IoOutcome<Nothing>
@@ -88,7 +88,7 @@ private sealed interface IoOutcome<out T> {
  * 阻塞文件操作放到 IO 线程并限时等待：超时后界面立即恢复（阻塞线程自行结束，结果丢弃）。
  * 任何异常都在工作协程内收拢为 [IoOutcome.Failed]：不会取消外层作用域，也不会让应用崩溃。
  */
-private suspend fun <T> runFileIo(scope: CoroutineScope, timeoutMs: Long, block: () -> T): IoOutcome<T> {
+internal suspend fun <T> runFileIo(scope: CoroutineScope, timeoutMs: Long, block: () -> T): IoOutcome<T> {
     val work = scope.async(Dispatchers.IO) {
         try {
             IoOutcome.Done(block())
@@ -98,7 +98,11 @@ private suspend fun <T> runFileIo(scope: CoroutineScope, timeoutMs: Long, block:
             IoOutcome.Failed(e)
         }
     }
-    return withTimeoutOrNull(timeoutMs) { work.await() } ?: IoOutcome.TimedOut
+    return try {
+        withTimeoutOrNull(timeoutMs) { work.await() } ?: IoOutcome.TimedOut
+    } finally {
+        work.cancel()
+    }
 }
 
 private enum class DirStatus { Loading, Ready, NeedsAccess, Protected, Failed, TimedOut }

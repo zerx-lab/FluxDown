@@ -21,6 +21,8 @@ object HostMethod {
     /** 任务全生命周期速度曲线与统计（`TaskSpeedHistoryQuery` → `TaskSpeedHistoryDto | null`）；旧主机无此方法。 */
     const val daemonTaskSpeedHistory = "daemon.task.speedHistory"
     const val daemonTaskCreate = "daemon.task.create"
+    /** Read the completed torrent artifact on its owning host and start interactive BT creation. */
+    const val daemonTaskCreateFromTorrent = "daemon.task.createFromTorrent"
     const val daemonTaskPause = "daemon.task.pause"
     const val daemonTaskResume = "daemon.task.resume"
     const val daemonTaskRename = "daemon.task.rename"
@@ -380,6 +382,7 @@ object HostCapability {
     const val daemonWebhooks = "daemon.webhooks"
     const val daemonSelections = "daemon.selections"
     const val daemonFiles = "daemon.files"
+    const val daemonCreateFromTorrent = "daemon.createFromTorrent"
     const val agentGateway = "agent.gateway"
     const val agentAuth = "agent.auth"
     const val agentSync = "agent.sync"

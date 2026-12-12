@@ -10,7 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use fluxdown_protocol::{AgentEvent, AgentSnapshot, DaemonEvent, ServiceEvent, WsServerMsg};
+use fluxdown_protocol::{
+    AgentEvent, AgentSnapshot, CompletedTaskWindowResume, DaemonEvent, ServiceEvent, WsServerMsg,
+};
 use fluxdown_ui_downloads::{
     MAX_TRACKED_WINDOW_TASKS, MainWindowState, ProgressWindowEffect, ProgressWindowPrefs,
     ProgressWindowTracker, StartOrigin, UserStartIntent, WindowContext,
@@ -295,7 +297,7 @@ pub fn user_started_on_launch(task_id: String, cx: &mut App) {
 
 /// 外部入口（插件页面脚本）恢复的已有任务：命令已在 daemon 成功，仍须见到命令后的新状态才
 /// 算本轮开始，与主窗口「继续」同一套证明。
-fn external_resumed(task_id: String, cx: &mut App) {
+pub(crate) fn external_resumed(task_id: String, cx: &mut App) {
     start(
         UserStartIntent::RestartRequested {
             task_id: task_id.clone(),
@@ -309,6 +311,30 @@ fn external_resumed(task_id: String, cx: &mut App) {
         StartOrigin::External,
         cx,
     );
+}
+
+pub(crate) fn completed_external_resume(resume: CompletedTaskWindowResume, cx: &mut App) {
+    if Desktop::global(cx).quitting {
+        return;
+    }
+    let state = cx.global_mut::<ProgressWindows>();
+    if state
+        .statuses
+        .get(&resume.task_id)
+        .is_some_and(|status| *status != 3)
+    {
+        // A newer projection superseded the completed row before delivery.
+        return;
+    }
+    if state
+        .tracker
+        .arm_completed_resume(&resume.task_id, resume.run_id)
+    {
+        state.restarting.remove(&resume.task_id);
+        crate::completion_windows::forget(&resume.task_id, cx);
+        observe(&resume.task_id, 3, cx);
+        sync_keep_alive(cx);
+    }
 }
 
 fn clear(cx: &mut App) {

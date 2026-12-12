@@ -1,6 +1,7 @@
 //! 连接所有权的交互选择订阅、终局与默认回退。
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use fluxdown_protocol::{
@@ -64,6 +65,8 @@ pub enum SelectionError {
     InvalidOutcome,
     #[error("HLS selection cannot be cancelled")]
     HlsCancel,
+    #[error("saveDir must be an absolute path on this host")]
+    InvalidSaveDir,
 }
 
 /// 所有 WebSocket 连接共享的选择状态。
@@ -816,8 +819,18 @@ fn validate_outcome(
 ) -> Result<(), SelectionError> {
     match (pending.kind, outcome) {
         (SelectionType::Hls, SelectionOutcome::Hls { .. })
-        | (SelectionType::Bt, SelectionOutcome::Bt { .. })
         | (SelectionType::Variant, SelectionOutcome::Variant { .. }) => Ok(()),
+        (SelectionType::Bt, SelectionOutcome::Bt { save_dir, .. }) => {
+            if let Some(dir) = save_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+                && (!Path::new(dir).is_absolute() || dir.contains('\0'))
+            {
+                return Err(SelectionError::InvalidSaveDir);
+            }
+            Ok(())
+        }
         (SelectionType::FileExists, SelectionOutcome::FileExists { action })
             if pending.file_exists_actions.contains(action) =>
         {
@@ -1311,12 +1324,30 @@ mod tests {
             request.default_choice,
             SelectionOutcome::Bt { ref indices, save_dir: None, .. } if indices.is_empty()
         ));
+        let (absolute, foreign) = if cfg!(windows) {
+            (r"C:\movies", "/mnt/movies")
+        } else {
+            ("/movies", r"D:\Downloads")
+        };
+        for invalid in ["movies", foreign] {
+            assert!(matches!(
+                manager.resolve(SelectionResolutionDto {
+                    request_id: request.request_id.clone(),
+                    outcome: SelectionOutcome::Bt {
+                        indices: vec![0, 2],
+                        save_dir: Some(invalid.to_owned()),
+                        custom_name: None,
+                    },
+                }),
+                Err(SelectionError::InvalidSaveDir)
+            ));
+        }
         manager
             .resolve(SelectionResolutionDto {
                 request_id: request.request_id,
                 outcome: SelectionOutcome::Bt {
                     indices: vec![0, 2],
-                    save_dir: Some("  /movies  ".to_owned()),
+                    save_dir: Some(format!("  {absolute}  ")),
                     custom_name: Some("我的剧集".to_owned()),
                 },
             })
@@ -1325,7 +1356,7 @@ mod tests {
             waiter.await.expect("join"),
             Engine::UserChose(BtFileChoice {
                 indices: vec![0, 2],
-                save_dir: Some("/movies".to_owned()),
+                save_dir: Some(absolute.to_owned()),
                 custom_name: Some("我的剧集".to_owned()),
             })
         );
