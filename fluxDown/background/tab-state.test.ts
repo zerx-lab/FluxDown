@@ -204,6 +204,37 @@ describe("无后缀 HLS 资源合并", () => {
     expect(getResources(tab)[0].mimeType).toBe("video/mp4");
   });
 
+  test("直播滑窗保留已观察的 fMP4，未请求的旧地址释放，分片不能挤掉主列表与独立视频", () => {
+    const tab = nextTab++;
+    syncTabPageUrl(tab, page, "document");
+    const base = "https://cdn.example/";
+    const video = (name: string) => ({ ...generic, url: base + name, type: "video", mimeType: "video/mp4", size: 2_000_000 } as const);
+    ingestResources(tab, page, [generic, video("movie.mp4"), { ...video("archive.ts"), isAttachment: true }]);
+    for (let i = 0; i < 160; i++) {
+      const segment = video(`${i}.mp4`);
+      addHlsPlaylist(tab, url, {
+        children: [], segmentDirs: [base], segmentUrls: [segment.url, base + `unused-${i}.mp4`],
+      }, page);
+      ingestResources(tab, page, [segment]);
+    }
+    const urls = getResources(tab).map((r) => r.url);
+    expect(urls).toHaveLength(153);
+    expect(urls).toContain(base + "archive.ts");
+    expect(urls).toContain(url);
+    expect(urls).toContain(base + "movie.mp4");
+    const hlsPlaylists = getHlsPlaylists(tab);
+    const candidates = buildMediaCandidates(getResources(tab), {
+      fallbackTitle: "Video", pageUrl: page, hlsPlaylists, key: engine.dedupeKey,
+    });
+    expect(candidates.find((c) => c.source === "hls")?.fragmentCount).toBe(150);
+    expect(candidates.filter((c) => c.source === "direct").map((c) => c.variants[0].videoUrl).sort())
+      .toEqual([base + "archive.ts", base + "movie.mp4"]);
+    const referenced = hlsPlaylists[0].playlist.segmentUrls!;
+    expect(referenced).not.toContain(base + "unused-0.mp4");
+    expect(referenced).not.toContain(base + "movie.mp4");
+    expect(referenced).toEqual(expect.arrayContaining(urls.filter((u) => /\/\d+\.mp4$/.test(u))));
+  });
+
   test("后到的清单类型可以纠正早期视频猜测，重复上报不能降级", () => {
     const tab = nextTab++;
     ingestResources(tab, page, [

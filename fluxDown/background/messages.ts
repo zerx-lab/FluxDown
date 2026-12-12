@@ -583,7 +583,7 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
       manifests,
       hlsPlaylists: getHlsPlaylists(tabId),
       mirrorGroups: engine.mirrorGroups(),
-      key,
+      key: engine.dedupeKey,
     });
     const rows = [...view.playing, ...view.otherElements, ...view.unbound];
     const builtIds = new Set(built.map((candidate) => candidate.id));

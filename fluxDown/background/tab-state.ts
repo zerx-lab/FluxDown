@@ -10,8 +10,9 @@ import { hostOf } from "@/rules/url";
 import { normalizeDashManifest } from "@/utils/dash-manifest";
 import { isPageChange, pageUrlKey, type PageUrlChangeKind } from "@/utils/page-nav";
 import type { DashManifest } from "@/utils/dash-manifest";
-import { isManifestUrl, isMediaFragment, type DashManifestEntry } from "@/utils/media-candidates";
-import { HLS_MIME, isHlsMime, type HlsPlaylistEntry, type HlsPlaylistInfo } from "@/utils/hls-playlist";
+import { isCompleteFragmentResource, isManifestUrl, isMediaFragment, type DashManifestEntry } from "@/utils/media-candidates";
+import { HLS_MIME, isHlsMime, retainHlsSegments, type HlsPlaylistEntry, type HlsPlaylistInfo } from "@/utils/hls-playlist";
+import { hlsSegmentKeys } from "@/utils/hls-ownership";
 import { extractFilenameFromUrl } from "@/utils/resource-types";
 import type {
   ConfidenceLevel,
@@ -404,23 +405,21 @@ function completeFilename(url: string, pageUrl: string, filename: string | undef
 
 const SEGMENT_EXT_RE = /\.(?:m4s|ts|m4v|m4a|cmfv|cmfa|aac)(?:[?#]|$)/i;
 
-/** 分片类资源：媒体分片扩展名或分片 MIME / 伪装扩展名（见 isMediaFragment），或小于阈值（low）的音视频 / 流。 */
-function isSegmentLike(resource: DetectedResource): boolean {
+/** 正文引用的 fMP4 / 动态地址也占用分片配额，防止直播挤掉完整视频。 */
+function isSegmentLike(resource: DetectedResource, hlsSegments: ReadonlySet<string>[]): boolean {
   if (resource.type !== "video" && resource.type !== "audio" && resource.type !== "stream") return false;
   if (isManifestUrl(resource.url, resource.mimeType)) return false;
-  return (
-    SEGMENT_EXT_RE.test(resource.url) ||
-    isMediaFragment(resource.url, resource.mimeType) ||
-    resource.confidence === "low"
-  );
+  if (hlsSegments.some((keys) => keys.has(resource.id))) return true;
+  if (resource.isAttachment || isCompleteFragmentResource(resource)) return false;
+  return SEGMENT_EXT_RE.test(resource.url) || isMediaFragment(resource.url, resource.mimeType) || resource.confidence === "low";
 }
 
 /** 分片类资源超过 `keep` 条时按检测时间淘汰最旧的。 */
-function evictOldestSegments(map: Map<string, DetectedResource>, keep: number): void {
-  const segments = [...map.values()].filter(isSegmentLike);
+function evictOldestSegments(state: TabState, hlsSegments: ReadonlySet<string>[], keep: number): void {
+  const segments = [...state.resources.values()].filter((resource) => isSegmentLike(resource, hlsSegments));
   if (segments.length <= keep) return;
   segments.sort((a, b) => a.detectedAt - b.detectedAt);
-  for (const victim of segments.slice(0, segments.length - keep)) map.delete(victim.id);
+  for (const victim of segments.slice(0, segments.length - keep)) state.resources.delete(victim.id);
 }
 
 function evictLowest(map: Map<string, DetectedResource>): void {
@@ -575,6 +574,10 @@ function ingestBatch(
 ) {
   const state = stateOf(tabId);
   const engine = getEngine();
+  const hlsSegments: ReadonlySet<string>[] = [];
+  for (const { segmentUrls } of state.hlsPlaylists.values()) {
+    if (segmentUrls) hlsSegments.push(hlsSegmentKeys(segmentUrls, engine.dedupeKey, state.pageUrl || pageUrl));
+  }
   let added = 0;
   let changed = false;
 
@@ -637,7 +640,7 @@ function ingestBatch(
     };
     if (hls) markHls(resource);
     if (!isWorthShowing(resource)) continue;
-    if (isSegmentLike(resource)) evictOldestSegments(state.resources, MAX_SEGMENTS_PER_TAB - 1);
+    if (isSegmentLike(resource, hlsSegments)) evictOldestSegments(state, hlsSegments, MAX_SEGMENTS_PER_TAB - 1);
     if (state.resources.size >= Math.max(MIN_RESOURCES_PER_TAB, sniffLimit + RESOURCES_PER_TAB_HEADROOM)) {
       evictLowest(state.resources);
     }
@@ -697,7 +700,14 @@ export function getManifests(tabId: number): DashManifestEntry[] {
 /** 保存关联并返回资源键；键可能剥离查询参数，不能替代原始请求 URL。 */
 function rememberHlsPlaylist(tabId: number, url: string, playlist: HlsPlaylistInfo, pageUrl: string): string {
   const state = stateOf(tabId);
-  const key = getEngine().dedupeKey(url, pageUrl || state.pageUrl);
+  const { dedupeKey } = getEngine();
+  const key = dedupeKey(url, pageUrl || state.pageUrl);
+  const previous = state.hlsPlaylists.get(key)?.segmentUrls;
+  if (previous && playlist.segmentUrls) {
+    const keys = hlsSegmentKeys(previous, dedupeKey, state.pageUrl || pageUrl);
+    const observed = [...state.resources.keys()].filter((id) => keys.has(id));
+    playlist = retainHlsSegments(playlist, observed);
+  }
   state.hlsPlaylists.delete(key);
   state.hlsPlaylists.set(key, playlist);
   while (state.hlsPlaylists.size > MAX_HLS_PLAYLISTS_PER_TAB) {
@@ -838,6 +848,26 @@ function schedulePersist(tabId: number): void {
   );
 }
 
+/** 会话配额由所有标签页共享。优先保留最新清单，超预算的旧清单只保留已请求的分片。 */
+function snapshotHlsPlaylists(tabId: number, state: TabState): HlsPlaylistEntry[] {
+  const entries = getHlsPlaylists(tabId);
+  let remaining = 512 * 1024;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    const { segmentUrls } = entry.playlist;
+    if (!segmentUrls) continue;
+    const chars = segmentUrls.reduce((sum, url) => sum + url.length, 0);
+    if (chars <= remaining) {
+      remaining -= chars;
+      continue;
+    }
+    const keys = hlsSegmentKeys(segmentUrls, getEngine().dedupeKey, state.pageUrl);
+    const observed = [...state.resources.keys()].filter((id) => keys.has(id));
+    entry.playlist = { ...entry.playlist, segmentUrls: observed };
+  }
+  return entries;
+}
+
 function snapshotOf(tabId: number): PersistedTab | null {
   const state = tabs.get(tabId);
   if (!state) return null;
@@ -847,7 +877,7 @@ function snapshotOf(tabId: number): PersistedTab | null {
       .slice(0, Math.min(MAX_PERSISTED_RESOURCES, Math.max(MIN_PERSISTED_RESOURCES, sniffLimit)))
       .map(({ cookies: _cookies, ...rest }) => rest),
     manifests: getManifests(tabId),
-    hlsPlaylists: getHlsPlaylists(tabId),
+    hlsPlaylists: snapshotHlsPlaylists(tabId, state),
     elements: [...state.elements.values()],
     retired: state.retired,
     sessions: [...state.sessions].map(([frameId, s]) => ({ frameId, sid: s.sid, hooks: s.hooks })),

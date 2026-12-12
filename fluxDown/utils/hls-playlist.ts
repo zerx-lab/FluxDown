@@ -29,6 +29,8 @@ export interface HlsPlaylistInfo {
   children: string[];
   /** 媒体播放列表的分片所在目录（`origin + 目录路径`，不含文件名）。 */
   segmentDirs: string[];
+  /** 正文明确列出的分片和初始化段。旧钩子 / 旧快照只有目录。 */
+  segmentUrls?: readonly string[];
   /** 主播放列表的各档视频（EXT-X-STREAM-INF 属性）。 */
   variants?: HlsVariant[];
   /** 使用 SAMPLE-AES / 非 identity KEYFORMAT（FairPlay / Widevine 等 DRM），下载得到的是密文。 */
@@ -55,6 +57,36 @@ export interface HlsPlaylistEntry {
 
 const MAX_CHILDREN = 64;
 const MAX_SEGMENT_DIRS = 16;
+
+// 同时限制条数与绝对化后的长度，防止较长的基址在每一行重复展开。
+const MAX_SEGMENT_URLS = 4096;
+const MAX_SEGMENT_CHARS = 384 * 1024;
+
+class SegmentUrls {
+  private readonly urls = new Set<string>();
+  private chars = 0;
+
+  add(url: string): void {
+    if (this.urls.size >= MAX_SEGMENT_URLS || this.chars + url.length > MAX_SEGMENT_CHARS || this.urls.has(url)) return;
+    this.urls.add(url);
+    this.chars += url.length;
+  }
+
+  attach(info: HlsPlaylistInfo): void {
+    if (this.urls.size) info.segmentUrls = [...this.urls];
+  }
+}
+
+/** 直播滑窗前进时保留仍在资源表里的已播分片，避免它们重新变成直链。新窗口优先。 */
+export function retainHlsSegments(playlist: HlsPlaylistInfo, observed: string[]): HlsPlaylistInfo {
+  if (!playlist.segmentUrls || !observed.length) return playlist;
+  const segments = new SegmentUrls();
+  for (const url of playlist.segmentUrls) segments.add(url);
+  for (const url of observed) segments.add(url);
+  const merged = { ...playlist };
+  segments.attach(merged);
+  return merged;
+}
 
 function absolute(uri: string, baseUrl: string): string | null {
   try {
@@ -125,6 +157,12 @@ export function parseHlsPlaylist(
   if (!/^#EXTM3U[ \t]*(?:\r?\n|$)/.test(text.trimStart())) return null;
   const children = new Set<string>();
   const segmentDirs = new Set<string>();
+  const segments = new SegmentUrls();
+  function addSegment(url: string): void {
+    const dir = hlsSegmentDir(url);
+    if (dir) segmentDirs.add(dir);
+    segments.add(url);
+  }
   const variants: HlsVariant[] = [];
   let pendingVariant: Omit<HlsVariant, "url"> | null = null;
   let drm = false;
@@ -157,11 +195,10 @@ export function parseHlsPlaylist(
         const uri = uriAttribute(line);
         const url = uri ? absolute(uri, baseUrl) : null;
         if (url && children.size < MAX_CHILDREN) children.add(url);
-      } else if (line.startsWith("#EXT-X-MAP")) {
+      } else if (line.startsWith("#EXT-X-MAP:") || line.startsWith("#EXT-X-PART:")) {
         const uri = uriAttribute(line);
         const url = uri ? absolute(uri, baseUrl) : null;
-        const dir = url ? hlsSegmentDir(url) : null;
-        if (dir) segmentDirs.add(dir);
+        if (url) addSegment(url);
       } else if (line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-SESSION-KEY")) {
         if (isDrmKey(line)) drm = true;
       }
@@ -182,12 +219,12 @@ export function parseHlsPlaylist(
       pendingVariant = null;
       continue;
     }
-    const dir = hlsSegmentDir(url);
-    if (dir) segmentDirs.add(dir);
+    addSegment(url);
   }
   if (children.size === 0 && segmentDirs.size === 0) return null;
   if (requireHlsTags && children.size === 0 && !(mediaTag && hasSegment)) return null;
   const info: HlsPlaylistInfo = { children: [...children], segmentDirs: compactDirs([...segmentDirs]) };
+  segments.attach(info);
   if (variants.length > 0) info.variants = variants;
   if (drm) info.protected = true;
   return info;
@@ -256,10 +293,15 @@ export function normalizeHlsPlaylist(raw: unknown): HlsPlaylistInfo | null {
   const variants = Array.isArray(record.variants)
     ? record.variants.slice(0, MAX_CHILDREN).map(normalizeVariant).filter((v): v is HlsVariant => v !== null)
     : [];
-  return {
-    children,
-    segmentDirs,
-    ...(variants.length > 0 ? { variants } : {}),
-    ...(record.protected === true ? { protected: true } : {}),
-  };
+  const info: HlsPlaylistInfo = { children, segmentDirs };
+  if (Array.isArray(record.segmentUrls)) {
+    const segments = new SegmentUrls();
+    for (const url of record.segmentUrls.slice(0, MAX_SEGMENT_URLS)) {
+      if (typeof url === "string" && /^https?:\/\//i.test(url)) segments.add(url);
+    }
+    segments.attach(info);
+  }
+  if (variants.length > 0) info.variants = variants;
+  if (record.protected === true) info.protected = true;
+  return info;
 }

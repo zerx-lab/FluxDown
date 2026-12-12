@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { compileBundled } from "@/rules/engine";
 import type { DashManifest } from "@/utils/dash-manifest";
 import { ServiceWorkerScopes } from "@/utils/download-source";
+import { normalizeHlsPlaylist, parseHlsPlaylist } from "@/utils/hls-playlist";
 import type { DetectedResource } from "@/utils/resource-types";
 import { activeElement, bindCandidates, rankElement } from "./media-binding";
 import type { ElementState } from "./protocol";
@@ -338,6 +339,31 @@ describe("元素事实与推断关联", () => {
     tabId: 1,
     pageUrl: PAGE_URL,
     confidence: "high",
+  });
+
+  test("同目录的两套 HLS 与独立视频各自绑定播放元素，关联与清单顺序无关", () => {
+    const playlists = ["a", "b"].map((name) => {
+      const url = `https://cdn.example.com/v/${name}.m3u8`;
+      const playlist = parseHlsPlaylist(`#EXTM3U\n#EXTINF:6,\n${name}.ts`, url);
+      return { url, playlist: normalizeHlsPlaylist(playlist)! };
+    });
+    const media = (url: string, mimeType: string): DetectedResource => ({
+      ...mp4(0), url, id: engine.dedupeKey(url, PAGE_URL), filename: url.split("/").pop()!, mimeType,
+    });
+    const a = media("https://cdn.example.com/v/a.ts", "video/mp2t");
+    const b = media("https://cdn.example.com/v/b.ts", "video/mp2t");
+    const resources = [...playlists.map(({ url }) => media(url, "application/vnd.apple.mpegurl")), a, b, mp4(1)];
+    for (const hlsPlaylists of [playlists, [...playlists].reverse()]) {
+      for (const [playing, expected] of [[b.url, playlists[1].url], [mp4(1).url, mp4(1).url]]) {
+        const el = element({
+          bindings: [{ sbId: 1, mime: "video/mp4", kind: "video", exact: [playing], temporal: [] }],
+        });
+        const view = composeTabView(input({ resources, hlsPlaylists, elements: [el] }));
+        expect(view.playing.map((r) => r.candidate.variants[0].videoUrl)).toEqual([expected]);
+        expect(view.playing[0].binding).toBe("exact");
+        expect(badgeCount(view)).toBe(3);
+      }
+    }
   });
 
   test("关联到元素的候选用元素标题；元素 EME 加密时候选标为受保护", () => {

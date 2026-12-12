@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { normalizeHlsPlaylist, parseHlsPlaylist, parseHlsResponse } from "./hls-playlist";
+import { hlsSegmentKeys } from "./hls-ownership";
 
 const MASTER = `#EXTM3U
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="en",URI="audio/en.m3u8"
@@ -61,6 +62,34 @@ describe("parseHlsPlaylist", () => {
     ]);
   });
 
+  test("正文只记录实际媒体引用，去重初始化段、分片、低延迟分片，排除密钥和预加载提示", () => {
+    const url = "https://cdn.example/live/main.m3u8";
+    const info = parseHlsPlaylist([
+      "#EXTM3U", '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"', '#EXT-X-MAP:URI="init.mp4"',
+      "#EXTINF:6,", "../file.mp4?id=1", "#EXTINF:6,", "../file.mp4?id=1",
+      '#EXT-X-PART:DURATION=0.2,URI="https://edge.example/chunk?i=3"',
+      '#EXT-X-PRELOAD-HINT:TYPE=PART,URI="next.mp4"',
+    ].join("\n"), url);
+    expect(normalizeHlsPlaylist(JSON.parse(JSON.stringify(info)))?.segmentUrls).toEqual([
+      "https://cdn.example/live/init.mp4", "https://cdn.example/file.mp4?id=1", "https://edge.example/chunk?i=3",
+    ]);
+  });
+
+  test("长清单与跨边界载荷同时限制地址条数和总长度", () => {
+    const base = "https://cdn.example/";
+    const lines = Array.from({ length: 5000 }, (_, i) => `${base}${i}.mp4`);
+    const info = parseHlsPlaylist(["#EXTM3U", ...lines].join("\n"), base);
+    expect(info?.segmentUrls).toHaveLength(4096);
+    expect(normalizeHlsPlaylist({ children: [], segmentDirs: [base], segmentUrls: lines })?.segmentUrls)
+      .toEqual(info?.segmentUrls);
+    const longBase = base + "a".repeat(2048) + "/";
+    const expanded = parseHlsPlaylist(["#EXTM3U", ...lines.map((u) => u.slice(base.length))].join("\n"), longBase);
+    expect(expanded?.segmentUrls?.join("").length).toBeLessThanOrEqual(384 * 1024);
+    expect(normalizeHlsPlaylist({
+      children: [], segmentDirs: [base], segmentUrls: ["javascript:alert(1)", {}, base + "a".repeat(400_000), lines[0]],
+    })?.segmentUrls).toEqual([lines[0]]);
+  });
+
   test("不是 #EXTM3U 开头返回 null", () => {
     expect(parseHlsPlaylist("<html></html>", "https://cdn.example.com/a.m3u8")).toBeNull();
   });
@@ -89,6 +118,16 @@ describe("parseHlsPlaylist", () => {
     const atRoot = ["#EXTM3U", ...Array.from({ length: 40 }, (_, i) => `#EXTINF:2,\n/d${i}/seg.ts`)].join("\n");
     expect(parseHlsPlaylist(atRoot, "https://cdn.example.com/media.m3u8")?.segmentDirs).toHaveLength(16);
   });
+});
+
+test("同一份清单复用去重索引，切换规则、页面或分片窗口后重算", () => {
+  const urls = ["https://cdn.example/chunk.mp4?cb=1"];
+  const key = (url: string, page: string) => page + url;
+  const first = hlsSegmentKeys(urls, key, "a");
+  expect(hlsSegmentKeys(urls, key, "a")).toBe(first);
+  expect(hlsSegmentKeys(urls, key, "b").has("b" + urls[0])).toBe(true);
+  expect(hlsSegmentKeys(urls, (url) => url, "b").has(urls[0])).toBe(true);
+  expect(hlsSegmentKeys([...urls], key, "a")).not.toBe(first);
 });
 
 describe("normalizeHlsPlaylist", () => {

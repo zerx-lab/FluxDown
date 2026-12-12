@@ -11,7 +11,8 @@ import { extractFilenameFromUrl, isStreamingUrl } from "./resource-types";
 import { hostMatches } from "@/rules/glob";
 import { extractExtension } from "@/rules/url";
 import { normalizeDashManifest, SEGMENT_PLACEHOLDER } from "./dash-manifest";
-import { HLS_MIME, hasHlsExtension, isHlsMime, hlsSegmentDir, type HlsPlaylistEntry, type HlsPlaylistInfo } from "./hls-playlist";
+import { HLS_MIME, hasHlsExtension, isHlsMime, type HlsPlaylistEntry, type HlsPlaylistInfo } from "./hls-playlist";
+import { hlsOwnership } from "./hls-ownership";
 
 export type MediaCandidateSource =
   | "direct"
@@ -77,12 +78,12 @@ export interface MediaCandidateOptions {
   /** Localized label used when multiple candidates share one page title. */
   videoLabel?: string;
   manifests?: DashManifestEntry[];
-  /** 已观察到的 HLS 播放列表关联（子列表 / 分片目录）。 */
+  /** 已观察到的 HLS 播放列表关联（子列表、分片 URL 和目录）。 */
   hlsPlaylists?: HlsPlaylistEntry[];
   /** mirror 规则声明的镜像域名组（host 模式）。 */
   mirrorGroups?: string[][];
-  /** URL 去重键（调用方传入 `engine.dedupeKey` 的闭包）。 */
-  key: (url: string) => string;
+  /** 传入引擎的去重方法，按页面作用域匹配并复用分片索引。 */
+  key: (url: string, pageUrl: string) => string;
 }
 
 /**
@@ -155,17 +156,17 @@ export function isManifestUrl(url: string, mimeType?: string): boolean {
   return isHlsMime(mimeType) || mimeType?.split(";", 1)[0].trim().toLowerCase() === "application/dash+xml";
 }
 
-function isCompleteFragmentResource(resource: DetectedResource): boolean {
+/** 带分片特征但有完整文件证据的资源，在没有清单明确引用时也要保留。 */
+export function isCompleteFragmentResource(resource: DetectedResource): boolean {
   if (!isFragmentResource(resource)) return false;
   // tab-state 入库时会用 URL 基名补全 filename，所以 filename 非空并不代表服务器
   // 给了 Content-Disposition 文件名；只有与 URL 基名不同的名字才算显式信号。
   // 无显式名字的媒体，超大响应也不是普通 MSE 分片。
+  if (resource.isAttachment || resource.size >= 16 * 1024 * 1024) return true;
   const filename = resource.filename?.trim();
-  const explicitName =
-    Boolean(filename) &&
+  return Boolean(filename) &&
     filename !== extractFilenameFromUrl(resource.url) &&
     filename !== extractFilenameFromUrl(resource.finalUrl ?? "");
-  return Boolean(resource.isAttachment || explicitName) || resource.size >= 16 * 1024 * 1024;
 }
 
 function isCompleteVideoResource(resource: DetectedResource): boolean {
@@ -638,7 +639,8 @@ export function buildMediaCandidates(
   resources: DetectedResource[],
   options: MediaCandidateOptions,
 ): MediaCandidate[] {
-  const urlKey = options.key;
+  const pageUrl = options.pageUrl ?? "";
+  const urlKey = (url: string) => options.key(url, pageUrl);
   const mediaResources = resources.filter(
     (resource) =>
       resource.type === "video" ||
@@ -808,7 +810,6 @@ export function buildMediaCandidates(
   }
 
   // HLS：主播放列表吸收它引用的子列表（各档视频 / 音轨），播放列表吸收自己的分片。
-  // 关联来自播放列表正文（见 `parseHlsPlaylist`），不按目录或文件名猜测。
   const hlsPlaylists = new Map<string, HlsPlaylistInfo>();
   for (const entry of options.hlsPlaylists ?? []) hlsPlaylists.set(urlKey(entry.url), entry.playlist);
   // 无后缀的签名地址也可能只在播放器读到清单正文后才能识别。
@@ -819,36 +820,24 @@ export function buildMediaCandidates(
       .filter((resource) => !usedResourceIds.has(resource.id) && isManifest(resource))
       .map((resource) => urlKey(resource.url)),
   );
-  const hlsParent = new Map<string, string>();
-  for (const [key, playlist] of hlsPlaylists) {
-    if (!presentManifestKeys.has(key)) continue;
-    for (const child of playlist.children) {
-      const childKey = urlKey(child);
-      if (childKey !== key && !hlsParent.has(childKey)) hlsParent.set(childKey, key);
-    }
-  }
-  // 分片目录（或收敛后的公共目录前缀）→ 所属播放列表；按最长前缀匹配。
-  const segmentOwners: Array<{ dir: string; owner: string }> = [];
-  for (const [key, playlist] of hlsPlaylists) {
-    const owner = hlsParent.get(key) ?? key;
-    if (!presentManifestKeys.has(owner)) continue;
-    for (const dir of playlist.segmentDirs) segmentOwners.push({ dir, owner });
-  }
-  segmentOwners.sort((a, b) => b.dir.length - a.dir.length);
-  const attach = (owner: string, resource: DetectedResource): void => {
-    usedResourceIds.add(resource.id);
-    manifestSegments.set(owner, [...(manifestSegments.get(owner) ?? []), resource]);
-  };
+  const { parents, segmentOwner } = hlsOwnership(
+    hlsPlaylists, presentManifestKeys, options.key, pageUrl,
+    (resource) => isFragmentResource(resource) && !isCompleteFragmentResource(resource),
+  );
+  const unresolvedSegments: DetectedResource[] = [];
   for (const resource of mediaResources) {
     if (usedResourceIds.has(resource.id)) continue;
-    if (isManifest(resource)) {
-      const parent = hlsParent.get(urlKey(resource.url));
-      if (parent) attach(parent, resource);
+    const manifest = isManifest(resource);
+    const owner = manifest ? parents.get(urlKey(resource.url)) : segmentOwner(resource);
+    if (owner === undefined || (manifest && owner === null)) continue;
+    usedResourceIds.add(resource.id);
+    if (owner === null) {
+      unresolvedSegments.push(resource);
       continue;
     }
-    const dir = hlsSegmentDir(resource.url);
-    const owner = dir ? segmentOwners.find((entry) => dir.startsWith(entry.dir))?.owner : undefined;
-    if (owner) attach(owner, resource);
+    const related = manifestSegments.get(owner);
+    if (related) related.push(resource);
+    else manifestSegments.set(owner, [resource]);
   }
 
   // Manifest URLs not parsed as DASH are still valid complete HLS/DASH sources.
@@ -912,28 +901,22 @@ export function buildMediaCandidates(
     });
   }
 
-  // Keep orphan fragments as one internal summary. The popup and page panel only
-  // render downloadable candidates, while raw media IDs are still consumed so
-  // audio/m4s/ts requests do not reappear as ordinary resource rows.
-  const orphanGroups = new Map<string, DetectedResource[]>();
+  // 归属冲突和无清单的分片只汇总为一个不可下载的诊断项。
   for (const resource of mediaResources) {
-    if (usedResourceIds.has(resource.id) || !isFragmentResource(resource) || isCompleteFragmentResource(resource)) continue;
-    const key = fragmentFamilyKey(resource.url);
-    const group = orphanGroups.get(key) || [];
-    group.push(resource);
-    orphanGroups.set(key, group);
+    if (!usedResourceIds.has(resource.id) && isFragmentResource(resource) && !isCompleteFragmentResource(resource)) {
+      unresolvedSegments.push(resource);
+    }
   }
-  if (orphanGroups.size > 0) {
-    const group = Array.from(orphanGroups.values()).flat();
+  if (unresolvedSegments.length > 0) {
     candidates.push({
       id: "fragments:unresolved",
       title: baseTitle,
       type: "stream",
       source: "fragments",
-      pageUrl: options.pageUrl || group[0]?.pageUrl || "",
+      pageUrl: options.pageUrl || unresolvedSegments[0]?.pageUrl || "",
       variants: [],
-      rawResourceIds: group.map((resource) => resource.id),
-      fragmentCount: group.length,
+      rawResourceIds: unresolvedSegments.map((resource) => resource.id),
+      fragmentCount: unresolvedSegments.length,
       downloadable: false,
     });
   }

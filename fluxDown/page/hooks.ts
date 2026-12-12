@@ -289,8 +289,16 @@ export function start(): void {
     if (!playlist) return;
     const signature = JSON.stringify(playlist);
     if (lastHlsReport.get(url) === signature) return;
-    if (lastHlsReport.size >= 256) lastHlsReport.clear();
+    // 长清单可能包含数千个签名地址。仅限制清单份数会让页面长期持有大量重复文本。
+    lastHlsReport.delete(url);
     lastHlsReport.set(url, signature);
+    let chars = 0;
+    for (const value of lastHlsReport.values()) chars += value.length;
+    for (const [oldest, value] of lastHlsReport) {
+      if (lastHlsReport.size <= 256 && chars <= 2 * 1024 * 1024) break;
+      lastHlsReport.delete(oldest);
+      chars -= value.length;
+    }
     // 确认后的清单一次上报，后台同步建立资源。不能在解析前把普通 M3U 文件头当作 HLS MIME。
     dispatchReport({ t: "hls", url, playlist, via });
   }

@@ -351,7 +351,7 @@ export function composeTabView(input: ViewModelInput): TabView {
     manifests: input.manifests,
     hlsPlaylists: input.hlsPlaylists,
     mirrorGroups: input.mirrorGroups,
-    key,
+    key: engine.dedupeKey,
   });
   const candidates = [...built];
   for (const element of evidenceElements) {
