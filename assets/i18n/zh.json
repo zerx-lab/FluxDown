@@ -151,6 +151,7 @@
   "downloadNameFromPageTitle": "网页标题",
   "downloadNameFromLinkText": "链接文字",
   "downloadTask": "下载任务",
+  "downloadSortCompletedAt": "完成时间",
   "searchPlaceholder": "搜索任务或设置...",
   "searchTasksPlaceholder": "搜索任务...",
   "searchGroupTasks": "下载任务",

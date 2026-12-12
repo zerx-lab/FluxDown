@@ -151,6 +151,7 @@
   "downloadNameFromPageTitle": "Page title",
   "downloadNameFromLinkText": "Link text",
   "downloadTask": "Download task",
+  "downloadSortCompletedAt": "Completion time",
   "searchPlaceholder": "Search tasks or settings...",
   "searchTasksPlaceholder": "Search tasks...",
   "searchGroupTasks": "Downloads",

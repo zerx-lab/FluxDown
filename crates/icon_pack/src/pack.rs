@@ -1,4 +1,4 @@
-//! 图标包文件（wire）：`fluxdown.icon-pack` v1。
+//! 图标包文件（wire）：`fluxdown.icon-pack` v2（兼容 v1）。
 //!
 //! 与主题文件同一套容错约定：顶层不是对象 / `format` 不符才整体拒绝；其余单字段非法只丢弃
 //! 该字段并记 [`Diagnostic`]，绝不因一个坏图标让整包失效。内置包与用户包同一格式。
@@ -20,7 +20,7 @@ use crate::{ASSET_PREFIX, FileKind};
 /// 图标包文件 `format` 字段取值。
 pub const ICON_PACK_FORMAT: &str = "fluxdown.icon-pack";
 /// 当前 schema 版本。
-pub const ICON_PACK_SCHEMA_VERSION: u64 = 1;
+pub const ICON_PACK_SCHEMA_VERSION: u64 = 2;
 /// 单个 SVG 的字节上限。
 pub const MAX_SVG_BYTES: usize = 64 * 1024;
 /// 单包图标数上限。
@@ -200,6 +200,7 @@ impl IconPack {
     }
 
     /// 本包内的具体匹配：精确文件名 → 扩展名（复合扩展名优先：`tar.gz` 先于 `gz`）→ 文件大类。
+    /// 目录只匹配 `kinds.directory`，不参与文件名或扩展名规则。
     /// `lower_name` 须已转小写（可含目录，只取最后一段）；空串只按大类匹配。`default` 不在此列，
     /// 见 [`IconPack::default_icon`]（整条回退链都没有具体匹配时才用）。
     #[must_use]
@@ -208,6 +209,9 @@ impl IconPack {
         lower_name: &str,
         kind: FileKind,
     ) -> Option<(&'a str, &'a PackIcon)> {
+        if kind == FileKind::Directory {
+            return self.named(self.kinds.get(&kind));
+        }
         let base = lower_name.rsplit(['/', '\\']).next().unwrap_or(lower_name);
         let mut name = None;
         if !base.is_empty() {

@@ -18,6 +18,7 @@ const KIND_LABEL_KEY: Record<FileKind, string> = {
   diskImage: 'categoryArchive',
   application: 'categoryProgram',
   mobile: 'categoryProgram',
+  directory: 'categoryOther',
   other: 'categoryOther',
 }
 
