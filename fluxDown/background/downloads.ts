@@ -18,12 +18,13 @@ import { notify, sleep } from "./notify";
 import { CANCELLED_SELECTION, createManualBatches } from "./manual-batches";
 import { chooseManualTarget } from "./manual-target";
 import type { SendResult } from "./protocol";
-import { extractAuthFromCache, requestHeaderCache, withBrowserUserAgent } from "./request-cache";
+import { withBrowserUserAgent } from "./request-cache";
 import {
   describeSendError,
   downloadHints,
   needsHlsHint,
   openProtocolUrl,
+  resolveDownloadAuth,
   resolveSaveDir,
   sendToFluxDown,
   shouldNotifyChannel,
@@ -40,6 +41,19 @@ import {
 } from "./tab-state";
 import { buildTabView, downloadResourcesForTab } from "./tab-view";
 import { allRows } from "./view-model";
+
+function resourceAuth(tabId: number, video?: DetectedResource, audio?: DetectedResource) {
+  const source = video ?? audio;
+  const fromHook = source?.detectedBy === "fetch-intercept" || source?.detectedBy === "xhr-intercept";
+  return {
+    requestScope: {
+      tabId, frameId: source?.frameId, documentId: source?.documentId,
+      type: fromHook && isHlsMime(source.mimeType) ? "xmlhttprequest" : undefined,
+    },
+    storedCookies: video?.cookies || audio?.cookies,
+    storedHeaders: mergeStoredHeaders(video?.headers, audio?.headers),
+  };
+}
 
 /** 候选下载（可指定清晰度）。 */
 export async function downloadCandidate(
@@ -63,12 +77,10 @@ export async function downloadCandidate(
 
   // 从嗅探到的资源取回当时的 cookies / headers（requestHeaderCache 可能已过期）。
   const stored = getResources(tabId);
-  // 播放器没请求过的档（其它清晰度 / 主清单）没有自己的记录：退回同一候选里同域名的资源，
-  // 同一 CDN 上的鉴权头（Referer / Origin / 自定义签名头）通常一致。Cookie 不跨域名借用。
+  // 播放器未请求的画质可以借用同一候选的同源资源，避免凭据跨协议或端口。
   const sibling = (url: string) => {
-    const host = hostOf(url);
     const ids = new Set(candidate.rawResourceIds);
-    return stored.find((r) => ids.has(r.id) && hostOf(r.url) === host && (r.headers || r.cookies));
+    return stored.find((r) => ids.has(r.id) && sameOrigin(r.url, url) && (r.headers || r.cookies));
   };
   const video = findStoredResource(stored, variant.videoUrl) ?? sibling(variant.videoUrl);
   const audio =
@@ -83,8 +95,7 @@ export async function downloadCandidate(
     mimeType: variant.mimeType,
     hlsHint: candidate.source === "hls",
     referrer: view.pageUrl,
-    storedCookies: video?.cookies || audio?.cookies,
-    storedHeaders: mergeStoredHeaders(video?.headers, audio?.headers),
+    ...resourceAuth(tabId, video, audio),
     channel,
     pageHost: view.site.host,
   });
@@ -174,38 +185,17 @@ async function sendBatch(
   // 预热 NMH：App 冷启动与下方逐项 cookie 收集（各 500ms 上限）并行
   if (!channel || channel === "local") warmupNativeHost();
   const tabResources = tabId !== undefined && tabId >= 0 ? getResources(tabId) : [];
+  const byUrl = new Map(tabResources.map((r) => [r.url, r]));
+  const stored = (url: string) => byUrl.get(url) ?? findStoredResource(tabResources, url);
 
   const batchItems: BatchDownloadItem[] = await Promise.all(
     items.map(async (item) => {
-      const itemAuth = extractAuthFromCache(item.url);
-      let cookieString = itemAuth.cookies || "";
-      let extraHeaders: Record<string, string> = itemAuth.headers || {};
-      if (itemAuth.cookies || itemAuth.headers) requestHeaderCache.delete(item.url);
-      if (!cookieString) {
-        try {
-          const cookies = await Promise.race([
-            browser.cookies.getAll({ url: item.url }),
-            new Promise<Browser.cookies.Cookie[]>((_, reject) =>
-              setTimeout(() => reject(new Error("cookies timeout")), 500),
-            ),
-          ]);
-          cookieString = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
-        } catch {
-          /* timeout 或权限不足，跳过 */
-        }
-      }
-      // 兜底：从 tab 资源恢复认证信息
-      if (!cookieString || Object.keys(extraHeaders).length === 0) {
-        const matched = findStoredResource(tabResources, item.url);
-        const audioMatched =
-          item.audioUrl && sameOrigin(item.url, item.audioUrl)
-            ? findStoredResource(tabResources, item.audioUrl)
-            : undefined;
-        if (!cookieString) cookieString = matched?.cookies || audioMatched?.cookies || "";
-        if (Object.keys(extraHeaders).length === 0) {
-          extraHeaders = mergeStoredHeaders(matched?.headers, audioMatched?.headers) || {};
-        }
-      }
+      const video = stored(item.url);
+      const audio = item.audioUrl && sameOrigin(item.url, item.audioUrl) ? stored(item.audioUrl) : undefined;
+      const { cookieString, extraHeaders } = await resolveDownloadAuth({
+        url: item.url,
+        ...(tabId !== undefined && (video || audio) ? resourceAuth(tabId, video, audio) : {}),
+      });
       return {
         url: item.url,
         audioUrl: item.audioUrl,
@@ -275,8 +265,7 @@ export async function downloadResources(
     const result = await sendToFluxDown({
       ...resourceDownload(r, pageUrl),
       filename: extractCleanFilename(r.filename, r.url, r.mimeType),
-      storedCookies: r.cookies,
-      storedHeaders: r.headers,
+      ...resourceAuth(tabId, r),
       channel,
       pageHost,
     });

@@ -1,6 +1,6 @@
 /**
  * 第一层：webRequest 缓存。
- * - 请求头按 URL 缓存，供手动发送和嗅探。
+ * - 嗅探资源按标签页、帧和原始 URL 匹配请求头。
  * - 自动接管使用同一请求 ID 的 method、正文标记和实际请求头；不保存请求正文。
  */
 import { browser } from "wxt/browser";
@@ -10,10 +10,11 @@ import { readDispositionHeader } from "@/utils/filename";
 import type { DispositionHeader } from "@/utils/filename";
 import { getTabPageUrl } from "./tab-state";
 import { RequestRecordCache } from "./request-record";
-import type { CapturedRequestHeaders, RequestRecord } from "./request-record";
+import { RequestHeaderCache } from "./request-headers";
+import type { CapturedRequestHeaders, RequestRecord, RequestScope } from "./request-record";
 
 // 请求头缓存（Cookie / Authorization）；兼作「该 URL 确有网络请求」的证据（见 sawNetworkRequest）。
-export const requestHeaderCache = new Map<string, CapturedRequestHeaders>();
+export const requestHeaderCache = new RequestHeaderCache();
 
 export const requestRecordCache = new RequestRecordCache();
 const downloadRequestTypes = new Set<Browser.webRequest.OnSendHeadersDetails["type"]>(["main_frame", "sub_frame", "other"]);
@@ -123,12 +124,19 @@ function onNavigationCompleted(details: Browser.webRequest.OnCompletedDetails): 
   requestRecordCache.claim(record);
 }
 
+/** 只有部分浏览器提供跨文档稳定的标识。 */
+export function requestDocumentId(details: object): string | undefined {
+  return "documentId" in details && typeof details.documentId === "string" ? details.documentId : undefined;
+}
+
 function onSendHeadersHandler(
   details: Browser.webRequest.OnSendHeadersDetails,
   cookiesHidden = false,
 ) {
-  const downloadRequest = details.method !== "OPTIONS" && downloadRequestTypes.has(details.type);
+  if (details.method === "OPTIONS") return;
+  const downloadRequest = downloadRequestTypes.has(details.type);
   if (!details.requestHeaders) {
+    requestHeaderCache.delete(details.url, details);
     if (downloadRequest) {
       const previous = requestRecordCache.getForRequest(details.url, details.requestId);
       if (previous) forgetRequestHeaders(previous);
@@ -158,7 +166,11 @@ function onSendHeadersHandler(
       }
     }
   }
-  const entry = { cookies, headers, ts: Date.now(), navigationPreload, cookiesHidden, incomplete, referrer };
+  const { tabId, frameId, requestId, type, method } = details;
+  const entry = {
+    cookies, headers, ts: Date.now(), navigationPreload, cookiesHidden, incomplete, referrer,
+    source: { tabId, frameId, requestId, type, method, documentId: requestDocumentId(details) },
+  };
   requestHeaderCache.set(details.url, entry);
   if (downloadRequest) {
     requestRecordCache.recordHeaders(details.requestId, details.url, details.method, entry, details.timeStamp);
@@ -183,9 +195,8 @@ export function claimRequest(record: RequestRecord): boolean {
 
 /** A takeover keeps the per-request response match, but its URL auth cache is no longer reusable. */
 export function forgetRequestHeaders(record: RequestRecord): void {
-  if (requestHeaderCache.get(record.url) === record.sentHeaders) {
-    requestHeaderCache.delete(record.url);
-  }
+  const sent = record.sentHeaders;
+  if (sent) requestHeaderCache.delete(record.url, sent.source, sent);
 }
 
 // === 认证信息提取辅助 ===
@@ -233,8 +244,9 @@ export function withBrowserUserAgent(headers: Record<string, string>): Record<st
 export function extractAuthFromCache(
   url: string,
   fallbackUrl?: string,
+  scope?: RequestScope,
 ) {
-  let cached = requestHeaderCache.get(url);
+  let cached = requestHeaderCache.get(url, scope);
   let crossOriginFallback = false;
   if (!cached && fallbackUrl && fallbackUrl !== url) {
     try {
@@ -244,7 +256,7 @@ export function extractAuthFromCache(
         (target.protocol === "http:" || target.protocol === "https:") &&
         (source.protocol === "http:" || source.protocol === "https:")
       ) {
-        cached = requestHeaderCache.get(fallbackUrl);
+        cached = requestHeaderCache.get(fallbackUrl, scope);
         crossOriginFallback = target.origin !== source.origin;
       }
     } catch {
@@ -368,24 +380,5 @@ export function installRequestCache(): void {
     }
   }
 
-  // Bug R2-8 修复：将 requestHeaderCache 清理从"每次请求时全量遍历"改为周期性清理。
-  // 高流量页面（如视频网站）每秒可能触发数百次 onSendHeaders，之前每次都 O(n) 遍历会造成性能问题。
-  setInterval(() => {
-    const now = Date.now();
-    for (const [cachedUrl, entry] of requestHeaderCache) {
-      if (now - entry.ts > 60_000) {
-        requestHeaderCache.delete(cachedUrl);
-      }
-    }
-    // 强制大小上限（防止突发积累过多条目）
-    if (requestHeaderCache.size > 1000) {
-      const excess = requestHeaderCache.size - 800;
-      let deleted = 0;
-      for (const key of requestHeaderCache.keys()) {
-        if (deleted >= excess) break;
-        requestHeaderCache.delete(key);
-        deleted++;
-      }
-    }
-  }, 30_000); // 每 30 秒清理一次，远低于 60 秒有效期
+  setInterval(() => requestHeaderCache.prune(Date.now()), 30_000);
 }

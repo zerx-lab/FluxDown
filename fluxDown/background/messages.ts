@@ -43,6 +43,8 @@ import { getCapabilities, listSniffShares, shareSniffRule, withdrawSniffShare } 
 import { isInterceptActive, markPreempted } from "./intercept";
 import { rememberServiceWorkerScope } from "./sw-scopes";
 import { refusedShare } from "./sniff-share";
+import { playlistContext } from "./sniff";
+import { requestDocumentId } from "./request-cache";
 import { isReplayableUrl, scopeBelongsTo } from "@/utils/download-source";
 import { ensureRemoteSettingsVerified, isLikelyDownloadClick } from "@/utils/settings";
 import type { PageConfig } from "@/page/bridge";
@@ -266,8 +268,10 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
     const tabId = senderTabId(sender);
     if (tabId === undefined || !(await sniffEnabled(tabId, req.pageUrl))) return { ok: false };
     const playlist = normalizeHlsPlaylist(req.playlist);
-    if (!playlist || !isCurrentFramePage(tabId, sender.frameId ?? 0, req.pageUrl)) return { ok: false };
-    return { ok: addHlsPlaylist(tabId, req.url, playlist, req.pageUrl, req.via, sender.frameId ?? 0) };
+    const frameId = sender.frameId ?? 0;
+    if (!playlist || !isCurrentFramePage(tabId, frameId, req.pageUrl)) return { ok: false };
+    const ctx = playlistContext(req.url, { tabId, frameId, documentId: requestDocumentId(sender) });
+    return { ok: addHlsPlaylist(tabId, req.url, playlist, req.pageUrl, req.via, ctx) };
   },
 
   async bodyObserved(req, sender) {

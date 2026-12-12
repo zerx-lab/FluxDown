@@ -15,7 +15,7 @@ import { notify } from "./notify";
 import type { SendResult } from "./protocol";
 import { extractAuthFromCache, extractCapturedAuth, requestHeaderCache, SKIP_HEADERS, withBrowserUserAgent } from "./request-cache";
 import { isBodylessGet } from "./request-record";
-import type { CapturedGetRequest, RequestRecord } from "./request-record";
+import type { CapturedGetRequest, RequestRecord, RequestScope } from "./request-record";
 import { getCachedProfiles, getCachedSettings } from "./settings-cache";
 import { incrementStat } from "./stats";
 import { maybeArmTaskPollForChannel } from "./tasks";
@@ -48,6 +48,8 @@ export interface SendInput {
   originalUrl?: string;
   /** Download URL's transaction, snapshotted before canceling the browser request. */
   capturedRequest?: CapturedGetRequest;
+  /** 嗅探资源的网络请求范围，禁止退回其他标签页或帧的同址缓存。 */
+  requestScope?: RequestScope;
   storedCookies?: string;
   storedHeaders?: Record<string, string>;
   /** 离散音视频轨对的音频轨 URL；非空 = 视频轨 + 音频轨配对，引擎分别下载后 mux。 */
@@ -269,8 +271,43 @@ export function sendToFluxDown(input: SendInput): Promise<SendOutcome> {
   return promise;
 }
 
+/** 单条与批量投递使用同一份凭据优先级。自动接管只能重放原始事务。 */
+export async function resolveDownloadAuth(input: SendInput) {
+  const { url, originalUrl, capturedRequest, requestScope, storedCookies, storedHeaders } = input;
+  const browserCapture = input.origin === "intercept";
+  const authFromCache = capturedRequest
+    ? extractCapturedAuth(capturedRequest.sentHeaders)
+    : extractAuthFromCache(url, originalUrl, requestScope);
+  let cookieString = authFromCache.cookies || "";
+  if (!capturedRequest && (authFromCache.cookies || authFromCache.headers || authFromCache.rangeHeaders)) {
+    requestHeaderCache.delete(url, requestScope);
+    if (originalUrl && originalUrl !== url) requestHeaderCache.delete(originalUrl, requestScope);
+  }
+
+  // 策略 2：chrome.cookies API（兜底），500ms 超时保护。
+  if (!capturedRequest && !browserCapture && !cookieString) {
+    try {
+      const cookiesResult = await Promise.race([
+        browser.cookies.getAll({ url }),
+        new Promise<Browser.cookies.Cookie[]>((_, reject) =>
+          setTimeout(() => reject(new Error("cookies timeout")), 500),
+        ),
+      ]);
+      cookieString = cookiesResult.map((c) => `${c.name}=${c.value}`).join("; ");
+    } catch (e) {
+      logWarn("[FluxDown] Failed/timeout to extract cookies via API:", e);
+    }
+  }
+
+  return {
+    authFromCache,
+    cookieString: cookieString || storedCookies || "",
+    extraHeaders: authFromCache.headers ?? storedHeaders ?? {},
+  };
+}
+
 async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
-  const { url, referrer, filename, originalUrl, storedCookies, storedHeaders, audioUrl, channel, capturedRequest } = input;
+  const { url, referrer, filename, audioUrl, channel, capturedRequest } = input;
   let target = channel;
   const automatic = input.origin !== undefined && !channel;
   const browserCapture = input.origin === "intercept";
@@ -308,36 +345,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   // App 冷启动 ~0.7-1s，下方 cookie/认证收集最多 ~500ms。先发 warmup 让两者并行。
   if (!protocolLaunchFailed && (!channel || channel === "local")) warmupNativeHost(automatic);
 
-  const authFromCache = capturedRequest
-    ? extractCapturedAuth(capturedRequest.sentHeaders)
-    : extractAuthFromCache(url, originalUrl);
-  let cookieString = authFromCache.cookies || "";
-  let extraHeaders: Record<string, string> = authFromCache.headers || {};
-  if (!capturedRequest && (authFromCache.cookies || authFromCache.headers || authFromCache.rangeHeaders)) {
-    requestHeaderCache.delete(url);
-    if (originalUrl && originalUrl !== url) requestHeaderCache.delete(originalUrl);
-  }
-
-  // 策略 2：chrome.cookies API（兜底），500ms 超时保护。
-  if (!capturedRequest && !browserCapture && !cookieString) {
-    try {
-      const cookiesResult = await Promise.race([
-        browser.cookies.getAll({ url }),
-        new Promise<Browser.cookies.Cookie[]>((_, reject) =>
-          setTimeout(() => reject(new Error("cookies timeout")), 500),
-        ),
-      ]);
-      cookieString = cookiesResult.map((c) => `${c.name}=${c.value}`).join("; ");
-    } catch (e) {
-      logWarn("[FluxDown] Failed/timeout to extract cookies via API:", e);
-    }
-  }
-
-  // 策略 3：嗅探时保存在 tab 资源里的认证信息（最终兜底）。
-  if (!cookieString && storedCookies) cookieString = storedCookies;
-  if (Object.keys(extraHeaders).length === 0 && storedHeaders && Object.keys(storedHeaders).length > 0) {
-    extraHeaders = storedHeaders;
-  }
+  const { authFromCache, cookieString, extraHeaders } = await resolveDownloadAuth(input);
 
   // For a browser takeover, the page URL is only for site selection. Do not
   // manufacture a Referer, UA, cookies, or rule-derived headers for that request.

@@ -68,6 +68,8 @@ export interface DetectedResource {
   ruleIds?: string[];
   /** 来源帧（sensor 上报时为 sender.frameId；webRequest 为请求的 frameId）。 */
   frameId?: number;
+  /** 浏览器提供时用于区分导航前后复用同一帧的请求。 */
+  documentId?: string;
   /** 产出该资源的媒体元素 key（<track> / currentSrc 等）。 */
   elementKey?: string;
   /** 字幕语言（<track srclang>）。 */

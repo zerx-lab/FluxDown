@@ -378,9 +378,10 @@ export function clearResourcesOnly(tabId: number): void {
 
 export interface IngestContext {
   frameId?: number;
+  documentId?: string;
   ruleIds?: string[];
-  cookies?: string;
-  headers?: Record<string, string>;
+  /** 缺省表示没有请求证据。空快照表示浏览器发出了不带凭据的请求。 */
+  auth?: Pick<DetectedResource, "cookies" | "headers">;
 }
 
 function hasExtension(name: string): boolean {
@@ -456,6 +457,41 @@ function markHls(resource: DetectedResource): boolean {
   return true;
 }
 
+function sameFrame(resource: DetectedResource, ctx: IngestContext): boolean {
+  return resource.frameId === ctx.frameId &&
+    (!resource.documentId || !ctx.documentId || resource.documentId === ctx.documentId);
+}
+
+function sameHeaders(a?: Record<string, string>, b?: Record<string, string>): boolean {
+  if (a === b) return true;
+  if (!a || !b || Object.keys(a).length !== Object.keys(b).length) return false;
+  return Object.entries(a).every(([name, value]) => b[name] === value);
+}
+
+/** 一次请求的 Cookie 和过滤后的头一起替换，避免新旧签名混用。 */
+function replaceAuth(resource: DetectedResource, ctx: IngestContext): boolean {
+  const { cookies, headers } = ctx.auth ?? {};
+  if (resource.frameId === ctx.frameId && resource.documentId === ctx.documentId &&
+      resource.cookies === cookies && sameHeaders(resource.headers, headers)) return false;
+  resource.frameId = ctx.frameId;
+  resource.documentId = ctx.documentId;
+  resource.cookies = cookies;
+  resource.headers = headers;
+  return true;
+}
+
+/** 直播轮询可能只换请求头，正文去重后不会再次上报清单。只刷新已识别的原地址。 */
+export function refreshHlsAuth(tabId: number, url: string, context: () => IngestContext): void {
+  const state = tabs.get(tabId);
+  if (!state?.hlsPlaylists.size) return;
+  const id = getEngine().dedupeKey(url, state.pageUrl);
+  const resource = state.resources.get(id);
+  if (!state.hlsPlaylists.has(id) || !resource || resource.url !== url || resource.carried) return;
+  const ctx = context();
+  if (!ctx.auth || !sameFrame(resource, ctx)) return;
+  if (replaceAuth(resource, ctx)) touch(tabId);
+}
+
 /** 合并重复命中的资源；返回是否有字段真的变化（同一分片 / Range 的重复请求通常没有）。 */
 function mergeResource(
   existing: DetectedResource,
@@ -506,17 +542,11 @@ function mergeResource(
   if (incoming.url !== existing.url) {
     existing.url = incoming.url;
     existing.detectedAt = Date.now();
-    if (ctx.cookies) existing.cookies = ctx.cookies;
-    if (ctx.headers && Object.keys(ctx.headers).length > 0) existing.headers = ctx.headers;
+    replaceAuth(existing, ctx);
     changed = true;
-  }
-  if (ctx.cookies && !existing.cookies) {
-    existing.cookies = ctx.cookies;
-    changed = true;
-  }
-  if (ctx.headers && Object.keys(ctx.headers).length > 0 && !existing.headers) {
-    existing.headers = ctx.headers;
-    changed = true;
+  } else if (ctx.auth || (isHlsMime(incoming.mimeType) && ctx.frameId !== undefined && !sameFrame(existing, ctx))) {
+    // 另一帧或新文档重用同一地址时，不能沿用上一次的凭据。
+    if (replaceAuth(existing, ctx)) changed = true;
   }
   if (mergeRuleIds(existing, ctx.ruleIds)) changed = true;
   // 只在 API JSON 里出现过的地址后来被页面真正请求：按真实请求重新评估可信度。
@@ -559,14 +589,14 @@ export function addHlsPlaylist(
   playlist: HlsPlaylistInfo,
   pageUrl: string,
   via: "fetch" | "xhr" = "fetch",
-  frameId?: number,
+  ctx: IngestContext = {},
 ): boolean {
   if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return false;
   const resource: ResourceMessagePayload = {
     url, type: "stream", mimeType: HLS_MIME,
     detectedBy: via === "xhr" ? "xhr-intercept" : "fetch-intercept",
   };
-  return ingestBatch(tabId, pageUrl, { resource, playlist }, { frameId }).changed;
+  return ingestBatch(tabId, pageUrl, { resource, playlist }, ctx).changed;
 }
 
 /** 一次应用一批普通资源或一份已校验的清单，统一执行忽略、合并和淘汰，只通知一次。 */
@@ -634,8 +664,9 @@ function ingestBatch(
       pageUrl: effectivePageUrl,
       confidence: computeConfidence(type, size, payload.detectedBy, payload.isAttachment),
       isAttachment: payload.isAttachment,
-      cookies: ctx.cookies || undefined,
-      headers: ctx.headers && Object.keys(ctx.headers).length > 0 ? ctx.headers : undefined,
+      cookies: ctx.auth?.cookies,
+      headers: ctx.auth?.headers,
+      documentId: ctx.documentId,
       ruleIds: ctx.ruleIds && ctx.ruleIds.length > 0 ? [...ctx.ruleIds] : undefined,
       frameId: ctx.frameId,
       elementKey: payload.elementKey,

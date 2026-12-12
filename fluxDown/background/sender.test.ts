@@ -1405,6 +1405,144 @@ test("路径上的 HLS 后缀保留免探测标记，查询参数中的文件名
   expect(dispatched[1].hlsHint).toBeUndefined();
 });
 
+describe("HLS 清单的浏览器请求上下文", () => {
+  const tabId = 18301;
+  const page = "https://site.example/watch";
+  const target = "https://cdn.example/encfile?sign=a%2Fb&cb=1";
+  const frame = { tabId, frameId: 7, documentId: "watch" };
+  const mime = "application/octet-stream";
+
+  async function setup() {
+    const { installSniff, playlistContext } = await import("./sniff");
+    const { normalizeHlsPlaylist, parseHlsResponse } = await import("@/utils/hls-playlist");
+    const text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg.ts\n#EXT-X-ENDLIST\n";
+    const playlist = normalizeHlsPlaylist(parseHlsResponse(text, target, mime))!;
+    (await getCachedSettings()).resourceSniffing = true;
+    tabState.syncTabPageUrl(tabId, page, "document");
+    listenForRequests();
+    installSniff();
+    const send = addSendHeaders.mock.calls[0][0];
+    const receive = addHeadersReceived.mock.calls.at(-1)![0];
+    let id = 0;
+    function start(token: string, scope = frame, url = target) {
+      const req = { ...scope, url, requestId: String(++id), type: "xmlhttprequest", method: "GET", timeStamp: Date.now() };
+      const requestHeaders = token ? [
+        { name: "Cookie", value: `session=${token}` }, { name: "X-Playback", value: token },
+        { name: "Authorization", value: `Bearer ${token}` }, { name: "Range", value: "bytes=0-4" },
+      ] : [];
+      send({ ...req, requestHeaders } as Parameters<SendHeaders>[0]);
+      return (statusCode = 200, contentType = mime) => receive({
+        ...req, statusCode, responseHeaders: [
+          { name: "Content-Type", value: contentType }, { name: "Content-Length", value: "20487" },
+        ],
+      } as Parameters<HeadersReceived>[0]);
+    }
+    function body(scope = frame, via: "fetch" | "xhr" = "fetch") {
+      tabState.addHlsPlaylist(scope.tabId, target, playlist, page, via, playlistContext(target, scope));
+      return tabState.getResources(scope.tabId).find((r) => r.url === target)!;
+    }
+    return { start, body, ...await import("./downloads") };
+  }
+
+  afterEach(() => tabState.removeTab(tabId));
+
+  test("仅正文识别时重复下载与缓存淘汰后均保留过滤后的认证头", async () => {
+    const { start, body, downloadCandidate, downloadResources } = await setup();
+    const { buildTabView } = await import("./tab-view");
+    const { allRows } = await import("./view-model");
+    start("A")();
+    expect(tabState.getResources(tabId)).toHaveLength(0);
+    const resource = body();
+    expect(resource.headers).toEqual({ "X-Playback": "A", Authorization: "Bearer A" });
+    const [row] = allRows(await buildTabView(tabId, { withHandoff: false }));
+    await downloadCandidate(tabId, row.candidate.id, undefined, "local");
+    expect(sawNetworkRequest(target)).toBe(false);
+    await downloadCandidate(tabId, row.candidate.id, undefined, "local");
+    start("B")(); // 清单正文不变，页面钩子不会重复上报。
+    requestHeaderCache.prune(Date.now() + 90_000);
+    await downloadResources(tabId, [resource.id], "local");
+    expect(dispatched.map((r) => r.headers?.["X-Playback"])).toEqual(["A", "A", "B"]);
+    expect(dispatched.map((r) => r.cookies)).toEqual(["session=A", "session=A", "session=B"]);
+    for (const r of dispatched) {
+      expect(r).toMatchObject({ url: target, hlsHint: true });
+      expect(r.headers?.Range).toBeUndefined();
+      expect(r.headers?.Cookie).toBeUndefined();
+    }
+  });
+
+  test("同 URL 交错请求按标签页和帧隔离，单条与批量共用同一策略", async () => {
+    const { start, body, downloadResources } = await setup();
+    const batch = spyOn(dispatch, "sendBatchDownloadRequest").mockResolvedValue({ success: true, channel: "local" });
+    try {
+      const own = start("A");
+      start("other-frame", { ...frame, frameId: 8 })();
+      start("other-tab", { ...frame, tabId: tabId + 1 })();
+      own();
+      const resource = body(frame, "xhr");
+      expect(resource.headers?.["X-Playback"]).toBe("A");
+      await downloadResources(tabId, [resource.id], "local");
+      expect(dispatched[0].headers?.["X-Playback"]).toBe("A");
+      expect(extractAuthFromCache(target).headers?.["X-Playback"]).toBe("other-tab");
+      tabState.ingestResources(tabId, page, [{
+        url: "https://cdn.example/file.mp4", type: "video", detectedBy: "webRequest", size: 1_000_000,
+      }]);
+      await downloadResources(tabId, tabState.getResources(tabId).map((r) => r.id), "local");
+      const [items] = batch.mock.calls[0];
+      expect(items.find((r) => r.url === target)).toMatchObject({
+        cookies: "session=A", headers: { "X-Playback": "A" }, hlsHint: true,
+      });
+    } finally {
+      batch.mockRestore();
+    }
+  });
+
+  test("跨文档、不同签名、失败和无法区分的请求不补凭据，仍能下载公开清单", async () => {
+    const { start, body, downloadResources } = await setup();
+    start("previous", { ...frame, documentId: "previous" })();
+    start("different", frame, target.replace("cb=1", "cb=2"))();
+    expect(body().headers).toBeUndefined();
+    start("failed")(403);
+    expect(body().headers).toBeUndefined();
+    const old = start("old");
+    start("overlap")();
+    old();
+    const resource = body();
+    expect(resource.headers).toBeUndefined();
+    await downloadResources(tabId, [resource.id], "local");
+    expect(dispatched[0]).toMatchObject({ url: target, hlsHint: true, cookies: "" });
+    expect(dispatched[0].headers?.Authorization).toBeUndefined();
+  });
+
+  test("正文先到时补齐同帧请求，复用地址的新文档不能继承旧凭据", async () => {
+    const { start, body, downloadResources } = await setup();
+    const respond = start("A");
+    const resource = body();
+    expect(resource.headers).toBeUndefined();
+    respond();
+    expect(resource.headers?.Authorization).toBe("Bearer A");
+    const version = tabState.getTabVersion(tabId);
+    start("A")();
+    expect(tabState.getTabVersion(tabId)).toBe(version);
+    const current = body({ ...frame, documentId: "next" });
+    await downloadResources(tabId, [current.id], "local");
+    expect(dispatched[0].cookies).toBe("");
+    expect(dispatched[0].headers?.Authorization).toBeUndefined();
+  });
+
+  test("同地址取消认证后不复用旧 Cookie 和签名，迟到的旧响应不能回滚", async () => {
+    const { start, body } = await setup();
+    start("A")();
+    const resource = body();
+    const late = start("B");
+    start("overlap")();
+    late();
+    expect(resource.headers?.["X-Playback"]).toBe("A");
+    start("")();
+    expect(resource.headers).toBeUndefined();
+    expect(resource.cookies).toBeUndefined();
+  });
+});
+
 test("无后缀 HLS 的自动档、指定画质和资源行均保留签名、类型和本机目标", async () => {
   const { downloadCandidate, downloadResources } = await import("./downloads");
   const { buildTabView } = await import("./tab-view");
@@ -1422,7 +1560,7 @@ test("无后缀 HLS 的自动档、指定画质和资源行均保留签名、类
   try {
     tabState.ingestResources(tab, page, [{
       url: master, type: "video", mimeType: "application/octet-stream", size: 20487, detectedBy: "webRequest",
-    }], { cookies: "session=test" });
+    }], { auth: { cookies: "session=test" } });
     tabState.addHlsPlaylist(tab, master, {
       children: [hd, sd], segmentDirs: [],
       variants: [{ url: hd, height: 1080 }, { url: sd, height: 720 }],

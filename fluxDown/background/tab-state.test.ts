@@ -162,7 +162,7 @@ describe("无后缀 HLS 资源合并", () => {
         const headers = () => ingestResources(tab, page, [{ ...generic, size }], { frameId: 7 });
         if (order === "headers-first") expect(headers()).toBe(size === 20487 ? 0 : 1);
         const version = getTabVersion(tab);
-        addHlsPlaylist(tab, url, playlist, page, "fetch", 7);
+        addHlsPlaylist(tab, url, playlist, page, "fetch", { frameId: 7 });
         expect(getTabVersion(tab)).toBe(version + 1);
         if (order === "body-first") expect(headers()).toBe(0);
         const resources = getResources(tab);
@@ -182,9 +182,9 @@ describe("无后缀 HLS 资源合并", () => {
   test("重新观察已入库的通用响应时保留请求凭据、来源和大小，重复上报不新增资源", () => {
     const tab = nextTab++;
     const auth = { cookies: "session=test", headers: { Authorization: "test" }, frameId: 3 };
-    ingestResources(tab, page, [{ ...generic, size: 65536, detectedBy: "webRequest" }], auth);
-    addHlsPlaylist(tab, url, playlist, page, "xhr", 3);
-    addHlsPlaylist(tab, url, playlist, page, "xhr", 3);
+    ingestResources(tab, page, [{ ...generic, size: 65536, detectedBy: "webRequest" }], { frameId: 3, auth });
+    addHlsPlaylist(tab, url, playlist, page, "xhr", { frameId: 3 });
+    addHlsPlaylist(tab, url, playlist, page, "xhr", { frameId: 3 });
     expect(getResources(tab)).toMatchObject([{
       ...auth, url, type: "stream", mimeType: HLS_MIME, size: 65536, detectedBy: "webRequest",
     }]);
@@ -193,10 +193,10 @@ describe("无后缀 HLS 资源合并", () => {
   test("清单与资源遵循同一忽略规则，换站后不沿用之前的正文", () => {
     const tab = nextTab++;
     syncTabPageUrl(tab, page, "document");
-    addHlsPlaylist(tab, "https://pixel.facebook.com/encfile", playlist, page, "fetch", 0);
+    addHlsPlaylist(tab, "https://pixel.facebook.com/encfile", playlist, page, "fetch", { frameId: 0 });
     expect(getResources(tab)).toHaveLength(0);
     expect(getHlsPlaylists(tab)).toHaveLength(0);
-    addHlsPlaylist(tab, url, playlist, page, "xhr", 0);
+    addHlsPlaylist(tab, url, playlist, page, "xhr", { frameId: 0 });
     expect(getResources(tab)[0].detectedBy).toBe("xhr-intercept");
     const next = "https://other.example/watch";
     syncTabPageUrl(tab, next, "document");
