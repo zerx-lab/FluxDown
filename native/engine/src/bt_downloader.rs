@@ -9488,8 +9488,7 @@ mod tests {
                 shared_bt
                     .set_task_piece_picking("selection-task", sequential)
                     .await;
-                let (db, _, _) = parked_stage(&shared_bt, &root).await;
-                db.close().await;
+                parked_stage(&shared_bt, &root).await;
                 let handle = shared_bt
                     .cached_handle("selection-task")
                     .await
@@ -9530,7 +9529,6 @@ mod tests {
                     "an internal delete keeps the registered picking"
                 );
             });
-            shared_bt.shutdown();
             drop(shared_bt);
             std::fs::remove_dir_all(root).expect("remove piece picking fixture");
         }
