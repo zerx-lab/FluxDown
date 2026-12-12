@@ -15,7 +15,7 @@ import {
   MAX_MEDIA_ITEMS,
   MAX_MESSAGE_BYTES,
 } from "./wire";
-import type { BridgeMediaItem, BridgeOp, BridgeResponse } from "./wire";
+import type { BridgeDownloadResult, BridgeMediaItem, BridgeOp, BridgeResponse } from "./wire";
 
 /** 发送方（`runtime.MessageSender` 的子集）。 */
 export interface BridgeSender {
@@ -56,7 +56,7 @@ export interface BridgeDeps {
   identityForToken(token: string): Promise<string | null>;
   now(): number;
   extensionId: string;
-  download(call: DownloadCall): Promise<{ ok: boolean; message?: string }>;
+  download(call: DownloadCall): Promise<BridgeDownloadResult>;
   addMedia(call: AddMediaCall): Promise<number>;
   invoke(identity: string, name: string, args: unknown, pageUrl: string): Promise<InvokeOutcome>;
   storage: BridgeStorage;

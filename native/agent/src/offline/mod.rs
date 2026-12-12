@@ -36,7 +36,6 @@ use fluxdown_protocol::{
     ResolveSourceResponse, RpcErrorData, ServiceEvent, SiteAuthCredentialDto, WsServerMsg, method,
 };
 use reqwest::Method;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
@@ -114,12 +113,18 @@ impl OfflineCaptures for crate::capture::CaptureService {
 struct Settle<'a> {
     captures: &'a dyn OfflineCaptures,
     transaction_id: &'a str,
-    outcome: CaptureOutcome,
+    may_have_sent: bool,
+    outcome: Option<CaptureOutcome>,
 }
 
 impl Drop for Settle<'_> {
     fn drop(&mut self) {
-        self.captures.settle(self.transaction_id, self.outcome);
+        let outcome = self.outcome.unwrap_or(if self.may_have_sent {
+            CaptureOutcome::Uncertain
+        } else {
+            CaptureOutcome::Failed
+        });
+        self.captures.settle(self.transaction_id, outcome);
     }
 }
 
@@ -209,9 +214,7 @@ impl OfflineService {
             return Ok(OfflineQuotaDto::default());
         }
         let epoch = self.cloud.request_epoch();
-        let quota: cloud::CloudQuota = self
-            .request(Method::GET, QUOTA_PATH, None::<&()>, epoch, None)
-            .await?;
+        let quota: cloud::CloudQuota = self.request(Method::GET, QUOTA_PATH, epoch).await?;
         Ok(cloud::quota_dto(quota))
     }
 
@@ -233,9 +236,7 @@ impl OfflineService {
             path.push_str("&cursor=");
             path.push_str(&encode_path_segment(cursor));
         }
-        let page: cloud::CloudPage = self
-            .request(Method::GET, &path, None::<&()>, epoch, None)
-            .await?;
+        let page: cloud::CloudPage = self.request(Method::GET, &path, epoch).await?;
         let local = self.local_files().await;
         Ok(OfflineTaskPageDto {
             signed_in: true,
@@ -282,12 +283,14 @@ impl OfflineService {
             return self.post_create(&params, request, epoch, None).await;
         };
         let captured = captures.take(&capture_id).await?;
+        // 取出后必须记下结局，取消也按创建请求是否可能已送达来记。
         let mut settle = Settle {
             captures,
             transaction_id: &capture_id,
-            outcome: CaptureOutcome::Failed,
+            may_have_sent: false,
+            outcome: None,
         };
-        self.create_captured(params, captured, form, epoch, &mut settle.outcome)
+        self.create_captured(params, captured, form, epoch, &mut settle)
             .await
     }
 
@@ -305,7 +308,7 @@ impl OfflineService {
         captured: DownloadRequest,
         form: Option<OfflineHttpRequestDto>,
         epoch: RequestEpoch,
-        outcome: &mut CaptureOutcome,
+        settle: &mut Settle<'_>,
     ) -> Result<OfflineCreateResultDto, RpcErrorData> {
         let audio_url = captured
             .audio_url
@@ -330,7 +333,7 @@ impl OfflineService {
             Some(url) => self.source_request(url, context).await?,
             None => None,
         };
-        self.post_create(&params, request, epoch, Some(outcome))
+        self.post_create(&params, request, epoch, Some(settle))
             .await
     }
 
@@ -445,7 +448,7 @@ impl OfflineService {
         params: &OfflineCreateParams,
         request: Option<request::SourceRequest>,
         epoch: RequestEpoch,
-        mut outcome: Option<&mut CaptureOutcome>,
+        mut settle: Option<&mut Settle<'_>>,
     ) -> Result<OfflineCreateResultDto, RpcErrorData> {
         let timeout =
             (params.source.kind == OfflineSourceKind::Torrent).then_some(CREATE_TORRENT_TIMEOUT);
@@ -454,40 +457,43 @@ impl OfflineService {
             name: params.name.as_deref(),
             request,
         };
-        // A dropped in-flight POST may still have created a task.
-        if let Some(outcome) = outcome.as_deref_mut() {
-            *outcome = CaptureOutcome::Uncertain;
-        }
+        let mut direct_send = false;
+        let may_have_sent = settle
+            .as_mut()
+            .map_or(&mut direct_send, |settle| &mut settle.may_have_sent);
         let result = self
             .cloud
-            .offline_request::<_, cloud::CloudCreated>(
-                Method::POST,
+            .offline_create::<_, cloud::CloudCreated>(
                 TASKS_PATH,
-                Some(&body),
+                &body,
                 epoch,
                 timeout,
+                may_have_sent,
             )
             .await;
-        let created = match result {
+        let (outcome, result) = match result {
             Ok(created) if !created.task.id.trim().is_empty() => {
-                if let Some(outcome) = outcome {
-                    *outcome = CaptureOutcome::Accepted;
-                }
-                created
+                (CaptureOutcome::Accepted, Ok(created))
             }
-            Ok(_) => return Err(RpcErrorData::dispatch_delivery_uncertain()),
+            Ok(_) => (
+                CaptureOutcome::Uncertain,
+                Err(RpcErrorData::dispatch_delivery_uncertain()),
+            ),
             Err(CloudRequestFailure::NotDelivered(error)) => {
-                if let Some(outcome) = outcome {
-                    *outcome = CaptureOutcome::Failed;
-                }
-                // Preserve offline-specific reasons such as quota or invalid source.
-                return Err(cloud_error(error));
+                (CaptureOutcome::Failed, Err(cloud_error(error)))
             }
             Err(CloudRequestFailure::Uncertain(error)) => {
                 tracing::warn!(%error, "offline creation receipt could not be verified");
-                return Err(RpcErrorData::dispatch_delivery_uncertain());
+                (
+                    CaptureOutcome::Uncertain,
+                    Err(RpcErrorData::dispatch_delivery_uncertain()),
+                )
             }
         };
+        if let Some(settle) = settle {
+            settle.outcome = Some(outcome);
+        }
+        let created = result?;
         let local = self.local_files().await;
         let fetched = local.get(&created.task.id);
         Ok(OfflineCreateResultDto {
@@ -511,13 +517,7 @@ impl OfflineService {
         let task_id = valid_task_id(task_id)?;
         let epoch = self.signed_in().await?;
         let deleted: Result<Value, RpcErrorData> = self
-            .request(
-                Method::DELETE,
-                &task_path(task_id),
-                None::<&()>,
-                epoch,
-                None,
-            )
+            .request(Method::DELETE, &task_path(task_id), epoch)
             .await;
         match deleted {
             Ok(_) => {}
@@ -1210,8 +1210,7 @@ impl OfflineService {
         task_id: &str,
         epoch: RequestEpoch,
     ) -> Result<cloud::CloudTask, RpcErrorData> {
-        self.request(Method::GET, &task_path(task_id), None::<&()>, epoch, None)
-            .await
+        self.request(Method::GET, &task_path(task_id), epoch).await
     }
 
     /// 签发一个文件的下载地址；`exclude` = 上一次故障的交付域名。
@@ -1227,9 +1226,7 @@ impl OfflineService {
             path.push_str("&exclude=");
             path.push_str(&encode_path_segment(domain));
         }
-        let issued: cloud::CloudFileUrl = self
-            .request(Method::GET, &path, None::<&()>, epoch, None)
-            .await?;
+        let issued: cloud::CloudFileUrl = self.request(Method::GET, &path, epoch).await?;
         let allow_http = self.cloud.endpoint().base_url.starts_with("http://");
         if !delivery_url_ok(&issued.url, allow_http) || !delivery_headers_ok(&issued.headers) {
             tracing::warn!("FluxCloud returned an unusable offline download address");
@@ -1267,18 +1264,16 @@ impl OfflineService {
         }
     }
 
-    async fn request<P: Serialize, R: DeserializeOwned>(
+    async fn request<R: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
-        body: Option<&P>,
         epoch: RequestEpoch,
-        timeout: Option<Duration>,
     ) -> Result<R, RpcErrorData> {
         self.cloud
-            .offline_request(method, path, body, epoch, timeout)
+            .offline_request(method, path, epoch)
             .await
-            .map_err(|failure| cloud_error(failure.into_error()))
+            .map_err(cloud_error)
     }
 }
 

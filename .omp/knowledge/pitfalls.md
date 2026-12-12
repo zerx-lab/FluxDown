@@ -258,6 +258,8 @@
 
 ## 浏览器扩展
 
+- Chrome 下 Tampermonkey 的 `redirect: error` 会启用 fetch 模式，不能只靠 GM 的 `timeout`；`userscript/fluxdown.user.js` 对下载 POST 独立计时，迟到回执不得再触发浏览器回退。
+
 另见 AGENTS.md §4：插件页面脚本只经浏览器 `userScripts` API 执行。
 
 - **远程下载接管与管理 API 独立门控**：迁移部署可保留接管而关闭管理 API；`/api/v1/info` 返回 404 仅表示无法验证管理 API 和密钥，不能据此禁用接管，也不能报告完整验证成功。列表端点返回 404 时提示宿主开关和反代路由；单个任务的 DELETE 返回 404 也可能只是任务已不存在 → `fluxDown/utils/remote-server.ts`、`fluxDown/background/messages.ts`。

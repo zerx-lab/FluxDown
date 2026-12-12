@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { nextCaptureActions, PENDING_MAX_AGE_MS, reconcilePending } from "./capture-logic";
+import { captureStatusKey, nextCaptureActions, PENDING_MAX_AGE_MS, reconcilePending, remoteCaptureConfig } from "./capture-logic";
 import type { CaptureSettings, PendingCapture } from "./capture-logic";
 
 const NOW = 1_000_000_000_000;
@@ -12,7 +12,7 @@ const settings: CaptureSettings = {
 };
 
 function capture(id: string, overrides: Partial<PendingCapture> = {}): PendingCapture {
-  return { id, url: `https://example.com/${id}.zip`, host: "example.com", createdAt: NOW - 1000, ...overrides };
+  return { id, url: `https://example.com/${id}.zip`, host: "example.com", createdAt: NOW - 1000, requiresReplay: false, ...overrides };
 }
 
 describe("nextCaptureActions", () => {
@@ -59,13 +59,50 @@ describe("nextCaptureActions", () => {
     ).toBe(false);
   });
 
-  test("failed 按 fallbackOnReject 回退；accepted / unknown 直接移除", () => {
+  test("failed 按 fallbackOnReject 回退；accepted 直接移除", () => {
     const f = capture("f");
     expect(nextCaptureActions([f], { f: "failed" }, settings, {}, NOW).actions).toEqual([{ kind: "fallback", capture: f }]);
     expect(nextCaptureActions([f], { f: "failed" }, { ...settings, fallbackOnReject: false }, {}, NOW).actions).toEqual([]);
-    const done = nextCaptureActions([capture("a"), capture("u")], { a: "accepted", u: "unknown" }, settings, {}, NOW);
+    const done = nextCaptureActions([capture("a")], { a: "accepted" }, settings, {}, NOW);
     expect(done.actions).toEqual([]);
     expect(done.keep).toEqual([]);
+  });
+
+  test("delayed cancellation or failure of a POST never starts a browser GET", () => {
+    const cancelled = capture("cancelled", { requiresReplay: true });
+    const failed = capture("failed", { requiresReplay: true });
+    const { actions, keep } = nextCaptureActions([cancelled, failed], { cancelled: "rejected", failed: "failed" },
+      { ...settings, fallbackOnCancel: true }, {}, NOW);
+    expect(actions).toEqual([
+      { kind: "recordReject", host: cancelled.host },
+      { kind: "notifyCannotReplay", url: cancelled.url },
+      { kind: "notifyCannotReplay", url: failed.url },
+    ]);
+    expect(keep).toEqual([]);
+  });
+
+  test("a legacy receipt without the original method cannot safely fall back", () => {
+    const legacy = capture("legacy", { requiresReplay: undefined });
+    expect(nextCaptureActions([legacy], { legacy: "failed" }, settings, {}, NOW).actions)
+      .toEqual([{ kind: "notifyCannotReplay", url: legacy.url }]);
+  });
+
+  test.each(["uncertain", "unknown"] as const)("%s delivery warns once without replay or rejection statistics", (state) => {
+    const c = capture("receipt");
+    const outcome = nextCaptureActions([c], { receipt: state },
+      { ...settings, fallbackOnCancel: true, fallbackOnReject: true }, {}, NOW);
+    expect(outcome.actions).toEqual([{ kind: "notifyUncertain" }]);
+    expect(outcome.keep).toEqual([]);
+    expect(nextCaptureActions(outcome.keep, { receipt: state }, settings, {}, NOW).actions).toEqual([]);
+  });
+
+  test("manual captures warn about an unknown receipt but never fall back", () => {
+    const captures = ["failed", "rejected", "unknown"].map((id) => capture(id, { notifyOnly: true }));
+    const outcome = nextCaptureActions(captures,
+      { failed: "failed", rejected: "rejected", unknown: "unknown" },
+      { ...settings, fallbackOnCancel: true, fallbackOnReject: true }, {}, NOW);
+    expect(outcome.actions).toEqual([{ kind: "notifyUncertain" }]);
+    expect(outcome.keep).toEqual([]);
   });
 
   test("pending 与无状态保留；超时丢弃", () => {
@@ -94,4 +131,25 @@ describe("reconcilePending", () => {
     const { keep } = nextCaptureActions([a], { a: "accepted" }, settings, {}, NOW);
     expect(reconcilePending([a, b], new Set(["a"]), keep)).toEqual([b]);
   });
+});
+
+test("HTTP receipts only use credentials for the original server", () => {
+  const primary = { remoteUrl: "https://primary.example", remoteToken: "primary-key" };
+  const manual = { id: "nas", name: "NAS", remoteUrl: "https://nas.example", remoteToken: "nas-key" };
+  const receipt = { remoteUrl: manual.remoteUrl, manualServerId: manual.id };
+  expect(remoteCaptureConfig(receipt, primary, [manual])).toEqual({
+    remoteUrl: manual.remoteUrl, remoteToken: manual.remoteToken, rejectRedirects: true,
+  });
+  expect(remoteCaptureConfig(receipt, primary, [{ ...manual, remoteUrl: primary.remoteUrl }])).toBeUndefined();
+  expect(remoteCaptureConfig(receipt, { ...primary, remoteUrl: manual.remoteUrl }, [])).toBeUndefined();
+  expect(remoteCaptureConfig({ remoteUrl: primary.remoteUrl }, manual, [manual])).toBeUndefined();
+});
+
+test("one server's receipt cannot cause replay of another server's download", () => {
+  const local = capture("same");
+  const remote = capture("same", { url: "https://example.com/other.zip", remote: { remoteUrl: "https://nas.example" } });
+  const status = { same: "pending", [captureStatusKey(remote.id, remote.remote)]: "failed" } as const;
+  const result = nextCaptureActions([local, remote], status, settings, {}, NOW);
+  expect(result.actions).toEqual([{ kind: "fallback", capture: remote }]);
+  expect(result.keep).toEqual([local]);
 });

@@ -115,6 +115,7 @@ impl CloudApi {
                 Some(super::client::RequestBody::Json(body)),
                 self.request_epoch(),
                 None,
+                None,
             )
             .await
     }
@@ -864,19 +865,36 @@ impl CloudApi {
             .await
     }
 
-    /// 离线下载 `/api/v1/offline/*`（需登录）：路径与正文由 `crate::offline` 组装并校验；`epoch`
-    /// 由调用方取一次，后续写本机绑定时用同一纪元确认会话没被换。`timeout` 给上传种子这类大请求体
-    /// 单独的总超时；建任务不在 401 后重发。
-    pub(crate) async fn offline_request<P: Serialize, R: serde::de::DeserializeOwned>(
+    /// 离线下载 `/api/v1/offline/*` 的无正文请求；后续写本机绑定时用同一纪元确认会话没被换。
+    pub(crate) async fn offline_request<R: serde::de::DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
-        body: Option<&P>,
+        epoch: super::client::RequestEpoch,
+    ) -> Result<R, CloudError> {
+        self.client
+            .authenticated_epoch(method, path, None::<&()>, epoch)
+            .await
+    }
+
+    /// 建任务不在 401 后重发；上传种子可用单独的总超时。取消时用 `may_have_sent` 判断是否可能已送达。
+    pub(crate) async fn offline_create<P: Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &P,
         epoch: super::client::RequestEpoch,
         timeout: Option<std::time::Duration>,
+        may_have_sent: &mut bool,
     ) -> Result<R, CloudRequestFailure> {
         self.client
-            .authenticated_json_with_delivery(method, path, body, epoch, timeout)
+            .authenticated_json_with_delivery(
+                Method::POST,
+                path,
+                Some(body),
+                epoch,
+                timeout,
+                Some(may_have_sent),
+            )
             .await
     }
 }

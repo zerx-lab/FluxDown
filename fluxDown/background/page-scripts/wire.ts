@@ -45,6 +45,12 @@ export interface BridgeDownloadRequest {
   headers?: Record<string, string>;
 }
 
+export interface BridgeDownloadResult {
+  ok: boolean;
+  message?: string;
+  deliveryUncertain?: true;
+}
+
 export interface BridgeMediaItem {
   url: string;
   title?: string;

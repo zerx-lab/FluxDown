@@ -100,7 +100,7 @@ isolated 一侧必须把每个事件都当作**不可信输入**：页面（或�
 | API | 作用 |
 |---|---|
 | `fluxdown.info` | 当前脚本的 `{ identity, scriptId, version }`。 |
-| `fluxdown.download({ url, filename?, referrer?, headers? })` | 把下载交给 FluxDown。`url` 必须是 `http`/`https`。`headers` 只能包含 `referer`、`origin`、`user-agent`、`accept`、`accept-language`、`x-requested-with`。`referrer` 缺省为当前页面。返回 `{ ok, message? }`。 |
+| `fluxdown.download({ url, filename?, referrer?, headers? })` | 把下载交给 FluxDown。`url` 必须是 `http`/`https`。`headers` 只能包含 `referer`、`origin`、`user-agent`、`accept`、`accept-language`、`x-requested-with`。`referrer` 缺省为当前页面。返回 `{ ok, message?, deliveryUncertain? }`。 若 `deliveryUncertain` 为 `true`，任务可能已创建，即使 `ok` 为 `false` 也不要自动重试。 |
 | `fluxdown.addMedia([{ url, title?, mime? }])` | 把资源加入本标签页的嗅探媒体列表（与嗅探结果是同一个列表，并标注来源插件）。仅限 `http`/`https`，单次至多 100 条。返回被接受的条数。 |
 | `fluxdown.invoke(name, args?)` | 调用你的 `main` 用 `flux.rpc.handle(name, fn, { page: true })` 注册的处理函数。 |
 | `fluxdown.storage.get(key)` / `set(key, value)` / `remove(key)` | 扩展中按插件隔离的持久存储。值必须可 JSON 序列化。 |

@@ -5,8 +5,8 @@
  * 用法：
  *     bun scripts/gen_icon_packs.ts [lucide|material|catppuccin|thunder ...]   # 不带参数 = 全部
  *
- * 内置包与用户图标包同一份格式（`fluxdown.icon-pack` v1，解析见 `crates/icon_pack` 与
- * `website-v2/src/lib/icon-pack`），只是编译期嵌入：
+ * 内置包与用户图标包同一份格式（`fluxdown.icon-pack` v2，兼容 v1，解析见 `crates/icon_pack` 与
+ * `web/src/lib/icon-pack`），只是编译期嵌入：
  *
  *   lucide.json      简约线性：`crates/components/assets/icons` 的 Lucide 子集，单色 mask，跟随主题文字色
  *   material.json    Material Icon Theme（VS Code 安装量第一，MIT）：npm `material-icon-theme@MATERIAL_VERSION`
@@ -32,10 +32,10 @@ const CATPPUCCIN_TAG = "v1.26.0";
 const CATPPUCCIN_RAW = `https://raw.githubusercontent.com/catppuccin/vscode-icons/${CATPPUCCIN_TAG}`;
 
 const FORMAT = "fluxdown.icon-pack";
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 /** 文件大类（与 `kinds.json` / `FileKind` 一致）。 */
-const KINDS = ["application", "diskImage", "mobile", "video", "audio", "document", "image", "archive", "other"] as const;
+const KINDS = ["application", "diskImage", "mobile", "video", "audio", "document", "image", "archive", "directory", "other"] as const;
 type Kind = (typeof KINDS)[number];
 
 interface IconEntry {
@@ -112,6 +112,7 @@ const LUCIDE_KINDS: Record<Kind, string> = {
   document: "file-text",
   image: "file-image",
   archive: "file-archive",
+  directory: "folder",
   other: "file",
 };
 
@@ -141,7 +142,7 @@ async function lucidePack(): Promise<Pack> {
 // ─────────────────────────── Material Icon Theme ───────────────────────────
 
 const MATERIAL_ICONS = [
-  "file", "video", "audio", "image", "svg", "pdf", "word", "table", "powerpoint", "document", "markdown",
+  "file", "folder", "video", "audio", "image", "svg", "pdf", "word", "table", "powerpoint", "document", "markdown",
   "epub", "subtitles", "lyric", "font", "3d", "zip", "exe", "android", "disc", "jar", "hex", "console",
   "certificate", "key", "lock", "log", "database", "settings", "html", "css", "javascript", "typescript",
   "json", "xml", "yaml", "toml", "python", "java", "c", "cpp", "go", "rust", "php", "csharp", "ruby",
@@ -157,6 +158,7 @@ const MATERIAL_KINDS: Record<Kind, string> = {
   document: "document",
   image: "image",
   archive: "zip",
+  directory: "folder",
   other: "file",
 };
 
@@ -214,7 +216,7 @@ async function materialPack(work: string): Promise<Pack> {
 // ─────────────────────────── Catppuccin Icons ───────────────────────────
 
 const CATPPUCCIN_ICONS = [
-  "_file", "video", "audio", "image", "svg", "pdf", "ms-word", "ms-excel", "ms-powerpoint", "text", "markdown",
+  "_file", "_folder", "video", "audio", "image", "svg", "pdf", "ms-word", "ms-excel", "ms-powerpoint", "text", "markdown",
   "font", "3d", "zip", "exe", "android", "apple", "binary", "bash", "certificate", "key", "log", "database",
   "config", "csv", "html", "css", "javascript", "typescript", "json", "xml", "yaml", "toml", "python", "java",
   "c", "cpp", "go", "rust", "php", "csharp", "ruby", "kotlin", "swift", "lua", "powershell", "git",
@@ -229,6 +231,7 @@ const CATPPUCCIN_KINDS: Record<Kind, string> = {
   document: "text",
   image: "image",
   archive: "zip",
+  directory: "_folder",
   other: "_file",
 };
 
@@ -283,7 +286,8 @@ async function catppuccinPack(work: string): Promise<Pack> {
 
 // ─────────────────────────── 迅雷 ───────────────────────────
 
-const THUNDER_KINDS: Record<Kind, string> = {
+// Thunder has no directory asset; the pack chain supplies the folder icon.
+const THUNDER_KINDS: Partial<Record<Kind, string>> = {
   application: "exe",
   diskImage: "iso",
   mobile: "apk",

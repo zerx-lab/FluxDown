@@ -466,6 +466,24 @@ impl DaemonClient {
             .map_err(|error| error.data.unwrap_or_else(internal_error))
     }
 
+    /// 跟踪命令是否已经进入发送队列，调用取消后仍可判断是否允许回退。
+    pub(crate) async fn call_with_delivery<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Option<P>,
+        queued: Option<&mut bool>,
+    ) -> Result<R, RpcErrorData> {
+        self.call_classified_before_enqueue(method, params, async {
+            // No suspension between setting the marker and sending through the permit.
+            if let Some(queued) = queued {
+                *queued = true;
+            }
+            Some(())
+        })
+        .await
+        .map_err(|error| error.into_object().data.unwrap_or_else(internal_error))
+    }
+
     /// 同 [`Self::call`]，但失败时保留 daemon 返回的完整 JSON-RPC 错误对象（含 `message`）。
     pub async fn call_detailed<P: Serialize, R: DeserializeOwned>(
         &self,
@@ -1878,6 +1896,49 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
         };
         (client, receiver, super::SettleOnExit { settled, ready })
+    }
+
+    #[tokio::test]
+    async fn delivery_marker_survives_cancellation_only_after_enqueue() {
+        let (client, mut commands, settle) = pending_client();
+        client
+            .connected
+            .store(true, std::sync::atomic::Ordering::Release);
+        settle.settle();
+
+        let mut enqueued = false;
+        {
+            let call = std::pin::pin!(client.call_with_delivery::<(), serde_json::Value>(
+                method::DAEMON_TASK_CREATE,
+                None,
+                Some(&mut enqueued),
+            ));
+            assert!(futures_util::poll!(call).is_pending(), "waiting for reply");
+        }
+        assert!(
+            enqueued,
+            "cancellation must not permit fallback after enqueue"
+        );
+
+        let mut waiting = false;
+        {
+            let call = std::pin::pin!(client.call_with_delivery::<(), serde_json::Value>(
+                method::DAEMON_TASK_CREATE,
+                None,
+                Some(&mut waiting),
+            ));
+            assert!(
+                futures_util::poll!(call).is_pending(),
+                "waiting for queue space"
+            );
+        }
+        assert!(!waiting, "cancellation before enqueue must permit fallback");
+
+        commands.try_recv().expect("first call was enqueued");
+        assert!(matches!(
+            commands.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]

@@ -97,7 +97,10 @@ impl ApiHost for LinkOnlyHost {
     async fn list_queues(&self) -> Result<Vec<QueueDto>, ApiError> {
         Ok(Vec::new())
     }
-    async fn submit_external(&self, _req: DownloadRequest) -> Result<(), ApiError> {
+    async fn submit_external(
+        &self,
+        _requests: Vec<DownloadRequest>,
+    ) -> Result<serde_json::Value, ApiError> {
         Err(ApiError::Unavailable)
     }
 

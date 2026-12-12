@@ -6,9 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::routing::get;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use fluxdown_protocol::{
     AgentSnapshot, ApplicationErrorCode, DaemonEvent, DownloadRequest, ErrorReason,
@@ -38,6 +40,18 @@ enum Delivery {
     SplitKeys,
 }
 
+#[derive(Clone, Copy)]
+enum CreateReply {
+    Accepted,
+    Refused,
+    QuotaExceeded,
+    UnknownRefusal(StatusCode),
+    Unreadable,
+    MissingTaskId,
+    GatewayError,
+    Redirect,
+}
+
 struct Mock {
     calls: AtomicUsize,
     url_queries: std::sync::Mutex<Vec<HashMap<String, String>>>,
@@ -46,7 +60,7 @@ struct Mock {
     gone: AtomicBool,
     /// `POST tasks` 收到的正文。
     created: std::sync::Mutex<Vec<Value>>,
-    create_status: std::sync::Mutex<StatusCode>,
+    create_reply: std::sync::Mutex<CreateReply>,
     /// 任务视图是视频 + 音频分轨任务（0 号文件 = 视频、1 号文件 = 音频）。
     track_pair: AtomicBool,
 }
@@ -105,19 +119,50 @@ async fn list(State(mock): State<Arc<Mock>>) -> Json<Value> {
     Json(json!({ "items": [task_json(false, pair)], "nextCursor": null }))
 }
 
-async fn create_task(
-    State(mock): State<Arc<Mock>>,
-    Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
+async fn create_task(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Response {
     mock.calls.fetch_add(1, Ordering::SeqCst);
     mock.created.lock().unwrap().push(body);
-    let status = *mock.create_status.lock().unwrap();
-    if !status.is_success() {
-        return (status, Json(json!({ "code": "offline_quota_exceeded" })));
+    let reply = *mock.create_reply.lock().unwrap();
+    match reply {
+        CreateReply::Accepted | CreateReply::MissingTaskId => {}
+        CreateReply::QuotaExceeded => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "code": "offline_quota_exceeded" })),
+            )
+                .into_response();
+        }
+        CreateReply::Refused => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "code": "offline_source_invalid" })),
+            )
+                .into_response();
+        }
+        CreateReply::UnknownRefusal(status) => {
+            return (status, Json(json!({ "code": "gateway_error" }))).into_response();
+        }
+        CreateReply::Unreadable => {
+            return Body::from_stream(futures_util::stream::once(async {
+                Err::<String, _>(std::io::Error::other("lost create receipt"))
+            }))
+            .into_response();
+        }
+        CreateReply::GatewayError => return StatusCode::BAD_GATEWAY.into_response(),
+        CreateReply::Redirect => {
+            return (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(header::LOCATION, "/api/v1/offline/tasks/redirect-target")],
+            )
+                .into_response();
+        }
     }
     let mut task = task_json(false, false);
     task["created"] = json!(true);
-    (status, Json(task))
+    if matches!(reply, CreateReply::MissingTaskId) {
+        task["id"] = json!(" ");
+    }
+    Json(task).into_response()
 }
 
 async fn task(State(mock): State<Arc<Mock>>, Path(id): Path<String>) -> (StatusCode, Json<Value>) {
@@ -309,11 +354,12 @@ impl Fixture {
             gone: AtomicBool::new(false),
             track_pair: AtomicBool::new(false),
             created: std::sync::Mutex::new(Vec::new()),
-            create_status: std::sync::Mutex::new(StatusCode::OK),
+            create_reply: std::sync::Mutex::new(CreateReply::Accepted),
         });
         let router = Router::new()
             .route("/api/v1/offline/quota", get(quota))
             .route("/api/v1/offline/tasks", get(list).post(create_task))
+            .route("/api/v1/offline/tasks/redirect-target", post(create_task))
             .route(
                 "/api/v1/offline/tasks/{id}",
                 get(task).delete(|| async { StatusCode::NO_CONTENT }),
@@ -850,33 +896,69 @@ async fn captures_are_kept_when_signed_out_and_failed_when_unusable() {
 }
 
 #[tokio::test]
-async fn uncertain_offline_creation_does_not_release_the_original_download() {
-    use fluxdown_protocol::ErrorReason;
-
+async fn cloud_create_distinguishes_explicit_refusal_from_a_missing_receipt() {
     let fixture = Fixture::start(true).await;
-    let url = "https://example.com/a";
-    for (status, reason, outcome) in [
+    let url = "https://example.com/captured";
+    let uncertain = ErrorReason::DispatchDeliveryUncertain;
+    for (index, (reply, outcome, reason)) in [
         (
-            StatusCode::CONFLICT,
-            ErrorReason::OfflineQuotaExceeded,
+            CreateReply::Refused,
             CaptureOutcome::Failed,
+            ErrorReason::OfflineSourceInvalid,
         ),
         (
-            StatusCode::BAD_GATEWAY,
-            ErrorReason::DispatchDeliveryUncertain,
-            CaptureOutcome::Uncertain,
+            CreateReply::QuotaExceeded,
+            CaptureOutcome::Failed,
+            ErrorReason::OfflineQuotaExceeded,
         ),
-    ] {
-        *fixture.mock.create_status.lock().unwrap() = status;
-        let captures = FakeCaptures::with("tx", json!({ "url": url }));
+        (
+            CreateReply::UnknownRefusal(StatusCode::UNPROCESSABLE_ENTITY),
+            CaptureOutcome::Uncertain,
+            uncertain,
+        ),
+        (
+            CreateReply::UnknownRefusal(StatusCode::UNAUTHORIZED),
+            CaptureOutcome::Uncertain,
+            uncertain,
+        ),
+        (
+            CreateReply::Unreadable,
+            CaptureOutcome::Uncertain,
+            uncertain,
+        ),
+        (
+            CreateReply::MissingTaskId,
+            CaptureOutcome::Uncertain,
+            uncertain,
+        ),
+        (
+            CreateReply::GatewayError,
+            CaptureOutcome::Uncertain,
+            uncertain,
+        ),
+        (CreateReply::Redirect, CaptureOutcome::Uncertain, uncertain),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *fixture.mock.create_reply.lock().unwrap() = reply;
+        let id = format!("tx-{index}");
+        let captures = FakeCaptures::with(&id, json!({ "url": url }));
         let mut params = http_params(url);
-        params.capture_id = Some("tx".to_owned());
-        let error = fixture.service.create(params, &captures).await.unwrap_err();
+        params.capture_id = Some(id.clone());
+
+        let error = fixture
+            .service
+            .create(params.clone(), &captures)
+            .await
+            .unwrap_err();
         assert_eq!(error.reason, Some(reason));
         assert!(!error.retryable);
-        assert_eq!(captures.settled(), [("tx".to_owned(), outcome)]);
+        assert_eq!(captures.settled(), [(id, outcome)]);
+        let retry = fixture.service.create(params, &captures).await.unwrap_err();
+        assert_eq!(retry.code, ApplicationErrorCode::NotFound);
+        assert_eq!(fixture.mock.created.lock().unwrap().len(), index + 1);
     }
-    assert_eq!(fixture.mock.created.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

@@ -148,6 +148,7 @@
   "installAndRestart": "立即安装并重启",
   "newDownload": "新建下载",
   "newTask": "新建任务",
+  "downloadSortCompletedAt": "完成时间",
   "searchPlaceholder": "搜索任务或设置...",
   "searchTasksPlaceholder": "搜索任务...",
   "searchGroupTasks": "下载任务",
