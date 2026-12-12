@@ -517,7 +517,12 @@ fn dispatch(
             }
         };
     }
-    let id = frame.id?;
+    let Some(id) = frame.id else {
+        // A reply without an ID cannot settle any particular request. Closing
+        // drains all waiters according to whether their socket write started.
+        return (frame.result.is_some() || frame.error.is_some())
+            .then(|| CloseInfo::Lost("RPC response has no ID".to_owned()));
+    };
     let response = match (frame.result, frame.error) {
         (None, Some(Some(error))) => RpcResponse::failure(id.clone(), error),
         (Some(result), None) => RpcResponse::success(id.clone(), result),
@@ -571,6 +576,28 @@ mod tests {
                 retryable: true,
                 ..
             }) if reason.as_deref() != Some("dispatchDeliveryUncertain")
+        ));
+    }
+
+    #[tokio::test]
+    async fn missing_response_id_cannot_authorize_resending_a_written_dispatch() {
+        let (caller, mut receiver) = single_slot_send_queue();
+        let request = caller.call(AGENT_LINK_DISPATCH, None);
+        tokio::pin!(request);
+        assert!(poll!(&mut request).is_pending());
+        drop(receiver.try_recv().expect("queued dispatch").begin_write());
+        let (events, _rx) = mpsc::channel(1);
+        let frame = serde_json::from_str(r#"{"error":{"code":-32602,"message":"bad params"}}"#)
+            .expect("response without id");
+        assert!(matches!(
+            super::dispatch(frame, &caller.pending, &events),
+            Some(super::CloseInfo::Lost(_))
+        ));
+        caller.pending.fail_all();
+        assert!(matches!(
+            request.await,
+            Err(FluxError::Rpc { reason: Some(reason), retryable: false, .. })
+                if reason == "dispatchDeliveryUncertain"
         ));
     }
 
