@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test, type Mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test, vi, type Mock } from "bun:test";
 import { createStorageArea } from "@/utils/storage-mock.test-util";
 import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 import type { Browser } from "wxt/browser";
@@ -12,9 +12,13 @@ const remoteToken = "connection-for-routing-test";
 const nativeDownloadUrls: string[] = [];
 let nativeDownloadReply: Record<string, unknown> | undefined;
 let heldNativeDownload: { url: string; reply?: () => void } | undefined;
-const cancel = mock(async (_id: number) => {});
 const availableDownloads = new Map<number, Browser.downloads.DownloadItem>();
 const erasedDownloads = new Set<number>();
+async function interruptDownload(id: number) {
+  const item = availableDownloads.get(id);
+  availableDownloads.set(id, { ...item, id, state: "interrupted" } as Browser.downloads.DownloadItem);
+}
+const cancel = mock(interruptDownload);
 async function searchAvailableDownloads({ id }: Browser.downloads.DownloadQuery) {
   if (id !== undefined && erasedDownloads.has(id)) return [];
   const item = id === undefined ? undefined : availableDownloads.get(id);
@@ -111,7 +115,10 @@ const nativeMessaging = await import("@/utils/native-messaging");
 const { extractAuthFromCache, installRequestCache, requestHeaderCache, requestRecordCache, sawNetworkRequest } = await import("./request-cache");
 const { isBodylessGet } = await import("./request-record");
 const { isAppKnownDown, markAppDown, markAppUp } = await import("./breaker");
-const { getCachedSettings } = await import("./settings-cache");
+const { getCachedSettings, getCachedProfiles } = await import("./settings-cache");
+const { DEFAULT_SITE_PROFILE } = await import("@/utils/site-profiles");
+const tabState = await import("./tab-state");
+const { linkCapture } = await import("./link-capture");
 let restoreSettings: () => void;
 
 // 去重状态是模块级的（3s 窗口），每个用例用独立 URL 隔离。
@@ -160,10 +167,11 @@ function listenForRequests() {
       mime = "application/zip",
       timeStamp = responseTime,
       statusCode = 200,
+      headers: Browser.webRequest.HttpHeader[] = [],
     ) {
       addHeadersReceived.mock.calls[0][0]({
         ...request, timeStamp, statusCode, statusLine: `HTTP/1.1 ${statusCode}`,
-        responseHeaders: [{ name: "Content-Type", value: mime }],
+        responseHeaders: [{ name: "Content-Type", value: mime }, ...headers],
       });
     },
   };
@@ -186,6 +194,10 @@ async function listenForDownloadEvents() {
 
 async function listenForFilenames() {
   return (await listenForDownloadEvents()).onFilename;
+}
+
+async function flushBrowserEvents() {
+  for (let i = 0; i < 24; i++) await Promise.resolve();
 }
 
 const downloadItem = (id: number, downloadUrl = url, finalUrl?: string, startedAt = responseTime + 1) => ({
@@ -221,6 +233,8 @@ beforeEach(async () => {
   browserDownload.mockClear();
   search.mockClear();
   availableDownloads.clear();
+  erasedDownloads.clear();
+  cancel.mockImplementation(interruptDownload);
   sendDownloadRequest = spyOn(dispatch, "sendDownloadRequest").mockImplementation(async (request) => {
     dispatched.push(request);
     return response;
@@ -235,6 +249,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   sendDownloadRequest.mockRestore();
   checkFluxDownAvailableWithRetry.mockRestore();
   restoreWarmup();
@@ -388,6 +403,13 @@ test.each([[140, "en-US,en;q=0.5"], [147, "en-US,en;q=0.9"]] as const)(
       for (const [index, override] of required.entries()) {
         expect(canTakeOverDownload(capturedGet(`required-${index}`, { ...headers, ...override }))).toBe(false);
       }
+      const { onSendHeaders } = listenForRequests();
+      const nav = { url, requestId: "android", method: "GET", type: "main_frame", tabId: 1, frameId: 0,
+        parentFrameId: -1, timeStamp: responseTime - 1 } as const;
+      for (const requestHeaders of [undefined, [{ name: "Cookie" }], [{ name: "X-File-Token", binaryValue: [0xff] }]]) {
+        onSendHeaders({ ...nav, requestHeaders });
+        expect(canTakeOverDownload(requestRecordCache.getForRequest(url, nav.requestId))).toBe(false);
+      }
 
       response = { success: false, channel: "local", deliveryNotSent: true };
       await sendToFluxDown({ url, origin: "intercept", capturedRequest: publicGet });
@@ -455,7 +477,10 @@ test("Chromium binds GET headers before cancellation and restores only that tran
     respond(request);
   };
   observe("first");
-  cancel.mockImplementationOnce(async () => observe("second"));
+  cancel.mockImplementationOnce(async (id) => {
+    observe("second");
+    await interruptDownload(id);
+  });
   response = { success: false, channel: "local", deliveryNotSent: true };
 
   onFilename(downloadItem(129308), () => {});
@@ -512,6 +537,99 @@ test.each(["filename", "created"] as const)("%s listener leaves a GET with real 
   expect(dispatched).toEqual([]);
 });
 
+test.each([
+  ["filename", undefined],
+  ["created", [{ name: "X-File-Token", binaryValue: [0xff] }]],
+  ["menu", undefined],
+  ["menu", [{ name: "Cookie" }]],
+  ["menu", [{ name: "X-File-Token", binaryValue: [0xff] }]],
+] as const)("%s keeps the browser download when sent headers are incomplete (%p)", async (event, headers) => {
+  const { onFilename, onCreated } = await listenForDownloadEvents();
+  vi.useFakeTimers();
+  const { onSendHeaders, respond } = listenForRequests();
+  const nav = { url, requestId: "opaque", method: "GET", type: "main_frame", tabId: 1, frameId: 0,
+    parentFrameId: -1, timeStamp: responseTime - 1 } as const;
+  // A repeat event with missing headers cannot inherit the previous snapshot.
+  onSendHeaders({ ...nav, requestHeaders: [] });
+  onSendHeaders({ ...nav, requestHeaders: headers?.map((header) =>
+    "binaryValue" in header ? { ...header, binaryValue: [...header.binaryValue] } : header) });
+  respond(nav);
+  const item = downloadItem(event === "menu" ? 1 : 160000 + seq);
+  availableDownloads.set(item.id, item);
+  const outcome = event === "menu" ? linkCapture.capture({ url, referrer: "" }) : undefined;
+  const suggest = mock(() => {});
+  if (event === "created") onCreated(item);
+  else onFilename(item, suggest);
+  vi.advanceTimersByTime(150);
+  await flushBrowserEvents();
+
+  if (outcome) expect(await outcome).toBe(true);
+  if (event !== "created") expect(suggest).toHaveBeenCalledTimes(1);
+  expect(cancel).not.toHaveBeenCalled();
+  expect(dispatched).toEqual([]);
+  expect(erasedDownloads.has(item.id)).toBe(false);
+});
+
+test.each(["filename", "created"] as const)(
+  "%s uses the matched response filename and source tab for independent same-URL responses",
+  async (event) => {
+    const { onFilename, onCreated } = await listenForDownloadEvents();
+    vi.useFakeTimers();
+    const { onSendHeaders, respond } = listenForRequests();
+    const profiles = await getCachedProfiles();
+    const source = `first-${seq}.example.net`;
+    const other = `second-${seq}.example.net`;
+    const getPage = spyOn(tabState, "getTabPageUrl").mockImplementation((tabId) =>
+      `https://${tabId === 101 ? source : other}/page`);
+    profiles[source] = { ...DEFAULT_SITE_PROFILE, saveDir: "/matched", updatedAt: 1 };
+    profiles[other] = { ...DEFAULT_SITE_PROFILE, intercept: "never", saveDir: "/unrelated", updatedAt: 1 };
+    const nav = { url, method: "GET", type: "main_frame", frameId: 0, parentFrameId: -1 } as const;
+    try {
+      for (const [tabId, requestId, delay] of [[101, "matched", 0], [102, "unrelated", 500]] as const) {
+        const request = { ...nav, tabId, requestId, timeStamp: responseTime + delay - 1 };
+        onSendHeaders({ ...request, requestHeaders: [] });
+        respond(request, "application/zip", responseTime + delay, 200, [
+          { name: "Content-Disposition", value: `attachment; filename="${requestId}.zip"` },
+        ]);
+      }
+      const item = downloadItem(161000 + seq);
+      availableDownloads.set(item.id, item);
+      if (event === "created") onCreated(item);
+      else onFilename(item, () => {});
+      vi.advanceTimersByTime(150);
+      await flushBrowserEvents();
+
+      expect(dispatched).toEqual([expect.objectContaining({ url, filename: "matched.zip", saveDir: "/matched" })]);
+    } finally {
+      getPage.mockRestore();
+      delete profiles[source];
+      delete profiles[other];
+    }
+  },
+);
+
+test("a fallback cancellation that leaves the item active releases the filename without sending or erasing", async () => {
+  const { onFilename, onCreated } = await listenForDownloadEvents();
+  vi.useFakeTimers();
+  observeGet("active", {});
+  const item = downloadItem(162000 + seq);
+  availableDownloads.set(item.id, item);
+  cancel.mockResolvedValueOnce(undefined);
+  onCreated(item);
+  vi.advanceTimersByTime(150);
+  await flushBrowserEvents();
+  expect(cancel.mock.calls).toEqual([[item.id]]);
+
+  const suggest = mock(() => {});
+  onFilename(item, suggest);
+  vi.advanceTimersByTime(1_000);
+  await flushBrowserEvents();
+  expect(suggest).toHaveBeenCalledTimes(1);
+  expect(cancel.mock.calls).toEqual([[item.id]]);
+  expect(dispatched).toEqual([]);
+  expect(erasedDownloads.has(item.id)).toBe(false);
+});
+
 test.each(["filename", "created"] as const)(
   "a second %s item for the same response is canceled, but an independent GET is sent separately",
   async (event) => {
@@ -520,7 +638,7 @@ test.each(["filename", "created"] as const)(
     const first = downloadItem(137000 + seq);
     const duplicate = downloadItem(138000 + seq);
     let releaseDuplicate!: () => void;
-    cancel.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
+    cancel.mockImplementationOnce(interruptDownload).mockImplementationOnce(async () => {
       await new Promise<void>((resolve) => { releaseDuplicate = resolve; });
       availableDownloads.set(duplicate.id, { ...duplicate, state: "interrupted" });
     });
@@ -566,6 +684,7 @@ test("cold filename decisions cancel sibling copies without blocking an independ
   cancel.mockImplementation(async (id) => {
     if (id !== independent.id) await filenamesResolved.promise;
     if (id === sibling.id) await finishSiblingCancel.promise;
+    await interruptDownload(id);
   });
 
   try {
@@ -588,7 +707,7 @@ test("cold filename decisions cancel sibling copies without blocking an independ
     loaded.resolve(settings);
     filenamesResolved.resolve();
     finishSiblingCancel.resolve();
-    cancel.mockImplementation(async () => {});
+    cancel.mockImplementation(interruptDownload);
     load.mockRestore();
     peek.mockRestore();
   }
@@ -608,10 +727,11 @@ test("a duplicate that finishes before cancellation prevents automatic admission
   expect(browserDownload).not.toHaveBeenCalled();
 });
 
-test.each(["interrupted", "complete"] as const)(
+test.each(["interrupted", "complete", "in_progress"] as const)(
   "onCreated enrolls an already-observed sibling before admission, including when it is now %s",
   async (state) => {
     const { onCreated } = await listenForDownloadEvents();
+    vi.useFakeTimers();
     observeGet("same-response", { Authorization: "Bearer original" });
     const first = downloadItem(142000 + seq);
     const sibling = downloadItem(143000 + seq);
@@ -635,15 +755,19 @@ test.each(["interrupted", "complete"] as const)(
     try {
       onCreated(first);
       onCreated(sibling);
+      vi.advanceTimersByTime(150);
       await firstCanceled.promise;
-      await Bun.sleep(0);
+      await flushBrowserEvents();
 
       expect(cancel.mock.calls).toEqual([[first.id], [sibling.id]]);
       expect(dispatched).toEqual([]);
       releaseSibling.resolve();
-      await Bun.sleep(0);
+      await flushBrowserEvents();
+      vi.advanceTimersByTime(1_000);
+      await flushBrowserEvents();
 
-      expect(dispatched.map((request) => request.url)).toEqual(state === "complete" ? [] : [url]);
+      expect(dispatched.map((request) => request.url)).toEqual(state === "interrupted" ? [url] : []);
+      expect(erasedDownloads.has(sibling.id)).toBe(state === "interrupted");
       expect(browserDownload).not.toHaveBeenCalled();
     } finally {
       releaseSibling.resolve();
@@ -776,26 +900,19 @@ test("completion does not discard a GET whose browser download contains HTML wit
 });
 
 test("a default-channel menu link is handed off even when a header rule supplies Referer", async () => {
-  const { setInterceptListenersActive } = await import("./intercept");
-  const { linkCapture } = await import("./link-capture");
+  const onFilename = await listenForFilenames();
   const { getEngine } = await import("./rules-store");
   const referrer = "https://oa.example.com/source";
   const headers = spyOn(getEngine(), "requestHeaders").mockImplementation(() => ({ Referer: referrer }));
-  addFilenameListener.mockClear();
-  cancel.mockClear();
-  setInterceptListenersActive(true);
-  const [[onFilename]] = addFilenameListener.mock.calls;
-  setInterceptListenersActive(false);
   try {
     const claimed = linkCapture.capture({ url, referrer });
-    const { onBeforeRequest, onSendHeaders } = listenForRequests();
+    const { onBeforeRequest, onSendHeaders, respond } = listenForRequests();
     const probe = { url, requestId: "menu-probe", method: "GET", type: "main_frame", tabId: 1,
       frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
     onBeforeRequest(probe);
     onSendHeaders({ ...probe, requestHeaders: [] });
-    onFilename({
-      id: 1, url, filename: "archive.zip", mime: "application/zip", fileSize: 10_000_000,
-    } as Browser.downloads.DownloadItem, () => {});
+    respond(probe);
+    onFilename(downloadItem(1), () => {});
     expect(await claimed).toBe(true);
     await Bun.sleep(0);
 

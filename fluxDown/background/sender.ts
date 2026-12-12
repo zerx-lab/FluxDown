@@ -206,7 +206,7 @@ export function canTakeOverDownload(request: RequestRecord | null | undefined): 
   const sent = request.sentHeaders;
   // An open-tab recovery can only start a URL-only GET. With downloads.download
   // we can also replay settable headers, including Range and If-Range.
-  if (!sent || sent.navigationPreload || sent.cookiesHidden || sent.cookies) return false;
+  if (!sent || sent.navigationPreload || sent.cookiesHidden || sent.incomplete || sent.cookies) return false;
   const canDownload = hasDownloadsApi();
   return !Object.entries(sent.headers).some(([name, value]) => {
     const lower = name.toLowerCase();

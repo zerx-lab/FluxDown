@@ -6,6 +6,9 @@
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { logWarn } from "@/utils/error-log";
+import { readDispositionHeader } from "@/utils/filename";
+import type { DispositionHeader } from "@/utils/filename";
+import { getTabPageUrl } from "./tab-state";
 import { RequestRecordCache } from "./request-record";
 import type { CapturedRequestHeaders, RequestRecord } from "./request-record";
 
@@ -20,6 +23,10 @@ function onBeforeRequestHandler(
 ): Browser.webRequest.BlockingResponse | undefined {
   if (details.method !== "OPTIONS") {
     const body = details.requestBody;
+    // The browser can deliver this event before cached tab state is restored.
+    const sourcePageUrl = getTabPageUrl(details.tabId) ||
+      ("originUrl" in details && typeof details.originUrl === "string" ? details.originUrl : undefined) ||
+      ("initiator" in details && typeof details.initiator === "string" && details.initiator !== "null" ? details.initiator : undefined);
     requestRecordCache.record(
       details.requestId,
       details.url,
@@ -27,6 +34,7 @@ function onBeforeRequestHandler(
       body?.formData || body?.raw || body?.error ? true : undefined,
       Date.now(),
       details.timeStamp,
+      sourcePageUrl || undefined,
     );
   }
   return undefined;
@@ -45,9 +53,36 @@ function onBeforeRedirectHandler(details: Browser.webRequest.OnBeforeRedirectDet
 
 function onDownloadResponse(details: Browser.webRequest.OnHeadersReceivedDetails): undefined {
   if (details.statusCode < 200 || details.statusCode >= 300) return;
-  const mime = details.responseHeaders?.find((header) => header.name.toLowerCase() === "content-type")
-    ?.value?.split(";", 1)[0].trim().toLowerCase();
-  requestRecordCache.recordResponse(details.requestId, details.url, details.method, details.timeStamp, mime, Date.now());
+  let mime: string | undefined;
+  let contentLength: number | undefined;
+  let contentRange: string | undefined;
+  let disposition: DispositionHeader | undefined;
+  for (const header of details.responseHeaders ?? []) {
+    switch (header.name.toLowerCase()) {
+      case "content-type":
+        mime = header.value?.split(";", 1)[0].trim().toLowerCase();
+        break;
+      case "content-length":
+        contentLength = Number.parseInt(header.value ?? "", 10) || undefined;
+        break;
+      case "content-range":
+        contentRange = header.value;
+        break;
+      case "content-disposition":
+        disposition = readDispositionHeader({
+          value: header.value,
+          binaryValue: header.binaryValue ? new Uint8Array(header.binaryValue) : undefined,
+        }, import.meta.env.FIREFOX) ?? undefined;
+        break;
+    }
+  }
+  if (contentRange) {
+    const total = /\/\s*(\d+)\s*$/.exec(contentRange);
+    contentLength = total ? Number.parseInt(total[1], 10) : undefined;
+  }
+  requestRecordCache.recordResponse(details.requestId, details.url, details.method, details.timeStamp, mime, Date.now(), {
+    tabId: details.tabId, contentLength, disposition,
+  });
   return undefined;
 }
 
@@ -92,28 +127,40 @@ function onSendHeadersHandler(
   details: Browser.webRequest.OnSendHeadersDetails,
   cookiesHidden = false,
 ) {
-  if (!details.requestHeaders) return;
+  const downloadRequest = details.method !== "OPTIONS" && downloadRequestTypes.has(details.type);
+  if (!details.requestHeaders) {
+    if (downloadRequest) {
+      const previous = requestRecordCache.getForRequest(details.url, details.requestId);
+      if (previous) forgetRequestHeaders(previous);
+      requestRecordCache.recordHeaders(details.requestId, details.url, details.method, undefined, details.timeStamp);
+    }
+    return;
+  }
   const headers: Record<string, string> = {};
   let cookies = "";
   let referrer: string | undefined;
   let navigationPreload = false;
+  let incomplete = false;
   for (const h of details.requestHeaders) {
-    if (h.name.toLowerCase() === "cookie" && h.value === undefined) cookiesHidden = true;
+    const name = h.name.toLowerCase();
+    if (name === "service-worker-navigation-preload") navigationPreload = true;
+    if (h.binaryValue !== undefined || h.value === undefined) {
+      // The app's header map cannot reproduce opaque bytes or hidden values.
+      incomplete = true;
+      if (name === "cookie") cookiesHidden = true;
+    }
     if (h.name && h.value !== undefined) {
       headers[h.name] = h.value;
-      const name = h.name.toLowerCase();
       if (name === "cookie") {
         cookies ||= h.value;
-      } else if (name === "service-worker-navigation-preload") {
-        navigationPreload = true;
       } else if (name === "referer") {
         referrer = h.value;
       }
     }
   }
-  const entry = { cookies, headers, ts: Date.now(), navigationPreload, cookiesHidden, referrer };
+  const entry = { cookies, headers, ts: Date.now(), navigationPreload, cookiesHidden, incomplete, referrer };
   requestHeaderCache.set(details.url, entry);
-  if (details.method !== "OPTIONS" && downloadRequestTypes.has(details.type)) {
+  if (downloadRequest) {
     requestRecordCache.recordHeaders(details.requestId, details.url, details.method, entry, details.timeStamp);
   }
 }

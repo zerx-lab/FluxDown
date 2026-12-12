@@ -14,7 +14,14 @@ export interface CapturedRequestHeaders {
   ts: number;
   navigationPreload: boolean;
   cookiesHidden?: boolean;
+  incomplete?: boolean;
   referrer?: string;
+}
+
+export interface DownloadResponseMetadata {
+  tabId: number;
+  contentLength?: number;
+  disposition?: { text: string; byteCarrier: boolean };
 }
 
 export interface RequestRecord {
@@ -26,7 +33,8 @@ export interface RequestRecord {
   bodyObserved?: true;
   sentHeaders?: CapturedRequestHeaders;
   pendingRedirect?: true;
-  response?: { time: number; mime?: string };
+  response?: { time: number; mime?: string; metadata?: DownloadResponseMetadata };
+  sourcePageUrl?: string;
   requestTime: number;
   ts: number;
 }
@@ -89,6 +97,7 @@ export class RequestRecordCache {
     hasBody: true | undefined,
     now: number,
     requestTime = now,
+    sourcePageUrl?: string,
   ): void {
     const previous = this.getForRequest(url, requestId);
     if (previous?.pendingRedirect && previous.method === method) {
@@ -97,7 +106,7 @@ export class RequestRecordCache {
     }
     this.set({
       requestId, url, originalUrl: previous?.originalUrl ?? url, method, hasBody, bodyObserved: true,
-      requestTime: previous?.requestTime ?? requestTime, ts: now,
+      requestTime: previous?.requestTime ?? requestTime, sourcePageUrl: previous ? previous.sourcePageUrl : sourcePageUrl, ts: now,
     });
   }
 
@@ -105,21 +114,29 @@ export class RequestRecordCache {
     requestId: string,
     url: string,
     method: string,
-    sentHeaders: CapturedRequestHeaders,
-    requestTime = sentHeaders.ts,
+    sentHeaders: CapturedRequestHeaders | undefined,
+    requestTime = sentHeaders?.ts ?? Date.now(),
   ): void {
     const previous = this.getForRequest(url, requestId);
     const hasBody = previous?.method === method ? previous.hasBody : undefined;
     this.set({
       requestId, url, originalUrl: previous?.originalUrl ?? url, method, hasBody, bodyObserved: previous?.method === method ? previous.bodyObserved : undefined, sentHeaders,
-      requestTime: previous?.requestTime ?? requestTime, ts: sentHeaders.ts,
+      requestTime: previous?.requestTime ?? requestTime, sourcePageUrl: previous?.sourcePageUrl, ts: sentHeaders?.ts ?? Date.now(),
     });
   }
 
-  recordResponse(requestId: string, url: string, method: string, time: number, mime: string | undefined, now: number): void {
+  recordResponse(
+    requestId: string,
+    url: string,
+    method: string,
+    time: number,
+    mime: string | undefined,
+    now: number,
+    metadata?: DownloadResponseMetadata,
+  ): void {
     const record = this.getForRequest(url, requestId);
     if (!record || record.method !== method || record.pendingRedirect || record.response) return;
-    record.response = { time, mime };
+    record.response = { time, mime, metadata };
     record.ts = now;
   }
 
@@ -138,7 +155,7 @@ export class RequestRecordCache {
       ? previous.hasBody : undefined;
     this.set({
       requestId, url: toUrl, originalUrl: previous.originalUrl, method, hasBody,
-      pendingRedirect: true, requestTime: previous.requestTime, ts: now,
+      pendingRedirect: true, requestTime: previous.requestTime, sourcePageUrl: previous.sourcePageUrl, ts: now,
     });
   }
 
