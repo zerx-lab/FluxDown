@@ -5203,6 +5203,18 @@ impl Db {
         Ok(())
     }
 
+    // 启动时同一快照读取名称和来源，避免在两次查询之间把用户改名当成占位名。
+    pub(crate) async fn load_task_name(&self, id: &str) -> Result<(String, bool), DbError> {
+        let row = sqlx::query("SELECT file_name, name_inferred FROM tasks WHERE id = $1")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok((
+            row.try_get("file_name")?,
+            row.try_get::<i32, _>("name_inferred")? != 0,
+        ))
+    }
+
     /// 读取 `(name_inferred, resp_name, resp_mime)`；任务不存在时为「显式、无证据」，
     /// 完成期据此不做任何改名。
     pub async fn get_task_naming_state(&self, id: &str) -> Result<(bool, String, String), DbError> {

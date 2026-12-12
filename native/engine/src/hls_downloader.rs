@@ -68,7 +68,10 @@ use crate::output;
 use crate::selection::SelectionOutcome;
 use crate::transfer_activity::{TaskRuntime, TransferTracker};
 
+mod root;
 mod size_estimate;
+
+pub(crate) use root::RootRequest;
 
 use size_estimate::{TaskProgress, TrackProgress, VariantBitrate};
 
@@ -222,17 +225,34 @@ pub(crate) const SEGMENT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// 段 body 逐 chunk 空闲上限:比 HTTP 路径的 5/10s 宽松,HLS 常见限速 CDN。
 pub(crate) const SEGMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 拉取小响应体,并与取消、超时竞速;返回(重定向后的最终 URL, 响应体)。
-/// 不在共享 client 上设全局 timeout,否则会误伤普通 HTTP 长下载。
-pub(crate) async fn fetch_small(
+struct SmallResponse {
+    final_url: String,
+    headers: reqwest::header::HeaderMap,
+    body: bytes::Bytes,
+}
+
+impl SmallResponse {
+    fn playlist(&self) -> Result<FetchedPlaylist, DownloadError> {
+        // 相对 URI 必须以重定向后的实际清单 URL 为基准。
+        Ok(FetchedPlaylist {
+            content: parse_m3u8_bytes(&self.final_url, &self.body)?,
+            raw: self.body.clone(),
+        })
+    }
+}
+
+// 仅对播放列表和密钥设超时，不影响共享 client 上的长下载。
+async fn fetch_small(
     req: crate::http_request::HttpRequest<'_>,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<(String, bytes::Bytes), DownloadError> {
+) -> Result<SmallResponse, DownloadError> {
     let work = async {
-        let resp = req.send().await?.error_for_status()?;
-        let final_url = resp.url().to_string();
-        let body = resp.bytes().await?;
-        Ok::<_, DownloadError>((final_url, body))
+        let mut resp = req.send().await?.error_for_status()?;
+        Ok::<_, DownloadError>(SmallResponse {
+            final_url: resp.url().to_string(),
+            headers: std::mem::take(resp.headers_mut()),
+            body: resp.bytes().await?,
+        })
     };
     tokio::select! {
         _ = cancel.cancelled() => Err(DownloadError::Cancelled),
@@ -344,7 +364,7 @@ impl HlsRequestCtx<'_> {
         client: &Client,
         url: &str,
         cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<(String, bytes::Bytes), RequestFailure> {
+    ) -> Result<SmallResponse, RequestFailure> {
         let used = self.spec.current();
         let first = fetch_small(self.get(client, url, &used), cancel).await;
         match refreshed_identity(self.spec, &used, &first).await? {
@@ -577,18 +597,7 @@ async fn parse_m3u8(
     ctx: &HlsRequestCtx<'_>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<FetchedPlaylist, RequestFailure> {
-    // 相对 URI 必须以"最终检索到的资源 URL"为 base 解析(RFC 3986 §5.1)。
-    // reqwest 默认跟随重定向(见 downloader.rs),播放列表被负载均衡/短链
-    // 重定向时,请求 url 与实际返回内容的 URL 不同;若仍用请求前的 url 作
-    // base,会把相对段/密钥 URI 拼到错误的主机/路径。无重定向时
-    // base_url == url,行为不变。与同仓 downloader.rs 既定做法对齐。
-    let (base_url, bytes) = ctx.fetch_small(client, url, cancel).await?;
-
-    let content = parse_m3u8_bytes(&base_url, &bytes)?;
-    Ok(FetchedPlaylist {
-        content,
-        raw: bytes,
-    })
+    Ok(ctx.fetch_small(client, url, cancel).await?.playlist()?)
 }
 
 /// 拉取到的播放列表:解析结果 + 原文(供插件 `manifestText` / 分片附加信息)。
@@ -948,7 +957,7 @@ async fn fetch_key_once(
     ctx: &HlsRequestCtx<'_>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<u8>, RequestFailure> {
-    let (_, body) = ctx.fetch_small(client, key_uri, cancel).await?;
+    let body = ctx.fetch_small(client, key_uri, cancel).await?.body;
     if body.len() != 16 {
         return Err(DownloadError::Other(format!(
             "AES-128 key must be 16 bytes, got {} bytes from {}",
@@ -1231,37 +1240,16 @@ pub async fn run_hls_download(
     params: DownloadParams,
     discard: &CancellationToken,
 ) -> Option<DownloadParams> {
-    run_hls_download_with_identity(params, discard, None).await
+    run_hls_download_with_root(params, discard, RootRequest::Fetch(None)).await
 }
 
-pub(crate) async fn run_hls_download_with_identity(
+pub(crate) async fn run_hls_download_with_root(
     mut params: DownloadParams,
     discard: &CancellationToken,
-    active_identity: Option<&Arc<ActiveRequestIdentity>>,
+    root: RootRequest<'_>,
 ) -> Option<DownloadParams> {
     let task_id_log = params.task_id.clone();
-    let result = match run_hls_download_inner(&params, discard, active_identity).await {
-        Err(error) if root_playlist_forbidden(&error, &params.url) => {
-            // 只拒绝 HTTP/1.1 的 WAF(Cloudflare 等):换协商 HTTP/2 的同出口 client 重跑。
-            // 根播放列表就被拒说明尚未建临时文件、未写任何字节,重跑等同首次运行。
-            log_info!(
-                "[hls-download] task {} root playlist 403 over HTTP/1.1, retrying with HTTP/2",
-                task_id_log
-            );
-            match use_http2_transport(&mut params).await {
-                Ok(()) => run_hls_download_inner(&params, discard, active_identity).await,
-                Err(build_error) => {
-                    crate::logger::report_error(
-                        "hls-download",
-                        "build HTTP/2 client",
-                        &build_error,
-                    );
-                    Err(error)
-                }
-            }
-        }
-        outcome => outcome,
-    };
+    let result = run_hls_download_inner(&mut params, discard, root).await;
     let result = match result {
         // 完成前先跑插件后处理(未声明 finalize 阶段时零调用)与分类目录复核;成功后才写
         // 状态 3。转封装已在 inner 内完成,复核看到的是最终的 `.mp4` / `.ts`。
@@ -1530,9 +1518,9 @@ fn should_write_init(last_written: Option<&MapKey>, current: Option<&MapKey>) ->
 }
 
 async fn run_hls_download_inner(
-    p: &DownloadParams,
+    p: &mut DownloadParams,
     discard: &CancellationToken,
-    active_identity: Option<&Arc<ActiveRequestIdentity>>,
+    root: RootRequest<'_>,
 ) -> Result<i64, DownloadError> {
     tracing::info!(task_id = %p.task_id, resume = p.is_resume, "HLS task starting");
 
@@ -1560,14 +1548,14 @@ async fn run_hls_download_inner(
     let ffmpeg = ffmpeg_usable(candidate)
         .await
         .then(|| candidate.to_path_buf());
-    run_hls_download_with_ffmpeg(p, ffmpeg, discard, active_identity).await
+    run_hls_download_with_ffmpeg(p, ffmpeg, discard, root).await
 }
 
 async fn run_hls_download_with_ffmpeg(
-    p: &DownloadParams,
+    p: &mut DownloadParams,
     ffmpeg: Option<PathBuf>,
     discard: &CancellationToken,
-    active_identity: Option<&Arc<ActiveRequestIdentity>>,
+    root: RootRequest<'_>,
 ) -> Result<i64, DownloadError> {
     // 续传检查点先于解析读取:(1) 据此沿用上次所选变体、不再重复弹窗并保证
     // 续传前后是同一画质;(2) 已有检查点说明此 URL 早已确认是 HLS,之后解析
@@ -1588,26 +1576,11 @@ async fn run_hls_download_with_ffmpeg(
     // 无后缀的捕获任务由播放器明确识别为 HLS。签名过期后若拿到错误页，
     // 不能再当普通文件重放一次并把错误内容发布为成功。
     let confirmed_hls = saved_checkpoint.is_some() || !is_hls_url(&p.url);
-    let task_ctx = crate::intercept::ctx::task_ctx(p, ProtocolKind::Hls);
-    let notes = ActivityNotes::of(p);
-    // 本次运行所有请求(播放列表 / 分片 / 密钥 / init 段 / 独立音轨)共享同一个请求身份,
-    // 被拒(401 / 403 / 410)时可由插件 `refresh` 阶段换发,后续请求立即生效。
-    // 未声明 refresh 时没有刷新器,请求序列与无插件时完全一致。
-    let spec = Arc::new(
-        DownloadSpec::new(p.spec.clone())
-            .with_refresher(Refresher::for_params(p, ProtocolKind::Hls))
-            .with_active_identity(active_identity),
-    );
-    let root_ctx = HlsRequestCtx {
-        spec: &spec,
-        header_origin_url: &p.url,
-    };
     let playlist_started = std::time::Instant::now();
-    let playlist = parse_m3u8(&p.client, &p.url, &root_ctx, &p.cancel_token)
-        .await
-        .map_err(RequestFailure::into_error)
-        .map_err(|e| if confirmed_hls { reject_not_hls(e) } else { e });
-    if let Err(error) = &playlist {
+    let (prefetch_time, prepared) = root.resolve(p).await;
+    let playlist_elapsed = || (prefetch_time + playlist_started.elapsed()).as_millis() as u64;
+    let prepared = prepared.map_err(|e| if confirmed_hls { reject_not_hls(e) } else { e });
+    if let Err(error) = &prepared {
         tracing::info!(
             task_id = %p.task_id,
             outcome = match error {
@@ -1615,14 +1588,24 @@ async fn run_hls_download_with_ffmpeg(
                 DownloadError::NotAnHlsPlaylist(_) => "not_hls",
                 _ => "failed",
             },
-            elapsed_ms = playlist_started.elapsed().as_millis() as u64,
+            elapsed_ms = playlist_elapsed(),
             "HLS root playlist lookup finished"
         );
     }
-    let FetchedPlaylist {
-        content,
-        raw: root_raw,
-    } = playlist?;
+    let root::PreparedRoot {
+        spec,
+        playlist: FetchedPlaylist {
+            content,
+            raw: root_raw,
+        },
+        ..
+    } = *prepared?;
+    let root_ctx = HlsRequestCtx {
+        spec: &spec,
+        header_origin_url: &p.url,
+    };
+    let task_ctx = crate::intercept::ctx::task_ctx(p, ProtocolKind::Hls);
+    let notes = ActivityNotes::of(p);
 
     // media_playlist_url 是"实际列出 segment/key 的播放列表 URL"：
     // master→media 两级结构里是选中的 media playlist(selected_uri),
@@ -1840,7 +1823,7 @@ async fn run_hls_download_with_ffmpeg(
         live = live.is_some(),
         fragmented_mp4 = is_fmp4,
         separate_audio = audio_uri.is_some(),
-        elapsed_ms = playlist_started.elapsed().as_millis() as u64,
+        elapsed_ms = playlist_elapsed(),
         "HLS playlist selected"
     );
 
@@ -7722,6 +7705,7 @@ v360.m3u8\n\
         let mut params = vod_params(task_id, &url, &dir, &db, crate::intercept::noop())?;
         params.is_resume = true;
         params.progress_tx = tx;
+        let cancel = params.cancel_token.clone();
         let observe = async {
             let mut first_fragments = None;
             while let Some(update) = rx.recv().await {
@@ -7730,7 +7714,7 @@ v360.m3u8\n\
                 };
                 first_fragments = first_fragments.or(runtime.hls_fragments);
                 if update.transfer_bytes == Some(5) && runtime.active_transfers == Some(1) {
-                    params.cancel_token.cancel();
+                    cancel.cancel();
                     return Some((
                         first_fragments,
                         runtime.hls_fragments,
@@ -7743,8 +7727,12 @@ v360.m3u8\n\
         // Exercise the two-track path after capability detection; cancellation
         // during prefetch means no mux process is needed by this test.
         let discard = tokio_util::sync::CancellationToken::new();
-        let download =
-            super::run_hls_download_with_ffmpeg(&params, Some("ffmpeg".into()), &discard, None);
+        let download = super::run_hls_download_with_ffmpeg(
+            &mut params,
+            Some("ffmpeg".into()),
+            &discard,
+            super::RootRequest::Fetch(None),
+        );
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(download, observe)
         })
@@ -7841,7 +7829,7 @@ v360.m3u8\n\
         let dir_text = dir.to_string_lossy().to_string();
         db.insert_task("t-aes", &url, "v.ts", &dir_text, 0, 0, "", "", "", 0)
             .await?;
-        let params = vod_params(
+        let mut params = vod_params(
             "t-aes",
             &url,
             &dir,
@@ -7851,7 +7839,11 @@ v360.m3u8\n\
 
         let total = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            super::run_hls_download_inner(&params, &super::CancellationToken::new(), None),
+            super::run_hls_download_inner(
+                &mut params,
+                &super::CancellationToken::new(),
+                super::RootRequest::Fetch(None),
+            ),
         )
         .await??;
 
@@ -7997,7 +7989,12 @@ v360.m3u8\n\
         params.segment_count = 2;
         params.progress_tx = progress_tx;
         let download = tokio::spawn(async move {
-            super::run_hls_download_inner(&params, &super::CancellationToken::new(), None).await
+            super::run_hls_download_inner(
+                &mut params,
+                &super::CancellationToken::new(),
+                super::RootRequest::Fetch(None),
+            )
+            .await
         });
 
         let later: Vec<String> = (1..SEGMENTS).map(|i| format!("/s{i}.ts")).collect();
@@ -8109,7 +8106,11 @@ v360.m3u8\n\
         params.progress_tx = progress_tx;
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            super::run_hls_download_inner(&params, &super::CancellationToken::new(), None),
+            super::run_hls_download_inner(
+                &mut params,
+                &super::CancellationToken::new(),
+                super::RootRequest::Fetch(None),
+            ),
         )
         .await??;
         drop(params);
@@ -8252,7 +8253,7 @@ v360.m3u8\n\
         let rewrite = format!(
             r#"{{"rewrite":[{{"id":0,"uri":"http://{address}/signed/s0.ts?sig=A"}},{{"id":1,"uri":"http://{address}/signed/s1.ts?sig=A"}},{{"id":2,"uri":"http://{address}/signed/s2.ts?sig=A"}}]}}"#
         );
-        let params = vod_params(
+        let mut params = vod_params(
             "t-rw",
             &url,
             &dir,
@@ -8262,7 +8263,11 @@ v360.m3u8\n\
 
         let total = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            super::run_hls_download_inner(&params, &super::CancellationToken::new(), None),
+            super::run_hls_download_inner(
+                &mut params,
+                &super::CancellationToken::new(),
+                super::RootRequest::Fetch(None),
+            ),
         )
         .await??;
 
@@ -8506,7 +8511,7 @@ v360.m3u8\n\
         let dir_text = dir.to_string_lossy().to_string();
         db.insert_task("t-rf", &url, "v.ts", &dir_text, 0, 0, "", "", "", 0)
             .await?;
-        let (params, interceptor) = token_params(
+        let (mut params, interceptor) = token_params(
             "t-rf",
             &url,
             &dir,
@@ -8516,7 +8521,11 @@ v360.m3u8\n\
 
         let total = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            super::run_hls_download_inner(&params, &super::CancellationToken::new(), None),
+            super::run_hls_download_inner(
+                &mut params,
+                &super::CancellationToken::new(),
+                super::RootRequest::Fetch(None),
+            ),
         )
         .await??;
 
@@ -8559,11 +8568,15 @@ v360.m3u8\n\
         let dir_text = dir.to_string_lossy().to_string();
         db.insert_task("t-rd", &url, "v.ts", &dir_text, 0, 0, "", "", "", 0)
             .await?;
-        let (params, interceptor) = token_params("t-rd", &url, &dir, &db, None)?;
+        let (mut params, interceptor) = token_params("t-rd", &url, &dir, &db, None)?;
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            super::run_hls_download_inner(&params, &super::CancellationToken::new(), None),
+            super::run_hls_download_inner(
+                &mut params,
+                &super::CancellationToken::new(),
+                super::RootRequest::Fetch(None),
+            ),
         )
         .await?;
 
