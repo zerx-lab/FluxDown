@@ -16,9 +16,6 @@ function harness() {
       rejectDownload = reject;
       return promise;
     },
-    cancel: async (id) => {
-      calls.push(`cancel ${id}`);
-    },
     erase: async (id) => {
       calls.push(`erase ${id}`);
     },
@@ -32,7 +29,7 @@ function harness() {
   };
 }
 
-/** 让 download() 的 then 回调与 cancel → erase 链跑完（只排空微任务，不依赖真实时间）。 */
+/** 让 download() 的 then 回调跑完（只排空微任务，不依赖真实时间）。 */
 async function flush(): Promise<void> {
   for (let i = 0; i < 5; i++) await Promise.resolve();
 }
@@ -48,7 +45,7 @@ describe("LinkCaptureRegistry", () => {
     h.started(7);
     await flush();
     expect(h.registry.owns({ id: 7, url: "https://other.example/" })).toBe(true);
-    expect(h.registry.claim({ id: 7, url: URL_A }, true)).toEqual({
+    expect(h.registry.claim({ id: 7, url: URL_A })).toEqual({
       kind: "claimed",
       request: { url: URL_A, referrer: "https://github.com/cli/cli/releases" },
     });
@@ -61,7 +58,7 @@ describe("LinkCaptureRegistry", () => {
     const h = harness();
     const outcome = h.registry.capture({ url: "https://Example.com/a b.zip", referrer: "" });
     // 浏览器下载项里的 url 是规范化后的形式。
-    expect(h.registry.claim({ id: 3, url: "https://example.com/a%20b.zip" }, true)?.kind).toBe("claimed");
+    expect(h.registry.claim({ id: 3, url: "https://example.com/a%20b.zip" })?.kind).toBe("claimed");
     expect(await outcome).toBe(true);
     h.started(3);
     await flush();
@@ -73,17 +70,8 @@ describe("LinkCaptureRegistry", () => {
     void h.registry.capture({ url: URL_A, referrer: "" });
     h.started(1);
     await flush();
-    expect(h.registry.claim({ id: 2, url: URL_A }, true)).toBeNull();
+    expect(h.registry.claim({ id: 2, url: URL_A })).toBeNull();
     expect(h.registry.owns({ id: 2, url: URL_A })).toBe(false);
-  });
-
-  test("a page response is declined and the caller sends the link directly", async () => {
-    const h = harness();
-    const outcome = h.registry.capture({ url: URL_A, referrer: "" });
-    h.started(4);
-    await flush();
-    expect(h.registry.claim({ id: 4, url: URL_A }, false)).toEqual({ kind: "declined" });
-    expect(await outcome).toBe(false);
   });
 
   test("download() rejection falls back to a direct send", async () => {
@@ -102,22 +90,20 @@ describe("LinkCaptureRegistry", () => {
     h.registry.interrupted({ id: 5, url: URL_A });
     expect(await outcome).toBe(false);
     expect(h.calls).toContain("erase 5");
-    expect(h.registry.claim({ id: 5, url: URL_A }, true)).toBeNull();
+    expect(h.registry.claim({ id: 5, url: URL_A })).toBeNull();
   });
 
-  test("timeout falls back, cancels the started download, and a late claim only cancels", async () => {
+  test("timeout lets the started download continue and suppresses a late handoff", async () => {
     vi.useFakeTimers();
     const h = harness();
     const outcome = h.registry.capture({ url: URL_A, referrer: "" });
     h.started(6);
     await flush();
     vi.advanceTimersByTime(1_000);
-    expect(await outcome).toBe(false);
-    await flush();
-    expect(h.calls).toEqual([`download ${URL_A}`, "cancel 6", "erase 6"]);
-    // 保留期内迟到的浏览器下载事件仍归右键事务：兜底层让路，主拦截只取消。
+    expect(await outcome).toBe(true);
+    expect(h.calls).toEqual([`download ${URL_A}`]);
     expect(h.registry.owns({ id: 6, url: URL_A })).toBe(true);
-    expect(h.registry.claim({ id: 6, url: URL_A }, true)).toEqual({ kind: "abandoned" });
+    expect(h.registry.claim({ id: 6, url: URL_A })).toEqual({ kind: "abandoned" });
   });
 
   test("abandoned transactions expire after the retention period", async () => {
@@ -125,21 +111,22 @@ describe("LinkCaptureRegistry", () => {
     const h = harness();
     const outcome = h.registry.capture({ url: URL_A, referrer: "" });
     vi.advanceTimersByTime(1_000);
-    expect(await outcome).toBe(false);
+    expect(await outcome).toBe(true);
     expect(h.registry.owns({ id: 9, url: URL_A })).toBe(true);
     vi.advanceTimersByTime(5_000);
     expect(h.registry.owns({ id: 9, url: URL_A })).toBe(false);
   });
 
-  test("timeout before download() resolves cancels the download once its id arrives", async () => {
+  test("timeout before download() resolves keeps the native item once its id arrives", async () => {
     vi.useFakeTimers();
     const h = harness();
     const outcome = h.registry.capture({ url: URL_A, referrer: "" });
     vi.advanceTimersByTime(1_000);
-    expect(await outcome).toBe(false);
+    expect(await outcome).toBe(true);
     h.started(8);
     await flush();
-    expect(h.calls).toEqual([`download ${URL_A}`, "cancel 8", "erase 8"]);
+    expect(h.registry.claim({ id: 8, url: URL_A })).toEqual({ kind: "abandoned" });
+    expect(h.calls).toEqual([`download ${URL_A}`]);
   });
 
   test("a second capture of a pending URL sends directly instead of starting another browser download", async () => {

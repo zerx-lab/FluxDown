@@ -2640,7 +2640,7 @@ impl DownloadTableDelegate {
             FileKind::Image => &strings.category_image,
             FileKind::Archive | FileKind::DiskImage => &strings.category_archive,
             FileKind::Application | FileKind::Mobile => &strings.category_program,
-            FileKind::Other => &strings.category_other,
+            FileKind::Other | FileKind::Directory => &strings.category_other,
         }
         .clone()
     }
@@ -6127,6 +6127,62 @@ mod tests {
     }
 
     #[test]
+    fn completion_sort_replays_the_same_row_and_resorts_its_group() -> Result<(), I18nError> {
+        let mut delegate = delegate(&[3, 3, 1, 3, 3])?;
+        let mut rows = delegate.store.local().to_vec();
+        rows[0].completed_at_secs = 10;
+        rows[1].completed_at_secs = 20;
+        rows[3].completed_at_secs = 50;
+        rows[0].group_id = "mixed".into();
+        rows[2].group_id = "mixed".into();
+        rows[4].group_id = "unknown".into();
+        delegate.store.replace_local(rows.clone());
+        delegate.set_groups(HashMap::from([
+            ("mixed".into(), GroupMeta::default()),
+            ("unknown".into(), GroupMeta::default()),
+        ]));
+        delegate
+            .prefs_mut()
+            .select_sort_key(ViewSortKey::CompletedAt);
+        let top = |delegate: &DownloadTableDelegate| {
+            let local = delegate.store.local();
+            delegate
+                .visible
+                .iter()
+                .filter_map(|row| match row {
+                    VisibleRow::Task(super::RowId::Local(ix)) => {
+                        Some(local[*ix].key.task_id().to_owned())
+                    }
+                    VisibleRow::Group(ix) => Some(delegate.group_rows[*ix].id.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        delegate.refresh_view();
+        let full_sorts = delegate.sort_all_count;
+        assert_eq!(top(&delegate), ["t3", "t1", "mixed", "unknown"]);
+
+        rows[0].completed_at_secs = 40;
+        delegate.store.set_local(0, rows[0].clone());
+        delegate.refresh_view();
+        assert_eq!(top(&delegate), ["t3", "mixed", "t1", "unknown"]);
+
+        rows[2].state = TaskState::Completed;
+        rows[2].completed_at_secs = 60;
+        delegate.store.set_local(2, rows[2].clone());
+        delegate.refresh_view();
+        assert_eq!(top(&delegate), ["mixed", "t3", "t1", "unknown"]);
+
+        rows[2].state = TaskState::Downloading;
+        rows[2].completed_at_secs = 0;
+        delegate.store.set_local(2, rows[2].clone());
+        delegate.refresh_view();
+        assert_eq!(top(&delegate), ["t3", "mixed", "t1", "unknown"]);
+        assert_eq!(delegate.sort_all_count, full_sorts);
+        Ok(())
+    }
+
+    #[test]
     fn failed_rows_follow_filter_search_and_group_expansion() -> Result<(), I18nError> {
         let mut delegate = grouped_delegate()?;
         let mut failed = delegate.store.local()[2].clone();
@@ -7777,6 +7833,7 @@ mod tests {
         for sort_key in [
             ViewSortKey::Smart,
             ViewSortKey::Created,
+            ViewSortKey::CompletedAt,
             ViewSortKey::Name,
             ViewSortKey::Size,
             ViewSortKey::Progress,
@@ -7802,6 +7859,10 @@ mod tests {
             match sort_key {
                 ViewSortKey::Smart => row.boosted = true,
                 ViewSortKey::Created => row.created_at_secs += 1,
+                ViewSortKey::CompletedAt => {
+                    row.state = TaskState::Completed;
+                    row.completed_at_secs = 10;
+                }
                 ViewSortKey::Name => {
                     row.name = "a.bin".into();
                     row.name_fold = "a.bin".into();

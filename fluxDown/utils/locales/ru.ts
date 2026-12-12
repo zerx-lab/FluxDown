@@ -174,6 +174,8 @@ const ru: Record<MessageKey, string> = {
   "notify.sentToFluxDown": "Отправлено в FluxDown: {name}",
   "notify.batchSentDetail": "Задач отправлено в FluxDown: {count}",
   "notify.sendFailed": "Ошибка отправки",
+  "notify.deliveryUncertain": "Передача загрузки не подтверждена",
+  "notify.deliveryUncertainDetail": "Перед повторной попыткой проверьте FluxDown на выбранном устройстве. Браузер не перезапустил загрузку.",
   "notify.connectionFailed": "Не удалось подключиться к приложению FluxDown: {message}",
   "notify.androidUnsupported": "Эту загрузку нельзя передать приложению FluxDown для Android (пары аудио/видеодорожек, отправка форм и FTP-ссылки требуют канал ПК или удалённый сервер)",
   "notify.androidHandoffFailed": "Браузер отказался открывать приложение FluxDown для Android",

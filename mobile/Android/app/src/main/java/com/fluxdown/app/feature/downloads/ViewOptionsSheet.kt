@@ -53,6 +53,7 @@ private fun GroupBy.labelRes() = when (this) {
 private fun SortKey.labelRes() = when (this) {
     SortKey.Smart -> R.string.viewSortSmart
     SortKey.Created -> R.string.viewSortCreated
+    SortKey.CompletedAt -> R.string.downloadSortCompletedAt
     SortKey.Name -> R.string.viewSortName
     SortKey.Size -> R.string.viewSortSize
     SortKey.Progress -> R.string.viewSortProgress

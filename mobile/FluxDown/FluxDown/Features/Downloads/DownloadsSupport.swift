@@ -36,6 +36,7 @@ extension SortKey {
         switch self {
         case .smart: L("viewSortSmart")
         case .created: L("viewSortCreated")
+        case .completedAt: L("downloadSortCompletedAt")
         case .name: L("viewSortName")
         case .size: L("viewSortSize")
         case .progress: L("viewSortProgress")

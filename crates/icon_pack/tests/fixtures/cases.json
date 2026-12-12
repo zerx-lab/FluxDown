@@ -83,5 +83,49 @@
       { "file": "a.PDF", "kind": "document", "icon": "pdf" },
       { "file": "a.txt", "kind": "document", "icon": "file" }
     ]
+  },
+  {
+    "name": "directory facts bypass file names and extensions",
+    "pack": {
+      "format": "fluxdown.icon-pack",
+      "schemaVersion": 2,
+      "icons": {
+        "folder": { "mode": "mask", "svg": "<svg><path d=\"M1 1\"/></svg>" },
+        "file": { "svg": "<svg/>" },
+        "video": { "svg": "<svg><path d=\"M2 2\"/></svg>" }
+      },
+      "fileNames": { "movie.mkv": "video" },
+      "fileExtensions": { "mkv": "video", "gz": "file" },
+      "kinds": { "directory": "folder", "other": "file" },
+      "default": "file"
+    },
+    "diagnostics": [],
+    "icons": { "folder": "mask", "file": "color", "video": "color" },
+    "resolve": [
+      { "file": "movie.mkv", "kind": "directory", "icon": "folder" },
+      { "file": "backup.tar.gz", "kind": "directory", "icon": "folder" },
+      { "file": "README", "kind": "directory", "icon": "folder" },
+      { "file": "", "kind": "directory", "icon": "folder" },
+      { "file": "README", "kind": "other", "icon": "file" },
+      { "file": "movie.mkv", "kind": "video", "icon": "video" }
+    ]
+  },
+  {
+    "name": "directory without a kind rule skips file rules before default",
+    "pack": {
+      "format": "fluxdown.icon-pack",
+      "schemaVersion": 1,
+      "icons": { "file": { "svg": "<svg/>" }, "video": { "svg": "<svg/>" } },
+      "fileNames": { "movie.mkv": "video" },
+      "fileExtensions": { "mkv": "video" },
+      "kinds": { "other": "video" },
+      "default": "file"
+    },
+    "diagnostics": [],
+    "icons": { "file": "color", "video": "color" },
+    "resolve": [
+      { "file": "movie.mkv", "kind": "directory", "icon": "file" },
+      { "file": "README", "kind": "directory", "icon": "file" }
+    ]
   }
 ]
