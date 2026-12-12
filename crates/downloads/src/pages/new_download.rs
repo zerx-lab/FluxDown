@@ -666,11 +666,13 @@ impl NewDownloadView {
         cx.subscribe_in(
             &self.urls,
             window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter {
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter {
                     secondary: true, ..
-                } => this.submit(false, None, window, cx),
-                _ => {}
+                } = event
+                {
+                    this.submit(false, None, window, cx);
+                }
             },
         )
         .detach();
