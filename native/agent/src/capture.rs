@@ -1166,8 +1166,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        CaptureError, CaptureOrigin, CaptureService, CategoryPlan, DownloadRequest, ExternalPolicy,
-        SILENT_DOWNLOAD_PREF, captured_create_request, into_preview_request,
+        CaptureError, CaptureOrigin, CaptureOutcome, CaptureService, CategoryPlan, DownloadRequest,
+        ExternalPolicy, SILENT_DOWNLOAD_PREF, captured_create_request, into_preview_request,
         merge_confirmed_request, merge_group_request, pending_capture_dto, split_batch,
     };
 
