@@ -277,7 +277,7 @@ where
             Event::UserEvent(HostEvent::RuntimeFinished) => {
                 finished = true;
                 // 先销毁托盘图标（Windows 需要 NIM_DELETE，否则任务栏残留幽灵图标）再结束循环。
-                ui = None;
+                release_tray(&mut ui);
                 *control_flow = ControlFlow::Exit;
             }
             Event::Opened { urls } => {
@@ -310,7 +310,7 @@ where
                         }
                     }
                 }
-                ui = None;
+                release_tray(&mut ui);
             }
             _ => {}
         }
@@ -379,6 +379,23 @@ impl MenuIds {
         } else {
             None
         }
+    }
+}
+
+/// 退出时释放托盘。
+///
+/// macOS：`TrayIcon::drop` 调用 `NSStatusBar.removeStatusItem`，与 `set_visible(false)` 同一操作，
+/// 系统记住的位置（`NSStatusItem Preferred Position`）随之被清除，下次启动图标回到最左侧。
+/// 进程退出时系统会自行移除状态栏项，因此这里泄漏而不析构。其他平台照常析构
+/// （Windows 需要 NIM_DELETE，否则任务栏残留幽灵图标）。
+fn release_tray(ui: &mut Option<TrayUi>) {
+    #[cfg(target_os = "macos")]
+    if let Some(tray) = ui.take() {
+        std::mem::forget(tray);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        *ui = None;
     }
 }
 
@@ -541,6 +558,10 @@ impl TrayUi {
             .build()
             .map_err(|error| error.to_string())?;
         // 首个展示状态到达前保持隐藏：偏好关闭托盘时不应闪现。
+        // macOS 例外：tray-icon 的 `set_visible(false)` 会移除状态栏项，之后重新显示是一个
+        // 全新的无名项，系统记住的位置（`NSStatusItem Preferred Position`）随之丢失，
+        // 图标每次启动都回到最左侧。保持可见，由首个展示状态决定是否隐藏。
+        #[cfg(not(target_os = "macos"))]
         icon.set_visible(false).map_err(|error| error.to_string())?;
         Ok(Self {
             icon,
