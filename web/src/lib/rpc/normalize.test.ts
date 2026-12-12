@@ -69,6 +69,7 @@ describe('normalizeTask', () => {
     const task = normalizeTask(
       wire('t', {
         errorMessage: 'boom',
+        offlineFailureRevision: 3_000_000_000,
         queueId: 'later',
         ignoreTlsErrors: true,
         seedRatioLimitMilli: -1,
@@ -80,6 +81,7 @@ describe('normalizeTask', () => {
       }),
     )
     expect(task.errorMessage).toBe('boom')
+    expect(task.offlineFailureRevision).toBe(3_000_000_000)
     expect(task.queueId).toBe('later')
     expect(task.ignoreTlsErrors).toBe(true)
     expect(task.seedRatioLimitMilli).toBe(-1)

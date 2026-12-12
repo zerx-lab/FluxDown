@@ -22,7 +22,6 @@ mod resolve;
 mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -33,13 +32,13 @@ use fluxdown_protocol::daemon::{
     OfflineDeliveryDomain, OfflineDeliverySource, OfflineRenewalTarget, RenewOfflineTaskParams,
 };
 use fluxdown_protocol::{
-    APPLICATION_ERROR_CODE, AgentEvent, ApplicationErrorCode, ChangeTaskUrlParams,
-    CreateGroupResponse, CreateTaskRequest, DaemonCreateTaskParams, DaemonEvent, DownloadRequest,
-    ErrorReason, GroupItemRequest, METHOD_NOT_FOUND_CODE, OfflineCreateParams,
-    OfflineCreateResultDto, OfflineFetchParams, OfflineFetchResultDto, OfflineHttpRequestDto,
-    OfflineListParams, OfflinePhase, OfflineQuotaDto, OfflineSourceKind, OfflineTaskDto,
-    OfflineTaskPageDto, ResolvePreviewRequest, ResolveSourceResponse, RpcErrorData, RpcErrorObject,
-    ServiceEvent, SiteAuthCredentialDto, TaskDto, TaskEditSnapshot, WsServerMsg, method,
+    APPLICATION_ERROR_CODE, AgentEvent, ApplicationErrorCode, CreateGroupResponse,
+    CreateTaskRequest, DaemonCreateTaskParams, DaemonEvent, DownloadRequest, ErrorReason,
+    GroupItemRequest, METHOD_NOT_FOUND_CODE, OfflineCreateParams, OfflineCreateResultDto,
+    OfflineFetchParams, OfflineFetchResultDto, OfflineHttpRequestDto, OfflineListParams,
+    OfflinePhase, OfflineQuotaDto, OfflineSourceKind, OfflineTaskDto, OfflineTaskPageDto,
+    ResolvePreviewRequest, ResolveSourceResponse, RpcErrorData, RpcErrorObject, ServiceEvent,
+    SiteAuthCredentialDto, WsServerMsg, method,
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use reqwest::Method;
@@ -109,14 +108,6 @@ fn offline_daemon_error(method: &str, error: RpcErrorObject) -> RpcErrorData {
     let data = error
         .data
         .unwrap_or_else(|| RpcErrorData::new(ApplicationErrorCode::Internal, false));
-    // Legacy changeUrl returns these exact errors before touching task state.
-    if method == method::DAEMON_TASK_CHANGE_URL
-        && data.code == ApplicationErrorCode::Internal
-        && matches!(error.message.as_str(), "task-active" | "edit-busy")
-    {
-        return RpcErrorData::new(ApplicationErrorCode::Conflict, true)
-            .with_reason(ErrorReason::OfflineTaskBusy);
-    }
     if !renew::precommit_busy(&data) {
         tracing::warn!(method, code = error.code, "offline daemon call failed");
     }
@@ -227,12 +218,6 @@ struct GroupMember {
     idx: u32,
     domain_id: Option<String>,
     item: GroupItemRequest,
-}
-
-enum RenewalCommit {
-    Applied,
-    Stale,
-    RequiresUpgrade,
 }
 
 /// 一个待建的本机取回任务：单个文件，或视频 + 音频分轨对（本机引擎的轨对下载器负责合并成一个
@@ -1006,10 +991,10 @@ impl OfflineService {
                     Err(TryRecvError::Empty) => break,
                 }
             }
-            while let Some((local_id, failure, job)) = queue.next() {
+            while let Some((local_id, job)) = queue.next() {
                 let (this, cancel) = (&self, &cancel);
                 pending.push(async move {
-                    let changed = this.renew(&local_id, failure, cancel, &job).await;
+                    let changed = this.renew(&local_id, cancel, &job).await;
                     (local_id, changed)
                 });
             }
@@ -1032,23 +1017,16 @@ impl OfflineService {
                 AgentEvent::DaemonSnapshotReplaced(snapshot)
                 | AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(snapshot)),
             ) => {
-                // A reconnect can already show a later attempt failed, even
-                // an audio-only attempt whose primary URL was never changed.
+                // Progress retires a finished renewal. Its next failure may be
+                // visible only in this snapshot, even at the same primary URL.
+                let state = self.state.lock().await;
                 for task in &snapshot.tasks {
                     if task.status != 4 {
                         queue.restarted(&task.task_id);
-                    } else if queue.tracks(&task.task_id) {
-                        self.consider(
-                            &task.task_id,
-                            task.status,
-                            &task.error_message,
-                            task.offline_failure_revision,
-                            queue,
-                        )
-                        .await;
-                        if renew::classify(&task.error_message).is_some() {
-                            queue.reconnected(&task.task_id);
-                        }
+                    } else if state.offline_bindings.contains_key(&task.task_id)
+                        && renew::classify(&task.error_message).is_some()
+                    {
+                        queue.reconnected(&task.task_id, task.offline_failure_revision);
                     }
                 }
             }
@@ -1118,9 +1096,9 @@ impl OfflineService {
         if error_message == "deleted" {
             return;
         }
-        let Some(failure) = renew::classify(error_message) else {
+        if renew::classify(error_message).is_none() {
             return;
-        };
+        }
         if !self
             .state
             .lock()
@@ -1130,7 +1108,7 @@ impl OfflineService {
         {
             return;
         }
-        queue.failed(Arc::from(local_id), failure, revision);
+        queue.failed(Arc::from(local_id), revision);
     }
 
     fn renewable_task(&self, local_id: &str, must_exist: bool) -> Option<bool> {
@@ -1145,7 +1123,6 @@ impl OfflineService {
     async fn renew(
         &self,
         local_id: &str,
-        failure: renew::Failure,
         cancel: &CancellationToken,
         job: &renew::Job,
     ) -> Option<bool> {
@@ -1184,19 +1161,19 @@ impl OfflineService {
                     method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET, json!({ "taskId": local_id }), job,
                 ) => result.ok()?,
             };
-            if let Some(target) = target {
-                let Ok(target) = serde_json::from_value::<OfflineRenewalTarget>(target) else {
+            // A binding records a past fetch, not ownership of today's URL.
+            // Legacy changeUrl cannot check ownership atomically with the write.
+            let Some(target) =
+                target.and_then(|value| serde_json::from_value::<OfflineRenewalTarget>(value).ok())
+            else {
+                if still_current().await {
                     self.renewal_requires_upgrade(local_id, job);
-                    return None;
-                };
-                let failure = renew::classify(&target.error_message)?;
-                if !job.match_revision(target.failure_revision) {
-                    return None;
                 }
-                Some(Some((target, failure)))
-            } else {
-                Some(None)
-            }
+                return None;
+            };
+            let failure = renew::classify(&target.error_message)?;
+            job.match_revision(target.failure_revision)
+                .then_some((target, failure))
         };
         let mut delay = renew::FIRST_BUSY_RETRY_DELAY;
         let mut pending = None;
@@ -1214,29 +1191,14 @@ impl OfflineService {
             let (issued, refresh_at) = match pending.take() {
                 Some(issuance @ (_, refresh_at)) if Instant::now() < refresh_at => issuance,
                 _ => {
-                    let target = renewal_target().await?;
-                    let (audio_only, failed_audio, revision, failure, domain) = match target {
-                        Some((target, failure)) => (
-                            target.audio_only,
-                            target.failed_audio.unwrap_or(target.audio_only),
-                            Some(target.failure_revision),
-                            failure,
-                            target.domain,
-                        ),
-                        None if binding.audio_file_idx.is_none() => {
-                            (false, false, None, failure, None)
-                        }
-                        None => {
-                            if still_current().await {
-                                self.renewal_requires_upgrade(local_id, job);
-                            }
-                            return None;
-                        }
-                    };
+                    let (target, failure) = renewal_target().await?;
+                    let audio_only = target.audio_only;
+                    let failed_audio = target.failed_audio.unwrap_or(audio_only);
+                    let revision = target.failure_revision;
                     let exclude = if failure == renew::Failure::Delivery {
                         // The daemon may have committed an earlier renewal
                         // whose reply (and binding update) was lost.
-                        match &domain {
+                        match &target.domain {
                             Some(domain) => domain.id.as_deref(),
                             None if failed_audio => binding.audio_domain_id.as_deref(),
                             None => binding.domain_id.as_deref(),
@@ -1259,12 +1221,7 @@ impl OfflineService {
                 }
             };
             if binding.audio_file_idx.is_some() {
-                let Some((target, _)) = renewal_target().await? else {
-                    if still_current().await {
-                        self.renewal_requires_upgrade(local_id, job);
-                    }
-                    return None;
-                };
+                let (target, _) = renewal_target().await?;
                 if target.audio_only != issued.primary.is_none() {
                     // The retained track changed before submission. Discard these URLs
                     // and spend another issuance only if the failure remains active.
@@ -1279,25 +1236,13 @@ impl OfflineService {
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return None,
-                result = async {
-                    if issued.expected_failure_revision.is_none() {
-                        self.renew_legacy(&issued, still_current(), job).await
-                    } else {
-                        match self.call_renewal_mutation(method::DAEMON_TASK_RENEW_OFFLINE, params, job).await? {
-                            Some(_) => Ok(RenewalCommit::Applied),
-                            None => {
-                                job.commit_possible.store(false, Ordering::Relaxed);
-                                Ok(RenewalCommit::RequiresUpgrade)
-                            }
-                        }
-                    }
-                } => result,
+                result = self.call_renewal_mutation(method::DAEMON_TASK_RENEW_OFFLINE, params, job) => result,
             };
             drop(slot);
             match result {
-                Ok(RenewalCommit::Applied) => break issued,
-                Ok(RenewalCommit::Stale) => return None,
-                Ok(RenewalCommit::RequiresUpgrade) => {
+                Ok(Some(_)) => break issued,
+                Ok(None) => {
+                    job.commit_possible.store(false, Ordering::Relaxed);
                     if still_current().await {
                         self.renewal_requires_upgrade(local_id, job);
                     }
@@ -1401,98 +1346,13 @@ impl OfflineService {
         );
     }
 
-    async fn renew_legacy(
-        &self,
-        params: &RenewOfflineTaskParams,
-        still_current: impl Future<Output = bool>,
-        job: &renew::Job,
-    ) -> Result<RenewalCommit, RpcErrorData> {
-        // Legacy changeUrl does not update credentials, cannot atomically change two
-        // tracks, and can reuse old bytes without proving they match the new URL.
-        let Some(primary) = params.primary.as_ref().filter(|_| params.audio.is_none()) else {
-            return Ok(RenewalCommit::RequiresUpgrade);
-        };
-        let task_id = &params.task_id;
-        let id = json!({ "taskId": task_id });
-        let Some(task) = self
-            .read_renewal_fact(method::DAEMON_TASK_GET, id.clone(), job)
-            .await?
-        else {
-            return Ok(RenewalCommit::RequiresUpgrade);
-        };
-        let Ok(task) = serde_json::from_value::<TaskDto>(task) else {
-            return Ok(RenewalCommit::RequiresUpgrade);
-        };
-        if task.status != 4 || renew::classify(&task.error_message).is_none() {
-            return Ok(RenewalCommit::Stale);
-        }
-        if task.downloaded_bytes != 0
-            || !task.properties.auth_ref.is_empty()
-            || !task.request_method.is_empty()
-            || !task.referrer.is_empty()
-        {
-            return Ok(RenewalCommit::RequiresUpgrade);
-        }
-        let Some(edit) = self
-            .read_renewal_fact(method::DAEMON_TASK_EDIT_INFO, id.clone(), job)
-            .await?
-        else {
-            return Ok(RenewalCommit::RequiresUpgrade);
-        };
-        let Ok(edit) = serde_json::from_value::<TaskEditSnapshot>(edit) else {
-            return Ok(RenewalCommit::RequiresUpgrade);
-        };
-        if edit.cookies_configured
-            || !edit.properties.auth_ref.is_empty()
-            || edit.headers != primary.headers
-            || edit.headers.values().any(|value| value == "********")
-        {
-            return Ok(RenewalCommit::RequiresUpgrade);
-        }
-        let edit_url = if task.origin_url.is_empty() {
-            &task.url
-        } else {
-            &task.origin_url
-        };
-        if &edit.url != edit_url
-            || edit.file_name != task.file_name
-            || edit.save_dir != task.save_dir
-        {
-            return Ok(RenewalCommit::Stale);
-        }
-        if !renew::legacy_source_safe(&task, primary).await {
-            return Ok(RenewalCommit::RequiresUpgrade);
-        }
-        if !still_current.await {
-            return Ok(RenewalCommit::Stale);
-        }
-        let change = json!(ChangeTaskUrlParams {
-            task_id: task_id.clone(),
-            url: primary.url.clone(),
-            audio_url: None,
-        });
-        if self
-            .call_renewal_mutation(method::DAEMON_TASK_CHANGE_URL, change, job)
-            .await?
-            .is_none()
-        {
-            job.commit_possible.store(false, Ordering::Relaxed);
-            return Ok(RenewalCommit::RequiresUpgrade);
-        }
-        // URL change has committed. Do not treat a failed resume as permission to replay it.
-        if let Err(error) = self.daemon.call(method::DAEMON_TASK_RESUME, id).await {
-            tracing::warn!(task = task_id, code = ?error.code, "could not resume offline task after updating its link");
-        }
-        Ok(RenewalCommit::Applied)
-    }
-
     async fn issue_renewal(
         &self,
         local_id: &str,
         exclude: Option<&str>,
         binding: &OfflineBinding,
         audio_only: bool,
-        revision: Option<i64>,
+        revision: i64,
         epoch: RequestEpoch,
     ) -> Result<RenewOfflineTaskParams, bool> {
         if !self.attempts.allow(local_id, Instant::now()) {
@@ -1547,7 +1407,7 @@ impl OfflineService {
         };
         Ok(RenewOfflineTaskParams {
             task_id: local_id.to_owned(),
-            expected_failure_revision: revision,
+            expected_failure_revision: Some(revision),
             primary: primary.map(source),
             audio: audio.map(source),
         })

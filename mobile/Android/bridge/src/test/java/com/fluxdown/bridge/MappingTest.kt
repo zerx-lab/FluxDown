@@ -83,6 +83,8 @@ class MappingTest {
         assertEquals(SeedingStatus.Seeding, task.seedingStatus)
         assertEquals(6L, task.sourceBytes.total)
         assertEquals(1_700_000_000L, task.createdAt)
+        assertNull(task.offlineFailureRevision)
+        assertEquals(3_000_000_000L, task(status = 4, seeding = 0).toCore().offlineFailureRevision)
         assertEquals(TaskStatus.Unknown, task(status = 99, seeding = 99).toCore().status)
         assertFalse(task.btSequential)
         assertFalse(task.btFirstLastPiecesFirst)
@@ -397,6 +399,7 @@ class MappingTest {
     ) = TaskDto(
         taskId = "t1", url = "https://example.com/a.bin", originUrl = "", fileName = "a.bin", saveDir = "/data",
         status = status, downloadedBytes = 5, totalBytes = 10, errorMessage = "", createdAt = 1_700_000_000,
+        offlineFailureRevision = if (status == 4) 3_000_000_000L else null,
         completedAt = 0, queueId = "main", groupId = "", rssSourceId = "", fileMissing = false, autoRoute = "",
         sourceCdn = 1, sourceProxy = 2, sourceNic = 3, uploadedBytes = 0, seedingStatus = seeding,
         seedingMessage = "", seedingTimeSecs = 0,

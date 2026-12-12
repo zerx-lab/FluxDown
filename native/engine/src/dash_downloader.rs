@@ -324,7 +324,7 @@ pub(crate) async fn run_dash_download_with_identity(
             log_info!("[dash-download] task {} cancelled", task_id_log);
         }
         Err(e) => {
-            let msg = e.to_string();
+            let msg = crate::downloader::download_terminal_error_message(&e);
             crate::logger::report_error("dash-download", "run task", &e);
             if let Err(db_error) = params
                 .db
@@ -967,6 +967,19 @@ struct TrackProbe {
     transport: Option<DownloadError>,
 }
 
+fn retained_track_transport_error(error: DownloadError) -> DownloadError {
+    // Preserve the typed network classification before adding probe context.
+    // A failed delivery URL may contain a signed query string.
+    let error = match error {
+        DownloadError::Request(request) => DownloadError::Request(request.without_url()),
+        other => other,
+    };
+    DownloadError::Other(format!(
+        "track probe failed; retained direct-track checkpoint: {}",
+        crate::downloader::download_terminal_error_message(&error)
+    ))
+}
+
 fn retained_track_rejection(p: &DownloadParams, status: reqwest::StatusCode) -> DownloadError {
     DownloadError::TrackProbeRejected {
         status,
@@ -1228,7 +1241,7 @@ async fn download_track_best_effort(
             let existing = p.db.load_segments(&p.task_id).await?;
             if !existing.is_empty() {
                 if let Some(error) = probe.transport.take() {
-                    return Err(error);
+                    return Err(retained_track_transport_error(error));
                 }
                 if let Some(status) = probe.rejected {
                     return Err(retained_track_rejection(p, status));
@@ -1609,7 +1622,7 @@ async fn run_track_pair_inner(
         // cannot establish that. Retry without touching the completed video
         // or allowing the video downloader to consume the audio's segments.
         if let Some(error) = video_probe.transport.take() {
-            return Err(error);
+            return Err(retained_track_transport_error(error));
         }
         if let Some(status) = video_probe.rejected {
             return Err(retained_track_rejection(p, status));
@@ -5083,6 +5096,61 @@ mod tests {
                 13
             );
             assert_eq!(hit_targets(&hits).last().unwrap(), rejected);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_pair_probe_refusal_persists_cause_and_network_tag_for_both_tracks() {
+        for offline in [false, true] {
+            let dir = scratch_dir("refused_pair_probe");
+            let db = dash_db(&dir).await;
+            // On macOS a bound, non-listening socket can time out rather than
+            // refuse. Use a closed loopback listener as in the HTTP probe test.
+            let address = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let mut p = dash_params(
+                &format!("http://{address}/video?token=secret"),
+                &dir,
+                &db,
+                crate::intercept::noop(),
+                true,
+            );
+            p.audio_url = Some(format!("http://{address}/audio?token=secret"));
+            // An offline pair trusts its verified video and probes audio only.
+            if offline {
+                p.spec.offline_delivery = Some(Vec::new().into());
+            }
+            let video = dir.join("out.mp4");
+            std::fs::write(&video, b"raw video").unwrap();
+            db.record_dash_pair_video_output(&p.task_id, &video, 9, "")
+                .await
+                .unwrap();
+            let name = "out.audio.m4a.fdownloading";
+            std::fs::write(dir.join(name), b"audio partial").unwrap();
+            db.record_audio_partial(&p.task_id, name).await.unwrap();
+            db.insert_segments(&p.task_id, &[(0, 0, 19)]).await.unwrap();
+            db.update_segment_progress(&p.task_id, 0, 13).await.unwrap();
+
+            super::run_dash_download(p).await;
+            let task = db.load_task_by_id("t-dash").await.unwrap().unwrap();
+            let message = task.error_message;
+            assert_eq!(task.status, 4);
+            assert!(message.contains("track probe failed"), "{message}");
+            assert!(message.contains(" → "), "{message}");
+            assert!(!message.contains("token=secret"));
+            assert_eq!(
+                crate::net_failure::tag_of(&message),
+                Some(crate::net_failure::NetFailure::Refused),
+                "{message}"
+            );
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"audio partial");
+            assert_eq!(
+                db.load_segments("t-dash").await.unwrap()[0].downloaded_bytes,
+                13
+            );
             std::fs::remove_dir_all(dir).unwrap();
         }
     }

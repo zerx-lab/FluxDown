@@ -225,6 +225,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     http_single_resume_bytes BIGINT NOT NULL DEFAULT 0,
     http_checksum_discard TEXT NOT NULL DEFAULT '',
     offline_delivery TEXT NOT NULL DEFAULT '',
+    offline_renewal_revoked INTEGER NOT NULL DEFAULT 0,
+    offline_audio_cleanup TEXT NOT NULL DEFAULT '',
     offline_failure_revision BIGINT NOT NULL DEFAULT 0,
     offline_failure_audio INTEGER NOT NULL DEFAULT 0,
     category_route TEXT NOT NULL DEFAULT '',
@@ -537,6 +539,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     http_single_resume_bytes BIGINT NOT NULL DEFAULT 0,
     http_checksum_discard TEXT NOT NULL DEFAULT '',
     offline_delivery TEXT NOT NULL DEFAULT '',
+    offline_renewal_revoked INTEGER NOT NULL DEFAULT 0,
+    offline_audio_cleanup TEXT NOT NULL DEFAULT '',
     offline_failure_revision BIGINT NOT NULL DEFAULT 0,
     offline_failure_audio INTEGER NOT NULL DEFAULT 0,
     category_route TEXT NOT NULL DEFAULT '',
@@ -2009,6 +2013,14 @@ impl Db {
         self.add_column_if_missing("tasks", "http_checksum_discard", "TEXT NOT NULL DEFAULT ''")
             .await?;
         self.add_column_if_missing("tasks", "offline_delivery", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing(
+            "tasks",
+            "offline_renewal_revoked",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        .await?;
+        self.add_column_if_missing("tasks", "offline_audio_cleanup", "TEXT NOT NULL DEFAULT ''")
             .await?;
         self.add_column_if_missing(
             "tasks",
@@ -7068,8 +7080,20 @@ impl Db {
 
     /// 更换任务下载源地址并保留断点。新地址是显式直链，不重放原地址的解析器或请求体。
     pub async fn update_task_url(&self, task_id: &str, url: &str) -> Result<(), DbError> {
+        self.replace_task_sources(task_id, url, None).await
+    }
+
+    pub(crate) async fn replace_task_sources(
+        &self,
+        task_id: &str,
+        url: &str,
+        audio: Option<&str>,
+    ) -> Result<(), DbError> {
+        // Unattended also controls non-interactive downloads (including RSS).
+        // Revoking cloud ownership must not change that independent policy.
         sqlx::query(
-            "UPDATE tasks SET url = $1, source_changed = 1,
+            "UPDATE tasks SET url = $1, audio_url = COALESCE($3, audio_url),
+                 source_changed = 1, offline_renewal_revoked = 1,
                  offline_failure_revision = CASE WHEN unattended <> 0 AND status = 4
                      THEN offline_failure_revision + 1 ELSE offline_failure_revision END,
                  offline_failure_audio = 0,
@@ -7078,6 +7102,7 @@ impl Db {
         )
         .bind(url)
         .bind(task_id)
+        .bind(audio)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -7111,7 +7136,8 @@ impl Db {
     ) -> Result<Option<OfflineRenewalTarget>, DbError> {
         let revision: Option<(i64, i32)> = sqlx::query_as(
             "SELECT offline_failure_revision, offline_failure_audio FROM tasks
-             WHERE id = $1 AND status = 4 AND error_message <> ''",
+             WHERE id = $1 AND status = 4 AND error_message <> ''
+               AND unattended <> 0 AND offline_renewal_revoked = 0 AND offline_audio_cleanup = ''",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -7128,7 +7154,8 @@ impl Db {
         let row: Option<(String, String, String)> = sqlx::query_as(
             "SELECT error_message, CASE WHEN $3 <> 0 THEN audio_url ELSE url END,
                     offline_delivery FROM tasks
-             WHERE id = $1 AND status = 4 AND error_message <> '' AND offline_failure_revision = $2",
+             WHERE id = $1 AND status = 4 AND error_message <> '' AND offline_failure_revision = $2
+               AND unattended <> 0 AND offline_renewal_revoked = 0 AND offline_audio_cleanup = ''",
         )
         .bind(id)
         .bind(failure_revision)
@@ -7185,6 +7212,28 @@ impl Db {
             .map(|video| video.bytes))
     }
 
+    pub(crate) async fn offline_audio_cleanup(&self, id: &str) -> Result<String, DbError> {
+        Ok(
+            sqlx::query_scalar("SELECT offline_audio_cleanup FROM tasks WHERE id = $1")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn finish_offline_audio_cleanup(
+        &self,
+        id: &str,
+        intent: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query("UPDATE tasks SET offline_audio_cleanup = '' WHERE id = $1 AND offline_audio_cleanup = $2")
+            .bind(id)
+            .bind(intent)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Install issued addresses and invalidate the replaced track's checkpoints
     /// in one commit. Only audio-only renewals retain the published video.
     pub(crate) async fn reset_offline_delivery(
@@ -7194,8 +7243,9 @@ impl Db {
         url: &str,
         audio_url: &str,
         delivery: &str,
-        video_bytes: Option<i64>,
+        retained: Option<(i64, &str)>,
     ) -> Result<bool, DbError> {
+        let (video_bytes, cleanup) = retained.unzip();
         let mut tx = self.pool.begin().await?;
         let updated = sqlx::query(
             "UPDATE tasks SET url = $1, audio_url = $2, offline_delivery = $3,
@@ -7209,8 +7259,10 @@ impl Db {
                  source_changed = 0, http_resume_identity = '', http_single_resume_bytes = 0,
                  http_checksum_discard = '',
                  resp_name = '', resp_mime = '',
-                 http_partial_name = '', audio_partial_name = '', audio_output_name = ''
-             WHERE id = $4 AND status = 4 AND error_message <> '' AND offline_failure_revision = $7",
+                 http_partial_name = '', audio_partial_name = '', audio_output_name = '',
+                 offline_audio_cleanup = $8
+             WHERE id = $4 AND status = 4 AND error_message <> '' AND offline_failure_revision = $7
+               AND unattended <> 0 AND offline_renewal_revoked = 0 AND offline_audio_cleanup = ''",
         )
         .bind(url)
         .bind(audio_url)
@@ -7219,6 +7271,7 @@ impl Db {
         .bind(if video_bytes.is_some() { 0 } else { 4 })
         .bind(video_bytes.unwrap_or(0))
         .bind(expected_revision)
+        .bind(cleanup.unwrap_or_default())
         .execute(&mut *tx)
         .await?
         .rows_affected();

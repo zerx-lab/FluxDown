@@ -102,6 +102,7 @@ export interface TaskDto {
   downloadedBytes: number;
   totalBytes: number;
   errorMessage: string;
+  offlineFailureRevision?: number;
   /** Unix 秒级时间戳（字符串）。 */
   createdAt: string;
   /** Optional on old daemon versions. */

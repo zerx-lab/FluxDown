@@ -2761,7 +2761,7 @@ pub(crate) fn download_error_chain_text(e: &DownloadError) -> String {
     format!("{e}{}", format_error_chain(StdError::source(e)))
 }
 
-fn download_terminal_error_message(error: &DownloadError) -> String {
+pub(crate) fn download_terminal_error_message(error: &DownloadError) -> String {
     // Display already includes the wrapped download error and its immediate
     // source (e.g. reqwest's message). Append only the underlying causes.
     let displayed_error = match error {

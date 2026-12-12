@@ -5,14 +5,11 @@
 //! 每个本机任务在时间窗内的换发次数有上限，避免源头真的不可用时无限循环。
 
 use std::collections::{HashMap, VecDeque};
-use std::io::ErrorKind;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fluxdown_protocol::daemon::OfflineDeliverySource;
-use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, RpcErrorData, TaskDto};
+use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, RpcErrorData};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -34,51 +31,6 @@ pub(super) fn precommit_busy(error: &RpcErrorData) -> bool {
             error.reason,
             Some(ErrorReason::OfflinePublicationBusy | ErrorReason::OfflineTaskBusy)
         )
-}
-
-/// The legacy daemon can recover a checkpoint from disk even when the task row
-/// shows zero progress. Do not let changeUrl reuse such bytes from another source.
-pub(super) async fn legacy_source_safe(task: &TaskDto, source: &OfflineDeliverySource) -> bool {
-    fn plain_http(value: &str) -> Option<reqwest::Url> {
-        let url = reqwest::Url::parse(value).ok()?;
-        (matches!(url.scheme(), "http" | "https")
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && !Path::new(url.path())
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    ["m3u", "m3u8", "mpd"]
-                        .iter()
-                        .any(|kind| extension.eq_ignore_ascii_case(kind))
-                }))
-        .then_some(url)
-    }
-
-    let Some(old_url) = plain_http(&task.url) else {
-        return false;
-    };
-    let Some(url) = plain_http(&source.url) else {
-        return false;
-    };
-    let dir = Path::new(&task.save_dir);
-    // The legacy RPC preserves existing headers. Never send those credentials to a new origin.
-    if (!source.headers.is_empty() && old_url.origin() != url.origin())
-        || !dir.is_absolute()
-        || Path::new(&task.file_name)
-            .file_name()
-            .and_then(|name| name.to_str())
-            != Some(task.file_name.as_str())
-    {
-        return false;
-    }
-    let mut partial = dir.join(&task.file_name).into_os_string();
-    partial.push(".fdownloading");
-    matches!(
-        tokio::fs::symlink_metadata(std::path::PathBuf::from(partial)).await,
-        Err(error) if error.kind() == ErrorKind::NotFound
-    )
 }
 
 /// 本机任务失败的原因中可以靠换发地址解决的两类。
@@ -163,8 +115,8 @@ impl Attempts {
 enum Indication {
     #[default]
     AwaitingFailure,
-    Queued(Failure),
-    RetryOnReconnect(Failure),
+    Queued,
+    RetryOnReconnect,
     Handled,
 }
 
@@ -200,7 +152,7 @@ impl Job {
 
 #[derive(Default)]
 struct TaskRenewal {
-    running: Option<(Failure, Arc<Job>)>,
+    running: Option<Arc<Job>>,
     revision: Option<i64>,
     indication: Indication,
     reconnected: bool,
@@ -215,48 +167,47 @@ pub(super) struct Queue {
 }
 
 impl Queue {
-    pub(super) fn failed(&mut self, id: Arc<str>, failure: Failure, revision: Option<i64>) {
+    pub(super) fn failed(&mut self, id: Arc<str>, revision: Option<i64>) {
         let task = self.tasks.entry(Arc::clone(&id)).or_default();
         if let Some(revision) = revision {
-            let previous = task
-                .revision
-                .or_else(|| task.running.as_ref()?.1.revision());
+            let previous = task.revision.or_else(|| task.running.as_ref()?.revision());
             if previous.is_some_and(|previous| previous > revision) {
                 return;
             }
             if previous.is_some_and(|previous| previous < revision) {
-                if let Some((_, job)) = &task.running {
+                if let Some(job) = &task.running {
                     job.ended.cancel();
                 }
                 task.indication = Indication::AwaitingFailure;
-            } else if let Some((_, job)) = &task.running {
+            } else if let Some(job) = &task.running {
                 job.match_revision(revision);
             }
             task.revision = Some(revision);
         }
-        match &mut task.indication {
-            Indication::AwaitingFailure => {
-                task.indication = Indication::Queued(failure);
-                if task.running.is_none() {
-                    self.ready.push_back(id);
-                }
+        if matches!(task.indication, Indication::AwaitingFailure) {
+            task.indication = Indication::Queued;
+            if task.running.is_none() {
+                self.ready.push_back(id);
             }
-            Indication::Queued(existing) if failure == Failure::Delivery => *existing = failure,
-            _ => {}
         }
     }
 
-    pub(super) fn tracks(&self, id: &str) -> bool {
-        self.tasks.contains_key(id)
-    }
-
-    pub(super) fn reconnected(&mut self, id: &str) {
+    pub(super) fn reconnected(&mut self, id: &str, revision: Option<i64>) {
+        // Only a versioned snapshot can establish a previously unseen failure.
+        // A same-revision or unversioned reconnect may retry a lost read, never
+        // a mutation whose reply was lost.
+        if revision.is_some() {
+            self.failed(Arc::from(id), revision);
+        }
         let Some(task) = self.tasks.get_mut(id) else {
             return;
         };
+        if revision.is_some() && task.revision != revision {
+            return;
+        }
         task.reconnected = true;
-        if let Indication::RetryOnReconnect(failure) = task.indication {
-            task.indication = Indication::Queued(failure);
+        if let Indication::RetryOnReconnect = task.indication {
+            task.indication = Indication::Queued;
             self.ready
                 .extend(self.tasks.get_key_value(id).map(|(key, _)| Arc::clone(key)));
         }
@@ -264,7 +215,7 @@ impl Queue {
 
     pub(super) fn restarted(&mut self, id: &str) {
         if let Some(task) = self.tasks.get_mut(id) {
-            if let Some((_, job)) = &task.running {
+            if let Some(job) = &task.running {
                 job.ended.cancel();
                 task.revision = None;
                 task.indication = Indication::AwaitingFailure;
@@ -278,7 +229,7 @@ impl Queue {
         // A gap is not proof of a new attempt. Cancel pre-commit work and
         // consult the job on completion to distinguish it from an ambiguous RPC.
         for task in self.tasks.values() {
-            if let Some((_, job)) = &task.running {
+            if let Some(job) = &task.running {
                 job.ended.cancel();
             }
         }
@@ -288,7 +239,7 @@ impl Queue {
         let Some(task) = self.tasks.get_mut(&id) else {
             return;
         };
-        let Some((failure, job)) = task.running.take() else {
+        let Some(job) = task.running.take() else {
             return;
         };
         if matches!(task.indication, Indication::Handled) {
@@ -296,32 +247,32 @@ impl Queue {
             if !job.commit_possible.load(Ordering::Relaxed) {
                 let retry = job.retry_on_reconnect.load(Ordering::Relaxed);
                 if retry && !task.reconnected {
-                    task.indication = Indication::RetryOnReconnect(failure);
+                    task.indication = Indication::RetryOnReconnect;
                 } else if retry || job.ended.is_cancelled() {
-                    task.indication = Indication::Queued(failure);
+                    task.indication = Indication::Queued;
                 }
             }
         }
         match task.indication {
-            Indication::Queued(_) => self.ready.push_back(id),
+            Indication::Queued => self.ready.push_back(id),
             Indication::AwaitingFailure => {
                 self.tasks.remove(&id);
             }
-            Indication::Handled | Indication::RetryOnReconnect(_) => {}
+            Indication::Handled | Indication::RetryOnReconnect => {}
         }
     }
 
-    pub(super) fn next(&mut self) -> Option<(Arc<str>, Failure, Arc<Job>)> {
+    pub(super) fn next(&mut self) -> Option<(Arc<str>, Arc<Job>)> {
         while let Some(id) = self.ready.pop_front() {
             if let Some(task) = self.tasks.get_mut(&id)
                 && task.running.is_none()
-                && let Indication::Queued(failure) = task.indication
+                && let Indication::Queued = task.indication
             {
                 let job = Arc::new(Job::new(task.revision));
-                task.running = Some((failure, Arc::clone(&job)));
+                task.running = Some(Arc::clone(&job));
                 task.indication = Indication::Handled;
                 task.reconnected = false;
-                return Some((id, failure, job));
+                return Some((id, job));
             }
         }
         None

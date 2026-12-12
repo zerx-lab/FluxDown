@@ -27,6 +27,9 @@ public enum HostMethod {
     public static let daemonTaskRename = "daemon.task.rename"
     /// 更换任务下载源地址（`{taskId, url}`，语义同旧 `PUT /api/v1/tasks/{id}/url`）。
     public static let daemonTaskChangeUrl = "daemon.task.changeUrl"
+    // 仅供本机 agent 调用，网关不转发。
+    public static let daemonTaskRenewOffline = "daemon.task.renewOffline"
+    public static let daemonTaskOfflineRenewalTarget = "daemon.task.offlineRenewalTarget"
     /// 修改任务线程数（`SetTaskSegmentsParams`），已下进度保留；完成或不存在的任务返回 `not-found`。
     public static let daemonTaskSetSegments = "daemon.task.setSegments"
     public static let daemonTaskDelete = "daemon.task.delete"

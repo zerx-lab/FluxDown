@@ -2738,7 +2738,7 @@ pub struct OfflineRenewalTarget {
 #[serde(rename_all = "camelCase")]
 pub struct RenewOfflineTaskParams {
     pub task_id: String,
-    /// Absent only for legacy-daemon negotiation; current daemons require it.
+    /// Optional on decode for older senders; renewal requires a verified failure revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_failure_revision: Option<i64>,
     /// Omitted only when renewing the outstanding audio of a direct pair.

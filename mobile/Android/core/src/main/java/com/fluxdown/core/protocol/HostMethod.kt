@@ -26,6 +26,9 @@ object HostMethod {
     const val daemonTaskRename = "daemon.task.rename"
     /** 更换任务下载源地址（`{taskId, url}`，语义同旧 `PUT /api/v1/tasks/{id}/url`）。 */
     const val daemonTaskChangeUrl = "daemon.task.changeUrl"
+    // 仅供本机 agent 调用，网关不转发。
+    const val daemonTaskRenewOffline = "daemon.task.renewOffline"
+    const val daemonTaskOfflineRenewalTarget = "daemon.task.offlineRenewalTarget"
     /** 修改任务线程数（`SetTaskSegmentsParams`），已下进度保留；完成或不存在的任务返回 `not-found`。 */
     const val daemonTaskSetSegments = "daemon.task.setSegments"
     /** 切换 BT 选片（`SetTaskPiecePickingParams`）：省略的字段保持不变；非 BT 或不存在返回 `not-found`。 */
