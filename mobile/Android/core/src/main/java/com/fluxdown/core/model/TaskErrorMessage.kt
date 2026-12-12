@@ -3,7 +3,7 @@ package com.fluxdown.core.model
 /**
  * 引擎产生的稳定任务错误文案；`:app` 将 [i18nKey] 映射到 `R.string.<i18nKey>` 本地化展示。
  *
- * 字面量镜像 `native/engine/src/downloader.rs`；改动引擎文案须同步此处。
+ * 字面量镜像引擎的 `downloader.rs` 和 `hls_downloader/root.rs`。
  */
 enum class TaskErrorMessage(val raw: String, val i18nKey: String) {
     PostOnlyEndpoint(
@@ -29,6 +29,14 @@ enum class TaskErrorMessage(val raw: String, val i18nKey: String) {
     HtmlChanged(
         "the server did not return a complete HTML page; nothing was saved",
         "taskErrorHtmlChanged",
+    ),
+    HlsReplacementInvalid(
+        "replacement URL did not return an HLS playlist or a recognizable file",
+        "taskErrorHlsReplacementInvalid",
+    ),
+    HlsReplacementTooLarge(
+        "replacement HLS playlist exceeds 16 MiB",
+        "taskErrorHlsReplacementTooLarge",
     ),
     ;
 

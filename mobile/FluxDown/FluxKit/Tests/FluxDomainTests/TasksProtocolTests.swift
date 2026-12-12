@@ -348,6 +348,16 @@ struct TasksProtocolTests {
         #expect(TaskErrorMessage.localizationKey(for: "the server did not return a complete HTML page; nothing was saved.") == nil)
     }
 
+    @Test func hlsReplacementErrorsMatchOnlyCompleteDiagnostics() {
+        for (message, key) in [
+            ("replacement URL did not return an HLS playlist or a recognizable file", "taskErrorHlsReplacementInvalid"),
+            ("replacement HLS playlist exceeds 16 MiB", "taskErrorHlsReplacementTooLarge"),
+        ] {
+            #expect(TaskErrorMessage.displayText(" " + message + "\n", localize: { $0 }) == key)
+            #expect(TaskErrorMessage.localizationKey(for: message + " (extra detail)") == nil)
+        }
+    }
+
     // MARK: BT 选片
 
     @Test func piecePickingParamsOmitNilFields() throws {

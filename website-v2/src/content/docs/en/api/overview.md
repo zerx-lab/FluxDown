@@ -52,6 +52,8 @@ For desktop loopback listeners, core API requests must also use Host `127.0.0.1`
 
 `/download*` uses the external-download flow: desktop may ask for confirmation or create silently under do-not-disturb settings; headless has no confirmation window and creates directly after authorization. `aria2.addUri` / `aria2.addTorrent` and management `POST /api/v1/tasks` always create directly, without that confirmation flow. **Headless takeover and aria2 are unavailable before first setup**.
 
+If you have identified an HLS playlist whose URL lacks a `.m3u8` suffix, set `"hlsHint": true` on the request to `POST /download` or on the corresponding item in `POST /download/batch`. Keep the original URL, including any signature. Omit the hint for ordinary files. A MIME type alone does not set this flag, and the playlist's byte count is not a file size estimate for the finished video.
+
 ## Batch RPC and slow methods
 
 aria2 `/jsonrpc` accepts a top-level JSON array, executing entries in order and returning corresponding responses; `system.multicall` accepts nested calls. Every authenticated child needs its own leading `token:xxx` param (POST can alternatively share a valid token header); a token only on the outer multicall envelope is insufficient. Nested multicall is forbidden.
@@ -172,8 +174,8 @@ fluxdown://download?url=<percent-encoded URL>&filename=<optional name>
 
 Who answers it depends on the platform:
 
-- **Desktop (Windows, macOS, Linux)** — the app registers the protocol handler (Windows registry on every startup; a `CFBundleURLTypes` declaration on macOS; an `x-scheme-handler` entry in the `.desktop` file on Linux). Opening a `fluxdown://` URL launches the app (or forwards to the already-running instance) and routes the request into the same external-download flow as browser-extension requests: a quick-download confirmation by default, silent task creation if the user enabled no-prompt downloads. On Android and in restricted desktop environments, the browser extension itself can deliver through this protocol — see [the fluxdown:// protocol mode](/docs/en/browser-extension/usage/).
-- **Android** — the app declares a VIEW intent-filter for the scheme. Opening the URL wakes the app and shows the new-download sheet with `url` and `filename` pre-filled; the user confirms before anything downloads. Successive protocol URLs arriving while the sheet is open are merged into it as additional lines (this is how the browser extension delivers batch downloads on Android).
+- **Desktop (Windows, macOS, Linux)** — the app registers the protocol handler (Windows registry on every startup; a `CFBundleURLTypes` declaration on macOS; an `x-scheme-handler` entry in the `.desktop` file on Linux). Opening a `fluxdown://` URL launches the app (or forwards to the already-running instance) and routes the request into the same external-download flow as browser-extension requests: a quick-download confirmation by default, silent task creation if the user enabled no-prompt downloads. The [browser extension](/docs/en/browser-extension/usage/) can use this protocol for simple desktop downloads. It uses Native Messaging for local HLS links that require a playlist hint.
+- **Android** — the app declares a VIEW intent-filter for the scheme. Opening the URL wakes the app and shows the new-download sheet with `url` and `filename` pre-filled; the user confirms before anything downloads. Successive protocol URLs arriving while the sheet is open are merged into it as additional lines. The browser extension hands the original links to the app through Android VIEW intents, which can also carry per-link HLS hints.
 
 A plain HTML link is enough to integrate:
 

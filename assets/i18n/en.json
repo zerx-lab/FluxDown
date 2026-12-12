@@ -2940,6 +2940,8 @@
   "postReplayConfirmDesc": "This download came from a {method} submission. Retrying will submit the request again and may consume a one-time or limited-use download quota. If the form token has expired, restart the download from the original page in your browser.",
   "postReplayConfirmAction": "Resubmit anyway",
   "taskErrorHtmlChanged": "The server no longer returns a complete web page. No HTML file was saved.",
+  "taskErrorHlsReplacementInvalid": "The new link did not return an HLS playlist or a recognizable file. Check the link and try again.",
+  "taskErrorHlsReplacementTooLarge": "The HLS playlist at the new link exceeds the 16 MiB limit. Try a different link.",
   "detailCopyLog": "Copy all",
   "detailLogCopied": "Copied",
   "detailOpenSourcePage": "Open source page",

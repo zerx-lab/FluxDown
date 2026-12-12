@@ -49,19 +49,14 @@ Fix: open SingleFile's options and, under **Misc**, turn off **Save pages in bac
 
 ## The fluxdown:// protocol mode
 
-Normally the extension hands downloads to the FluxDown app over Native Messaging. The **FluxDown Protocol** toggle in the popup's Quick Settings and on the options page (off by default) switches to a different channel: an intercepted download navigates to a `fluxdown://download?url=...&filename=...` URL, and the operating system wakes whatever app is registered for that protocol — the FluxDown desktop or Android app.
+On desktop, the extension normally sends downloads to the installed [FluxDown app](/#download) through Native Messaging. If your browser blocks Native Messaging, turn on **FluxDown Protocol** in Quick Settings or on the options page. This option is off by default. For simple links, the browser then opens `fluxdown://download?url=...&filename=...`. The link carries only the address and an optional filename. Keep Native Messaging available for requests that need cookies, headers, or a request body.
 
-Where you'd use it depends on the platform:
+Some downloads need more information than a protocol link can carry.
 
-- **Android** — this is the *only* channel. Android browsers that support extensions (Edge, Firefox, Kiwi, and other Chromium forks) have no Native Messaging at all, so the toggle must be on for interception to reach the app. The protocol URL fires a system VIEW intent that wakes the FluxDown Android app and opens its new-download sheet with the URL — and the suggested filename, when the page provided one — already filled in; you confirm the folder and thread count and start the download there. Batch downloads (for example a multi-select from the resource panel) are delivered one link at a time, a moment apart, and merge into the same open sheet as extra lines, so a batch becomes one form with all the URLs in it.
-- **Desktop (Windows, macOS, Linux)** — the toggle works here too: with it on, downloads reach the app through the protocol handler instead of Native Messaging, landing in the same external-download flow (quick-download confirmation, or silent task creation if you enabled no-prompt downloads). Native Messaging remains the better channel — it carries cookies, headers, request method, and body, which the protocol cannot — so keep the toggle off on desktop unless Native Messaging is unavailable, for example under a browser policy that blocks it or a portable setup where the host was never registered.
+- **HLS without a `.m3u8` suffix.** With protocol mode on and no target selected, the extension sends the detected stream through local Native Messaging so FluxDown knows to read a playlist. If a batch includes such a stream, the entire batch takes the same route. Only the stream entries are marked as HLS. An explicitly selected remote target still receives the download.
+- **Separate video and audio tracks.** The extension sends both addresses together through Native Messaging or a remote server.
 
-Two limitations apply on every platform:
-
-- **No credentials travel with the link.** The protocol URL carries only the address and a filename hint — cookies, `Authorization` headers, request method, and body all stay behind in the browser. Downloads that need a logged-in session will come out as an error page or a permission denial; the protocol mode is for publicly reachable files.
-- **Paired video+audio downloads fall back to the browser.** A protocol URL can express only one address, so sniffed media that needs a separate audio track merged in can't be handed off this way — rather than produce a silent video, the extension lets the browser download it normally.
-
-It goes without saying that the [FluxDown app](/#download) must be installed on the device — without it, nothing is registered to answer the `fluxdown://` URL and the navigation fizzles.
+On **Android**, the extension opens the local app through an Android VIEW intent, regardless of the protocol toggle. It passes the original link, the suggested filename and available request headers. For detected HLS streams it also marks the corresponding HTTP or HTTPS link as a playlist, including in a batch. Confirm the downloads in the app's new-download sheet.
 
 ## Send links, images, and media to FluxDown from the right-click menu
 
@@ -79,6 +74,8 @@ The last option sends the current page's own URL to FluxDown — useful when the
 ## Detect media and downloadable resources on a page
 
 FluxDown continuously scans each page for downloadable resources — video and audio elements, streaming manifests (HLS `.m3u8`, DASH `.mpd`), subtitles, and links or network responses that look like files — combining a DOM scan with live monitoring of the page's network activity. Detected items are classified (video, audio, document, archive, image, torrent, stream, subtitle, magnet link, other) and lightly filtered, so the list stays about real downloadable content instead of every icon, ad ping, or preload fragment: very small files are dropped per type, tracker/analytics traffic is ignored, and raw streaming segments stay hidden unless they're large enough to plausibly be a real file on their own. Image sniffing is off by default, so ordinary page images don't clutter the results.
+
+If the video URL has no `.m3u8` suffix, play the video and choose the [HLS stream](/docs/en/protocols/hls-dash/) in the resource panel. The extension can recognize HLS from the response type or the playlist contents. Copying just the URL into a new task loses that information. Ordinary M3U music playlists offered as file attachments are still downloaded as files.
 
 Links found by scanning the page are capped at 200 per page by default, so very long list pages stay responsive. If a page has more files than that (for example a model library with hundreds of entries), raise **Max Resources per Page** under **Resource Sniffing** in the options page (up to 99999). Media caught from network requests doesn't count toward this limit.
 
