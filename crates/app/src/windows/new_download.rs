@@ -199,8 +199,7 @@ pub fn open(cx: &mut App, context: NewDownloadContext) {
     open_with(cx, context, Vec::new(), 0);
 }
 
-/// 系统打开的链接被 agent 拒绝时在主窗口 toast（含启动时已发生的失败）；文案按错误原因取，
-/// 分享链接的原因（本机分享、分享方离线、已过期……）与接收窗口一致。
+/// 系统打开请求被拒绝或未确认送达时在主窗口提示，包括启动期间已收到的回执。
 fn install_capture_failure_notices(cx: &mut App) {
     let mut failures = Desktop::global(cx)
         .client
@@ -208,19 +207,15 @@ fn install_capture_failure_notices(cx: &mut App) {
         .capture_failure
         .subscribe();
     cx.spawn(async move |cx| {
-        let mut pending = failures.borrow_and_update().clone();
         loop {
-            if pending.take().is_some() {
+            let pending = *failures.borrow_and_update();
+            if let Some(key) = pending {
                 cx.update(|cx| {
                     crate::windows::main::reveal(cx);
                     let Some(main) = WindowRegistry::handle(cx, &WindowKey::Main) else {
                         return;
                     };
-                    let message = Desktop::global(cx)
-                        .translator
-                        .read(cx)
-                        .text("localServiceActionFailed")
-                        .to_owned();
+                    let message = Desktop::global(cx).translator.read(cx).text(key).to_owned();
                     if let Err(error) = main.update(cx, |_, window, cx| {
                         window.push_notification(toast::error(message), cx);
                     }) {
@@ -232,7 +227,6 @@ fn install_capture_failure_notices(cx: &mut App) {
                 log::debug!("capture failure notification channel closed");
                 break;
             }
-            pending = failures.borrow_and_update().clone();
         }
     })
     .detach();
@@ -924,6 +918,18 @@ mod presence_tests {
             .map(|row| row.transaction_id.clone())
             .collect();
         assert_eq!(capture_groups_remaining(&rows, &handed), 2);
+    }
+
+    #[test]
+    fn explicit_refusal_reoffers_a_pending_route_once_without_reconnecting() {
+        let mut row = capture("not-sent", "", false);
+        row.suggested_target = Some("cloud:phone".to_owned());
+        let pending = [row];
+        let mut dispatch = CaptureDispatch::default();
+        assert_eq!(dispatch.select_captures(&pending, false).0, pending);
+        dispatch.retryable.push("not-sent".to_owned());
+        assert_eq!(dispatch.select_captures(&pending, false).0, pending);
+        assert!(dispatch.select_captures(&pending, false).0.is_empty());
     }
 
     #[test]

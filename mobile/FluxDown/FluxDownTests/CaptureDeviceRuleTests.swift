@@ -216,6 +216,32 @@ struct CaptureDeviceRuleTests {
         #expect(original.replacing(row, from: original, with: nil) == "opaque\napk=link:one\nexe=link:two")
     }
 
+    @Test @MainActor func consecutiveWarmOpensShareOneConfirmationBeforePresentation() throws {
+        var state = HostState()
+        state.connection = .live
+        state.sections[HostSection.agentPreferences] = try ProtocolJSON.encode(
+            AgentPreferencesDto(values: [CaptureDeviceRule.preferenceKey: .string("zip=link:desktop")]),
+            what: "capture preferences"
+        )
+        let source = try deepLink("https://host.test/first.zip")
+        let plan = try #require(source.plan(in: state))
+        let first = PendingExternalCapture(sessionGeneration: 3, capture: plan.capture, needsConfirmation: true)
+        let before = first.confirmAfter.advanced(by: .milliseconds(-1))
+        #expect(first.confirmation(followedBy: [], in: state, now: before, willDispatch: { $0.attemptSilent }) == nil)
+
+        let next = try deepLink("https://host.test/second.zip")
+        let queued = [
+            PendingExternalCapture(sessionGeneration: 3, capture: next),
+            PendingExternalCapture(sessionGeneration: 3, capture: try deepLink("https://host.test/local.pdf"))
+        ]
+        let confirmation = try #require(first.confirmation(
+            followedBy: queued[...], in: state, now: first.confirmAfter, willDispatch: { $0.attemptSilent }
+        ))
+        let form = NewDownloadForm(state: state, confirmation: confirmation)
+        #expect(form.targetId == "link:desktop")
+        #expect(form.dispatchItems().map(\.entry.url) == [source.link, next.link])
+    }
+
     @Test @MainActor func sameTargetPrefillDispatchesEachFilenameAndRequiresExplicitTargetForAddedLinks() throws {
         var first = try deepLink("https://host.test/one", [URLQueryItem(name: "filename", value: "one.zip")])
         var second = try deepLink("https://host.test/two", [URLQueryItem(name: "filename", value: "two.zip")])

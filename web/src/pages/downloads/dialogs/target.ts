@@ -3,6 +3,7 @@
 import { RpcError } from '../../../lib/rpc/error'
 import { isAbsolutePath } from '../../../lib/rpc/protocol/agent'
 import type {
+  CaptureResolveParams,
   CloudDevice,
   LinkDeviceInfo,
   LinkDispatchParams,
@@ -224,6 +225,20 @@ export function pathExample(style: PathStyle | null): string {
 interface DispatchInput {
   url: string
   fileName?: string
+}
+
+export function routedCaptureParams(
+  capture: PendingCaptureDto,
+  input: DispatchInput,
+  saveDir: string,
+  selectedTarget?: string,
+): CaptureResolveParams {
+  return {
+    transactionId: capture.transactionId,
+    accepted: true,
+    routeTarget: selectedTarget ?? capture.suggestedTarget,
+    request: { url: input.url, fileName: input.fileName ?? '', saveDir },
+  }
 }
 
 function optionalFields(input: DispatchInput, saveDir: string): { fileName?: string; saveDir?: string } {

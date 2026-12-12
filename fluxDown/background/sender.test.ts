@@ -15,7 +15,7 @@ const nativeDownloadUrls: string[] = [];
 const nativeTaskReplies: Record<string, unknown>[] = [];
 const nativeTaskPosts: { action: string; taskId?: string; op?: string; connection: object }[] = [];
 let nativeDownloadReply: Record<string, unknown> | undefined;
-let heldNativeDownload: { url: string; reply?: () => void } | undefined;
+let heldNativeDownload: { url: string; reply?: (data?: object) => void } | undefined;
 const availableDownloads = new Map<number, Browser.downloads.DownloadItem>();
 const erasedDownloads = new Set<number>();
 async function interruptDownload(id: number) {
@@ -63,10 +63,11 @@ mock.module("wxt/browser", () => ({
           onMessage: { addListener: (listener: typeof onMessage) => { onMessage = listener; } },
           onDisconnect: { addListener: () => {} },
           disconnect: () => { connected = false; },
-          postMessage: ({ action, url, msg_id, taskId, op }: {
-            action: string; url?: string; msg_id: number; taskId?: string; op?: string;
+          postMessage: ({ action, url, items, msg_id, taskId, op }: {
+            action: string; url?: string; items?: { url: string }[]; msg_id: number; taskId?: string; op?: string;
           }) => {
-            if (action === "download" && url) nativeDownloadUrls.push(url);
+            const firstUrl = action === "batch_download" ? items?.[0]?.url : action === "download" ? url : undefined;
+            if (firstUrl) nativeDownloadUrls.push(firstUrl);
             let reply = action === "download" ? nativeDownloadReply : undefined;
             if (action === "task_op" || action === "open_file" || action === "reveal_file") {
               nativeTaskPosts.push({ action, taskId, op, connection });
@@ -75,8 +76,8 @@ mock.module("wxt/browser", () => ({
             const receive = () => {
               if (connected) onMessage({ success: false, message: "timeout", ...reply, msg_id });
             };
-            if (action === "download" && heldNativeDownload && url === heldNativeDownload.url) {
-              heldNativeDownload.reply = () => { if (connected) onMessage({ success: true, msg_id }); };
+            if (heldNativeDownload && firstUrl === heldNativeDownload.url) {
+              heldNativeDownload.reply = (data) => { if (connected) onMessage({ success: true, msg_id, data }); };
             } else {
               queueMicrotask(receive);
             }
@@ -1124,6 +1125,31 @@ test("a reachable automatic route stays available after an uncertain remote deli
   expect(browserDownload).not.toHaveBeenCalled();
 });
 
+test("native capture waits for a 13s receipt and two 10s dispatches without replaying either request", async () => {
+  vi.useFakeTimers();
+  try {
+    for (const delays of [[13_000], [10_000, 10_000]]) {
+      nativeDownloadUrls.length = 0;
+      const items = delays.map((_, index) => ({ url: `${url}&part=${index}` }));
+      const held: NonNullable<typeof heldNativeDownload> = { url: items[0].url };
+      heldNativeDownload = held;
+      const result = items.length === 1
+        ? nativeMessaging.nmhSendDownloadRequest(items[0])
+        : nativeMessaging.nmhSendBatchDownloadRequest(items);
+      for (const delay of delays) {
+        vi.advanceTimersByTime(delay);
+        await flushBrowserEvents();
+      }
+      const data = { dispatchedCount: items.length, taskIds: items.map((_, index) => `created-${index}`) };
+      held.reply!(data);
+      expect(await result).toMatchObject({ success: true, data });
+      expect(nativeDownloadUrls).toEqual([items[0].url]);
+    }
+  } finally {
+    heldNativeDownload = undefined;
+  }
+});
+
 test("an uncertain automatic reply can refresh routes without disconnecting another admission", async () => {
   const settings = await getCachedSettings();
   settings.remoteMode = "off";
@@ -1425,6 +1451,39 @@ test("a fresh manual URL never takes credentials from an unrelated transaction f
   await sendToFluxDown({ url, tabId: 11 });
   expect(dispatched[0].cookies).toBe("");
   expect(dispatched[0].headers).toEqual({ "User-Agent": navigator.userAgent });
+});
+
+test("a manual batch ignores another tab's POST and keeps a timed-out cookie lookup local", async () => {
+  // Both modules must load after the browser fixture is installed.
+  const { browser } = await import("wxt/browser");
+  const { downloadManualUrls } = await import("./downloads");
+  const { onBeforeRequest, onSendHeaders } = listenForRequests();
+  const post = { url, requestId: "another-tab", method: "POST", type: "main_frame", tabId: 22,
+    frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
+  onBeforeRequest({ ...post, requestBody: { formData: { private: ["other-tab"] } } });
+  onSendHeaders({ ...post, requestHeaders: [{ name: "Authorization", value: "Bearer private" }] });
+  const late = Promise.withResolvers<Browser.cookies.Cookie[]>();
+  const cookies = spyOn(browser.cookies, "getAll").mockReturnValueOnce(late.promise).mockResolvedValueOnce([]);
+  const batch = spyOn(dispatch, "sendBatchDownloadRequest").mockResolvedValue({ success: true, channel: "local" });
+  vi.useFakeTimers();
+  try {
+    const result = downloadManualUrls([url, `${url}&public`], "https://oa.example.com/page", 11);
+    await flushBrowserEvents();
+    expect(cookies).toHaveBeenCalledWith({ url, storeId: "test-store" });
+    vi.advanceTimersByTime(501);
+    expect(await result).toMatchObject({ success: true });
+    const [first, second] = batch.mock.calls[0][0];
+    expect(first).toMatchObject({ url, cookies: "", routingHints: { contextUnknown: true } });
+    expect(first.headers).toEqual({ "User-Agent": navigator.userAgent });
+    expect(first.method).toBeUndefined();
+    expect(first.body).toBeUndefined();
+    expect(second.routingHints?.contextUnknown).toBeUndefined();
+    expect(requestRecordCache.getForRequest(url, post.requestId)).toMatchObject({ method: "POST", hasBody: true });
+  } finally {
+    late.resolve([]);
+    batch.mockRestore();
+    cookies.mockRestore();
+  }
 });
 
 test("a POST-to-GET redirect can be taken over using only the final request's own headers", async () => {

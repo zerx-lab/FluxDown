@@ -1230,6 +1230,41 @@ mod tests {
     }
 
     #[test]
+    fn embedded_schemes_keep_the_original_capture_confirmation() {
+        use crate::model::new_download::{build_remote_items, parse_manual_input};
+
+        for nested in ["magnet:?xt=embedded", "ed2k://|file|embedded|"] {
+            let url = format!("https://host.test/a.zip?next={nested}");
+            let mut pending = vec![
+                serde_json::from_value(serde_json::json!({
+                    "transactionId": "tx", "url": url, "createdAtUnixMs": 0,
+                    "suggestedTarget": "link:fp"
+                }))
+                .unwrap(),
+            ];
+            let draft = format!("{url}\n  out=report.pdf");
+            let parsed = parse_manual_input(&draft, &Default::default());
+            let mut submission = remote(DispatchTarget::Paired("fp".into()), &[], None);
+            submission.remember_target = None;
+            (submission.items, submission.captures) =
+                build_remote_items(&parsed.entries, "", &mut pending, true, || {
+                    "cloud:alias".to_owned()
+                });
+            let plan = NewDownloadSubmission::Remote(submission).plan();
+            let [DownloadsCommand::CaptureResolve(params, _)] = plan.commands.as_slice() else {
+                panic!("expected a single routed capture confirmation");
+            };
+            assert!(params.accepted);
+            assert_eq!(params.transaction_id, "tx");
+            assert_eq!(params.route_target.as_deref(), Some("link:fp"));
+            let request = params.request.as_ref().unwrap();
+            assert_eq!(request.url, url);
+            assert_eq!(request.file_name, "report.pdf");
+            assert!(pending.is_empty() && plan.best_effort.is_empty());
+        }
+    }
+
+    #[test]
     fn only_definitely_rejected_routed_captures_are_retryable() {
         let mut submission = remote(
             DispatchTarget::Paired("fingerprint".to_owned()),

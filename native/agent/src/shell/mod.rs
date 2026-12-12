@@ -762,8 +762,15 @@ async fn submit_opened_urls(gateway: &crate::gateway::GatewayService, urls: Vec<
         } else {
             continue;
         };
-        if let Err(error) = result {
-            tracing::warn!(code = ?error.code, "could not submit opened link");
+        match result {
+            Ok(receipt) => {
+                if let Some(key) =
+                    fluxdown_protocol::capture_link::system_open_delivery_notice(&receipt)
+                {
+                    gateway.notify_system_open_issue(key);
+                }
+            }
+            Err(error) => tracing::warn!(code = ?error.code, "could not submit opened link"),
         }
     }
 }

@@ -9,7 +9,7 @@ use fluxdown_protocol::{
     PendingCaptureDto,
 };
 
-use crate::submission::OfflineItem;
+use crate::submission::{OfflineItem, RemoteItem};
 
 use super::aria2c::{RequestHints, join_continuations, parse_command};
 use super::save_dir_category::predict_save_dir;
@@ -216,7 +216,7 @@ pub(crate) fn check_subfolder(path: &std::path::Path) -> Result<(), SubfolderErr
 ///   以链接开头的缩进行（从网页 / 聊天复制常带前导空白）按普通行解析；
 /// - 零宽字符与 BOM（U+200B/C/D、U+2060、U+FEFF）先整体剔除，它们不可见且不属于链接；
 /// - `#` 开头为注释，空行跳过；
-/// - 含 `magnet:?` / `ed2k://` 时从该位置截取到行尾；
+/// - 手动输入的完整 URL 原样保留；混合文本中含 `magnet:?` / `ed2k://` 时从该位置截取到行尾；
 /// - 其余行：`loose` 为 true 时取行内首个 `http(s)/ftp/thunder` 链接并去掉尾部标点
 ///   （TXT 导入），否则要求链接位于行首（手动输入）。`thunder://` 原样保留，由引擎
 ///   建任务时解出真实地址（#696）。
@@ -290,6 +290,12 @@ fn parse_input_impl(
             }
             current = produced.pop();
             entries.extend(produced);
+            continue;
+        }
+        // Preserve complete capture URLs before looking for schemes embedded in prose.
+        if !loose && leading_url(trimmed) == Some(trimmed) {
+            current = Some(UrlEntry::with_url(trimmed));
+            current_manual = literal_urls.is_some_and(|urls| !urls.contains(trimmed));
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
@@ -840,6 +846,48 @@ pub(crate) struct OfflineDraft {
     pub(crate) http_password: String,
     /// 单条时用户改过的文件名（空 = 未改）。
     pub(crate) rename: String,
+}
+
+// Routed items resolve their own transactions. Only plain captures need a separate dismissal.
+pub(crate) fn build_remote_items(
+    entries: &[UrlEntry],
+    rename: &str,
+    captures: &mut Vec<PendingCaptureDto>,
+    inferred: bool,
+    selected_target: impl Fn() -> String,
+) -> (Vec<RemoteItem>, Vec<String>) {
+    let mut dismiss = Vec::new();
+    let items = entries
+        .iter()
+        .map(|entry| {
+            let name = if entries.len() == 1 && !rename.is_empty() {
+                rename
+            } else {
+                &entry.file_name
+            };
+            let capture_route = captures
+                .iter()
+                .position(|capture| capture.url == entry.url)
+                .and_then(|index| {
+                    let capture = captures.remove(index);
+                    if capture.suggested_target.is_none() && capture.routing_error.is_none() {
+                        dismiss.push(capture.transaction_id);
+                        return None;
+                    }
+                    let target = capture
+                        .suggested_target
+                        .filter(|_| inferred)
+                        .unwrap_or_else(&selected_target);
+                    Some((capture.transaction_id, target))
+                });
+            RemoteItem {
+                url: entry.url.clone(),
+                file_name: (!name.is_empty()).then(|| name.to_owned()),
+                capture_route,
+            }
+        })
+        .collect();
+    (items, dismiss)
 }
 
 /// http(s) 直链（云端取源请求与外部捕获只对它们有意义）。

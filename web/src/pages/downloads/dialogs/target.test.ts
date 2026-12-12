@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { RpcError, transportError } from '../../../lib/rpc/error'
 import type { CloudDevice, LinkDeviceInfo, PendingCaptureDto } from '../../../lib/rpc'
-import { parseManualInput } from './model'
+import { appendLiteralEntries, captureEntry, parseEntries, parseManualInput } from './model'
 import {
   buildRemoteTargets,
   captureAllowsRemote,
@@ -21,6 +21,7 @@ import {
   remoteDispatchParams,
   resolveDownloadDestination,
   resolveTargetValue,
+  routedCaptureParams,
 } from './target'
 import type { CaptureDeliveryEvidence } from './target'
 import { mergeDevices } from '../model/devices'
@@ -43,6 +44,24 @@ function cloud(over: Partial<CloudDevice>): CloudDevice {
     isCurrent: false,
     ...over,
   }
+}
+
+for (const nested of ['magnet:?xt=embedded', 'ed2k://|file|embedded|']) {
+  test(`a capture containing ${nested} confirms its original URL and exact route`, () => {
+    const url = `https://host.test/a.zip?next=${nested}`
+    const capture: PendingCaptureDto = {
+      transactionId: 'tx', url, fileName: 'report.pdf', suggestedTarget: 'link:fp',
+      createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '', hasCookies: false, headerNames: [],
+    }
+    const draft = appendLiteralEntries({ text: '', literalUrls: new Set() }, [captureEntry(url, capture.fileName)])
+    const { entries } = parseManualInput(draft.text, draft.literalUrls)
+    expect(inferredDestinationStillApplies('link:fp', [capture], entries, false)).toBe(true)
+    expect(routedCaptureParams(capture, entries[0]!, '')).toEqual({
+      transactionId: 'tx', accepted: true, routeTarget: 'link:fp',
+      request: { url, fileName: 'report.pdf', saveDir: '' },
+    })
+    expect(parseEntries(`Link: ${nested}`, false).map((entry) => entry.url)).toEqual([nested])
+  })
 }
 
 test('routed captures stay bound to their live paired alias and keep browser context local', () => {

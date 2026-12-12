@@ -28,6 +28,8 @@ function recordIssue(issue: BatchIssue, { deliveryUncertain, warning }: SendResu
 }
 
 function withIssue(result: SendResult, issue: BatchIssue): SendResult {
+  // A confirmed rejection must not inherit a previous chunk's pending confirmation toast.
+  if (!result.success && !issue.deliveryUncertain) return result;
   const summary = { ...result, ...issue };
   if (summary.warning === undefined) delete summary.warning;
   return summary;

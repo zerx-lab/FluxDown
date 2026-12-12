@@ -106,6 +106,27 @@ pub fn system_link_capture_params(url: &str) -> serde_json::Value {
     })
 }
 
+/// 系统打开请求已受理，但远端投递未必成功。回执不明时优先提示核对，不能建议整批重试。
+///
+/// ```
+/// use fluxdown_protocol::capture_link::system_open_delivery_notice;
+/// use serde_json::json;
+/// assert_eq!(system_open_delivery_notice(&json!({"failedCount": 1, "uncertainCount": 1})),
+///            Some("captureRoutingDeliveryUncertain"));
+/// assert_eq!(system_open_delivery_notice(&json!({"failedCount": 1})),
+///            Some("captureRoutingDispatchFailed"));
+/// assert_eq!(system_open_delivery_notice(&json!({"uncertainCount": 0})), None);
+/// ```
+#[must_use]
+pub fn system_open_delivery_notice(receipt: &serde_json::Value) -> Option<&'static str> {
+    let any = |key: &str| receipt[key].as_u64().is_some_and(|count| count > 0);
+    if any("uncertainCount") {
+        Some("captureRoutingDeliveryUncertain")
+    } else {
+        any("failedCount").then_some("captureRoutingDispatchFailed")
+    }
+}
+
 /// 去掉 `fluxdown:` 与其后的 `/`；不是深链时为 `None`。
 fn deep_link_rest(value: &str) -> Option<&str> {
     const SCHEME: &str = "fluxdown:";

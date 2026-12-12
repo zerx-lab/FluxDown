@@ -25,9 +25,8 @@ pub(crate) struct SubmissionGate {
     boundary: Arc<tokio::sync::Mutex<()>>,
     controls: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     pub(crate) interruption: tokio::sync::watch::Sender<Option<String>>,
-    /// 系统打开 / 拖入的链接或种子文件被 agent 拒绝（分享链接解析失败、不支持等）：
-    /// 界面据此提示用户，而不是静默什么都不发生。每次发送都会唤醒订阅者。
-    pub(crate) capture_failure: tokio::sync::watch::Sender<Option<fluxdown_protocol::RpcErrorData>>,
+    /// 系统打开链接或种子文件时的错误提示键，保留启动期间的下发结果供主窗口展示。
+    pub(crate) capture_failure: tokio::sync::watch::Sender<Option<&'static str>>,
 }
 
 #[derive(Clone, Copy, Default)]

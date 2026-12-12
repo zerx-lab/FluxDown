@@ -32,6 +32,7 @@ data class ExternalDownload(
     val routingDispatchFailed: Boolean = false,
     val pageReferrerHint: Boolean = false,
     val fallbackUserAgentHint: Boolean = false,
+    val contextUnknown: Boolean = false,
 ) {
     /**
      * 命中分类（且该分类配置了目录）的保存目录，规则同 agent `capture.rs::with_category_dir`：
@@ -116,9 +117,10 @@ object ExternalIntake {
         return normalize(
             raw, fileName.orEmpty(), cookie.orEmpty(), referer.orEmpty(), headers,
             saveDir = saveDir,
-            lossy = lossyHeaders || lossyUa || (routingHintsJson != null && !validHints) ||
-                hints?.get("contextUnknown").boolOrNull == true,
+            lossy = lossyHeaders || lossyUa || (routingHintsJson != null && !validHints),
         )?.copy(
+            // A failed browser Cookie lookup is not a damaged payload. Keep local editing available.
+            contextUnknown = validHints && hints?.get("contextUnknown").boolOrNull == true,
             pageReferrerHint = validHints && hints?.get("pageReferrer").boolOrNull == true,
             fallbackUserAgentHint = validHints && headerUa != null && hints?.get("fallbackUserAgent").boolOrNull == true,
         )

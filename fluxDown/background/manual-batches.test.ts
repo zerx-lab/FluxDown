@@ -77,6 +77,23 @@ test("a link selection over the per-request cap keeps one destination and sends 
   ]);
 });
 
+test("a full queue rejecting link 1001 is not hidden by the first chunk's pending confirmations", async () => {
+  const { actions, sendUrlChunk } = setup(remote);
+  const full = { ...rejected, message: "queue_full" };
+  sendUrlChunk.mockResolvedValueOnce({ ...sent, warning: "1000 pending confirmations" }).mockResolvedValueOnce(full);
+
+  expect(await actions.downloadManualUrls(links, referrer, tabId)).toEqual(full);
+  expect(sendUrlChunk).toHaveBeenCalledTimes(2);
+});
+
+test("a pending resource does not hide an earlier candidate rejection", async () => {
+  const { actions, sendCandidate, sendResources } = setup(remote);
+  sendCandidate.mockResolvedValueOnce(rejected);
+  sendResources.mockResolvedValueOnce({ ...sent, warning: "Waiting for confirmation" });
+
+  expect(await actions.downloadSelection(tabId, candidates, resourceIds)).toEqual(rejected);
+});
+
 test("a later successful link chunk does not erase earlier delivery uncertainty", async () => {
   const { actions, sendUrlChunk } = setup(remote);
   sendUrlChunk.mockResolvedValueOnce({ ...sent, deliveryUncertain: true });

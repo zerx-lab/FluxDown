@@ -184,6 +184,36 @@ nonisolated struct ExternalCapture: Hashable {
     }
 }
 
+struct PendingExternalCapture {
+    let sessionGeneration: UInt64
+    var capture: ExternalCapture
+    var needsConfirmation = false
+    // Bound the burst from the first arrival, so continued opens cannot starve presentation.
+    let confirmAfter: ContinuousClock.Instant = .now.advanced(by: .seconds(1))
+
+    func confirmation(
+        followedBy pending: ArraySlice<Self>,
+        in state: HostState,
+        now: ContinuousClock.Instant = .now,
+        willDispatch: ((capture: ExternalCapture, attemptSilent: Bool)) -> Bool
+    ) -> CaptureConfirmation? {
+        guard needsConfirmation, now >= confirmAfter else { return nil }
+        var group = CaptureConfirmation(capture, sessionGeneration: sessionGeneration)
+        for next in pending {
+            guard next.sessionGeneration == sessionGeneration else { break }
+            let item: ExternalCapture
+            if next.needsConfirmation {
+                item = next.capture
+            } else {
+                guard let plan = next.capture.plan(in: state), !willDispatch(plan) else { break }
+                item = plan.capture
+            }
+            guard group.append(item, sessionGeneration: next.sessionGeneration) else { break }
+        }
+        return group
+    }
+}
+
 /// A confirmation only groups queued captures that can share form-wide options. Source-specific
 /// names and HTTP context remain attached to their exact URLs, not to the order of editable rows.
 nonisolated struct CaptureConfirmation: Hashable {

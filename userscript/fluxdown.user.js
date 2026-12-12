@@ -106,6 +106,10 @@
   const STR = {
     zh: {
       sent: '已发送到 FluxDown：{0}',
+      deliveryFailed: 'FluxDown 已受理，但投递失败，请查看应用后再重试',
+      deliveryUnknown: 'FluxDown 已受理，投递结果不明，请先查看应用，避免重复下载',
+      deliveryPending: 'FluxDown 已受理，请在应用中确认下载',
+      deliveryCounts: '已受理 {0}/{1} 个，其中投递失败 {2} 个，结果不明 {3} 个，待确认 {4} 个。请在 FluxDown 查看，勿整批重试',
       errToken: 'FluxDown 拒绝请求：Token 缺失或错误',
       errTakeoverOff: 'FluxDown 未开启浏览器脚本接管',
       errQueueFull: 'FluxDown 待确认队列已满',
@@ -153,6 +157,10 @@
     },
     en: {
       sent: 'Sent to FluxDown: {0}',
+      deliveryFailed: 'FluxDown accepted the request, but delivery failed. Check the app before retrying',
+      deliveryUnknown: 'FluxDown accepted the request, but delivery is uncertain. Check the app before retrying',
+      deliveryPending: 'FluxDown accepted the request. Confirm the download in the app',
+      deliveryCounts: 'FluxDown accepted {0}/{1}: {2} failed, {3} uncertain, {4} pending confirmation. Check the app before retrying individual items',
       errToken: 'FluxDown rejected the request: missing or wrong token',
       errTakeoverOff: 'FluxDown browser-script capture is turned off',
       errQueueFull: 'FluxDown confirmation queue is full',
@@ -488,7 +496,15 @@
       const { status } = r;
       if (status >= 200 && status < 300 && reply?.success === true) {
         if (origin === base()) lastPing = { origin, alive: true, ts: Date.now() };
-        return { outcome: 'accepted' };
+        const data = reply.data;
+        const failed = data?.failedCount ?? 0;
+        const uncertain = data?.uncertainCount ?? 0;
+        const pending = data?.pendingCount ?? (Array.isArray(data?.transactionIds)
+          ? data.transactionIds.filter((id) => typeof id === 'string' && id.length > 0).length : 0);
+        const size = payload.urls?.length ?? 1;
+        if (![failed, uncertain, pending].every((count) => Number.isSafeInteger(count) && count >= 0) ||
+            failed + uncertain + pending > size) return unconfirmedAdmission(origin);
+        return { outcome: 'accepted', failed, uncertain, pending };
       }
       // Only known pre-admission failures prove browser fallback is safe.
       if (reply?.success === false &&
@@ -504,7 +520,7 @@
     }
   }
 
-  // 服务端待确认队列上限为 64，单批不超过它以免整批被拒。
+  // Keep chunks small enough for older agents with a 64-item confirmation queue.
   const BATCH_CHUNK = 50;
 
   function sendBatch(urls) {
@@ -517,14 +533,17 @@
 
   // Stop at the first unconfirmed chunk; never replay any part of it.
   async function sendBatchChunked(urls) {
-    let sent = 0;
+    const totals = { admitted: 0, failed: 0, uncertain: 0, pending: 0 };
     for (let i = 0; i < urls.length; i += BATCH_CHUNK) {
       const chunk = urls.slice(i, i + BATCH_CHUNK);
       const r = await sendBatch(chunk);
-      if (r.outcome !== 'accepted') return { sent, ...r };
-      sent += chunk.length;
+      if (r.outcome !== 'accepted') return { ...totals, ...r };
+      totals.admitted += chunk.length;
+      totals.failed += r.failed;
+      totals.uncertain += r.uncertain;
+      totals.pending += r.pending;
     }
-    return { sent, outcome: 'accepted' };
+    return { ...totals, outcome: 'accepted' };
   }
 
   // `<a download>` 的文件名：浏览器对跨源链接忽略 download 属性（文件名由服务器
@@ -559,8 +578,11 @@
     opts = opts || {};
     const res = await sendAdmission('/download', buildPayload(url, opts));
     if (res.outcome === 'accepted') {
-      toast(t('sent', opts.filename || filenameOf(url) || url));
-      return true;
+      if (res.failed) toast(t('deliveryFailed'), true);
+      else if (res.uncertain) toast(t('deliveryUnknown'), true);
+      else if (res.pending) toast(t('deliveryPending'));
+      else toast(t('sent', opts.filename || filenameOf(url) || url));
+      return !res.failed && !res.uncertain;
     }
     if (res.outcome === 'uncertain') {
       toast(t('errUncertain'), true);
@@ -1019,11 +1041,19 @@
   }
 
   function reportBatch(res, total, okKey) {
-    if (res.sent === total) toast(t(okKey, total));
-    else if (res.outcome === 'uncertain') toast(t('batchUncertain', res.sent, total), true);
-    else if (res.code === 'queue_full') toast(t('batchFull', res.sent, total), true);
-    else if (res.sent > 0) toast(t('batchPartial', res.sent, total), true);
-    else toast(t('sendFail'), true);
+    const { admitted, failed, uncertain, pending } = res;
+    const details = failed || uncertain || pending
+      ? t('deliveryCounts', admitted, total, failed, uncertain, pending) : '';
+    if (res.outcome === 'accepted') {
+      toast(details || t(okKey, total), Boolean(failed || uncertain));
+      return;
+    }
+    let reason;
+    if (res.outcome === 'uncertain') reason = t('batchUncertain', admitted, total);
+    else if (res.code === 'queue_full') reason = t('batchFull', admitted, total);
+    else if (admitted > 0) reason = t('batchPartial', admitted, total);
+    else reason = t('sendFail');
+    toast(details ? `${reason}\n${details}` : reason, true);
   }
 
   async function downloadAllLinks() {

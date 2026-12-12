@@ -22,12 +22,6 @@ struct RootView: View {
     @State private var externalCaptures: [PendingExternalCapture] = []
     @State private var externalDispatchInFlight = false
 
-    private struct PendingExternalCapture {
-        let sessionGeneration: UInt64
-        var capture: ExternalCapture
-        var needsConfirmation = false
-    }
-
     var body: some View {
         Group {
             if let actions {
@@ -39,6 +33,13 @@ struct RootView: View {
             }
         }
         .onOpenURL(perform: handle)
+        .task(id: externalCaptures.first?.confirmAfter) {
+            guard let deadline = externalCaptures.first?.confirmAfter else { return }
+            do {
+                try await ContinuousClock().sleep(until: deadline)
+            } catch { return }
+            presentNextSelection()
+        }
     }
 
     private var shell: some View {
@@ -139,7 +140,8 @@ struct RootView: View {
     private func presentNextSelection() {
         drainExternalCaptures()
         let router = container.router
-        guard router.sheet == nil, presented == nil, !externalDispatchInFlight else { return }
+        guard router.sheet == nil, presented == nil, !externalDispatchInFlight,
+              externalCaptures.first?.needsConfirmation != true else { return }
         let pending = container.store.state.selections.presentable
         router.dismissedSelections.formIntersection(pending.map(\.requestId))
         if let next = pending.first(where: { !router.dismissedSelections.contains($0.requestId) }) {
@@ -221,23 +223,12 @@ struct RootView: View {
                 next.needsConfirmation = true
                 externalCaptures[0] = next
             }
-            guard router.sheet == nil, presented == nil else { return }
-            var confirmation = CaptureConfirmation(next.capture, sessionGeneration: generation)
-            var count = 1
-            // Only take adjacent queued confirmations. Never mutate a presented draft or reorder a silent dispatch.
-            for pending in externalCaptures.dropFirst() {
-                guard pending.sessionGeneration == generation else { break }
-                let capture: ExternalCapture
-                if pending.needsConfirmation {
-                    capture = pending.capture
-                } else {
-                    guard let plan = pending.capture.plan(in: state), silentTarget(plan, state: state) == nil else { break }
-                    capture = plan.capture
-                }
-                guard confirmation.append(capture, sessionGeneration: pending.sessionGeneration) else { break }
-                count += 1
-            }
-            externalCaptures.removeFirst(count)
+            guard router.sheet == nil, presented == nil,
+                  let confirmation = next.confirmation(
+                      followedBy: externalCaptures.dropFirst(), in: state,
+                      willDispatch: { silentTarget($0, state: state) != nil }
+                  ) else { return }
+            externalCaptures.removeFirst(confirmation.captures.count)
             router.sheet = .externalDownload(confirmation, UUID())
             return
         }

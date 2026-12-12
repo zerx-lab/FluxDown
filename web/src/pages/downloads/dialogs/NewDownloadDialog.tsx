@@ -49,7 +49,7 @@ import {
   saveDirChoices,
 } from '../../../lib/saveDirHistory'
 import { accountErrorKey } from '../../settings/sections/account/errorText'
-import { buildRemoteTargets, captureAllowsRemote, captureContextUnavailable, captureGroup, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, inferredDestinationStillApplies, isRoutedCapture, LOCAL_TARGET, linkDispatchParams, localCaptureSaveDir, markUnsentCaptures, pathExample, rawDispatchError, reconcileCaptures, remainingCaptureGroups, remoteDispatchParams, resolveDownloadDestination, uncertainDispatch } from './target'
+import { buildRemoteTargets, captureAllowsRemote, captureContextUnavailable, captureGroup, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, inferredDestinationStillApplies, isRoutedCapture, LOCAL_TARGET, linkDispatchParams, localCaptureSaveDir, markUnsentCaptures, pathExample, rawDispatchError, reconcileCaptures, remainingCaptureGroups, remoteDispatchParams, resolveDownloadDestination, routedCaptureParams, uncertainDispatch } from './target'
 import type { CaptureDeliveryEvidence, RemoteTarget } from './target'
 import { queueLabel } from './utils'
 
@@ -649,12 +649,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       }
       if (capture && isRoutedCapture(capture)) {
         try {
-          const receipt = await rpc.agent.capture.resolve({
-            transactionId: capture.transactionId,
-            accepted: true,
-            routeTarget: targetEdited ? remote.value : capture.suggestedTarget,
-            request: { ...input, saveDir: remoteSaveDir },
-          })
+          const receipt = await rpc.agent.capture.resolve(
+            routedCaptureParams(capture, input, remoteSaveDir, targetEdited ? remote.value : undefined),
+          )
           forgetCapture(capture.transactionId)
           if ('deliveryStatus' in receipt && receipt.deliveryStatus === 'uncertain') return 'uncertain'
         } catch (error) {

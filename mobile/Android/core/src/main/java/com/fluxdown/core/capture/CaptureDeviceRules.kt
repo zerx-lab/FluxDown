@@ -63,7 +63,7 @@ object CaptureDeviceRules {
         download.cookies.isNotBlank() || (download.referrer.isNotBlank() && !download.pageReferrerHint) ||
             (download.headers.isNotEmpty() &&
                 !(download.fallbackUserAgentHint && download.headers.size == 1 && "User-Agent" in download.headers)) ||
-            download.hasUnusableRoutingContext || !download.saveDir.isNullOrBlank()
+            download.contextUnknown || download.hasUnusableRoutingContext || !download.saveDir.isNullOrBlank()
 
     fun targets(state: HostState): List<DispatchTarget> {
         val live = state.connection == Connection.Live

@@ -3354,6 +3354,7 @@ mod tests {
         let capture = Arc::new(
             CaptureService::new(daemon, events, shell).with_dispatch(harness.service.clone(), None),
         );
+        let mut frames = harness.service.events.subscribe();
         let url = "https://example.test/file.zip";
         let referer = "https://example.test/source-page";
         let request = serde_json::from_value(json!({
@@ -3371,6 +3372,13 @@ mod tests {
         assert_eq!(receipt["dispatchedCount"], 1);
         assert_eq!(receipt["transactionIds"], json!([null]));
         assert!(capture.list().await.is_empty());
+        while !frames.is_empty() {
+            let frame = frames.try_recv().expect("silent capture event");
+            assert!(!matches!(
+                &frame.event,
+                fluxdown_protocol::ServiceEvent::Agent(AgentEvent::PendingCapturesChanged(_))
+            ));
+        }
 
         let request = serde_json::from_value(json!({
             "url": url,
@@ -3446,10 +3454,33 @@ mod tests {
         )
         .await
         .expect("capture started credential refresh");
-        tokio::time::pause();
-        tokio::time::advance(std::time::Duration::from_secs(25)).await;
-        let receipt = capture_job.await.unwrap();
-        tokio::time::resume();
+        // A user confirmation on the live gateway waits on the same refresh.
+        // Neither route has crossed the task POST boundary when the budget expires.
+        let id = &pending[1].transaction_id;
+        let receipt = {
+            let manual = capture.resolve_routed(id, "cloud:phone".to_owned(), None);
+            tokio::pin!(manual);
+            assert!(futures_util::poll!(&mut manual).is_pending());
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(25)).await;
+            let receipt = capture_job.await.unwrap();
+            let result = manual.await;
+            tokio::time::resume();
+            assert!(matches!(
+                result,
+                Err(crate::capture::CaptureError::NotDelivered)
+            ));
+            receipt
+        };
+        harness.service.events.inspect(|snapshot| {
+            assert!(
+                snapshot
+                    .pending_captures
+                    .iter()
+                    .any(|row| &row.transaction_id == id)
+            );
+        });
+        assert_eq!(harness.mock.commands.lock().await.len(), 3);
         let pending = capture.list().await;
         let row = pending.iter().find(|row| row.url == refresh_url).unwrap();
         assert_eq!(receipt["transactionIds"], json!([row.transaction_id]));

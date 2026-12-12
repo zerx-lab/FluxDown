@@ -811,13 +811,24 @@ pub(crate) fn submit_captures_detached(
     let calls = capture_calls(client, urls, files);
     let failures = client.clone();
     client.spawn_background(async move {
+        let mut warned_uncertain = false;
         for (kind, future) in calls {
-            if let Err(error) = future.await {
-                log::warn!("failed to submit captured {kind}: {:?}", error.code);
-                failures
-                    .submissions
-                    .capture_failure
-                    .send_replace(Some(error));
+            let notice = match future.await {
+                Ok(receipt) => {
+                    fluxdown_protocol::capture_link::system_open_delivery_notice(&receipt)
+                }
+                Err(error) => {
+                    log::warn!("failed to submit captured {kind}: {:?}", error.code);
+                    Some("localServiceActionFailed")
+                }
+            };
+            // The startup watch retains one message. Never replace "check before retrying"
+            // with a later rejection that suggests an immediate retry.
+            if let Some(key) = notice
+                && !warned_uncertain
+            {
+                warned_uncertain = key == "captureRoutingDeliveryUncertain";
+                failures.submissions.capture_failure.send_replace(Some(key));
             }
         }
         if done.send(()).is_err() {

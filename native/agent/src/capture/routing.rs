@@ -295,22 +295,30 @@ impl CaptureService {
             let delivered = match result {
                 Ok(delivered) => delivered,
                 Err(error) => {
+                    drop(claim);
                     if let Some(row) = pending
                         .iter_mut()
                         .find(|row| row.public.transaction_id == id)
                     {
-                        if !matches!(error, CaptureError::NotDelivered) {
+                        let mut changed = row.settling_silently;
+                        row.settling_silently = false;
+                        if !matches!(error, CaptureError::NotDelivered)
+                            && row.public.routing_error.as_deref()
+                                != Some("captureRoutingDispatchFailed")
+                        {
                             row.public.routing_error =
                                 Some("captureRoutingDispatchFailed".to_owned());
+                            changed = true;
                         }
-                        row.settling_silently = false;
+                        if changed {
+                            service.publish_pending(&pending);
+                        }
                     }
-                    drop(claim);
-                    service.publish_pending(&pending);
                     return Ok(RouteOutcome::Offered(error));
                 }
             };
             pending.retain(|tx| tx.public.transaction_id != id);
+            drop(claim);
             // Silent rows have never issued a confirmation ID to a client.
             if silent_deadline.is_none() {
                 service.record_outcome(
@@ -321,9 +329,8 @@ impl CaptureService {
                         CaptureOutcome::Uncertain
                     }),
                 );
+                service.publish_pending(&pending);
             }
-            drop(claim);
-            service.publish_pending(&pending);
             Ok(if delivered {
                 RouteOutcome::Dispatched
             } else {

@@ -257,6 +257,15 @@ impl GatewayService {
         }
     }
 
+    pub(crate) fn notify_system_open_issue(&self, key: &'static str) {
+        let locale = self
+            .events
+            .inspect(crate::background_effects::locale_preference);
+        let body = crate::notification::NoticeText.text(key, locale.as_deref());
+        let notifier = Arc::clone(&self.local.notifier);
+        tokio::task::spawn_blocking(move || notifier.show("FluxDown", &body));
+    }
+
     /// agent 内部组件（托盘、剪贴板监听）复用与 UI 相同的 RPC 分发入口。
     pub async fn dispatch_local(
         &self,
@@ -1640,16 +1649,13 @@ impl GatewayService {
                 tracing::debug!(error = %error, "rejected capture resolve params");
                 RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
             })?;
-        if params.accepted
+        let result = if params.accepted
             && let Some(target) = params.route_target
         {
-            return capture_value(
-                self.capture
-                    .resolve_routed(&params.transaction_id, target, params.request)
-                    .await,
-            );
-        }
-        capture_value(
+            self.capture
+                .resolve_routed(&params.transaction_id, target, params.request)
+                .await
+        } else {
             self.capture
                 .resolve(
                     &params.transaction_id,
@@ -1658,8 +1664,16 @@ impl GatewayService {
                     params.disable_category_route,
                     params.request,
                 )
-                .await,
-        )
+                .await
+        };
+        // Match the tracked dispatch contract: a pre-send refusal can be offered
+        // again if still pending. Unavailable/Timeout must remain ambiguous.
+        match result {
+            Err(CaptureError::NotDelivered | CaptureError::Stopping) => {
+                Err(RpcErrorData::new(ApplicationErrorCode::Conflict, false))
+            }
+            other => capture_value(other),
+        }
     }
 
     async fn capture_preview(
@@ -3330,6 +3344,45 @@ mod tests {
         cancel: tokio_util::sync::CancellationToken,
         server_task: tokio::task::JoinHandle<Result<(), std::io::Error>>,
         cleanup: GatewayTestDirectory,
+    }
+
+    #[tokio::test]
+    async fn refused_capture_confirmation_remains_retryable_on_the_same_connection() {
+        use fluxdown_protocol::method;
+        use serde_json::json;
+
+        let gateway = TestGateway::new("capture_not_delivered").await;
+        let receipt = gateway
+            .service
+            .capture
+            .submit(
+                serde_json::from_value(json!({
+                    "url": "https://example.test/file.zip", "saveDir": "/chosen"
+                }))
+                .unwrap(),
+                crate::capture::CaptureOrigin::Prompt,
+            )
+            .await
+            .unwrap();
+        let id = &receipt["transactionIds"][0];
+        // The gateway is live but its test daemon cannot accept the creation.
+        let error = gateway
+            .service
+            .dispatch_local(
+                method::AGENT_CAPTURE_RESOLVE,
+                json!({"transactionId": id, "accepted": true}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ApplicationErrorCode::Conflict);
+        assert!(!error.retryable);
+        let pending = gateway
+            .service
+            .dispatch_local(method::AGENT_CAPTURE_LIST, json!({}))
+            .await
+            .unwrap();
+        assert_eq!(&pending[0]["transactionId"], id);
+        gateway.finish().await;
     }
 
     #[tokio::test]

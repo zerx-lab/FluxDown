@@ -166,6 +166,39 @@ test.each([
 const links = Array.from({ length: 110 }, (_, i) => `https://example.test/${i}.zip`);
 const accepted = receipt(200, { success: true });
 
+test.each([
+  [{ failedCount: 1 }, "delivery failed"],
+  [{ uncertainCount: 1 }, "delivery is uncertain"],
+  [{ transactionIds: ["waiting"] }, "Confirm the download"],
+] as const)("admission does not imply delivery: %j", async (data, message) => {
+  const app = loadUserscript([receipt(200, { success: true, data })]);
+  app.window.open(target);
+  expect(await app.toast).toContain(message);
+  expect(app.opened).toEqual([]);
+  expect(app.requests.map(({ path }) => path)).toEqual(["/download"]);
+});
+
+test("accepted chunks report partial delivery without replaying any URL", async () => {
+  const app = loadUserscript([
+    receipt(200, { success: true, data: { failedCount: 2, uncertainCount: 1 } }),
+    receipt(200, { success: true, data: { failedCount: 1, pendingCount: 3 } }),
+    accepted,
+  ], links);
+  await app.runMenu("Download all links");
+  expect(await app.toast).toContain("accepted 110/110: 3 failed, 1 uncertain, 3 pending confirmation");
+  expect(app.requests.flatMap(({ body }) => body.urls)).toEqual(links);
+  expect(app.opened).toEqual([]);
+});
+
+test("a completely failed admission result never replays the batch", async () => {
+  const batch = links.slice(0, 3);
+  const app = loadUserscript([receipt(200, { success: true, data: { failedCount: 3 } })], batch);
+  await app.runMenu("Download all links");
+  expect(await app.toast).toContain("accepted 3/3: 3 failed");
+  expect(app.requests.map(({ body }) => body.urls)).toEqual([batch]);
+  expect(app.opened).toEqual([]);
+});
+
 test.each([403, 503])("userscript stops a batch with an unmarked %i response", async (status) => {
   const app = loadUserscript([accepted, receipt(status, { success: false }), receipt(200, {})], links);
   await app.runMenu("Download all links");

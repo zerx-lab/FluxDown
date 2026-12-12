@@ -1,6 +1,7 @@
 package com.fluxdown.app.feature.newtask
 
 import com.fluxdown.core.capture.ExternalDownload
+import com.fluxdown.core.capture.ExternalIntake
 import com.fluxdown.core.protocol.CustomCategoryDto
 import com.fluxdown.core.protocol.DispatchTarget
 import com.fluxdown.core.protocol.HostSection
@@ -75,6 +76,32 @@ class NewDownloadStateCategoryTest {
         form.chooseTarget("link:peer")
         assertEquals("link:peer", form.targetId)
         assertTrue(form.remoteContextSupported())
+    }
+
+    @Test fun failedCookieLookupAllowsLocalConfirmationButDamagedHeadersDoNot() {
+        val url = "https://example.com/private.zip"
+        val capture = ExternalIntake.fromView(
+            url, referer = "https://example.com/page",
+            routingHintsJson = """{"contextUnknown":true,"pageReferrer":true}""",
+        )!!.copy(routingTargetId = "link:peer")
+        val form = NewDownloadState.create("", hostWithCategories(), listOf(capture))
+        form.chooseTarget("link:peer")
+        assertNull(form.targetId)
+        assertFalse(form.remoteContextSupported())
+        assertFalse(form.routedUnreadableContext)
+        assertFalse(form.unavailableCaptureTarget(null))
+        form.advanced.cookie = "session=local"
+        val request = form.buildRequests(false, "", "").single()
+        assertEquals(url, request.url)
+        assertEquals("session=local", request.cookies)
+        assertEquals(capture.referrer, request.referrer)
+
+        val damaged = ExternalIntake.fromView(
+            url, headersJson = "{broken", routingHintsJson = """{"contextUnknown":true}""",
+        )!!.copy(routingTargetId = "link:peer")
+        val blocked = NewDownloadState.create("", hostWithCategories(), listOf(damaged))
+        assertTrue(blocked.routedUnreadableContext)
+        assertFalse(blocked.remoteContextSupported())
     }
 
     @Test fun portableHintsDoNotPreventManualDeviceSelection() {
