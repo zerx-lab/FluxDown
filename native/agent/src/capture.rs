@@ -1899,17 +1899,19 @@ mod tests {
             });
             assert!(capture.events.try_pause_captures().is_none());
 
-            let shutdown = capture.events.close_captures();
-            tokio::pin!(shutdown);
-            assert!(futures_util::poll!(&mut shutdown).is_pending());
-            first.send(Ok(json!({"taskId":"first"}))).unwrap();
-            let (_, second) = calls
-                .recv()
-                .await
-                .expect("second item still starts after waiter drop");
-            assert!(futures_util::poll!(&mut shutdown).is_pending());
-            second.send(Ok(json!({"taskId":"second"}))).unwrap();
-            shutdown.await;
+            {
+                let shutdown = capture.events.close_captures();
+                tokio::pin!(shutdown);
+                assert!(futures_util::poll!(&mut shutdown).is_pending());
+                first.send(Ok(json!({"taskId":"first"}))).unwrap();
+                let (_, second) = calls
+                    .recv()
+                    .await
+                    .expect("second item still starts after waiter drop");
+                assert!(futures_util::poll!(&mut shutdown).is_pending());
+                second.send(Ok(json!({"taskId":"second"}))).unwrap();
+                shutdown.await;
+            }
             assert!(matches!(
                 capture.submit(get_capture(), CaptureOrigin::External).await,
                 Err(CaptureError::Stopping)

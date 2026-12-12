@@ -795,7 +795,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         plain.push(index)
         continue
       }
-      request.saveDir = localCaptureSaveDir(capture, request.saveDir, followed !== null)
+      request.saveDir = localCaptureSaveDir(capture, request.saveDir ?? '', followed !== null)
       try {
         const receipt = await rpc.agent.capture.resolve({
           transactionId: capture.transactionId,
