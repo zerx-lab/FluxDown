@@ -114,7 +114,7 @@
     {
       "members": [
         { "id": "older", "name": "older.pdf", "status": 3, "totalBytes": 1, "completedAt": "10" },
-        { "id": "newer", "name": "newer.pdf", "status": 3, "totalBytes": 1, "completedAt": "30" },
+        { "id": "newer", "name": "newer.pdf", "status": 3, "totalBytes": 1, "completedAt": " +30 " },
         { "id": "restarted", "name": "restarted.pdf", "status": 1, "totalBytes": 1, "completedAt": "99" }
       ],
       "expect": 30
@@ -123,6 +123,11 @@
       "members": [
         { "id": "no-time", "name": "no-time.pdf", "status": 3, "totalBytes": 1, "completedAt": "invalid" },
         { "id": "negative", "name": "negative.pdf", "status": 3, "totalBytes": 1, "completedAt": "-1" },
+        { "id": "zero", "name": "zero.pdf", "status": 3, "totalBytes": 1, "completedAt": "0" },
+        { "id": "calendar", "name": "calendar.pdf", "status": 3, "totalBytes": 1, "completedAt": "2026-01-01" },
+        { "id": "rfc3339", "name": "rfc3339.pdf", "status": 3, "totalBytes": 1, "completedAt": "2026-01-01T00:00:00Z" },
+        { "id": "fraction", "name": "fraction.pdf", "status": 3, "totalBytes": 1, "completedAt": "10.5" },
+        { "id": "oversized", "name": "oversized.pdf", "status": 3, "totalBytes": 1, "completedAt": "9007199254740992" },
         { "id": "unfinished", "name": "unfinished.pdf", "status": 1, "totalBytes": 1, "completedAt": "99" }
       ],
       "expect": 0
