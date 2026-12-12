@@ -403,6 +403,30 @@ describe("元素事实与推断关联", () => {
     expect(view.unbound[0].candidate.variants.map((v) => v.videoUrl)).toEqual([playlistUrl, child, sd]);
   });
 
+  test("路径像清单的 MP4 分片只绑定到实际播放的 HLS，保留同目录独立视频", () => {
+    const base = "https://cdn.example.com/";
+    const url = base + "stream.m3u8";
+    const media = (url: string, mimeType: string): DetectedResource => ({
+      ...mp4(0), url, id: engine.dedupeKey(url, PAGE_URL), mimeType,
+    });
+    for (const path of ["playlist/seg.mp4", "manifest/seg.mp4", "v/seg.mp4?next=/playlist"]) {
+      const playlist = parseHlsPlaylist(`#EXTM3U\n#EXTINF:4,\n${path}\n#EXT-X-ENDLIST`, url)!;
+      const segment = media(base + path, "video/mp4");
+      const clip = media(new URL("trailer.mp4", segment.url).href, "video/mp4");
+      const playing = element({
+        bindings: [{ sbId: 1, mime: "video/mp4", kind: "video", exact: [segment.url], temporal: [] }],
+      });
+      const view = composeTabView(input({
+        resources: [segment, clip, media(url, "application/vnd.apple.mpegurl")],
+        hlsPlaylists: [{ url, playlist }], elements: [playing],
+      }));
+      expect(view.playing.map((r) => r.candidate.variants[0].videoUrl)).toEqual([url]);
+      expect(view.playing[0].candidate.fragmentCount).toBe(1);
+      expect(view.unbound.map((r) => r.candidate.variants[0].videoUrl)).toEqual([clip.url]);
+      expect(badgeCount(view)).toBe(2);
+    }
+  });
+
   test("同目录的两套 HLS 与独立视频各自绑定播放元素，关联与清单顺序无关", () => {
     const playlists = ["a", "b"].map((name) => {
       const url = `https://cdn.example.com/v/${name}.m3u8`;

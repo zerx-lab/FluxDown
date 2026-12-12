@@ -1,4 +1,4 @@
-import { HLS_MIME, hasHlsExtension, isHlsMime } from "@/utils/hls-playlist";
+import { HLS_MIME, hasHlsExtension, isHlsMime, type HlsPlaylistInfo } from "@/utils/hls-playlist";
 import { hlsSegmentKeys } from "@/utils/hls-ownership";
 import { isCompleteFragmentResource, isMediaFragment } from "@/utils/media-candidates";
 import type { DetectedResource } from "@/utils/resource-types";
@@ -8,7 +8,7 @@ type PlaylistContext = Pick<ViewModelInput,
   "resources" | "hlsPlaylists" | "elements" | "retiredElements" | "engine" | "pageUrl"
 >;
 
-function needsEvidence(resource: DetectedResource): boolean {
+export function needsPlaylistEvidence(resource: DetectedResource): boolean {
   return !!resource.isAttachment && resource.type === "stream" && !hasHlsExtension(resource.url);
 }
 
@@ -18,7 +18,7 @@ function needsEvidence(resource: DetectedResource): boolean {
  */
 export function resolvePlaylistAttachments(input: PlaylistContext): DetectedResource[] {
   const { resources, hlsPlaylists, engine, pageUrl } = input;
-  if (!resources.some(needsEvidence)) return resources;
+  if (!resources.some(needsPlaylistEvidence)) return resources;
 
   const key = (url: string) => engine.dedupeKey(url, pageUrl);
   const playlists = new Map(hlsPlaylists.map(({ url, playlist }) => [key(url), playlist]));
@@ -37,8 +37,8 @@ export function resolvePlaylistAttachments(input: PlaylistContext): DetectedReso
     }
   }
 
-  function hasObservedSegment(urls: readonly string[]): boolean {
-    const referenced = hlsSegmentKeys(urls, engine.dedupeKey, pageUrl);
+  function hasObservedSegment(playlist: HlsPlaylistInfo): boolean {
+    const referenced = hlsSegmentKeys(playlist, engine.dedupeKey, pageUrl);
     for (const id of appended) if (referenced.has(id)) return true;
     return resources.some((r) =>
       r.detectedBy === "webRequest" && referenced.has(r.id) &&
@@ -47,14 +47,14 @@ export function resolvePlaylistAttachments(input: PlaylistContext): DetectedReso
   }
 
   return resources.map((resource) => {
-    if (!needsEvidence(resource)) return resource;
+    if (!needsPlaylistEvidence(resource)) return resource;
     const id = key(resource.url);
     const playlist = playlists.get(id);
     if (!playlist && !isHlsMime(resource.mimeType)) return resource;
 
     const manifest = playlist?.confirmed || playlist?.protected || playlist?.children.length || manifestUrls.has(id);
     const bound = appended.has(id) || (resource.elementKey && elements.some((e) => e.key === resource.elementKey));
-    if (manifest || bound || (playlist?.segmentUrls && hasObservedSegment(playlist.segmentUrls))) {
+    if (manifest || bound || (playlist && hasObservedSegment(playlist))) {
       return { ...resource, mimeType: HLS_MIME };
     }
     return { ...resource, type: "other" };

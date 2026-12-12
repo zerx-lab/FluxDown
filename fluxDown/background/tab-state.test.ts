@@ -204,6 +204,56 @@ describe("无后缀 HLS 资源合并", () => {
     expect(getResources(tab)[0].mimeType).toBe("video/mp4");
   });
 
+  test("名称像清单的分片受配额限制，不能挤掉主列表或作为预取清单跨页", () => {
+    const tab = nextTab++;
+    syncTabPageUrl(tab, page, "document");
+    const paths = Array.from({ length: 520 }, (_, i) => `playlist/seg-${i}.mp4`);
+    const text = ["#EXTM3U", ...paths.map((p) => `#EXTINF:4,\n${p}`), "#EXT-X-ENDLIST"].join("\n");
+    const video = (path: string) => ({
+      ...generic, url: new URL(path, url).href, type: "video", mimeType: "video/mp4", size: 2_000_000,
+    } as const);
+    addHlsPlaylist(tab, url, parseHlsResponse(text, url, mimeType)!, page);
+    ingestResources(tab, page, [video("trailer.mp4"), ...paths.map(video)]);
+    expect(getResources(tab)).toHaveLength(152);
+    expect(getResources(tab).map((r) => r.url)).toEqual(expect.arrayContaining([url, video("trailer.mp4").url]));
+    syncTabPageUrl(tab, page + "/next", "push");
+    expect(getResources(tab).map((r) => r.url)).toEqual([url]);
+  });
+
+  test("普通歌单附件的文件列表不能触发分片淘汰", () => {
+    const tab = nextTab++;
+    const paths = Array.from({ length: 160 }, (_, i) => `movie-${i}.mp4`);
+    const text = ["#EXTM3U", ...paths.map((p) => `#EXTINF:240,Movie\n${p}`)].join("\n");
+    ingestResources(tab, page, [
+      { ...generic, type: "stream", mimeType: HLS_MIME, isAttachment: true, filename: "movies.m3u" },
+      ...paths.map((path) => ({
+        ...generic, url: new URL(path, url).href, type: "video" as const, mimeType: "video/mp4", size: 2_000_000,
+      })),
+    ]);
+    addHlsPlaylist(tab, url, parseHlsResponse(text, url, HLS_MIME)!, page);
+    expect(getResources(tab)).toHaveLength(161);
+  });
+
+  test("长清单晚于分片到达时立即执行分片配额，直播窗口前进后仍保留已播地址", () => {
+    const tab = nextTab++;
+    const paths = Array.from({ length: 4450 }, (_, i) => `seg-${i}.mp4`);
+    const text = ["#EXTM3U", "#EXT-X-TARGETDURATION:4", ...paths.map((p) => `#EXTINF:4,\n${p}`)].join("\n");
+    const playlist = normalizeHlsPlaylist(parseHlsResponse(text, url, mimeType))!;
+    const video = (path: string) => ({
+      ...generic, url: new URL(path, url).href, type: "video", mimeType: "video/mp4", size: 2_000_000,
+    } as const);
+    ingestResources(tab, page, ["trailer.mp4", ...paths.slice(-160)].map(video));
+    addHlsPlaylist(tab, url, playlist, page);
+    expect(getResources(tab)).toHaveLength(152);
+    addHlsPlaylist(tab, url, parseHlsResponse(body, url, mimeType)!, page);
+    const candidates = buildMediaCandidates(getResources(tab), {
+      fallbackTitle: "Video", pageUrl: page, hlsPlaylists: getHlsPlaylists(tab), key: engine.dedupeKey,
+    });
+    expect(candidates.find((c) => c.source === "hls")?.fragmentCount).toBe(150);
+    expect(candidates.filter((c) => c.source === "direct").map((c) => c.variants[0].videoUrl))
+      .toEqual([video("trailer.mp4").url]);
+  });
+
   test("直播滑窗保留已观察的 fMP4，未请求的旧地址释放，分片不能挤掉主列表与独立视频", () => {
     const tab = nextTab++;
     syncTabPageUrl(tab, page, "document");

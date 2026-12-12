@@ -6,6 +6,8 @@
  * 播放元素也无法关联到候选（浮钮不出现）。
  */
 
+import { SegmentUrls, type HlsSegments } from "./hls-segments";
+
 export const HLS_MIME = "application/vnd.apple.mpegurl";
 
 // MIME 只用于嗅探候选，浏览器接管文件时不能据此决定是否下载媒体。
@@ -24,15 +26,13 @@ export function hasHlsExtension(url: string): boolean {
 }
 
 /** 单份播放列表的关联信息。 */
-export interface HlsPlaylistInfo {
+export interface HlsPlaylistInfo extends HlsSegments {
   /** 主播放列表引用的子播放列表（各档视频、独立音轨 / 字幕、I 帧列表），绝对 URL。 */
   children: string[];
   /** 媒体播放列表的分片所在目录（`origin + 目录路径`，不含文件名）。 */
   segmentDirs: string[];
   /** 正文满足 HLS 结构校验。仅凭 URL / MIME 宽松提取的歌单引用不算。 */
   confirmed?: true;
-  /** 正文明确列出的分片和初始化段。旧钩子 / 旧快照只有目录。 */
-  segmentUrls?: readonly string[];
   /** 主播放列表的各档视频（EXT-X-STREAM-INF 属性）。 */
   variants?: HlsVariant[];
   /** 使用 SAMPLE-AES / 非 identity KEYFORMAT（FairPlay / Widevine 等 DRM），下载得到的是密文。 */
@@ -60,30 +60,10 @@ export interface HlsPlaylistEntry {
 const MAX_CHILDREN = 64;
 const MAX_SEGMENT_DIRS = 16;
 
-// 同时限制条数与绝对化后的长度，防止较长的基址在每一行重复展开。
-const MAX_SEGMENT_URLS = 4096;
-const MAX_SEGMENT_CHARS = 384 * 1024;
-
-class SegmentUrls {
-  private readonly urls = new Set<string>();
-  private chars = 0;
-
-  add(url: string): void {
-    if (this.urls.size >= MAX_SEGMENT_URLS || this.chars + url.length > MAX_SEGMENT_CHARS || this.urls.has(url)) return;
-    this.urls.add(url);
-    this.chars += url.length;
-  }
-
-  attach(info: HlsPlaylistInfo): void {
-    if (this.urls.size) info.segmentUrls = [...this.urls];
-  }
-}
-
 /** 直播滑窗前进时保留仍在资源表里的已播分片，避免它们重新变成直链。新窗口优先。 */
 export function retainHlsSegments(playlist: HlsPlaylistInfo, observed: string[]): HlsPlaylistInfo {
-  if (!playlist.segmentUrls || !observed.length) return playlist;
-  const segments = new SegmentUrls();
-  for (const url of playlist.segmentUrls) segments.add(url);
+  if (!observed.length) return playlist;
+  const segments = SegmentUrls.from(playlist);
   for (const url of observed) segments.add(url);
   const merged = { ...playlist };
   segments.attach(merged);
@@ -298,13 +278,7 @@ export function normalizeHlsPlaylist(raw: unknown): HlsPlaylistInfo | null {
     ? record.variants.slice(0, MAX_CHILDREN).map(normalizeVariant).filter((v): v is HlsVariant => v !== null)
     : [];
   const info: HlsPlaylistInfo = { children, segmentDirs };
-  if (Array.isArray(record.segmentUrls)) {
-    const segments = new SegmentUrls();
-    for (const url of record.segmentUrls.slice(0, MAX_SEGMENT_URLS)) {
-      if (typeof url === "string" && /^https?:\/\//i.test(url)) segments.add(url);
-    }
-    segments.attach(info);
-  }
+  SegmentUrls.from(record).attach(info);
   if (variants.length > 0) info.variants = variants;
   if (record.confirmed === true) info.confirmed = true;
   if (record.protected === true) info.protected = true;

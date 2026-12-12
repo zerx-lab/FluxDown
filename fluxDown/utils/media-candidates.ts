@@ -12,7 +12,7 @@ import { hostMatches } from "@/rules/glob";
 import { extractExtension } from "@/rules/url";
 import { normalizeDashManifest, SEGMENT_PLACEHOLDER } from "./dash-manifest";
 import { HLS_MIME, hasHlsExtension, isHlsMime, type HlsPlaylistEntry, type HlsPlaylistInfo } from "./hls-playlist";
-import { hlsOwnership } from "./hls-ownership";
+import { hlsDirectoryOwner, hlsReferences, type KeyLookup } from "./hls-ownership";
 
 export type MediaCandidateSource =
   | "direct"
@@ -150,10 +150,41 @@ function isFragmentResource(resource: DetectedResource): boolean {
   return isMediaFragment(resource.url, resource.mimeType);
 }
 
-/** URL / MIME 是否为播放清单（HLS / DASH）；分片不算。 */
+function isManifestMime(mime?: string): boolean {
+  return isHlsMime(mime) || mime?.split(";", 1)[0].trim().toLowerCase() === "application/dash+xml";
+}
+
+/** URL / MIME 提供的清单线索。已有正文时通过 mediaOwnership 解析归属。 */
 export function isManifestUrl(url: string, mimeType?: string): boolean {
   if (isStreamingUrl(url) && !isMediaFragment(url, mimeType)) return true;
-  return isHlsMime(mimeType) || mimeType?.split(";", 1)[0].trim().toLowerCase() === "application/dash+xml";
+  return isManifestMime(mimeType);
+}
+
+type MediaRole =
+  | { kind: "manifest"; owner?: string | null }
+  | { kind: "segment"; owner: string | null }
+  | { kind: "other" };
+
+const manifestRole: MediaRole = { kind: "manifest" };
+const otherRole: MediaRole = { kind: "other" };
+
+/** 候选、分片配额和跨页预取共用优先级。路径关键字不能推翻正文引用。 */
+export function mediaOwnership(
+  playlists: ReadonlyMap<string, HlsPlaylistInfo>,
+  present: KeyLookup,
+  dash: KeyLookup,
+  key: MediaCandidateOptions["key"],
+  pageUrl: string,
+) {
+  const { parents, segmentOwner } = hlsReferences(playlists, present, key, pageUrl);
+  function roleOf(resource: DetectedResource, id = resource.id): MediaRole {
+    if (parents.has(id)) return { kind: "manifest", owner: parents.get(id) };
+    if (playlists.has(id) || dash.has(id)) return manifestRole;
+    const owner = segmentOwner(resource, id);
+    if (owner !== undefined && !isManifestMime(resource.mimeType)) return { kind: "segment", owner };
+    return isManifestUrl(resource.url, resource.mimeType) ? manifestRole : otherRole;
+  }
+  return { parents, roleOf };
 }
 
 /** 带分片特征但有完整文件证据的资源，在没有清单明确引用时也要保留。 */
@@ -812,24 +843,25 @@ export function buildMediaCandidates(
   // HLS：主播放列表吸收它引用的子列表（各档视频 / 音轨），播放列表吸收自己的分片。
   const hlsPlaylists = new Map<string, HlsPlaylistInfo>();
   for (const entry of options.hlsPlaylists ?? []) hlsPlaylists.set(urlKey(entry.url), entry.playlist);
-  // 无后缀的签名地址也可能只在播放器读到清单正文后才能识别。
-  const isManifest = (resource: DetectedResource) =>
-    isManifestUrl(resource.url, resource.mimeType) || hlsPlaylists.has(urlKey(resource.url));
-  const presentManifestKeys = new Set(
-    mediaResources
-      .filter((resource) => !usedResourceIds.has(resource.id) && isManifest(resource))
-      .map((resource) => urlKey(resource.url)),
-  );
-  const { parents, segmentOwner } = hlsOwnership(
-    hlsPlaylists, presentManifestKeys, options.key, pageUrl,
-    (resource) => isFragmentResource(resource) && !isCompleteFragmentResource(resource),
-  );
-  const unresolvedSegments: DetectedResource[] = [];
+  const remaining = new Map<DetectedResource, string>();
   for (const resource of mediaResources) {
-    if (usedResourceIds.has(resource.id)) continue;
-    const manifest = isManifest(resource);
-    const owner = manifest ? parents.get(urlKey(resource.url)) : segmentOwner(resource);
-    if (owner === undefined || (manifest && owner === null)) continue;
+    if (!usedResourceIds.has(resource.id)) remaining.set(resource, urlKey(resource.url));
+  }
+  const present = new Set(remaining.values());
+  const { parents, roleOf } = mediaOwnership(hlsPlaylists, present, latestByManifestUrl, options.key, pageUrl);
+  const directoryOwner = hlsDirectoryOwner(hlsPlaylists, present, parents);
+  const unresolvedSegments: DetectedResource[] = [];
+  const manifests: DetectedResource[] = [];
+  for (const [resource, id] of remaining) {
+    const role = roleOf(resource, id);
+    if (role.kind === "manifest" && !role.owner) {
+      manifests.push(resource);
+      continue;
+    }
+    let owner: string | null | undefined;
+    if (role.kind !== "other") owner = role.owner;
+    else if (isFragmentResource(resource) && !isCompleteFragmentResource(resource)) owner = directoryOwner(resource.url);
+    if (owner === undefined) continue;
     usedResourceIds.add(resource.id);
     if (owner === null) {
       unresolvedSegments.push(resource);
@@ -841,16 +873,10 @@ export function buildMediaCandidates(
   }
 
   // Manifest URLs not parsed as DASH are still valid complete HLS/DASH sources.
-  for (const resource of mediaResources) {
-    if (
-      usedResourceIds.has(resource.id) ||
-      !isManifest(resource) ||
-      seenManifestUrls.has(urlKey(resource.url))
-    ) {
-      continue;
-    }
-    usedResourceIds.add(resource.id);
+  for (const resource of manifests) {
     const key = urlKey(resource.url);
+    if (seenManifestUrls.has(key)) continue;
+    usedResourceIds.add(resource.id);
     const related = manifestSegments.get(key) ?? [];
     const playlist = hlsPlaylists.get(key);
     const source = playlist || isHlsMime(resource.mimeType) || hasHlsExtension(resource.url) ? "hls" : "dash";
@@ -873,7 +899,7 @@ export function buildMediaCandidates(
       pageUrl: options.pageUrl || resource.pageUrl,
       variants: [auto, ...hlsQualityVariants(playlist, resource.id)],
       rawResourceIds: [resource.id, ...related.map((item) => item.id)],
-      fragmentCount: related.filter((item) => !isManifest(item)).length,
+      fragmentCount: related.filter((item) => !parents.has(remaining.get(item) ?? "")).length,
       downloadable: true,
       ...(isProtected ? { protected: true } : {}),
       ...(resource.carried ? { provisional: true } : {}),

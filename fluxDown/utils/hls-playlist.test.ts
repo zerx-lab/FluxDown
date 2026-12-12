@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { normalizeHlsPlaylist, parseHlsPlaylist, parseHlsResponse } from "./hls-playlist";
 import { hlsSegmentKeys } from "./hls-ownership";
+import { segmentChars } from "./hls-segments";
 
 const MASTER = `#EXTM3U
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="en",URI="audio/en.m3u8"
@@ -84,10 +85,33 @@ describe("parseHlsPlaylist", () => {
       .toEqual(info?.segmentUrls);
     const longBase = base + "a".repeat(2048) + "/";
     const expanded = parseHlsPlaylist(["#EXTM3U", ...lines.map((u) => u.slice(base.length))].join("\n"), longBase);
-    expect(expanded?.segmentUrls?.join("").length).toBeLessThanOrEqual(384 * 1024);
+    expect(segmentChars(expanded!)).toBeLessThanOrEqual(384 * 1024);
+    expect(hlsSegmentKeys(expanded!, (url) => url, "").has(longBase + "4999.mp4")).toBe(true);
     expect(normalizeHlsPlaylist({
       children: [], segmentDirs: [base], segmentUrls: ["javascript:alert(1)", {}, base + "a".repeat(400_000), lines[0]],
     })?.segmentUrls).toEqual([lines[0]]);
+  });
+
+  test("压缩地址校验目录和文件边界，参数内的斜杠不改变归属，所有组共享配额", () => {
+    const dir = "https://cdn.example/a/";
+    const raw = {
+      children: [], segmentDirs: [dir], segmentUrls: [dir + "init.mp4"],
+      segmentGroups: [
+        null, { dir: "javascript:bad/", files: ["clip.mp4"] },
+        { dir, files: ["a.mp4?ref=/playlist/x", "../clip.mp4", "sub/clip.mp4", null, "x".repeat(400_000)] },
+        { dir, files: Array.from({ length: 20_000 }, (_, i) => i + ".mp4") },
+      ],
+    };
+    const playlist = normalizeHlsPlaylist(raw)!;
+    expect(playlist.segmentGroups).toHaveLength(1);
+    expect(playlist.segmentGroups![0].files.length).toBeLessThanOrEqual(16 * 1024);
+    const keys = hlsSegmentKeys(playlist, (url) => url, "");
+    expect(keys.has(dir + "a.mp4?ref=/playlist/x")).toBe(true);
+    expect(keys.has(dir + "init.mp4")).toBe(true);
+    expect(keys.has(dir + "sub/clip.mp4")).toBe(false);
+    expect(keys.has(dir + "19999.mp4")).toBe(false);
+    expect(segmentChars(playlist)).toBeLessThanOrEqual(384 * 1024);
+    expect(normalizeHlsPlaylist(playlist)).toEqual(playlist);
   });
 
   test("不是 #EXTM3U 开头返回 null", () => {
@@ -123,11 +147,12 @@ describe("parseHlsPlaylist", () => {
 test("同一份清单复用去重索引，切换规则、页面或分片窗口后重算", () => {
   const urls = ["https://cdn.example/chunk.mp4?cb=1"];
   const key = (url: string, page: string) => page + url;
-  const first = hlsSegmentKeys(urls, key, "a");
-  expect(hlsSegmentKeys(urls, key, "a")).toBe(first);
-  expect(hlsSegmentKeys(urls, key, "b").has("b" + urls[0])).toBe(true);
-  expect(hlsSegmentKeys(urls, (url) => url, "b").has(urls[0])).toBe(true);
-  expect(hlsSegmentKeys([...urls], key, "a")).not.toBe(first);
+  const playlist = { segmentUrls: urls };
+  const first = hlsSegmentKeys(playlist, key, "a");
+  expect(hlsSegmentKeys(playlist, key, "a")).toBe(first);
+  expect(hlsSegmentKeys(playlist, key, "b").has("b" + urls[0])).toBe(true);
+  expect(hlsSegmentKeys(playlist, (url) => url, "b").has(urls[0])).toBe(true);
+  expect(hlsSegmentKeys({ ...playlist }, key, "a")).not.toBe(first);
 });
 
 describe("normalizeHlsPlaylist", () => {

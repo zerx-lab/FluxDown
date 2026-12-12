@@ -682,6 +682,28 @@ describe("播放列表与分片的归属", () => {
     expect(candidates[0].fragmentCount).toBe(3);
   });
 
+  test("长清单经页面消息和快照往返后只认领实际列出的地址，保留缺号、其他参数和独立视频", () => {
+    for (const [count, length] of [[4100, 0], [1800, 190]]) {
+      const base = "https://cdn.example/v/" + "x".repeat(length) + "/";
+      const url = base + "main.m3u8";
+      const paths = Array.from({ length: count }, (_, i) => `chunk-${i + 1}.mp4?id=1&cb=1`);
+      paths[count - 2] = "interlude.mp4";
+      const body = ["#EXTM3U", ...paths.map((p) => `#EXTINF:4,\n${p}`), "#EXT-X-ENDLIST"].join("\n");
+      const parsed = parseHlsResponse(body, url, "application/octet-stream")!;
+      const playlist = normalizeHlsPlaylist(JSON.parse(JSON.stringify(normalizeHlsPlaylist(parsed))))!;
+      const segments = [paths[0], paths[count - 4], "interlude.mp4", paths[count - 1].replace("cb=1", "cb=2")];
+      const independent = [`chunk-${count - 1}.mp4?id=1`, `chunk-${count}.mp4?id=2`, "trailer.mp4"];
+      const candidates = buildMediaCandidates([
+        resource({ id: "main", url }),
+        ...[...segments, ...independent].map((id) => resource({
+          id, url: base + id, type: "video", mimeType: "video/mp4", size: 2_000_000,
+        })),
+      ], { fallbackTitle: "Video", hlsPlaylists: [{ url, playlist }] });
+      expect(candidates.find((c) => c.source === "hls")?.rawResourceIds).toEqual(["main", ...segments]);
+      expect(candidates.filter((c) => c.source === "direct").flatMap((c) => c.rawResourceIds)).toEqual(independent);
+    }
+  });
+
   test("共享初始化段不能成为直链或绑定到其中一份清单，明确引用优先于更深的目录", () => {
     const base = "https://cdn.example/";
     const shared = base + "v/init.mp4";
@@ -702,6 +724,26 @@ describe("播放列表与分片的归属", () => {
     expect(candidates.map((c) => [c.source, c.rawResourceIds])).toEqual([
       ["hls", ["a", "segment"]], ["hls", ["b"]], ["fragments", ["shared"]],
     ]);
+  });
+
+  test("明确的清单身份优先于冲突引用，无法确定主列表的分片保持不可下载", () => {
+    const base = "https://cdn.example/playlist/";
+    const [a, b, child, dash, shared] = ["a.m3u8", "b.m3u8", "child", "manifest", "init.mp4"].map((p) => base + p);
+    const candidates = buildMediaCandidates([
+      resource({ id: "a", url: a }), resource({ id: "b", url: b }),
+      resource({ id: "child", url: child }), resource({ id: "dash", url: dash, mimeType: "application/dash+xml" }),
+      resource({ id: "shared", url: shared, mimeType: "video/mp4" }),
+    ], {
+      fallbackTitle: "Video",
+      hlsPlaylists: [
+        { url: a, playlist: { children: [child], segmentDirs: [], segmentUrls: [shared] } },
+        { url: b, playlist: { children: [], segmentDirs: [base], segmentUrls: [shared, child, dash, a] } },
+      ],
+    });
+    expect(candidates.map((c) => [c.source, c.rawResourceIds, c.fragmentCount])).toEqual([
+      ["hls", ["a", "child"], 0], ["hls", ["b"], 0], ["dash", ["dash"], 0], ["fragments", ["shared"], 1],
+    ]);
+    expect(candidates.at(-1)?.downloadable).toBe(false);
   });
 
   test("旧快照的目录只关联分片，等长目录有多个归属时不猜测", () => {

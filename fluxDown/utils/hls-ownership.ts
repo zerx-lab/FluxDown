@@ -1,4 +1,5 @@
 import { hlsSegmentDir, type HlsPlaylistInfo } from "./hls-playlist";
+import { fileOffset, type HlsSegments } from "./hls-segments";
 import type { DetectedResource } from "./resource-types";
 
 type UrlKey = (url: string, pageUrl: string) => string;
@@ -9,28 +10,44 @@ function claim(index: Map<string, Owner>, key: string, owner: string): void {
   index.set(key, previous === undefined || previous === owner ? owner : null);
 }
 
-// 同一份清单会参与多次徽标 / 浮钮更新。清单整份替换，换页或规则重编时重新计算去重键。
-const indices = new WeakMap<readonly string[], { key: UrlKey; pageUrl: string; keys: Set<string> }>();
+export type KeyLookup = { has(id: string): boolean };
 
-/** 播放列表的分片键供候选归属与标签页分片淘汰共用。 */
-export function hlsSegmentKeys(urls: readonly string[], key: UrlKey, pageUrl: string): ReadonlySet<string> {
-  const cached = indices.get(urls);
+// 同一份清单会参与多次徽标 / 浮钮更新。清单整份替换，换页或规则重编时重新计算去重键。
+const indices = new WeakMap<HlsSegments, { key: UrlKey; pageUrl: string; keys: KeyLookup }>();
+
+/** 站点去重规则只修改查询参数和片段。压缩分组的索引也只存文件名，避免重新展开长目录。 */
+export function hlsSegmentKeys(playlist: HlsSegments, key: UrlKey, pageUrl: string): KeyLookup {
+  const cached = indices.get(playlist);
   if (cached?.key === key && cached.pageUrl === pageUrl) return cached.keys;
-  const keys = new Set(urls.map((url) => key(url, pageUrl)));
-  indices.set(urls, { key, pageUrl, keys });
+  const urls = new Set(playlist.segmentUrls?.map((url) => key(url, pageUrl)));
+  let keys: KeyLookup = urls;
+  if (playlist.segmentGroups?.length) {
+    const groups = new Map<string, Set<string>>();
+    for (const { dir, files } of playlist.segmentGroups) {
+      const names = new Set<string>();
+      for (const file of files) {
+        names.add(/[?#]/.test(file) ? key(dir + file, pageUrl).slice(dir.length) : file);
+      }
+      groups.set(dir, names);
+    }
+    keys = {
+      has(id) {
+        if (urls.has(id)) return true;
+        const offset = fileOffset(id);
+        return groups.get(id.slice(0, offset))?.has(id.slice(offset)) ?? false;
+      },
+    };
+  }
+  indices.set(playlist, { key, pageUrl, keys });
   return keys;
 }
 
-/**
- * 归属以可展示的主列表为单位。同一主列表下的不同画质共享分片不会产生歧义。
- * URL 命中优先，只有自身带分片特征的资源才回退到最长目录前缀。
- */
-export function hlsOwnership(
+/** 同一主列表下的不同画质共享分片不会产生歧义。候选、淘汰和跨页保留共用正文证据。 */
+export function hlsReferences(
   playlists: ReadonlyMap<string, HlsPlaylistInfo>,
-  present: ReadonlySet<string>,
+  present: KeyLookup,
   key: UrlKey,
   pageUrl: string,
-  canInferSegment: (resource: DetectedResource) => boolean,
 ) {
   const parents = new Map<string, Owner>();
   for (const [parent, playlist] of playlists) {
@@ -41,36 +58,46 @@ export function hlsOwnership(
     }
   }
 
-  const segments: { owner: string; keys: ReadonlySet<string> }[] = [];
+  const segments: { owner: string; keys: KeyLookup }[] = [];
+  for (const [url, playlist] of playlists) {
+    const owner = parents.get(url) ?? url;
+    if (present.has(owner) && (playlist.segmentUrls || playlist.segmentGroups)) {
+      segments.push({ owner, keys: hlsSegmentKeys(playlist, key, pageUrl) });
+    }
+  }
+
+  // null 表示多个主列表同时认领，不能任选一份绑定，也不能展示为独立视频。
+  function segmentOwner(resource: DetectedResource, id: string): Owner | undefined {
+    if (!segments.length) return undefined;
+    const finalUrl = resource.finalUrl && key(resource.finalUrl, pageUrl);
+    let match: string | undefined;
+    for (const { owner, keys } of segments) {
+      if (!keys.has(id) && !(finalUrl && keys.has(finalUrl))) continue;
+      if (match !== undefined && match !== owner) return null;
+      match = owner;
+    }
+    return match;
+  }
+
+  return { parents, segmentOwner };
+}
+
+/** 只为已有分片特征、缺少精确归属的资源提供目录回退。 */
+export function hlsDirectoryOwner(
+  playlists: ReadonlyMap<string, HlsPlaylistInfo>,
+  present: KeyLookup,
+  parents: ReadonlyMap<string, Owner>,
+) {
   const directories = new Map<string, Owner>();
   for (const [url, playlist] of playlists) {
     const owner = parents.get(url) ?? url;
     if (!present.has(owner)) continue;
-    if (playlist.segmentUrls?.length) {
-      segments.push({ owner, keys: hlsSegmentKeys(playlist.segmentUrls, key, pageUrl) });
-    }
     for (const dir of playlist.segmentDirs) claim(directories, dir, owner);
   }
   const dirs = [...directories.keys()].sort((a, b) => b.length - a.length);
-
-  // null 表示归属冲突。分片仍不可独立下载，也不能给任意一个播放器绑定清单。
-  function segmentOwner(resource: DetectedResource): Owner | undefined {
-    if (segments.length) {
-      const url = key(resource.url, pageUrl);
-      const finalUrl = resource.finalUrl && key(resource.finalUrl, pageUrl);
-      let match: string | undefined;
-      for (const { owner, keys } of segments) {
-        if (!keys.has(url) && !(finalUrl && keys.has(finalUrl))) continue;
-        if (match !== undefined && match !== owner) return null;
-        match = owner;
-      }
-      if (match !== undefined) return match;
-    }
-    if (!dirs.length || !canInferSegment(resource)) return undefined;
-    const dir = hlsSegmentDir(resource.url);
+  return (url: string): Owner | undefined => {
+    const dir = hlsSegmentDir(url);
     const prefix = dir && dirs.find((candidate) => dir.startsWith(candidate));
     return prefix ? directories.get(prefix) : undefined;
-  }
-
-  return { parents, segmentOwner };
+  };
 }

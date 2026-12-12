@@ -10,9 +10,10 @@ import { hostOf } from "@/rules/url";
 import { normalizeDashManifest } from "@/utils/dash-manifest";
 import { isPageChange, pageUrlKey, type PageUrlChangeKind } from "@/utils/page-nav";
 import type { DashManifest } from "@/utils/dash-manifest";
-import { isCompleteFragmentResource, isManifestUrl, isMediaFragment, type DashManifestEntry } from "@/utils/media-candidates";
+import { isCompleteFragmentResource, isManifestUrl, isMediaFragment, mediaOwnership, type DashManifestEntry } from "@/utils/media-candidates";
 import { HLS_MIME, isHlsMime, retainHlsSegments, type HlsPlaylistEntry, type HlsPlaylistInfo } from "@/utils/hls-playlist";
 import { hlsSegmentKeys } from "@/utils/hls-ownership";
+import { SegmentUrls, segmentChars } from "@/utils/hls-segments";
 import { extractFilenameFromUrl } from "@/utils/resource-types";
 import type {
   ConfidenceLevel,
@@ -21,6 +22,7 @@ import type {
 } from "@/utils/resource-types";
 import type { ElementState, HooksInfo } from "./protocol";
 import { computeConfidence, isWorthShowing } from "./resource-policy";
+import { needsPlaylistEvidence } from "./playlist-attachments";
 import { getEngine } from "./rules-store";
 import { mergeRestoredTab } from "./tab-restore";
 import type { PersistedTab } from "./tab-restore";
@@ -159,12 +161,13 @@ export function getTabPageUrl(tabId: number): string {
  * 清空一个 tab 的嗅探投影；`keepFrames` 用于同文档导航（SPA 路由）。
  * `carryManifests`：同站换页时把现有清单留作换页前清单（见 carriedManifests），跨站则全部丢弃。
  */
-function clearTab(tabId: number, keepFrames: boolean, carryManifests: boolean): void {
+function clearTab(tabId: number, keepFrames: boolean, carryManifests: boolean, previousPage: string): void {
   const state = tabs.get(tabId);
   if (!state) return;
   // 播放清单资源（.m3u8 / .mpd）同样保留一代：HLS 主列表在换页前预取时，换页后的分片要靠它归属。
-  const carriedResources = carryManifests
-    ? [...state.resources.values()].filter((r) => !r.carried && isManifestUrl(r.url, r.mimeType))
+  const role = carryManifests && mediaRoleOf(state, previousPage);
+  const carriedResources = role
+    ? [...state.resources.values()].filter((r) => !r.carried && role(r).kind === "manifest")
     : [];
   state.resources.clear();
   for (const resource of carriedResources) state.resources.set(resource.id, { ...resource, carried: true });
@@ -209,7 +212,7 @@ export function syncTabPageUrl(tabId: number, pageUrl: string, kind: PageUrlChan
     // tabs.onUpdated 可能是 query 级整页导航的前奏：不并入，等 content 的 push / document 判定。
     state.pageKeys.add(key);
   }
-  if (changed) clearTab(tabId, kind !== "tab", hostOf(previousNav) === hostOf(pageUrl));
+  if (changed) clearTab(tabId, kind !== "tab", hostOf(previousNav) === hostOf(pageUrl), previous);
   else if (previous !== pageUrl) touch(tabId);
 }
 
@@ -406,18 +409,32 @@ function completeFilename(url: string, pageUrl: string, filename: string | undef
 
 const SEGMENT_EXT_RE = /\.(?:m4s|ts|m4v|m4a|cmfv|cmfa|aac)(?:[?#]|$)/i;
 
-/** 正文引用的 fMP4 / 动态地址也占用分片配额，防止直播挤掉完整视频。 */
-function isSegmentLike(resource: DetectedResource, hlsSegments: ReadonlySet<string>[]): boolean {
+/** 分片配额与跨页预取使用同一份清单证据，路径像清单的分片也要随当前页释放。 */
+function mediaRoleOf(state: TabState, pageUrl: string, incoming?: string) {
+  const present = {
+    has(id: string) {
+      const resource = state.resources.get(id);
+      if (!resource) return id === incoming;
+      // 普通 M3U 附件也会列出独立视频。没有清单结构证据时，不能据此淘汰它们。
+      return !needsPlaylistEvidence(resource) || state.hlsPlaylists.get(id)?.confirmed === true;
+    },
+  };
+  return mediaOwnership(state.hlsPlaylists, present, state.manifests, getEngine().dedupeKey, pageUrl).roleOf;
+}
+
+type MediaRoleOf = ReturnType<typeof mediaRoleOf>;
+
+function isSegmentLike(resource: DetectedResource, role: MediaRoleOf): boolean {
   if (resource.type !== "video" && resource.type !== "audio" && resource.type !== "stream") return false;
-  if (isManifestUrl(resource.url, resource.mimeType)) return false;
-  if (hlsSegments.some((keys) => keys.has(resource.id))) return true;
+  const { kind } = role(resource);
+  if (kind !== "other") return kind === "segment";
   if (resource.isAttachment || isCompleteFragmentResource(resource)) return false;
   return SEGMENT_EXT_RE.test(resource.url) || isMediaFragment(resource.url, resource.mimeType) || resource.confidence === "low";
 }
 
 /** 分片类资源超过 `keep` 条时按检测时间淘汰最旧的。 */
-function evictOldestSegments(state: TabState, hlsSegments: ReadonlySet<string>[], keep: number): void {
-  const segments = [...state.resources.values()].filter((resource) => isSegmentLike(resource, hlsSegments));
+function evictOldestSegments(state: TabState, role: MediaRoleOf, keep: number): void {
+  const segments = [...state.resources.values()].filter((resource) => isSegmentLike(resource, role));
   if (segments.length <= keep) return;
   segments.sort((a, b) => a.detectedAt - b.detectedAt);
   for (const victim of segments.slice(0, segments.length - keep)) state.resources.delete(victim.id);
@@ -608,10 +625,7 @@ function ingestBatch(
 ) {
   const state = stateOf(tabId);
   const engine = getEngine();
-  const hlsSegments: ReadonlySet<string>[] = [];
-  for (const { segmentUrls } of state.hlsPlaylists.values()) {
-    if (segmentUrls) hlsSegments.push(hlsSegmentKeys(segmentUrls, engine.dedupeKey, state.pageUrl || pageUrl));
-  }
+  let role: MediaRoleOf | undefined;
   let added = 0;
   let changed = false;
 
@@ -627,6 +641,11 @@ function ingestBatch(
       id = engine.dedupeKey(url, effectivePageUrl);
     } else {
       id = rememberHlsPlaylist(tabId, url, input.playlist, effectivePageUrl);
+      // 正文可能晚于分片到达，在总配额淘汰完整文件之前先按新证据清理旧分片。
+      if (state.resources.size > MAX_SEGMENTS_PER_TAB) {
+        role = mediaRoleOf(state, state.pageUrl || pageUrl, id);
+        evictOldestSegments(state, role, MAX_SEGMENTS_PER_TAB);
+      }
       changed = true;
     }
     const existing = state.resources.get(id);
@@ -675,7 +694,10 @@ function ingestBatch(
     };
     if (hls) markHls(resource);
     if (!isWorthShowing(resource)) continue;
-    if (isSegmentLike(resource, hlsSegments)) evictOldestSegments(state, hlsSegments, MAX_SEGMENTS_PER_TAB - 1);
+    if (!hls && state.resources.size >= MAX_SEGMENTS_PER_TAB) {
+      role ??= mediaRoleOf(state, state.pageUrl || pageUrl);
+      if (isSegmentLike(resource, role)) evictOldestSegments(state, role, MAX_SEGMENTS_PER_TAB - 1);
+    }
     if (state.resources.size >= Math.max(MIN_RESOURCES_PER_TAB, sniffLimit + RESOURCES_PER_TAB_HEADROOM)) {
       evictLowest(state.resources);
     }
@@ -737,8 +759,8 @@ function rememberHlsPlaylist(tabId: number, url: string, playlist: HlsPlaylistIn
   const state = stateOf(tabId);
   const { dedupeKey } = getEngine();
   const key = dedupeKey(url, pageUrl || state.pageUrl);
-  const previous = state.hlsPlaylists.get(key)?.segmentUrls;
-  if (previous && playlist.segmentUrls) {
+  const previous = state.hlsPlaylists.get(key);
+  if (previous && (playlist.segmentUrls || playlist.segmentGroups)) {
     const keys = hlsSegmentKeys(previous, dedupeKey, state.pageUrl || pageUrl);
     const observed = [...state.resources.keys()].filter((id) => keys.has(id));
     playlist = retainHlsSegments(playlist, observed);
@@ -889,16 +911,16 @@ function snapshotHlsPlaylists(tabId: number, state: TabState): HlsPlaylistEntry[
   let remaining = 512 * 1024;
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
-    const { segmentUrls } = entry.playlist;
-    if (!segmentUrls) continue;
-    const chars = segmentUrls.reduce((sum, url) => sum + url.length, 0);
+    const chars = segmentChars(entry.playlist);
     if (chars <= remaining) {
       remaining -= chars;
       continue;
     }
-    const keys = hlsSegmentKeys(segmentUrls, getEngine().dedupeKey, state.pageUrl);
-    const observed = [...state.resources.keys()].filter((id) => keys.has(id));
-    entry.playlist = { ...entry.playlist, segmentUrls: observed };
+    const keys = hlsSegmentKeys(entry.playlist, getEngine().dedupeKey, state.pageUrl);
+    const observed = new SegmentUrls();
+    for (const id of state.resources.keys()) if (keys.has(id)) observed.add(id);
+    entry.playlist = { ...entry.playlist };
+    observed.attach(entry.playlist);
   }
   return entries;
 }

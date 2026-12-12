@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { DashManifest } from "@/utils/dash-manifest";
 import type { DetectedResource } from "@/utils/resource-types";
 import type { ElementState } from "./protocol";
+import { hlsSegmentKeys } from "@/utils/hls-ownership";
 import { mergeRestoredTab } from "./tab-restore";
 import type { PersistedTab, RestorableState } from "./tab-restore";
 
@@ -45,6 +46,22 @@ describe("mergeRestoredTab", () => {
     expect(state.manifests.size).toBe(1);
     expect([...state.elements.keys()]).toEqual(["e1"]);
     expect(state.pageUrl).toBe(PAGE);
+  });
+
+  test("同页恢复兼容目录快照和压缩分片，不能把同目录视频补成分片", () => {
+    const state = emptyState();
+    const dir = "https://cdn.example.com/";
+    const old = { children: [], segmentDirs: [dir] };
+    const compact = { ...old, segmentGroups: [{ dir, files: ["tail.mp4"] }] };
+    const hlsPlaylists = [
+      { url: dir + "old.m3u8", playlist: old },
+      { url: dir + "new.m3u8", playlist: compact },
+    ];
+    expect(mergeRestoredTab(state, { ...saved, hlsPlaylists }, PAGE, identity)).toBe(true);
+    expect(state.hlsPlaylists.get(dir + "old.m3u8")).toEqual(old);
+    const keys = hlsSegmentKeys(state.hlsPlaylists.get(dir + "new.m3u8")!, (url) => url, PAGE);
+    expect(keys.has(dir + "tail.mp4")).toBe(true);
+    expect(keys.has(dir + "r1.mp4")).toBe(false);
   });
 
   test("实时数据优先，只补快照里有而实时没有的项", () => {
