@@ -166,13 +166,12 @@ impl ProgressWindowView {
                 if view.closed {
                     return;
                 }
-                match result {
-                    Ok(None) => {} // Cancelled or no directory change.
-                    Ok(Some(outcome)) => {
-                        view.reconcile_move(pending.expect("submitted move"), outcome, cx);
+                match (result, pending) {
+                    (Ok(Some(outcome)), Some(pending)) => {
+                        view.reconcile_move(pending, outcome, cx);
                     }
-                    Err(error) if view.task_id == task_id => view.show_move_error(error, cx),
-                    Err(_) => {}
+                    (Err(error), _) if view.task_id == task_id => view.show_move_error(error, cx),
+                    _ => {}
                 }
             }) else {
                 // The window was released while the move was pending.
@@ -363,7 +362,9 @@ async fn move_storage(
                 if view.closed {
                     return false;
                 }
-                let pending = view.pending_move.as_mut().expect("submitted move");
+                let Some(pending) = view.pending_move.as_mut() else {
+                    return false;
+                };
                 if pending.read == MoveRead::Superseded {
                     return false;
                 }
