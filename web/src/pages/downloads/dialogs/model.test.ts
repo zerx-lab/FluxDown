@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, downloadFileName, entryToText, parseEntries, parseManualInput } from './model'
+import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, checkDraftPreflight, downloadFileName, draftPreflight, entryToText, parseEntries, parseManualInput } from './model'
 import type { DraftOptions } from './model'
+import type { DaemonPreflightCreateResult } from '../../../lib/rpc'
+import { LOCAL_TARGET } from './target'
 
 describe('captureEntry', () => {
   test('省略与 URL 末段（含百分号解码后）相同的 out=', () => {
@@ -14,6 +16,54 @@ describe('captureEntry', () => {
     expect(captureEntry('https://x.example/%B6%D4.zip', '对.zip').fileName).toBe('对.zip')
     expect(captureEntry('https://x.example/%B6%D4.zip', '%B6%D4.zip').fileName).toBe('')
     expect(captureEntry('https://x.example/', 'index.html').fileName).toBe('index.html')
+  })
+})
+
+describe('draft preflight', () => {
+  const draft = {
+    visible: true,
+    target: LOCAL_TARGET,
+    url: 'https://example.test/fetch',
+    fileName: 'Notice.pdf',
+    saveDir: '/downloads',
+    offeredDir: '/downloads',
+    route: null,
+  }
+
+  test('uses the routed destination but respects explicit directories', () => {
+    const route = { rules: [{ matchMode: 'extension', extensions: ['pdf'], saveDir: '\\\\nas\\team\\  公告' }] }
+    expect(draftPreflight({ ...draft, route })?.saveDir).toBe('\\\\nas\\team\\  公告')
+    expect(draftPreflight({ ...draft, route, fileName: 'Notice.txt', saveDir: '\\\\nas\\team\\  公告' })?.saveDir).toBe('/downloads')
+    expect(draftPreflight({ ...draft, saveDir: ' /chosen path ' })?.saveDir).toBe('/chosen path')
+    expect(draftPreflight({ ...draft, saveDir: '  ' })).toEqual({ url: draft.url, fileName: '', saveDir: '' })
+  })
+
+  test('does not probe while hidden, in a batch, or targeting a dispatch-only device', () => {
+    expect(draftPreflight({ ...draft, visible: false })).toBeNull()
+    expect(draftPreflight({ ...draft, url: '' })).toBeNull()
+    expect(draftPreflight({ ...draft, url: 'magnet:?xt=urn:btih:123' })).toBeNull()
+    expect(draftPreflight({ ...draft, target: 'cloud:device' })).toBeNull()
+    expect(draftPreflight({ ...draft, target: 'link:device' })).toBeNull()
+  })
+
+  test('ignores an old in-flight reply after an edit and stays silent on old hosts', async () => {
+    const params = { url: draft.url, fileName: 'Old name.pdf', saveDir: '/old' }
+    let resolveOld!: (result: DaemonPreflightCreateResult) => void
+    const old = new Promise<DaemonPreflightCreateResult>((resolve) => {
+      resolveOld = resolve
+    })
+    const cancel = new AbortController()
+    const shown: DaemonPreflightCreateResult[] = []
+    const show = (result: DaemonPreflightCreateResult) => shown.push(result)
+    const pending = checkDraftPreflight(params, () => old, cancel.signal, show)
+    cancel.abort()
+    const current = { url: draft.url, fileName: draft.fileName, saveDir: '/projects' }
+    const { signal } = new AbortController()
+    await checkDraftPreflight(current, async () => ({ activeDuplicate: true }), signal, show)
+    resolveOld({ activeDuplicate: false, fileConflict: true })
+    await pending
+    await checkDraftPreflight(current, async () => { throw new Error('Method not found') }, signal, show)
+    expect(shown).toEqual([{ activeDuplicate: true }])
   })
 })
 

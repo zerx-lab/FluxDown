@@ -3,8 +3,10 @@
 
 import { emptyHints, joinContinuations, parseCommand, rustTrim, startsWithLink } from './aria2c'
 import type { ParsedInput, RequestHints } from './aria2c'
-import type { CreateTaskItem, CreateTaskRequest } from '../../../lib/rpc'
+import type { CategoryRouteDto, CreateTaskItem, CreateTaskRequest, DaemonPreflightCreateParams, DaemonPreflightCreateResult } from '../../../lib/rpc'
 import { MAX_TASK_SEGMENTS } from '../../../lib/threadsRisk'
+import { routeBaseDir, routeSaveDir } from '../../../lib/categoryRoute'
+import { LOCAL_TARGET } from './target'
 
 /** 一条解析出的下载条目（aria2 风格：URL + 可选 `out=` / `checksum=` 选项行）。 */
 export interface UrlEntry {
@@ -89,6 +91,34 @@ export function downloadFileName(
   const entry = entries[0]
   const suggestion = entry.fileName || captureName || (probe?.url === entry.url ? probe.fileName : '') || linkEntryName(entry.url)
   return { value: suggestion, override: '' }
+}
+
+/** Advisory lookups are only available on the server the web UI controls. */
+export function draftPreflight({
+  visible, target, url, fileName, saveDir, offeredDir, route,
+}: {
+  visible: boolean
+  target: string
+  url: string
+  fileName: string
+  saveDir: string
+  offeredDir: string
+  route: CategoryRouteDto | null
+}): DaemonPreflightCreateParams | null {
+  if (!visible || target !== LOCAL_TARGET || !(isHttpUrl(url) || asciiLower(url.slice(0, 6)) === 'ftp://')) return null
+  const destination = route ? (routeSaveDir(route, fileName, url) ?? routeBaseDir(route, saveDir, offeredDir)) : saveDir.trim()
+  return { url, fileName: destination ? fileName : '', saveDir: destination }
+}
+
+export async function checkDraftPreflight(
+  params: DaemonPreflightCreateParams,
+  check: (params: DaemonPreflightCreateParams) => Promise<DaemonPreflightCreateResult>,
+  signal: AbortSignal,
+  publish: (result: DaemonPreflightCreateResult) => void,
+): Promise<void> {
+  // An older host may not implement the advisory RPC.
+  const result = await check(params).catch(() => null)
+  if (result && !signal.aborted) publish(result)
 }
 
 const LEADING_URL = /^(?:https?|ftp):\/\/\S+/i

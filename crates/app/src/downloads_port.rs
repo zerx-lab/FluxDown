@@ -684,6 +684,12 @@ impl AgentDownloadsPort {
                     method::DAEMON_FS_DEFAULT_FILE_EXISTS,
                     json!({ "fileName": file_name }),
                 ),
+                DownloadsCommand::PreflightCreate(params) => {
+                    let result = client
+                        .call(method::DAEMON_TASK_PREFLIGHT_CREATE, Some(params))
+                        .await?;
+                    return Ok(DownloadsResult::CreatePreflight(result));
+                }
                 DownloadsCommand::RemoteDispatch(params) => {
                     (method::AGENT_REMOTE_DISPATCH, serialize(params)?)
                 }

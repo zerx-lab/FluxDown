@@ -156,12 +156,17 @@ impl NewDownloadView {
         if self.duplicate_hint.clear_file() {
             cx.notify();
         }
-        self.refresh_duplicate_hint(window, cx);
+        self.update_duplicate_hint(true, window, cx);
+        self.reset_preflight(window, cx);
     }
 
     /// Reconcile the visible hint against the live host table and the current form inputs.
     pub fn refresh_duplicate_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_task = self.has_duplicate_task();
         self.update_duplicate_hint(true, window, cx);
+        if had_task && !self.has_duplicate_task() {
+            self.reset_preflight(window, cx);
+        }
     }
 
     pub(super) fn sync_duplicate_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -271,6 +276,10 @@ impl NewDownloadView {
         }));
     }
 
+    pub(super) fn has_duplicate_task(&self) -> bool {
+        self.duplicate_hint.task.is_some()
+    }
+
     pub(super) fn render_duplicate_hint(&self, cx: &App) -> Option<AnyElement> {
         let (name, task_exists) = if let Some(task) = &self.duplicate_hint.task {
             let name = if task.name.trim().is_empty() {
@@ -280,11 +289,9 @@ impl NewDownloadView {
             };
             (name, true)
         } else {
-            let check = self
-                .duplicate_hint
-                .file
-                .as_ref()
-                .filter(|check| check.exists)?;
+            let check = self.duplicate_hint.file.as_ref().filter(|check| {
+                check.exists && !self.preflight_confirms_file(&check.name, &check.default_dir)
+            })?;
             (check.name.as_str(), false)
         };
         let text = self.strings.format_duplicate_hint(name, task_exists);

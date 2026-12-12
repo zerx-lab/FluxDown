@@ -316,6 +316,24 @@ pub struct DaemonCreateTaskParams {
     pub category_route: Option<crate::agent::CategoryRouteDto>,
 }
 
+/// Draft-only checks for an ordinary single-link download on the target host.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCreatePreflightParams {
+    pub url: String,
+    pub file_name: String,
+    pub save_dir: String,
+}
+
+/// Advisory only: the create/write paths still make their own conflict decisions.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCreatePreflightResult {
+    pub active_duplicate: bool,
+    /// `None` means the path was not known or could not be checked.
+    pub file_conflict: Option<bool>,
+}
+
 /// `daemon.task.seedLocal` 参数：把 daemon 主机磁盘上已有的文件 / 文件夹登记为已完成并开始做种。
 /// 路径都指 daemon 所在主机上的绝对路径。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

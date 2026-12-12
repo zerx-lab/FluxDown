@@ -25,6 +25,8 @@ pub const DAEMON_TASK_ACTIVITY: &str = "daemon.task.activity";
 /// 单任务速度历史（`TaskSpeedHistoryQuery` → `Option<TaskSpeedHistoryDto>`）。
 pub const DAEMON_TASK_SPEED_HISTORY: &str = "daemon.task.speedHistory";
 pub const DAEMON_TASK_CREATE: &str = "daemon.task.create";
+/// Read-only duplicate URL and target checks for a single draft.
+pub const DAEMON_TASK_PREFLIGHT_CREATE: &str = "daemon.task.preflightCreate";
 /// Replay a failed HTML response as a new task (`{taskId}` → `CreatedTask`).
 pub const DAEMON_TASK_SAVE_HTML: &str = "daemon.task.saveHtml";
 /// 浏览器代管下载（POST / `blob:` / `data:`）生命周期：建任务 / 镜像进度 / 落盘归档 / 中断失败。
@@ -615,6 +617,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_TASK_ACTIVITY,
     DAEMON_TASK_SPEED_HISTORY,
     DAEMON_TASK_CREATE,
+    DAEMON_TASK_PREFLIGHT_CREATE,
     DAEMON_TASK_CREATE_MANY,
     DAEMON_TASK_SAVE_HTML,
     DAEMON_TASK_PAUSE,
@@ -970,6 +973,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_TASK_CLEAR_FILE,
     DAEMON_TASK_RESTART_FILE,
     DAEMON_TASK_EDIT,
+    DAEMON_TASK_PREFLIGHT_CREATE,
     DAEMON_EGRESS_PLAN,
     DAEMON_NET_INTERFACES,
     DAEMON_NET_MEASURE_ROUTES,

@@ -177,10 +177,11 @@ pub use daemon::{
     SettingFieldDto, SettingOptionDto, SetupRequest, SetupStatusResponse, SiteAuthCredentialDto,
     SiteAuthDeleteParams, SiteAuthEntryDto, SiteAuthGetParams, SiteAuthMatchParams,
     SiteAuthSaveRequest, StatsResponse, StorageProbeDto, StorageProbeFailure, StorageProbeRole,
-    StorageProbeTarget, SystemProxyDto, TaskDto, TaskHashResult, TaskVerifyResult,
-    TaskVerifyStatus, TokenResponse, TorrentShareDto, TrackerSubRefreshResponse,
-    UpdateQueueRequest, WebhookDeliveriesResponse, WebhookDeliveryDto, WebhookPresetDto,
-    WebhookSimulateResponse, WebhookTestRequest, WebhookTestResponse, WsClientMsg, WsServerMsg,
+    StorageProbeTarget, SystemProxyDto, TaskCreatePreflightParams, TaskCreatePreflightResult,
+    TaskDto, TaskHashResult, TaskVerifyResult, TaskVerifyStatus, TokenResponse, TorrentShareDto,
+    TrackerSubRefreshResponse, UpdateQueueRequest, WebhookDeliveriesResponse, WebhookDeliveryDto,
+    WebhookPresetDto, WebhookSimulateResponse, WebhookTestRequest, WebhookTestResponse,
+    WsClientMsg, WsServerMsg,
 };
 pub use daemon_config::{
     BT_GUARD_DOWNLOADING_ACTIONS, BT_GUARD_MODES, BT_MSE_MODES, BT_PIECE_ORDERS,

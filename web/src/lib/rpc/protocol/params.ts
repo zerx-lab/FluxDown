@@ -14,6 +14,18 @@ export interface TaskIdParams {
   taskId: string;
 }
 
+export interface DaemonPreflightCreateParams {
+  url: string;
+  fileName: string;
+  saveDir: string;
+}
+
+export interface DaemonPreflightCreateResult {
+  activeDuplicate: boolean;
+  /** Null or omitted when the daemon cannot check the destination. */
+  fileConflict?: boolean | null;
+}
+
 /** `daemon.task.seedLocal`：把守护进程所在机器上已有的文件 / 目录登记为已完成 BT 任务并做种。 */
 export interface DaemonSeedLocalParams {
   /** 守护进程所在机器上的绝对路径（文件或目录）。 */

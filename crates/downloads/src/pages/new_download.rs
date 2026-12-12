@@ -6,6 +6,7 @@
 
 mod advanced;
 mod category;
+mod draft_feedback;
 mod duplicate;
 mod file_card;
 mod hints;
@@ -14,6 +15,7 @@ mod probe;
 mod url_rule;
 mod window_fit;
 
+use draft_feedback::DraftPreflight;
 use duplicate::DuplicateHint;
 use fluxdown_ui_components::toast;
 use hints::HintAutofill;
@@ -395,6 +397,7 @@ pub struct NewDownloadView {
     /// 链接预探测（#402）：文件名 / 大小提示，并把探测名预填进「文件名」输入框供编辑。
     probe: LinkProbe,
     duplicate_hint: DuplicateHint,
+    preflight: DraftPreflight,
     proxy_choice: ProxyChoice,
     custom_proxy: Entity<InputState>,
     ignore_tls_errors: bool,
@@ -522,6 +525,7 @@ impl NewDownloadView {
             checksum: Self::input(strings.checksum_placeholder.clone(), window, cx),
             probe: LinkProbe::new(),
             duplicate_hint: DuplicateHint::new(duplicate_scope),
+            preflight: DraftPreflight::default(),
             strings,
             translator: translator.clone(),
             preview_gate: crate::model::preview::PreviewGate::default(),
@@ -662,10 +666,11 @@ impl NewDownloadView {
         cx.subscribe_in(
             &self.save_dir,
             window,
-            |this, _, event: &InputEvent, _, cx| {
+            |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::Change = event {
                     this.category_dir_manually_edited = true;
                     this.use_subfolder = false;
+                    this.sync_preflight(window, cx);
                     cx.notify();
                 }
             },
@@ -1091,6 +1096,7 @@ impl NewDownloadView {
             return;
         }
         self.target = target;
+        self.sync_preflight(window, cx);
         self.refresh_remote_placeholder(window, cx);
         self.sync_duplicate_hint(window, cx);
         cx.notify();
@@ -1132,6 +1138,7 @@ impl NewDownloadView {
         self.context.targets = targets;
         if self.target != DispatchTarget::Local && self.target_entry().is_none() {
             self.target = DispatchTarget::Local;
+            self.sync_preflight(window, cx);
             self.sync_duplicate_hint(window, cx);
         }
         self.refresh_remote_placeholder(window, cx);
@@ -1736,6 +1743,7 @@ impl NewDownloadView {
                     this.category_dir_manually_edited = true;
                     this.save_dir
                         .update(cx, |input, cx| input.set_value(path, window, cx));
+                    this.sync_preflight(window, cx);
                 }
                 cx.notify();
             }) else {
@@ -2346,6 +2354,7 @@ impl NewDownloadView {
             .when_some(self.subfolder_target(cx), |field, dir| {
                 field.child(self.render_subfolder_toggle(dir, cx))
             })
+            .children(self.render_file_conflict_warning(cx))
     }
 
     /// 「按名称使用子文件夹」：与上方输入框左右对齐的紧凑开关行（不进 `option_group`，所以不用
@@ -2379,8 +2388,9 @@ impl NewDownloadView {
                         Switch::new("new-download-use-suggested-subfolder")
                             .small()
                             .checked(self.use_subfolder)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            .on_click(cx.listener(|this, checked: &bool, window, cx| {
                                 this.use_subfolder = *checked;
+                                this.sync_preflight(window, cx);
                                 cx.notify();
                             })),
                     ),
@@ -2463,6 +2473,7 @@ impl NewDownloadView {
                                 this.category_dir_manually_edited = true;
                                 this.save_dir
                                     .update(cx, |input, cx| input.set_value(value, window, cx));
+                                this.sync_preflight(window, cx);
                                 this.save_dir_menu_open = false;
                                 cx.notify();
                             }))

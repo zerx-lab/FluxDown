@@ -3651,7 +3651,7 @@ async fn resolve_queue_id(
 }
 
 /// 请求未指定保存目录时依次套用设置项 `default_save_dir` 与系统下载目录。
-async fn resolve_save_dir(
+pub(crate) async fn resolve_save_dir(
     db: &fluxdown_engine::db::Db,
     requested: String,
 ) -> Result<String, ActorError> {

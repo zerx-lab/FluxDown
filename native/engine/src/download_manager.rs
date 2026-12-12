@@ -889,8 +889,8 @@ pub const UNSUPPORTED_PROTOCOL_MESSAGE: &str =
 /// 下载链接的 fragment 极少携带语义（网页锚点惯例），刻意不处理 query——
 /// 部分 CDN 签名 URL 用不同 query token 分发同一份内容，一并折叠会把两个
 /// 真正不同的签名链接误判为重复。
-fn normalize_url_for_dedup(url: &str) -> String {
-    url.split('#').next().unwrap_or(url).trim().to_string()
+fn normalize_url_for_dedup(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(head, _)| head).trim()
 }
 
 /// 任务地址的换源协议分类：仅 http(s)/ftp 允许 [`DownloadManager::change_task_url`]
@@ -903,6 +903,61 @@ fn task_url_protocol(url: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Check the current host for an active duplicate URL and an occupied draft target.
+///
+/// This does not reserve the target, send requests to the source or alter tasks. A missing
+/// filename or a failed path lookup leaves the disk result unknown.
+pub async fn preflight_create(
+    db: &Db,
+    url: &str,
+    save_dir: &str,
+    file_name: &str,
+) -> Result<(bool, Option<bool>), DbError> {
+    let url = normalize_url_for_dedup(url);
+    if task_url_protocol(url).is_none() {
+        return Ok((false, None));
+    }
+    let active_duplicate = db
+        .active_task_urls()
+        .await?
+        .iter()
+        .any(|(_, existing)| normalize_url_for_dedup(existing) == url);
+    if file_name.trim().is_empty() {
+        return Ok((active_duplicate, None));
+    }
+    let (save_dir, file_name) = split_relative_file_name(save_dir, file_name.trim());
+    if file_name.is_empty() {
+        return Ok((active_duplicate, None));
+    }
+    let file_name = naming::complete_extension_offline(&file_name, "", url).unwrap_or(file_name);
+    let file_name = if hls_downloader::is_hls_url(url) {
+        hls_downloader::force_ts_extension(&file_name)
+    } else if dash_downloader::is_dash_url(url)
+        && let Some((stem, suffix)) = file_name.rsplit_once('.')
+        && suffix.eq_ignore_ascii_case("mpd")
+    {
+        format!("{stem}.mp4")
+    } else {
+        file_name
+    };
+    let path = Path::new(&save_dir).join(naming::sanitize_filename(&file_name));
+    let file_conflict = match tokio::time::timeout(
+        std::time::Duration::from_secs(FILE_SCAN_STAT_TIMEOUT_SECS),
+        tokio::fs::symlink_metadata(path),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Some(true),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Ok(Err(error)) => {
+            tracing::debug!(kind = ?error.kind(), "download preflight could not inspect target");
+            None
+        }
+        Err(_) => None,
+    };
+    Ok((active_duplicate, file_conflict))
 }
 
 /// webhook 载荷的临时文件名：探测前任务还没有 `file_name` 时，从来源 URL 推断。
@@ -3612,7 +3667,7 @@ impl CreateBatchContext {
             && !task.resolver_unavailable()
         {
             active
-                .entry(normalize_url_for_dedup(&task.db_url))
+                .entry(normalize_url_for_dedup(&task.db_url).to_owned())
                 .or_insert_with(|| task.task_id.clone());
         }
     }
@@ -11562,7 +11617,7 @@ impl DownloadManager {
             let mut active = HashMap::with_capacity(candidates.len());
             for (task_id, url) in candidates {
                 active
-                    .entry(normalize_url_for_dedup(&url))
+                    .entry(normalize_url_for_dedup(&url).to_owned())
                     .or_insert(task_id);
             }
             Some(active)
@@ -11653,7 +11708,7 @@ impl DownloadManager {
         if torrent_file_bytes.is_empty()
             && !url.is_empty()
             && let Some(active) = &context.dedup
-            && let Some(existing_id) = active.get(&normalize_url_for_dedup(&url))
+            && let Some(existing_id) = active.get(normalize_url_for_dedup(&url))
         {
             log_info!(
                 "[manager] create_task: URL already active as task {} — dedup_same_url returns existing task instead of creating a duplicate",
@@ -21982,6 +22037,68 @@ mod tests {
             task_target_path("save/dir", "movie.mp4"),
             Some(PathBuf::from("save/dir").join("movie.mp4"))
         );
+    }
+
+    #[tokio::test]
+    async fn preflight_create_checks_active_url_and_actual_draft_folder_independently() {
+        let db = Db::connect("sqlite::memory:").await.expect("database");
+        let dir = FiletrackTestDir::new("create_preflight");
+        let dir = &dir.0;
+        let dir_text = dir.to_str().expect("temporary path");
+        std::fs::create_dir_all(dir.join("project").join("公告.pdf")).expect("occupied directory");
+        db.insert_task(
+            "dup",
+            "https://example.test/file?token=one#old",
+            "公告.pdf",
+            dir_text,
+            1,
+            0,
+            "",
+            MAIN_QUEUE_ID,
+            "",
+            2,
+        )
+        .await
+        .expect("paused task");
+        let same = preflight_create(
+            &db,
+            "https://example.test/file?token=one#new",
+            dir_text,
+            "project/公告.pdf",
+        )
+        .await
+        .expect("same draft");
+        let distinct = preflight_create(
+            &db,
+            "https://example.test/file?token=two",
+            dir_text,
+            "公告.pdf",
+        )
+        .await
+        .expect("new draft in another folder");
+        let unknown = preflight_create(&db, "https://example.test/file?token=one", dir_text, "")
+            .await
+            .expect("unnamed draft");
+        db.update_task_status("dup", 3, "")
+            .await
+            .expect("complete existing task");
+        let completed = preflight_create(
+            &db,
+            "https://example.test/file?token=one",
+            dir_text,
+            "project/公告.pdf",
+        )
+        .await
+        .expect("completed task");
+        std::fs::write(dir.join("公告.pdf"), b"existing").expect("occupied file");
+        let file = preflight_create(&db, "https://example.test/file", dir_text, "公告.pdf")
+            .await
+            .expect("file conflict");
+        assert_eq!(file, (false, Some(true)));
+        assert_eq!(same, (true, Some(true)));
+        assert_eq!(distinct, (false, Some(false)));
+        assert_eq!(unknown, (true, None));
+        assert_eq!(completed, (false, Some(true)));
     }
 
     /// 文件跟踪测试专用的唯一临时目录（防并行测试互相干扰，测后自行清理）。

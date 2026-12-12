@@ -353,6 +353,7 @@ impl DaemonService {
                 }))
             }
             method::DAEMON_TASK_CREATE => self.create_task(params).await,
+            method::DAEMON_TASK_PREFLIGHT_CREATE => self.preflight_create(params).await,
             method::DAEMON_TASK_BROWSER_START => {
                 let params =
                     parse_params::<fluxdown_protocol::DaemonBrowserDownloadStartParams>(params)?;
@@ -2240,6 +2241,30 @@ impl DaemonService {
         }
     }
 
+    async fn preflight_create(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {
+        self.demo_forbid("download preflight")?;
+        let params = parse_params::<fluxdown_protocol::TaskCreatePreflightParams>(params)?;
+        let save_dir = if params.file_name.trim().is_empty() {
+            params.save_dir
+        } else {
+            crate::actor::resolve_save_dir(&self.db, params.save_dir)
+                .await
+                .map_err(|error| internal_error(format!("{error:#}")))?
+        };
+        let (active_duplicate, file_conflict) =
+            fluxdown_engine::download_manager::preflight_create(
+                &self.db,
+                &params.url,
+                &save_dir,
+                &params.file_name,
+            )
+            .await
+            .map_err(|error| internal_error(format!("{error:#}")))?;
+        to_value(fluxdown_protocol::TaskCreatePreflightResult {
+            active_duplicate,
+            file_conflict,
+        })
+    }
     async fn create_task(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {
         let params = parse_params::<DaemonCreateTaskParams>(params)?;
         self.demo_guard(&params.request.url)?;
