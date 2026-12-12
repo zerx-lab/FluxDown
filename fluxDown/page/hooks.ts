@@ -23,12 +23,11 @@ import { parseDashJson, parseDashXml } from "@/utils/dash-manifest";
 import type { DashManifest } from "@/utils/dash-manifest";
 import {
   isHttpUrl,
-  isSkippableCt,
   looksLikeJson,
   scanForMediaUrls,
   sniffManifestMagic,
 } from "@/utils/media-sniff";
-import { HLS_MIME, hasHlsExtension, isHlsMime, parseHlsResponse } from "@/utils/hls-playlist";
+import { HLS_MIME, hasHlsExtension, parseHlsResponse } from "@/utils/hls-playlist";
 import { acceptResourceReport, isStreamingUrl } from "@/utils/resource-types";
 import {
   EV_CONFIG,
@@ -45,6 +44,17 @@ import {
   type SourceBufferBinding,
 } from "./bridge";
 import { wrapFetch } from "./fetch-hook";
+import {
+  bodySniffMode,
+  GENERIC_BINARY_CT,
+  isMediaResponse,
+  MAX_SNIFF_CL,
+  MAX_SNIFF_READ,
+  readBounded,
+  readSniffBody,
+  SNIFF_PREFIX,
+  type BodySniffMode,
+} from "./sniff-body";
 import { maskAsNative } from "./native-mask";
 import { RecentResponses, mediaMagicMime, propagate, tag, tagsOf } from "./provenance";
 
@@ -78,22 +88,11 @@ function makeHookId(): string {
   }
 }
 
-// 读体预算：仅对「非媒体 CT + 非流 URL + http + 非可跳过 CT + 体积可控」的响应读体，
-// 避免大文件 / 流式响应被 clone-read 强制整体缓冲拖爆内存。
-const MAX_SNIFF_CL = 2 * 1024 * 1024; // Content-Length 门槛：>2MB 不读
-const MAX_SNIFF_READ = 512 * 1024; // 累积读上限：清单 / JSON API 均远小于此
 const MAX_WATCH_BODY = 1024 * 1024; // body watcher 读体上限（超出则放弃，不上报半截 JSON）
 
-const MEDIA_EXT_RE = /\.(?:m4s|ts|mp4|m4a|webm|aac)(?:[?#]|$)/i;
 const NON_MEDIA_CT_RE = /^(?:text\/|application\/(?:json|javascript|x-javascript|xml)|image\/|font\/)|json/i;
 /** 图片 CT：分片可能以此伪装，需按魔数复核。 */
 const IMAGE_CT_RE = /^\s*image\//i;
-/** 页面自己用 octet-stream 一类通用二进制 CT 传输的下载物（与 media 无关的兜底）。 */
-const GENERIC_BINARY_CT = new Set([
-  "application/octet-stream",
-  "application/x-download",
-  "application/force-download",
-]);
 
 export function start(): void {
   const w = window as unknown as Record<string, unknown>;
@@ -228,53 +227,6 @@ export function start(): void {
     return type !== "other" && type !== "image";
   }
 
-  /** 响应 CT 是否是媒体 / 流清单：交给规则判定（不在此处内置 MIME 列表）。 */
-  function isMediaCt(ct: string): boolean {
-    const type = classify("", ct);
-    return type === "video" || type === "audio" || type === "stream";
-  }
-
-  /** DASH 清单通常是 application/dash+xml，也可能是流 URL + text/xml/JSON。 */
-  function isDashManifestResponse(ct: string, url: string): boolean {
-    if (!isHttpUrl(url) || isSkippableCt(ct)) return false;
-    const lower = ct.toLowerCase();
-    if (lower.includes("dash+xml") || lower.startsWith("text/xml") || lower.startsWith("application/xml")) {
-      return true;
-    }
-    if (lower.startsWith("text/html")) return false;
-    // 通用 /playlist API 不当作 DASH；JSON DASH 由下方通用 JSON 分支兜底。
-    return (
-      /(?:\.mpd|\/manifest(?:\/|$))/i.test(url) &&
-      !lower.startsWith("video/") &&
-      !lower.startsWith("audio/") &&
-      !isHlsMime(ct)
-    );
-  }
-
-  /**
-   * HLS 播放列表：mpegurl 类 CT（含常见的 `audio/mpegurl`、`audio/x-mpegurl`）或 .m3u8 / .m3u。
-   * 正文很小，读出来建立主列表 / 子列表 / 分片的关联。
-   */
-  function isHlsPlaylistResponse(ct: string, url: string): boolean {
-    if (!isHttpUrl(url) || isSkippableCt(ct)) return false;
-    const lower = ct.toLowerCase();
-    if (isHlsMime(ct)) return true;
-    if (lower.startsWith("video/") || lower.startsWith("audio/")) return false;
-    return hasHlsExtension(url);
-  }
-
-  function shouldReadBodyForSniff(ct: string, url: string): boolean {
-    // 清单（.mpd / .m3u8 / 清单 MIME）始终读取，供魔数检测与关联解析
-    if (isDashManifestResponse(ct, url) || isHlsPlaylistResponse(ct, url)) return true;
-    // 媒体分片不读正文：每个 .m4s/.ts 都 clone 并解码代价过高。无媒体扩展名的
-    // octet-stream 仍读（保持旧行为：部分站点以 octet-stream 下发无扩展名的 m3u8）。
-    const lower = ct.split(";")[0].trim().toLowerCase();
-    if (MEDIA_EXT_RE.test(url) || lower.startsWith("video/") || lower.startsWith("audio/")) {
-      return false;
-    }
-    return !isMediaCt(ct) && !isStreamingUrl(url) && isHttpUrl(url) && !isSkippableCt(ct);
-  }
-
   // ===== 响应体清单 / JSON 深扫 =====
 
   function emitManifest(manifest: DashManifest | null, manifestUrl: string): void {
@@ -303,10 +255,16 @@ export function start(): void {
     dispatchReport({ t: "hls", url, playlist, via });
   }
 
-  function sniffTextForMedia(text: string, url: string, ct: string, via: "fetch" | "xhr"): void {
+  function sniffTextForMedia(
+    text: string,
+    url: string,
+    ct: string,
+    via: "fetch" | "xhr",
+    mode: Exclude<BodySniffMode, "skip">,
+  ): void {
     try {
-      if (!text) return;
-      const magic = sniffManifestMagic(text.slice(0, 512));
+      if (!text || text.length > (mode === "manifest" ? MAX_SNIFF_READ : MAX_SNIFF_CL)) return;
+      const magic = sniffManifestMagic(text.slice(0, SNIFF_PREFIX));
       if (magic === "hls-manifest") {
         emitHlsPlaylist(text, url, ct, via);
         return;
@@ -316,7 +274,7 @@ export function start(): void {
         notify(via, url, "application/dash+xml");
         return;
       }
-      if (text.length <= MAX_SNIFF_CL && looksLikeJson(ct, text)) {
+      if (mode === "scan" && looksLikeJson(ct, text)) {
         const obj: unknown = JSON.parse(text);
         emitManifest(parseDashJson(obj, url), url);
         for (const mediaUrl of scanForMediaUrls(obj, url, classify)) notify("json", mediaUrl);
@@ -324,51 +282,6 @@ export function start(): void {
     } catch {
       /* 嗅探异常绝不冒泡 */
     }
-  }
-
-  /** 有界累积读取（调用方传入 clone），随后解码；complete = 是否读到流尾。 */
-  async function readBounded(
-    response: Response,
-    maxBytes: number,
-    maxReads: number,
-  ): Promise<{ text: string; complete: boolean } | null> {
-    const body = response.body;
-    if (!body) return null;
-    const reader = body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    let complete = false;
-    try {
-      for (let i = 0; i < maxReads && total < maxBytes; i++) {
-        const { done, value } = await reader.read();
-        if (done) {
-          complete = true;
-          break;
-        }
-        if (value) {
-          chunks.push(value);
-          total += value.length;
-        }
-      }
-    } finally {
-      try {
-        await reader.cancel();
-      } catch {
-        /* 取消失败无妨 */
-      }
-    }
-    const buf = new Uint8Array(total);
-    let off = 0;
-    for (const c of chunks) {
-      buf.set(c, off);
-      off += c.length;
-    }
-    return { text: new TextDecoder().decode(buf), complete };
-  }
-
-  async function readBodyAndSniff(response: Response, url: string, ct: string): Promise<void> {
-    const r = await readBounded(response, MAX_SNIFF_READ, 8);
-    if (r) sniffTextForMedia(r.text, url, ct, "fetch");
   }
 
   // ===== body watcher（声明式规则驱动，只在收到配置后生效） =====
@@ -431,11 +344,6 @@ export function start(): void {
   /** fetch 流 → 来源；reader → 来源（含是否已记入 recent）。probe：图片 CT 的流，首块按魔数判定是否伪装的分片。 */
   const streamSource = new WeakMap<object, { url: string; media: boolean; probe: boolean }>();
   const readerSource = new WeakMap<object, { url: string; media: boolean; probe: boolean; pushed: boolean }>();
-
-  function isMediaResponse(url: string, ct: string): boolean {
-    const lower = ct.toLowerCase();
-    return lower.startsWith("video/") || lower.startsWith("audio/") || MEDIA_EXT_RE.test(url);
-  }
 
   /** 是否值得打标：明确的文本 / JSON / 图片 / 字体不打。 */
   function isTagWorthy(ct: string): boolean {
@@ -722,7 +630,7 @@ export function start(): void {
     const finalUrl = response.url || requestUrl;
 
     // 先 clone 再登记：clone 会把 response.body 换成 tee 出的新流，页面实际读取的是替换后的 body
-    let sniffClone: Response | null = null;
+    let sniff: { clone: Response; mode: Exclude<BodySniffMode, "skip"> } | undefined;
     let watchClone: Response | null = null;
     let ids: string[] = [];
     if (sniffOn()) {
@@ -733,9 +641,8 @@ export function start(): void {
         notify("fetch", finalUrl, ct || streamMime(finalUrl));
       }
       // 清单 / JSON 内嵌媒体 URL 深扫
-      if (shouldReadBodyForSniff(ct, finalUrl) && (cl === undefined || cl <= MAX_SNIFF_CL)) {
-        sniffClone = response.clone();
-      }
+      const mode = bodySniffMode(finalUrl, ct, classify, cl);
+      if (mode !== "skip") sniff = { clone: response.clone(), mode };
       // 声明式 body watcher（如蓝奏云 /ajaxm.php）
       ids = watchedRuleIds(requestUrl || finalUrl);
       if (ids.length > 0 && (cl === undefined || cl <= MAX_WATCH_BODY)) watchClone = response.clone();
@@ -750,7 +657,14 @@ export function start(): void {
       }
     }
 
-    if (sniffClone) readBodyAndSniff(sniffClone, finalUrl, ct).catch(() => {});
+    if (sniff) {
+      const { clone, mode } = sniff;
+      readSniffBody(clone, mode, ct)
+        .then((text) => {
+          if (text) sniffTextForMedia(text, finalUrl, ct, "fetch", mode);
+        })
+        .catch(() => {});
+    }
     if (watchClone) {
       const watchedUrl = requestUrl || finalUrl;
       readBounded(watchClone, MAX_WATCH_BODY, 64)
@@ -838,7 +752,8 @@ export function start(): void {
       const url = xhrUrls.get(this);
       if (!url) return;
       const ct = this.getResponseHeader("content-type") || "";
-      const cl = this.getResponseHeader("content-length");
+      const clRaw = this.getResponseHeader("content-length");
+      const cl = clRaw ? parseInt(clRaw, 10) : undefined;
       const responseUrl = this.responseURL || url;
       const rt = this.responseType;
 
@@ -851,20 +766,21 @@ export function start(): void {
         const range = this.status === 206
           ? /^content-range:\s*(.+)$/im.exec(this.getAllResponseHeaders())?.[1] ?? null
           : null;
-        notify("xhr", responseUrl, ct, fileSizeOf(this.status, cl ? parseInt(cl, 10) : undefined, range));
+        notify("xhr", responseUrl, ct, fileSizeOf(this.status, cl, range));
       }
       if (responseUrl !== url && isStreamingUrl(responseUrl)) {
         notify("xhr", responseUrl, ct || streamMime(responseUrl));
       }
 
-      if (shouldReadBodyForSniff(ct, responseUrl)) {
+      const mode = bodySniffMode(responseUrl, ct, classify, cl);
+      if (mode !== "skip") {
         if (rt === "" || rt === "text") {
-          sniffTextForMedia(this.responseText, responseUrl, ct, "xhr");
-        } else if (rt === "json" && this.response && typeof this.response === "object") {
+          sniffTextForMedia(this.responseText, responseUrl, ct, "xhr", mode);
+        } else if (mode === "scan" && rt === "json" && this.response && typeof this.response === "object") {
           emitManifest(parseDashJson(this.response, responseUrl), responseUrl);
           for (const mediaUrl of scanForMediaUrls(this.response, responseUrl, classify)) notify("json", mediaUrl);
         } else if (rt === "arraybuffer" && this.response instanceof ArrayBuffer) {
-          const prefix = new Uint8Array(this.response).subarray(0, 512);
+          const prefix = new Uint8Array(this.response).subarray(0, SNIFF_PREFIX);
           const magic = sniffManifestMagic(new TextDecoder().decode(prefix));
           if (magic === "dash-manifest") {
             notify("xhr", responseUrl, "application/dash+xml");
