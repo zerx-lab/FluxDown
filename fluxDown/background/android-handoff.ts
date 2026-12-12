@@ -61,13 +61,7 @@ async function openIntent(intentUrl: string): Promise<boolean> {
 async function handOff(item: DownloadRequest | BatchDownloadItem): Promise<ApiResponse> {
   const reason = unsupportedReason(item);
   if (reason) return { success: false, message: reason };
-  const intentUrl = buildAndroidIntentUrl({
-    url: item.url,
-    filename: item.filename,
-    cookies: item.cookies,
-    referrer: item.referrer,
-    headers: item.headers,
-  });
+  const intentUrl = buildAndroidIntentUrl(item);
   if (!intentUrl) return { success: false, message: "android_scheme_unsupported" };
   return (await openIntent(intentUrl)) ? { success: true } : { success: false, message: "android_handoff_failed" };
 }

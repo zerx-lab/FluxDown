@@ -20,6 +20,7 @@ import {
   getTabVersion,
   whenRestored,
 } from "./tab-state";
+import { resolvePlaylistAttachments } from "./playlist-attachments";
 import { probeStateOf } from "./probe";
 import { composeTabView, handoffFor } from "./view-model";
 
@@ -38,6 +39,23 @@ async function tabTitle(tabId: number): Promise<{ title: string; url: string }> 
   } catch {
     return { title: "", url: "" };
   }
+}
+
+function tabMedia(tabId: number, fallbackUrl: string) {
+  const resources = getResources(tabId);
+  return {
+    engine: getEngine(),
+    pageUrl: getTabPageUrl(tabId) || resources.find((r) => r.pageUrl)?.pageUrl || fallbackUrl,
+    resources,
+    hlsPlaylists: getHlsPlaylists(tabId),
+    elements: getElements(tabId),
+    retiredElements: getRetiredElements(tabId),
+  };
+}
+
+/** 资源投递和诊断沿用面板的文件 / 媒体划分，无需重建整个视图。 */
+export function downloadResourcesForTab(tabId: number, fallbackUrl = "") {
+  return resolvePlaylistAttachments(tabMedia(tabId, fallbackUrl));
 }
 
 /**
@@ -68,9 +86,8 @@ export async function buildTabView(tabId: number, opts: { withHandoff?: boolean 
     loadServiceWorkerScopes(),
     withHandoff ? loadManualServers() : undefined,
   ]);
-  const engine = getEngine();
-  const resources = getResources(tabId);
-  const pageUrl = getTabPageUrl(tabId) || resources.find((r) => r.pageUrl)?.pageUrl || tab.url;
+  const media = tabMedia(tabId, tab.url);
+  const { pageUrl, engine } = media;
   const host = hostOf(pageUrl);
   const { key: profileKey, profile } = profileFor(profiles, host);
   const site: TabView["site"] = {
@@ -80,16 +97,11 @@ export async function buildTabView(tabId: number, opts: { withHandoff?: boolean 
   };
   return composeTabView({
     tabId,
-    pageUrl,
+    ...media,
     pageTitle: tab.title,
     version: getTabVersion(tabId),
-    resources,
     manifests: getManifests(tabId),
-    hlsPlaylists: getHlsPlaylists(tabId),
     mirrorGroups: engine.mirrorGroups(),
-    elements: getElements(tabId),
-    retiredElements: getRetiredElements(tabId),
-    engine,
     showLowConfidence: settings.showLowConfidence,
     handoff: caps ? handoffFor({ remoteMode, caps, pageUrl }) : { kind: "unavailable", reason: "disconnected" },
     chooseManualTarget: manual?.enabled ?? false,

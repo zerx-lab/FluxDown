@@ -27,7 +27,7 @@ export type ReportDetail =
   | { t: "body"; url: string; ruleIds: string[]; text: string }
   | { t: "preempt"; url: string; filename?: string }
   | { t: "pageUrl"; kind: "push" | "replace" | "pop"; from: string }
-  | { t: "hls"; url: string; playlist: HlsPlaylistInfo }
+  | { t: "hls"; url: string; playlist: HlsPlaylistInfo; via?: "fetch" | "xhr" }
   /** `URL.createObjectURL(blob)` 的 blob 来自某个响应（来源标记唯一）：blob URL ↔ 原始地址。 */
   | { t: "blob"; blobUrl: string; url: string }
   /** 本源已注册的 Service Worker 作用域（识别 SW 合成的下载，见 utils/download-source.ts）。 */

@@ -43,6 +43,8 @@ import { getCapabilities, listSniffShares, shareSniffRule, withdrawSniffShare } 
 import { isInterceptActive, markPreempted } from "./intercept";
 import { rememberServiceWorkerScope } from "./sw-scopes";
 import { refusedShare } from "./sniff-share";
+import { playlistContext } from "./sniff";
+import { requestDocumentId } from "./request-cache";
 import { isReplayableUrl, scopeBelongsTo } from "@/utils/download-source";
 import { ensureRemoteSettingsVerified, isLikelyDownloadClick } from "@/utils/settings";
 import type { PageConfig } from "@/page/bridge";
@@ -75,7 +77,6 @@ import {
   getManifests,
   getHlsPlaylists,
   getElements,
-  getResources,
   getRetiredElements,
   getTabPageUrl,
   ingestResources,
@@ -89,7 +90,7 @@ import {
   whenRestored,
 } from "./tab-state";
 import { scheduleProbeCheck } from "./probe";
-import { buildTabView } from "./tab-view";
+import { buildTabView, downloadResourcesForTab } from "./tab-view";
 import { processTasksPollResult } from "./tasks";
 import { rowsForElement } from "./view-model";
 import type { ResourceMessagePayload } from "@/utils/resource-types";
@@ -267,9 +268,10 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
     const tabId = senderTabId(sender);
     if (tabId === undefined || !(await sniffEnabled(tabId, req.pageUrl))) return { ok: false };
     const playlist = normalizeHlsPlaylist(req.playlist);
-    if (!playlist || !isCurrentFramePage(tabId, sender.frameId ?? 0, req.pageUrl)) return { ok: false };
-    addHlsPlaylist(tabId, req.url, playlist, req.pageUrl);
-    return { ok: true };
+    const frameId = sender.frameId ?? 0;
+    if (!playlist || !isCurrentFramePage(tabId, frameId, req.pageUrl)) return { ok: false };
+    const ctx = playlistContext(req.url, { tabId, frameId, documentId: requestDocumentId(sender) });
+    return { ok: addHlsPlaylist(tabId, req.url, playlist, req.pageUrl, req.via, ctx) };
   },
 
   async bodyObserved(req, sender) {
@@ -575,7 +577,7 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
     const view = await buildTabView(tabId, { withHandoff: false });
     const engine = getEngine();
     const key = (url: string) => engine.dedupeKey(url, view.pageUrl);
-    const resources = getResources(tabId);
+    const resources = downloadResourcesForTab(tabId, view.pageUrl);
     const manifests = getManifests(tabId);
     const built = buildMediaCandidates(resources, {
       fallbackTitle: "Video",
@@ -584,7 +586,7 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
       manifests,
       hlsPlaylists: getHlsPlaylists(tabId),
       mirrorGroups: engine.mirrorGroups(),
-      key,
+      key: engine.dedupeKey,
     });
     const rows = [...view.playing, ...view.otherElements, ...view.unbound];
     const builtIds = new Set(built.map((candidate) => candidate.id));

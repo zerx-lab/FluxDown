@@ -12,6 +12,7 @@ import com.fluxdown.app.R
 import com.fluxdown.app.data.CardField
 import com.fluxdown.app.i18n.fill
 import com.fluxdown.app.i18n.str
+import com.fluxdown.app.i18n.stringRes
 import com.fluxdown.app.ui.TaskVisualState
 import com.fluxdown.core.format.Format
 import com.fluxdown.core.format.FileSizeUnits
@@ -40,23 +41,10 @@ internal class RowText(c: Context) {
     val completed = c.str(R.string.statusCompleted)
     val missing = c.str(R.string.statusFileMissing)
     val failed = c.str(R.string.statusError)
-    private val errorPostOnlyEndpoint = c.str(R.string.taskErrorPostOnlyEndpoint)
-    private val errorPostOnlyResume = c.str(R.string.taskErrorPostOnlyResume)
-    private val errorBrowserOnlyResume = c.str(R.string.taskErrorBrowserOnlyResume)
-    private val errorBrowserHandoffSourceMissing = c.str(R.string.taskErrorBrowserHandoffSourceMissing)
-    private val errorUnexpectedHtml = c.str(R.string.taskErrorUnexpectedHtml)
-    private val errorHtmlChanged = c.str(R.string.taskErrorHtmlChanged)
+    private val taskErrors = TaskErrorMessage.entries.associateWith { c.str(it.stringRes()) }
 
-    /** 引擎稳定错误文案 → 本地化；其余原样。 */
-    fun taskError(raw: String): String = when (TaskErrorMessage.match(raw)) {
-        TaskErrorMessage.PostOnlyEndpoint -> errorPostOnlyEndpoint
-        TaskErrorMessage.PostOnlyResume -> errorPostOnlyResume
-        TaskErrorMessage.BrowserOnlyResume -> errorBrowserOnlyResume
-        TaskErrorMessage.BrowserHandoffSourceMissing -> errorBrowserHandoffSourceMissing
-        TaskErrorMessage.UnexpectedHtml -> errorUnexpectedHtml
-        TaskErrorMessage.HtmlChanged -> errorHtmlChanged
-        null -> raw
-    }
+    fun taskError(raw: String): String =
+        TaskErrorMessage.match(raw)?.let { taskErrors.getValue(it) } ?: raw
 
     private val etaSecondsFmt = c.getString(R.string.etaSeconds)
     private val etaMinutesFmt = c.getString(R.string.etaMinutes)

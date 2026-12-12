@@ -10,6 +10,7 @@ const notification = mock((_options: { message: string }) => {});
 const remoteUrl = "https://handoff.example.com";
 const remoteToken = "connection-for-routing-test";
 const nativeDownloadUrls: string[] = [];
+const nativeBatchItems: DownloadRequest[][] = [];
 let nativeDownloadReply: Record<string, unknown> | undefined;
 let heldNativeDownload: { url: string; reply?: () => void } | undefined;
 const availableDownloads = new Map<number, Browser.downloads.DownloadItem>();
@@ -50,6 +51,10 @@ mock.module("wxt/browser", () => ({
     storage: { local, sync },
     runtime: {
       getPlatformInfo: async () => ({ os: "linux" }),
+      sendMessage: async ({ type }: { type: string }) => {
+        if (type === "diagnostics-record") return { ok: true };
+        throw new Error(`Unexpected runtime message: ${type}`);
+      },
       connectNative: () => {
         let onMessage: (reply: object) => void;
         let connected = true;
@@ -57,7 +62,12 @@ mock.module("wxt/browser", () => ({
           onMessage: { addListener: (listener: typeof onMessage) => { onMessage = listener; } },
           onDisconnect: { addListener: () => {} },
           disconnect: () => { connected = false; },
-          postMessage: ({ action, url, msg_id }: { action: string; url?: string; msg_id: number }) => {
+          postMessage: ({ action, url, msg_id, items }: { action: string; url?: string; msg_id: number; items?: DownloadRequest[] }) => {
+            if (action === "batch_download" && items) {
+              nativeBatchItems.push(items);
+              queueMicrotask(() => onMessage({ success: true, msg_id }));
+              return;
+            }
             if (action === "download" && url) nativeDownloadUrls.push(url);
             // A timeout after the host received the download, and two failed ping attempts.
             const reply = action === "download" ? nativeDownloadReply : undefined;
@@ -74,7 +84,11 @@ mock.module("wxt/browser", () => ({
       },
     },
     cookies: { getAll: async () => [] },
-    tabs: { create: async () => { throw new Error("Browser refused protocol navigation"); } },
+    tabs: {
+      query: async () => [{ id: 1, url: "https://site.example/watch" }],
+      create: async () => { throw new Error("Browser refused protocol navigation"); },
+    },
+    scripting: { executeScript: async () => [] },
     downloads: {
       download: browserDownload,
       cancel,
@@ -1364,6 +1378,367 @@ test("a magnet still opens the configured FluxDown protocol during NMH cooldown"
   } finally {
     markAppUp();
     navigate.mockRestore();
+  }
+});
+
+test("智能接管导出的 M3U 歌单时保留原文件和长度，不声明下载媒体", async () => {
+  const { DEFAULT_SETTINGS } = await import("@/utils/settings");
+  Object.assign(await getCachedSettings(), DEFAULT_SETTINGS);
+  const onFilename = await listenForFilenames();
+  url = "https://radio.example/export?id=123";
+  const mime = "audio/x-mpegurl";
+  const item = { ...downloadItem(18200), filename: "stations.m3u", mime, fileSize: 20487 };
+  capturedGet("radio");
+  requestRecordCache.recordResponse("radio", url, "GET", responseTime, mime, Date.now());
+  onFilename(item, () => {});
+  await Bun.sleep(0);
+
+  expect(cancel.mock.calls).toEqual([[item.id]]);
+  expect(dispatched).toHaveLength(1);
+  expect(dispatched[0]).toMatchObject({ url, filename: item.filename, mimeType: mime, fileSize: item.fileSize });
+  expect(dispatched[0].hlsHint).toBeUndefined();
+});
+
+test("路径上的 HLS 后缀保留免探测标记，查询参数中的文件名不改变意图", async () => {
+  const mimeType = "application/vnd.apple.mpegurl";
+  const stream = "https://cdn.example/list.M3U8?sign=a%2Fb";
+  const file = "https://radio.example/export?name=list.m3u8";
+  for (const url of [stream, file]) await sendToFluxDown({ url, mimeType, fileSize: 20487 });
+  expect(dispatched[0]).toMatchObject({ url: stream, hlsHint: true, fileSize: -1 });
+  expect(dispatched[1]).toMatchObject({ url: file, mimeType, fileSize: 20487 });
+  expect(dispatched[1].hlsHint).toBeUndefined();
+});
+
+describe("HLS 清单的浏览器请求上下文", () => {
+  const tabId = 18301;
+  const page = "https://site.example/watch";
+  const target = "https://cdn.example/encfile?sign=a%2Fb&cb=1";
+  const frame = { tabId, frameId: 7, documentId: "watch" };
+  const mime = "application/octet-stream";
+
+  async function setup() {
+    const { installSniff, playlistContext } = await import("./sniff");
+    const { normalizeHlsPlaylist, parseHlsResponse } = await import("@/utils/hls-playlist");
+    const text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg.ts\n#EXT-X-ENDLIST\n";
+    const playlist = normalizeHlsPlaylist(parseHlsResponse(text, target, mime))!;
+    (await getCachedSettings()).resourceSniffing = true;
+    tabState.syncTabPageUrl(tabId, page, "document");
+    listenForRequests();
+    installSniff();
+    const send = addSendHeaders.mock.calls[0][0];
+    const receive = addHeadersReceived.mock.calls.at(-1)![0];
+    let id = 0;
+    function start(token: string, scope = frame, url = target) {
+      const req = { ...scope, url, requestId: String(++id), type: "xmlhttprequest", method: "GET", timeStamp: Date.now() };
+      const requestHeaders = token ? [
+        { name: "Cookie", value: `session=${token}` }, { name: "X-Playback", value: token },
+        { name: "Authorization", value: `Bearer ${token}` }, { name: "Range", value: "bytes=0-4" },
+      ] : [];
+      send({ ...req, requestHeaders } as Parameters<SendHeaders>[0]);
+      return (statusCode = 200, contentType = mime, size = 20487) => receive({
+        ...req, statusCode, responseHeaders: [
+          { name: "Content-Type", value: contentType }, { name: "Content-Length", value: String(size) },
+        ],
+      } as Parameters<HeadersReceived>[0]);
+    }
+    function body(scope = frame, via: "fetch" | "xhr" = "fetch") {
+      tabState.addHlsPlaylist(scope.tabId, target, playlist, page, via, playlistContext(target, scope));
+      return tabState.getResources(scope.tabId).find((r) => r.url === target)!;
+    }
+    return { start, body, ...await import("./downloads") };
+  }
+
+  afterEach(() => tabState.removeTab(tabId));
+
+  test("同站换页后只由新请求替换预取清单，面板与投递切回 MP4 直链", async () => {
+    const { start, body, downloadCandidate, downloadResources } = await setup();
+    const { buildTabView } = await import("./tab-view");
+    const { allRows } = await import("./view-model");
+    start("playlist")();
+    const { id } = body();
+    const late = start("late");
+    tabState.syncTabPageUrl(tabId, page + "/next", "push");
+    late(200, "video/mp4");
+    expect(tabState.getResources(tabId)[0]).toMatchObject({ carried: true, cookies: "session=playlist" });
+    start("current")(206, "video/mp4", 8_200_000);
+    const [row] = allRows(await buildTabView(tabId, { withHandoff: false }));
+    expect(row.candidate.source).toBe("direct");
+    await downloadCandidate(tabId, row.candidate.id, undefined, "local");
+    await downloadResources(tabId, [id], "local");
+    expect(dispatched).toHaveLength(2);
+    for (const item of dispatched) {
+      expect(item).toMatchObject({ url: target, cookies: "session=current", fileSize: 8_200_000, mimeType: "video/mp4" });
+      expect(item.hlsHint).toBeUndefined();
+    }
+  });
+
+  test("仅正文识别时重复下载与缓存淘汰后均保留过滤后的认证头", async () => {
+    const { start, body, downloadCandidate, downloadResources } = await setup();
+    const { buildTabView } = await import("./tab-view");
+    const { allRows } = await import("./view-model");
+    start("A")();
+    expect(tabState.getResources(tabId)).toHaveLength(0);
+    const resource = body();
+    expect(resource.headers).toEqual({ "X-Playback": "A", Authorization: "Bearer A" });
+    const [row] = allRows(await buildTabView(tabId, { withHandoff: false }));
+    await downloadCandidate(tabId, row.candidate.id, undefined, "local");
+    expect(sawNetworkRequest(target)).toBe(false);
+    await downloadCandidate(tabId, row.candidate.id, undefined, "local");
+    start("B")(); // 清单正文不变，页面钩子不会重复上报。
+    requestHeaderCache.prune(Date.now() + 90_000);
+    await downloadResources(tabId, [resource.id], "local");
+    expect(dispatched.map((r) => r.headers?.["X-Playback"])).toEqual(["A", "A", "B"]);
+    expect(dispatched.map((r) => r.cookies)).toEqual(["session=A", "session=A", "session=B"]);
+    for (const r of dispatched) {
+      expect(r).toMatchObject({ url: target, hlsHint: true });
+      expect(r.headers?.Range).toBeUndefined();
+      expect(r.headers?.Cookie).toBeUndefined();
+    }
+  });
+
+  test("同 URL 交错请求按标签页和帧隔离，单条与批量共用同一策略", async () => {
+    const { start, body, downloadResources } = await setup();
+    const batch = spyOn(dispatch, "sendBatchDownloadRequest").mockResolvedValue({ success: true, channel: "local" });
+    try {
+      const own = start("A");
+      start("other-frame", { ...frame, frameId: 8 })();
+      start("other-tab", { ...frame, tabId: tabId + 1 })();
+      own();
+      const resource = body(frame, "xhr");
+      expect(resource.headers?.["X-Playback"]).toBe("A");
+      await downloadResources(tabId, [resource.id], "local");
+      expect(dispatched[0].headers?.["X-Playback"]).toBe("A");
+      expect(extractAuthFromCache(target).headers?.["X-Playback"]).toBe("other-tab");
+      tabState.ingestResources(tabId, page, [{
+        url: "https://cdn.example/file.mp4", type: "video", detectedBy: "webRequest", size: 1_000_000,
+      }]);
+      await downloadResources(tabId, tabState.getResources(tabId).map((r) => r.id), "local");
+      const [items] = batch.mock.calls[0];
+      expect(items.find((r) => r.url === target)).toMatchObject({
+        cookies: "session=A", headers: { "X-Playback": "A" }, hlsHint: true,
+      });
+    } finally {
+      batch.mockRestore();
+    }
+  });
+
+  test("跨文档、不同签名、失败和无法区分的请求不补凭据，仍能下载公开清单", async () => {
+    const { start, body, downloadResources } = await setup();
+    start("previous", { ...frame, documentId: "previous" })();
+    start("different", frame, target.replace("cb=1", "cb=2"))();
+    expect(body().headers).toBeUndefined();
+    start("failed")(403);
+    expect(body().headers).toBeUndefined();
+    const old = start("old");
+    start("overlap")();
+    old();
+    const resource = body();
+    expect(resource.headers).toBeUndefined();
+    await downloadResources(tabId, [resource.id], "local");
+    expect(dispatched[0]).toMatchObject({ url: target, hlsHint: true, cookies: "" });
+    expect(dispatched[0].headers?.Authorization).toBeUndefined();
+  });
+
+  test("正文先到时补齐同帧请求，复用地址的新文档不能继承旧凭据", async () => {
+    const { start, body, downloadResources } = await setup();
+    const respond = start("A");
+    const resource = body();
+    expect(resource.headers).toBeUndefined();
+    respond();
+    expect(resource.headers?.Authorization).toBe("Bearer A");
+    const version = tabState.getTabVersion(tabId);
+    start("A")();
+    expect(tabState.getTabVersion(tabId)).toBe(version);
+    const current = body({ ...frame, documentId: "next" });
+    await downloadResources(tabId, [current.id], "local");
+    expect(dispatched[0].cookies).toBe("");
+    expect(dispatched[0].headers?.Authorization).toBeUndefined();
+  });
+
+  test("同地址取消认证后不复用旧 Cookie 和签名，迟到的旧响应不能回滚", async () => {
+    const { start, body } = await setup();
+    start("A")();
+    const resource = body();
+    const late = start("B");
+    start("overlap")();
+    late();
+    expect(resource.headers?.["X-Playback"]).toBe("A");
+    start("")();
+    expect(resource.headers).toBeUndefined();
+    expect(resource.cookies).toBeUndefined();
+  });
+});
+
+test("无后缀 HLS 的自动档、指定画质和资源行均保留签名、类型和本机目标", async () => {
+  const { downloadCandidate, downloadResources } = await import("./downloads");
+  const { buildTabView } = await import("./tab-view");
+  const { allRows } = await import("./view-model");
+  const tab = 18201;
+  const page = "https://site.example/watch";
+  const master = "https://cdn.example/encfile?sign=a%2Fb";
+  const hd = "https://cdn.example/play?sign=hd";
+  const sd = "https://cdn.example/play?sign=sd";
+  const settings = await getCachedSettings();
+  settings.enableFluxdownProtocol = true;
+  const { browser } = await import("wxt/browser");
+  const navigate = spyOn(browser.tabs, "create").mockResolvedValue({} as Browser.tabs.Tab);
+  tabState.syncTabPageUrl(tab, page, "document");
+  try {
+    tabState.ingestResources(tab, page, [{
+      url: master, type: "video", mimeType: "application/octet-stream", size: 20487, detectedBy: "webRequest",
+    }], { auth: { cookies: "session=test" } });
+    tabState.addHlsPlaylist(tab, master, {
+      children: [hd, sd], segmentDirs: [],
+      variants: [{ url: hd, height: 1080 }, { url: sd, height: 720 }],
+    }, page);
+    const [row] = allRows(await buildTabView(tab, { withHandoff: false }));
+    const { id, variants } = row.candidate;
+    await downloadCandidate(tab, id, variants[0].id, undefined);
+    await downloadCandidate(tab, id, variants[1].id, undefined);
+    await downloadResources(tab, [tabState.getResources(tab)[0].id], undefined);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(dispatched.map((request) => request.url)).toEqual([master, hd, master]);
+    for (const request of dispatched) {
+      expect(request).toMatchObject({ hlsHint: true, fileSize: -1, mimeType: "application/vnd.apple.mpegurl", cookies: "session=test" });
+    }
+    expect(sendDownloadRequest.mock.calls.map(([, channel]) => channel)).toEqual(["local", "local", "local"]);
+    await downloadCandidate(tab, id, variants[2].id, "remote");
+    expect(sendDownloadRequest.mock.calls.at(-1)?.[1]).toBe("remote");
+    expect(dispatched.at(-1)).toMatchObject({ url: sd, hlsHint: true });
+  } finally {
+    navigate.mockRestore();
+    tabState.removeTab(tab);
+  }
+});
+
+test("Android 单条和批量交接只标记明确选择的 HLS 媒体", async () => {
+  const { androidSendDownloadRequest, androidSendBatchDownloadRequest } = await import("./android-handoff");
+  const { browser } = await import("wxt/browser");
+  const navigate = spyOn(browser.scripting, "executeScript");
+  const media = { url: "https://cdn.example/play?sign=a%2Fb", filename: "clip.mp4", hlsHint: true };
+  const file = { url: "https://cdn.example/export", filename: "stations.m3u", mimeType: "audio/x-mpegurl" };
+  try {
+    expect((await androidSendDownloadRequest(media)).success).toBe(true);
+    expect((await androidSendBatchDownloadRequest([file, media])).success).toBe(true);
+    const intents = navigate.mock.calls.map(([call]) => call.args?.[0] as string);
+    expect(intents[0]).toContain("intent://cdn.example/play?sign=a%2Fb#Intent;");
+    expect(intents[0]).toContain(";S.com.fluxdown.extra.HLS_HINT=1;");
+    expect(intents[1]).not.toContain("HLS_HINT");
+    expect(intents[2]).toBe(intents[0]);
+  } finally {
+    navigate.mockRestore();
+  }
+});
+
+test("本机批量消息按条目保留 HLS 意图，不能用相同 MIME 替代", async () => {
+  nativeBatchItems.length = 0;
+  const mimeType = "audio/x-mpegurl";
+  const items = [
+    { url: "https://radio.example/export", mimeType, fileSize: 20487 },
+    { url: "https://radio.example/play", mimeType, fileSize: -1, hlsHint: true },
+  ];
+  expect((await nativeMessaging.nmhSendBatchDownloadRequest(items)).success).toBe(true);
+  expect(nativeBatchItems).toEqual([items]);
+});
+
+test("嗅探面板单条和勾选下载保留 M3U 附件，只有确认的媒体按 HLS 发送", async () => {
+  const { installSniff } = await import("./sniff");
+  const { downloadCandidate, downloadResources, downloadSelection } = await import("./downloads");
+  const { buildTabView } = await import("./tab-view");
+  const { allRows } = await import("./view-model");
+  const { parseHlsResponse, normalizeHlsPlaylist } = await import("@/utils/hls-playlist");
+  const tab = 18203;
+  const page = "https://radio.example/list";
+  const url = "https://radio.example/export?id=456";
+  const mimeType = "audio/mpegurl";
+  const file = { url, filename: "stations.m3u", mimeType, fileSize: 4096 };
+  const view = () => buildTabView(tab, { withHandoff: false });
+  const observe = (text: string) => {
+    const playlist = normalizeHlsPlaylist(parseHlsResponse(text, url, mimeType));
+    if (!playlist) throw new Error("missing playlist");
+    tabState.addHlsPlaylist(tab, url, playlist, page);
+  };
+  installSniff();
+  const onMainFrame = addHeadersReceived.mock.calls.at(-2)![0];
+  tabState.syncTabPageUrl(tab, page, "document");
+  try {
+    // 页面钩子先上报宽松解析出的关联信息，文件名和原始 MIME 随后由响应头补齐。
+    observe("#EXTM3U\n#EXTINF:-1,Station\nhttps://radio.example/live\n");
+    onMainFrame({
+      tabId: tab, url, type: "main_frame", frameId: 0, statusCode: 200,
+      responseHeaders: [
+        { name: "Content-Type", value: mimeType },
+        { name: "Content-Length", value: "4096" },
+        { name: "Content-Disposition", value: 'attachment; filename="stations.m3u"' },
+      ],
+    } as Browser.webRequest.OnHeadersReceivedDetails);
+    const panel = await view();
+    expect(allRows(panel)).toHaveLength(0);
+    expect(panel.files).toHaveLength(1);
+    const { resource } = panel.files[0];
+    expect(resource).toMatchObject({ url, filename: file.filename, size: file.fileSize, mimeType });
+    await downloadResources(tab, [resource.id], undefined);
+    expect(dispatched[0]).toMatchObject(file);
+    expect(dispatched[0].hlsHint).toBeUndefined();
+
+    // 勾选同 MIME 的真实媒体和歌单，按面板行分别投递。
+    const media = "https://radio.example/play?sign=a%2Fb";
+    tabState.ingestResources(tab, page, [{ url: media, type: "stream", mimeType, detectedBy: "webRequest" }]);
+    const mixed = await view();
+    const [{ candidate }] = allRows(mixed);
+    await downloadSelection(tab, [{ candidateId: candidate.id, variantId: candidate.variants[0].id }], [mixed.files[0].resource.id]);
+    expect(dispatched).toHaveLength(3);
+    expect(dispatched[1]).toMatchObject({ url: media, fileSize: -1, hlsHint: true });
+    expect(dispatched[2]).toMatchObject(file);
+    expect(dispatched[2].hlsHint).toBeUndefined();
+
+    // 同一请求后续获得明确的 HLS 结构，面板与资源投递一起升级。
+    observe("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\n1.ts\n#EXT-X-ENDLIST\n");
+    const updated = await view();
+    expect(updated.files).toHaveLength(0);
+    const row = allRows(updated).find((r) => r.candidate.variants[0].videoUrl === url)!;
+    expect(row.candidate.source).toBe("hls");
+    await downloadCandidate(tab, row.candidate.id, row.candidate.variants[0].id, undefined);
+    await downloadResources(tab, [resource.id], undefined);
+    expect(dispatched).toHaveLength(5);
+    for (const request of dispatched.slice(3)) {
+      expect(request).toMatchObject({ url, fileSize: -1, hlsHint: true, mimeType: "application/vnd.apple.mpegurl" });
+    }
+  } finally {
+    tabState.removeTab(tab);
+  }
+});
+
+test("批量下载里只有 HLS 忽略清单大小，普通 MP4 仍带文件大小", async () => {
+  const { downloadResources } = await import("./downloads");
+  const tab = 18202;
+  const page = "https://site.example/watch";
+  const playlist = "https://cdn.example/encfile?sign=a%2Fb";
+  const attachment = "https://radio.example/export?id=456";
+  const video = "https://cdn.example/clip.mp4";
+  const batch = spyOn(dispatch, "sendBatchDownloadRequest").mockResolvedValue({ success: true, channel: "local" });
+  const settings = await getCachedSettings();
+  settings.enableFluxdownProtocol = true;
+  tabState.syncTabPageUrl(tab, page, "document");
+  try {
+    tabState.ingestResources(tab, page, [
+      { url: playlist, type: "stream", mimeType: "audio/mpegurl", size: 20487, detectedBy: "webRequest" },
+      { url: attachment, type: "stream", mimeType: "audio/mpegurl", size: 4096, detectedBy: "webRequest",
+        filename: "stations.m3u", isAttachment: true },
+      { url: video, type: "video", mimeType: "video/mp4", size: 9_000_000, detectedBy: "webRequest" },
+    ]);
+    await downloadResources(tab, tabState.getResources(tab).map((r) => r.id), undefined);
+    expect(batch).toHaveBeenCalledTimes(1);
+    const [items, target] = batch.mock.calls[0];
+    expect(target).toBe("local");
+    expect(items.find((item) => item.url === playlist)).toMatchObject({ hlsHint: true, mimeType: "application/vnd.apple.mpegurl", fileSize: -1 });
+    const file = items.find((item) => item.url === attachment);
+    expect(file).toMatchObject({ filename: "stations.m3u", fileSize: 4096 });
+    expect(file?.hlsHint).toBeUndefined();
+    expect(items.find((item) => item.url === video)).toMatchObject({ mimeType: "video/mp4", fileSize: 9_000_000 });
+  } finally {
+    batch.mockRestore();
+    tabState.removeTab(tab);
   }
 });
 

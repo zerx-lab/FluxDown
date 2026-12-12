@@ -18,6 +18,19 @@ import org.junit.Test
 
 /** 外部唤起载荷解析与免打扰建任务计划。 */
 class ExternalDownloadTest {
+    @Test fun onlyExplicitMediaOnTheOriginalHttpUrlReachesSilentCreation() {
+        val url = "https://cdn.example/play?sign=a%2Fb+c"
+        val media = ExternalIntake.fromView(url, fileName = "clip.mp4", hlsHint = "1")!!
+        val plan = SilentCapture.plan(media, state(mapOf(SilentCapture.SILENT_PREF to true)))!!
+        assertEquals(url, plan.request.url)
+        assertTrue(plan.request.hlsHint)
+        assertFalse(ExternalIntake.fromView(url, fileName = "stations.m3u")!!.hlsHint)
+        assertFalse(ExternalIntake.fromView(url, hlsHint = "0")!!.hlsHint)
+        assertFalse(ExternalIntake.fromView("magnet:?xt=urn:btih:abc", hlsHint = "1")!!.hlsHint)
+        assertFalse(ExternalIntake.fromView("text $url", hlsHint = "1")!!.hlsHint)
+        assertFalse(ExternalIntake.fromView(url + "x".repeat(ExternalIntake.MAX_URL_LEN), hlsHint = "1")!!.hlsHint)
+    }
+
     // ── 浏览器「外部下载器」VIEW ──
 
     @Test fun viewCarriesBrowserExtrasAsRequestContext() {

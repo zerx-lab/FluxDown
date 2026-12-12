@@ -48,6 +48,17 @@ describe("buildAndroidIntentUrl", () => {
     expect(parsed.extras.has("browser_fallback_url")).toBe(false);
   });
 
+  test("only explicit HTTP media intent marks the original signed URL as HLS", () => {
+    const url = "https://cdn.example/play?sign=a%2Fb+c";
+    const media = parseIntentUri(buildAndroidIntentUrl({ url, filename: "clip.mp4", hlsHint: true })!);
+    expect(media.data).toBe(url);
+    expect(media.extras.get("com.fluxdown.extra.HLS_HINT")).toBe("1");
+    const file = parseIntentUri(buildAndroidIntentUrl({ url, filename: "stations.m3u", hlsHint: false })!);
+    expect(file.extras.has(ANDROID_EXTRA.hlsHint)).toBe(false);
+    const magnet = parseIntentUri(buildAndroidIntentUrl({ url: "magnet:?xt=urn:btih:abc", hlsHint: true })!);
+    expect(magnet.extras.has(ANDROID_EXTRA.hlsHint)).toBe(false);
+  });
+
   test("empty context adds no request extras", () => {
     const parsed = parseIntentUri(buildAndroidIntentUrl({ url: "http://host/a.bin", filename: "  " })!);
     expect(parsed.data).toBe("http://host/a.bin");

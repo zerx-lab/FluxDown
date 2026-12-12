@@ -1,6 +1,8 @@
 import { describe, expect, mock, test } from "bun:test";
 import { compileBundled } from "@/rules/engine";
 import { checkElement } from "@/page/dom-scan";
+import { HLS_MIME, normalizeHlsPlaylist, parseHlsResponse } from "@/utils/hls-playlist";
+import { buildMediaCandidates } from "@/utils/media-candidates";
 import type { ElementState } from "./protocol";
 
 // storage.session 缺省：不持久化；tab-state 只在 installTabState 里注册浏览器监听（本测试不调用）。
@@ -10,8 +12,11 @@ mock.module("./rules-store", () => ({ getEngine: () => engine }));
 // 必须先 mock 再加载被测模块（与 settings.test.ts 同一约定），故此处动态导入。
 const {
   getElements,
+  addHlsPlaylist,
+  getHlsPlaylists,
   getResources,
   getRetiredElements,
+  getTabVersion,
   ingestResources,
   isCurrentFramePage,
   registerSession,
@@ -135,6 +140,271 @@ describe("按元素证据补报资源", () => {
     const missing = unseenEvidence(tab, elements);
     expect(missing.map((m) => [m.url, m.mimeType, m.detectedBy])).toEqual([["https://cdn/x/a.mp4", "audio/mp4", "fetch-intercept"]]);
     expect(unseenEvidence(tab, elements)).toEqual([]);
+  });
+});
+
+describe("无后缀 HLS 资源合并", () => {
+  const page = "https://site.example/watch";
+  const url = "https://cdn.example/encfile?sign=a%2Fb&cb=1&arg=a%20b";
+  const mimeType = "application/octet-stream";
+  const generic = {
+    url, type: engine.classify(url, mimeType), mimeType, detectedBy: "fetch-intercept", size: 20487,
+  } as const;
+  const body = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg.ts\n#EXT-X-ENDLIST\n";
+  const playlist = normalizeHlsPlaylist(parseHlsResponse(body, url, mimeType))!;
+
+  test("清单正文单独到达或与通用响应以任一顺序到达，最终只有一个可下载的原始签名地址", () => {
+    expect(generic.type).toBe("other");
+    expect(engine.dedupeKey(url, page)).not.toBe(url);
+    for (const size of [20487, 65536, -1]) {
+      for (const order of ["body-first", "headers-first", "body-only"]) {
+        const tab = nextTab++;
+        const headers = () => ingestResources(tab, page, [{ ...generic, size }], { frameId: 7 });
+        if (order === "headers-first") expect(headers()).toBe(size === 20487 ? 0 : 1);
+        const version = getTabVersion(tab);
+        addHlsPlaylist(tab, url, playlist, page, "fetch", { frameId: 7 });
+        expect(getTabVersion(tab)).toBe(version + 1);
+        if (order === "body-first") expect(headers()).toBe(0);
+        const resources = getResources(tab);
+        expect(resources).toHaveLength(1);
+        expect(resources[0]).toMatchObject({ url, type: "stream", mimeType: HLS_MIME, confidence: "high", frameId: 7 });
+        const candidates = buildMediaCandidates(resources, {
+          fallbackTitle: "Video", hlsPlaylists: getHlsPlaylists(tab), key: (u) => engine.dedupeKey(u, page),
+        });
+        expect(candidates).toHaveLength(1);
+        expect(candidates[0]).toMatchObject({ source: "hls", downloadable: true });
+        expect(candidates[0].variants[0]).toMatchObject({ videoUrl: url, mimeType: HLS_MIME });
+        expect(candidates[0].variants[0].fileSize).toBeUndefined();
+      }
+    }
+  });
+
+  test("重新观察已入库的通用响应时保留请求凭据、来源和大小，重复上报不新增资源", () => {
+    const tab = nextTab++;
+    const auth = { cookies: "session=test", headers: { Authorization: "test" }, frameId: 3 };
+    ingestResources(tab, page, [{ ...generic, size: 65536, detectedBy: "webRequest" }], { frameId: 3, auth });
+    addHlsPlaylist(tab, url, playlist, page, "xhr", { frameId: 3 });
+    addHlsPlaylist(tab, url, playlist, page, "xhr", { frameId: 3 });
+    expect(getResources(tab)).toMatchObject([{
+      ...auth, url, type: "stream", mimeType: HLS_MIME, size: 65536, detectedBy: "webRequest",
+    }]);
+  });
+
+  test("清单与资源遵循同一忽略规则，换站后不沿用之前的正文", () => {
+    const tab = nextTab++;
+    syncTabPageUrl(tab, page, "document");
+    addHlsPlaylist(tab, "https://pixel.facebook.com/encfile", playlist, page, "fetch", { frameId: 0 });
+    expect(getResources(tab)).toHaveLength(0);
+    expect(getHlsPlaylists(tab)).toHaveLength(0);
+    addHlsPlaylist(tab, url, playlist, page, "xhr", { frameId: 0 });
+    expect(getResources(tab)[0].detectedBy).toBe("xhr-intercept");
+    const next = "https://other.example/watch";
+    syncTabPageUrl(tab, next, "document");
+    ingestResources(tab, next, [{ ...generic, type: "video", mimeType: "video/mp4" }]);
+    expect(getResources(tab)[0].mimeType).toBe("video/mp4");
+  });
+
+  test("名称像清单的分片受配额限制，不能挤掉主列表或作为预取清单跨页", () => {
+    const tab = nextTab++;
+    syncTabPageUrl(tab, page, "document");
+    const paths = Array.from({ length: 520 }, (_, i) => `playlist/seg-${i}.mp4`);
+    const text = ["#EXTM3U", ...paths.map((p) => `#EXTINF:4,\n${p}`), "#EXT-X-ENDLIST"].join("\n");
+    const video = (path: string) => ({
+      ...generic, url: new URL(path, url).href, type: "video", mimeType: "video/mp4", size: 2_000_000,
+    } as const);
+    addHlsPlaylist(tab, url, parseHlsResponse(text, url, mimeType)!, page);
+    ingestResources(tab, page, [video("trailer.mp4"), ...paths.map(video)]);
+    expect(getResources(tab)).toHaveLength(152);
+    expect(getResources(tab).map((r) => r.url)).toEqual(expect.arrayContaining([url, video("trailer.mp4").url]));
+    syncTabPageUrl(tab, page + "/next", "push");
+    expect(getResources(tab).map((r) => r.url)).toEqual([url]);
+  });
+
+  test("普通歌单附件的文件列表不能触发分片淘汰", () => {
+    const tab = nextTab++;
+    const paths = Array.from({ length: 160 }, (_, i) => `movie-${i}.mp4`);
+    const text = ["#EXTM3U", ...paths.map((p) => `#EXTINF:240,Movie\n${p}`)].join("\n");
+    ingestResources(tab, page, [
+      { ...generic, type: "stream", mimeType: HLS_MIME, isAttachment: true, filename: "movies.m3u" },
+      ...paths.map((path) => ({
+        ...generic, url: new URL(path, url).href, type: "video" as const, mimeType: "video/mp4", size: 2_000_000,
+      })),
+    ]);
+    addHlsPlaylist(tab, url, parseHlsResponse(text, url, HLS_MIME)!, page);
+    expect(getResources(tab)).toHaveLength(161);
+  });
+
+  test("长清单晚于分片到达时立即执行分片配额，直播窗口前进后仍保留已播地址", () => {
+    const tab = nextTab++;
+    const paths = Array.from({ length: 4450 }, (_, i) => `seg-${i}.mp4`);
+    const text = ["#EXTM3U", "#EXT-X-TARGETDURATION:4", ...paths.map((p) => `#EXTINF:4,\n${p}`)].join("\n");
+    const playlist = normalizeHlsPlaylist(parseHlsResponse(text, url, mimeType))!;
+    const video = (path: string) => ({
+      ...generic, url: new URL(path, url).href, type: "video", mimeType: "video/mp4", size: 2_000_000,
+    } as const);
+    ingestResources(tab, page, ["trailer.mp4", ...paths.slice(-160)].map(video));
+    addHlsPlaylist(tab, url, playlist, page);
+    expect(getResources(tab)).toHaveLength(152);
+    addHlsPlaylist(tab, url, parseHlsResponse(body, url, mimeType)!, page);
+    const candidates = buildMediaCandidates(getResources(tab), {
+      fallbackTitle: "Video", pageUrl: page, hlsPlaylists: getHlsPlaylists(tab), key: engine.dedupeKey,
+    });
+    expect(candidates.find((c) => c.source === "hls")?.fragmentCount).toBe(150);
+    expect(candidates.filter((c) => c.source === "direct").map((c) => c.variants[0].videoUrl))
+      .toEqual([video("trailer.mp4").url]);
+  });
+
+  const nextPage = page + "/next";
+  const mp4 = { url, type: "video", mimeType: "video/mp4", size: 8_200_000, detectedBy: "webRequest" } as const;
+  function prefetchedTab(withBody = true) {
+    const tab = nextTab++;
+    syncTabPageUrl(tab, page, "document");
+    ingestResources(tab, page, [{
+      url, type: "stream", mimeType: HLS_MIME, detectedBy: "webRequest", size: 123, filename: "old.m3u8",
+    }], { frameId: 0, auth: { cookies: "old" }, ruleIds: ["old"] });
+    if (withBody) addHlsPlaylist(tab, url, playlist, page);
+    syncTabPageUrl(tab, nextPage, "push");
+    return tab;
+  }
+
+  function candidatesFor(tab: number) {
+    return buildMediaCandidates(getResources(tab), {
+      fallbackTitle: "Video", pageUrl: nextPage, key: engine.dedupeKey, hlsPlaylists: getHlsPlaylists(tab),
+    });
+  }
+
+  test("同站换页后复用清单地址的媒体沿用新响应，旧正文、大小、文件名和凭据一起失效", () => {
+    for (const withBody of [true, false]) {
+      for (const detectedBy of ["webRequest", "fetch-intercept", "xhr-intercept"] as const) {
+        const tab = prefetchedTab(withBody);
+        const current = { ...mp4, detectedBy, url: detectedBy === "xhr-intercept" ? url.replace("cb=1", "cb=2") : url };
+        expect(ingestResources(tab, nextPage, [current], { ruleIds: ["new"] })).toBe(0);
+        const [resource] = getResources(tab);
+        expect(resource).toMatchObject({ ...current, pageUrl: nextPage, ruleIds: ["new"] });
+        expect(resource.cookies).toBeUndefined();
+        expect(resource.filename).not.toBe("old.m3u8");
+        expect(getHlsPlaylists(tab)).toHaveLength(0);
+        expect(candidatesFor(tab)).toMatchObject([{
+          source: "direct", variants: [{ videoUrl: current.url, fileSize: mp4.size, mimeType: mp4.mimeType }],
+        }]);
+      }
+    }
+  });
+
+  test("DOM、API 和通用响应不能确认预取清单，也不阻止迟到的实际视频响应纠正类型", () => {
+    const tab = prefetchedTab();
+    ingestResources(tab, nextPage, [
+      { ...mp4, detectedBy: "dom-scan", elementKey: "player" }, { ...mp4, detectedBy: "api-scan" }, generic,
+    ]);
+    expect(getResources(tab)[0]).toMatchObject({ elementKey: "player", carried: true });
+    expect(candidatesFor(tab)).toMatchObject([{ source: "hls", provisional: true }]);
+    ingestResources(tab, nextPage, [mp4]);
+    expect(candidatesFor(tab)).toMatchObject([{ source: "direct" }]);
+    const unused = prefetchedTab();
+    ingestResources(unused, nextPage, [generic]);
+    syncTabPageUrl(unused, page, "pop");
+    expect(getResources(unused)).toHaveLength(0);
+    expect(getHlsPlaylists(unused)).toHaveLength(0);
+  });
+
+  test("自动连播只请求分片仍可下载预取的完整视频，本页确认清单后不被重复响应降级", () => {
+    const tab = prefetchedTab();
+    ingestResources(tab, nextPage, [{ ...mp4, url: "https://cdn.example/seg.ts", mimeType: "video/mp2t" }]);
+    expect(candidatesFor(tab)).toMatchObject([{ source: "hls", provisional: true, downloadable: true, fragmentCount: 1 }]);
+    addHlsPlaylist(tab, url, playlist, nextPage);
+    ingestResources(tab, nextPage, [mp4, generic]);
+    const [candidate] = candidatesFor(tab);
+    expect(candidate.source).toBe("hls");
+    expect(candidate.provisional).toBeUndefined();
+    expect(candidate.fragmentCount).toBe(1);
+  });
+
+  test("换页后的 fMP4 由当前清单认领，正文晚于视频响应也能重新确认 HLS", () => {
+    const tab = prefetchedTab();
+    const master = "https://cdn.example/current.m3u8";
+    addHlsPlaylist(tab, master, { children: [], segmentDirs: [], segmentUrls: [url] }, nextPage);
+    ingestResources(tab, nextPage, [mp4]);
+    expect(candidatesFor(tab)).toMatchObject([{ source: "hls", fragmentCount: 1, variants: [{ videoUrl: master }] }]);
+    const second = prefetchedTab();
+    ingestResources(second, nextPage, [mp4]);
+    addHlsPlaylist(second, url, playlist, nextPage);
+    expect(candidatesFor(second)).toMatchObject([{ source: "hls", downloadable: true }]);
+  });
+
+  test("上一页主列表不能继续认领已变为 MP4 的子列表，其他预取画质仍可用", () => {
+    const tab = nextTab++;
+    const master = "https://cdn.example/master.m3u8";
+    const hd = "https://cdn.example/hd";
+    const sd = "https://cdn.example/sd";
+    const children = [url, hd, sd];
+    syncTabPageUrl(tab, page, "document");
+    addHlsPlaylist(tab, master, {
+      children, segmentDirs: [], variants: children.map((url, i) => ({ url, height: [1080, 720, 480][i] })),
+    }, page);
+    addHlsPlaylist(tab, url, playlist, page);
+    syncTabPageUrl(tab, nextPage, "push");
+    ingestResources(tab, nextPage, [mp4]);
+    const candidates = candidatesFor(tab);
+    const hls = candidates.find((c) => c.source === "hls")!;
+    expect(hls.variants.map((v) => v.videoUrl)).toEqual([master, hd, sd]);
+    expect(hls.rawResourceIds).not.toContain(engine.dedupeKey(url, nextPage));
+    expect(candidates.find((c) => c.source === "direct")?.variants[0].fileSize).toBe(mp4.size);
+    addHlsPlaylist(tab, url, playlist, nextPage);
+    expect(candidatesFor(tab)[0].variants.map((v) => v.videoUrl)).toEqual([master, url, hd, sd]);
+  });
+
+  test("预取资源被淘汰时同步释放清单，后续同址响应不会被孤立正文重新标记", () => {
+    const tab = prefetchedTab();
+    ingestResources(tab, nextPage, Array.from({ length: 500 }, (_, i) => ({
+      ...mp4, url: `https://cdn.example/video-${i}.mp4`,
+    })));
+    expect(getResources(tab).some((r) => r.url === url)).toBe(false);
+    expect(getHlsPlaylists(tab)).toHaveLength(0);
+    ingestResources(tab, nextPage, [mp4]);
+    expect(getResources(tab).find((r) => r.url === url)).toMatchObject(mp4);
+  });
+
+  test("直播滑窗保留已观察的 fMP4，未请求的旧地址释放，分片不能挤掉主列表与独立视频", () => {
+    const tab = nextTab++;
+    syncTabPageUrl(tab, page, "document");
+    const base = "https://cdn.example/";
+    const video = (name: string) => ({ ...generic, url: base + name, type: "video", mimeType: "video/mp4", size: 2_000_000 } as const);
+    ingestResources(tab, page, [generic, video("movie.mp4"), { ...video("archive.ts"), isAttachment: true }]);
+    for (let i = 0; i < 160; i++) {
+      const segment = video(`${i}.mp4`);
+      addHlsPlaylist(tab, url, {
+        children: [], segmentDirs: [base], segmentUrls: [segment.url, base + `unused-${i}.mp4`],
+      }, page);
+      ingestResources(tab, page, [segment]);
+    }
+    const urls = getResources(tab).map((r) => r.url);
+    expect(urls).toHaveLength(153);
+    expect(urls).toContain(base + "archive.ts");
+    expect(urls).toContain(url);
+    expect(urls).toContain(base + "movie.mp4");
+    const hlsPlaylists = getHlsPlaylists(tab);
+    const candidates = buildMediaCandidates(getResources(tab), {
+      fallbackTitle: "Video", pageUrl: page, hlsPlaylists, key: engine.dedupeKey,
+    });
+    expect(candidates.find((c) => c.source === "hls")?.fragmentCount).toBe(150);
+    expect(candidates.filter((c) => c.source === "direct").map((c) => c.variants[0].videoUrl).sort())
+      .toEqual([base + "archive.ts", base + "movie.mp4"]);
+    const referenced = hlsPlaylists[0].playlist.segmentUrls!;
+    expect(referenced).not.toContain(base + "unused-0.mp4");
+    expect(referenced).not.toContain(base + "movie.mp4");
+    expect(referenced).toEqual(expect.arrayContaining(urls.filter((u) => /\/\d+\.mp4$/.test(u))));
+  });
+
+  test("后到的清单类型可以纠正早期视频猜测，重复上报不能降级", () => {
+    const tab = nextTab++;
+    ingestResources(tab, page, [
+      { ...generic, type: "video", mimeType: "video/mp4" },
+      { ...generic, mimeType: "Audio/X-MpegURL; charset=UTF-8", detectedBy: "xhr-intercept" },
+      generic,
+    ]);
+    expect(getResources(tab)).toMatchObject([{
+      url, type: "stream", mimeType: "application/vnd.apple.mpegurl", confidence: "high",
+    }]);
   });
 });
 

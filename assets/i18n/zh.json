@@ -2940,6 +2940,8 @@
   "postReplayConfirmDesc": "该下载来自一次 {method} 表单提交。重试会再次向服务器提交该请求，可能会消耗一次性或限次下载配额。如表单令牌已失效，请回浏览器原页面重新发起下载。",
   "postReplayConfirmAction": "仍要重试",
   "taskErrorHtmlChanged": "服务器已不再返回完整网页，未保存 HTML 文件。",
+  "taskErrorHlsReplacementInvalid": "新链接未返回 HLS 播放列表或可识别的文件。请检查链接后重试。",
+  "taskErrorHlsReplacementTooLarge": "新链接返回的 HLS 播放列表超过 16 MiB 上限。请换一个链接。",
   "detailCopyLog": "复制全部",
   "detailLogCopied": "已复制",
   "detailOpenSourcePage": "打开来源页",

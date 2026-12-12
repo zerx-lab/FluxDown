@@ -8,11 +8,12 @@ import type { Browser } from "wxt/browser";
 import { parseContentDispositionFilename, readDispositionHeader } from "@/utils/filename";
 import { hostOf } from "@/rules/url";
 import { isDownloadContentType, urlHost } from "./intercept";
-import { extractAuthFromCache } from "./request-cache";
+import { extractCapturedAuth, requestDocumentId, requestHeaderCache } from "./request-cache";
+import type { CapturedRequestHeaders, RequestScope } from "./request-record";
 import { recordRuleHit } from "./rule-hits";
 import { getEngine } from "./rules-store";
 import { peekCachedProfiles, peekCachedSettings } from "./settings-cache";
-import { getTabPageUrl, ingestResources } from "./tab-state";
+import { getTabPageUrl, ingestResources, refreshHlsAuth, type IngestContext } from "./tab-state";
 import { profileFor } from "@/utils/site-profiles";
 import { logWarn } from "@/utils/error-log";
 
@@ -76,6 +77,22 @@ function sniffAllowed(tabId: number, pageUrl: string): boolean {
   return true;
 }
 
+/** 只有浏览器记录的请求可以补充认证信息。未匹配到请求时仍可接收资源。 */
+function requestContext(scope: RequestScope, sent?: CapturedRequestHeaders): IngestContext {
+  return {
+    frameId: scope.frameId,
+    documentId: requestDocumentId(scope),
+    requestPageUrl: sent?.sourcePageUrl,
+    auth: sent && extractCapturedAuth(sent),
+  };
+}
+
+export function playlistContext(url: string, scope: RequestScope): IngestContext {
+  const { tabId, frameId } = scope;
+  const sent = requestHeaderCache.get(url, { tabId, frameId, documentId: requestDocumentId(scope), type: "xmlhttprequest" });
+  return requestContext(scope, sent);
+}
+
 function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetails): void {
   // 只关注主框架导航（sub_frame、xhr 等交给正常 download 流程处理）
   if (details.type !== "main_frame" || !details.responseHeaders) return;
@@ -90,7 +107,7 @@ function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetail
   );
   // 把 main_frame 下载资源加入嗅探面板。
   if (details.tabId < 0 || !sniffAllowed(details.tabId, details.url)) return;
-  const auth = extractAuthFromCache(details.url);
+  const sent = requestHeaderCache.response(details);
   ingestResources(
     details.tabId,
     "",
@@ -105,12 +122,14 @@ function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetail
         isAttachment,
       },
     ],
-    { frameId: details.frameId, cookies: auth.cookies, headers: auth.headers },
+    requestContext(details, sent),
   );
 }
 
 function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): void {
-  if (details.tabId < 0 || !details.responseHeaders) return;
+  if (details.tabId < 0) return;
+  const sent = requestHeaderCache.response(details);
+  if (!details.responseHeaders) return;
   // 跳过非成功响应（重定向、客户端/服务器错误）
   if (details.statusCode < 200 || details.statusCode >= 400) return;
   const { documentUrl, originUrl } = details as Browser.webRequest.OnHeadersReceivedDetails & {
@@ -137,8 +156,12 @@ function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): 
   // 命中统计含 ignore 决定：回答「为什么没识别到 X」，也用于清理从不命中的死规则。
   if (decision.decision !== "none") recordRuleHit(decision.rule.id);
   if (decision.decision === "ignore") return;
-  // 既非规则命中、又非附件 → 丢弃
-  if (decision.decision === "none" && !isAttachment) return;
+  if (decision.decision === "none" && !isAttachment) {
+    if (sent && details.type === "xmlhttprequest" && details.method === "GET") {
+      refreshHlsAuth(details.tabId, details.url, () => playlistContext(details.url, details));
+    }
+    return;
+  }
 
   const type = decision.decision === "resource" ? decision.type : engine.classify(details.url, h.contentType);
   const filename = h.contentDisposition
@@ -146,8 +169,6 @@ function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): 
         host: urlHost(details.url),
       })
     : "";
-  // 随资源一起持久存储认证信息：用户稍后点下载时 requestHeaderCache 可能已过期。
-  const auth = extractAuthFromCache(details.url);
   ingestResources(
     details.tabId,
     "",
@@ -163,10 +184,8 @@ function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): 
       },
     ],
     {
-      frameId: details.frameId,
+      ...requestContext(details, sent),
       ruleIds: decision.decision === "resource" ? [decision.rule.id] : undefined,
-      cookies: auth.cookies,
-      headers: auth.headers,
     },
   );
 }

@@ -970,6 +970,8 @@ pub struct CreateTaskRequestDto {
     /// 已连接主机当前 `custom_categories` 偏好决定：`save_dir` 仍是系统给出的（空 / 初始目录 /
     /// 任一分类目录）则以初始目录为基准目录交给 daemon 按分类路由，用户改选了别的目录则不路由。
     pub offered_save_dir: Option<String>,
+    /// 单条创建时，浏览器已识别原链接为 HLS 媒体。批量导入只读条目各自的标记。
+    pub hls_hint: bool,
 }
 
 impl From<CreateTaskRequestDto> for proto::CreateTaskRequest {

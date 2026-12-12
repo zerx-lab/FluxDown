@@ -5,7 +5,7 @@ section: protocols
 order: 1
 ---
 
-HTTP and HTTPS are FluxDown's default protocol — anything that isn't a magnet link, a `.torrent` file, or an `.m3u8`/`.mpd` stream URL is downloaded this way. The engine splits large files across multiple connections, adapts the connection count while the download is running, and resumes exactly where it left off after a pause, crash, or restart.
+FluxDown uses HTTP and HTTPS for direct file downloads. It handles [HLS and DASH streams](/docs/en/protocols/hls-dash/) separately, including HLS playlists the browser extension identifies even when the URL has no `.m3u8` suffix. The engine splits large files across multiple connections, adapts the connection count while the download is running, and resumes exactly where it left off after a pause, crash, or restart.
 
 ## Intelligent segmentation
 

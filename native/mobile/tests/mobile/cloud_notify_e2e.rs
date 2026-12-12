@@ -343,6 +343,7 @@ fn create_request(url: String) -> CreateTaskRequestDto {
         save_site_auth: false,
         unattended: false,
         offered_save_dir: None,
+        hls_hint: false,
     }
 }
 

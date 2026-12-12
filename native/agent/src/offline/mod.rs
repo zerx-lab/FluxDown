@@ -721,6 +721,7 @@ impl OfflineService {
             torrent_blob_id: None,
             unattended: true,
             hint_file_size: i64::try_from(size).ok().filter(|size| *size > 0),
+            hls_hint: false,
             name_hint: None,
             category_route,
         };

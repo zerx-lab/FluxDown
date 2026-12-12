@@ -6,6 +6,28 @@ import {
   scanForMediaUrls,
   sniffManifestMagic,
 } from "./media-sniff";
+import { acceptResourceReport, isStreamingUrl } from "./resource-types";
+
+test("通用类型先上报后，页面钩子与 sensor 仍各放行一次已确认的 HLS", () => {
+  const url = "https://cdn.example/encfile?sign=a%2Fb";
+  const hooks = new Map<string, boolean>();
+  const sensor = new Map<string, boolean>();
+  const observations = [
+    "application/octet-stream", "video/mp4", "application/not-mpegurl",
+    "Audio/X-MPEGURL; charset=UTF-8", "application/vnd.apple.mpegurl", "application/octet-stream",
+  ];
+  const reported = observations.filter((mime) =>
+    acceptResourceReport(hooks, "fetch:" + url, mime) && acceptResourceReport(sensor, url, mime),
+  );
+  expect(reported).toEqual(["application/octet-stream", "Audio/X-MPEGURL; charset=UTF-8"]);
+});
+
+test("HLS 扩展名只认路径，不把查询参数或片段里的播放列表名当成视频协议", () => {
+  expect(isStreamingUrl("https://cdn.example/movie.M3U8?sign=abc")).toBe(true);
+  expect(isStreamingUrl("https://cdn.example/movie.m3u#part")).toBe(true);
+  expect(isStreamingUrl("https://cdn.example/video.mp4?from=movie.m3u8")).toBe(false);
+  expect(isStreamingUrl("https://cdn.example/video.mp4#movie.m3u8")).toBe(false);
+});
 
 describe("isHttpUrl", () => {
   const cases: Array<[string, boolean]> = [

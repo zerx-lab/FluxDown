@@ -94,6 +94,8 @@ pub(crate) struct DownloadStrings {
     pub(crate) task_error_browser_handoff_source_missing: SharedString,
     task_error_unexpected_html: SharedString,
     task_error_html_changed: SharedString,
+    task_error_hls_replacement_invalid: SharedString,
+    task_error_hls_replacement_too_large: SharedString,
     pub(crate) status_incomplete: SharedString,
     pub(crate) status_paused: SharedString,
     pub(crate) status_seeding: SharedString,
@@ -302,6 +304,12 @@ impl DownloadStrings {
             ),
             task_error_unexpected_html: shared(translator.text("taskErrorUnexpectedHtml")),
             task_error_html_changed: shared(translator.text("taskErrorHtmlChanged")),
+            task_error_hls_replacement_invalid: shared(
+                translator.text("taskErrorHlsReplacementInvalid"),
+            ),
+            task_error_hls_replacement_too_large: shared(
+                translator.text("taskErrorHlsReplacementTooLarge"),
+            ),
             status_incomplete: shared(translator.text("tabDownloading")),
             status_paused: shared(translator.text(keys::STATUS_PAUSED)),
             status_seeding: shared(translator.text("statusSeeding")),
@@ -1207,6 +1215,8 @@ impl DownloadStrings {
                 &self.task_error_browser_handoff_source_missing
             }
             HTML_RESPONSE_CHANGED_MESSAGE => &self.task_error_html_changed,
+            HLS_REPLACEMENT_INVALID => &self.task_error_hls_replacement_invalid,
+            HLS_REPLACEMENT_TOO_LARGE => &self.task_error_hls_replacement_too_large,
             _ => raw,
         }
     }
@@ -1227,6 +1237,11 @@ const BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE: &str =
 const UNEXPECTED_HTML_PREFIX: &str = "server returned HTML page (Content-Type: ";
 const HTML_RESPONSE_CHANGED_MESSAGE: &str =
     "the server did not return a complete HTML page; nothing was saved";
+
+// Exact diagnostics persisted by hls_downloader/root.rs::inspect_replacement.
+const HLS_REPLACEMENT_INVALID: &str =
+    "replacement URL did not return an HLS playlist or a recognizable file";
+const HLS_REPLACEMENT_TOO_LARGE: &str = "replacement HLS playlist exceeds 16 MiB";
 
 pub(crate) fn is_unexpected_html(error: &str) -> bool {
     error.starts_with(UNEXPECTED_HTML_PREFIX)
@@ -1325,6 +1340,32 @@ mod tests {
         ] {
             assert_eq!(group_digits(value), expected);
         }
+    }
+
+    #[test]
+    fn hls_replacement_errors_use_the_active_locale() -> Result<(), fluxdown_ui_i18n::I18nError> {
+        let catalog = fluxdown_ui_i18n::I18nCatalog::load_embedded()?;
+        for locale in ["en", "zh"] {
+            let translator = catalog.translator(locale);
+            let strings = DownloadStrings::from_translator(&translator);
+            for (raw, key) in [
+                (
+                    super::HLS_REPLACEMENT_INVALID,
+                    "taskErrorHlsReplacementInvalid",
+                ),
+                (
+                    super::HLS_REPLACEMENT_TOO_LARGE,
+                    "taskErrorHlsReplacementTooLarge",
+                ),
+            ] {
+                let localized = strings.task_error_text(&format!(" {raw}\n")).to_owned();
+                assert_eq!(localized, translator.text(key));
+                assert_ne!(localized, raw);
+                let extended = format!("{raw} (extra detail)");
+                assert_eq!(strings.task_error_text(&extended), extended);
+            }
+        }
+        Ok(())
     }
 
     #[test]

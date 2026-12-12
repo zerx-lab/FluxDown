@@ -10,8 +10,10 @@ import { hostOf } from "@/rules/url";
 import { normalizeDashManifest } from "@/utils/dash-manifest";
 import { isPageChange, pageUrlKey, type PageUrlChangeKind } from "@/utils/page-nav";
 import type { DashManifest } from "@/utils/dash-manifest";
-import { isManifestUrl, isMediaFragment, type DashManifestEntry } from "@/utils/media-candidates";
-import type { HlsPlaylistEntry, HlsPlaylistInfo } from "@/utils/hls-playlist";
+import { isCompleteFragmentResource, isManifestUrl, isMediaFragment, mediaOwnership, type DashManifestEntry } from "@/utils/media-candidates";
+import { HLS_MIME, isHlsMime, retainHlsSegments, type HlsPlaylistEntry, type HlsPlaylistInfo } from "@/utils/hls-playlist";
+import { hlsSegmentKeys } from "@/utils/hls-ownership";
+import { SegmentUrls, segmentChars } from "@/utils/hls-segments";
 import { extractFilenameFromUrl } from "@/utils/resource-types";
 import type {
   ConfidenceLevel,
@@ -19,7 +21,8 @@ import type {
   ResourceMessagePayload,
 } from "@/utils/resource-types";
 import type { ElementState, HooksInfo } from "./protocol";
-import { computeConfidence, isWorthShowing } from "./resource-policy";
+import { carriedHlsAction, computeConfidence, hlsResponseEvidence, isWorthShowing } from "./resource-policy";
+import { needsPlaylistEvidence } from "./playlist-attachments";
 import { getEngine } from "./rules-store";
 import { mergeRestoredTab } from "./tab-restore";
 import type { PersistedTab } from "./tab-restore";
@@ -81,8 +84,7 @@ interface TabState {
    */
   carriedManifests: Set<string>;
   /**
-   * HLS 播放列表 URL 键 → 关联信息（子列表、分片目录）。只描述 URL 之间的关系、不生成候选，
-   * 换页不清空：播放器可能在换页前就取到下一个视频的播放列表。
+   * HLS 播放列表 URL 键 → 关联信息（子列表、分片和目录），随预取清单保留一代。
    */
   hlsPlaylists: Map<string, HlsPlaylistInfo>;
   elements: Map<string, ElementState>;
@@ -159,15 +161,20 @@ export function getTabPageUrl(tabId: number): string {
  * 清空一个 tab 的嗅探投影；`keepFrames` 用于同文档导航（SPA 路由）。
  * `carryManifests`：同站换页时把现有清单留作换页前清单（见 carriedManifests），跨站则全部丢弃。
  */
-function clearTab(tabId: number, keepFrames: boolean, carryManifests: boolean): void {
+function clearTab(tabId: number, keepFrames: boolean, carryManifests: boolean, previousPage: string): void {
   const state = tabs.get(tabId);
   if (!state) return;
   // 播放清单资源（.m3u8 / .mpd）同样保留一代：HLS 主列表在换页前预取时，换页后的分片要靠它归属。
-  const carriedResources = carryManifests
-    ? [...state.resources.values()].filter((r) => !r.carried && isManifestUrl(r.url, r.mimeType))
+  const role = carryManifests && mediaRoleOf(state, previousPage);
+  const carriedResources = role
+    ? [...state.resources.values()].filter((r) => !r.carried && role(r).kind === "manifest")
     : [];
   state.resources.clear();
   for (const resource of carriedResources) state.resources.set(resource.id, { ...resource, carried: true });
+  // 正文证据随清单一起跨页，不能把下一页复用同一地址的普通文件误判为 HLS。
+  for (const key of state.hlsPlaylists.keys()) {
+    if (!state.resources.has(key)) state.hlsPlaylists.delete(key);
+  }
   // 已经跨过一次换页的清单不再保留；其余标记为换页前清单。
   for (const key of state.carriedManifests) state.manifests.delete(key);
   if (!carryManifests) state.manifests.clear();
@@ -205,7 +212,7 @@ export function syncTabPageUrl(tabId: number, pageUrl: string, kind: PageUrlChan
     // tabs.onUpdated 可能是 query 级整页导航的前奏：不并入，等 content 的 push / document 判定。
     state.pageKeys.add(key);
   }
-  if (changed) clearTab(tabId, kind !== "tab", hostOf(previousNav) === hostOf(pageUrl));
+  if (changed) clearTab(tabId, kind !== "tab", hostOf(previousNav) === hostOf(pageUrl), previous);
   else if (previous !== pageUrl) touch(tabId);
 }
 
@@ -373,10 +380,12 @@ export function clearResourcesOnly(tabId: number): void {
 // ===== 资源 =====
 
 export interface IngestContext {
+  requestPageUrl?: string;
   frameId?: number;
+  documentId?: string;
   ruleIds?: string[];
-  cookies?: string;
-  headers?: Record<string, string>;
+  /** 缺省表示没有请求证据。空快照表示浏览器发出了不带凭据的请求。 */
+  auth?: Pick<DetectedResource, "cookies" | "headers">;
 }
 
 function hasExtension(name: string): boolean {
@@ -401,38 +410,51 @@ function completeFilename(url: string, pageUrl: string, filename: string | undef
 
 const SEGMENT_EXT_RE = /\.(?:m4s|ts|m4v|m4a|cmfv|cmfa|aac)(?:[?#]|$)/i;
 
-/** 分片类资源：媒体分片扩展名或分片 MIME / 伪装扩展名（见 isMediaFragment），或小于阈值（low）的音视频 / 流。 */
-function isSegmentLike(resource: DetectedResource): boolean {
+/** 分片配额与跨页预取使用同一份清单证据，路径像清单的分片也要随当前页释放。 */
+function mediaRoleOf(state: TabState, pageUrl: string, incoming?: string) {
+  const present = {
+    has(id: string) {
+      const resource = state.resources.get(id);
+      if (!resource) return id === incoming;
+      // 普通 M3U 附件也会列出独立视频。没有清单结构证据时，不能据此淘汰它们。
+      return !needsPlaylistEvidence(resource) || state.hlsPlaylists.get(id)?.confirmed === true;
+    },
+  };
+  return mediaOwnership(pagePlaylists(state, pageUrl), present, state.manifests, getEngine().dedupeKey, pageUrl).roleOf;
+}
+
+type MediaRoleOf = ReturnType<typeof mediaRoleOf>;
+
+function isSegmentLike(resource: DetectedResource, role: MediaRoleOf): boolean {
   if (resource.type !== "video" && resource.type !== "audio" && resource.type !== "stream") return false;
-  if (isManifestUrl(resource.url, resource.mimeType)) return false;
-  return (
-    SEGMENT_EXT_RE.test(resource.url) ||
-    isMediaFragment(resource.url, resource.mimeType) ||
-    resource.confidence === "low"
-  );
+  const { kind } = role(resource);
+  if (kind !== "other") return kind === "segment";
+  if (resource.isAttachment || isCompleteFragmentResource(resource)) return false;
+  return SEGMENT_EXT_RE.test(resource.url) || isMediaFragment(resource.url, resource.mimeType) || resource.confidence === "low";
 }
 
 /** 分片类资源超过 `keep` 条时按检测时间淘汰最旧的。 */
-function evictOldestSegments(map: Map<string, DetectedResource>, keep: number): void {
-  const segments = [...map.values()].filter(isSegmentLike);
+function evictOldestSegments(state: TabState, role: MediaRoleOf, keep: number): void {
+  const segments = [...state.resources.values()].filter((resource) => isSegmentLike(resource, role));
   if (segments.length <= keep) return;
   segments.sort((a, b) => a.detectedAt - b.detectedAt);
-  for (const victim of segments.slice(0, segments.length - keep)) map.delete(victim.id);
+  for (const victim of segments.slice(0, segments.length - keep)) state.resources.delete(victim.id);
 }
 
-function evictLowest(map: Map<string, DetectedResource>): void {
-  let victimKey: string | undefined;
+/** 预取标记在资源上，淘汰时不能留下失去页面归属的清单。返回分片索引是否需要重建。 */
+function evictLowest(state: TabState): boolean {
+  let victim: DetectedResource | undefined;
   let victimScore = Infinity;
-  let victimAt = Infinity;
-  for (const [key, r] of map) {
+  for (const r of state.resources.values()) {
     const score = CONFIDENCE_ORDER[r.confidence];
-    if (score < victimScore || (score === victimScore && r.detectedAt < victimAt)) {
+    if (!victim || score < victimScore || (score === victimScore && r.detectedAt < victim.detectedAt)) {
       victimScore = score;
-      victimAt = r.detectedAt;
-      victimKey = key;
+      victim = r;
     }
   }
-  if (victimKey !== undefined) map.delete(victimKey);
+  if (!victim) return false;
+  state.resources.delete(victim.id);
+  return !!victim.carried && state.hlsPlaylists.delete(victim.id);
 }
 
 function mergeRuleIds(existing: DetectedResource, ruleIds: string[] | undefined): boolean {
@@ -441,6 +463,52 @@ function mergeRuleIds(existing: DetectedResource, ruleIds: string[] | undefined)
   if (merged.size === (existing.ruleIds?.length ?? 0)) return false;
   existing.ruleIds = [...merged];
   return true;
+}
+
+/** 已确认的播放列表优先于较早的通用响应类型。保留原请求的大小和认证信息供诊断与重放。 */
+function markHls(resource: DetectedResource): boolean {
+  // 附件可能是普通歌单。保留服务器的 MIME，投影到面板时再结合正文和播放证据决定。
+  const mimeType = resource.isAttachment && resource.mimeType ? resource.mimeType : HLS_MIME;
+  if (resource.type === "stream" && resource.mimeType === mimeType) return false;
+  resource.type = "stream";
+  resource.mimeType = mimeType;
+  resource.confidence = computeConfidence("stream", resource.size, resource.detectedBy, resource.isAttachment);
+  return true;
+}
+
+function sameFrame(resource: DetectedResource, ctx: IngestContext): boolean {
+  return resource.frameId === ctx.frameId &&
+    (!resource.documentId || !ctx.documentId || resource.documentId === ctx.documentId);
+}
+
+function sameHeaders(a?: Record<string, string>, b?: Record<string, string>): boolean {
+  if (a === b) return true;
+  if (!a || !b || Object.keys(a).length !== Object.keys(b).length) return false;
+  return Object.entries(a).every(([name, value]) => b[name] === value);
+}
+
+/** 一次请求的 Cookie 和过滤后的头一起替换，避免新旧签名混用。 */
+function replaceAuth(resource: DetectedResource, ctx: IngestContext): boolean {
+  const { cookies, headers } = ctx.auth ?? {};
+  if (resource.frameId === ctx.frameId && resource.documentId === ctx.documentId &&
+      resource.cookies === cookies && sameHeaders(resource.headers, headers)) return false;
+  resource.frameId = ctx.frameId;
+  resource.documentId = ctx.documentId;
+  resource.cookies = cookies;
+  resource.headers = headers;
+  return true;
+}
+
+/** 直播轮询可能只换请求头，正文去重后不会再次上报清单。只刷新已识别的原地址。 */
+export function refreshHlsAuth(tabId: number, url: string, context: () => IngestContext): void {
+  const state = tabs.get(tabId);
+  if (!state?.hlsPlaylists.size) return;
+  const id = getEngine().dedupeKey(url, state.pageUrl);
+  const resource = state.resources.get(id);
+  if (!state.hlsPlaylists.has(id) || !resource || resource.url !== url || resource.carried) return;
+  const ctx = context();
+  if (!ctx.auth || !sameFrame(resource, ctx)) return;
+  if (replaceAuth(resource, ctx)) touch(tabId);
 }
 
 /** 合并重复命中的资源；返回是否有字段真的变化（同一分片 / Range 的重复请求通常没有）。 */
@@ -454,15 +522,17 @@ function mergeResource(
     existing.type = incoming.type;
     changed = true;
   }
-  if (!existing.filename && incoming.filename) {
+  // 页面先上报播放列表时，已有的文件名可能只是 URL 末段，MIME 也可能是推断值。
+  const attachment = incoming.isAttachment && !existing.isAttachment;
+  if ((!existing.filename || attachment) && incoming.filename) {
     existing.filename = incoming.filename;
     changed = true;
   }
-  if (existing.size <= 0 && incoming.size && incoming.size > 0) {
+  if ((existing.size <= 0 || attachment) && incoming.size && incoming.size > 0) {
     existing.size = incoming.size;
     changed = true;
   }
-  if (!existing.mimeType && incoming.mimeType) {
+  if ((!existing.mimeType || attachment) && incoming.mimeType) {
     existing.mimeType = incoming.mimeType;
     changed = true;
   }
@@ -470,7 +540,7 @@ function mergeResource(
     existing.quality = incoming.quality;
     changed = true;
   }
-  if (incoming.isAttachment && !existing.isAttachment) {
+  if (attachment) {
     existing.isAttachment = true;
     changed = true;
   }
@@ -491,17 +561,11 @@ function mergeResource(
   if (incoming.url !== existing.url) {
     existing.url = incoming.url;
     existing.detectedAt = Date.now();
-    if (ctx.cookies) existing.cookies = ctx.cookies;
-    if (ctx.headers && Object.keys(ctx.headers).length > 0) existing.headers = ctx.headers;
+    replaceAuth(existing, ctx);
     changed = true;
-  }
-  if (ctx.cookies && !existing.cookies) {
-    existing.cookies = ctx.cookies;
-    changed = true;
-  }
-  if (ctx.headers && Object.keys(ctx.headers).length > 0 && !existing.headers) {
-    existing.headers = ctx.headers;
-    changed = true;
+  } else if (ctx.auth || (isHlsMime(incoming.mimeType) && ctx.frameId !== undefined && !sameFrame(existing, ctx))) {
+    // 另一帧或新文档重用同一地址时，不能沿用上一次的凭据。
+    if (replaceAuth(existing, ctx)) changed = true;
   }
   if (mergeRuleIds(existing, ctx.ruleIds)) changed = true;
   // 只在 API JSON 里出现过的地址后来被页面真正请求：按真实请求重新评估可信度。
@@ -534,11 +598,88 @@ export function ingestResources(
   payloads: ResourceMessagePayload[],
   ctx: IngestContext = {},
 ): number {
+  return ingestBatch(tabId, pageUrl, payloads, ctx).added;
+}
+
+/** 清单正文可能先于合批的响应头到达，也可能是小文件被过滤后仅剩的证据。 */
+export function addHlsPlaylist(
+  tabId: number,
+  url: string,
+  playlist: HlsPlaylistInfo,
+  pageUrl: string,
+  via: "fetch" | "xhr" = "fetch",
+  ctx: IngestContext = {},
+): boolean {
+  if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return false;
+  const resource: ResourceMessagePayload = {
+    url, type: "stream", mimeType: HLS_MIME,
+    detectedBy: via === "xhr" ? "xhr-intercept" : "fetch-intercept",
+  };
+  return ingestBatch(tabId, pageUrl, { resource, playlist }, ctx).changed;
+}
+
+/** 新资源和取代旧清单的响应都从当前请求构造，避免沿用上页的文件名、大小或凭据。 */
+function createResource(
+  tabId: number,
+  effectivePageUrl: string,
+  id: string,
+  payload: ResourceMessagePayload,
+  ctx: IngestContext,
+): DetectedResource {
+  const engine = getEngine();
+  const { url } = payload;
+  let type = payload.type !== "other" ? payload.type : engine.classify(url, payload.mimeType);
+  // 分离的音轨常被服务端标成 video/mp4（如抖音 media-audio-*）：track 规则判为音轨的完整文件
+  // 按音频入库，不再冒充一条视频直链。分片 / 清单不在此改判，交给清单与配对逻辑。
+  if (
+    type === "video" &&
+    !SEGMENT_EXT_RE.test(url) &&
+    !isMediaFragment(url, payload.mimeType) &&
+    !isManifestUrl(url, payload.mimeType) &&
+    engine.trackKind({ url, filename: payload.filename, mime: payload.mimeType, pageUrl: effectivePageUrl }) === "audio"
+  ) {
+    type = "audio";
+  }
+  const size = payload.size ?? -1;
+  return {
+    id,
+    url,
+    filename: completeFilename(url, effectivePageUrl, payload.filename),
+    type,
+    size,
+    mimeType: payload.mimeType,
+    quality: payload.quality,
+    detectedBy: payload.detectedBy,
+    detectedAt: Date.now(),
+    tabId,
+    pageUrl: effectivePageUrl,
+    confidence: computeConfidence(type, size, payload.detectedBy, payload.isAttachment),
+    isAttachment: payload.isAttachment,
+    cookies: ctx.auth?.cookies,
+    headers: ctx.auth?.headers,
+    documentId: ctx.documentId,
+    ruleIds: ctx.ruleIds && ctx.ruleIds.length > 0 ? [...ctx.ruleIds] : undefined,
+    frameId: ctx.frameId,
+    elementKey: payload.elementKey,
+    lang: payload.lang,
+    label: payload.label,
+  };
+}
+
+/** 一次应用一批普通资源或一份已校验的清单，统一执行忽略、合并和淘汰，只通知一次。 */
+function ingestBatch(
+  tabId: number,
+  pageUrl: string,
+  input: ResourceMessagePayload[] | { resource: ResourceMessagePayload; playlist: HlsPlaylistInfo },
+  ctx: IngestContext,
+) {
   const state = stateOf(tabId);
   const engine = getEngine();
+  let role: MediaRoleOf | undefined;
   let added = 0;
   let changed = false;
 
+  const payloads = Array.isArray(input) ? input : [input.resource];
   for (const payload of payloads) {
     const url = payload.url;
     if (!url || url.startsWith("blob:") || url.startsWith("data:")) continue;
@@ -547,58 +688,55 @@ export function ingestResources(
 
     const id = engine.dedupeKey(url, effectivePageUrl);
     const existing = state.resources.get(id);
-    if (existing) {
+    if (existing?.carried && ctx.requestPageUrl && !isCurrentPage(tabId, ctx.requestPageUrl)) continue;
+    const action = existing?.carried ? carriedHlsAction(existing, state.hlsPlaylists.has(id), payload) : "merge";
+    if (action === "keep" && existing) {
+      // DOM 声明能把预取清单绑定到播放器，但不能确认响应类型或替换签名地址。
+      if (payload.elementKey && payload.elementKey !== existing.elementKey) {
+        existing.elementKey = payload.elementKey;
+        changed = true;
+      }
+      continue;
+    }
+    if (action === "replace") {
+      state.resources.delete(id);
+      state.hlsPlaylists.delete(id);
+      role = undefined;
+      changed = true;
+    }
+    if (!Array.isArray(input)) {
+      rememberHlsPlaylist(state, id, input.playlist, effectivePageUrl);
+      // 正文可能晚于分片到达，在总配额淘汰完整文件之前先按新证据清理旧分片。
+      if (state.resources.size > MAX_SEGMENTS_PER_TAB) {
+        role = mediaRoleOf(state, state.pageUrl || pageUrl, id);
+        evictOldestSegments(state, role, MAX_SEGMENTS_PER_TAB);
+      }
+      changed = true;
+    }
+    const hls = state.hlsPlaylists.has(id) || isHlsMime(payload.mimeType);
+    if (existing && action === "merge") {
       if (mergeResource(existing, payload, ctx)) changed = true;
+      if (hls && markHls(existing)) changed = true;
       continue;
     }
 
-    let type = payload.type !== "other" ? payload.type : engine.classify(url, payload.mimeType);
-    // 分离的音轨常被服务端标成 video/mp4（如抖音 media-audio-*）：track 规则判为音轨的完整文件
-    // 按音频入库，不再冒充一条视频直链。分片 / 清单不在此改判，交给清单与配对逻辑。
-    if (
-      type === "video" &&
-      !SEGMENT_EXT_RE.test(url) &&
-      !isMediaFragment(url, payload.mimeType) &&
-      !isManifestUrl(url, payload.mimeType) &&
-      engine.trackKind({ url, filename: payload.filename, mime: payload.mimeType, pageUrl: effectivePageUrl }) === "audio"
-    ) {
-      type = "audio";
-    }
-    const size = payload.size ?? -1;
-    const resource: DetectedResource = {
-      id,
-      url,
-      filename: completeFilename(url, effectivePageUrl, payload.filename),
-      type,
-      size,
-      mimeType: payload.mimeType,
-      quality: payload.quality,
-      detectedBy: payload.detectedBy,
-      detectedAt: Date.now(),
-      tabId,
-      pageUrl: effectivePageUrl,
-      confidence: computeConfidence(type, size, payload.detectedBy, payload.isAttachment),
-      isAttachment: payload.isAttachment,
-      cookies: ctx.cookies || undefined,
-      headers: ctx.headers && Object.keys(ctx.headers).length > 0 ? ctx.headers : undefined,
-      ruleIds: ctx.ruleIds && ctx.ruleIds.length > 0 ? [...ctx.ruleIds] : undefined,
-      frameId: ctx.frameId,
-      elementKey: payload.elementKey,
-      lang: payload.lang,
-      label: payload.label,
-    };
+    const resource = createResource(tabId, effectivePageUrl, id, payload, ctx);
+    if (hls) markHls(resource);
     if (!isWorthShowing(resource)) continue;
-    if (isSegmentLike(resource)) evictOldestSegments(state.resources, MAX_SEGMENTS_PER_TAB - 1);
+    if (!hls && state.resources.size >= MAX_SEGMENTS_PER_TAB) {
+      role ??= mediaRoleOf(state, state.pageUrl || pageUrl);
+      if (isSegmentLike(resource, role)) evictOldestSegments(state, role, MAX_SEGMENTS_PER_TAB - 1);
+    }
     if (state.resources.size >= Math.max(MIN_RESOURCES_PER_TAB, sniffLimit + RESOURCES_PER_TAB_HEADROOM)) {
-      evictLowest(state.resources);
+      if (evictLowest(state)) role = undefined;
     }
     state.resources.set(id, resource);
-    added++;
+    if (!existing) added++;
     changed = true;
   }
 
   if (changed) touch(tabId);
-  return added;
+  return { added, changed };
 }
 
 /** 按可信度降序、检测时间降序排列的资源。 */
@@ -645,10 +783,15 @@ export function getManifests(tabId: number): DashManifestEntry[] {
   );
 }
 
-/** 保存一份 HLS 播放列表的关联信息（同 URL 取最新，按 tab 有界）。 */
-export function addHlsPlaylist(tabId: number, url: string, playlist: HlsPlaylistInfo, pageUrl: string): void {
-  const state = stateOf(tabId);
-  const key = getEngine().dedupeKey(url, pageUrl || state.pageUrl);
+/** 关联与资源共用去重键，原始签名地址保留在资源上。 */
+function rememberHlsPlaylist(state: TabState, key: string, playlist: HlsPlaylistInfo, pageUrl: string): void {
+  const { dedupeKey } = getEngine();
+  const previous = state.hlsPlaylists.get(key);
+  if (previous && (playlist.segmentUrls || playlist.segmentGroups)) {
+    const keys = hlsSegmentKeys(previous, dedupeKey, state.pageUrl || pageUrl);
+    const observed = [...state.resources.keys()].filter((id) => keys.has(id));
+    playlist = retainHlsSegments(playlist, observed);
+  }
   state.hlsPlaylists.delete(key);
   state.hlsPlaylists.set(key, playlist);
   while (state.hlsPlaylists.size > MAX_HLS_PLAYLISTS_PER_TAB) {
@@ -656,13 +799,30 @@ export function addHlsPlaylist(tabId: number, url: string, playlist: HlsPlaylist
     if (typeof oldest !== "string") break;
     state.hlsPlaylists.delete(oldest);
   }
-  touch(tabId);
+}
+
+/** 预取主列表不能再认领本页的普通媒体。保留原始引用，迟到的本页清单正文仍可恢复对应画质。 */
+function pagePlaylists(state: TabState, pageUrl: string): ReadonlyMap<string, HlsPlaylistInfo> {
+  let filtered: Map<string, HlsPlaylistInfo> | undefined;
+  for (const [id, playlist] of state.hlsPlaylists) {
+    if (!playlist.children.length || !state.resources.get(id)?.carried) continue;
+    const { dedupeKey } = getEngine();
+    const children = playlist.children.filter((url) => {
+      const key = dedupeKey(url, pageUrl);
+      const child = state.resources.get(key);
+      return !child || child.carried || state.hlsPlaylists.has(key) || hlsResponseEvidence(child) !== "media";
+    });
+    if (children.length === playlist.children.length) continue;
+    filtered ??= new Map(state.hlsPlaylists);
+    filtered.set(id, { ...playlist, children, variants: playlist.variants?.filter((v) => children.includes(v.url)) });
+  }
+  return filtered ?? state.hlsPlaylists;
 }
 
 export function getHlsPlaylists(tabId: number): HlsPlaylistEntry[] {
   const state = tabs.get(tabId);
   if (!state) return [];
-  return [...state.hlsPlaylists.entries()].map(([url, playlist]) => ({ url, playlist }));
+  return [...pagePlaylists(state, state.pageUrl)].map(([url, playlist]) => ({ url, playlist }));
 }
 
 // ===== 媒体元素 =====
@@ -789,16 +949,44 @@ function schedulePersist(tabId: number): void {
   );
 }
 
+/** 会话配额由所有标签页共享。优先保留最新清单，超预算的旧清单只保留已请求的分片。 */
+function snapshotHlsPlaylists(state: TabState, resources: DetectedResource[]): HlsPlaylistEntry[] {
+  if (!state.hlsPlaylists.size) return [];
+  const entries = [...state.hlsPlaylists].map(([url, playlist]) => ({ url, playlist }));
+  // 资源快照有独立的条数上限，只有仍带预取标记的记录才能恢复对应的跨页清单。
+  const persisted = resources.length < state.resources.size ? new Set(resources.map((r) => r.id)) : undefined;
+  let remaining = 512 * 1024;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (persisted && !persisted.has(entry.url) && state.resources.get(entry.url)?.carried) {
+      entries.splice(i, 1);
+      continue;
+    }
+    const chars = segmentChars(entry.playlist);
+    if (chars <= remaining) {
+      remaining -= chars;
+      continue;
+    }
+    const keys = hlsSegmentKeys(entry.playlist, getEngine().dedupeKey, state.pageUrl);
+    const observed = new SegmentUrls();
+    for (const id of state.resources.keys()) if (keys.has(id)) observed.add(id);
+    entry.playlist = { ...entry.playlist };
+    observed.attach(entry.playlist);
+  }
+  return entries;
+}
+
 function snapshotOf(tabId: number): PersistedTab | null {
   const state = tabs.get(tabId);
   if (!state) return null;
+  const resources = getResources(tabId)
+    .slice(0, Math.min(MAX_PERSISTED_RESOURCES, Math.max(MIN_PERSISTED_RESOURCES, sniffLimit)))
+    .map(({ cookies: _cookies, ...rest }) => rest);
   return {
     pageUrl: state.pageUrl,
-    resources: getResources(tabId)
-      .slice(0, Math.min(MAX_PERSISTED_RESOURCES, Math.max(MIN_PERSISTED_RESOURCES, sniffLimit)))
-      .map(({ cookies: _cookies, ...rest }) => rest),
+    resources,
     manifests: getManifests(tabId),
-    hlsPlaylists: getHlsPlaylists(tabId),
+    hlsPlaylists: snapshotHlsPlaylists(state, resources),
     elements: [...state.elements.values()],
     retired: state.retired,
     sessions: [...state.sessions].map(([frameId, s]) => ({ frameId, sid: s.sid, hooks: s.hooks })),
@@ -859,6 +1047,11 @@ export async function restoreTabState(): Promise<void> {
       if (!mergeRestoredTab(state, value as PersistedTab, currentUrls.get(tabId), normalizeDashManifest)) {
         void session.remove(key).catch(() => {});
         continue;
+      }
+      // 旧快照可能只保存了清单正文的关联信息，或先收到了实时的通用响应。
+      for (const id of state.hlsPlaylists.keys()) {
+        const resource = state.resources.get(id);
+        if (resource) markHls(resource);
       }
       if (state.navUrl === "" && state.pageUrl) {
         state.navUrl = state.pageUrl;

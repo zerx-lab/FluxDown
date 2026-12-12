@@ -304,6 +304,9 @@ pub struct DaemonCreateTaskParams {
     /// 浏览器扩展对一次性 URL 已拿到 Content-Length 时透传，引擎据此创建任务。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint_file_size: Option<i64>,
+    /// 浏览器已识别 HLS 播放列表，签名 URL 可以没有 .m3u8 后缀。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hls_hint: bool,
     /// 参照文件名：调用方已知的原始文件名（浏览器捕获时浏览器定下的名字）。仅当
     /// `request.fileName` 是缺扩展名的显式名（用户改名）时，引擎借它的扩展名补全，
     /// 主名不变；缺省 / 空串 = 无参照。
@@ -1671,6 +1674,9 @@ pub struct CreateTaskItem {
     /// Checksum spec，格式 `algo=hexhash`（空 = 跳过校验）。
     #[serde(default)]
     pub checksum: String,
+    /// 浏览器识别出的 HLS 媒体意图，语义同 [`DaemonCreateTaskParams::hls_hint`]，仅作用于本条。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hls_hint: bool,
 }
 
 /// `daemon.task.createMany` 结果：`results` 与请求 `items` 逐条同序对应。
@@ -1884,6 +1890,9 @@ pub struct DownloadRequest {
     #[serde(rename = "mimeType")]
     #[serde(default)]
     pub mime_type: Option<String>,
+    /// 调用方选择下载 HLS 媒体。缺省按 URL 自动分派，mimeType 本身不改变下载意图。
+    #[serde(rename = "hlsHint", default, skip_serializing_if = "is_false")]
+    pub hls_hint: bool,
     /// 浏览器原始请求方法（"GET" / "POST" / ...）。
     /// 缺省 = "GET"。POST/PUT/PATCH 类请求由 `body` 携带请求体。
     #[serde(default)]

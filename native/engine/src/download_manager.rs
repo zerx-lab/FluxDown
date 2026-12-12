@@ -181,7 +181,7 @@ fn log_terminal_task_failure(task: &crate::model::TaskInfo, generation: u64, aut
     } else if is_ed2k_url(&task.url) {
         "ed2k"
     } else {
-        crate::intercept::protocol_kind(&task.url, false).as_str()
+        crate::intercept::protocol_kind_for_source(&task.url, false, task.hls_hint).as_str()
     };
     tracing::error!(
         task_id = %task.task_id,
@@ -1986,32 +1986,60 @@ enum StartPrelude {
     AwaitDecision(crate::selection::FileConflict),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartOrigin {
+    New,
+    Restored,
+    RestartMissing,
+}
+
 /// 启动序幕所需的「文件已存在」上下文（spawn 时快照）。
 #[derive(Clone, Copy)]
 struct PreludeCtx {
     global: FileExistsBehavior,
-    support: crate::file_exists::AskSupport,
+    protocol: DownloadProtocol,
     html_only: bool,
-    restart_missing: bool,
+    origin: StartOrigin,
 }
 
 /// 协议对「文件已存在」询问/跳过的支持程度。
 fn ask_support(
-    url: &str,
-    has_audio_track: bool,
-    non_get_request: bool,
+    protocol: DownloadProtocol,
+    params: &DownloadParams,
 ) -> crate::file_exists::AskSupport {
     use crate::file_exists::AskSupport;
-    if hls_downloader::is_hls_url(url) || is_bt_url(url) || has_audio_track {
+    if matches!(protocol, DownloadProtocol::Hls | DownloadProtocol::Bt)
+        || params.audio_url.is_some()
+    {
         AskSupport::None
-    } else if dash_downloader::is_dash_url(url) || is_ed2k_url(url) {
+    } else if matches!(protocol, DownloadProtocol::Dash | DownloadProtocol::Ed2k) {
         AskSupport::NoSkip
-    } else if non_get_request {
+    } else if params.spec.method != reqwest::Method::GET || params.spec.body.is_some() {
         // 答复后以恢复路径重入；非 GET 请求体只在内存，引擎重启后无法重入，不能询问。
         AskSupport::None
     } else {
         AskSupport::WithSkip
     }
+}
+
+// HLS 的元数据来自根清单 GET；浏览器 / 插件提示的链接也不能提前消耗。
+fn defer_meta_probe(protocol: DownloadProtocol, hint_file_size: i64) -> bool {
+    protocol == DownloadProtocol::Hls || hint_file_size != 0
+}
+
+fn provisional_name(
+    url: &str,
+    file_name: &str,
+    protocol: DownloadProtocol,
+) -> Option<(String, bool)> {
+    if !file_name.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    let resolved = naming::name_from_url(url)?;
+    // HLS 根清单的响应头优先于签名查询名，解析前两种 URL 来源都只是占位。
+    let inferred = protocol == DownloadProtocol::Hls
+        || resolved.source != naming::NameSource::QueryDisposition;
+    Some((resolved.name, inferred))
 }
 
 /// 启动序幕落库引擎选定的名字及其来源（`name_inferred`，见 db schema 注释）。
@@ -2051,6 +2079,9 @@ async fn probe_start_meta(
     params: &mut DownloadParams,
     active_identity: Option<&ActiveRequestIdentity>,
 ) -> crate::meta_prober::ProbedMeta {
+    if let Some(Ok(probe)) = &params.preprobed {
+        return crate::meta_prober::ProbedMeta::from_file_info(&probe.info);
+    }
     if !prelude_shares_downloader_probe(params) {
         return tokio::select! {
             _ = params.cancel_token.cancelled() => crate::meta_prober::ProbedMeta::default(),
@@ -2157,9 +2188,11 @@ async fn finalize_start_file_name(
     reserved: &Arc<Mutex<HashSet<std::path::PathBuf>>>,
     ctx: PreludeCtx,
     active_identity: Option<&ActiveRequestIdentity>,
+    hls_root: &mut hls_downloader::RootRequest<'_>,
 ) -> StartPrelude {
     // Step 1: DB 复读；存储故障不能被当成「尚无名字」继续落盘。
-    if params.file_name.is_empty() {
+    let is_hls = ctx.protocol == DownloadProtocol::Hls;
+    if params.file_name.is_empty() && !is_hls {
         match params.db.load_task_by_id(&params.task_id).await {
             Ok(Some(task)) => params.file_name = task.file_name,
             Ok(None) => {
@@ -2178,10 +2211,9 @@ async fn finalize_start_file_name(
     // Step 2: probe（名称仍未知时）。hint 任务（浏览器扩展 / 插件给了大小）不探测：
     // 一次性签名 URL 会被任何请求消耗，下载器也承诺跳过 probe；名字由下方 URL 兜底
     // 占位，完成期再按实际 GET 响应精修。探到的大小留给「文件已存在」询问展示。
-    // 普通 HTTP(S) GET 任务直接跑下载器的完整探测（HEAD ∥ Range GET）并把结果交给
-    // 下载器复用，整个启动只发一轮探测（见 [`probe_start_meta`]）。
+    // 普通 HTTP(S) 任务复用同一轮 HEAD 和 Range GET 探测，HLS 在下方复用根清单。
     let mut probed_total: Option<i64> = None;
-    if params.file_name.is_empty() && params.hint_file_size == 0 {
+    if !is_hls && params.file_name.is_empty() && params.hint_file_size == 0 {
         let probed = probe_start_meta(params, active_identity).await;
         probed_total = Some(probed.total_bytes);
         if !probed.file_name.is_empty() {
@@ -2204,7 +2236,8 @@ async fn finalize_start_file_name(
                 total_bytes: 0,
             });
         }
-    } else if params.hint_file_size == 0
+    } else if !is_hls
+        && params.hint_file_size == 0
         && naming::needs_type_extension(&params.file_name)
         && prelude_shares_downloader_probe(params)
     {
@@ -2237,25 +2270,28 @@ async fn finalize_start_file_name(
         }
     }
 
-    // Step 3: HLS 归一化为 .ts。force_ts_extension 幂等；HLS 下载器内仍保留
-    // 幂等的 force_ts 作为兜底/续传安全网。即使 probe 后仍空名，也用 URL
-    // 末段兜底出与 HLS 下载器空名分支一致的名称，使空名 HLS 任务同样纳入
-    // dedup + 预订协调——否则两个同源、均探测不到名的并发 HLS 任务会各自
-    // 塌缩为同一 .ts 并互相 truncate/交错写入而损坏内容。
-    let is_hls = !ctx.html_only && hls_downloader::is_hls_url(&params.url);
+    // 根清单只为尚未定名的任务提前获取。交接原解析结果（包括失败），不重放请求，
+    // 不使用清单大小。归一化必须先于分类、冲突判断和临时路径预订。
     if is_hls {
-        let base = if params.file_name.is_empty() {
-            naming::extract_from_url(&params.url).unwrap_or_else(|| "download.ts".to_string())
+        let (ts_name, provisional) = if params.file_name.is_empty() {
+            match hls_root.prepare_name(params).await {
+                Some(name) => (hls_downloader::force_ts_extension(name), false),
+                None => {
+                    // 失败仍由 HLS 下载器执行原有的报错 / HTTP 回退流程。重试可重新定名。
+                    let name = naming::name_from_url(&params.url)
+                        .map(|resolved| resolved.name)
+                        .unwrap_or_else(|| "download.ts".to_string());
+                    (hls_downloader::force_ts_extension(&name), true)
+                }
+            }
         } else {
-            params.file_name.clone()
+            (hls_downloader::force_ts_extension(&params.file_name), false)
         };
-        let ts_name = hls_downloader::force_ts_extension(&base);
         if ts_name != params.file_name {
             params.file_name = ts_name;
-            if let Err(error) = params
-                .db
-                .set_task_file_name(&params.task_id, &params.file_name)
-                .await
+            if let Err(error) =
+                persist_start_name(&params.db, &params.task_id, &params.file_name, provisional)
+                    .await
             {
                 return StartPrelude::Failed {
                     error: error.into(),
@@ -2268,7 +2304,8 @@ async fn finalize_start_file_name(
     // 下载器空名分支一致），使空名 DASH 任务也纳入 dedup + 预订协调；探测得到
     // 的 manifest 名（`manifest.mpd`）同样要把 .mpd 换成 .mp4，否则成品是
     // .mpd 后缀的 MP4。其余扩展名的非空名原样使用。必须在 dedup/预订之前完成。
-    let is_dash = !ctx.html_only && dash_downloader::is_dash_url(&params.url);
+    let is_dash =
+        ctx.protocol == DownloadProtocol::Dash && dash_downloader::is_dash_url(&params.url);
     if is_dash {
         let is_mpd = params.file_name.to_ascii_lowercase().ends_with(".mpd");
         if params.file_name.is_empty() || is_mpd {
@@ -2296,7 +2333,7 @@ async fn finalize_start_file_name(
         }
     } else if params.file_name.is_empty()
         && (params.url.starts_with("http://") || params.url.starts_with("https://"))
-        && !hls_downloader::is_hls_url(&params.url)
+        && !is_hls
         && !is_torrent_file_url(&params.url)
         && let Some(url_name) = naming::name_from_url(&params.url)
     {
@@ -2315,7 +2352,7 @@ async fn finalize_start_file_name(
         }
     }
 
-    if ctx.restart_missing && !params.file_name.is_empty() {
+    if ctx.origin == StartOrigin::RestartMissing && !params.file_name.is_empty() {
         params.file_name = naming::sanitize_filename(&params.file_name);
     }
 
@@ -2332,7 +2369,7 @@ async fn finalize_start_file_name(
     // 契约优先级选择动作。必须在 Step 4 之前判断：dedup 一旦介入就会把
     // file_name 改成不冲突的新名字，届时就再也对不上磁盘上这份文件了。
     if params.file_name.is_empty() {
-        if ctx.restart_missing {
+        if ctx.origin == StartOrigin::RestartMissing {
             return StartPrelude::Failed {
                 error: downloader::DownloadError::Other("missing redownload file name".into()),
             };
@@ -2343,6 +2380,7 @@ async fn finalize_start_file_name(
     // Overwrite authorizes the primary output, not an existing audio companion.
     // A manifest can declare separate audio even when audio_url is absent.
     let companion_audio = !ctx.html_only && (params.audio_url.is_some() || is_hls || is_dash);
+    let support = ask_support(ctx.protocol, params);
     let mut clear_skip = false;
     if !ctx.html_only
         && let Some(candidate) = task_target_path(&params.save_dir, &params.file_name)
@@ -2357,7 +2395,8 @@ async fn finalize_start_file_name(
             }
         };
         use crate::file_exists::{AskSupport, ExistsDecision};
-        let requires_checksum = !ctx.restart_missing && !params.checksum.is_empty();
+        let requires_checksum =
+            ctx.origin != StartOrigin::RestartMissing && !params.checksum.is_empty();
         let mut decision = if existing.is_some() || requires_checksum {
             match params.db.get_exists_decision(&params.task_id).await {
                 Ok(value) => ExistsDecision::from_db(&value),
@@ -2375,7 +2414,7 @@ async fn finalize_start_file_name(
             let temp_path = save_path.join(format!("{}{}", params.file_name, downloader::TEMP_EXT));
             temp_conflict = existing_temp_conflict(&temp_path, reserved).await;
             if requires_checksum
-                && ctx.support == AskSupport::WithSkip
+                && support == AskSupport::WithSkip
                 && !temp_conflict
                 && (decision == ExistsDecision::Skip
                     || (decision == ExistsDecision::None
@@ -2459,15 +2498,15 @@ async fn finalize_start_file_name(
                 temp_conflict,
                 decision,
                 global: ctx.global,
-                support: if requires_checksum && ctx.support == AskSupport::WithSkip {
+                support: if requires_checksum && support == AskSupport::WithSkip {
                     AskSupport::NoSkip
                 } else {
-                    ctx.support
+                    support
                 },
                 unattended: params.unattended,
                 can_prompt: params.selector.can_prompt(),
             };
-            if ctx.restart_missing {
+            if ctx.origin == StartOrigin::RestartMissing {
                 // Explicit redownload cannot adopt an unrelated file as its result.
                 // An explicit Overwrite still follows the normal new-download policy.
                 if facts.decision == crate::file_exists::ExistsDecision::Skip {
@@ -2599,7 +2638,7 @@ async fn finalize_start_file_name(
     if params.cancel_token.is_cancelled() {
         return StartPrelude::Cancelled;
     }
-    if ctx.restart_missing {
+    if ctx.origin == StartOrigin::RestartMissing {
         return match params
             .db
             .bind_missing_task_restart(&params.task_id, &deduped)
@@ -2688,10 +2727,9 @@ const FILE_EXISTS_PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::fro
 struct HttpFamilyRun {
     params: DownloadParams,
     active_identity: Option<Arc<ActiveRequestIdentity>>,
-    use_ftp: bool,
+    protocol: DownloadProtocol,
+    verify_hls_source: bool,
     hls_discard: Option<CancellationToken>,
-    use_dash: bool,
-    use_ed2k: bool,
     html_only: bool,
     /// `Some` = 从未起跑过：先跑启动序幕（探测/命名/文件已存在决策/dedup 预订）；
     /// `None` = 续传，名字已定，直接交给下载器。
@@ -2781,29 +2819,48 @@ async fn complete_skipped_task(params: &DownloadParams, size: i64, checksum: Opt
 }
 
 /// 起跑前的请求改写：resolver 补丁（失败即任务失败）→ `prepare` 阶段 → 镜像字段回填。
-/// `first_run` 为真（有启动序幕、尚未定名）时允许改写文件名。
+/// 有启动序幕（尚未定名）时允许改写文件名。
 async fn prepare_request(
     params: &mut DownloadParams,
-    first_run: bool,
+    prelude: Option<PreludeCtx>,
+    protocol: DownloadProtocol,
     resolver_patch: Option<(String, crate::intercept::RequestPatch)>,
     active_identity: Option<&ActiveRequestIdentity>,
 ) -> Result<(), String> {
-    use crate::intercept::{InterceptStage, drive, protocol_kind, wants};
+    use crate::intercept::{InterceptStage, drive, protocol_kind_for_source, wants};
+    if protocol == DownloadProtocol::Hls
+        && let Some(ctx) = prelude
+        && (params.file_name.is_empty() || ctx.origin == StartOrigin::Restored)
+    {
+        // 先区分占位名和已定名，再应用 resolver / prepare 的显式改名。
+        let (stored, inferred) = params
+            .db
+            .load_task_name(&params.task_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if params.file_name.is_empty() || params.file_name == stored {
+            params.file_name = if inferred { String::new() } else { stored };
+        }
+    }
     let run_prepare = wants(params.interceptor.as_ref(), InterceptStage::Prepare);
     if resolver_patch.is_some() || run_prepare {
         let interceptor = Arc::clone(&params.interceptor);
         let cancel = params.cancel_token.clone();
         let run_meta = params.run_meta.clone();
         let auto_max = params.auto_max_connections;
-        let kind = protocol_kind(&params.url, params.audio_url.is_some());
         let has_audio_track = params.audio_url.is_some();
+        let kind = protocol_kind_for_source(
+            &params.url,
+            has_audio_track,
+            protocol == DownloadProtocol::Hls,
+        );
         let task_ctx = crate::intercept::ctx::task_ctx(params, kind);
         let notes = crate::intercept::ActivityNotes::of(params);
         let is_resume = params.is_resume;
         let mut target = crate::intercept::RequestTarget {
             url: &mut params.url,
             spec: &mut params.spec,
-            file_name: first_run.then_some(&mut params.file_name),
+            file_name: prelude.is_some().then_some(&mut params.file_name),
             segment_count: Some(&mut params.segment_count),
             connection_cap: Some(&mut params.connection_cap),
             hint_file_size: Some(&mut params.hint_file_size),
@@ -2877,10 +2934,9 @@ async fn run_http_family_task(run: HttpFamilyRun) {
     let HttpFamilyRun {
         params,
         active_identity,
-        use_ftp,
-        hls_discard,
-        use_dash,
-        use_ed2k,
+        protocol,
+        verify_hls_source,
+        mut hls_discard,
         html_only,
         mut prelude,
         reserved_set,
@@ -2892,6 +2948,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
         pac_routing,
     } = run;
     let task_id = params.task_id.clone();
+    let use_ed2k = protocol == DownloadProtocol::Ed2k;
     let panic_db = params.db.clone();
     let panic_progress_tx = params.progress_tx.clone();
     let mut params = params;
@@ -2902,7 +2959,8 @@ async fn run_http_family_task(run: HttpFamilyRun) {
         && !use_ed2k
         && let Err(message) = prepare_request(
             &mut params,
-            prelude.is_some(),
+            prelude,
+            protocol,
             resolver_patch,
             active_identity.as_deref(),
         )
@@ -2944,19 +3002,52 @@ async fn run_http_family_task(run: HttpFamilyRun) {
         }
     };
     crate::intercept::sync_egress(&params);
-    if let Some(ctx) = prelude.as_mut() {
-        ctx.support = ask_support(
-            &params.url,
-            params.audio_url.is_some(),
-            params.spec.method != reqwest::Method::GET || params.spec.body.is_some(),
-        );
-    }
-    let prelude = match prelude {
-        Some(ctx) => {
-            finalize_start_file_name(&mut params, &reserved_set, ctx, active_identity.as_deref())
+    let mut hls_root = hls_downloader::RootRequest::Fetch(active_identity.as_ref());
+    let start = async {
+        if verify_hls_source {
+            params.hint_file_size = 0;
+            match hls_downloader::RootRequest::replacement(&mut params, active_identity.as_ref())
                 .await
+            {
+                Ok(Some(root)) => hls_root = root,
+                Ok(None) => {
+                    hls_discard = None;
+                    if let Some(ctx) = &mut prelude {
+                        ctx.protocol = DownloadProtocol::Http;
+                    }
+                }
+                Err(downloader::DownloadError::Cancelled) => return StartPrelude::Cancelled,
+                Err(error) => return StartPrelude::Failed { error },
+            }
         }
-        None => StartPrelude::Proceed(None),
+        match prelude {
+            Some(ctx) => {
+                finalize_start_file_name(
+                    &mut params,
+                    &reserved_set,
+                    ctx,
+                    active_identity.as_deref(),
+                    &mut hls_root,
+                )
+                .await
+            }
+            None => StartPrelude::Proceed(None),
+        }
+    };
+    let prelude = match std::panic::AssertUnwindSafe(start).catch_unwind().await {
+        Ok(outcome) => outcome,
+        Err(panic_info) => {
+            handle_task_panic(
+                &task_id,
+                panic_message(&panic_info),
+                &panic_db,
+                &panic_progress_tx,
+            )
+            .await;
+            finish_worker_reservation(checksum_prelude.as_ref()).await;
+            send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+            return;
+        }
     };
     match prelude {
         StartPrelude::Cancelled => {}
@@ -3018,19 +3109,16 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             let mut reservation = new_reservation.and_then(|reservation| {
                 claim_worker_reservation(checksum_prelude.as_ref(), reservation, hls_http_fallback)
             });
-            let result = if use_ftp {
+            let result = if protocol == DownloadProtocol::Ftp {
                 std::panic::AssertUnwindSafe(ftp_downloader::run_ftp_download(params))
                     .catch_unwind()
                     .await
             } else if let Some(discard) = &hls_discard {
-                let hls_result =
-                    std::panic::AssertUnwindSafe(hls_downloader::run_hls_download_with_identity(
-                        params,
-                        discard,
-                        active_identity.as_ref(),
-                    ))
-                    .catch_unwind()
-                    .await;
+                let hls_result = std::panic::AssertUnwindSafe(
+                    hls_downloader::run_hls_download_with_root(params, discard, hls_root),
+                )
+                .catch_unwind()
+                .await;
                 match hls_result {
                     Ok(Some(mut fallback_params)) => {
                         if let Some(identity) = active_identity.as_deref() {
@@ -3067,7 +3155,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                     Ok(None) => Ok(()),
                     Err(panic_info) => Err(panic_info),
                 }
-            } else if use_dash && !hls_http_fallback {
+            } else if protocol == DownloadProtocol::Dash && !hls_http_fallback {
                 std::panic::AssertUnwindSafe(dash_downloader::run_dash_download_with_identity(
                     params,
                     active_identity.as_ref(),
@@ -3331,6 +3419,8 @@ pub struct NewTaskSpec {
     pub referrer: String,
     /// 已知文件大小 hint（0 = 未知；-1 = 未知且跳过 probe）。
     pub hint_file_size: i64,
+    /// 浏览器识别出的 HLS 播放列表。仅用于单 URL 的 HTTP(S) GET。
+    pub hls_hint: bool,
     /// `.torrent` 文件内容（非空 = 种子任务）。
     pub torrent_file_bytes: Vec<u8>,
     /// 单任务代理（空 = 全局）。
@@ -3486,6 +3576,7 @@ struct PreparedTask {
     provisional_name: Option<(String, bool)>,
     segments: i32,
     hint_file_size: i64,
+    hls_hint: bool,
     torrent_file_bytes: Vec<u8>,
     proxy_url: String,
     user_agent: String,
@@ -3580,6 +3671,7 @@ impl PreparedTask {
             },
             category_route: &self.category_route,
             request_method: &self.request_method,
+            hls_hint: self.hls_hint,
             torrent_file_bytes: &self.torrent_file_bytes,
             bt_sequential: self.bt_sequential,
             bt_first_last_pieces_first: self.bt_first_last_pieces_first,
@@ -3857,6 +3949,7 @@ struct QueuedTask {
     referrer: String,
     /// File size hint from the browser extension. 0 = no hint / use probe.
     hint_file_size: i64,
+    hls_hint: bool,
     /// Raw .torrent file bytes (empty for magnet/HTTP/FTP tasks).
     torrent_file_bytes: Vec<u8>,
     /// Per-task proxy URL override (e.g. "socks5://user:pass@host:port").
@@ -3918,6 +4011,7 @@ impl QueuedTask {
             cookies: String::new(),
             referrer: String::new(),
             hint_file_size: 0,
+            hls_hint: task.hls_hint,
             torrent_file_bytes: Vec::new(),
             proxy_url: task.proxy_url,
             user_agent: String::new(),
@@ -6072,6 +6166,7 @@ impl DownloadManager {
                 cookies,
                 referrer,
                 hint_file_size: 0,
+                hls_hint: false,
                 torrent_file_bytes: Vec::new(),
                 proxy_url: task.proxy_url.clone(),
                 user_agent: String::new(),
@@ -6233,6 +6328,7 @@ impl DownloadManager {
                 cookies: cookies.clone(),
                 referrer: referrer.clone(),
                 hint_file_size: 0,
+                hls_hint: false,
                 torrent_file_bytes: Vec::new(),
                 proxy_url: task.proxy_url.clone(),
                 user_agent: String::new(),
@@ -6267,6 +6363,7 @@ impl DownloadManager {
                     cookies: cookies.clone(),
                     referrer: referrer.clone(),
                     hint_file_size: 0,
+                    hls_hint: false,
                     torrent_file_bytes: Vec::new(),
                     proxy_url: task.proxy_url.clone(),
                     user_agent: String::new(),
@@ -7204,6 +7301,7 @@ impl DownloadManager {
             || !matches!(task.status, 1 | 5)
             || is_bt_url(url)
             || is_ed2k_url(url)
+            || task.hls_hint
             || hls_downloader::is_hls_url(url)
             || dash_downloader::is_dash_url(url)
         {
@@ -9369,7 +9467,7 @@ impl DownloadManager {
                 && !crate::protocol_proxy::is_fixed_route(&task.auto_route)
                 && self
                     .protocol_proxies
-                    .raw(DownloadProtocol::for_http_family(&task.url, false))
+                    .raw(DownloadProtocol::for_source(&task.url, false, task.hls_hint))
                     .is_empty()
                 && !is_bt_url(&task.url)
                 && !is_ed2k_url(&task.url)
@@ -9610,7 +9708,11 @@ impl DownloadManager {
                             let ctx = crate::intercept::ctx::task_ctx_from_row(
                                 &task,
                                 &task.url,
-                                crate::intercept::protocol_kind(&task.url, false),
+                                crate::intercept::protocol_kind_for_source(
+                                    &task.url,
+                                    false,
+                                    task.hls_hint,
+                                ),
                             );
                             let error_message = task.error_message.clone();
                             let http_status = extract_http_status(&task.error_message);
@@ -11592,6 +11694,7 @@ impl DownloadManager {
             cookies,
             referrer,
             hint_file_size,
+            hls_hint,
             torrent_file_bytes,
             proxy_url,
             user_agent,
@@ -11774,21 +11877,31 @@ impl DownloadManager {
         // 二段解析任务（resolver_item 非空）不进入多插件选择：组成员由预览同款规则 / 显式
         // 绑定定案，RSS 条目沿用 `route_resolver` 的首选。
         let resolver_choice_pending = choice_pending && resolver_item.is_empty();
-        // 稍后下载的 hint 任务（一次性 URL，不探测）：名字为空时按 URL 推断占位名
-        // （含预签名 URL 的 `response-content-disposition`），随创建行一并落库，
-        // 供 UI 立即显示；HTTP 完成期按实际 GET 响应精修。无网络 I/O。
+        // 捕获的类型只描述原请求；解析器的输出、POST 和独立轨对各有自己的协议。
+        let hls_hint = hls_hint
+            && (db_url.starts_with("https://") || db_url.starts_with("http://"))
+            && method
+                .as_deref()
+                .is_none_or(|m| m.eq_ignore_ascii_case("GET"))
+            && body.is_none()
+            && audio_url.is_none()
+            && resolver_plugin_id.is_empty()
+            && !resolver_choice_pending
+            && !dash_downloader::is_dash_url(&db_url);
+        let protocol = DownloadProtocol::for_source(&db_url, audio_url.is_some(), hls_hint);
+        let hint_file_size = if protocol == DownloadProtocol::Hls {
+            0
+        } else {
+            hint_file_size
+        };
+        // 稍后下载时将占位名随任务一并写入，恢复后仍可区分用户定名。
         let provisional_name = if start_paused
             && resolver_plugin_id.is_empty()
             && resolver_item.is_empty()
             && !is_bt
-            && hint_file_size != 0
-            && file_name.is_empty()
-            && (db_url.starts_with("http://") || db_url.starts_with("https://"))
+            && defer_meta_probe(protocol, hint_file_size)
         {
-            naming::name_from_url(&db_url).map(|resolved| {
-                let inferred = resolved.source != naming::NameSource::QueryDisposition;
-                (resolved.name, inferred)
-            })
+            provisional_name(&db_url, &file_name, protocol)
         } else {
             None
         };
@@ -11809,7 +11922,7 @@ impl DownloadManager {
                     Some((name, _)) if file_name.is_empty() => name.as_str(),
                     _ => file_name.as_str(),
                 };
-                let output = crate::category_route::output_name(known, link);
+                let output = crate::category_route::output_name(known, link, hls_hint);
                 let initial = (!is_bt)
                     .then(|| {
                         route
@@ -11847,6 +11960,7 @@ impl DownloadManager {
             provisional_name,
             segments,
             hint_file_size,
+            hls_hint,
             torrent_file_bytes,
             proxy_url,
             user_agent,
@@ -11918,6 +12032,7 @@ impl DownloadManager {
             provisional_name,
             segments,
             hint_file_size,
+            hls_hint,
             torrent_file_bytes,
             proxy_url,
             user_agent,
@@ -11991,7 +12106,8 @@ impl DownloadManager {
             // 稍后下载：不启动、不排队。后台 probe 让 UI 尽快拿到文件名/
             // 大小；带 resolver（探测原始页面 URL 无意义）或 BT（无 HTTP
             // 元数据可探）任务跳过，语义与排队/直启分支一致。
-            if !has_resolver && !is_bt && hint_file_size != 0 {
+            let protocol = DownloadProtocol::for_source(&db_url, audio_url.is_some(), hls_hint);
+            if !has_resolver && !is_bt && defer_meta_probe(protocol, hint_file_size) {
                 // 占位名已随创建行落库，这里只通知宿主刷新显示。
                 if let Some((name, _)) = provisional_name {
                     self.sink.emit(EngineEvent::TaskMetaProbed {
@@ -12005,11 +12121,7 @@ impl DownloadManager {
                 && self.probes_outstanding.load(Ordering::Relaxed) < META_PROBE_WINDOW
             {
                 let egress = self.task_http_context(
-                    (
-                        &db_url,
-                        DownloadProtocol::for_http_family(&db_url, audio_url.is_some()),
-                        None,
-                    ),
+                    (&db_url, protocol, None),
                     &proxy_url,
                     &user_agent,
                     &queue_id,
@@ -12078,6 +12190,7 @@ impl DownloadManager {
             cookies,
             referrer,
             hint_file_size,
+            hls_hint,
             torrent_file_bytes,
             proxy_url,
             user_agent,
@@ -12125,11 +12238,16 @@ impl DownloadManager {
             let probe_tid = queued.task_id.clone();
             let probe_url = queued.url.clone();
             let probe_name = queued.file_name.clone();
-            let queued_hint = queued.hint_file_size;
+            let protocol = DownloadProtocol::for_source(
+                &queued.url,
+                queued.audio_url.is_some(),
+                queued.hls_hint,
+            );
+            let skip_probe = defer_meta_probe(protocol, queued.hint_file_size);
             // 只探测队首窗口内的任务：批量导入的长队列不为每个任务发探测，
             // 轮到下载时自然得到名字与大小。
             let in_probe_window = self.pending_queue.len() < META_PROBE_WINDOW;
-            let probe_context = if !has_resolver && queued_hint == 0 && in_probe_window {
+            let probe_context = if !has_resolver && !skip_probe && in_probe_window {
                 let mut spec = downloader::RequestSpec::from_captured(
                     queued.method.as_deref(),
                     queued.cookies.clone(),
@@ -12138,11 +12256,7 @@ impl DownloadManager {
                     queued.body.clone(),
                 );
                 let egress = self.task_http_context(
-                    (
-                        &queued.url,
-                        DownloadProtocol::for_http_family(&queued.url, queued.audio_url.is_some()),
-                        None,
-                    ),
+                    (&queued.url, protocol, None),
                     &queued.proxy_url,
                     &queued.user_agent,
                     &queued.queue_id,
@@ -12194,11 +12308,9 @@ impl DownloadManager {
             if !self.suppress_bulk_broadcasts {
                 self.queue_positions_dirty = true;
             }
-            // 带 resolver 的任务跳过 probe（探测原始页面 URL 无意义）；hint 任务
-            // （浏览器扩展给了大小）不发 HEAD——一次性签名 URL 会被任何请求消耗，
-            // 只落 URL 推断的占位名，真名由实际下载的 GET 响应在完成期确定。
-            if !has_resolver && queued_hint != 0 {
-                self.fill_provisional_name(&probe_tid, &probe_url, &probe_name)
+            // 与稍后下载共用探测策略。resolver 的原始页面不提供下载元数据。
+            if !has_resolver && skip_probe {
+                self.fill_provisional_name(&probe_tid, &probe_url, &probe_name, protocol)
                     .await;
             } else if let Some((probe_spec, probe_client, probe_proxy)) = probe_context
                 && let Some((interceptor, task_ctx, run_meta)) = probe_extras
@@ -12761,20 +12873,20 @@ impl DownloadManager {
         Some(identity)
     }
 
-    /// hint 任务（不得发探测请求）的占位名：名字为空时按 URL（含预签名 URL 的
-    /// `response-content-disposition`）推断并以推断名落库，供排队期间 UI 显示；HTTP
-    /// 完成期按实际 GET 响应精修。无网络 I/O。
-    async fn fill_provisional_name(&self, task_id: &str, url: &str, file_name: &str) {
-        if !file_name.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
-            return;
-        }
-        let Some(resolved) = naming::name_from_url(url) else {
+    // 等待调度期间只展示本地推断的占位名。
+    async fn fill_provisional_name(
+        &self,
+        task_id: &str,
+        url: &str,
+        file_name: &str,
+        protocol: DownloadProtocol,
+    ) {
+        let Some((name, inferred)) = provisional_name(url, file_name, protocol) else {
             return;
         };
-        let inferred = resolved.source != naming::NameSource::QueryDisposition;
         if let Err(error) = self
             .db
-            .update_task_file_name(task_id, &resolved.name, inferred)
+            .update_task_file_name(task_id, &name, inferred)
             .await
         {
             crate::logger::report_error(
@@ -12786,7 +12898,7 @@ impl DownloadManager {
         }
         self.sink.emit(EngineEvent::TaskMetaProbed {
             task_id: task_id.to_owned(),
-            file_name: resolved.name,
+            file_name: name,
             total_bytes: 0,
         });
     }
@@ -13044,6 +13156,7 @@ impl DownloadManager {
             cookies,
             referrer,
             hint_file_size,
+            hls_hint,
             torrent_file_bytes,
             proxy_url,
             user_agent,
@@ -13137,10 +13250,6 @@ impl DownloadManager {
         let spawn_gen = self.generation;
         let cancel_token = CancellationToken::new();
 
-        let use_ftp = is_ftp_url(&url);
-        let use_hls = hls_downloader::is_hls_url(&url);
-        // 轨对任务（audio_url 非空）复用 DASH 下载器的下载+mux 能力，与 .mpd 后缀正交。
-        let use_dash = dash_downloader::is_dash_url(&url) || audio_url.is_some();
         let use_bt = is_magnet(&url) || !torrent_file_bytes.is_empty() || is_torrent_file_url(&url);
         let use_ed2k = is_ed2k_url(&url);
 
@@ -13398,7 +13507,7 @@ impl DownloadManager {
             let protocol = if use_ed2k {
                 DownloadProtocol::Ed2k
             } else {
-                DownloadProtocol::for_http_family(&url, audio_url.is_some())
+                DownloadProtocol::for_source(&url, audio_url.is_some(), hls_hint)
             };
             let egress = self.task_http_context(
                 (
@@ -13481,11 +13590,6 @@ impl DownloadManager {
                 )
             };
             let task_unattended = self.db.is_task_unattended(&task_id).await.unwrap_or(false);
-            let support = ask_support(
-                &url,
-                audio_url.is_some(),
-                spec.method != reqwest::Method::GET || spec.body.is_some(),
-            );
             let interceptor = self.task_interceptor(&task_id, &source_url, &url).await;
             let run_meta = crate::intercept::RunMeta {
                 proxy_url: proxy_url.clone(),
@@ -13526,7 +13630,7 @@ impl DownloadManager {
                 spawn_gen: spawn_gen as i64,
                 // 只有 HLS / DASH(含轨对)的 mux 用得到 ffmpeg，其余协议不必在 actor 上
                 // 为每个任务读一次配置、stat 并扫描 PATH。
-                ffmpeg_path: if use_hls || use_dash {
+                ffmpeg_path: if matches!(protocol, DownloadProtocol::Hls | DownloadProtocol::Dash) {
                     crate::components::resolve_ffmpeg(&self.db, &self.data_dir).await
                 } else {
                     None
@@ -13541,11 +13645,12 @@ impl DownloadManager {
                 run_meta,
             };
 
-            let active_identity = if use_ftp || use_ed2k {
-                None
-            } else {
-                self.track_active_identity(&params)
-            };
+            let active_identity =
+                if matches!(protocol, DownloadProtocol::Ftp | DownloadProtocol::Ed2k) {
+                    None
+                } else {
+                    self.track_active_identity(&params)
+                };
             let reserved_set = Arc::clone(&self.reserved_temp_paths);
             let checksum_prelude = if params.checksum.is_empty() {
                 self.checksum_preludes.remove(&task_id);
@@ -13557,21 +13662,20 @@ impl DownloadManager {
                         .or_insert_with(|| Arc::new(Mutex::new(ChecksumPartial::Unclaimed))),
                 ))
             };
-            hls_discard = (use_hls && !use_ftp).then(CancellationToken::new);
+            hls_discard = (protocol == DownloadProtocol::Hls).then(CancellationToken::new);
             tokio::spawn(
                 run_http_family_task(HttpFamilyRun {
                     params,
                     active_identity,
-                    use_ftp,
+                    protocol,
                     hls_discard: hls_discard.clone(),
-                    use_dash,
-                    use_ed2k,
+                    verify_hls_source: false,
                     html_only: false,
                     prelude: Some(PreludeCtx {
                         global: self.file_exists_behavior,
-                        support,
+                        protocol,
                         html_only: false,
-                        restart_missing: false,
+                        origin: StartOrigin::New,
                     }),
                     reserved_set,
                     checksum_prelude,
@@ -14649,7 +14753,7 @@ impl DownloadManager {
             }
         };
         #[cfg_attr(not(feature = "plugins"), allow(unused_mut))]
-        let mut task = match self.db.load_task_by_id(task_id).await {
+        let (mut task, source_change) = match self.db.load_task_for_resume(task_id).await {
             Ok(Some(t)) => t,
             Ok(None) => {
                 log_info!("[manager] do_resume_task: task {} not found in DB", task_id);
@@ -14838,8 +14942,6 @@ impl DownloadManager {
         let spawn_gen = self.generation;
         let cancel_token = CancellationToken::new();
 
-        let use_ftp = !html_only && is_ftp_url(&task.url);
-        let use_hls = !html_only && hls_downloader::is_hls_url(&task.url);
         // 轨对任务：从 DB 读回音频轨 URL，重建轨对下载（与 .mpd 后缀正交）。
         let audio_url = if html_only {
             None
@@ -14856,8 +14958,6 @@ impl DownloadManager {
         } else {
             audio_url
         };
-        let use_dash =
-            !html_only && (dash_downloader::is_dash_url(&task.url) || audio_url.is_some());
         let use_bt = !html_only && is_bt_url(&task.url);
         if use_bt && !self.bt_config.enabled {
             crate::log_warn!(
@@ -15223,10 +15323,23 @@ impl DownloadManager {
             // 在此消费，站点规则 / Auto 决策 / 专属 client 的取舍只有这一份实现。
             let (route_subject, forced_route, overrides, site_user_agent_rules) =
                 self.take_start_route(&tid);
-            let protocol = if use_ed2k {
+            let protocol = if html_only {
+                DownloadProtocol::Http
+            } else if use_ed2k {
                 DownloadProtocol::Ed2k
             } else {
-                DownloadProtocol::for_http_family(&task.url, audio_url.is_some())
+                DownloadProtocol::for_source(&task.url, audio_url.is_some(), task.hls_hint)
+            };
+            // 保留原 HLS 请求身份和出口，必须在命名、占用临时文件或结算文件大小之前验证新响应。
+            let verify_hls_source = source_change == crate::db::SourceChange::Hls
+                && !html_only
+                && !request_replaced
+                && audio_url.is_none()
+                && matches!(protocol, DownloadProtocol::Http | DownloadProtocol::Hls);
+            let protocol = if verify_hls_source {
+                DownloadProtocol::Hls
+            } else {
+                protocol
             };
             let egress = self.task_http_context(
                 (
@@ -15284,13 +15397,14 @@ impl DownloadManager {
                     && checksum_partial_owned(claim, &path).await
                 {
                     resume_reservation = ReservedTempPath::try_new(&self.reserved_temp_paths, path);
-                    hls_http_fallback = matches!(
-                        *claim.lock().unwrap_or_else(|error| error.into_inner()),
-                        ChecksumPartial::Retained {
-                            hls_http_fallback: true,
-                            ..
-                        }
-                    );
+                    hls_http_fallback = !verify_hls_source
+                        && matches!(
+                            *claim.lock().unwrap_or_else(|error| error.into_inner()),
+                            ChecksumPartial::Retained {
+                                hls_http_fallback: true,
+                                ..
+                            }
+                        );
                 }
                 if resume_reservation.is_none() {
                     hls_http_fallback = false;
@@ -15308,7 +15422,10 @@ impl DownloadManager {
             {
                 // HTTP fallbacks keep their playlist extension; genuine HLS
                 // downloads use a video name and their own checkpoint.
-                if use_hls && hls_downloader::is_hls_url(&task.file_name) {
+                if !verify_hls_source
+                    && protocol == DownloadProtocol::Hls
+                    && hls_downloader::is_hls_url(&task.file_name)
+                {
                     match self.db.get_config(&format!("hls_resume_{task_id}")).await {
                         Ok(checkpoint) => hls_http_fallback = checkpoint.is_none(),
                         Err(error) => {
@@ -15341,24 +15458,12 @@ impl DownloadManager {
             //
             // 未知大小仅沿用未验证 hint 任务的免 probe 语义；FTP/HLS/DASH/ED2K
             // 使用各自下载器，不把 HTTP hint 契约扩散到协议专用路径。
-            let is_plain_http =
-                hls_http_fallback || (!use_ftp && !use_hls && !use_dash && !use_ed2k);
+            let is_plain_http = hls_http_fallback || protocol == DownloadProtocol::Http;
             // 换源后首次续传必须真实探测新链接：库里的大小属于旧链接，沿用它作 hint
             // 会跳过探测，`settle_source_change` 拿旧值与旧值比较而永远判「未换文件」，
-            // 新文件更小时分段越过 EOF 持续 416。读标记失败按已换源处理（多一次探测，
-            // 绝不拼接）。
-            let source_changed = is_plain_http
-                && match self.db.task_source_changed(&tid).await {
-                    Ok(flag) => flag,
-                    Err(e) => {
-                        log_info!(
-                            "[manager] task {} 读取换源标记失败，按已换源处理: {}",
-                            tid,
-                            e
-                        );
-                        true
-                    }
-                };
+            // 新文件更小时分段越过 EOF 持续 416。换源状态与本次任务行一起读取。
+            let source_changed =
+                is_plain_http && source_change != crate::db::SourceChange::Unchanged;
             let resume_hint = if restart_missing || source_changed {
                 0
             } else if is_plain_http && task.total_bytes > 0 {
@@ -15412,7 +15517,6 @@ impl DownloadManager {
             } else {
                 crate::file_exists::OverwritePolicy::Never
             };
-            let support = ask_support(&task.url, audio_url.is_some(), replay.is_some());
             let interceptor = if html_only {
                 crate::intercept::noop()
             } else {
@@ -15483,7 +15587,7 @@ impl DownloadManager {
                 spawn_gen: spawn_gen as i64,
                 // 只有 HLS / DASH(含轨对)的 mux 用得到 ffmpeg，其余协议不必在 actor 上
                 // 为每个任务读一次配置、stat 并扫描 PATH。
-                ffmpeg_path: if use_hls || use_dash {
+                ffmpeg_path: if matches!(protocol, DownloadProtocol::Hls | DownloadProtocol::Dash) {
                     crate::components::resolve_ffmpeg(&self.db, &self.data_dir).await
                 } else {
                     None
@@ -15498,11 +15602,12 @@ impl DownloadManager {
                 run_meta,
             };
 
-            let active_identity = if use_ftp || use_ed2k {
-                None
-            } else {
-                self.track_active_identity(&params)
-            };
+            let active_identity =
+                if matches!(protocol, DownloadProtocol::Ftp | DownloadProtocol::Ed2k) {
+                    None
+                } else {
+                    self.track_active_identity(&params)
+                };
             let reserved_set = Arc::clone(&self.reserved_temp_paths);
             let checksum_prelude = if params.checksum.is_empty() {
                 None
@@ -15523,21 +15628,25 @@ impl DownloadManager {
                 }
                 Some(Arc::clone(claim))
             };
-            hls_discard = (use_hls && !use_ftp && !hls_http_fallback).then(CancellationToken::new);
+            hls_discard = (protocol == DownloadProtocol::Hls && !hls_http_fallback)
+                .then(CancellationToken::new);
             tokio::spawn(
                 run_http_family_task(HttpFamilyRun {
                     params,
                     active_identity,
-                    use_ftp,
+                    protocol,
                     hls_discard: hls_discard.clone(),
-                    use_dash,
-                    use_ed2k,
+                    verify_hls_source,
                     html_only,
                     prelude: fresh.then_some(PreludeCtx {
                         global: self.file_exists_behavior,
-                        support,
+                        protocol,
                         html_only,
-                        restart_missing,
+                        origin: if restart_missing {
+                            StartOrigin::RestartMissing
+                        } else {
+                            StartOrigin::Restored
+                        },
                     }),
                     reserved_set,
                     checksum_prelude,
@@ -18770,9 +18879,9 @@ impl DownloadManager {
     ///   ETag/Last-Modified 基线——新源几乎必然给出不同 validator，不清会在
     ///   续传首个 206 上触发 `VersionChanged` 清盘重下，与「换链续传」目的
     ///   相悖（内容一致性此后由 Content-Range 总大小与可选 checksum 兜底）；
-    ///   同时置 `source_changed`：下次续传探测后零容差比对新旧大小，不一致（换成了
-    ///   另一个文件，含只差几百 KB 的新版本）即清空进度从头下载，见
-    ///   `Db::settle_source_change`；大小完全一致时沿用进度（内容是否相同无从判定）。
+    ///   同时置 `source_changed`。普通文件下次续传按新旧大小零容差比对，见
+    ///   `Db::settle_source_change`。原 HLS 任务先复核新源，确认清单后按分片断点恢复，
+    ///   确认转为普通文件后从头下载，无法判定时保留进度并报错。
     ///   不主动切换任务状态——续传或重试由调用方另行触发。
     /// - `new_audio_url`：视频 + 音频轨对任务同时换音频地址（与旧地址同协议分类）；只对已有
     ///   音轨的任务有效，否则 `audio-unsupported`。`None` = 音轨地址不变。
@@ -18853,6 +18962,16 @@ impl DownloadManager {
         {
             log_info!("[manager] change_task_url {} db error: {}", task_id, e);
             return Err(format!("db: {e}"));
+        }
+        if let Some(queued) = self
+            .pending_queue
+            .items
+            .iter_mut()
+            .find(|q| q.task_id == task_id)
+        {
+            // 未起跑的排队项也得从持久化状态恢复，不能再拿入队时的地址和提示启动。
+            queued.is_resume = true;
+            queued.url.clone_from(&decoded_new);
         }
         if !t.error_message.is_empty()
             && let Err(e) = self.db.update_task_status(task_id, t.status, "").await
@@ -20373,6 +20492,9 @@ mod file_exists_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    mod hls_naming;
+    mod hls_source_change;
+
     use super::*;
     use crate::file_exists::OverwritePolicy;
     use std::time::Duration;
@@ -20554,6 +20676,7 @@ mod tests {
                 cookies: String::new(),
                 referrer: String::new(),
                 hint_file_size: 0,
+                hls_hint: false,
                 torrent_file_bytes: Vec::new(),
                 proxy_url: String::new(),
                 user_agent: String::new(),
@@ -23292,6 +23415,7 @@ mod tests {
             cookies: String::new(),
             referrer: String::new(),
             hint_file_size: 0,
+            hls_hint: false,
             torrent_file_bytes: Vec::new(),
             proxy_url: String::new(),
             user_agent: String::new(),
@@ -26475,6 +26599,7 @@ mod tests {
             cookies: String::new(),
             referrer: String::new(),
             hint_file_size: 0,
+            hls_hint: false,
             torrent_file_bytes: Vec::new(),
             proxy_url: String::new(),
             user_agent: String::new(),
@@ -28745,7 +28870,7 @@ mod tests {
                          #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"en\",DEFAULT=YES,URI=\"sound.m3u8\"\n\
                          #EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO=\"aud\"\nstream.m3u8\n"
                     }
-                    "/stream.m3u8" => {
+                    "/stream.m3u8" | "/encfile?sign=a%2Fb" => {
                         "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n\
                          #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\nhls-video\n#EXT-X-ENDLIST\n"
                     }
@@ -28800,6 +28925,96 @@ mod tests {
             }
         });
         (base, server)
+    }
+
+    #[tokio::test]
+    async fn captured_hls_preserves_signed_source_and_downloads_segments_after_restore() {
+        let (base, server) = redownload_test_server(None, None).await;
+        let url = format!("{base}/encfile?sign=a%2Fb");
+        for paused in [false, true] {
+            let dir = unique_filetrack_test_dir("captured_hls");
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = Db::connect("sqlite::memory:").await.unwrap();
+            let mut manager = sched_manager(&db, 1);
+            let id = manager
+                .create_task(NewTaskSpec {
+                    url: url.clone(),
+                    file_name: "clip.mp4".into(),
+                    save_dir: dir.to_string_lossy().into_owned(),
+                    hint_file_size: 20487,
+                    hls_hint: true,
+                    start_paused: paused,
+                    unattended_selection: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            if paused {
+                let saved = db.load_task_by_id(&id).await.unwrap().unwrap();
+                assert!(saved.hls_hint);
+                assert_eq!(saved.total_bytes, 0);
+                drop(manager);
+                manager = sched_manager(&db, 1);
+                manager.resume_task(&id).await;
+            }
+            let mut done_rx = manager.take_done_rx().unwrap();
+            for redownload in [false, true] {
+                if redownload {
+                    manager.clear_task_file(&id).await.unwrap();
+                    manager.restart_missing_task_file(&id).await.unwrap();
+                }
+                let done = tokio::time::timeout(Duration::from_secs(15), done_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(done.task_id, id);
+                manager.on_task_done(&done).await;
+                let task = db.load_task_by_id(&id).await.unwrap().unwrap();
+                assert_eq!(task.status, 3, "{}", task.error_message);
+                assert_eq!(task.url, url);
+                assert_eq!(task.file_name, "clip.mp4");
+                assert_eq!(
+                    std::fs::read(dir.join(&task.file_name)).unwrap(),
+                    b"initnew video"
+                );
+                assert_eq!(task.total_bytes, 13);
+            }
+            db.update_task_url(&id, &format!("{base}/other"))
+                .await
+                .unwrap();
+            assert!(!db.load_task_by_id(&id).await.unwrap().unwrap().hls_hint);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn captured_hls_rejects_non_playlist_without_publishing_a_video() {
+        let (base, server) = redownload_test_server(None, None).await;
+        let dir = unique_filetrack_test_dir("expired_hls");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let mut manager = sched_manager(&db, 1);
+        let mut done_rx = manager.take_done_rx().unwrap();
+        let id = manager
+            .create_task(NewTaskSpec {
+                url: format!("{base}/encfile?expired"),
+                file_name: "clip.mp4".into(),
+                save_dir: dir.to_string_lossy().into_owned(),
+                hls_hint: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(15), done_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.task_id, id);
+        assert_eq!(db.load_task_by_id(&id).await.unwrap().unwrap().status, 4);
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

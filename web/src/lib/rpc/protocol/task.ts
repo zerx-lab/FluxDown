@@ -288,6 +288,7 @@ export interface DaemonCreateTaskParams {
   unattended?: boolean;
   /** 已知文件大小（字节，>0 才生效）。 */
   hintFileSize?: number | null;
+  hlsHint?: boolean;
   /** 参照文件名（浏览器捕获的原始名）：显式名缺扩展名时借它的扩展名补全。 */
   nameHint?: string | null;
   /** 分类目录路由：`request.saveDir` 为未命中时的基准目录，引擎按初始名与完成时的最终文件名定落点。 */
@@ -380,6 +381,8 @@ export interface CreateTaskItem {
   fileName?: string;
   /** `algo=hexhash`（空 = 跳过校验）。 */
   checksum?: string;
+  /** 仅此链接由浏览器识别为 HLS 媒体；缺省沿用 URL 判断。 */
+  hlsHint?: boolean;
 }
 
 /** `daemon.task.createMany` 结果：`results` 与请求 `items` 逐条同序对应。 */
@@ -406,6 +409,7 @@ export interface DownloadRequest {
   /** >0 已知大小；-1 未知但确认是下载资源（跳过 probe）；0/null 正常 probe。 */
   fileSize?: number | null;
   mimeType?: string | null;
+  hlsHint?: boolean;
   method?: string | null;
   body?: RequestBody | null;
   audioUrl?: string | null;

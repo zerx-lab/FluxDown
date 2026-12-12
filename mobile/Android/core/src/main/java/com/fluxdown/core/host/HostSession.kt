@@ -93,6 +93,8 @@ data class CreateTaskRequest(
     val offeredSaveDir: String? = null,
     /** 免打扰外部捕获：跳过 BT 文件 / 画质 / 变体二次选择（同 `daemon.task.create.unattended`）。 */
     val unattended: Boolean = false,
+    /** 浏览器已识别该链接为 HLS 媒体；false 沿用引擎的 URL 判断。 */
+    val hlsHint: Boolean = false,
 )
 
 /** 主机推送给 UI 仓库的信号（对应 UniFFI `HostSignal`）。 */

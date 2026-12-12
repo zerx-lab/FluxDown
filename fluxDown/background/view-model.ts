@@ -18,6 +18,7 @@ import type { HlsPlaylistEntry } from "@/utils/hls-playlist";
 import type { DetectedResource, ResourceType } from "@/utils/resource-types";
 import type { RemoteMode } from "@/utils/settings";
 import { activeElement, bindCandidates } from "./media-binding";
+import { resolvePlaylistAttachments } from "./playlist-attachments";
 import type { CandidateBinding } from "./media-binding";
 import type {
   CandidateRow,
@@ -341,7 +342,7 @@ export function composeTabView(input: ViewModelInput): TabView {
   const key = (url: string) => engine.dedupeKey(url, input.pageUrl);
   // 真实元素在前：同分时保留真实元素（历史会话只承接真实元素已不再持有的证据）
   const evidenceElements = input.retiredElements.length > 0 ? [...elements, ...input.retiredElements] : elements;
-  const resources = withSourceBufferKinds(input.resources, evidenceElements, key);
+  const resources = withSourceBufferKinds(resolvePlaylistAttachments(input), evidenceElements, key);
   const byId = new Map(resources.map((r) => [r.id, r]));
 
   const built = buildMediaCandidates(resources, {
@@ -351,7 +352,7 @@ export function composeTabView(input: ViewModelInput): TabView {
     manifests: input.manifests,
     hlsPlaylists: input.hlsPlaylists,
     mirrorGroups: input.mirrorGroups,
-    key,
+    key: engine.dedupeKey,
   });
   const candidates = [...built];
   for (const element of evidenceElements) {
@@ -451,7 +452,7 @@ export function composeTabView(input: ViewModelInput): TabView {
   const represented = new Set(candidates.flatMap((c) => c.rawResourceIds));
   const files: ResourceRow[] = [];
   for (const resource of resources) {
-    if (MEDIA_TYPES.has(resource.type) || represented.has(resource.id)) continue;
+    if (resource.carried || MEDIA_TYPES.has(resource.type) || represented.has(resource.id)) continue;
     if (resource.confidence === "low" && !input.showLowConfidence) {
       hiddenLowConfidence++;
       continue;

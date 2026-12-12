@@ -130,6 +130,7 @@ public struct CreateTaskRequest: Sendable, Hashable {
     /// 新建下载表单 / 外部捕获给出的「分类前默认目录」；nil = 不做分类路由，
     /// 非 nil 时由 Rust 按当前主机的分类规则决定最终目录。
     public var offeredSaveDir: String?
+    public var hlsHint: Bool
 
     public init(
         url: String,
@@ -148,7 +149,8 @@ public struct CreateTaskRequest: Sendable, Hashable {
         httpUser: String = "",
         httpPassword: String = "",
         saveSiteAuth: Bool = false,
-        offeredSaveDir: String? = nil
+        offeredSaveDir: String? = nil,
+        hlsHint: Bool = false
     ) {
         self.url = url
         self.fileName = fileName
@@ -167,6 +169,7 @@ public struct CreateTaskRequest: Sendable, Hashable {
         self.httpPassword = httpPassword
         self.saveSiteAuth = saveSiteAuth
         self.offeredSaveDir = offeredSaveDir
+        self.hlsHint = hlsHint
     }
 }
 

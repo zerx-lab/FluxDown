@@ -523,7 +523,7 @@ pub struct PreprobedInfo {
     /// 探测靠请求头自适应才通过时的适配后 spec；序幕已落库，下载器只需沿用。
     pub adapted: Option<RequestSpec>,
     /// 单请求探测（[`resolve_file_info_held`]）保留下来的响应：已读完响应头、
-    /// body 未动，随后成为第一条数据连接（见 [`DownloadSpec::take_held_response`]）。
+    /// 已读的文件头随响应保留，随后成为第一条数据连接（见 [`DownloadSpec::take_held_response`]）。
     /// `None` = 探测走的是 HEAD ∥ Range 路径或响应已不可用。
     pub held: Option<reqwest::Response>,
 }
@@ -3231,50 +3231,78 @@ async fn resolve_file_info_held_once(
         )));
     }
 
-    let info = {
-        let headers = resp.headers();
-        let total_bytes = headers
-            .get(reqwest::header::CONTENT_LENGTH)
+    Ok((held_file_info(url, spec, &resp), resp))
+}
+
+fn held_file_info(url: &str, spec: &RequestSpec, resp: &reqwest::Response) -> FileInfo {
+    let label = spec.method.as_str();
+    let headers = resp.headers();
+    let total_bytes = headers
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let header_text = |name: reqwest::header::HeaderName| {
+        headers
+            .get(name)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(0);
-        let header_text = |name: reqwest::header::HeaderName| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string()
-        };
-        let content_encoding_compressed = detect_content_encoding(headers).is_some();
-        let accepts_ranges = headers
-            .get(reqwest::header::ACCEPT_RANGES)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes"));
-        let supports_range =
-            spec.is_get_like() && accepts_ranges && !content_encoding_compressed && total_bytes > 0;
-        let resolved = extract_filename(headers, url, resp.url().as_str());
-        log_info!(
-            "[resolve] single {} url={} → name={}, size={}, range={}, ct={}",
-            label,
-            crate::logger::sanitize_log_str(url),
-            resolved.name,
-            total_bytes,
-            supports_range,
-            header_text(reqwest::header::CONTENT_TYPE)
-        );
-        FileInfo {
-            html_attachment: is_html_attachment(headers, &resolved.name, resolved.source),
-            file_name: resolved.name,
-            name_source: resolved.source,
-            total_bytes,
-            supports_range,
-            content_type: header_text(reqwest::header::CONTENT_TYPE),
-            etag: header_text(reqwest::header::ETAG),
-            last_modified: header_text(reqwest::header::LAST_MODIFIED),
-            content_encoding_compressed,
-        }
+            .unwrap_or("")
+            .to_string()
     };
-    Ok((info, resp))
+    let content_encoding_compressed = detect_content_encoding(headers).is_some();
+    let accepts_ranges = headers
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes"));
+    let supports_range =
+        spec.is_get_like() && accepts_ranges && !content_encoding_compressed && total_bytes > 0;
+    let resolved = extract_filename(headers, url, resp.url().as_str());
+    log_info!(
+        "[resolve] single {} url={} → name={}, size={}, range={}, ct={}",
+        label,
+        crate::logger::sanitize_log_str(url),
+        resolved.name,
+        total_bytes,
+        supports_range,
+        header_text(reqwest::header::CONTENT_TYPE)
+    );
+    FileInfo {
+        html_attachment: is_html_attachment(headers, &resolved.name, resolved.source),
+        file_name: resolved.name,
+        name_source: resolved.source,
+        total_bytes,
+        supports_range,
+        content_type: header_text(reqwest::header::CONTENT_TYPE),
+        etag: header_text(reqwest::header::ETAG),
+        last_modified: header_text(reqwest::header::LAST_MODIFIED),
+        content_encoding_compressed,
+    }
+}
+
+// 前缀随原响应一起转交，重试换来的响应不会误用第一次读取的字节。
+#[derive(Clone)]
+struct InspectedPrefix(bytes::Bytes);
+
+pub(crate) fn inspected_file(
+    url: &str,
+    spec: &RequestSpec,
+    mut resp: reqwest::Response,
+    prefix: bytes::Bytes,
+) -> PreprobedInfo {
+    let info = held_file_info(url, spec, &resp);
+    resp.extensions_mut().insert(InspectedPrefix(prefix));
+    PreprobedInfo {
+        info,
+        adapted: None,
+        held: Some(resp),
+    }
+}
+
+pub(crate) fn response_stream(
+    mut resp: reqwest::Response,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin + Send {
+    let prefix = resp.extensions_mut().remove::<InspectedPrefix>();
+    futures_util::stream::iter(prefix.map(|p| Ok(p.0))).chain(resp.bytes_stream())
 }
 
 /// 单流样本可信所需的最小传输量与时长：越过 TCP 慢启动（高 RTT 链路首秒
@@ -4854,6 +4882,9 @@ async fn run_download_inner(
     let connection_cap = probed_decision.max_connections.unwrap_or(p.connection_cap);
     // 单请求探测的响应终点（跟随重定向后），供下方 HTML 安全网点出被带去的页面。
     let probe_final_url = held_response.as_ref().map(|resp| resp.url().clone());
+    let from_hls = held_response
+        .as_ref()
+        .is_some_and(|resp| resp.extensions().get::<InspectedPrefix>().is_some());
     let current = applied_spec.unwrap_or_else(|| std::sync::Arc::new(p.spec.clone()));
     let mut spec = DownloadSpec::from_shared(current)
         .with_connection_cap(connection_cap)
@@ -4942,13 +4973,13 @@ async fn run_download_inner(
     // 比对新链接大小与旧总大小。不一致 = 换成了另一个文件——旧前缀若沿用会与新文件
     // 尾部静默拼接（CDN 漂移容差恰好覆盖「新版本只大几百 KB」），故清空分段并删掉
     // 旧临时文件，从头下载新文件。大小一致（如 CDN 签名过期换新链接）照常续传。
-    let source_replaced = p.is_resume
+    let source_replaced = (p.is_resume || from_hls)
         && p.db
             .settle_source_change(&p.task_id, info.total_bytes)
             .await?;
-    if source_replaced {
+    if source_replaced && p.is_resume {
         log_info!(
-            "[download] task {} 换源后大小与原文件不一致（新={}），丢弃已下进度从头下载",
+            "[download] task {} 换源后无法复用原文件（新={}），丢弃已下进度从头下载",
             p.task_id,
             info.total_bytes
         );
@@ -6787,7 +6818,15 @@ async fn download_single_once(
             .map(|cl| existing_len + cl as i64)
             .unwrap_or(-1)
     } else {
-        resp.content_length().map(|cl| cl as i64).unwrap_or(-1)
+        // reqwest 的 size_hint 只算尚未读取的部分，回放的文件头也属于完整响应。
+        let prefix = resp
+            .extensions()
+            .get::<InspectedPrefix>()
+            .map_or(0, |p| p.0.len());
+        resp.content_length()
+            .and_then(|n| n.checked_add(u64::try_from(prefix).ok()?))
+            .and_then(|n| i64::try_from(n).ok())
+            .unwrap_or(-1)
     };
 
     let open_from_zero = async || -> Result<_, DownloadError> {
@@ -6853,7 +6892,7 @@ async fn download_single_once(
         None
     };
     // The stream yields Result<Bytes, io::Error> with or without decompression.
-    let raw_stream = resp.bytes_stream();
+    let raw_stream = response_stream(resp);
     let received = AtomicI64::new(0);
     let staged = !persist_checkpoint;
     let mut stream = if staged {

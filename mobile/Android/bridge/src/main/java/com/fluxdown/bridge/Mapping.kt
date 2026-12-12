@@ -461,11 +461,12 @@ internal fun CreateTaskRequest.toDto() = CreateTaskRequestDto(
     saveSiteAuth = saveSiteAuth,
     offeredSaveDir = offeredSaveDir,
     unattended = unattended,
+    hlsHint = hlsHint,
 )
 
 internal fun ImportBatch.toDto() = ImportBatchDto(
     common = common.toDto(),
-    items = items.map { ImportItemDto(url = it.url, fileName = it.fileName, checksum = it.checksum) },
+    items = items.map { ImportItemDto(url = it.url, fileName = it.fileName, checksum = it.checksum, hlsHint = it.hlsHint) },
 )
 
 /** 单条拒绝没有文案（`message` 只带违规字段名）：空串按「无说明」处理，由 reason / code 兜底。 */

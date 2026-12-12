@@ -693,6 +693,7 @@ impl BuiltRequests {
             url: std::mem::take(&mut request.url),
             file_name: std::mem::take(&mut request.file_name),
             checksum: std::mem::take(&mut request.checksum),
+            hls_hint: false,
         };
         Self {
             common: request,
@@ -733,6 +734,7 @@ pub(crate) fn build_requests(entries: &[UrlEntry], options: &DraftOptions) -> Bu
             } else {
                 entry.checksum.clone()
             },
+            hls_hint: false,
         })
         .collect();
     let common = CreateTaskRequest {

@@ -405,11 +405,13 @@ internal class NewDownloadState(
         return list.map { e ->
             val authOk = single && singleHttp
             // 追加进来的外部链接带自己的请求上下文；首条与手输链接用面板值
-            val own = external[e.url]?.takeIf { e.url != primaryUrl }
+            val capture = external[e.url]
+            val own = capture?.takeIf { e.url != primaryUrl }
             val userAgent = adv.userAgent.trim()
             CreateTaskRequest(
                 url = e.url,
                 fileName = renamed.ifEmpty { entryFileName(e) },
+                hlsHint = capture?.hlsHint == true,
                 saveDir = resolvedSaveDir,
                 segments = if (threadsApplicable) segments else 0,
                 queueId = queue,

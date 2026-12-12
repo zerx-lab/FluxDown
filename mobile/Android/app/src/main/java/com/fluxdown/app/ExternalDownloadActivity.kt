@@ -290,6 +290,7 @@ class ExternalDownloadActivity : ComponentActivity() {
             referer = intent.getStringExtra(EXTRA_REFERER),
             fileName = intent.getStringExtra(EXTRA_FILE_NAME),
             headersJson = intent.getStringExtra(EXTRA_HEADERS),
+            hlsHint = intent.getStringExtra(EXTRA_HLS_HINT),
         )
         else -> null
     }
@@ -310,8 +311,9 @@ class ExternalDownloadActivity : ComponentActivity() {
         const val EXTRA_COOKIE = "Cookie"
         const val EXTRA_REFERER = "Referer"
 
-        /** 浏览器扩展在 Android 上经 `intent:` URI 附带的建议文件名与完整请求头（JSON 对象），同 `fluxDown/utils/android-intent.ts`。 */
+        /** 浏览器扩展在 Android 上经 `intent:` URI 附带的建议文件名、HLS 媒体意图与完整请求头（JSON 对象），同 `fluxDown/utils/android-intent.ts`。 */
         const val EXTRA_FILE_NAME = "com.fluxdown.extra.FILE_NAME"
+        const val EXTRA_HLS_HINT = "com.fluxdown.extra.HLS_HINT"
         const val EXTRA_HEADERS = "com.fluxdown.extra.HEADERS"
     }
 }

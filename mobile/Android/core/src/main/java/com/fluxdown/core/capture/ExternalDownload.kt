@@ -26,6 +26,7 @@ data class ExternalDownload(
     val headers: Map<String, String> = emptyMap(),
     val saveDir: String? = null,
     val autoStart: Boolean? = null,
+    val hlsHint: Boolean = false,
 ) {
     /**
      * 命中分类（且该分类配置了目录）的保存目录，规则同 agent `capture.rs::with_category_dir`：
@@ -78,6 +79,7 @@ object ExternalIntake {
         referer: String? = null,
         fileName: String? = null,
         headersJson: String? = null,
+        hlsHint: String? = null,
     ): ExternalDownload? {
         val raw = data?.trim().orEmpty()
         if (raw.isEmpty()) return null
@@ -87,7 +89,11 @@ object ExternalIntake {
         if (ua.isNotEmpty() && headers.keys.none { it.equals("User-Agent", ignoreCase = true) } && headers.size < MAX_HEADERS) {
             headers["User-Agent"] = ua.take(MAX_HEADER_VALUE_LEN)
         }
-        return normalize(raw, fileName.orEmpty(), cookie.orEmpty(), referer.orEmpty(), headers)
+        val request = normalize(raw, fileName.orEmpty(), cookie.orEmpty(), referer.orEmpty(), headers) ?: return null
+        // 捕获证据只对完整的原始 HTTP(S) 地址有效，不能转给提取或截短后的链接。
+        return if (hlsHint == "1" && request.url == raw &&
+            (raw.startsWith("https://", true) || raw.startsWith("http://", true))
+        ) request.copy(hlsHint = true) else request
     }
 
     /** 从文本中提取首个可下载链接；无匹配返回 null。 */
@@ -199,6 +205,7 @@ data class SilentCapture(val request: CreateTaskRequest) {
                     cookies = download.cookies,
                     referrer = download.referrer,
                     headers = download.headers,
+                    hlsHint = download.hlsHint,
                 ),
             )
         }
