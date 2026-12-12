@@ -209,9 +209,8 @@ struct AgentAPI: Sendable {
         try await session.call(HostMethod.agentRemoteList)
     }
 
-    func remoteDispatch(_ params: RemoteDispatchParams) async throws(HostError) -> RemoteTaskDto {
-        let result: RemoteDispatchResult = try await session.call(HostMethod.agentRemoteDispatch, params: params)
-        return result.task
+    func remoteDispatch(_ params: RemoteDispatchParams) async throws(HostError) {
+        try await session.callVoid(HostMethod.agentRemoteDispatch, params: params)
     }
 
     func remoteCommand(_ params: RemoteCommandParams) async throws(HostError) {
@@ -278,8 +277,8 @@ struct AgentAPI: Sendable {
         try await session.call(HostMethod.agentLinkRefresh)
     }
 
-    func linkDispatch(_ params: LinkDispatchParams) async throws(HostError) -> LinkDispatchResult {
-        try await session.call(HostMethod.agentLinkDispatch, params: params)
+    func linkDispatch(_ params: LinkDispatchParams) async throws(HostError) {
+        try await session.callVoid(HostMethod.agentLinkDispatch, params: params)
     }
 }
 

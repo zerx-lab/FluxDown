@@ -532,7 +532,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     })
   }
 
-  /** 逐条下发到云账号设备 / 已配对设备；成功的从文本框移除，失败的保留并逐条显示原因。 */
+  /** Keep only proven refusals and unsent entries available to retry. */
   const submitRemote = async (remote: RemoteTarget) => {
     setNotice(null)
     setFailureOverflow(0)
@@ -543,17 +543,27 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     remoteAbort.current = controller
     setCancelling(false)
     setProgress({ total: entries.length, done: 0, failed: 0, retry: null })
-    const summary = await dispatchSequentially(entries, (entry) => {
+    const summary = await dispatchSequentially(entries, async (entry) => {
       const input = { url: entry.url, fileName: rename || entry.fileName }
-      return route.via === 'cloud'
-        ? rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
-        : rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir))
+      if (route.via === 'cloud') {
+        const reply = await rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
+        return reply?.task?.id
+      }
+      const reply = await rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir))
+      return reply?.taskId
     }, controller.signal, (done, failed) => {
       if (remoteAbort.current === controller) setProgress({ total: entries.length, done, failed, retry: null })
     })
     if (remoteAbort.current !== controller) return
     remoteAbort.current = null
     setProgress(null)
+    if (summary.uncertain > 0) {
+      toast.key('dispatchDeliveryUncertain', 'warning')
+      if (!summary.failed.length && !summary.unsent.length) {
+        closeNewDownload()
+        return
+      }
+    }
     if (summary.unsent.length > 0) {
       setNotice(t('importCancelled', { added: summary.ok.toLocaleString(), total: entries.length.toLocaleString() }))
     }
@@ -564,7 +574,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       return
     }
     const failed = summary.failed.map(({ item, reason }) => ({ entry: item, key: accountErrorKey(reason) }))
-    if (summary.unsent.length === 0 && summary.ok > 0) {
+    if (summary.uncertain === 0 && summary.unsent.length === 0 && summary.ok > 0) {
       toast.key('downloadToPartial', 'warning', { ok: summary.ok, failed: failed.length, device: remote.name })
     }
     retryEntries([...failed.map((item) => item.entry), ...summary.unsent])

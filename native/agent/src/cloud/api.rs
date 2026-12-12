@@ -4,6 +4,7 @@ use reqwest::Method;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::client::CloudRequestFailure;
 use super::{CloudClient, CloudError};
 
 /// 分享嗅探规则的请求总超时：略小于扩展侧等待的 60 s。
@@ -106,8 +107,16 @@ impl CloudApi {
             .await
     }
 
-    pub async fn dispatch_remote<P: Serialize>(&self, body: &P) -> Result<Value, CloudError> {
-        self.authed(Method::POST, "/api/v1/tasks/dispatch", Some(body))
+    pub(crate) async fn dispatch_remote(&self, body: Value) -> Result<Value, CloudRequestFailure> {
+        self.client
+            .authenticated_with_delivery(
+                Method::POST,
+                super::client::DISPATCH_PATH,
+                Some(super::client::RequestBody::Json(body)),
+                self.request_epoch(),
+                None,
+                None,
+            )
             .await
     }
 
@@ -868,6 +877,7 @@ impl CloudApi {
             .await
     }
 
+    /// 建任务不在 401 后重发；上传种子可用单独的总超时。取消时用 `may_have_sent` 判断是否可能已送达。
     pub(crate) async fn offline_create<P: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         path: &str,
@@ -875,9 +885,16 @@ impl CloudApi {
         epoch: super::client::RequestEpoch,
         timeout: Option<std::time::Duration>,
         may_have_sent: &mut bool,
-    ) -> Result<R, CloudError> {
+    ) -> Result<R, CloudRequestFailure> {
         self.client
-            .authenticated_create_epoch(path, body, epoch, timeout, may_have_sent)
+            .authenticated_json_with_delivery(
+                Method::POST,
+                path,
+                Some(body),
+                epoch,
+                timeout,
+                Some(may_have_sent),
+            )
             .await
     }
 }

@@ -44,8 +44,10 @@ enum Delivery {
 enum CreateReply {
     Accepted,
     Refused,
+    QuotaExceeded,
     UnknownRefusal(StatusCode),
     Unreadable,
+    MissingTaskId,
     GatewayError,
     Redirect,
 }
@@ -120,8 +122,16 @@ async fn list(State(mock): State<Arc<Mock>>) -> Json<Value> {
 async fn create_task(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Response {
     mock.calls.fetch_add(1, Ordering::SeqCst);
     mock.created.lock().unwrap().push(body);
-    match *mock.create_reply.lock().unwrap() {
-        CreateReply::Accepted => {}
+    let reply = *mock.create_reply.lock().unwrap();
+    match reply {
+        CreateReply::Accepted | CreateReply::MissingTaskId => {}
+        CreateReply::QuotaExceeded => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "code": "offline_quota_exceeded" })),
+            )
+                .into_response();
+        }
         CreateReply::Refused => {
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -149,6 +159,9 @@ async fn create_task(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> 
     }
     let mut task = task_json(false, false);
     task["created"] = json!(true);
+    if matches!(reply, CreateReply::MissingTaskId) {
+        task["id"] = json!(" ");
+    }
     Json(task).into_response()
 }
 
@@ -886,19 +899,44 @@ async fn captures_are_kept_when_signed_out_and_failed_when_unusable() {
 async fn cloud_create_distinguishes_explicit_refusal_from_a_missing_receipt() {
     let fixture = Fixture::start(true).await;
     let url = "https://example.com/captured";
-    for (index, (reply, outcome)) in [
-        (CreateReply::Refused, CaptureOutcome::Failed),
+    let uncertain = ErrorReason::DispatchDeliveryUncertain;
+    for (index, (reply, outcome, reason)) in [
+        (
+            CreateReply::Refused,
+            CaptureOutcome::Failed,
+            ErrorReason::OfflineSourceInvalid,
+        ),
+        (
+            CreateReply::QuotaExceeded,
+            CaptureOutcome::Failed,
+            ErrorReason::OfflineQuotaExceeded,
+        ),
         (
             CreateReply::UnknownRefusal(StatusCode::UNPROCESSABLE_ENTITY),
             CaptureOutcome::Uncertain,
+            uncertain,
         ),
         (
             CreateReply::UnknownRefusal(StatusCode::UNAUTHORIZED),
             CaptureOutcome::Uncertain,
+            uncertain,
         ),
-        (CreateReply::Unreadable, CaptureOutcome::Uncertain),
-        (CreateReply::GatewayError, CaptureOutcome::Uncertain),
-        (CreateReply::Redirect, CaptureOutcome::Uncertain),
+        (
+            CreateReply::Unreadable,
+            CaptureOutcome::Uncertain,
+            uncertain,
+        ),
+        (
+            CreateReply::MissingTaskId,
+            CaptureOutcome::Uncertain,
+            uncertain,
+        ),
+        (
+            CreateReply::GatewayError,
+            CaptureOutcome::Uncertain,
+            uncertain,
+        ),
+        (CreateReply::Redirect, CaptureOutcome::Uncertain, uncertain),
     ]
     .into_iter()
     .enumerate()
@@ -914,9 +952,8 @@ async fn cloud_create_distinguishes_explicit_refusal_from_a_missing_receipt() {
             .create(params.clone(), &captures)
             .await
             .unwrap_err();
-        if outcome == CaptureOutcome::Uncertain {
-            assert!(!error.retryable);
-        }
+        assert_eq!(error.reason, Some(reason));
+        assert!(!error.retryable);
         assert_eq!(captures.settled(), [(id, outcome)]);
         let retry = fixture.service.create(params, &captures).await.unwrap_err();
         assert_eq!(retry.code, ApplicationErrorCode::NotFound);

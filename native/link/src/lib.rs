@@ -32,8 +32,8 @@ pub use error::{LinkError, LinkResult};
 pub use identity::LinkIdentity;
 pub use manager::{
     BeginPairingResult, LINK_INFO_PATH, LINK_TASKS_PATH, LINK_UNPAIR_PATH, LinkEngineEvent,
-    LinkManager, LinkOptions, LinkRequest, PairConfirmOutcome, PeerInfoAnswer, WireHello,
-    WireHelloResponse, WireReveal, WireRevealResponse,
+    LinkManager, LinkOptions, LinkRequest, LinkTaskRefusal, PairConfirmOutcome, PeerInfoAnswer,
+    WireHello, WireHelloResponse, WireReveal, WireRevealResponse,
 };
 pub use pairing::{
     HelloRequest, HelloResponse, PAIRING_PROTOCOL_VERSION, PairingInitiator, PairingResponder,

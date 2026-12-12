@@ -344,13 +344,18 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
             val outcome = Dispatcher.outcome(context, summary, target)
             when {
                 outcome.failure == null -> {
-                    haptics.confirm()
-                    outcome.toast?.let { overlays.toast(it, FluxToastKind.Success, FluxIcons.Send) }
+                    if (outcome.warning) {
+                        haptics.reject()
+                        outcome.toast?.let { overlays.toast(it, FluxToastKind.Warn) }
+                    } else {
+                        haptics.confirm()
+                        outcome.toast?.let { overlays.toast(it, FluxToastKind.Success, FluxIcons.Send) }
+                    }
                     dismiss()
                 }
                 else -> {
                     haptics.reject()
-                    if (outcome.partial) outcome.toast?.let { overlays.toast(it, FluxToastKind.Warn) }
+                    outcome.toast?.let { overlays.toast(it, FluxToastKind.Warn) }
                     form.retain(summary.failedEntries)
                     form.dispatchFailure = outcome.failure
                 }

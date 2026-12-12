@@ -3689,12 +3689,8 @@ fn create_task_outcome(outcome: BatchItemOutcome) -> CreateTaskOutcome {
             CreateTaskOutcome {
                 task_id: None,
                 error: Some(RpcErrorData {
-                    code: ApplicationErrorCode::InvalidArgument,
-                    retryable: false,
                     field: Some(field.to_owned()),
-                    revision: None,
-                    plugin_detail: None,
-                    reason: None,
+                    ..RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
                 }),
             }
         }

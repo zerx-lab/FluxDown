@@ -3544,6 +3544,7 @@
   "syncAutoInstallNotice": "已从 {device} 同步安装 {count} 个插件",
   "downloadToDispatched": "已向 {device} 发送 {count} 个任务",
   "downloadToDispatchedOffline": "已向 {device} 发送 {count} 个任务；该设备当前离线，上线后开始执行",
+  "dispatchDeliveryUncertain": "无法确认投递结果。再次发送前请先检查任务列表。",
   "downloadToPartial": "已向 {device} 发送 {ok} 个，{failed} 个失败",
   "downloadToOfflineHint": "该设备当前离线，上线后才会开始下载。",
   "downloadToRemoteOptionsIgnored": "仅发送链接、文件名和保存目录；其余高级选项只对本服务器生效。",

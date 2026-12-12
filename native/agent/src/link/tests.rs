@@ -15,25 +15,26 @@ use fluxdown_api::server::ApiServerConfig;
 use fluxdown_api::service::{ApiError, ApiHost};
 use fluxdown_link::{LinkError, PeerAddress};
 use fluxdown_protocol::{
-    AgentSnapshot, CreateTaskRequest, DaemonConfigSnapshot, DaemonSnapshot, DownloadRequest,
-    ErrorReason, LinkAuth, LinkPairConfirmOutcome, LinkPairConfirmRequest, LinkPairHelloRequest,
-    LinkPairHelloResponse, LinkPairRevealRequest, LinkPairRevealResponse, LinkPingInfo, PathStyle,
-    QueueDto, TaskDto,
+    AgentSnapshot, ApplicationErrorCode, CreateTaskRequest, DaemonConfigSnapshot, DaemonSnapshot,
+    DownloadRequest, ErrorReason, LinkAuth, LinkPairConfirmOutcome, LinkPairConfirmRequest,
+    LinkPairHelloRequest, LinkPairHelloResponse, LinkPairRevealRequest, LinkPairRevealResponse,
+    LinkPingInfo, PathStyle, QueueDto, TaskDto,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 use super::{
-    ErrorContext, LinkNetworkOptions, LinkOpError, LinkService, LinkServiceParts, LinkTaskCreator,
-    lan_base_urls, resolve_receive_dir, rpc_error,
+    DaemonTaskCreator, ErrorContext, LinkNetworkOptions, LinkOpError, LinkService,
+    LinkServiceParts, LinkTaskCreateError, LinkTaskCreator, lan_base_urls, resolve_receive_dir,
+    rpc_error,
 };
 use crate::event_hub::AgentEventHub;
 use crate::state::{AgentState, CloudCredentials, StateStore};
 
 // ── 测试夹具 ───────────────────────────────────────────────────────────────
 
-/// 记录每次建任务尝试；`reject_with_dir` 时带目录的尝试一律失败（模拟目录不可写）。
+/// 记录建任务尝试；可在记录请求后模拟无法确认结果。
 #[derive(Default)]
 struct RecordingTasks {
     attempts: StdMutex<Vec<CreateTaskRequest>>,
@@ -47,7 +48,7 @@ impl LinkTaskCreator for RecordingTasks {
         &self,
         request: CreateTaskRequest,
         category_route: Option<fluxdown_protocol::CategoryRouteDto>,
-    ) -> Result<String, ApiError> {
+    ) -> Result<String, LinkTaskCreateError> {
         let mut attempts = self.attempts.lock().unwrap();
         let reject = self
             .reject_with_dir
@@ -56,7 +57,7 @@ impl LinkTaskCreator for RecordingTasks {
         attempts.push(request);
         self.routes.lock().unwrap().push(category_route);
         if reject {
-            return Err(ApiError::Internal("directory not writable".to_owned()));
+            return Err(LinkTaskCreateError::Unconfirmed(ApiError::Unavailable));
         }
         Ok(format!("task-{}", attempts.len()))
     }
@@ -137,17 +138,17 @@ impl ApiHost for LinkOnlyHost {
 }
 
 /// 一个完整的互联节点：独立状态目录 + 独立身份 + 回环 HTTP 服务。
-struct Node {
+struct Node<T = RecordingTasks> {
     service: Arc<LinkService>,
     events: AgentEventHub,
     state: Arc<Mutex<AgentState>>,
     store: Arc<StateStore>,
-    tasks: Arc<RecordingTasks>,
+    tasks: Arc<T>,
     addr: SocketAddr,
     dir: PathBuf,
 }
 
-impl Drop for Node {
+impl<T> Drop for Node<T> {
     fn drop(&mut self) {
         if let Err(error) = std::fs::remove_dir_all(&self.dir) {
             tracing::warn!(path = %self.dir.display(), %error, "link test node cleanup failed");
@@ -201,6 +202,27 @@ impl Node {
     /// `wildcard`：网关监听通配地址；`advertise`：自报地址覆盖条目。两者独立，才能构造「只监听
     /// 回环、但配置了覆盖地址（反代 / 端口映射）」的节点。
     async fn start_custom(label: &str, wildcard: bool, advertise: Vec<String>) -> Node {
+        Self::start_with_tasks(
+            label,
+            wildcard,
+            advertise,
+            Arc::new(RecordingTasks::default()),
+        )
+        .await
+    }
+
+    fn attempts(&self) -> Vec<CreateTaskRequest> {
+        self.tasks.attempts.lock().unwrap().clone()
+    }
+}
+
+impl<T: LinkTaskCreator + 'static> Node<T> {
+    async fn start_with_tasks(
+        label: &str,
+        wildcard: bool,
+        advertise: Vec<String>,
+        tasks: Arc<T>,
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "fluxdown-link-test-{label}-{}",
             uuid::Uuid::new_v4().simple()
@@ -225,7 +247,6 @@ impl Node {
             },
             ..DaemonSnapshot::default()
         });
-        let tasks = Arc::new(RecordingTasks::default());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let bound = if wildcard {
@@ -260,7 +281,7 @@ impl Node {
             .await
             .expect("serve link test node");
         });
-        Node {
+        Self {
             service,
             events,
             state,
@@ -278,10 +299,6 @@ impl Node {
     fn fingerprint(&self) -> String {
         self.service.api_ping_info().unwrap().fingerprint
     }
-
-    fn attempts(&self) -> Vec<CreateTaskRequest> {
-        self.tasks.attempts.lock().unwrap().clone()
-    }
 }
 
 async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
@@ -295,7 +312,7 @@ async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
 }
 
 /// 完整配对：`initiator` 用 `responder` 展示的码配对，响应端批准。
-async fn pair(responder: &Node, initiator: &Node) {
+async fn pair(responder: &Node<impl LinkTaskCreator + 'static>, initiator: &Node) {
     let code = responder.service.pairing_code().await.unwrap();
     let begin = initiator
         .service
@@ -650,7 +667,7 @@ async fn pairs_over_real_http_exchanges_info_and_dispatches() {
 }
 
 #[tokio::test]
-async fn receiver_falls_back_to_default_dir_and_retries_without_dir() {
+async fn receiver_uses_default_for_foreign_paths_but_never_replays_after_uncertain_creation() {
     let responder = Node::start("nas").await;
     let initiator = Node::start("laptop").await;
     pair(&responder, &initiator).await;
@@ -677,31 +694,78 @@ async fn receiver_falls_back_to_default_dir_and_retries_without_dir() {
         );
     }
 
-    // 带目录建任务失败 → 去掉目录重试一次，任务仍然建成。
+    // daemon 可能已完成第一次请求；不能换目录再发。
     responder
         .tasks
         .reject_with_dir
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let dir = local_abs_dir("readonly");
-    let task_id = initiator
+    let error = initiator
         .service
         .dispatch(&target, "https://example.com/b.bin", None, Some(&dir))
         .await
-        .unwrap();
-    assert_eq!(task_id, "task-3");
+        .unwrap_err();
+    assert_eq!(
+        rpc_error(&error, ErrorContext::Peer).reason,
+        Some(ErrorReason::DispatchDeliveryUncertain),
+    );
     let attempts = responder.attempts();
-    assert_eq!(attempts.len(), 3);
+    assert_eq!(attempts.len(), 2, "exactly one call for each request");
     assert_eq!(attempts[1].save_dir, dir);
-    assert_eq!(attempts[2].save_dir, "");
-    let routes = responder.tasks.routes.lock().unwrap();
-    assert!(
-        routes[1].is_none(),
-        "explicit usable directory disables routing"
-    );
-    assert!(
-        routes[2].is_some(),
-        "unavailable directory fallback enables routing"
-    );
+}
+
+#[tokio::test]
+async fn authenticated_link_validation_refusal_proves_no_task_was_created() {
+    let responder = Node::start("nas").await;
+    let initiator = Node::start("laptop").await;
+    pair(&responder, &initiator).await;
+    let target = responder.fingerprint();
+    // Bypass the sender's own checks so the authenticated receiving validator is exercised.
+    let error = initiator
+        .service
+        .manager()
+        .unwrap()
+        .dispatch(
+            &target,
+            "https://example.com/a.bin",
+            None,
+            Some("../invalid"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, LinkError::BadPayload(message) if message == "invalid fileName"));
+    assert!(responder.attempts().is_empty());
+}
+
+#[tokio::test]
+async fn paired_receiver_seals_a_disconnected_daemon_refusal() {
+    let daemon = Arc::new(crate::daemon_client::DaemonClient::disconnected());
+    let responder = Node::start_with_tasks(
+        "nas",
+        false,
+        Vec::new(),
+        Arc::new(DaemonTaskCreator::new(daemon)),
+    )
+    .await;
+    let initiator = Node::start("laptop").await;
+    pair(&responder, &initiator).await;
+    let error = initiator
+        .service
+        .dispatch(
+            &responder.fingerprint(),
+            "https://example.com/a.bin",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        &error,
+        LinkOpError::Link(LinkError::DispatchNotDelivered)
+    ));
+    let data = rpc_error(&error, ErrorContext::Peer);
+    assert_eq!(data.code, ApplicationErrorCode::Unavailable);
+    assert!(!data.is_dispatch_delivery_uncertain());
 }
 
 #[tokio::test]

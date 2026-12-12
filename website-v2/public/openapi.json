@@ -1509,11 +1509,11 @@
           "link"
         ],
         "summary": "接收设备下载任务",
-        "description": "数据面（v2）：已配对设备下发下载任务（一次性投递）。**无 management token**，鉴权靠 `X-FluxLink-Device`/`X-FluxLink-Ts`/`X-FluxLink-Nonce`/`X-FluxLink-Tag`/`X-FluxLink-Enc: v2` 头：Tag 是每对设备独立密钥对 `fluxlink-v2\\n{METHOD}\\n{path}\\n{ts}\\n{nonce}\\n{sender_fp}\\n{receiver_fp}\\n{hex(sha256(密文 body))}` 的 HMAC-SHA256（绑定收发双方指纹）。\n\n请求体是对明文 JSON 任务描述做 ChaCha20-Poly1305 加密后的**二进制密文**（`Content-Type: application/octet-stream`，AAD 绑定方向、方法、路径、收发双方指纹与 nonce），非普通 JSON。创建成功或建任务前的验证拒绝也会以密文返回（响应头 `X-FluxLink-Enc: v2`，AAD 绑定方向与请求 nonce）。无法认证响应时，不应重发可能已创建的任务。`Enc` 缺失或不是 `v2`（含旧的 `v1`）一律 401。",
+        "description": "数据面（v2）：已配对设备下发下载任务（一次性投递）。**无 management token**，鉴权靠 `X-FluxLink-Device`/`X-FluxLink-Ts`/`X-FluxLink-Nonce`/`X-FluxLink-Tag`/`X-FluxLink-Enc: v2` 头：Tag 是每对设备独立密钥对 `fluxlink-v2\\n{METHOD}\\n{path}\\n{ts}\\n{nonce}\\n{sender_fp}\\n{receiver_fp}\\n{hex(sha256(密文 body))}` 的 HMAC-SHA256（绑定收发双方指纹）。\n\n请求体是对明文 JSON 任务描述做 ChaCha20-Poly1305 加密后的**二进制密文**（`Content-Type: application/octet-stream`，AAD 绑定方向、方法、路径、收发双方指纹与 nonce），非普通 JSON。已创建和明确未创建的回执同样以密文返回（响应头 `X-FluxLink-Enc: v2`，AAD 绑定方向与请求 nonce）。回执缺失、矛盾或无法验证时不要重发。`Enc` 缺失或不是 `v2`（含旧的 `v1`）一律 401。",
         "operationId": "api_link_create_task",
         "responses": {
           "200": {
-            "description": "封装的二进制回执：`{\"taskId\":…}` 表示已创建，`{\"validationError\":…}` 表示创建前拒绝"
+            "description": "封装的二进制回执：`{\"taskId\":…}` 表示已创建，`{\"validationError\":…}` 表示明确未创建"
           },
           "400": {
             "description": "载荷非法（含解密失败）",
