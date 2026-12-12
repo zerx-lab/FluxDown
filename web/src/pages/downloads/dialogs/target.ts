@@ -1,7 +1,7 @@
 // 新建下载「下载到」目标：本服务器 / 云账号其他设备 / 已配对局域网设备的纯规则（校验、下发参数、汇总）。
 
 import { isAbsolutePath } from '../../../lib/rpc'
-import { RpcError, TRANSPORT_ERROR_CODE } from '../../../lib/rpc/error'
+import { RpcError, TransportError } from '../../../lib/rpc/error'
 import {
   APPLICATION_ERROR_CODE,
   INVALID_PARAMS_CODE,
@@ -109,7 +109,7 @@ export function linkDispatchParams(fingerprint: string, input: DispatchInput, sa
 function isDispatchDeliveryUncertain(error: unknown): boolean {
   if (!(error instanceof RpcError)) return true
   if (error.replyLost) return true
-  if (error.code === TRANSPORT_ERROR_CODE) return false
+  if (error instanceof TransportError) return false
   if (error.code !== APPLICATION_ERROR_CODE) {
     return error.data !== undefined || ![PARSE_ERROR_CODE, INVALID_REQUEST_CODE, METHOD_NOT_FOUND_CODE, INVALID_PARAMS_CODE].includes(error.code)
   }
@@ -126,7 +126,9 @@ function isDispatchDeliveryUncertain(error: unknown): boolean {
       return false
     case 'invalidArgument':
     case 'notFound':
-      return error.reason === undefined || error.reason === 'unknown'
+      // Only recognized legacy dispatch refusals prove non-delivery.
+      return error.reason !== 'saveDirUnavailable' && error.reason !== 'peerNotPaired' &&
+        error.reason !== 'peerOutdated' && error.reason !== 'remoteTaskGone' && error.reason !== 'taskDeviceMismatch'
     default:
       return true
   }

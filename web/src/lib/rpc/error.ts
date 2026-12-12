@@ -59,7 +59,7 @@ export class RpcError extends Error {
 }
 
 export function transportError(message: string, appCode: 'unavailable' | 'timeout', method?: string, replyLost = false): RpcError {
-  return new RpcError({
+  return new TransportError({
     code: TRANSPORT_ERROR_CODE,
     message,
     data: { code: appCode, retryable: true },
@@ -67,6 +67,9 @@ export function transportError(message: string, appCode: 'unavailable' | 'timeou
     replyLost,
   })
 }
+
+/** Only local failures have this type; a peer can send the same numeric code. */
+export class TransportError extends RpcError {}
 
 /** 任意抛出值 → 可展示文本（`{e:#}` 风格：优先 Error.message）。 */
 export function errorMessage(error: unknown): string {

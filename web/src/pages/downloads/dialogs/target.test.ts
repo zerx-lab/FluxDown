@@ -214,6 +214,9 @@ describe('目标列表', () => {
       ['uncertain', unavailable('dispatchDeliveryUncertain')],
       ['offline', unavailable('targetDeviceOffline')],
       ['broken-error', new RpcError({ code: -32000, message: 'malformed failure' })],
+      ['remote-code-collision', new RpcError({ code: -32001, message: 'remote failure' })],
+      ['future-reason', new RpcError({ code: -32000, message: 'unknown', data: JSON.parse('{"code":"invalidArgument","reason":"futureReason","retryable":false}') })],
+      ['known-refusal', new RpcError({ code: -32000, message: 'directory', data: { code: 'invalidArgument', retryable: false, reason: 'saveDirUnavailable' } })],
       ['invalid-params', new RpcError({ code: -32602, message: 'invalid params' })],
     ] as const
     const sent: string[] = []
@@ -224,7 +227,7 @@ describe('目标列表', () => {
     }, new AbortController().signal, () => {})
     expect(sent).toEqual(responses.map(([item]) => item))
     expect(result.ok).toBe(1)
-    expect(result.uncertain).toBe(10)
-    expect(result.failed.map(({ item: [item] }) => item)).toEqual(['not-connected', 'not-delivered', 'confirmed-rate-limit', 'offline', 'invalid-params'])
+    expect(result.uncertain).toBe(12)
+    expect(result.failed.map(({ item: [item] }) => item)).toEqual(['not-connected', 'not-delivered', 'confirmed-rate-limit', 'offline', 'known-refusal', 'invalid-params'])
   })
 })
