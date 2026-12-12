@@ -129,6 +129,9 @@ pub enum DownloadsCommand {
     TaskEditInfo {
         task_id: String,
     },
+    TaskRecoverySource {
+        task_id: String,
+    },
     /// Save changed properties in one optimistic transaction.
     EditTask(Box<fluxdown_protocol::EditTaskParams>),
     Create(Box<fluxdown_protocol::DaemonCreateTaskParams>),
@@ -392,12 +395,21 @@ impl DownloadsCommand {
     }
 }
 
+/// Only `origin` is safe for display; `url` is for explicit open/copy actions.
+pub struct BrowserRecoverySource {
+    pub task_url: String,
+    pub url: String,
+    pub origin: String,
+    pub first_request: bool,
+}
+
 pub enum DownloadsResult {
     Unit,
     /// 实际移除的未完成任务数，不含跳过项。
     CleanedUnfinished(usize),
     Value(serde_json::Value),
     TaskEditInfo(Box<fluxdown_protocol::TaskEditSnapshot>),
+    TaskRecoverySource(Option<BrowserRecoverySource>),
     TaskActivity(TaskActivityPage),
     /// 无记录（从未下载或已重新下载重置）时为 `None`。
     TaskSpeedHistory(Option<fluxdown_protocol::TaskSpeedHistoryDto>),

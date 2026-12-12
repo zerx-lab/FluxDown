@@ -11,6 +11,16 @@ use std::collections::HashMap;
 
 pub(crate) mod storage;
 
+/// Browser provenance is display-only; it never becomes a request header or credentials.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BrowserSource {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_url: Option<String>,
+}
+
 /// Per-task overrides. No passwords, cookies or header values belong here.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -23,6 +33,8 @@ pub struct TaskProperties {
     pub scheduled_at: i64,
     /// Reference to this task's own protected request material (never projected).
     pub(crate) credential_ref: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_source: Option<BrowserSource>,
 }
 
 /// A validated partial update; omitted fields retain their existing values.
