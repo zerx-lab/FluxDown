@@ -8,6 +8,7 @@ import { sendDownloadRequest, warmupNativeHost, isUnreachableFailure } from "@/u
 import type { DispatchTarget } from "@/utils/download-dispatch";
 import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 import { extractCleanFilename } from "@/utils/filename";
+import { HLS_MIME, hasHlsExtension, isHlsMime } from "@/utils/hls-playlist";
 import { t } from "@/utils/i18n";
 import { allowBypass, claimAppDownNotice, isAppKnownDown, markAppDown, markAppUp, probeAppReachable } from "./breaker";
 import { notify } from "./notify";
@@ -88,6 +89,20 @@ export async function resolveSaveDir(input: SendInput): Promise<string | undefin
     if (saveDir) return saveDir;
   }
   return undefined;
+}
+
+type DownloadSource = Pick<SendInput, "url" | "audioUrl" | "mimeType" | "fileSize">;
+
+/** 清单的字节数只描述文本。资源行、浏览器接管和媒体候选使用相同的交接字段。 */
+export function downloadHints({ url, audioUrl, mimeType, fileSize }: DownloadSource) {
+  return !audioUrl && (isHlsMime(mimeType) || hasHlsExtension(url))
+    ? { mimeType: HLS_MIME, fileSize: -1 }
+    : { mimeType, fileSize };
+}
+
+/** fluxdown:// 只有地址和文件名。无后缀清单改走本机消息，避免丢失类型或切换到远端。 */
+export function needsHlsHint(item: DownloadSource): boolean {
+  return !item.audioUrl && isHlsMime(item.mimeType) && !hasHlsExtension(item.url);
 }
 
 /**
@@ -254,7 +269,8 @@ export function sendToFluxDown(input: SendInput): Promise<SendOutcome> {
 }
 
 async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
-  const { url, referrer, filename, fileSize, mimeType, originalUrl, storedCookies, storedHeaders, audioUrl, channel, capturedRequest } = input;
+  const { url, referrer, filename, originalUrl, storedCookies, storedHeaders, audioUrl, channel, capturedRequest } = input;
+  let target = channel;
   const automatic = input.origin !== undefined && !channel;
   const browserCapture = input.origin === "intercept";
   let protocolLaunchFailed = false;
@@ -265,8 +281,10 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     const protocolSettings = await getCachedSettings();
     // fluxdown:// 只承载单 URL；音视频分轨对必须继续走 NMH/远程，
     // 否则音频轨会被静默丢弃，最终得到无声视频。
-    if (protocolSettings.enableFluxdownProtocol && !audioUrl && !channel &&
-        canUseProtocol(capturedRequest) && !(await isAndroidPlatform())) {
+    const protocolMode = protocolSettings.enableFluxdownProtocol && !audioUrl && !channel && !(await isAndroidPlatform());
+    if (protocolMode && needsHlsHint(input)) {
+      target = "local";
+    } else if (protocolMode && canUseProtocol(capturedRequest)) {
       const ok = await openProtocolUrl(url, filename);
       if (ok) {
         await incrementStat("sent");
@@ -330,15 +348,14 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     referrer: browserCapture ? capturedRequest?.sentHeaders?.referrer ?? "" : referrer || "",
     cookies: cookieString,
     headers: Object.keys(appHeaders).length ? appHeaders : undefined,
-    fileSize,
-    mimeType,
+    ...downloadHints(input),
     audioUrl: audioUrl || undefined,
     saveDir: await resolveSaveDir(input),
   };
 
   const response: ApiResponse = protocolLaunchFailed
     ? { success: false, channel: "local" }
-    : await sendDownloadRequest(request, channel, automatic);
+    : await sendDownloadRequest(request, target, automatic);
   const outcome: SendOutcome = {
     success: response.success,
     channel: response.channel,

@@ -10,6 +10,7 @@ mock.module("./rules-store", () => ({ getEngine: () => engine }));
 // 必须先 mock 再加载被测模块（与 settings.test.ts 同一约定），故此处动态导入。
 const {
   getElements,
+  addHlsPlaylist,
   getResources,
   getRetiredElements,
   ingestResources,
@@ -135,6 +136,53 @@ describe("按元素证据补报资源", () => {
     const missing = unseenEvidence(tab, elements);
     expect(missing.map((m) => [m.url, m.mimeType, m.detectedBy])).toEqual([["https://cdn/x/a.mp4", "audio/mp4", "fetch-intercept"]]);
     expect(unseenEvidence(tab, elements)).toEqual([]);
+  });
+});
+
+describe("无后缀 HLS 资源合并", () => {
+  const page = "https://site.example/watch";
+  const url = "https://cdn.example/encfile?sign=a%2Fb";
+  const generic = {
+    url, type: "video", mimeType: "application/octet-stream", detectedBy: "webRequest", size: 20487,
+  } as const;
+
+  test("通用响应与清单正文先后抵达都能识别，保留原请求的认证信息", () => {
+    for (const bodyFirst of [true, false]) {
+      const tab = nextTab++;
+      const reportBody = () => addHlsPlaylist(tab, url, { children: [], segmentDirs: ["https://cdn.example/"] }, page);
+      if (bodyFirst) reportBody();
+      ingestResources(tab, page, [generic], { cookies: "session=test" });
+      if (!bodyFirst) reportBody();
+      expect(getResources(tab)).toMatchObject([{
+        url, type: "stream", mimeType: "application/vnd.apple.mpegurl", confidence: "high", cookies: "session=test",
+      }]);
+    }
+  });
+
+  test("小型通用响应被过滤后，正文确认的清单可以重新入库，跨站不沿用", () => {
+    const tab = nextTab++;
+    syncTabPageUrl(tab, page, "document");
+    const raw = { ...generic, type: "other" } as const;
+    expect(ingestResources(tab, page, [raw])).toBe(0);
+    addHlsPlaylist(tab, url, { children: [], segmentDirs: ["https://cdn.example/"] }, page);
+    expect(ingestResources(tab, page, [raw])).toBe(1);
+    expect(getResources(tab)[0].type).toBe("stream");
+    const next = "https://other.example/watch";
+    syncTabPageUrl(tab, next, "document");
+    ingestResources(tab, next, [{ ...generic, mimeType: "video/mp4" }]);
+    expect(getResources(tab)[0].mimeType).toBe("video/mp4");
+  });
+
+  test("后到的清单类型可以纠正早期视频猜测，重复上报不能降级", () => {
+    const tab = nextTab++;
+    ingestResources(tab, page, [
+      { ...generic, type: "video", mimeType: "video/mp4" },
+      { ...generic, mimeType: "Audio/X-MpegURL; charset=UTF-8", detectedBy: "xhr-intercept" },
+      generic,
+    ]);
+    expect(getResources(tab)).toMatchObject([{
+      url, type: "stream", mimeType: "application/vnd.apple.mpegurl", confidence: "high",
+    }]);
   });
 });
 

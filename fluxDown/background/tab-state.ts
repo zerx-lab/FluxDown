@@ -11,7 +11,7 @@ import { normalizeDashManifest } from "@/utils/dash-manifest";
 import { isPageChange, pageUrlKey, type PageUrlChangeKind } from "@/utils/page-nav";
 import type { DashManifest } from "@/utils/dash-manifest";
 import { isManifestUrl, isMediaFragment, type DashManifestEntry } from "@/utils/media-candidates";
-import type { HlsPlaylistEntry, HlsPlaylistInfo } from "@/utils/hls-playlist";
+import { HLS_MIME, isHlsMime, type HlsPlaylistEntry, type HlsPlaylistInfo } from "@/utils/hls-playlist";
 import { extractFilenameFromUrl } from "@/utils/resource-types";
 import type {
   ConfidenceLevel,
@@ -168,6 +168,10 @@ function clearTab(tabId: number, keepFrames: boolean, carryManifests: boolean): 
     : [];
   state.resources.clear();
   for (const resource of carriedResources) state.resources.set(resource.id, { ...resource, carried: true });
+  // 正文证据随清单一起跨页，不能把下一页复用同一地址的普通文件误判为 HLS。
+  for (const key of state.hlsPlaylists.keys()) {
+    if (!state.resources.has(key)) state.hlsPlaylists.delete(key);
+  }
   // 已经跨过一次换页的清单不再保留；其余标记为换页前清单。
   for (const key of state.carriedManifests) state.manifests.delete(key);
   if (!carryManifests) state.manifests.clear();
@@ -443,6 +447,15 @@ function mergeRuleIds(existing: DetectedResource, ruleIds: string[] | undefined)
   return true;
 }
 
+/** 已确认的播放列表优先于较早的通用响应类型。保留原请求的大小和认证信息供诊断与重放。 */
+function markHls(resource: DetectedResource): boolean {
+  if (resource.type === "stream" && resource.mimeType === HLS_MIME) return false;
+  resource.type = "stream";
+  resource.mimeType = HLS_MIME;
+  resource.confidence = computeConfidence("stream", resource.size, resource.detectedBy, resource.isAttachment);
+  return true;
+}
+
 /** 合并重复命中的资源；返回是否有字段真的变化（同一分片 / Range 的重复请求通常没有）。 */
 function mergeResource(
   existing: DetectedResource,
@@ -547,8 +560,10 @@ export function ingestResources(
 
     const id = engine.dedupeKey(url, effectivePageUrl);
     const existing = state.resources.get(id);
+    const hls = state.hlsPlaylists.has(id) || isHlsMime(payload.mimeType);
     if (existing) {
       if (mergeResource(existing, payload, ctx)) changed = true;
+      if (hls && markHls(existing)) changed = true;
       continue;
     }
 
@@ -587,6 +602,7 @@ export function ingestResources(
       lang: payload.lang,
       label: payload.label,
     };
+    if (hls) markHls(resource);
     if (!isWorthShowing(resource)) continue;
     if (isSegmentLike(resource)) evictOldestSegments(state.resources, MAX_SEGMENTS_PER_TAB - 1);
     if (state.resources.size >= Math.max(MIN_RESOURCES_PER_TAB, sniffLimit + RESOURCES_PER_TAB_HEADROOM)) {
@@ -651,6 +667,8 @@ export function addHlsPlaylist(tabId: number, url: string, playlist: HlsPlaylist
   const key = getEngine().dedupeKey(url, pageUrl || state.pageUrl);
   state.hlsPlaylists.delete(key);
   state.hlsPlaylists.set(key, playlist);
+  const resource = state.resources.get(key);
+  if (resource) markHls(resource);
   while (state.hlsPlaylists.size > MAX_HLS_PLAYLISTS_PER_TAB) {
     const oldest = state.hlsPlaylists.keys().next().value;
     if (typeof oldest !== "string") break;
@@ -859,6 +877,11 @@ export async function restoreTabState(): Promise<void> {
       if (!mergeRestoredTab(state, value as PersistedTab, currentUrls.get(tabId), normalizeDashManifest)) {
         void session.remove(key).catch(() => {});
         continue;
+      }
+      // 旧快照可能只保存了清单正文的关联信息，或先收到了实时的通用响应。
+      for (const id of state.hlsPlaylists.keys()) {
+        const resource = state.resources.get(id);
+        if (resource) markHls(resource);
       }
       if (state.navUrl === "" && state.pageUrl) {
         state.navUrl = state.pageUrl;

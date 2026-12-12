@@ -6,6 +6,23 @@
  * 播放元素也无法关联到候选（浮钮不出现）。
  */
 
+export const HLS_MIME = "application/vnd.apple.mpegurl";
+
+// 与 agent 的 capture_hints 一致，避免仅凭类型名的尾缀误报。
+const HLS_TYPES = new Set([
+  HLS_MIME, "application/x-mpegurl", "application/mpegurl", "application/octet-stream-m3u8",
+  "audio/mpegurl", "audio/x-mpegurl", "video/mpegurl", "video/x-mpegurl",
+]);
+
+export function isHlsMime(value?: string): boolean {
+  return typeof value === "string" && HLS_TYPES.has(value.split(";", 1)[0].trim().toLowerCase());
+}
+
+/** 与引擎的 is_hls_url 一致，只检查路径，签名参数和片段不参与。 */
+export function hasHlsExtension(url: string): boolean {
+  return /^[^?#]*\.m3u8?(?:[?#]|$)/i.test(url);
+}
+
 /** 单份播放列表的关联信息。 */
 export interface HlsPlaylistInfo {
   /** 主播放列表引用的子播放列表（各档视频、独立音轨 / 字幕、I 帧列表），绝对 URL。 */

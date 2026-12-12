@@ -5,6 +5,8 @@
  * 大小阈值与可信度在 `background/resource-policy.ts`。本文件只保留跨模块共享的类型。
  */
 
+import { hasHlsExtension, isHlsMime } from "./hls-playlist";
+
 // ===== 数据模型 =====
 
 /** 资源分类 */
@@ -107,11 +109,20 @@ export function extractFilenameFromUrl(url: string): string {
   }
 }
 
+/** 页面钩子和 sensor 各去重一次。响应头或正文确认 HLS 后，允许同一地址再上报一次。 */
+export function acceptResourceReport(seen: Map<string, boolean>, key: string, mimeType?: string): boolean {
+  const wasHls = seen.get(key);
+  const hls = isHlsMime(mimeType);
+  if (wasHls !== undefined && (wasHls || !hls)) return false;
+  seen.set(key, hls);
+  return true;
+}
+
 /** URL 是否像流媒体清单（.m3u8 / .mpd / manifest / playlist）。 */
 export function isStreamingUrl(url: string): boolean {
   const lower = url.toLowerCase();
   return (
-    lower.includes(".m3u8") ||
+    hasHlsExtension(url) ||
     lower.includes(".mpd") ||
     lower.includes("/manifest") ||
     lower.includes("/playlist")

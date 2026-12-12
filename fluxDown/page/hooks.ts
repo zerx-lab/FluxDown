@@ -28,8 +28,8 @@ import {
   scanForMediaUrls,
   sniffManifestMagic,
 } from "@/utils/media-sniff";
-import { parseHlsPlaylist } from "@/utils/hls-playlist";
-import { isStreamingUrl } from "@/utils/resource-types";
+import { HLS_MIME, hasHlsExtension, isHlsMime, parseHlsPlaylist } from "@/utils/hls-playlist";
+import { acceptResourceReport, isStreamingUrl } from "@/utils/resource-types";
 import {
   EV_CONFIG,
   EV_MEDIA,
@@ -202,27 +202,20 @@ export function start(): void {
   }
 
   /** 已通知过的 URL（防重复）；整体清空而非删前半，下游仍有去重兜底。 */
-  const notified = new Set<string>();
+  const notified = new Map<string, boolean>();
   let configEpoch = 0;
-
-  function once(key: string): boolean {
-    if (notified.has(key)) return false;
-    notified.add(key);
-    if (notified.size > 500) notified.clear();
-    return true;
-  }
 
   /** via `json`：URL 出自响应 JSON 深扫（页面不一定请求），其余为页面实际发出的请求。 */
   function notify(via: "fetch" | "xhr" | "json", url: string, mime?: string, size?: number): void {
     if (!sniffOn() || !url) return;
-    if (!once(`${via}:${url}`)) return;
+    if (!acceptResourceReport(notified, `${via}:${url}`, mime)) return;
+    if (notified.size > 500) notified.clear();
     dispatchReport({ t: "resource", url, mime, size, via });
   }
 
   function streamMime(url: string): string | undefined {
-    const lower = url.toLowerCase();
-    if (lower.includes(".m3u8")) return "application/vnd.apple.mpegurl";
-    if (lower.includes(".mpd")) return "application/dash+xml";
+    if (hasHlsExtension(url)) return HLS_MIME;
+    if (url.toLowerCase().includes(".mpd")) return "application/dash+xml";
     return undefined;
   }
 
@@ -254,7 +247,7 @@ export function start(): void {
       /(?:\.mpd|\/manifest(?:\/|$))/i.test(url) &&
       !lower.startsWith("video/") &&
       !lower.startsWith("audio/") &&
-      !lower.includes("mpegurl")
+      !isHlsMime(ct)
     );
   }
 
@@ -265,9 +258,9 @@ export function start(): void {
   function isHlsPlaylistResponse(ct: string, url: string): boolean {
     if (!isHttpUrl(url) || isSkippableCt(ct)) return false;
     const lower = ct.toLowerCase();
-    if (lower.includes("mpegurl")) return true;
+    if (isHlsMime(ct)) return true;
     if (lower.startsWith("video/") || lower.startsWith("audio/")) return false;
-    return /\.m3u8?(?:[?#]|$)/i.test(url);
+    return hasHlsExtension(url);
   }
 
   function shouldReadBodyForSniff(ct: string, url: string): boolean {
@@ -307,7 +300,7 @@ export function start(): void {
       const magic = sniffManifestMagic(text.slice(0, 512));
       if (magic) {
         if (magic === "dash-manifest") emitManifest(parseDashXml(text, url), url);
-        notify(via, url, magic === "hls-manifest" ? "application/vnd.apple.mpegurl" : "application/dash+xml");
+        notify(via, url, magic === "hls-manifest" ? HLS_MIME : "application/dash+xml");
         if (magic === "hls-manifest") emitHlsPlaylist(text, url);
         return;
       }
@@ -862,7 +855,7 @@ export function start(): void {
           const prefix = new Uint8Array(this.response).subarray(0, 512);
           const magic = sniffManifestMagic(new TextDecoder().decode(prefix));
           if (magic) {
-            notify("xhr", responseUrl, magic === "hls-manifest" ? "application/vnd.apple.mpegurl" : "application/dash+xml");
+            notify("xhr", responseUrl, magic === "hls-manifest" ? HLS_MIME : "application/dash+xml");
           }
           if (magic === "hls-manifest" && this.response.byteLength <= MAX_SNIFF_READ) {
             emitHlsPlaylist(new TextDecoder().decode(this.response), responseUrl);

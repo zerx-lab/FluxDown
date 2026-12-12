@@ -11,7 +11,7 @@ import { extractFilenameFromUrl, isStreamingUrl } from "./resource-types";
 import { hostMatches } from "@/rules/glob";
 import { extractExtension } from "@/rules/url";
 import { normalizeDashManifest, SEGMENT_PLACEHOLDER } from "./dash-manifest";
-import { hlsSegmentDir, type HlsPlaylistEntry, type HlsPlaylistInfo } from "./hls-playlist";
+import { HLS_MIME, hasHlsExtension, isHlsMime, hlsSegmentDir, type HlsPlaylistEntry, type HlsPlaylistInfo } from "./hls-playlist";
 
 export type MediaCandidateSource =
   | "direct"
@@ -140,7 +140,7 @@ export function isMediaFragment(url: string, mimeType?: string): boolean {
   if (FRAGMENT_MIMES.has(mime)) return true;
   return (
     (mime.startsWith("video/") || mime.startsWith("audio/")) &&
-    !mime.endsWith("mpegurl") &&
+    !isHlsMime(mime) &&
     DISGUISED_FRAGMENT_EXTS.has(ext)
   );
 }
@@ -149,18 +149,10 @@ function isFragmentResource(resource: DetectedResource): boolean {
   return isMediaFragment(resource.url, resource.mimeType);
 }
 
-const HLS_MIME = "application/vnd.apple.mpegurl";
-
-function isHlsMime(mime: string): boolean {
-  return mime.endsWith("mpegurl") || mime === "application/octet-stream-m3u8";
-}
-
 /** URL / MIME 是否为播放清单（HLS / DASH）；分片不算。 */
 export function isManifestUrl(url: string, mimeType?: string): boolean {
   if (isStreamingUrl(url) && !isMediaFragment(url, mimeType)) return true;
-  const mime = mimeType?.toLowerCase().split(";", 1)[0].trim() ?? "";
-  // HLS 的 MIME 写法很多（application/vnd.apple.mpegurl、audio/mpegurl、audio/x-mpegurl…）
-  return isHlsMime(mime) || mime === "application/dash+xml";
+  return isHlsMime(mimeType) || mimeType?.split(";", 1)[0].trim().toLowerCase() === "application/dash+xml";
 }
 
 function isCompleteFragmentResource(resource: DetectedResource): boolean {
@@ -872,9 +864,7 @@ export function buildMediaCandidates(
     const key = urlKey(resource.url);
     const related = manifestSegments.get(key) ?? [];
     const playlist = hlsPlaylists.get(key);
-    const mime = resource.mimeType?.toLowerCase().split(";", 1)[0].trim() ?? "";
-    const ext = extractExtension(resource.url);
-    const source = playlist || isHlsMime(mime) || ext === "m3u8" || ext === "m3u" ? "hls" : "dash";
+    const source = playlist || isHlsMime(resource.mimeType) || hasHlsExtension(resource.url) ? "hls" : "dash";
     const childProtected = (playlist?.children ?? []).some((child) => hlsPlaylists.get(urlKey(child))?.protected);
     const isProtected = manifestProtected.has(key) || playlist?.protected === true || childProtected;
     const auto: MediaCandidateVariant = {

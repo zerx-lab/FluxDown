@@ -43,7 +43,7 @@ import { installErrorCapture } from "@/utils/error-log";
 import { sendAction } from "@/utils/messaging";
 import { isPageChange } from "@/utils/page-nav";
 import { normalizeHlsPlaylist } from "@/utils/hls-playlist";
-import type { ResourceMessagePayload } from "@/utils/resource-types";
+import { acceptResourceReport, type ResourceMessagePayload } from "@/utils/resource-types";
 import { normalizeSniffMaxResources } from "@/utils/sniff-limit";
 
 const REPORT_BATCH_MS = 200;
@@ -149,7 +149,7 @@ export default defineContentScript({
     }
 
     // ===== 资源上报（合批 + 单页上限） =====
-    const reportedUrls = new Set<string>();
+    const reportedUrls = new Map<string, boolean>();
     let reportedCount = 0;
     /** 上限随配置变化：调高后 applyConfig → refreshSniffState 重新扫描并接上观察。 */
     const capReached = (): boolean => reportedCount >= resourceLimit();
@@ -170,8 +170,7 @@ export default defineContentScript({
         // 上限只计 DOM 来源；fetch/XHR 嗅探到的媒体不应被首屏 a[href] 挤掉
         const fromHook = r.detectedBy === "fetch-intercept" || r.detectedBy === "xhr-intercept";
         if (!fromHook && capReached()) continue;
-        if (reportedUrls.has(r.url)) continue;
-        reportedUrls.add(r.url);
+        if (!acceptResourceReport(reportedUrls, r.url, r.mimeType)) continue;
         // 整体清空防 SPA 长时间运行内存增长；background 有基于 dedupeKey 的去重兜底。
         // 阈值须高于上限，否则清空后重扫到的同一批链接会被重复计数、提前触顶。
         if (reportedUrls.size > Math.max(500, resourceLimit() * 2)) reportedUrls.clear();

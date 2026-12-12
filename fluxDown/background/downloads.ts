@@ -19,6 +19,8 @@ import type { SendResult } from "./protocol";
 import { extractAuthFromCache, requestHeaderCache, withBrowserUserAgent } from "./request-cache";
 import {
   describeSendError,
+  downloadHints,
+  needsHlsHint,
   openProtocolUrl,
   resolveSaveDir,
   sendToFluxDown,
@@ -154,7 +156,10 @@ async function sendBatch(
 
   // === fluxdown:// 协议模式（仅桌面；Android 由 Intent 交接取代）：逐条唤起（认证信息无法携带；带音频轨的必须走 NMH/远程） ===
   const settings = await getCachedSettings();
-  if (settings.enableFluxdownProtocol && !channel && !items.some((item) => item.audioUrl) && !(await isAndroidPlatform())) {
+  const protocolMode = settings.enableFluxdownProtocol && !channel &&
+    !items.some((item) => item.audioUrl) && !(await isAndroidPlatform());
+  const target = protocolMode && items.some(needsHlsHint) ? "local" : channel;
+  if (protocolMode && !target) {
     let sent = 0;
     for (const item of items) {
       if (await openProtocolUrl(item.url, item.filename)) sent++;
@@ -209,14 +214,13 @@ async function sendBatch(
         filename: item.filename,
         cookies: cookieString,
         headers: withBrowserUserAgent(withRuleHeaders(item.url, item.referrer || "", extraHeaders)),
-        fileSize: item.fileSize,
-        mimeType: item.mimeType,
+        ...downloadHints(item),
         saveDir: await resolveSaveDir({ url: item.url, referrer: item.referrer, pageHost }),
       };
     }),
   );
 
-  const response = await sendBatchDownloadRequest(batchItems, channel);
+  const response = await sendBatchDownloadRequest(batchItems, target);
   trackCaptureResponse(response, items, "manual");
   const deliveryUncertain = response.deliveryUncertain;
   if (deliveryUncertain) {

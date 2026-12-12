@@ -1367,6 +1367,75 @@ test("a magnet still opens the configured FluxDown protocol during NMH cooldown"
   }
 });
 
+test("无后缀 HLS 的自动档、指定画质和资源行均保留签名、类型和本机目标", async () => {
+  const { downloadCandidate, downloadResources } = await import("./downloads");
+  const { buildTabView } = await import("./tab-view");
+  const { allRows } = await import("./view-model");
+  const tab = 18201;
+  const page = "https://site.example/watch";
+  const master = "https://cdn.example/encfile?sign=a%2Fb";
+  const hd = "https://cdn.example/play?sign=hd";
+  const sd = "https://cdn.example/play?sign=sd";
+  const settings = await getCachedSettings();
+  settings.enableFluxdownProtocol = true;
+  const { browser } = await import("wxt/browser");
+  const navigate = spyOn(browser.tabs, "create").mockResolvedValue({} as Browser.tabs.Tab);
+  tabState.syncTabPageUrl(tab, page, "document");
+  try {
+    tabState.ingestResources(tab, page, [{
+      url: master, type: "video", mimeType: "application/octet-stream", size: 20487, detectedBy: "webRequest",
+    }], { cookies: "session=test" });
+    tabState.addHlsPlaylist(tab, master, {
+      children: [hd, sd], segmentDirs: [],
+      variants: [{ url: hd, height: 1080 }, { url: sd, height: 720 }],
+    }, page);
+    const [row] = allRows(await buildTabView(tab, { withHandoff: false }));
+    const { id, variants } = row.candidate;
+    await downloadCandidate(tab, id, variants[0].id, undefined);
+    await downloadCandidate(tab, id, variants[1].id, undefined);
+    await downloadResources(tab, [tabState.getResources(tab)[0].id], undefined);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(dispatched.map((request) => request.url)).toEqual([master, hd, master]);
+    for (const request of dispatched) {
+      expect(request).toMatchObject({ fileSize: -1, mimeType: "application/vnd.apple.mpegurl", cookies: "session=test" });
+    }
+    expect(sendDownloadRequest.mock.calls.map(([, channel]) => channel)).toEqual(["local", "local", "local"]);
+    await downloadCandidate(tab, id, variants[2].id, "remote");
+    expect(sendDownloadRequest.mock.calls.at(-1)?.[1]).toBe("remote");
+    expect(dispatched.at(-1)?.url).toBe(sd);
+  } finally {
+    navigate.mockRestore();
+    tabState.removeTab(tab);
+  }
+});
+
+test("批量下载里只有 HLS 忽略清单大小，普通 MP4 仍带文件大小", async () => {
+  const { downloadResources } = await import("./downloads");
+  const tab = 18202;
+  const page = "https://site.example/watch";
+  const playlist = "https://cdn.example/encfile?sign=a%2Fb";
+  const video = "https://cdn.example/clip.mp4";
+  const batch = spyOn(dispatch, "sendBatchDownloadRequest").mockResolvedValue({ success: true, channel: "local" });
+  const settings = await getCachedSettings();
+  settings.enableFluxdownProtocol = true;
+  tabState.syncTabPageUrl(tab, page, "document");
+  try {
+    tabState.ingestResources(tab, page, [
+      { url: playlist, type: "stream", mimeType: "audio/mpegurl", size: 20487, detectedBy: "webRequest" },
+      { url: video, type: "video", mimeType: "video/mp4", size: 9_000_000, detectedBy: "webRequest" },
+    ]);
+    await downloadResources(tab, tabState.getResources(tab).map((r) => r.id), undefined);
+    expect(batch).toHaveBeenCalledTimes(1);
+    const [items, target] = batch.mock.calls[0];
+    expect(target).toBe("local");
+    expect(items.find((item) => item.url === playlist)).toMatchObject({ mimeType: "application/vnd.apple.mpegurl", fileSize: -1 });
+    expect(items.find((item) => item.url === video)).toMatchObject({ mimeType: "video/mp4", fileSize: 9_000_000 });
+  } finally {
+    batch.mockRestore();
+    tabState.removeTab(tab);
+  }
+});
+
 test("candidate, single resource, and page handoff preserve uncertain delivery", async () => {
   const { downloadCandidate, downloadResources, handoffPage } = await import("./downloads");
   const { getResources, ingestResources, removeTab, syncTabPageUrl } = await import("./tab-state");
