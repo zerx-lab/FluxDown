@@ -6366,7 +6366,7 @@ async fn do_segment(
     // 并存，才有资格学习域名连接上限。
     let _active_response = generation_evidence.response_started(seg_idx);
 
-    let mut stream = resp.bytes_stream();
+    let mut stream = crate::downloader::response_stream(resp);
 
     let file = OpenOptions::new().write(true).open(dest).await?;
     let seg_remaining = request_end - actual_start + 1;

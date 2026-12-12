@@ -241,19 +241,24 @@ impl SmallResponse {
     }
 }
 
+async fn read_small(mut resp: reqwest::Response) -> Result<SmallResponse, DownloadError> {
+    Ok(SmallResponse {
+        final_url: resp.url().to_string(),
+        headers: std::mem::take(resp.headers_mut()),
+        body: resp.bytes().await?,
+    })
+}
+
 // 仅对播放列表和密钥设超时，不影响共享 client 上的长下载。
-async fn fetch_small(
+async fn fetch_small<T, F>(
     req: crate::http_request::HttpRequest<'_>,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<SmallResponse, DownloadError> {
-    let work = async {
-        let mut resp = req.send().await?.error_for_status()?;
-        Ok::<_, DownloadError>(SmallResponse {
-            final_url: resp.url().to_string(),
-            headers: std::mem::take(resp.headers_mut()),
-            body: resp.bytes().await?,
-        })
-    };
+    read: fn(reqwest::Response) -> F,
+) -> Result<T, DownloadError>
+where
+    F: Future<Output = Result<T, DownloadError>>,
+{
+    let work = async { read(req.send().await?.error_for_status()?).await };
     tokio::select! {
         _ = cancel.cancelled() => Err(DownloadError::Cancelled),
         r = tokio::time::timeout(SMALL_REQUEST_TIMEOUT, work) => match r {
@@ -365,13 +370,26 @@ impl HlsRequestCtx<'_> {
         url: &str,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<SmallResponse, RequestFailure> {
+        self.fetch(client, url, cancel, read_small).await
+    }
+
+    async fn fetch<T, F>(
+        &self,
+        client: &Client,
+        url: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+        read: fn(reqwest::Response) -> F,
+    ) -> Result<T, RequestFailure>
+    where
+        F: Future<Output = Result<T, DownloadError>>,
+    {
         let used = self.spec.current();
-        let first = fetch_small(self.get(client, url, &used), cancel).await;
+        let first = fetch_small(self.get(client, url, &used), cancel, read).await;
         match refreshed_identity(self.spec, &used, &first).await? {
             Some(fresh) => Ok(confirm_resend(
                 self.spec,
                 &fresh,
-                fetch_small(self.get(client, url, &fresh), cancel).await,
+                fetch_small(self.get(client, url, &fresh), cancel, read).await,
             )?),
             None => Ok(first?),
         }

@@ -22,6 +22,24 @@ pub use bt_guard::{
 
 const RSS_TASK_REMOVED: &str = "task_removed";
 
+// source_changed 保存换源前的续传约束。HLS 需要验证清单，不能拿清单长度比较媒体大小。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceChange {
+    Unchanged,
+    File,
+    Hls,
+}
+
+impl SourceChange {
+    fn from_db(value: i32) -> Self {
+        match value {
+            0 => Self::Unchanged,
+            2 => Self::Hls,
+            _ => Self::File,
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum DbError {
     #[error("database error: {0}")]
@@ -49,6 +67,20 @@ pub enum ConfigPatchError {
     RevisionOverflow,
     #[error("stored config revision is invalid: {0}")]
     InvalidStoredRevision(String),
+}
+
+async fn clear_hls_checkpoints(
+    tx: &mut sqlx::Transaction<'_, Any>,
+    id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM config WHERE key IN ($1, $2, $3, $4)")
+        .bind(format!("hls_resume_{id}"))
+        .bind(format!("hls_audio_resume_{id}"))
+        .bind(format!("hls_filter_{id}"))
+        .bind(format!("hls_audio_filter_{id}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 // Keep deletion/restart and resume on the same task-ID-scoped checkpoint predicate.
@@ -1904,8 +1936,7 @@ impl Db {
             .await?;
         self.add_column_if_missing("tasks", "src_nic_bytes", "BIGINT NOT NULL DEFAULT 0")
             .await?;
-        // 换源标记：`change_task_url` 置 1，下次续传探测后由 `settle_source_change`
-        // 按零容差比对新旧大小（不一致即清空进度）并清回 0。
+        // 换源标记（SourceChange）：0 已结算，1 待比较文件大小，2 原 HLS 任务待确认新源。
         self.add_column_if_missing("tasks", "source_changed", "INTEGER NOT NULL DEFAULT 0")
             .await?;
         // 外部捕获的分类目录路由（JSON，见 `category_route.rs`；空 = 保存目录即最终目录）。
@@ -2601,13 +2632,7 @@ impl Db {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM config WHERE key IN ($1, $2, $3, $4)")
-            .bind(format!("hls_resume_{id}"))
-            .bind(format!("hls_audio_resume_{id}"))
-            .bind(format!("hls_filter_{id}"))
-            .bind(format!("hls_audio_filter_{id}"))
-            .execute(&mut *tx)
-            .await?;
+        clear_hls_checkpoints(&mut tx, id).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -3316,13 +3341,23 @@ impl Db {
     }
 
     pub async fn load_task_by_id(&self, id: &str) -> Result<Option<TaskInfo>, DbError> {
-        let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1");
+        Ok(self.load_task_for_resume(id).await?.map(|(task, _)| task))
+    }
+
+    pub(crate) async fn load_task_for_resume(
+        &self,
+        id: &str,
+    ) -> Result<Option<(TaskInfo, SourceChange)>, DbError> {
+        let sql = format!("SELECT {TASK_COLUMNS}, source_changed FROM tasks WHERE id = $1");
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
         match row {
-            Some(row) => Ok(Some(task_from_row(&row)?)),
+            Some(row) => Ok(Some((
+                task_from_row(&row)?,
+                SourceChange::from_db(row.try_get("source_changed")?),
+            ))),
             None => Ok(None),
         }
     }
@@ -6598,16 +6633,28 @@ impl Db {
 
     /// 更换任务下载源地址（`change_task_url` 专用）并标记 `source_changed`；不触碰
     /// 分段/进度行（`task_segments` 按 `task_id` 索引，与 `url` 无关）。续传时由
-    /// [`Self::settle_source_change`] 决定已下进度能否沿用。用户换上的是普通链接：同时
-    /// 清掉旧来源的清单标记与浏览器接管时记录的非 GET 方法，新地址按 GET 续传。
+    /// 新响应决定进度能否沿用。清掉旧来源的清单标记与非 GET 方法，但保留已确认的
+    /// HLS 任务意图，直到新链接返回可验证的清单或文件。
     pub async fn update_task_url(&self, task_id: &str, url: &str) -> Result<(), DbError> {
         sqlx::query(
-            "UPDATE tasks SET url = $1, source_changed = 1, hls_hint = 0, request_method = '' WHERE id = $2",
+            "UPDATE tasks SET url = $1, request_method = '', hls_hint = 0,
+                source_changed = CASE WHEN hls_hint <> 0 OR source_changed = 2 OR EXISTS (
+                    SELECT 1 FROM config WHERE key IN ('hls_resume_' || $2, 'hls_audio_resume_' || $2)
+                ) THEN 2 ELSE 1 END
+             WHERE id = $2",
         )
         .bind(url)
         .bind(task_id)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn confirm_hls_source(&self, id: &str) -> Result<(), DbError> {
+        sqlx::query("UPDATE tasks SET hls_hint = 1, source_changed = 0 WHERE id = $1 AND source_changed = 2")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -6622,7 +6669,7 @@ impl Db {
     }
 
     /// 换源后的首次续传探测结算（单事务读-判-写）。仅当任务带 `source_changed` 时生效：
-    /// - 新旧总大小都已知且**不完全相等**（零容差，不套用 CDN 漂移容差）→ 视为已换成
+    /// - HLS 换成文件，或新旧文件大小都已知且**不完全相等**（零容差）→ 视为已换成
     ///   另一个文件：删除分段行、已下字节与来源计数清零、`total_bytes` 改为新值，返回
     ///   `true`（调用方须删除旧临时文件后从头下载）；
     /// - 其余（大小一致或任一方未知，无证据判定换了文件）→ 沿用进度，返回 `false`。
@@ -6648,8 +6695,13 @@ impl Db {
             return Ok(false);
         }
         let stored_total: i64 = row.try_get("total_bytes")?;
-        let replaced =
-            stored_total > 0 && probed_total_bytes > 0 && stored_total != probed_total_bytes;
+        // HLS → 文件即使字节数恰好相同也不能沿用分片前缀。到这里已经确认新源是文件。
+        let was_hls = SourceChange::from_db(flagged) == SourceChange::Hls;
+        let replaced = was_hls
+            || (stored_total > 0 && probed_total_bytes > 0 && stored_total != probed_total_bytes);
+        if was_hls {
+            clear_hls_checkpoints(&mut tx, task_id).await?;
+        }
         if replaced {
             sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
                 .bind(task_id)

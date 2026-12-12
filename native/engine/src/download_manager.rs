@@ -2079,6 +2079,9 @@ async fn probe_start_meta(
     params: &mut DownloadParams,
     active_identity: Option<&ActiveRequestIdentity>,
 ) -> crate::meta_prober::ProbedMeta {
+    if let Some(Ok(probe)) = &params.preprobed {
+        return crate::meta_prober::ProbedMeta::from_file_info(&probe.info);
+    }
     if !prelude_shares_downloader_probe(params) {
         return tokio::select! {
             _ = params.cancel_token.cancelled() => crate::meta_prober::ProbedMeta::default(),
@@ -2725,6 +2728,7 @@ struct HttpFamilyRun {
     params: DownloadParams,
     active_identity: Option<Arc<ActiveRequestIdentity>>,
     protocol: DownloadProtocol,
+    verify_hls_source: bool,
     hls_discard: Option<CancellationToken>,
     html_only: bool,
     /// `Some` = 从未起跑过：先跑启动序幕（探测/命名/文件已存在决策/dedup 预订）；
@@ -2931,9 +2935,10 @@ async fn run_http_family_task(run: HttpFamilyRun) {
         params,
         active_identity,
         protocol,
-        hls_discard,
+        verify_hls_source,
+        mut hls_discard,
         html_only,
-        prelude,
+        mut prelude,
         reserved_set,
         checksum_prelude,
         hls_http_fallback,
@@ -2998,32 +3003,51 @@ async fn run_http_family_task(run: HttpFamilyRun) {
     };
     crate::intercept::sync_egress(&params);
     let mut hls_root = hls_downloader::RootRequest::Fetch(active_identity.as_ref());
-    let prelude = match prelude {
-        Some(ctx) => {
-            let start = finalize_start_file_name(
-                &mut params,
-                &reserved_set,
-                ctx,
-                active_identity.as_deref(),
-                &mut hls_root,
-            );
-            match std::panic::AssertUnwindSafe(start).catch_unwind().await {
-                Ok(outcome) => outcome,
-                Err(panic_info) => {
-                    handle_task_panic(
-                        &task_id,
-                        panic_message(&panic_info),
-                        &panic_db,
-                        &panic_progress_tx,
-                    )
-                    .await;
-                    finish_worker_reservation(checksum_prelude.as_ref()).await;
-                    send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
-                    return;
+    let start = async {
+        if verify_hls_source {
+            params.hint_file_size = 0;
+            match hls_downloader::RootRequest::replacement(&mut params, active_identity.as_ref())
+                .await
+            {
+                Ok(Some(root)) => hls_root = root,
+                Ok(None) => {
+                    hls_discard = None;
+                    if let Some(ctx) = &mut prelude {
+                        ctx.protocol = DownloadProtocol::Http;
+                    }
                 }
+                Err(downloader::DownloadError::Cancelled) => return StartPrelude::Cancelled,
+                Err(error) => return StartPrelude::Failed { error },
             }
         }
-        None => StartPrelude::Proceed(None),
+        match prelude {
+            Some(ctx) => {
+                finalize_start_file_name(
+                    &mut params,
+                    &reserved_set,
+                    ctx,
+                    active_identity.as_deref(),
+                    &mut hls_root,
+                )
+                .await
+            }
+            None => StartPrelude::Proceed(None),
+        }
+    };
+    let prelude = match std::panic::AssertUnwindSafe(start).catch_unwind().await {
+        Ok(outcome) => outcome,
+        Err(panic_info) => {
+            handle_task_panic(
+                &task_id,
+                panic_message(&panic_info),
+                &panic_db,
+                &panic_progress_tx,
+            )
+            .await;
+            finish_worker_reservation(checksum_prelude.as_ref()).await;
+            send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+            return;
+        }
     };
     match prelude {
         StartPrelude::Cancelled => {}
@@ -13645,6 +13669,7 @@ impl DownloadManager {
                     active_identity,
                     protocol,
                     hls_discard: hls_discard.clone(),
+                    verify_hls_source: false,
                     html_only: false,
                     prelude: Some(PreludeCtx {
                         global: self.file_exists_behavior,
@@ -14728,7 +14753,7 @@ impl DownloadManager {
             }
         };
         #[cfg_attr(not(feature = "plugins"), allow(unused_mut))]
-        let mut task = match self.db.load_task_by_id(task_id).await {
+        let (mut task, source_change) = match self.db.load_task_for_resume(task_id).await {
             Ok(Some(t)) => t,
             Ok(None) => {
                 log_info!("[manager] do_resume_task: task {} not found in DB", task_id);
@@ -15305,6 +15330,17 @@ impl DownloadManager {
             } else {
                 DownloadProtocol::for_source(&task.url, audio_url.is_some(), task.hls_hint)
             };
+            // 保留原 HLS 请求身份和出口，必须在命名、占用临时文件或结算文件大小之前验证新响应。
+            let verify_hls_source = source_change == crate::db::SourceChange::Hls
+                && !html_only
+                && !request_replaced
+                && audio_url.is_none()
+                && matches!(protocol, DownloadProtocol::Http | DownloadProtocol::Hls);
+            let protocol = if verify_hls_source {
+                DownloadProtocol::Hls
+            } else {
+                protocol
+            };
             let egress = self.task_http_context(
                 (
                     route_subject.as_deref().unwrap_or(&task.url),
@@ -15361,13 +15397,14 @@ impl DownloadManager {
                     && checksum_partial_owned(claim, &path).await
                 {
                     resume_reservation = ReservedTempPath::try_new(&self.reserved_temp_paths, path);
-                    hls_http_fallback = matches!(
-                        *claim.lock().unwrap_or_else(|error| error.into_inner()),
-                        ChecksumPartial::Retained {
-                            hls_http_fallback: true,
-                            ..
-                        }
-                    );
+                    hls_http_fallback = !verify_hls_source
+                        && matches!(
+                            *claim.lock().unwrap_or_else(|error| error.into_inner()),
+                            ChecksumPartial::Retained {
+                                hls_http_fallback: true,
+                                ..
+                            }
+                        );
                 }
                 if resume_reservation.is_none() {
                     hls_http_fallback = false;
@@ -15385,7 +15422,9 @@ impl DownloadManager {
             {
                 // HTTP fallbacks keep their playlist extension; genuine HLS
                 // downloads use a video name and their own checkpoint.
-                if protocol == DownloadProtocol::Hls && hls_downloader::is_hls_url(&task.file_name)
+                if !verify_hls_source
+                    && protocol == DownloadProtocol::Hls
+                    && hls_downloader::is_hls_url(&task.file_name)
                 {
                     match self.db.get_config(&format!("hls_resume_{task_id}")).await {
                         Ok(checkpoint) => hls_http_fallback = checkpoint.is_none(),
@@ -15422,20 +15461,9 @@ impl DownloadManager {
             let is_plain_http = hls_http_fallback || protocol == DownloadProtocol::Http;
             // 换源后首次续传必须真实探测新链接：库里的大小属于旧链接，沿用它作 hint
             // 会跳过探测，`settle_source_change` 拿旧值与旧值比较而永远判「未换文件」，
-            // 新文件更小时分段越过 EOF 持续 416。读标记失败按已换源处理（多一次探测，
-            // 绝不拼接）。
-            let source_changed = is_plain_http
-                && match self.db.task_source_changed(&tid).await {
-                    Ok(flag) => flag,
-                    Err(e) => {
-                        log_info!(
-                            "[manager] task {} 读取换源标记失败，按已换源处理: {}",
-                            tid,
-                            e
-                        );
-                        true
-                    }
-                };
+            // 新文件更小时分段越过 EOF 持续 416。换源状态与本次任务行一起读取。
+            let source_changed =
+                is_plain_http && source_change != crate::db::SourceChange::Unchanged;
             let resume_hint = if restart_missing || source_changed {
                 0
             } else if is_plain_http && task.total_bytes > 0 {
@@ -15608,6 +15636,7 @@ impl DownloadManager {
                     active_identity,
                     protocol,
                     hls_discard: hls_discard.clone(),
+                    verify_hls_source,
                     html_only,
                     prelude: fresh.then_some(PreludeCtx {
                         global: self.file_exists_behavior,
@@ -18850,9 +18879,9 @@ impl DownloadManager {
     ///   ETag/Last-Modified 基线——新源几乎必然给出不同 validator，不清会在
     ///   续传首个 206 上触发 `VersionChanged` 清盘重下，与「换链续传」目的
     ///   相悖（内容一致性此后由 Content-Range 总大小与可选 checksum 兜底）；
-    ///   同时置 `source_changed`：下次续传探测后零容差比对新旧大小，不一致（换成了
-    ///   另一个文件，含只差几百 KB 的新版本）即清空进度从头下载，见
-    ///   `Db::settle_source_change`；大小完全一致时沿用进度（内容是否相同无从判定）。
+    ///   同时置 `source_changed`。普通文件下次续传按新旧大小零容差比对，见
+    ///   `Db::settle_source_change`。原 HLS 任务先复核新源，确认清单后按分片断点恢复，
+    ///   确认转为普通文件后从头下载，无法判定时保留进度并报错。
     ///   不主动切换任务状态——续传或重试由调用方另行触发。
     /// - `new_audio_url`：视频 + 音频轨对任务同时换音频地址（与旧地址同协议分类）；只对已有
     ///   音轨的任务有效，否则 `audio-unsupported`。`None` = 音轨地址不变。
@@ -18933,6 +18962,16 @@ impl DownloadManager {
         {
             log_info!("[manager] change_task_url {} db error: {}", task_id, e);
             return Err(format!("db: {e}"));
+        }
+        if let Some(queued) = self
+            .pending_queue
+            .items
+            .iter_mut()
+            .find(|q| q.task_id == task_id)
+        {
+            // 未起跑的排队项也得从持久化状态恢复，不能再拿入队时的地址和提示启动。
+            queued.is_resume = true;
+            queued.url.clone_from(&decoded_new);
         }
         if !t.error_message.is_empty()
             && let Err(e) = self.db.update_task_status(task_id, t.status, "").await
@@ -20454,6 +20493,7 @@ mod file_exists_tests;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     mod hls_naming;
+    mod hls_source_change;
 
     use super::*;
     use crate::file_exists::OverwritePolicy;
