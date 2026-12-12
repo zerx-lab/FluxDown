@@ -225,7 +225,7 @@ impl ProgressWindowView {
         let error = match outcome {
             // An older host may ignore `persisted` and return the old live row.
             MoveOutcome::Acknowledged(Ok(Some(mut task)))
-                if read != MoveRead::Superseded && !source.matches_submitted(&task) =>
+                if read != MoveRead::Superseded && !source.matches(&task) =>
             {
                 if let Some(missing) = file_missing {
                     task.file_missing = missing;
@@ -436,6 +436,7 @@ mod tests {
         storage_allowed: bool,
         edit_error: Option<RpcErrorData>,
         committed_dir: Option<&'static str>,
+        submitted_dir: Option<&'static str>,
         read_error: Option<ApplicationErrorCode>,
         read_release: Mutex<Option<futures_channel::oneshot::Receiver<()>>>,
     }
@@ -448,7 +449,7 @@ mod tests {
                         task_id: task_id.clone(),
                         url: "https://example.com/notice.pdf".to_owned(),
                         revision: "snapshot-revision".to_owned(),
-                        save_dir: SOURCE.to_owned(),
+                        save_dir: self.submitted_dir.unwrap_or(SOURCE).to_owned(),
                         file_name: "notice.pdf".to_owned(),
                         proxy_url: String::new(),
                         segments: 8,
@@ -531,6 +532,28 @@ mod tests {
             Some(vec![PathBuf::from(PROJECT)])
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn completed_move_rejects_stale_displayed_source(cx: &mut TestAppContext) {
+        let view = window_view(
+            cx,
+            Arc::new(Port {
+                storage_allowed: true,
+                submitted_dir: Some(SUPERSEDED),
+                committed_dir: Some(SOURCE),
+                ..Port::default()
+            }),
+        );
+        begin_move(cx, &view);
+        choose_project(cx);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                assert!(!view.actions_blocked());
+                let existing = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+                assert!(view.resolve_drag_payload(&existing, true, cx).is_none());
+            });
+        });
     }
 
     #[gpui::test]
