@@ -24,13 +24,14 @@ declare const fluxdown: {
    * 交给 FluxDown 下载。`url` 仅限 http/https；`headers` 仅限
    * referer / origin / user-agent / accept / accept-language / x-requested-with；
    * `referrer` 缺省为当前页面地址。
+   * `deliveryUncertain` 为 `true` 时请求可能已经送达，请勿自动重试。
    */
   download(request: {
     url: string;
     filename?: string;
     referrer?: string;
     headers?: Record<string, string>;
-  }): Promise<{ ok: boolean; message?: string }>;
+  }): Promise<{ ok: boolean; message?: string; deliveryUncertain?: true }>;
 
   /**
    * 把资源加入本标签页的嗅探媒体列表（与嗅探结果同一列表，并标注来源插件），返回被接受的条数。

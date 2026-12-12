@@ -444,7 +444,17 @@ impl DaemonClient {
         method: &str,
         params: Option<P>,
     ) -> Result<R, RpcErrorData> {
-        self.call_detailed(method, params)
+        self.call_with_delivery(method, params, None).await
+    }
+
+    /// 跟踪命令是否已经进入发送队列。入队前的失败能证明未送达，入队后丢失回复则不能。
+    pub(crate) async fn call_with_delivery<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Option<P>,
+        queued: Option<&mut bool>,
+    ) -> Result<R, RpcErrorData> {
+        self.call_detailed_with_delivery(method, params, queued)
             .await
             .map_err(|error| error.data.unwrap_or_else(internal_error))
     }
@@ -454,6 +464,15 @@ impl DaemonClient {
         &self,
         method: &str,
         params: Option<P>,
+    ) -> Result<R, RpcErrorObject> {
+        self.call_detailed_with_delivery(method, params, None).await
+    }
+
+    async fn call_detailed_with_delivery<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Option<P>,
+        queued: Option<&mut bool>,
     ) -> Result<R, RpcErrorObject> {
         if !self.is_connected() && !self.settled.load(Ordering::Acquire) {
             tokio::select! {
@@ -482,6 +501,9 @@ impl DaemonClient {
             })
             .await
             .map_err(|_| unavailable_object())?;
+        if let Some(queued) = queued {
+            *queued = true;
+        }
         let value = response.await.map_err(|_| unavailable_object())??;
         serde_json::from_value(value)
             .map_err(|_| RpcErrorObject::application("invalid daemon result", internal_error()))

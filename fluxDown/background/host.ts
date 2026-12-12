@@ -14,6 +14,7 @@ import { createDedicatedPool } from "@/utils/nmh-dedicated";
 import type { DedicatedPool, NmhPortLike } from "@/utils/nmh-dedicated";
 import { NMH_NAME, nmhCall } from "@/utils/native-messaging";
 import { browser } from "wxt/browser";
+import { CAPTURE_STATUS_MAX_IDS } from "./capture-logic";
 import type { CaptureState } from "./capture-logic";
 import { parsePageScriptSource, parsePageScriptsIndex } from "./page-scripts/model";
 import type { PageScriptSource, PageScriptsIndex } from "./page-scripts/model";
@@ -41,8 +42,6 @@ import { isAndroidPlatform } from "@/utils/platform";
 const CAPABILITIES_TTL_MS = 60_000;
 /** 未连接时的结果只缓存很短时间，App 一启动就能被感知。 */
 const DISCONNECTED_TTL_MS = 5_000;
-/** capture_status 单次请求的 id 数量上限（桌面端同口径）。 */
-const CAPTURE_STATUS_MAX_IDS = 256;
 
 export interface SniffRulesHave {
   official?: number;

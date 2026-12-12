@@ -13,12 +13,11 @@ use fluxdown_protocol::daemon::DownloadRequest;
 ///
 /// 支持两种形态：
 /// - `{ "urls": ["u1","u2"], "saveDir": "", "referrer": "", "cookies": "", "headers": {} }`
-/// - `{ "items": [ { ...DownloadRequest }, ... ] }`（取各项 url，共享首个非空 saveDir/cookies/referrer）
+/// - `{ "items": [ { ...DownloadRequest }, ... ] }`：逐项保留下载上下文和顺序。
 ///
-/// 统一合并为**单个** [`DownloadRequest`]，`url` 以换行符连接 —— 与 GPUI/Web 新建下载框
-/// 「按换行拆分批量创建」的既有约定一致，用户只需确认一次。
-pub(crate) fn parse_batch(body: &[u8]) -> Result<DownloadRequest, String> {
-    let v: Value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+/// 只有旧版 `urls` 形态使用换行连接，由宿主拆分共享字段的请求。
+pub(crate) fn parse_batch(body: &[u8]) -> Result<Vec<DownloadRequest>, String> {
+    let mut v: Value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
 
     // 形态 A：urls 数组 + 共享字段
     if let Some(urls) = v.get("urls").and_then(|u| u.as_array()) {
@@ -40,7 +39,7 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<DownloadRequest, String> {
                     .collect::<HashMap<String, String>>()
             })
             .filter(|m| !m.is_empty());
-        return Ok(DownloadRequest {
+        return Ok(vec![DownloadRequest {
             url: joined,
             filename: String::new(),
             save_dir: str_field(&v, "saveDir"),
@@ -52,59 +51,28 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<DownloadRequest, String> {
             method: None,
             body: None,
             audio_url: None,
-        });
+        }]);
     }
 
-    // 形态 B：items 数组（每项是一个 DownloadRequest）
-    if let Some(items) = v.get("items").and_then(|i| i.as_array()) {
-        let parsed: Vec<DownloadRequest> = items
-            .iter()
-            .filter_map(|item| serde_json::from_value::<DownloadRequest>(item.clone()).ok())
-            .collect();
+    if let Some(items) = v.get_mut("items").filter(|items| items.is_array()) {
+        let mut parsed: Vec<DownloadRequest> = serde_json::from_value(items.take())
+            .map_err(|e| format!("invalid download items: {e}"))?;
         if parsed.is_empty() {
-            return Err("items is empty or invalid".to_string());
+            return Err("items is empty".to_string());
         }
-        let joined = parsed
-            .iter()
-            .map(|d| d.url.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if joined.is_empty() {
-            return Err("no valid urls in items".to_string());
+        for (index, item) in parsed.iter_mut().enumerate() {
+            let trimmed_start = item.url.trim_start();
+            let start = item.url.len() - trimmed_start.len();
+            let url = trimmed_start.trim_end();
+            if url.is_empty() || url.contains(['\r', '\n']) {
+                return Err(format!("item {} must contain one URL", index + 1));
+            }
+            item.url.truncate(start + url.len());
+            if start != 0 {
+                drop(item.url.drain(..start));
+            }
         }
-        // 共享首个非空 cookies / referrer / headers。
-        let cookies = parsed
-            .iter()
-            .map(|d| d.cookies.clone())
-            .find(|c| !c.is_empty())
-            .unwrap_or_default();
-        let referrer = parsed
-            .iter()
-            .map(|d| d.referrer.clone())
-            .find(|r| !r.is_empty())
-            .unwrap_or_default();
-        let save_dir = parsed
-            .iter()
-            .map(|d| d.save_dir.clone())
-            .find(|s| !s.is_empty())
-            .unwrap_or_default();
-        let headers = parsed
-            .iter()
-            .find_map(|d| d.headers.clone().filter(|h| !h.is_empty()));
-        return Ok(DownloadRequest {
-            url: joined,
-            filename: String::new(),
-            save_dir,
-            referrer,
-            cookies,
-            headers,
-            file_size: None,
-            mime_type: None,
-            method: None,
-            body: None,
-            audio_url: None,
-        });
+        return Ok(parsed);
     }
 
     Err("expected `urls` array or `items` array".to_string())
@@ -125,7 +93,10 @@ mod tests {
     #[test]
     fn parse_batch_urls_form_joins_and_carries_shared_fields() {
         let body = br#"{"urls":["https://a.com/1.zip","https://b.com/2.zip"],"saveDir":"D:/dl","referrer":"https://p.com/","cookies":"s=1"}"#;
-        let dl = parse_batch(body).unwrap();
+        let parsed = parse_batch(body).unwrap();
+        let [dl] = parsed.as_slice() else {
+            panic!("expected one legacy request")
+        };
         assert_eq!(dl.url, "https://a.com/1.zip\nhttps://b.com/2.zip");
         assert_eq!(dl.save_dir, "D:/dl");
         assert_eq!(dl.referrer, "https://p.com/");
@@ -133,17 +104,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_batch_items_form_uses_first_non_empty_cookies() {
-        let body = br#"{"items":[{"url":"https://a.com/1.zip","cookies":"s=1"},{"url":"https://b.com/2.zip","saveDir":"D:/dl"}]}"#;
-        let dl = parse_batch(body).unwrap();
-        assert_eq!(dl.url, "https://a.com/1.zip\nhttps://b.com/2.zip");
-        assert_eq!(dl.cookies, "s=1");
-        assert_eq!(dl.save_dir, "D:/dl");
-    }
-
-    #[test]
     fn parse_batch_rejects_invalid_input() {
-        let cases: &[&[u8]] = &[br#"{"urls":[]}"#, br#"{}"#, b"not json"];
+        let cases: &[&[u8]] = &[
+            br#"{"urls":[]}"#,
+            br#"{"items":[]}"#,
+            br#"{"items":[{"url":"https://a/one.zip"},{}]}"#,
+            br#"{"items":[{"url":" "}]}"#,
+            br#"{"items":[{"url":"https://a/one.zip\nhttps://a/two.zip"}]}"#,
+            br#"{"items":[{"url":"https://a/one.zip\rhttps://a/two.zip"}]}"#,
+            br#"{}"#,
+            b"not json",
+        ];
         for body in cases {
             assert!(parse_batch(body).is_err(), "expected error for {body:?}");
         }
