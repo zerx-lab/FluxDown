@@ -19,11 +19,13 @@ pub enum FileKind {
     Document,
     Image,
     Archive,
+    /// 由调用方的真实目录事实指定，不从文件名或扩展名推断。
+    Directory,
     Other,
 }
 
 impl FileKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Application,
         Self::DiskImage,
         Self::Mobile,
@@ -32,6 +34,7 @@ impl FileKind {
         Self::Document,
         Self::Image,
         Self::Archive,
+        Self::Directory,
         Self::Other,
     ];
 
@@ -46,6 +49,7 @@ impl FileKind {
             Self::Document => "document",
             Self::Image => "image",
             Self::Archive => "archive",
+            Self::Directory => "directory",
             Self::Other => "other",
         }
     }
@@ -55,8 +59,8 @@ impl FileKind {
         Self::ALL.into_iter().find(|kind| kind.wire_name() == name)
     }
 
-    /// 文件名 → 大类：取最后一个 `.` 之后的扩展名（大小写不敏感）；无扩展名、扩展名为空或
-    /// 含 `/` 时为 [`FileKind::Other`]。
+    /// 普通文件名 → 大类：取最后一个 `.` 之后的扩展名（大小写不敏感）；无扩展名、
+    /// 扩展名为空或含 `/` 时为 [`FileKind::Other`]。目录须由调用方显式指定。
     #[must_use]
     pub fn of_name(name: &str) -> Self {
         let Some((_, extension)) = name.rsplit_once('.') else {

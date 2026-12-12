@@ -78,6 +78,16 @@ describe('builtin packs', () => {
     expect(iconPackState('custom:missing').chain).toEqual(system.chain)
   })
 
+  test('directories bypass exact filenames and extensions for every selected pack', () => {
+    for (const selection of ['builtin:system', 'builtin:lucide', 'builtin:material', 'builtin:catppuccin']) {
+      const state = iconPackState(selection)
+      const directory = resolveFileIcon(state, 'movie.mkv', 'directory')
+      expect(directory).not.toBeUndefined()
+      expect(directory).toEqual(resolveFileIcon(state, 'readme', 'directory'))
+      expect(directory?.svg.text).not.toEqual(resolveFileIcon(state, 'movie.mkv', 'video')?.svg.text)
+    }
+  })
+
   test('file kinds come from the shared table', () => {
     expect(fileKindOf('Movie.MKV')).toBe('video')
     expect(fileKindOf('backup.tar.gz')).toBe('archive')
