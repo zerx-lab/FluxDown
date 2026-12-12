@@ -11,12 +11,21 @@ FluxDown has a BitTorrent engine built in (powered by librqbit) — you don't ne
 
 - **Magnet links** — paste a `magnet:` link into the New Download dialog exactly like an HTTP URL.
 - **.torrent files** — open one from the New Download dialog's file picker, or associate `.torrent` files with FluxDown in *Settings → General → Associate .torrent Files*. Once associated, double-clicking a `.torrent` file anywhere on your system opens FluxDown and starts the download directly. (Windows only; this writes a per-user registry association and doesn't require administrator rights.)
+- **Already downloaded a `.torrent`?** Select its completed task alone and choose **Create download from torrent**. FluxDown reads the file on the download host, so you don't need to copy it from a remote NAS to your phone or browser. The file must still be there and must not be a folder.
 
 <!-- TODO(screenshot): Settings → General, "Associate .torrent Files" toggle -->
 
+An HTTP link to a `.torrent` downloads the torrent file itself. Once it finishes, choose **Create download from torrent** on that task. FluxDown reads the file on the download host, so you don't need to copy it to your device.
+
 ## Selecting files
 
-Multi-file torrents show a checklist of every file inside, with size, before the download starts — uncheck anything you don't want and FluxDown only fetches the files you selected. The same window also lets you change the name: the file name for a single-file torrent (the original extension is kept if you leave it out), the folder name for a multi-file one; the desktop app and the web UI also let you change the save location there. Clicking **Cancel** in that window deletes the task instead of leaving it paused.
+For multi-file torrents, expand folders to choose files. Checking a folder selects everything inside, even if it's collapsed. Search by relative path or filter by type, size, or extension to narrow the list. Matching folders expand, and checking a folder now affects only matching files. Clearing the filters restores the previous view.
+
+Sort entries within a folder by name or size. On desktop and Web, <kbd>Shift</kbd>+click to select or deselect a range of visible files.
+
+Choose a save location on the download host and a name for the file or, for multi-file torrents, the outer folder. A single file keeps its original extension if you omit it. Select at least one file to start. **Cancel** deletes the task instead of leaving it paused.
+
+A completed task shows a folder icon only when its main output is a directory.
 
 <!-- TODO(screenshot): New Download dialog file-selection list for a multi-file torrent -->
 
