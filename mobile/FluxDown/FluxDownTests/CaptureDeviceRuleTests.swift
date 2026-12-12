@@ -177,7 +177,7 @@ struct CaptureDeviceRuleTests {
             let form = NewDownloadForm(state: HostState(), confirmation: CaptureConfirmation(capture, sessionGeneration: 1))
             #expect(form.entries.map(\.url) == [link])
             // The test target does not inherit the app target's compilation conditions.
-            let storeBuild = BuildFlavor.key(full: "full", store: "store") == "store"
+            let storeBuild = !P2PLink.supportsSubmission
             #expect(form.captureBlocksRemote(form.entries) == storeBuild)
             #expect(NewDownloadForm.blocksP2PSubmission(form.entries) == storeBuild)
         }
@@ -186,7 +186,7 @@ struct CaptureDeviceRuleTests {
     @Test @MainActor func wrappedStoreP2PDoesNotBlockQueuedHTTPConfirmation() throws {
         let http = try deepLink("https://host.test/a.zip")
         let magnet = try deepLink("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
-        let storeBuild = BuildFlavor.key(full: "full", store: "store") == "store"
+        let storeBuild = !P2PLink.supportsSubmission
 
         var httpFirst = CaptureConfirmation(http, sessionGeneration: 1)
         let appendedMagnet = httpFirst.append(magnet, sessionGeneration: 1)

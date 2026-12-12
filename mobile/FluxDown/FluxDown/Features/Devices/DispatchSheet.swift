@@ -205,7 +205,9 @@ final class DispatchModel {
             let name = single && !typedName.isEmpty ? typedName : entry.fileName
             return DispatchItem(entry: entry, fileName: name.isEmpty ? nil : name)
         }
-        let summary = await Dispatcher.run(items, to: target, saveDir: dir, agent: container.agent) { done = $0 }
+        let summary = await Dispatcher.run(
+            items, to: target, saveDir: dir, agent: container.agent, progress: { done = $0 }
+        )
         guard let failure = Dispatcher.announce(summary, target: target, toasts: container.toasts) else { return true }
         // 只保留失败的链接，成功的不会被重复下发。
         urlText = summary.failedEntries.map { $0.toText() }.joined(separator: "\n")
