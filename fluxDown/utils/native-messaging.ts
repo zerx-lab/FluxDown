@@ -199,7 +199,7 @@ async function sendMessage(
   const receipt = captureReceipt(reply.data);
   const malformedDownload =
     (action === "download" || action === "batch_download") && typeof reply.success !== "boolean";
-  const uncertain = malformedDownload || hasUnknownCaptureOutcome(reply.data);
+  const uncertain = malformedDownload || hasUnknownCaptureOutcome(reply.data, receipt);
   return {
     success: reply.success === true,
     unsafeToReplay: receipt?.unsafeToReplay,
@@ -209,7 +209,7 @@ async function sendMessage(
     tasks: Array.isArray(reply.tasks) ? (reply.tasks as TaskBrief[]) : undefined,
     data: reply.data,
     ...(uncertain ? { deliveryUncertain: true } as const : {}),
-    ...(reply.success === false && !uncertain && !receipt?.unsafeToReplay && (reply.message === "app_not_reached" || reply.message === "native_messaging_unavailable" ||
+    ...(reply.success === false && !uncertain && !receipt && (reply.message === "app_not_reached" || reply.message === "native_messaging_unavailable" ||
       reply.message === "postMessage failed") ? { deliveryNotSent: true } as const : {}),
   };
 }

@@ -266,11 +266,21 @@ if (process.env[isolated] !== "1") {
     { fallbackOnReject: true, channel: undefined },
     { fallbackOnReject: false, channel: undefined },
     { fallbackOnReject: true, channel: "local" as const },
-  ])("quiet desktop rejection preserves browser retry policy: %o", async ({ fallbackOnReject, channel }) => {
+  ])("a quiet confirmed desktop rejection overrides the legacy uncertainty marker: %o", async ({ fallbackOnReject, channel }) => {
     sync.data.settings = { ...sync.data.settings as object, fallbackOnReject, notifyLocalTask: true };
+    nativeDownloadReply = {
+      success: false,
+      message: "daemon capture create failed: download rejected",
+      data: {
+        quiet: true, deliveryStatus: "uncertain",
+        taskIds: [], accepted: 0, createdCount: 0, creationUnknown: 0,
+        rejected: 1, unknown: 0, unattempted: 0,
+      },
+    };
 
     const outcome = await sendToFluxDown({ url: href, filename: "report.pdf", origin: "intercept", channel });
-    expect(outcome).toMatchObject(rejection);
+    expect(outcome).toMatchObject({ success: false, message: nativeDownloadReply.message });
+    expect(outcome.deliveryUncertain).toBeUndefined();
     await fallbackAfterSendFailure(outcome);
 
     expect(notices).toEqual([]);
@@ -292,9 +302,11 @@ if (process.env[isolated] !== "1") {
     expect(retried).toEqual([]);
   });
 
-  test("a lost GET capture stays cancelled without retry, fallback, or a success claim", async () => {
+  test("a legacy-only lost GET capture stays cancelled without retry, fallback, or a success claim", async () => {
     useWireDelivery = true;
-    nativeDownloadReply = lostReply;
+    nativeDownloadReply = {
+      success: false, message: "download outcome not confirmed", data: { deliveryStatus: "uncertain" },
+    };
     sync.data.settings = { ...sync.data.settings as object, fallbackOnReject: true, notifyLocalTask: false };
     const remoteUrl = "https://remote.test";
     const remoteToken = "test-token";
@@ -427,7 +439,17 @@ if (process.env[isolated] !== "1") {
     },
   );
 
-  test.each([false, true])("remote HTTP interception only falls back after a definite rejection (unknown=%s)", async (unknown) => {
+  const rejectedHttpReceipt = {
+    taskIds: [], accepted: 0, createdCount: 0, creationUnknown: 0,
+    rejected: 1, unknown: 0, unattempted: 0,
+  };
+  test.each([
+    ["legacy refusal", { ...rejection, code: "queue_full" }, true],
+    ["confirmed receipt", { ...rejection, data: rejectedHttpReceipt }, true],
+    ["incomplete receipt", { ...rejection, data: { ...rejectedHttpReceipt, rejected: 0 } }, false],
+    ["legacy uncertainty", lostReply, false],
+    ["unknown receipt", { ...rejection, data: { ...rejectedHttpReceipt, rejected: 0, unknown: 1 } }, false],
+  ] as const)("remote HTTP interception only falls back after a definite rejection (%s)", async (_case, reply, restore) => {
     useWireDelivery = true;
     sync.data.settings = { ...sync.data.settings as object, fallbackOnReject: true, notifyRemoteTask: false };
     const remoteUrl = "https://remote.test";
@@ -440,7 +462,7 @@ if (process.env[isolated] !== "1") {
     const remoteFetch = spyOn(globalThis, "fetch").mockImplementation(async (address) =>
       String(address).endsWith("/ping")
         ? Response.json({ message: "pong" })
-        : Response.json(unknown ? lostReply : { ...rejection, code: "queue_full" }, { status: 503 }));
+        : Response.json(reply, { status: 503 }));
     try {
       expect(await effectiveRemoteMode()).toBe("always");
       const details = request("main_frame", href);
@@ -454,10 +476,10 @@ if (process.env[isolated] !== "1") {
       expect(cancelled).toEqual([item.id]);
       expect(remoteFetch.mock.calls.map(([address, init]) => [address, init?.method])).toEqual([
         [`${remoteUrl}/download`, "POST"],
-        ...(unknown ? [[`${remoteUrl}/ping`, "GET"]] : []),
+        ...(!restore ? [[`${remoteUrl}/ping`, "GET"]] : []),
       ]);
       expect(nativeFrames).toEqual([]);
-      expect(retried.map((retry) => retry.url)).toEqual(unknown ? [] : [href]);
+      expect(retried.map((retry) => retry.url)).toEqual(restore ? [href] : []);
     } finally {
       remoteFetch.mockRestore();
     }
@@ -484,7 +506,7 @@ if (process.env[isolated] !== "1") {
     }
   });
 
-  test("an unmarked HTTP partial batch keeps counts without authorizing replay", async () => {
+  test("a confirmed partial HTTP batch keeps counts and prohibits replay without marking delivery uncertain", async () => {
     const items = [{ url: href }, { url: file }, { url: "https://press.test/untouched.zip" }];
     const remote = { remoteUrl: "https://remote.test", remoteToken: "test-token" };
     const receipt = {
@@ -501,7 +523,7 @@ if (process.env[isolated] !== "1") {
         success: false, unsafeToReplay: true, acceptedBatchItems: 2, skippedBatchItems: 1,
         message: rejection.message, captureReceipt: receipt, channel: "remote",
       });
-      expect(result.deliveryUncertain).toBe(true);
+      expect(result.deliveryUncertain).toBeUndefined();
     } finally {
       remoteFetch.mockRestore();
     }
@@ -917,6 +939,31 @@ if (process.env[isolated] !== "1") {
   });
 
   if (process.env.FIREFOX) {
+    test.each(["blocking ready", "cold blocking"] as const)(
+      "Firefox preserves the original request host's exclusion on a final-only redirect (%s)",
+      async (path) => {
+        local.data[profilesKey] = { "excluded.test": { intercept: "never" }, "cdn.test": { intercept: "always" } };
+        syncTabPageUrl(seq, PAGE, "document");
+        await loadServiceWorkerScopes();
+        if (path === "blocking ready") await currentPolicy();
+        const releasePolicy = path === "cold blocking" ? holdPolicies() : undefined;
+
+        const first = request("main_frame", `https://excluded.test/archive/${seq}`);
+        onBeforeRequest.emit(first);
+        onBeforeRedirect.emit({ ...first, statusCode: 302, redirectUrl: file } as Redirect);
+        const last = { ...first, url: file };
+        onBeforeRequest.emit(last);
+        expect(headers(last, attachment)).toBeUndefined();
+        releasePolicy?.();
+
+        const item = download(file, file, PAGE);
+        delete item.finalUrl;
+        await decideDownload(item, "onCreated");
+        expect(cancelled).toEqual([]);
+        expect(sent).toEqual([]);
+      },
+    );
+
     test.each(["onCreated"] as const)(
       "Firefox final-only redirect keeps the click's filename suggestions and browser source (%s)",
       async (path) => {

@@ -3,6 +3,7 @@
  */
 
 import { browser } from "wxt/browser";
+import { hostOf } from "@/rules/url";
 import { normalizeDomainList } from "./domain-exclusion";
 import {
   DEFAULT_SITE_PROFILE,
@@ -507,6 +508,8 @@ export async function resetSettings(): Promise<void> {
  */
 export interface DownloadItemInfo {
   url: string;
+  /** A distinct original request URL also participates in site exclusions. */
+  originalUrl?: string;
   fileSize?: number;
   mime?: string;
   filename?: string;
@@ -546,7 +549,7 @@ export function downloadInterceptionDecision(
 ): "intercept" | "release" | "excluded" {
   if (!settings.enabled) return "release";
 
-  const { url, fileSize, mime, filename, referrerUrl, pageUrl, sourcePageUrl, requestPolicy } = item;
+  const { url, originalUrl, fileSize, mime, filename, referrerUrl, pageUrl, sourcePageUrl, requestPolicy } = item;
 
   // #658：FluxDown 远程 Web UI（settings.remoteUrl 指向的 fluxdown_server）上发起
   // 的"下载已完成文件到本地"请求，不应被扩展再次拦截并回投同一远端，
@@ -580,6 +583,10 @@ export function downloadInterceptionDecision(
     const { intercept } = profileFor(profiles, host).profile;
     if (intercept === "never") return "excluded";
     if (intercept === "always") forceIntercept = true;
+  }
+  if (originalUrl && originalUrl !== url) {
+    const originalHost = hostOf(originalUrl);
+    if (originalHost && profileFor(profiles, originalHost).profile.intercept === "never") return "excluded";
   }
   if (requestPolicy) {
     const { intercept } = profileFor(profiles, new URL(requestPolicy.origin).hostname).profile;

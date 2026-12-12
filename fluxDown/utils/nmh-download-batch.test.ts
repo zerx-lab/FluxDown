@@ -39,15 +39,18 @@ test("an action rejection after admission does not replay the prefix through leg
   expect(captureReceiptsOf(response.data)).toEqual([{ id: "admitted", itemIndex: 0 }]);
 });
 
-test("a pre-send refusal after one batch chunk was admitted cannot trigger whole-batch fallback", async () => {
+test("a final pre-send refusal after admission accounts for the unsent chunk without replaying the batch", async () => {
   const response = await sendNmhBatch(
-    [["first"], ["second"]],
+    [["first"], ["second", "third"]],
     async ([item]) => item === "first"
       ? { success: true, data: { transactionIds: ["admitted"] } }
       : { success: false, message: "capture unavailable", deliveryNotSent: true },
     unexpectedLegacy,
   );
   expect(response.deliveryNotSent).toBeUndefined();
+  expect(response).toMatchObject({
+    success: false, unsafeToReplay: true, acceptedBatchItems: 1, skippedBatchItems: 2,
+  });
   expect(captureReceiptsOf(response.data)).toEqual([{ id: "admitted", itemIndex: 0 }]);
 });
 

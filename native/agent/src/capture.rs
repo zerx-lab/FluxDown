@@ -92,18 +92,16 @@ struct Confirming<'a> {
     capture: &'a CaptureService,
     id: &'a str,
     queued: bool,
-    accepted: bool,
+    outcome: Option<CaptureOutcome>,
 }
 
 impl Drop for Confirming<'_> {
     fn drop(&mut self) {
-        let outcome = if self.accepted {
-            CaptureOutcome::Accepted
-        } else if self.queued {
+        let outcome = self.outcome.unwrap_or(if self.queued {
             CaptureOutcome::Uncertain
         } else {
             CaptureOutcome::Failed
-        };
+        });
         self.capture.record_outcome(self.id, Some(outcome));
     }
 }
@@ -798,13 +796,17 @@ impl CaptureService {
             capture: self,
             id: transaction_id,
             queued: false,
-            accepted: false,
+            outcome: None,
         };
         let created = self
             .create(spec, None, false, Some(&mut confirming.queued))
-            .await?;
-        confirming.accepted = true;
-        Ok(created)
+            .await;
+        confirming.outcome = match &created {
+            Ok(_) => Some(CaptureOutcome::Accepted),
+            Err(error) if error.not_submitted() => Some(CaptureOutcome::Failed),
+            Err(_) => None,
+        };
+        created
     }
 
     async fn create(
@@ -1263,11 +1265,16 @@ pub enum CaptureError {
 }
 
 impl CaptureError {
-    fn outcome_unknown(&self, queued: bool) -> bool {
+    fn not_submitted(&self) -> bool {
         matches!(self, Self::Daemon(error)
-            if error.reason == Some(fluxdown_protocol::ErrorReason::RpcReplyLost)
-                || (queued
-                    && matches!(error.code, ApplicationErrorCode::Unavailable | ApplicationErrorCode::Timeout)))
+            if error.reason == Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted))
+    }
+
+    fn outcome_unknown(&self, queued: bool) -> bool {
+        !self.not_submitted()
+            && matches!(self, Self::Daemon(error)
+                if error.reason == Some(fluxdown_protocol::ErrorReason::RpcReplyLost)
+                    || (queued && matches!(error.code, ApplicationErrorCode::Unavailable | ApplicationErrorCode::Timeout)))
     }
 }
 
@@ -1516,7 +1523,21 @@ pub(crate) mod tests {
             ))
         });
         let after_queue = service_with_daemon(json!({}), Arc::new(unavailable));
-        for (capture, expected) in [(&disconnected, "failed"), (&after_queue, "uncertain")] {
+        let drained = service_with_daemon(
+            json!({}),
+            Arc::new(crate::daemon_client::DaemonClient::answering(|_| {
+                Err(RpcErrorObject::application(
+                    "daemon unavailable",
+                    RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                        .with_reason(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted),
+                ))
+            })),
+        );
+        for (capture, expected) in [
+            (&disconnected, "failed"),
+            (&drained, "failed"),
+            (&after_queue, "uncertain"),
+        ] {
             let id = queued_capture(capture, captured()).await;
             assert!(matches!(
                 capture.resolve(&id, true, false, false, false, None).await,
@@ -1527,6 +1548,44 @@ pub(crate) mod tests {
                 capture.statuses(std::slice::from_ref(&id)).await[&id],
                 expected
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_capture_receipt_distinguishes_drained_command_from_lost_reply() {
+        use fluxdown_protocol::ErrorReason;
+
+        for (reason, unknown) in [
+            (ErrorReason::RpcRequestNotSubmitted, false),
+            (ErrorReason::RpcReplyLost, true),
+        ] {
+            let daemon = crate::daemon_client::DaemonClient::answering(move |_| {
+                Err(RpcErrorObject::application(
+                    "daemon unavailable",
+                    RpcErrorData::new(ApplicationErrorCode::Unavailable, true).with_reason(reason),
+                ))
+            });
+            let capture = service_with_daemon(
+                json!({ "download.silent_download": true }),
+                Arc::new(daemon),
+            );
+            let submission = capture
+                .submit_with_receipt(vec![captured(), captured()], CaptureOrigin::External)
+                .await;
+            let super::CaptureSubmission::Quiet {
+                receipt,
+                error: Some(_),
+                ..
+            } = submission
+            else {
+                panic!("expected failed silent capture");
+            };
+            assert_eq!(receipt.accepted, 0);
+            assert_eq!(receipt.rejected, usize::from(!unknown));
+            assert_eq!(receipt.unknown, usize::from(unknown));
+            assert_eq!(receipt.unattempted, 1);
+            assert_eq!(receipt.outcome_unknown, unknown);
+            assert_eq!(receipt.unsafe_to_replay, unknown);
         }
     }
 

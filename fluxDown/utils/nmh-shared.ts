@@ -25,10 +25,12 @@ type SharedFailure = "native_messaging_unavailable" | "timeout" | "port disconne
 export type SharedReply = Record<string, unknown>;
 
 /** A capture reached the agent but the daemon did not confirm its outcome. */
-export function hasUnknownCaptureOutcome(data: unknown): boolean {
-  return data !== null && typeof data === "object" &&
-    (("outcomeUnknown" in data && data.outcomeUnknown === true) ||
-     ("deliveryStatus" in data && data.deliveryStatus === "uncertain"));
+export function hasUnknownCaptureOutcome(data: unknown, receipt?: CaptureReceipt): boolean {
+  if (data === null || typeof data !== "object") return false;
+  if ("outcomeUnknown" in data && data.outcomeUnknown === true) return true;
+  // New hosts also mark definite failures as uncertain for older extensions.
+  const counts = receipt ?? captureReceipt(data);
+  return counts ? counts.unknown > 0 : "deliveryStatus" in data && data.deliveryStatus === "uncertain";
 }
 
 export interface CaptureReceipt {
@@ -53,6 +55,7 @@ function isCaptureReceipt(data: unknown): data is CaptureReceipt {
   return Array.isArray(taskIds) && taskIds.every((id) => typeof id === "string") &&
     isCount(accepted) && isCount(createdCount) && isCount(creationUnknown) &&
     isCount(rejected) && isCount(unknown) && isCount(unattempted) &&
+    taskIds.length <= accepted && createdCount + creationUnknown <= accepted &&
     (unsafeToReplay === undefined || unsafeToReplay === true);
 }
 

@@ -30,7 +30,7 @@ export async function sendNmhBatch<T>(
       )) {
         return sendLegacy();
       }
-      let skipped = receipt?.unattempted ?? 0;
+      let skipped = result.deliveryNotSent ? chunk.length : receipt?.unattempted ?? 0;
       for (let i = sentChunks + 1; i < chunks.length; i++) skipped += chunks[i].length;
       if (!partial && !skipped) return result;
       return {

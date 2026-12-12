@@ -75,13 +75,13 @@ async function postJson(
   url: string,
   cfg: RemoteServerConfig,
   body: unknown,
-  kind: "admission" | "status" = "admission",
+  captureItems?: number,
 ): Promise<ApiResponse> {
   if (!cfg.remoteUrl) {
     return { success: false, message: "remote_not_configured" };
   }
 
-  const isAdmission = kind === "admission";
+  const isAdmission = captureItems !== undefined;
   let resp: Response;
   try {
     resp = await fetch(url, {
@@ -103,12 +103,17 @@ async function postJson(
 
   const reply = await resp.json().catch(() => null) as Record<string, unknown> | null;
   const receipt = isAdmission ? captureReceipt(reply?.data) : undefined;
-  const uncertain = isAdmission && hasUnknownCaptureOutcome(reply?.data);
+  const uncertain = isAdmission && hasUnknownCaptureOutcome(reply?.data, receipt);
 
   if (!resp.ok || reply?.success !== true || uncertain) {
     const authRefusal = resp.status === 401 || resp.status === 403;
-    // Only an explicit FluxDown pre-admission rejection proves that no task
-    // was created. A proxy error or an old host's unmarked 5xx cannot.
+    // A silent capture can fail with HTTP 503 after attempting part of a
+    // submission. Only a receipt accounting for the entire request resolves it.
+    const failedReceipt = resp.status === 503 && reply?.success === false && receipt &&
+        receipt.rejected + receipt.unknown > 0 &&
+        receipt.accepted + receipt.rejected + receipt.unknown + receipt.unattempted === captureItems
+      ? receipt : undefined;
+    // Without a complete receipt, retain the legacy pre-admission markers.
     const refused = reply?.success === false && (
       (resp.status === 503 && reply.code === "queue_full") ||
       (reply.code === "capture_rejected" && (authRefusal || resp.status === 400 || resp.status === 404))
@@ -119,8 +124,11 @@ async function postJson(
         ? reply.message
         : resp.ok ? "remote_bad_response: not a FluxDown JSON reply" : `HTTP ${resp.status}`;
     return {
-      ...postFailure(message, uncertain || (isAdmission && !refused)),
-      ...(receipt ? { captureReceipt: receipt, unsafeToReplay: receipt.unsafeToReplay } : {}),
+      ...postFailure(message, uncertain || (isAdmission && !refused && !failedReceipt)),
+      ...(failedReceipt ? {
+        captureReceipt: failedReceipt,
+        unsafeToReplay: failedReceipt.accepted > 0 ? true : failedReceipt.unsafeToReplay,
+      } : {}),
       ...(reply?.data !== undefined ? { data: reply.data } : {}),
     };
   }
@@ -138,7 +146,7 @@ export async function remoteSendDownloadRequest(
   req: DownloadRequest,
   cfg: RemoteServerConfig,
 ): Promise<ApiResponse> {
-  return postJson(`${cfg.remoteUrl}/download`, cfg, req);
+  return postJson(`${cfg.remoteUrl}/download`, cfg, req, 1);
 }
 
 /** 批量投递下载请求：POST {remoteUrl}/download/batch，body 为 {items:[...]} */
@@ -146,7 +154,7 @@ export async function remoteSendBatchDownloadRequest(
   items: BatchDownloadItem[],
   cfg: RemoteServerConfig,
 ): Promise<ApiResponse> {
-  return postJson(`${cfg.remoteUrl}/download/batch`, cfg, { items });
+  return postJson(`${cfg.remoteUrl}/download/batch`, cfg, { items }, items.length);
 }
 
 /** Poll the HTTP server that admitted the capture, using its takeover credentials. */
@@ -154,7 +162,7 @@ export async function remoteCaptureStatus(
   transactionIds: string[],
   cfg: RemoteServerConfig,
 ): Promise<ApiResponse> {
-  return postJson(`${cfg.remoteUrl}/download/status`, cfg, { transactionIds }, "status");
+  return postJson(`${cfg.remoteUrl}/download/status`, cfg, { transactionIds });
 }
 
 type RemoteTask = Omit<import("./native-messaging").TaskBrief, "speed">;
