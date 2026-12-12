@@ -1620,12 +1620,16 @@ async fn archive_plugin_unsafe_directories_do_not_escape_base() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn archive_plugin_group_preserves_member_tree_under_authorized_base() {
     use fluxdown_engine::category_route::CategoryRoute;
-    use fluxdown_engine::download_manager::{CreateGroupSpec, GroupItemSpec};
+    use fluxdown_engine::download_manager::{CreateGroupSpec, GroupItemSpec, TaskDonePhase};
     let work = std::env::temp_dir().join(format!("fluxdown-archive-group-{}", uniq()));
     tokio::fs::create_dir_all(&work)
         .await
         .expect("create group work");
     let body = Arc::new(vec![0x6c; 4096]);
+    // A verified copy outside the group must not replace either manifest member.
+    tokio::fs::write(work.join("existing.mp4"), body.as_slice())
+        .await
+        .unwrap();
     let (port, _server) = spawn_range_server(body.clone(), Arc::new(AtomicBool::new(false)));
     let mut engine = make_engine(&work).await;
     let script = r#"globalThis.archive = ctx => ({directories:["视频","哔哩哔哩",ctx.metadata.creatorName,ctx.metadata.collectionTitle]});"#;
@@ -1679,13 +1683,18 @@ async fn archive_plugin_group_preserves_member_tree_under_authorized_base() {
         expected.join("chapter").as_path()
     );
     assert_eq!(group.name, "chapter");
-    for _ in 0..2 {
-        let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
-            .await
-            .expect("group member finishes")
-            .expect("done channel open");
-        engine.manager.on_task_done(&done).await;
-    }
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut finished = 0;
+        while finished < 2 {
+            let done = done_rx.recv().await.expect("done channel open");
+            engine.manager.on_task_done(&done).await;
+            if matches!(done.phase, TaskDonePhase::Finished) {
+                finished += 1;
+            }
+        }
+    })
+    .await
+    .expect("group members finish");
     assert_eq!(
         tokio::fs::read(expected.join("chapter/one/one.mp4"))
             .await
