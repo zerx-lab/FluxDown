@@ -288,6 +288,7 @@ export interface DaemonCreateTaskParams {
   unattended?: boolean;
   /** 已知文件大小（字节，>0 才生效）。 */
   hintFileSize?: number | null;
+  hlsHint?: boolean;
   /** 参照文件名（浏览器捕获的原始名）：显式名缺扩展名时借它的扩展名补全。 */
   nameHint?: string | null;
   /** 分类目录路由：`request.saveDir` 为未命中时的基准目录，引擎按初始名与完成时的最终文件名定落点。 */

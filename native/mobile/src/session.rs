@@ -252,6 +252,7 @@ pub(crate) fn routed_create_params(
         // 交互式：声明了 client.selections，需要选择时请求会推到本 UI；免打扰由调用方声明。
         unattended,
         hint_file_size: None,
+        hls_hint: false,
         name_hint: None,
         category_route,
     }

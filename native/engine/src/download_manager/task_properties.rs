@@ -308,7 +308,8 @@ impl DownloadManager {
                     crate::downloader::TEMP_EXT
                 )),
             ));
-            if crate::hls_downloader::is_hls_url(&old.url)
+            if old.hls_hint
+                || crate::hls_downloader::is_hls_url(&old.url)
                 || crate::dash_downloader::is_dash_url(&old.url)
                 || self
                     .db

@@ -1585,7 +1585,9 @@ async fn run_hls_download_with_ffmpeg(
     let saved_variant = saved_checkpoint
         .as_deref()
         .and_then(parse_checkpoint_variant);
-    let confirmed_hls = saved_checkpoint.is_some();
+    // 无后缀的捕获任务由播放器明确识别为 HLS。签名过期后若拿到错误页，
+    // 不能再当普通文件重放一次并把错误内容发布为成功。
+    let confirmed_hls = saved_checkpoint.is_some() || !is_hls_url(&p.url);
     let task_ctx = crate::intercept::ctx::task_ctx(p, ProtocolKind::Hls);
     let notes = ActivityNotes::of(p);
     // 本次运行所有请求(播放列表 / 分片 / 密钥 / init 段 / 独立音轨)共享同一个请求身份,

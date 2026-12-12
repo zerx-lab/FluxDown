@@ -604,8 +604,8 @@ async fn publish_location(p: &DownloadParams) {
 
 /// 分类判断用的成品名：HLS 一律转封装为 MP4，DASH 的空名 / `.mpd` 名合流为 MP4（与启动
 /// 序幕的命名归一化一致），按 `<stem>.mp4` 预判；其余返回 `None`（用原名）。
-pub(crate) fn output_name(file_name: &str, url: &str) -> Option<String> {
-    let hls = crate::hls_downloader::is_hls_url(url);
+pub(crate) fn output_name(file_name: &str, url: &str, hls_hint: bool) -> Option<String> {
+    let hls = hls_hint || crate::hls_downloader::is_hls_url(url);
     let dash = crate::dash_downloader::is_dash_url(url)
         && (file_name.is_empty() || file_name.to_ascii_lowercase().ends_with(".mpd"));
     if !hls && !dash {
@@ -640,7 +640,7 @@ pub(crate) async fn route_before_start(p: &mut DownloadParams) -> Result<(), cra
         return Ok(());
     };
     let source = source_address(&row.origin_url, &row.url);
-    let output = output_name(&p.file_name, &p.url);
+    let output = output_name(&p.file_name, &p.url, row.hls_hint);
     let name = output.as_deref().unwrap_or(&p.file_name);
     let category_dir = route.save_dir_for(name, &p.url, source).map(str::to_owned);
     let mut target = category_dir
@@ -1204,23 +1204,27 @@ mod tests {
     fn streaming_outputs_are_classified_as_mp4() {
         use super::output_name;
         assert_eq!(
-            output_name("clip.ts", "https://cdn.test/live/index.m3u8").as_deref(),
+            output_name("clip.ts", "https://cdn.test/encfile?sign=abc", true).as_deref(),
             Some("clip.mp4")
         );
         assert_eq!(
-            output_name("", "https://cdn.test/live/index.m3u8").as_deref(),
+            output_name("clip.ts", "https://cdn.test/live/index.m3u8", false).as_deref(),
+            Some("clip.mp4")
+        );
+        assert_eq!(
+            output_name("", "https://cdn.test/live/index.m3u8", false).as_deref(),
             Some("index.mp4")
         );
         assert_eq!(
-            output_name("manifest.mpd", "https://cdn.test/v/manifest.mpd").as_deref(),
+            output_name("manifest.mpd", "https://cdn.test/v/manifest.mpd", false).as_deref(),
             Some("manifest.mp4")
         );
         // DASH 的显式非 .mpd 名原样使用；普通链接不预判。
         assert_eq!(
-            output_name("movie.mkv", "https://cdn.test/v/manifest.mpd"),
+            output_name("movie.mkv", "https://cdn.test/v/manifest.mpd", false),
             None
         );
-        assert_eq!(output_name("a.ts", "https://cdn.test/a.ts"), None);
+        assert_eq!(output_name("a.ts", "https://cdn.test/a.ts", false), None);
     }
     #[test]
     fn archive_folder_is_one_safe_filesystem_component() {

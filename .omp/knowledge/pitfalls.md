@@ -258,6 +258,8 @@
 
 ## 浏览器扩展
 
+- **无后缀 HLS 清单要保留协议证据，清单大小不能当视频大小**：腾讯妙思的签名地址路径是 `/encfile`，响应为 `application/vnd.apple.mpegurl`。若只传文件名和长度，引擎会直接保存清单文本并显示 MP4 下载完成。扩展自动档和指定画质都传 HLS MIME，agent 对单链接 GET 提取 `hlsHint`、忽略清单长度；引擎按原始地址请求、随任务持久化标记，换源时清除 → `fluxDown/utils/media-candidates.ts`、`native/agent/src/capture.rs::capture_hints`、`native/engine/src/protocol_proxy.rs::DownloadProtocol::for_source`，回归 `captured_hls_`。
+
 - Chrome 下 Tampermonkey 的 `redirect: error` 会启用 fetch 模式，不能只靠 GM 的 `timeout`；`userscript/fluxdown.user.js` 对下载 POST 独立计时，迟到回执不得再触发浏览器回退。
 
 另见 AGENTS.md §4：插件页面脚本只经浏览器 `userScripts` API 执行。

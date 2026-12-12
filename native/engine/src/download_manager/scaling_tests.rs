@@ -32,6 +32,7 @@ fn queued(task_id: &str, url: &str, queue_id: &str, torrent: bool) -> QueuedTask
         cookies: String::new(),
         referrer: String::new(),
         hint_file_size: 0,
+        hls_hint: false,
         torrent_file_bytes: if torrent { vec![1, 2, 3] } else { Vec::new() },
         proxy_url: String::new(),
         user_agent: String::new(),

@@ -601,6 +601,44 @@ describe("同一媒体的多份清单与画质档", () => {
 });
 
 describe("播放列表与分片的归属", () => {
+  test("无后缀 HLS 可分别由响应类型或已解析的清单正文识别", () => {
+    const url = "https://cdn.example.com/encfile?sign=a%2Fb";
+    const mimeOnly = buildMediaCandidates([
+      resource({ url, mimeType: "Application/Vnd.Apple.MpegURL; charset=utf-8", size: 20487 }),
+    ], { fallbackTitle: "Video" });
+    const bodyOnly = buildMediaCandidates([
+      resource({ url, mimeType: "application/octet-stream", size: 20487 }),
+    ], { fallbackTitle: "Video", hlsPlaylists: [{ url, playlist: { children: [], segmentDirs: [] } }] });
+    for (const [candidate] of [mimeOnly, bodyOnly]) {
+      expect(candidate.source).toBe("hls");
+      expect(candidate.variants[0].videoUrl).toBe(url);
+      expect(candidate.variants[0].mimeType).toBe("application/vnd.apple.mpegurl");
+      expect(candidate.variants[0].fileSize).toBeUndefined();
+    }
+  });
+
+  test("无后缀 HLS 的自动与指定画质都保留签名地址和协议，不使用清单大小", () => {
+    const url = "https://cdn.example.com/encfile?sign=a%2Fb";
+    const hd = "https://cdn.example.com/encfile?sign=hd";
+    const sd = "https://cdn.example.com/play.php?sign=sd";
+    const [candidate] = buildMediaCandidates([
+      resource({ url, mimeType: "Application/Vnd.Apple.MpegURL; charset=utf-8", size: 20487 }),
+    ], {
+      fallbackTitle: "Video",
+      hlsPlaylists: [{ url, playlist: {
+        children: [hd, sd], segmentDirs: [],
+        variants: [{ url: hd, height: 1280 }, { url: sd, height: 720 }],
+      } }],
+    });
+    expect(candidate.source).toBe("hls");
+    expect(candidate.variants.map((v) => v.videoUrl)).toEqual([url, hd, sd]);
+    for (const variant of candidate.variants) {
+      expect(variant.mimeType).toBe("application/vnd.apple.mpegurl");
+      expect(variant.fileSize).toBeUndefined();
+      expect(candidateFilename(candidate, variant)).toEndWith(".mp4");
+    }
+  });
+
   test("HLS 主列表吸收子列表与各档分片：同一视频只有一个候选", () => {
     const base = "https://test.example.com/x36";
     const resources = [

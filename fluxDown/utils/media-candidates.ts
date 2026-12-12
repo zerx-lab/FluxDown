@@ -149,14 +149,18 @@ function isFragmentResource(resource: DetectedResource): boolean {
   return isMediaFragment(resource.url, resource.mimeType);
 }
 
+const HLS_MIME = "application/vnd.apple.mpegurl";
+
+function isHlsMime(mime: string): boolean {
+  return mime.endsWith("mpegurl") || mime === "application/octet-stream-m3u8";
+}
+
 /** URL / MIME 是否为播放清单（HLS / DASH）；分片不算。 */
 export function isManifestUrl(url: string, mimeType?: string): boolean {
   if (isStreamingUrl(url) && !isMediaFragment(url, mimeType)) return true;
   const mime = mimeType?.toLowerCase().split(";", 1)[0].trim() ?? "";
   // HLS 的 MIME 写法很多（application/vnd.apple.mpegurl、audio/mpegurl、audio/x-mpegurl…）
-  return mime.endsWith("mpegurl") ||
-    mime === "application/octet-stream-m3u8" ||
-    mime === "application/dash+xml";
+  return isHlsMime(mime) || mime === "application/dash+xml";
 }
 
 function isCompleteFragmentResource(resource: DetectedResource): boolean {
@@ -276,6 +280,7 @@ function hlsQualityVariants(playlist: HlsPlaylistInfo | undefined, resourceId: s
       bandwidth: track.bandwidth,
       codec: shortCodec(track.codecs),
       frameRate: track.frameRate,
+      mimeType: HLS_MIME,
     }));
 }
 
@@ -812,13 +817,16 @@ export function buildMediaCandidates(
 
   // HLS：主播放列表吸收它引用的子列表（各档视频 / 音轨），播放列表吸收自己的分片。
   // 关联来自播放列表正文（见 `parseHlsPlaylist`），不按目录或文件名猜测。
-  const presentManifestKeys = new Set(
-    mediaResources
-      .filter((resource) => !usedResourceIds.has(resource.id) && isManifestUrl(resource.url, resource.mimeType))
-      .map((resource) => urlKey(resource.url)),
-  );
   const hlsPlaylists = new Map<string, HlsPlaylistInfo>();
   for (const entry of options.hlsPlaylists ?? []) hlsPlaylists.set(urlKey(entry.url), entry.playlist);
+  // 无后缀的签名地址也可能只在播放器读到清单正文后才能识别。
+  const isManifest = (resource: DetectedResource) =>
+    isManifestUrl(resource.url, resource.mimeType) || hlsPlaylists.has(urlKey(resource.url));
+  const presentManifestKeys = new Set(
+    mediaResources
+      .filter((resource) => !usedResourceIds.has(resource.id) && isManifest(resource))
+      .map((resource) => urlKey(resource.url)),
+  );
   const hlsParent = new Map<string, string>();
   for (const [key, playlist] of hlsPlaylists) {
     if (!presentManifestKeys.has(key)) continue;
@@ -841,7 +849,7 @@ export function buildMediaCandidates(
   };
   for (const resource of mediaResources) {
     if (usedResourceIds.has(resource.id)) continue;
-    if (isManifestUrl(resource.url, resource.mimeType)) {
+    if (isManifest(resource)) {
       const parent = hlsParent.get(urlKey(resource.url));
       if (parent) attach(parent, resource);
       continue;
@@ -855,28 +863,27 @@ export function buildMediaCandidates(
   for (const resource of mediaResources) {
     if (
       usedResourceIds.has(resource.id) ||
-      !isManifestUrl(resource.url, resource.mimeType) ||
+      !isManifest(resource) ||
       seenManifestUrls.has(urlKey(resource.url))
     ) {
       continue;
     }
     usedResourceIds.add(resource.id);
-    const mime = resource.mimeType?.toLowerCase() || "";
-    const source: MediaCandidateSource = extractExtension(resource.url) === "m3u8" ||
-      mime.includes("mpegurl")
-      ? "hls"
-      : "dash";
     const key = urlKey(resource.url);
     const related = manifestSegments.get(key) ?? [];
     const playlist = hlsPlaylists.get(key);
+    const mime = resource.mimeType?.toLowerCase().split(";", 1)[0].trim() ?? "";
+    const ext = extractExtension(resource.url);
+    const source = playlist || isHlsMime(mime) || ext === "m3u8" || ext === "m3u" ? "hls" : "dash";
     const childProtected = (playlist?.children ?? []).some((child) => hlsPlaylists.get(urlKey(child))?.protected);
     const isProtected = manifestProtected.has(key) || playlist?.protected === true || childProtected;
     const auto: MediaCandidateVariant = {
       id: `${source}:${resource.id}`,
       label: "auto",
       videoUrl: resource.url,
-      mimeType: resource.mimeType,
-      fileSize: resource.size > 0 ? resource.size : undefined,
+      // HLS 各档交给宿主的是清单，不能把清单的字节数当成视频大小。
+      mimeType: source === "hls" ? HLS_MIME : resource.mimeType,
+      fileSize: source !== "hls" && resource.size > 0 ? resource.size : undefined,
       resourceId: resource.id,
     };
     candidates.push({
@@ -887,7 +894,7 @@ export function buildMediaCandidates(
       pageUrl: options.pageUrl || resource.pageUrl,
       variants: [auto, ...hlsQualityVariants(playlist, resource.id)],
       rawResourceIds: [resource.id, ...related.map((item) => item.id)],
-      fragmentCount: related.filter((item) => !isManifestUrl(item.url, item.mimeType)).length,
+      fragmentCount: related.filter((item) => !isManifest(item)).length,
       downloadable: true,
       ...(isProtected ? { protected: true } : {}),
       ...(resource.carried ? { provisional: true } : {}),
@@ -968,7 +975,7 @@ function safeFilenamePart(value: string): string {
 }
 
 function variantExtension(variant: MediaCandidateVariant): string {
-  if (variant.audioUrl) return "mp4";
+  if (variant.audioUrl || variant.mimeType === HLS_MIME) return "mp4";
   const ext = extractExtension(variant.videoUrl);
   // 清单类候选的产物都是 mp4：
   // - .m3u8 走引擎 HLS 下载器，分片拼接后转封装为 mp4（fMP4 直接改名；转封装失败才保留 .ts）；

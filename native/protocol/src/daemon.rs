@@ -304,6 +304,9 @@ pub struct DaemonCreateTaskParams {
     /// 浏览器扩展对一次性 URL 已拿到 Content-Length 时透传，引擎据此创建任务。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint_file_size: Option<i64>,
+    /// 浏览器已识别 HLS 播放列表，签名 URL 可以没有 .m3u8 后缀。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hls_hint: bool,
     /// 参照文件名：调用方已知的原始文件名（浏览器捕获时浏览器定下的名字）。仅当
     /// `request.fileName` 是缺扩展名的显式名（用户改名）时，引擎借它的扩展名补全，
     /// 主名不变；缺省 / 空串 = 无参照。
