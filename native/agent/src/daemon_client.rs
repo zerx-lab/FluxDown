@@ -338,10 +338,16 @@ pub enum DaemonClientEvent {
     Fatal(RpcErrorData),
 }
 
+pub(crate) enum CaptureCallError {
+    NotSent,
+    Daemon(RpcErrorData),
+}
+
 struct ClientCommand {
     method: String,
     params: Option<Value>,
     ack: oneshot::Sender<Result<Value, RpcErrorObject>>,
+    deadline: Option<tokio::time::Instant>,
 }
 
 /// 首次连上 daemon 之前（agent 冷启动，Gateway 已先行服务）的调用等待上限，与 agent 启动
@@ -455,6 +461,41 @@ impl DaemonClient {
         method: &str,
         params: Option<P>,
     ) -> Result<R, RpcErrorObject> {
+        let response = self.enqueue_call(method, params, None).await?;
+        decode_call_response(response.await)
+    }
+
+    /// Before `send` completes, no daemon can have received this command. After
+    /// enqueue, dropping the waiter or losing the connection proves nothing.
+    pub(crate) async fn capture_call<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: P,
+        deadline: tokio::time::Instant,
+    ) -> Result<R, CaptureCallError> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(CaptureCallError::NotSent);
+        }
+        let response = tokio::time::timeout_at(
+            deadline,
+            self.enqueue_call(method, Some(params), Some(deadline)),
+        )
+        .await
+        .map_err(|_| CaptureCallError::NotSent)?
+        .map_err(|_| CaptureCallError::NotSent)?;
+        let reply = tokio::time::timeout_at(deadline, response)
+            .await
+            .map_err(|_| CaptureCallError::Daemon(unavailable_error()))?;
+        decode_call_response(reply)
+            .map_err(|error| CaptureCallError::Daemon(error.data.unwrap_or_else(internal_error)))
+    }
+
+    async fn enqueue_call<P: Serialize>(
+        &self,
+        method: &str,
+        params: Option<P>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<oneshot::Receiver<Result<Value, RpcErrorObject>>, RpcErrorObject> {
         if !self.is_connected() && !self.settled.load(Ordering::Acquire) {
             tokio::select! {
                 _ = self.cancel.cancelled() => {}
@@ -479,12 +520,11 @@ impl DaemonClient {
                 method: method.to_owned(),
                 params,
                 ack,
+                deadline,
             })
             .await
             .map_err(|_| unavailable_object())?;
-        let value = response.await.map_err(|_| unavailable_object())??;
-        serde_json::from_value(value)
-            .map_err(|_| RpcErrorObject::application("invalid daemon result", internal_error()))
+        Ok(response)
     }
 
     pub async fn wait_ready(&self, timeout: Duration) -> Result<(), RpcErrorData> {
@@ -513,6 +553,14 @@ impl DaemonClient {
     }
 }
 
+fn decode_call_response<R: DeserializeOwned>(
+    reply: Result<Result<Value, RpcErrorObject>, oneshot::error::RecvError>,
+) -> Result<R, RpcErrorObject> {
+    let value = reply.map_err(|_| unavailable_object())??;
+    serde_json::from_value(value)
+        .map_err(|_| RpcErrorObject::application("invalid daemon result", internal_error()))
+}
+
 /// 重连任务退出（协议不兼容 / 致命错误）时结束首次连接等待，调用方不再空等到上限。
 struct SettleOnExit {
     settled: Arc<AtomicBool>,
@@ -537,6 +585,9 @@ impl Drop for SettleOnExit {
 pub(crate) type RecordedCalls = Arc<tokio::sync::Mutex<Vec<(String, Option<Value>)>>>;
 
 #[cfg(test)]
+pub(crate) type CapturedCalls = mpsc::Receiver<oneshot::Sender<Result<Value, RpcErrorObject>>>;
+
+#[cfg(test)]
 impl DaemonClient {
     /// 已断线（首次连接已有结论）的客户端：调用立即失败。
     pub(crate) fn disconnected() -> Self {
@@ -549,6 +600,28 @@ impl DaemonClient {
             ready: Arc::new(Notify::new()),
             cancel: CancellationToken::new(),
         }
+    }
+
+    pub(crate) fn controlled_capture_calls() -> (Self, CapturedCalls) {
+        let (commands, mut receiver) = mpsc::channel::<ClientCommand>(1);
+        let (forward, calls) = mpsc::channel(1);
+        tokio::spawn(async move {
+            while let Some(command) = receiver.recv().await {
+                if forward.send(command.ack).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (
+            Self {
+                commands,
+                connected: Arc::new(AtomicBool::new(true)),
+                settled: Arc::new(AtomicBool::new(true)),
+                ready: Arc::new(Notify::new()),
+                cancel: CancellationToken::new(),
+            },
+            calls,
+        )
     }
 
     /// 已连接的客户端：记录每次调用的方法与参数并回 `{}`，供断言 agent 发给 daemon 的命令。
@@ -1260,6 +1333,10 @@ async fn drive_link(
         tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(()); };
+                if command.deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+                    drop(command.ack);
+                    continue;
+                }
                 let id = link.next_id;
                 link.next_id = link.next_id.saturating_add(1);
                 if method::is_cancellable_daemon_method(&command.method) {
@@ -1268,7 +1345,20 @@ async fn drive_link(
                 let request = RpcRequest::new(RequestId::Integer(id), command.method, command.params);
                 let text = serde_json::to_string(&request).map_err(|_| ())?;
                 link.pending.insert(id, command.ack);
-                if let Err(error) = socket.send(Message::Text(text.into())).await {
+                let send = socket.send(Message::Text(text.into()));
+                let result = if let Some(deadline) = command.deadline {
+                    match tokio::time::timeout_at(deadline, send).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            // A partial write is ambiguous. Drop this link; never replay.
+                            tracing::warn!("daemon link dropped: capture write timed out");
+                            return Err(());
+                        }
+                    }
+                } else {
+                    send.await
+                };
+                if let Err(error) = result {
                     tracing::warn!(%error, "daemon link dropped: request send failed");
                     return Err(());
                 }
@@ -1761,10 +1851,34 @@ mod tests {
         ApplicationErrorCode, METHOD_NOT_FOUND_CODE, RpcErrorData, RpcErrorObject, RpcRequest,
         RpcResponse, method,
     };
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tokio_tungstenite::tungstenite::Message;
 
     use super::DaemonClient;
+
+    #[tokio::test]
+    async fn capture_classifies_closed_enqueue_differently_from_a_lost_reply() {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(24);
+        let disconnected = DaemonClient::disconnected();
+        disconnected
+            .connected
+            .store(true, std::sync::atomic::Ordering::Release);
+        let before = disconnected.capture_call::<_, Value>("daemon.task.create", (), deadline);
+        assert!(matches!(
+            before.await,
+            Err(super::CaptureCallError::NotSent)
+        ));
+
+        let (daemon, mut calls) = DaemonClient::controlled_capture_calls();
+        let call = daemon.capture_call::<_, Value>("daemon.task.create", (), deadline);
+        tokio::pin!(call);
+        assert!(futures_util::poll!(&mut call).is_pending());
+        drop(calls.recv().await.expect("command was enqueued"));
+        assert!(matches!(
+            call.await,
+            Err(super::CaptureCallError::Daemon(_))
+        ));
+    }
 
     #[tokio::test]
     async fn disconnected_client_rejects_without_queueing_for_replay() {
@@ -2321,6 +2435,7 @@ mod tests {
                     method: "daemon.task.pause".to_owned(),
                     params: None,
                     ack,
+                    deadline: None,
                 })
                 .await
                 .unwrap();
@@ -2450,6 +2565,7 @@ mod tests {
                     method: method::DAEMON_PLUGIN_UPDATE_SETTINGS.to_owned(),
                     params: Some(json!({ "pluginId": "p", "entries": {} })),
                     ack,
+                    deadline: None,
                 })
                 .await
                 .unwrap();
@@ -2535,6 +2651,7 @@ mod tests {
                     method: method::DAEMON_NET_MEASURE_ROUTES.to_owned(),
                     params: Some(json!({})),
                     ack,
+                    deadline: None,
                 })
                 .await
                 .unwrap();

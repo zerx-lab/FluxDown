@@ -87,24 +87,41 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "FluxExternal"
+internal const val EXTERNAL_SNAPSHOT_TIMEOUT_MS = 15_000L
+
+/** Browser handoffs are staggered; wait for a short quiet interval, but never for an entire long batch. */
+private const val CONFIRMATION_QUIET_MS = 1_000L
+private const val CONFIRMATION_MAX_WAIT_MS = 3_000L
+
+internal sealed interface ExternalSnapshot<out S : Any> {
+    data class Available<S : Any>(val origin: S, val state: HostState) : ExternalSnapshot<S>
+    data object HostChanged : ExternalSnapshot<Nothing>
+    data object TimedOut : ExternalSnapshot<Nothing>
+}
 
 /** Only Live comes from an actual snapshot; Connecting/Stale cannot stand in for preferences. */
 internal suspend fun <S : Any> awaitExternalSnapshot(
-    origin: S,
+    origin: S?,
     selectedOrigin: StateFlow<S?>,
     states: StateFlow<HostState>,
-): HostState? {
-    while (selectedOrigin.value === origin) {
+    matchesHost: (S) -> Boolean = { true },
+): ExternalSnapshot<S> = withTimeoutOrNull(EXTERNAL_SNAPSHOT_TIMEOUT_MS) {
+    val requested = origin ?: selectedOrigin.filterNotNull().first()
+    if (!matchesHost(requested)) return@withTimeoutOrNull ExternalSnapshot.HostChanged
+    while (selectedOrigin.value === requested) {
         val latest = states.value
-        if (!latest.isReadOnly || latest.connection is Connection.Failed) return latest
+        if (!latest.isReadOnly || latest.connection is Connection.Failed) {
+            return@withTimeoutOrNull ExternalSnapshot.Available(requested, latest)
+        }
         combine(selectedOrigin, states) { selected, state ->
-            selected !== origin || !state.isReadOnly || state.connection is Connection.Failed
+            selected !== requested || !state.isReadOnly || state.connection is Connection.Failed
         }.first { it }
     }
-    return null
-}
+    ExternalSnapshot.HostChanged
+} ?: ExternalSnapshot.TimedOut
 
 /** Sheet 退场动画（`FluxMotion.snap` 弹簧）走完再结束任务，避免弹窗被直接截断。 */
 private const val SHEET_EXIT_MS = 250L
@@ -119,7 +136,7 @@ private const val TOAST_LINGER_MS = 1_800L
  *
  * 来源：浏览器「外部下载器」（X / Via 等的 http(s) VIEW，extra `User-Agent` / `Cookie` / `Referer`）、浏览器扩展
  * （Android 浏览器经 `intent:` URI 显式唤起 http(s) / magnet / ed2k VIEW，另带文件名与请求头 extra；桌面协议
- * `fluxdown://download?…`）、系统分享、`magnet:` / `ed2k://` 链接。弹窗打开期间的后续唤起追加进同一表单。
+ * `fluxdown://download?…`）、系统分享、`magnet:` / `ed2k://` 链接。待确认的兼容请求按到达顺序合并。
  * 「免打扰下载」开启时不弹窗，按默认设置直接建任务后返回；算不出保存目录、本机目录不可写或建任务失败时退回弹窗。
  * 与主界面共用进程级 [AppContainer]（同一主机会话）。
  */
@@ -132,6 +149,7 @@ class ExternalDownloadActivity : ComponentActivity() {
 
     private class IncomingIntent(val intent: Intent, val source: ExternalSource)
     private val confirmations = ExternalConfirmationQueue()
+    private var confirmationJob: Job? = null
 
     private val torrents = ExternalTorrentQueue<PendingTorrent>(
         closeNow = ::finishAndRemoveTask,
@@ -215,26 +233,24 @@ class ExternalDownloadActivity : ComponentActivity() {
     /** 免打扰优先；否则打开表单，有独立目录的请求逐条确认。 */
     private suspend fun dispatch(container: AppContainer, source: ExternalSource, request: ExternalDownload) {
         waitingForSnapshot = true
-        val origin: SheetRoute.DownloadOrigin
-        val state: HostState
-        try {
-            val resolved = source.resolve(container)
-            if (resolved == null) {
-                reportHostChanged()
-                return
+        val (origin, state) = try {
+            val ready = when (val result = source.awaitSnapshot(container)) {
+                is ExternalSnapshot.Available -> result
+                ExternalSnapshot.HostChanged -> {
+                    reportHostChanged()
+                    return
+                }
+                ExternalSnapshot.TimedOut -> {
+                    reportHostError(source.host, HostException(HostErrorCode.Timeout))
+                    return
+                }
             }
-            origin = resolved
-            val ready = awaitExternalSnapshot(origin, container.downloadOrigin, container.store.state)
-            if (ready == null) {
-                reportHostChanged()
-                return
-            }
-            val connection = ready.connection
+            val connection = ready.state.connection
             if (connection is Connection.Failed) {
-                android.widget.Toast.makeText(this, hostErrorText(connection.error, origin.host), android.widget.Toast.LENGTH_LONG).show()
+                reportHostError(ready.origin.host, connection.error)
                 return
             }
-            state = ready
+            ready
         } finally {
             waitingForSnapshot = false
         }
@@ -253,7 +269,7 @@ class ExternalDownloadActivity : ComponentActivity() {
             ) {
                 val summary = Dispatcher.run(
                     listOf(DispatchItem(UrlEntry(request.url), request.fileName.takeIf(String::isNotBlank))),
-                    target, null, session,
+                    target, null, session, container.store.state,
                     { container.session === session && container.host.value == host },
                     preserveUncertainty = true,
                 ) {}
@@ -317,29 +333,38 @@ class ExternalDownloadActivity : ComponentActivity() {
         android.widget.Toast.makeText(this, getString(R.string.mobileDownloadDraftHostChanged), android.widget.Toast.LENGTH_LONG).show()
     }
 
+    private fun reportHostError(host: HostRef, error: HostException) {
+        android.widget.Toast.makeText(this, hostErrorText(error, host), android.widget.Toast.LENGTH_LONG).show()
+    }
+
     private fun offerConfirmation(confirmation: ExternalConfirmation) {
         if ((application as FluxApplication).container.downloadOrigin.value !== confirmation.origin) {
             reportHostChanged()
             return
         }
-        val current = navigator.sheet as? SheetRoute.NewDownload
-        confirmations.offer(current?.external, confirmation, current?.origin)?.let(::showConfirmation)
+        confirmations.offer(confirmation)
+        if (navigator.sheet == null) openNextConfirmation()
     }
 
-    private fun showConfirmation(confirmation: ExternalConfirmation) {
-        unwritableDir = confirmation.unwritableDir
-        navigator.openSheet(SheetRoute.NewDownload(external = confirmation.request, targetId = confirmation.targetId, origin = confirmation.origin))
+    private fun showConfirmation(group: ExternalConfirmationGroup) {
+        unwritableDir = group.unwritableDir
+        navigator.openSheet(group.route)
     }
 
     private fun dismissConfirmation() {
         if (navigator.sheet == null) return
         confirmations.beginClosing()
         navigator.closeSheet()
-        lifecycleScope.launch {
-            delay(SHEET_EXIT_MS)
+        openNextConfirmation(afterExit = true)
+    }
+
+    private fun openNextConfirmation(afterExit: Boolean = false) {
+        if (confirmationJob?.isActive == true) return
+        confirmationJob = lifecycleScope.launch {
+            if (afterExit) delay(SHEET_EXIT_MS) else confirmations.awaitBurst()
             while (true) {
                 val next = confirmations.afterClosing() ?: break
-                if ((application as FluxApplication).container.downloadOrigin.value === next.origin) {
+                if ((application as FluxApplication).container.downloadOrigin.value === next.route.origin) {
                     showConfirmation(next)
                     return@launch
                 }
@@ -396,8 +421,8 @@ class ExternalDownloadActivity : ComponentActivity() {
 }
 
 private class ExternalSource(val host: HostRef, private val origin: SheetRoute.DownloadOrigin?) {
-    suspend fun resolve(container: AppContainer): SheetRoute.DownloadOrigin? =
-        (origin ?: container.downloadOrigin.filterNotNull().first()).takeIf { it.host == host }
+    suspend fun awaitSnapshot(container: AppContainer): ExternalSnapshot<SheetRoute.DownloadOrigin> =
+        awaitExternalSnapshot(origin, container.downloadOrigin, container.store.state) { it.host == host }
 }
 
 /** 待导入的种子；按引用区分（同一 URI 连续唤起两次也各处理一次）。 */
@@ -444,37 +469,74 @@ internal data class ExternalConfirmation(
     val origin: SheetRoute.DownloadOrigin? = null,
 )
 
+internal data class ExternalConfirmationGroup(val route: SheetRoute.NewDownload, val unwritableDir: String?)
+
 internal class ExternalConfirmationQueue {
-    private val pending = ArrayDeque<ExternalConfirmation>()
+    private val pending = ArrayDeque<PendingGroup>()
+    private val arrivals = Channel<Unit>(Channel.CONFLATED)
     val remainingGroups: Int get() = remaining
     private var remaining by mutableStateOf(0)
     private var closing = false
 
-    fun hasOtherSheet(sheetOpen: Boolean): Boolean = sheetOpen || closing
+    private class PendingGroup(private val first: ExternalConfirmation) {
+        val groupable = first.canGroup()
+        private val requests = linkedMapOf(first.request.url to first.request)
 
-    fun offer(current: ExternalDownload?, incoming: ExternalConfirmation, currentOrigin: SheetRoute.DownloadOrigin? = null): ExternalConfirmation? {
-        val request = incoming.request
-        if (closing || pending.isNotEmpty() ||
-            (current != null && (currentOrigin !== incoming.origin || current.routingTargetId != null ||
-                request.routingTargetId != null || CaptureDeviceRules.requiresOrigin(current) ||
-                current.autoStart == true || CaptureDeviceRules.requiresOrigin(request) || request.autoStart == true))
-        ) {
-            pending.addLast(incoming)
-            remaining = pending.size
-            return null
+        fun append(incoming: ExternalConfirmation): Boolean {
+            val request = incoming.request
+            // The draft addresses entries by URL and has one destination and one primary User-Agent.
+            if (first.origin !== incoming.origin || first.targetId != incoming.targetId ||
+                !groupable || request.url in requests ||
+                first.request.headers != request.headers || first.request.autoStart != request.autoStart ||
+                first.request.routingDispatchFailed != request.routingDispatchFailed || !incoming.canGroup()
+            ) return false
+            requests[request.url] = request
+            return true
         }
-        return incoming
+
+        fun confirmation() = ExternalConfirmationGroup(
+            SheetRoute.NewDownload(externalRequests = requests.values.toList(), targetId = first.targetId, origin = first.origin),
+            first.unwritableDir,
+        )
+    }
+
+    fun hasOtherSheet(sheetOpen: Boolean): Boolean = sheetOpen || closing || pending.isNotEmpty()
+
+    fun offer(incoming: ExternalConfirmation) {
+        // Only merge consecutive queued captures; never change a draft being edited or submitted.
+        if (pending.lastOrNull()?.append(incoming) != true) {
+            pending.addLast(PendingGroup(incoming))
+            remaining = pending.size
+        }
+        arrivals.trySend(Unit)
+    }
+
+    suspend fun awaitBurst() {
+        if (pending.size != 1 || !pending.first().groupable) return
+        arrivals.tryReceive()
+        withTimeoutOrNull(CONFIRMATION_MAX_WAIT_MS) {
+            // Each compatible arrival restarts the quiet interval, but not the overall wait.
+            while (pending.size == 1) {
+                withTimeoutOrNull(CONFIRMATION_QUIET_MS) { arrivals.receive() } ?: break
+            }
+        }
     }
 
     fun beginClosing() {
         closing = true
     }
 
-    fun afterClosing(): ExternalConfirmation? {
+    fun afterClosing(): ExternalConfirmationGroup? {
         closing = false
-        return pending.removeFirstOrNull().also { remaining = pending.size }
+        val next = pending.removeFirstOrNull()
+        remaining = pending.size
+        return next?.confirmation()
     }
 }
+
+private fun ExternalConfirmation.canGroup(): Boolean =
+    unwritableDir == null && targetId == request.routingTargetId &&
+        if (targetId == null) !CaptureDeviceRules.requiresOrigin(request) else CaptureDeviceRules.canDispatch(request)
 
 internal class ExternalTorrentQueue<T : Any>(
     private val closeNow: () -> Unit,
@@ -665,7 +727,7 @@ private fun ExternalDownloadStage(
             NewDownloadSheet(route = download, onDismiss = onDismiss,
                 onSubmitted = { onSubmitted(downloadHost) },
                 remainingCaptureGroups = remainingGroups)
-            if (waitingForSnapshot && nav.sheet == null && head == null) {
+            if ((waitingForSnapshot || remainingGroups > 0) && nav.sheet == null && head == null) {
                 Box(Modifier.align(Alignment.Center)) {
                     FluxSpinner(label = str(R.string.mobileLoading))
                 }
@@ -716,25 +778,24 @@ private fun ExternalDownloadStage(
                 overlays.toast(message, FluxToastKind.Error)
             }
         }
-        val origin = head.source.resolve(container) ?: run {
-            fail(hostChanged)
-            return@LaunchedEffect
-        }
-        suspend fun awaitWritable(): HostState? {
+        suspend fun awaitWritable(origin: SheetRoute.DownloadOrigin? = null): ExternalSnapshot.Available<SheetRoute.DownloadOrigin>? {
             if (torrents.pending.firstOrNull() !== head) return null
-            val latest = awaitExternalSnapshot(origin, container.downloadOrigin, container.store.state)
+            val latest = if (origin == null) head.source.awaitSnapshot(container)
+                else awaitExternalSnapshot(origin, container.downloadOrigin, container.store.state)
             if (torrents.pending.firstOrNull() !== head) return null
-            val connection = latest?.connection
-            when {
-                latest == null -> fail(hostChanged)
-                connection is Connection.Failed -> fail(connection.error)
-                else -> return latest
+            when (latest) {
+                is ExternalSnapshot.Available -> {
+                    val connection = latest.state.connection
+                    if (connection is Connection.Failed) fail(connection.error) else return latest
+                }
+                ExternalSnapshot.HostChanged -> fail(hostChanged)
+                ExternalSnapshot.TimedOut -> fail(HostException(HostErrorCode.Timeout))
             }
             return null
         }
-        val ready = awaitWritable() ?: return@LaunchedEffect
+        val (origin, ready) = awaitWritable() ?: return@LaunchedEffect
         suspend fun submit(saveDir: String) {
-            if (awaitWritable() == null) return
+            if (awaitWritable(origin) == null) return
             guide = null
             TorrentImport.submit(
                 context = context,
@@ -747,7 +808,7 @@ private fun ExternalDownloadStage(
                 startPaused = false,
                 session = origin.session,
                 beforeCreate = {
-                    if (awaitWritable() == null) false
+                    if (awaitWritable(origin) == null) false
                     else {
                         creating = true
                         true

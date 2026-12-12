@@ -49,6 +49,7 @@ interface RemoteDownloadReceipt {
   dispatchedCount: number;
   failedCount: number;
   uncertainCount: number;
+  pendingCount?: number;
 }
 
 interface RemoteDownloadResult extends ApiResponse {
@@ -63,7 +64,8 @@ function isDownloadReceipt(data: unknown): data is RemoteDownloadReceipt {
   return !!data && typeof data === "object"
     && "dispatchedCount" in data && isCount(data.dispatchedCount)
     && "failedCount" in data && isCount(data.failedCount)
-    && "uncertainCount" in data && isCount(data.uncertainCount);
+    && "uncertainCount" in data && isCount(data.uncertainCount)
+    && (!("pendingCount" in data) || isCount(data.pendingCount));
 }
 
 function buildHeaders(cfg: RemoteServerConfig): HeadersInit {
@@ -82,7 +84,7 @@ function buildHeaders(cfg: RemoteServerConfig): HeadersInit {
  *   - "remote_not_configured"：remoteUrl 为空
  *   - "remote_auth_failed"：HTTP 401/403（token 错误）
  *   - "remote_unreachable"：fetch 抛异常（网络错误/超时/DNS 失败等）
- *   - "remote_bad_response"：2xx 但不是 FluxDown 的 JSON 应答（如 SSO 反代登录页）
+ *   - "remote_bad_response"：回执无法确认（如网关超时或 SSO 反代登录页）
  *   - 其余：服务端业务返回的失败信息（HTTP 状态非 2xx 或 body.success=false）
  */
 async function postJson(
@@ -105,7 +107,12 @@ async function postJson(
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    return { success: false, message: `remote_unreachable: ${String(err)}` };
+    return { success: false, message: `remote_unreachable: ${String(err)}`, delivery: "uncertain" };
+  }
+
+  if (resp.status >= 500) {
+    // A proxy error can arrive after the download host already accepted the request.
+    return { success: false, message: `remote_bad_response: HTTP ${resp.status}`, delivery: "uncertain" };
   }
 
   if (resp.status === 401 || resp.status === 403) {
@@ -115,7 +122,7 @@ async function postJson(
   // SSO 反代在会话过期时会 302 到登录页，fetch 跟随后得到 200 text/html；
   // 服务端真实响应恒为 {success,message} JSON，因此只认显式 success===true。
   if (resp.redirected) {
-    return { success: false, message: "remote_bad_response: redirected" };
+    return { success: false, message: "remote_bad_response: redirected", delivery: "uncertain" };
   }
 
   const data = await resp.json().catch(() => null) as Record<
@@ -133,14 +140,11 @@ async function postJson(
     };
   }
 
+  if (data?.success === false && typeof data.message === "string") {
+    return { success: false, message: data.message };
+  }
   if (data?.success !== true) {
-    return {
-      success: false,
-      message:
-        typeof data?.message === "string"
-          ? data.message
-          : "remote_bad_response: not a FluxDown JSON reply",
-    };
+    return { success: false, message: "remote_bad_response: not a FluxDown JSON reply", delivery: "uncertain" };
   }
 
   const result: RemoteDownloadResult = {
@@ -195,7 +199,7 @@ async function mapWithConcurrency<T, R>(
 const TRACK_PAIR_FANOUT_CONCURRENCY = 6;
 
 /**
- * 服务端 /download/batch 把整批 URL 共用「首个非空」的 cookies/referrer/headers，
+ * 旧版服务端 /download/batch 把整批 URL 共用「首个非空」的 cookies/referrer/headers，
  * 且丢弃 filename/fileSize/mimeType/method/body/audioUrl。因此只有上下文完全相同、
  * 且不带这些逐条字段的条目才能安全合并为一次批量 POST；其余逐条 POST /download，
  * 避免 A 站的 Cookie/Authorization 被发往批内其他主机。
@@ -271,8 +275,7 @@ export async function remoteSendBatchPreservingAudio(
     const size = units[i].size;
     if (!result.success) {
       hasReceipt = true;
-      if (result.message?.startsWith("remote_unreachable")
-        || result.message?.startsWith("remote_bad_response")) {
+      if (result.delivery === "uncertain") {
         receipt.uncertainCount += size;
       } else {
         receipt.failedCount += size;
@@ -285,6 +288,7 @@ export async function remoteSendBatchPreservingAudio(
       receipt.dispatchedCount += result.data.dispatchedCount;
       receipt.failedCount += result.data.failedCount;
       receipt.uncertainCount += result.data.uncertainCount;
+      if (result.data.pendingCount) receipt.pendingCount = (receipt.pendingCount ?? 0) + result.data.pendingCount;
     }
   }
 

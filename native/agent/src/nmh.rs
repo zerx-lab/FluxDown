@@ -131,6 +131,22 @@ struct PipeResponse {
 }
 
 impl PipeResponse {
+    fn capture_error(msg_id: u64, error: crate::capture::CaptureError) -> Self {
+        use crate::capture::CaptureError;
+        match error {
+            CaptureError::Stopping | CaptureError::NotDelivered => {
+                Self::error(msg_id, "native_request_not_delivered")
+            }
+            // A daemon error can follow a committed write or a successful earlier
+            // item in a batch. It never authorizes replay of the submission.
+            CaptureError::Daemon(error) => {
+                tracing::debug!(code = ?error.code, "native capture outcome unconfirmed");
+                Self::error(msg_id, "native_delivery_uncertain")
+            }
+            error => Self::error(msg_id, error.to_string()),
+        }
+    }
+
     fn ok(msg_id: u64, message: impl Into<String>) -> Self {
         Self {
             success: true,
@@ -277,7 +293,7 @@ impl NmhService {
                     .await
                 {
                     Ok(value) => PipeResponse::ok_data(message.msg_id, "download accepted", value),
-                    Err(error) => PipeResponse::error(message.msg_id, error.to_string()),
+                    Err(error) => PipeResponse::capture_error(message.msg_id, error),
                 },
                 Err(error) => PipeResponse::error(message.msg_id, error.to_string()),
             },
@@ -347,7 +363,7 @@ impl NmhService {
             Ok(value) => {
                 PipeResponse::ok_data(msg_id, format!("batch accepted ({count} items)"), value)
             }
-            Err(error) => PipeResponse::error(msg_id, error.to_string()),
+            Err(error) => PipeResponse::capture_error(msg_id, error),
         }
     }
 
@@ -3318,8 +3334,19 @@ mod tests {
     fn service_with(
         daemon: Arc<crate::daemon_client::DaemonClient>,
     ) -> (NmhService, Arc<crate::capture::CaptureService>) {
-        let events =
-            crate::event_hub::AgentEventHub::new(fluxdown_protocol::AgentSnapshot::default());
+        service_with_silent_download(daemon, false)
+    }
+
+    fn service_with_silent_download(
+        daemon: Arc<crate::daemon_client::DaemonClient>,
+        silent: bool,
+    ) -> (NmhService, Arc<crate::capture::CaptureService>) {
+        let mut snapshot = fluxdown_protocol::AgentSnapshot::default();
+        snapshot.preferences.values.insert(
+            crate::capture::SILENT_DOWNLOAD_PREF.to_owned(),
+            json!(silent),
+        );
+        let events = crate::event_hub::AgentEventHub::new(snapshot);
         let shell = crate::shell::ShellState::new(
             crate::shell::TrayAvailability::Unavailable(
                 fluxdown_protocol::TrayUnavailableReason::NotBuilt,
@@ -3354,6 +3381,47 @@ mod tests {
         let mut body = vec![0_u8; u32::from_le_bytes(length) as usize];
         stream.read_exact(&mut body).await.expect("read body");
         serde_json::from_slice(&body).expect("response json")
+    }
+
+    #[tokio::test]
+    async fn nmh_distinguishes_unwritten_from_a_partially_delivered_batch() {
+        use crate::daemon_client::DaemonClient;
+
+        let request = || {
+            json!({
+                "action": "batch_download",
+                "msg_id": 11,
+                "items": [{"url":"https://example.test/first"}, {"url":"https://example.test/second"}],
+            })
+        };
+        let (service, capture) =
+            service_with_silent_download(Arc::new(DaemonClient::disconnected()), true);
+        let (mut client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(handle_stream(server, service));
+        let unwritten = exchange(&mut client, request()).await;
+        assert_eq!(unwritten["message"], "native_request_not_delivered");
+        assert_eq!(unwritten["success"], false);
+        assert!(capture.list().await.is_empty());
+        drop(client);
+        server.await.unwrap().unwrap();
+
+        let (daemon, mut calls) = DaemonClient::controlled_capture_calls();
+        let (service, _) = service_with_silent_download(Arc::new(daemon), true);
+        let (mut client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(handle_stream(server, service));
+        let reply = tokio::spawn(async move { exchange(&mut client, request()).await });
+        calls
+            .recv()
+            .await
+            .unwrap()
+            .send(Ok(json!({"taskId":"first"})))
+            .unwrap();
+        drop(calls.recv().await.unwrap());
+        let partial = reply.await.unwrap();
+        assert_eq!(partial["success"], true);
+        assert_eq!(partial["data"]["taskIds"], json!(["first"]));
+        assert_eq!(partial["data"]["uncertainCount"], 1);
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]

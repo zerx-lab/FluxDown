@@ -2,6 +2,7 @@ package com.fluxdown.app.feature.newtask
 
 import com.fluxdown.core.capture.ExternalDownload
 import com.fluxdown.core.protocol.CustomCategoryDto
+import com.fluxdown.core.protocol.DispatchTarget
 import com.fluxdown.core.protocol.HostSection
 import com.fluxdown.core.protocol.jsonObject
 import com.fluxdown.core.store.HostState
@@ -54,7 +55,7 @@ class NewDownloadStateCategoryTest {
             link.copy(url = "https://user:secret@example.com/payload.bin"),
             link.copy(hasUnusableRoutingContext = true),
         )) {
-            val form = NewDownloadState.create("", hostWithCategories(), capture)
+            val form = NewDownloadState.create("", hostWithCategories(), listOf(capture))
             form.chooseTarget("link:peer")
             assertNull(form.targetId)
             assertFalse(form.remoteContextSupported())
@@ -84,10 +85,32 @@ class NewDownloadStateCategoryTest {
             pageReferrerHint = true,
             fallbackUserAgentHint = true,
         )
-        val form = NewDownloadState.create("", hostWithCategories(), capture)
+        val form = NewDownloadState.create("", hostWithCategories(), listOf(capture))
         form.chooseTarget("link:peer")
         assertEquals("link:peer", form.targetId)
         assertTrue(form.remoteContextSupported())
+    }
+
+    @Test fun standaloneCaptureKeepsItsExactHttpUrlAndInferredTargetThroughRetry() {
+        val magnet = "magnet:?xt=urn:btih:abc"
+        val url = "https://example.com/file[01-02].zip?next=$magnet"
+        val capture = ExternalDownload(url, fileName = "captured.zip", routingTargetId = "link:peer")
+        val peer = DispatchTarget(DispatchTarget.Kind.Link, "peer", "PC", false, null, null)
+        val form = NewDownloadState.create("", hostWithCategories(), listOf(capture), targetId = peer.id)
+
+        assertEquals(listOf(url), form.entries.map { it.url })
+        assertEquals(peer, form.target(listOf(peer)))
+        assertTrue(form.remoteContextSupported())
+        form.retain(form.entries)
+        val retry = form.dispatchItems().single()
+        assertEquals(url, retry.entry.url)
+        assertEquals("captured.zip", retry.fileName)
+        assertEquals(peer, form.target(listOf(peer)))
+
+        form.appendText(magnet)
+        assertEquals(listOf(url, magnet), form.entries.map { it.url })
+        assertTrue(form.mixesInferredTarget)
+        assertFalse(form.remoteContextSupported())
     }
 
     @Test fun autoFollowsFileNameAndStopsAfterManualEdit() {
@@ -236,7 +259,7 @@ class NewDownloadStateCategoryTest {
 
     @Test fun externalAutoStartFallbackKeepsAutomaticCategoryRoutingWithoutDirectoryOverride() {
         val form = NewDownloadState.create(
-            "", hostWithCategories(), ExternalDownload("https://x.test/movie.mp4", autoStart = true),
+            "", hostWithCategories(), listOf(ExternalDownload("https://x.test/movie.mp4", autoStart = true)),
         )
 
         assertEquals(SaveDirMode.Auto, form.mode)
@@ -246,7 +269,7 @@ class NewDownloadStateCategoryTest {
 
     @Test fun externalDirectoryOverridesRememberedCategoryOnlyForCurrentForm() {
         val form = NewDownloadState.create(
-            "", hostWithCategories(), ExternalDownload("https://x.test/movie.mp4", saveDir = "/custom"),
+            "", hostWithCategories(), listOf(ExternalDownload("https://x.test/movie.mp4", saveDir = "/custom")),
             rememberedMode = "category:builtin_video",
         )
 
@@ -263,7 +286,7 @@ class NewDownloadStateCategoryTest {
 
     @Test fun externalNoCategoryKeepsItsDirectoryAndDoesNotOverwriteRememberedMode() {
         val form = NewDownloadState.create(
-            "", hostWithCategories(), ExternalDownload("https://x.test/movie.mp4", saveDir = "/custom"),
+            "", hostWithCategories(), listOf(ExternalDownload("https://x.test/movie.mp4", saveDir = "/custom")),
             rememberedMode = "category:builtin_video",
         )
         fun assertExternalDestination() {

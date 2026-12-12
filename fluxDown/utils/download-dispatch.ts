@@ -86,21 +86,23 @@ async function localAvailable(withRetry: boolean): Promise<boolean> {
 /** fallback 模式下本机结果是否应改投远程：本机不可达，或 Android Intent 承载不了该请求。 */
 function shouldTryRemote(response: ApiResponse): boolean {
   return (
-    isNmhUnreachable(response) ||
-    (!response.success && response.message !== undefined && ANDROID_UNSUPPORTED_MESSAGES.has(response.message))
+    !response.success &&
+    (response.delivery === "not_delivered" ||
+      (response.delivery === undefined &&
+        response.message !== undefined &&
+        ANDROID_UNSUPPORTED_MESSAGES.has(response.message)))
   );
 }
 
-// NMH 侧代表"不可达"（连接层/瞬态失败）而非 App 业务拒绝的 message 集合，
-// 与 nmh-shared.ts 的连接层失败（SharedFailure）及中继应答的 app_not_running 一一对应。
-// 只有命中此集合，fallback 模式才允许改投远程；其余失败视为 App 已收到请求
-// 并主动拒绝，原样返回，不重复投递。
+// 查询类调用仍使用这些文案判断连接状态。下载改投只看上面的交付结论。
 const NMH_UNREACHABLE_MESSAGES = new Set<string>([
   "native_messaging_unavailable", // connectNative() 不可用/抛异常
   "timeout", // 请求超时无响应
   "port disconnected", // NMH 进程连接中断
   "postMessage failed", // 端口写入失败
-  "app_not_running", // NMH 明确回报 App 未运行
+  "app_not_running", // 旧中继：无连接或回执丢失
+  "native_request_not_delivered",
+  "native_delivery_uncertain",
 ]);
 
 function isNmhUnreachable(response: ApiResponse): boolean {
@@ -112,8 +114,7 @@ function isNmhUnreachable(response: ApiResponse): boolean {
 }
 
 /**
- * 失败是否属于「不可达/超时」（请求可能已送达、也可能没送达），而非 App/远端的
- * 明确业务拒绝。上层据此决定回退前是否需要保守探活以防双下载。
+ * 失败是否属于连接问题，而非明确业务拒绝。仅供连接诊断，不决定写入是否发生。
  */
 export function isUnreachableFailure(response: ApiResponse): boolean {
   return (
@@ -177,7 +178,7 @@ export async function sendDownloadRequest(
   request: DownloadRequest,
   channel?: DispatchTarget,
 ): Promise<ApiResponse> {
-  if (channel === "local") {
+  if (channel === "local" || (channel === undefined && request.routingHints?.contextUnknown === true)) {
     return stamp(await localSend(request), "local");
   }
   if (typeof channel === "object") {
@@ -198,23 +199,18 @@ export async function sendDownloadRequest(
     return stamp(await remoteSendDownloadRequest(request, cfg.remote), "remote");
   }
 
-  // fallback：先本机，仅"不可达"/Android 承载不了或抛异常时改投远程。
-  try {
-    const result = await localSend(request);
-    if (!shouldTryRemote(result)) {
-      return stamp(result, "local");
-    }
-    return stamp(await remoteSendDownloadRequest(request, cfg.remote), "remote");
-  } catch {
-    return stamp(await remoteSendDownloadRequest(request, cfg.remote), "remote");
+  const result = await localSend(request);
+  if (!shouldTryRemote(result)) {
+    return stamp(result, "local");
   }
+  return stamp(await remoteSendDownloadRequest(request, cfg.remote), "remote");
 }
 
 export async function sendBatchDownloadRequest(
   items: BatchDownloadItem[],
   channel?: DispatchTarget,
 ): Promise<ApiResponse> {
-  if (channel === "local") {
+  if (channel === "local" || (channel === undefined && items.some((item) => item.routingHints?.contextUnknown === true))) {
     return stamp(await localSendBatch(items), "local");
   }
   if (typeof channel === "object") {
@@ -238,21 +234,11 @@ export async function sendBatchDownloadRequest(
     );
   }
 
-  try {
-    const result = await localSendBatch(items);
-    if (!shouldTryRemote(result)) {
-      return stamp(result, "local");
-    }
-    return stamp(
-      await remoteSendBatchPreservingAudio(items, cfg.remote),
-      "remote",
-    );
-  } catch {
-    return stamp(
-      await remoteSendBatchPreservingAudio(items, cfg.remote),
-      "remote",
-    );
+  const result = await localSendBatch(items);
+  if (!shouldTryRemote(result)) {
+    return stamp(result, "local");
   }
+  return stamp(await remoteSendBatchPreservingAudio(items, cfg.remote), "remote");
 }
 
 /**

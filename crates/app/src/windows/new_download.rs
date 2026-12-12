@@ -31,7 +31,7 @@ use crate::{
     app::Desktop,
     downloads_port::AgentDownloadsPort,
     lifecycle,
-    session::{SessionSignal, agent_body},
+    session::{PendingLostCaptureReceipts, SessionSignal, agent_body},
     windows::{WindowKey, WindowRegistry},
 };
 
@@ -40,30 +40,50 @@ const NEW_DOWNLOAD_WINDOW_SIZE: gpui::Size<gpui::Pixels> = size(px(620.), px(380
 /// 最小高度只需容纳标题栏 + 链接框 + 保存目录 + 页脚，留给贴合收缩的空间。
 const NEW_DOWNLOAD_WINDOW_MIN_SIZE: gpui::Size<gpui::Pixels> = size(px(540.), px(300.));
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct CaptureGroup {
     target: Option<String>,
     error: Option<String>,
-    save_dir: String,
-    save_dir_explicit: bool,
+    explicit_save_dir: Option<String>,
 }
 
 impl CaptureGroup {
+    fn key(capture: &PendingCaptureDto) -> (Option<&str>, Option<&str>, Option<&str>) {
+        (
+            capture.suggested_target.as_deref(),
+            capture.routing_error.as_deref(),
+            capture.save_dir_explicit.then(|| capture.save_dir.trim()),
+        )
+    }
+
     fn of(capture: &PendingCaptureDto) -> Self {
+        let (target, error, explicit_save_dir) = Self::key(capture);
         Self {
-            target: capture.suggested_target.clone(),
-            error: capture.routing_error.clone(),
-            save_dir: capture.save_dir.trim().to_owned(),
-            save_dir_explicit: capture.save_dir_explicit,
+            target: target.map(str::to_owned),
+            error: error.map(str::to_owned),
+            explicit_save_dir: explicit_save_dir.map(str::to_owned),
         }
     }
 
     fn includes(&self, capture: &PendingCaptureDto) -> bool {
-        self.target == capture.suggested_target
-            && self.error == capture.routing_error
-            && self.save_dir == capture.save_dir.trim()
-            && self.save_dir_explicit == capture.save_dir_explicit
+        (
+            self.target.as_deref(),
+            self.error.as_deref(),
+            self.explicit_save_dir.as_deref(),
+        ) == Self::key(capture)
     }
+}
+
+fn capture_groups_remaining(pending: &[PendingCaptureDto], handed: &HashSet<String>) -> usize {
+    let mut groups = HashMap::<_, HashMap<_, usize>>::new();
+    for capture in pending
+        .iter()
+        .filter(|capture| !handed.contains(&capture.transaction_id))
+    {
+        let urls = groups.entry(CaptureGroup::key(capture)).or_default();
+        *urls.entry(capture.url.as_str()).or_default() += 1;
+    }
+    groups.values().filter_map(|urls| urls.values().max()).sum()
 }
 
 /// 外部捕获派发状态：当前表单 + 已交给表单的事务（agent 移除前不重复追加，
@@ -75,6 +95,7 @@ struct CaptureDispatch {
     /// 不带配置 / 队列 / 运行时目录），daemon 连上后需补投影一次。
     provisional: bool,
     handed: HashSet<String>,
+    retryable: Vec<String>,
     capture_group: CaptureGroup,
     cloud_devices: Vec<CloudDevice>,
     cloud_user: Option<String>,
@@ -86,6 +107,56 @@ struct CaptureDispatch {
 impl Global for CaptureDispatch {}
 
 impl CaptureDispatch {
+    fn reoffer_pending(&mut self, ids: &[String]) {
+        for id in ids {
+            self.handed.remove(id);
+        }
+    }
+
+    fn select_captures(
+        &mut self,
+        pending: &[PendingCaptureDto],
+        has_form: bool,
+    ) -> (Vec<PendingCaptureDto>, usize) {
+        self.handed
+            .retain(|id| pending.iter().any(|row| &row.transaction_id == id));
+        for id in self.retryable.drain(..) {
+            if pending
+                .iter()
+                .any(|row| row.transaction_id == id && row.retains_after_rejection())
+            {
+                self.handed.remove(&id);
+            }
+        }
+        let next_group;
+        let group = if has_form {
+            &self.capture_group
+        } else {
+            next_group = pending
+                .iter()
+                .find(|row| !self.handed.contains(&row.transaction_id))
+                .map(CaptureGroup::of)
+                .unwrap_or_default();
+            &next_group
+        };
+        let mut urls = pending
+            .iter()
+            .filter(|row| self.handed.contains(&row.transaction_id))
+            .map(|row| row.url.as_str())
+            .collect::<HashSet<_>>();
+        let fresh = pending
+            .iter()
+            .filter(|row| {
+                group.includes(row)
+                    && !self.handed.contains(&row.transaction_id)
+                    && urls.insert(row.url.as_str())
+                    && self.handed.insert(row.transaction_id.clone())
+            })
+            .cloned()
+            .collect();
+        (fresh, capture_groups_remaining(pending, &self.handed))
+    }
+
     fn set_cloud_user(&mut self, user: Option<&str>) {
         if self.cloud_user.as_deref() != user {
             self.cloud_devices.clear();
@@ -211,7 +282,7 @@ pub fn install_captures(cx: &mut App) {
     })
     .detach();
     let session = Desktop::global(cx).session.clone();
-    let initial = session.read(cx).agent_snapshot().map(|body| {
+    let initial = session.read(cx).current_agent_snapshot().map(|body| {
         (
             body.cloud_devices.clone(),
             body.linked_devices.clone(),
@@ -224,6 +295,11 @@ pub fn install_captures(cx: &mut App) {
         cache_devices(cx, &cloud, &linked, connected, user.as_deref());
         sync_captures(cx, &pending);
     }
+    cx.subscribe(&session, |_, receipts: &PendingLostCaptureReceipts, cx| {
+        cx.global_mut::<CaptureDispatch>()
+            .reoffer_pending(&receipts.0);
+    })
+    .detach();
     cx.subscribe(&session, |_, signal, cx| match signal {
         SessionSignal::Snapshot(snapshot) => {
             if let Some(body) = agent_body(snapshot) {
@@ -460,56 +536,13 @@ fn refresh_provisional_context(cx: &mut App, snapshot: &AgentSnapshot) {
     }
 }
 
-/// 对齐 agent 的待确认列表：已消失的事务从表单移除（链接行保留为普通链接），新事务追加
-/// 进现有表单并置前；没有表单时以快照投影的环境开一个。
+/// 对齐 agent 的待确认列表：移除已消失的捕获，新事务追加进现有表单并置前；没有表单
+/// 时以快照投影的环境开一个。
 fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
     let (form, fresh, remaining) = {
         let dispatch = cx.global_mut::<CaptureDispatch>();
-        dispatch.handed.retain(|transaction_id| {
-            pending
-                .iter()
-                .any(|capture| &capture.transaction_id == transaction_id)
-        });
         let form = dispatch.form.as_ref().and_then(WeakEntity::upgrade);
-        let first = pending
-            .iter()
-            .find(|capture| !dispatch.handed.contains(&capture.transaction_id));
-        let group = if form.is_some() {
-            dispatch.capture_group.clone()
-        } else {
-            first.map(CaptureGroup::of).unwrap_or_default()
-        };
-        let mut urls = pending
-            .iter()
-            .filter(|capture| dispatch.handed.contains(&capture.transaction_id))
-            .map(|capture| capture.url.as_str())
-            .collect::<HashSet<_>>();
-        let fresh = pending
-            .iter()
-            .filter(|capture| {
-                group.includes(capture)
-                    && !dispatch.handed.contains(&capture.transaction_id)
-                    && urls.insert(capture.url.as_str())
-                    && dispatch.handed.insert(capture.transaction_id.clone())
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut groups = HashMap::<_, HashMap<_, usize>>::new();
-        for capture in pending
-            .iter()
-            .filter(|capture| !dispatch.handed.contains(&capture.transaction_id))
-        {
-            let urls = groups
-                .entry((
-                    &capture.suggested_target,
-                    &capture.routing_error,
-                    capture.save_dir.trim(),
-                    capture.save_dir_explicit,
-                ))
-                .or_default();
-            *urls.entry(capture.url.as_str()).or_default() += 1;
-        }
-        let remaining = groups.values().filter_map(|urls| urls.values().max()).sum();
+        let (fresh, remaining) = dispatch.select_captures(pending, form.is_some());
         (form, fresh, remaining)
     };
     let mut fresh = Some(fresh);
@@ -620,10 +653,11 @@ fn open_with(
                     let pending = Desktop::global(cx)
                         .session
                         .read(cx)
-                        .agent_snapshot()
-                        .map(|snapshot| snapshot.pending_captures.clone())
-                        .unwrap_or_default();
-                    sync_captures(cx, &pending);
+                        .current_agent_snapshot()
+                        .map(|snapshot| snapshot.pending_captures.clone());
+                    if let Some(pending) = pending {
+                        sync_captures(cx, &pending);
+                    }
                 });
             })
             .detach();
@@ -682,16 +716,17 @@ fn ignore_transactions(
     cx: &mut App,
 ) {
     for transaction_id in transactions {
-        let ignore = port.execute(DownloadsCommand::CaptureResolve(Box::new(
-            CaptureResolveParams {
+        let ignore = port.execute(DownloadsCommand::CaptureResolve(
+            Box::new(CaptureResolveParams {
                 transaction_id,
                 accepted: false,
                 failed,
                 disable_category_route: true,
                 route_target: None,
                 request: None,
-            },
-        )));
+            }),
+            None,
+        ));
         let task = cx.spawn(async move |_| match ignore.await {
             Ok(_) => log::trace!("unconfirmed capture dismissed"),
             Err(error) if error.code == fluxdown_protocol::ApplicationErrorCode::NotFound => {
@@ -797,23 +832,17 @@ fn submit(submission: NewDownloadSubmission, port: &Arc<AgentDownloadsPort>, cx:
                 return;
             }
             if !report.retryable_captures().is_empty() {
+                cx.global_mut::<CaptureDispatch>()
+                    .retryable
+                    .extend(report.retryable_captures().iter().cloned());
                 let pending = Desktop::global(cx)
                     .session
                     .read(cx)
-                    .agent_snapshot()
-                    .map(|snapshot| snapshot.pending_captures.clone())
-                    .unwrap_or_default();
-                let dispatch = cx.global_mut::<CaptureDispatch>();
-                for capture in &pending {
-                    if capture.retains_after_rejection()
-                        && report
-                            .retryable_captures()
-                            .contains(&capture.transaction_id)
-                    {
-                        dispatch.handed.remove(&capture.transaction_id);
-                    }
+                    .current_agent_snapshot()
+                    .map(|snapshot| snapshot.pending_captures.clone());
+                if let Some(pending) = pending {
+                    sync_captures(cx, &pending);
                 }
-                sync_captures(cx, &pending);
             }
             let main = match WindowRegistry::handle(cx, &WindowKey::Main) {
                 Some(main) => main,
@@ -852,28 +881,66 @@ fn submit(submission: NewDownloadSubmission, port: &Arc<AgentDownloadsPort>, cx:
 
 #[cfg(test)]
 mod presence_tests {
-    use fluxdown_protocol::AgentSnapshot;
+    use fluxdown_protocol::{AgentSnapshot, PendingCaptureDto};
 
-    use super::{CaptureDispatch, CaptureGroup, duplicate_scope_from_snapshot};
+    use super::{
+        CaptureDispatch, CaptureGroup, capture_groups_remaining, duplicate_scope_from_snapshot,
+    };
+
+    fn capture(id: &str, save_dir: &str, explicit: bool) -> PendingCaptureDto {
+        serde_json::from_value(serde_json::json!({
+            "transactionId": id,
+            "url": format!("https://example.com/{id}.zip"),
+            "createdAtUnixMs": 0,
+            "saveDir": save_dir,
+            "saveDirExplicit": explicit,
+        }))
+        .unwrap()
+    }
 
     #[test]
-    fn capture_confirmation_groups_do_not_share_different_save_directories() {
-        let first = serde_json::from_value(serde_json::json!({
-            "transactionId": "first",
-            "url": "https://example.com/first.zip",
-            "createdAtUnixMs": 0,
-            "saveDir": "/first",
-            "saveDirExplicit": true
-        }))
-        .unwrap();
-        let group = CaptureGroup::of(&first);
-        let mut later = first;
-        later.save_dir = "/second".to_owned();
-        assert!(!group.includes(&later));
-        later.save_dir = " /first ".to_owned();
-        assert!(group.includes(&later));
-        later.save_dir_explicit = false;
-        assert!(!group.includes(&later));
+    fn capture_confirmation_groups_share_only_implicit_or_matching_explicit_directories() {
+        let implicit = capture("video", "/Videos", false);
+        let explicit = capture("manual-archive", "/Archives", true);
+        let rows = [
+            implicit.clone(),
+            capture("archive", "/Archives", false),
+            capture("default", "", false),
+            explicit.clone(),
+            capture("same-explicit", " /Archives ", true),
+            capture("other-explicit", "/Videos", true),
+        ];
+        let implicit_group = CaptureGroup::of(&implicit);
+        let explicit_group = CaptureGroup::of(&explicit);
+        assert!(rows[..3].iter().all(|row| implicit_group.includes(row)));
+        assert!(rows[3..].iter().all(|row| !implicit_group.includes(row)));
+        assert!(!explicit_group.includes(&rows[1]));
+        assert!(explicit_group.includes(&rows[4]));
+        assert!(!explicit_group.includes(&rows[5]));
+
+        assert_eq!(capture_groups_remaining(&rows, &Default::default()), 3);
+        let handed = rows[..3]
+            .iter()
+            .map(|row| row.transaction_id.clone())
+            .collect();
+        assert_eq!(capture_groups_remaining(&rows, &handed), 2);
+    }
+
+    #[test]
+    fn reconnect_reoffers_only_the_still_pending_capture_with_its_original_binding() {
+        let mut retained = capture("retained", "/Videos", false);
+        retained.has_cookies = true;
+        retained.header_names.push("Authorization".to_owned());
+        let consumed = capture("consumed", "/Archives", false);
+        let mut dispatch = CaptureDispatch::default();
+        let prior = [retained.clone(), consumed];
+        assert_eq!(dispatch.select_captures(&prior, false).0, prior);
+        assert!(dispatch.select_captures(&prior, false).0.is_empty());
+
+        dispatch.reoffer_pending(std::slice::from_ref(&retained.transaction_id));
+        let current = [retained];
+        assert_eq!(dispatch.select_captures(&current, false).0, current);
+        assert!(dispatch.select_captures(&current, false).0.is_empty());
     }
 
     #[test]

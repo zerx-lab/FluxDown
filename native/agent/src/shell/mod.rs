@@ -792,6 +792,7 @@ fn should_idle_exit(
         != TrayAvailability::Unavailable(TrayUnavailableReason::NotBuilt)
         && !state.resident()
         && state.ui_clients() == 0
+        && events.captures_idle()
         && events.inspect(snapshot_is_idle);
     if !eligible {
         *idle_since = None;
@@ -1065,11 +1066,26 @@ mod tests {
             &mut idle_since,
             reconnect
         ));
+        let work = events.begin_capture().expect("silent capture admitted");
+        let after_capture = reconnect + IDLE_EXIT_GRACE;
+        assert!(!should_idle_exit(
+            &state,
+            &events,
+            &mut idle_since,
+            after_capture
+        ));
+        drop(work);
+        assert!(!should_idle_exit(
+            &state,
+            &events,
+            &mut idle_since,
+            after_capture
+        ));
         assert!(should_idle_exit(
             &state,
             &events,
             &mut idle_since,
-            reconnect + IDLE_EXIT_GRACE
+            after_capture + IDLE_EXIT_GRACE
         ));
     }
 

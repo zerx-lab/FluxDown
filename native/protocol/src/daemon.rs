@@ -1847,7 +1847,7 @@ pub enum RequestBody {
     },
 }
 
-/// Browser-supplied fallback values, not headers captured from the original request.
+/// Browser-supplied provenance, not headers captured from the original request.
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CaptureRoutingHints {
@@ -1855,6 +1855,8 @@ pub struct CaptureRoutingHints {
     pub page_referrer: bool,
     /// The sender added the `User-Agent` header after finding no captured or configured UA.
     pub fallback_user_agent: bool,
+    /// Some original request context could not be determined (e.g. cookie lookup failed).
+    pub context_unknown: bool,
 }
 
 /// 外部下载请求载荷（浏览器扩展 / 油猴脚本 / aria2 兼容层）。

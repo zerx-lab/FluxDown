@@ -87,35 +87,85 @@ fn targets(store: &SettingsStore) -> Vec<RuleDevice> {
         }
         choices.push((format!("link:{id}"), id, device.name.trim()));
     }
-    let mut counts = HashMap::new();
-    for (_, _, name) in &choices {
-        *counts.entry(*name).or_insert(0) += 1;
-    }
-    choices
-        .into_iter()
-        .map(|(target, id, name)| RuleDevice {
-            target,
-            label: bounded_label(name, id, counts.get(name).copied().unwrap_or(0) > 1),
-        })
-        .collect()
+    label_targets(choices)
 }
 
-fn bounded_label(name: &str, id: &str, duplicate: bool) -> String {
+fn abbreviate_name(name: &str) -> String {
     let mut chars = name.chars();
     let mut label: String = chars.by_ref().take(32).collect();
     if chars.next().is_some() {
         label.push('…');
     }
-    if label.is_empty() || duplicate {
-        if !label.is_empty() {
-            label.push_str(" · ");
-        }
-        let start = id.char_indices().rev().nth(5).map_or(0, |(index, _)| index);
-        if let Some(code) = id.get(start..) {
-            label.push_str(code);
-        }
-    }
     label
+}
+
+fn id_suffix(id: &str, width: usize) -> &str {
+    let start = id
+        .char_indices()
+        .rev()
+        .nth(width - 1)
+        .map_or(0, |(index, _)| index);
+    &id[start..]
+}
+
+fn identifying_code<'a>(target: &'a str, id: &'a str, ids: &[&str]) -> &'a str {
+    if ids.iter().filter(|other| **other == id).nth(1).is_some() {
+        // The same ID can exist in both the cloud and pairing namespaces.
+        return target;
+    }
+    let shared_suffix = ids
+        .iter()
+        .copied()
+        .filter(|other| *other != id)
+        .map(|other| {
+            other
+                .chars()
+                .rev()
+                .zip(id.chars().rev())
+                .take_while(|(left, right)| left == right)
+                .count()
+        })
+        .max()
+        .unwrap_or_default();
+    id_suffix(id, (shared_suffix + 1).max(6))
+}
+
+fn label_targets(choices: Vec<(String, &str, &str)>) -> Vec<RuleDevice> {
+    let ids: Vec<_> = choices.iter().map(|(_, id, _)| *id).collect();
+    let shortened: Vec<_> = choices
+        .iter()
+        .map(|(_, _, name)| abbreviate_name(name))
+        .collect();
+    let mut counts = HashMap::new();
+    for name in &shortened {
+        *counts.entry(name.as_str()).or_insert(0) += 1;
+    }
+    let mut qualified = HashSet::new();
+    choices
+        .into_iter()
+        .zip(&shortened)
+        .map(|((target, id, _), name)| {
+            let label = if !name.is_empty() && counts[name.as_str()] == 1 {
+                name.clone()
+            } else {
+                let code = identifying_code(&target, id, &ids);
+                // Put the identifier first so it remains visible in narrow rows.
+                let rest = if name.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {name}")
+                };
+                let mut label = format!("{code}{rest}");
+                let mut ordinal = 2;
+                while counts.contains_key(label.as_str()) || !qualified.insert(label.clone()) {
+                    label = format!("{code}-{ordinal}{rest}");
+                    ordinal += 1;
+                }
+                label
+            };
+            RuleDevice { target, label }
+        })
+        .collect()
 }
 
 pub(crate) fn group(ctx: &SectionContext) -> SettingsSection {
@@ -437,7 +487,7 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{Existing, bounded_label, edit_rules, rule};
+    use super::{Existing, abbreviate_name, edit_rules, label_targets, rule};
 
     #[test]
     fn rules_are_edited_in_place_without_reordering_or_dropping_other_lines() {
@@ -461,10 +511,30 @@ mod tests {
     }
 
     #[test]
-    fn device_labels_are_bounded_and_distinguish_empty_or_duplicate_names() {
-        assert_eq!(bounded_label("", "abc123456", false), "123456");
-        assert_eq!(bounded_label("同名电脑", "first", true), "同名电脑 · first");
-        let name = "行💻".repeat(40);
-        assert_eq!(bounded_label(&name, "id", false).chars().count(), 33);
+    fn device_labels_disambiguate_colliding_abbreviations_and_short_ids() {
+        let prefix = "行💻".repeat(16);
+        let lab = format!("{prefix} Lab");
+        let home = format!("{prefix} Home");
+        let base = format!("{prefix}…");
+        assert_eq!(abbreviate_name(&lab), base);
+        assert_eq!(abbreviate_name(&home), base);
+
+        let devices = label_targets(vec![
+            ("cloud:first123456".to_owned(), "first123456", &lab),
+            ("link:second123456".to_owned(), "second123456", &home),
+            ("link:another000000".to_owned(), "another000000", ""),
+            ("cloud:tablet".to_owned(), "tablet", "Tablet"),
+        ]);
+        assert_eq!(devices[0].label, format!("t123456 · {base}"));
+        assert_eq!(devices[1].label, format!("d123456 · {base}"));
+        assert_eq!(devices[2].label, "000000");
+        assert_eq!(devices[3].label, "Tablet");
+
+        let same_id = label_targets(vec![
+            ("cloud:abc123".to_owned(), "abc123", "Laptop"),
+            ("link:abc123".to_owned(), "abc123", "Laptop"),
+        ]);
+        assert_eq!(same_id[0].label, "cloud:abc123 · Laptop");
+        assert_eq!(same_id[1].label, "link:abc123 · Laptop");
     }
 }

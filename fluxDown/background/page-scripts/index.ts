@@ -69,8 +69,9 @@ async function download(call: DownloadCall): Promise<{ ok: boolean; message?: st
     url: call.url,
     filename: call.filename,
     referrer: call.referrer,
-    // 页面脚本提供的头只在没有浏览器真实请求头缓存时使用（白名单已在 bridge 校验）。
-    storedHeaders: Object.keys(call.headers).length > 0 ? call.headers : undefined,
+    // 页面脚本提供的头已在 bridge 按白名单校验。
+    storedHeaders: call.headers,
+    tabId: call.tabId,
     fileSize: 0,
     pageHost: hostOf(call.referrer),
   });

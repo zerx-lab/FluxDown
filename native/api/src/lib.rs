@@ -37,7 +37,7 @@
 //!     async fn list_queues(&self) -> Result<Vec<QueueDto>, ApiError> { Ok(vec![]) }
 //!     async fn submit_external(
 //!         &self,
-//!         _req: DownloadRequest,
+//!         _requests: Vec<DownloadRequest>,
 //!     ) -> Result<Option<ExternalDownloadReceipt>, ApiError> { Ok(None) }
 //! }
 //!

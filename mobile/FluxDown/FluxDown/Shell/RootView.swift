@@ -117,11 +117,8 @@ struct RootView: View {
     private func sheetContent(_ route: SheetRoute) -> some View {
         switch route {
         case let .newDownload(prefill): NewDownloadSheet(prefill: prefill)
-        case let .externalDownload(capture, generation, _):
-            NewDownloadSheet(
-                prefill: capture.link, capture: capture, captureSessionGeneration: generation,
-                remainingGroups: externalCaptures.count
-            )
+        case let .externalDownload(confirmation, _):
+            NewDownloadSheet(confirmation: confirmation, remainingGroups: externalCaptures.count)
         case .activity: ActivitySheet()
         case .addHost: AddHostSheet()
         case let .moveToQueue(ids): MoveToQueueSheet(taskIds: ids)
@@ -216,26 +213,44 @@ struct RootView: View {
                     return
                 }
                 next.capture = plan.capture
-                if plan.attemptSilent, let rule = plan.capture.targetId {
-                    let targets = DeviceRules.dispatchTargets(
-                        cloud: state.cloudDevices, link: state.linkDevices,
-                        cloudPresenceKnown: CloudPresence.isKnown(container.accountSections.connection(state), localReady: true),
-                        localReady: true, mergePaired: false
-                    )
-                    if let target = DeviceRules.resolveTarget(id: rule, in: targets) {
-                        externalCaptures.removeFirst()
-                        dispatchExternal(next, to: target)
-                        return
-                    }
+                if let target = silentTarget(plan, state: state) {
+                    externalCaptures.removeFirst()
+                    dispatchExternal(next, to: target)
+                    return
                 }
                 next.needsConfirmation = true
                 externalCaptures[0] = next
             }
             guard router.sheet == nil, presented == nil else { return }
-            externalCaptures.removeFirst()
-            router.sheet = .externalDownload(next.capture, sessionGeneration: generation, UUID())
+            var confirmation = CaptureConfirmation(next.capture, sessionGeneration: generation)
+            var count = 1
+            // Only take adjacent queued confirmations. Never mutate a presented draft or reorder a silent dispatch.
+            for pending in externalCaptures.dropFirst() {
+                guard pending.sessionGeneration == generation else { break }
+                let capture: ExternalCapture
+                if pending.needsConfirmation {
+                    capture = pending.capture
+                } else {
+                    guard let plan = pending.capture.plan(in: state), silentTarget(plan, state: state) == nil else { break }
+                    capture = plan.capture
+                }
+                guard confirmation.append(capture, sessionGeneration: pending.sessionGeneration) else { break }
+                count += 1
+            }
+            externalCaptures.removeFirst(count)
+            router.sheet = .externalDownload(confirmation, UUID())
             return
         }
+    }
+
+    private func silentTarget(_ plan: (capture: ExternalCapture, attemptSilent: Bool), state: HostState) -> DispatchTarget? {
+        guard plan.attemptSilent, let rule = plan.capture.targetId else { return nil }
+        let targets = DeviceRules.dispatchTargets(
+            cloud: state.cloudDevices, link: state.linkDevices,
+            cloudPresenceKnown: CloudPresence.isKnown(container.accountSections.connection(state), localReady: true),
+            localReady: true, mergePaired: false
+        )
+        return DeviceRules.resolveTarget(id: rule, in: targets)
     }
 
     private func dispatchExternal(_ next: PendingExternalCapture, to target: DispatchTarget) {
@@ -258,7 +273,7 @@ struct RootView: View {
             }
             let capture = next.capture
             let item = DispatchItem(
-                entry: UrlEntry(url: capture.link), fileName: capture.fileName.isEmpty ? nil : capture.fileName
+                entry: UrlEntry(url: capture.sourceURLs[0]), fileName: capture.fileName.isEmpty ? nil : capture.fileName
             )
             let summary = await Dispatcher.run([item], to: target, saveDir: nil, agent: agent, preserveUncertainty: true)
             if summary.uncertain > 0 {

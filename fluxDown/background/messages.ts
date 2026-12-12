@@ -139,6 +139,14 @@ async function resolveTabId(sender: Sender, explicit?: number): Promise<number |
   }
 }
 
+/** Download replay metadata requires a source tab, not whichever tab is now active. */
+function downloadTabId(sender: Sender, explicit?: number): number | undefined {
+  if (sender.url?.startsWith(browser.runtime.getURL("/"))) {
+    return typeof explicit === "number" && explicit >= 0 ? explicit : undefined;
+  }
+  return senderTabId(sender);
+}
+
 /** 全局嗅探开关与站点配置 sniff 都允许。 */
 async function sniffEnabled(tabId: number, fallbackUrl: string): Promise<boolean> {
   const [settings, profiles] = await Promise.all([getCachedSettings(), getCachedProfiles()]);
@@ -413,7 +421,7 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
   },
 
   async downloadCandidate(req, sender) {
-    const tabId = await resolveTabId(sender, req.tabId);
+    const tabId = downloadTabId(sender, req.tabId);
     if (tabId === undefined) return { success: false, message: "No tab" };
     const channel = await chooseManualTarget(req.channel);
     if (channel === null) return CANCELLED_SELECTION;
@@ -421,7 +429,7 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
   },
 
   async downloadResources(req, sender) {
-    const tabId = await resolveTabId(sender, req.tabId);
+    const tabId = downloadTabId(sender, req.tabId);
     if (tabId === undefined) return { success: false, message: "No tab" };
     const channel = await chooseManualTarget(req.channel);
     if (channel === null) return CANCELLED_SELECTION;
@@ -429,23 +437,23 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
   },
 
   async downloadSelection(req, sender) {
-    const tabId = await resolveTabId(sender, req.tabId);
+    const tabId = downloadTabId(sender, req.tabId);
     if (tabId === undefined) return { success: false, message: "No tab" };
     return downloadSelection(tabId, req.candidates, req.resourceIds);
   },
 
   async downloadUrls(req, sender) {
-    const tabId = await resolveTabId(sender, req.tabId);
-    return downloadManualUrls(req.urls, req.pageUrl, tabId, req.channel);
+    return downloadManualUrls(req.urls, req.pageUrl, downloadTabId(sender, req.tabId), req.channel);
   },
 
   async interceptMagnet(req, sender) {
     if (typeof req.url !== "string" || !/^magnet:/i.test(req.url)) return { success: false };
-    return downloadInterceptedMagnet(req.url, req.referrer, await resolveTabId(sender));
+    return downloadInterceptedMagnet(req.url, req.referrer, senderTabId(sender));
   },
 
-  async handoffPage(req) {
-    return handoffPage(req.tabId);
+  async handoffPage(req, sender) {
+    const tabId = downloadTabId(sender, req.tabId);
+    return tabId === undefined ? { success: false, message: "No tab" } : handoffPage(tabId);
   },
 
   async clearResources(req, sender) {

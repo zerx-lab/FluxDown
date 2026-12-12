@@ -165,6 +165,7 @@ const zhCN = {
   "notify.sendFailed": "发送失败",
   "notify.deliveryIssue": "下载投递异常",
   "notify.deliveryReport": "{failed} 项失败，{uncertain} 项未确认。请在重试前检查 FluxDown 或目标设备。",
+  "notify.deliveryPending": "{count} 项下载正在 FluxDown 中等待确认。",
   "notify.connectionFailed": "无法连接到 FluxDown 应用: {message}",
   "notify.androidUnsupported": "该下载无法交给 FluxDown Android 应用（音视频分轨、表单提交与 FTP 链接需要桌面或远程通道）",
   "notify.androidHandoffFailed": "浏览器拒绝唤起 FluxDown Android 应用",

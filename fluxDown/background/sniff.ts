@@ -107,7 +107,7 @@ function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetail
   // 同时把 main_frame 下载资源加入嗅探面板（responseDownloadCache 服务于下载拦截，
   // 不受嗅探开关影响，仅面板入口受控）。
   if (details.tabId < 0 || !sniffAllowed(details.tabId, details.url)) return;
-  const auth = extractAuthFromCache(details.url);
+  const auth = extractAuthFromCache(details.requestId, details.url);
   ingestResources(
     details.tabId,
     "",
@@ -164,7 +164,7 @@ function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): 
       })
     : "";
   // 随资源一起持久存储认证信息：用户稍后点下载时 requestHeaderCache 可能已过期。
-  const auth = extractAuthFromCache(details.url);
+  const auth = extractAuthFromCache(details.requestId, details.url);
   ingestResources(
     details.tabId,
     "",

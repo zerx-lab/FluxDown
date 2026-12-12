@@ -62,12 +62,12 @@ describe("buildAndroidIntentUrl", () => {
     expect(parsed.extras.get(ANDROID_EXTRA.userAgent)).toBe("UA/1");
   });
 
-  test("a batch item's marked browser fallback and directory round-trip for local use", () => {
+  test("a batch item's unverified context and replay metadata round-trip for local use", () => {
     const item: BatchDownloadItem = {
       url: "https://host.test/a.zip",
       headers: { "User-Agent": "Fallback UA" },
       referrer: "https://host.test/page",
-      routingHints: { pageReferrer: true, fallbackUserAgent: true },
+      routingHints: { pageReferrer: true, fallbackUserAgent: true, contextUnknown: true },
       saveDir: "/storage/emulated/0/local;#",
     };
     const parsed = parseIntentUri(buildAndroidIntentUrl(item)!);

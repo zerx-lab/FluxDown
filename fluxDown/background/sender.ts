@@ -4,9 +4,9 @@
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { profileFor } from "@/utils/site-profiles";
-import { sendBatchDownloadRequest, sendDownloadRequest, warmupNativeHost, isUnreachableFailure } from "@/utils/download-dispatch";
+import { sendDownloadRequest, warmupNativeHost } from "@/utils/download-dispatch";
 import type { DispatchTarget } from "@/utils/download-dispatch";
-import type { DownloadRequest } from "@/utils/native-messaging";
+import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 import { extractCleanFilename } from "@/utils/filename";
 import { t } from "@/utils/i18n";
 import { captureDeliveryIssues } from "@/utils/capture-receipt";
@@ -14,9 +14,8 @@ import type { CaptureDeliveryIssues } from "@/utils/capture-receipt";
 import { allowBypass, claimAppDownNotice, markAppDown, markAppUp, probeAppReachable } from "./breaker";
 import { notify } from "./notify";
 import type { SendResult } from "./protocol";
-import { extractAuthFromCache, requestHeaderCache, requestRecordCache, withBrowserUserAgent } from "./request-cache";
-import { lookupRequestRecord } from "./request-record";
-import type { CapturedBody } from "./request-record";
+import { withBrowserUserAgent } from "./request-cache";
+import type { BrowserRequestContext } from "./request-cache";
 import { getCachedProfiles, getCachedSettings } from "./settings-cache";
 import { incrementStat } from "./stats";
 import { maybeArmTaskPollForChannel } from "./tasks";
@@ -33,13 +32,13 @@ import { createSendDeduper, interceptDedupeKey } from "./send-dedupe";
  */
 function withRuleHeaders(url: string, pageUrl: string, headers: Record<string, string>): Record<string, string> {
   const present = new Set(Object.keys(headers).map((name) => name.toLowerCase()));
-  const missing = Object.entries(getEngine().requestHeaders(url, pageUrl)).filter(([name]) => !present.has(name));
+  const missing = Object.entries(getEngine().requestHeaders(url, pageUrl)).filter(([name]) => !present.has(name.toLowerCase()));
   return missing.length > 0 ? { ...headers, ...Object.fromEntries(missing) } : headers;
 }
 
 /** Construct identical local replay context for single and batch sends. */
 export function browserReplayContext(
-  url: string, referrer: string | undefined, headers: Record<string, string>, fromPage?: boolean,
+  url: string, referrer: string | undefined, headers: Record<string, string>, fromPage?: boolean, contextUnknown?: true,
 ): Pick<DownloadRequest, "referrer" | "headers" | "routingHints"> {
   const ruleHeaders = withRuleHeaders(url, referrer || "", headers);
   const replayHeaders = withBrowserUserAgent(ruleHeaders) ?? ruleHeaders;
@@ -48,14 +47,65 @@ export function browserReplayContext(
   return {
     referrer: referrer || "",
     headers: Object.keys(replayHeaders).length > 0 ? replayHeaders : undefined,
-    routingHints: pageReferrer || fallbackUserAgent ? { pageReferrer, fallbackUserAgent } : undefined,
+    routingHints: pageReferrer || fallbackUserAgent || contextUnknown
+      ? { pageReferrer, fallbackUserAgent, ...(contextUnknown ? { contextUnknown } : {}) }
+      : undefined,
   };
 }
 
-export function captureDeliveryWarning({ failedCount, uncertainCount }: CaptureDeliveryIssues): string | undefined {
-  return failedCount || uncertainCount
+/** Resolve the originating tab's cookie store once for a single send or batch. */
+export function browserCookieContext(tabId?: number, allowDefaultStore = true) {
+  let store: Promise<string> | undefined;
+  return async (url: string, captured?: string): Promise<{ cookies: string; contextUnknown?: true }> => {
+    if (captured !== undefined) return { cookies: captured };
+    if (!/^https?:/i.test(url)) return { cookies: "" };
+    const scopedTabId = tabId !== undefined && tabId >= 0 ? tabId : undefined;
+    if (scopedTabId === undefined && !allowDefaultStore) return { cookies: "", contextUnknown: true };
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const cookies = await Promise.race([
+        (async () => {
+          if (scopedTabId === undefined) return browser.cookies.getAll({ url });
+          store ??= browser.cookies.getAllCookieStores().then((stores) => {
+            const match = stores.find(({ tabIds }) => tabIds.includes(scopedTabId));
+            if (!match) throw new Error("no cookie store for source tab");
+            return match.id;
+          });
+          return browser.cookies.getAll({ url, storeId: await store });
+        })(),
+        new Promise<Browser.cookies.Cookie[]>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("cookies timeout")), 500);
+        }),
+      ]);
+      return { cookies: cookies.map((c) => `${c.name}=${c.value}`).join("; ") };
+    } catch (error) {
+      logWarn("[FluxDown] Failed/timeout to extract cookies via API:", error);
+      return { cookies: "", contextUnknown: true };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+}
+
+/** A URL-only handoff may discard synthetic hints, never real replay options. */
+export function canUseLegacyProtocol(request: DownloadRequest): boolean {
+  const hints = request.routingHints;
+  if (hints?.contextUnknown || request.cookies?.trim() || request.saveDir?.trim() ||
+      request.method || request.body || request.audioUrl || request.fileSize ||
+      (request.referrer?.trim() && !hints?.pageReferrer)) return false;
+  const headers = Object.keys(request.headers ?? {});
+  return headers.length === 0 || (hints?.fallbackUserAgent === true &&
+    headers.length === 1 && headers[0] === "User-Agent");
+}
+
+export function captureDeliveryWarning({ failedCount, uncertainCount, pendingCount }: CaptureDeliveryIssues): string | undefined {
+  const issues = failedCount || uncertainCount
     ? t("notify.deliveryReport", { failed: String(failedCount), uncertain: String(uncertainCount) })
     : undefined;
+  if (!pendingCount) return issues;
+  const waiting = t("notify.deliveryPending", { count: String(pendingCount) });
+  return issues ? `${issues} ${waiting}` : waiting;
 }
 
 /** 一次发送请求（单条下载）。 */
@@ -67,8 +117,9 @@ export interface SendInput {
   filename?: string;
   fileSize?: number;
   mimeType?: string;
-  /** 重定向前的 URL：用于回退查找 headers / 请求事务缓存。 */
-  originalUrl?: string;
+  tabId?: number;
+  /** Only supplied when a browser interception has matched the actual request. */
+  capture?: BrowserRequestContext;
   storedCookies?: string;
   storedHeaders?: Record<string, string>;
   /** 离散音视频轨对的音频轨 URL；非空 = 视频轨 + 音频轨配对，引擎分别下载后 mux。 */
@@ -83,7 +134,7 @@ export interface SendInput {
   downloadId?: number;
 }
 
-export type SendOutcome = SendResult & { data?: unknown };
+export type SendOutcome = SendResult & Pick<ApiResponse, "delivery"> & { data?: unknown; notified?: boolean };
 
 type SendObserver = (input: SendInput, outcome: SendOutcome) => void;
 const sendObservers: SendObserver[] = [];
@@ -128,15 +179,9 @@ export async function openProtocolUrl(
   return openInHandoffTab(protocolUrl);
 }
 
-// 投递失败的表单 POST 下载：原下载已被取消，回退时需要原 method/body 重放。
-const failedPostRecords = new Map<string, { body?: CapturedBody }>();
+// An intercepted non-GET must never be reissued as a browser GET after failure.
+const failedPostRecords = new Set<string>();
 
-// 被 App/远端明确拒绝（而非不可达）的发送，按 URL 记录供 fallbackAfterSendFailure
-// 区分处理；条目在下次发送同一 URL 或回退消费时清除，数量封顶防泄漏。
-const rejectedSends = new Map<
-  string,
-  { message?: string; notified: boolean }
->();
 const REJECT_NOTIFY_INTERVAL_MS = 30_000;
 let _lastRejectNotifyAt = 0;
 
@@ -150,9 +195,8 @@ const interceptDeduper = createSendDeduper<SendOutcome>(INTERCEPT_DEDUPE_WINDOW_
 export function sendToFluxDown(input: SendInput): Promise<SendOutcome> {
   // 只对自动拦截去重：用户从菜单 / 弹窗 / 面板显式发起的发送，重复点击就是想要两份。
   if (input.origin !== "intercept" || input.channel) return deliverToFluxDown(input);
-  // 键必须在同步段（任何 await 之前）算出：deliverToFluxDown 之后会消费并清掉该 URL 的请求记录。
-  // 与 deliverToFluxDown 一致只认下载 URL 自身的记录，键才对应真正送出的 method / body。
-  const key = interceptDedupeKey(input.url, lookupRequestRecord(requestRecordCache, input.url));
+  const source = input.capture?.tabId ?? input.tabId ?? input.referrer ?? "";
+  const key = `${source}\u0000${interceptDedupeKey(input.url, input.capture ?? {})}`;
   const { promise, reused } = interceptDeduper.run(key, () => deliverToFluxDown(input));
   if (reused) {
     console.info(
@@ -165,80 +209,43 @@ export function sendToFluxDown(input: SendInput): Promise<SendOutcome> {
 }
 
 async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
-  const { url, referrer, filename, fileSize, mimeType, originalUrl, storedCookies, storedHeaders, audioUrl, channel } = input;
-  // === fluxdown:// 自定义协议模式 ===
-  // 开启后跳过 NMH/远端投递，经协议 URL 唤起 FluxDown 客户端。
-  // 限制：不经过 NMH，Cookie/Headers/method/body 无法携带，适用于公开文件。仅桌面：Android 由 Intent 交接（可携带 Cookie / 请求头）取代。
-  {
-    const protocolSettings = await getCachedSettings();
-    // fluxdown:// 只承载单 URL；音视频分轨对必须继续走 NMH/远程，
-    // 否则音频轨会被静默丢弃，最终得到无声视频。
-    if (protocolSettings.enableFluxdownProtocol && !audioUrl && !channel && !(await isAndroidPlatform())) {
-      const ok = await openProtocolUrl(url, filename);
-      await incrementStat(ok ? "sent" : "failed");
-      if (ok && (await shouldNotifyChannel("local"))) {
-        const shownName = filename || extractCleanFilename(undefined, url) || url;
-        notify(t("notify.downloadSent"), t("notify.sentToFluxDown", { name: shownName }));
-      }
-      return { success: ok, channel: "local" };
-    }
-  }
+  const { url, referrer, filename, fileSize, mimeType, capture, storedCookies, storedHeaders, audioUrl, channel } = input;
+  const protocolSettings = await getCachedSettings();
+  const useProtocol = protocolSettings.enableFluxdownProtocol && !audioUrl && !channel && !(await isAndroidPlatform());
+  if (!useProtocol && (!channel || channel === "local")) warmupNativeHost();
 
-  // === 预热 NMH 链路（fire-and-forget） ===
-  // App 冷启动 ~0.7-1s，下方 cookie/认证收集最多 ~500ms。先发 warmup 让两者并行。
-  if (!channel || channel === "local") warmupNativeHost();
-
-  // === 提取认证信息（Cookie / Authorization 等） ===
-  // 只认终点的 method/body；307/308 已把回放记录移到终点，转 GET 的跳转不会继承正文。
-  const reqRecord = lookupRequestRecord(requestRecordCache, url);
-  if (reqRecord.method || reqRecord.body) requestRecordCache.delete(url);
-
-  // 策略 1：优先使用终点的请求头；未命中时由缓存层限制跨源回退。
-  const authFromCache = extractAuthFromCache(url, originalUrl);
-  let cookieString = authFromCache.cookies || "";
-  let extraHeaders: Record<string, string> = authFromCache.headers || {};
-  if (authFromCache.cookies || authFromCache.headers) {
-    requestHeaderCache.delete(url);
-    if (originalUrl && originalUrl !== url) requestHeaderCache.delete(originalUrl);
-  }
-
-  // 策略 2：chrome.cookies API（兜底），500ms 超时保护。
-  if (!cookieString) {
-    try {
-      const cookiesResult = await Promise.race([
-        browser.cookies.getAll({ url }),
-        new Promise<Browser.cookies.Cookie[]>((_, reject) =>
-          setTimeout(() => reject(new Error("cookies timeout")), 500),
-        ),
-      ]);
-      cookieString = cookiesResult.map((c) => `${c.name}=${c.value}`).join("; ");
-    } catch (e) {
-      logWarn("[FluxDown] Failed/timeout to extract cookies via API:", e);
-    }
-  }
-
-  // 策略 3：嗅探时保存在 tab 资源里的认证信息（最终兜底）。
-  if (!cookieString && storedCookies) cookieString = storedCookies;
-  if (Object.keys(extraHeaders).length === 0 && storedHeaders && Object.keys(storedHeaders).length > 0) {
-    extraHeaders = storedHeaders;
-  }
+  // An unscoped manual URL starts a fresh request. An intercepted download
+  // without a known source must not borrow credentials from the default jar.
+  const cookiesOf = browserCookieContext(input.tabId ?? capture?.tabId, input.origin !== "intercept");
+  const { cookies, contextUnknown: unknownCookies } = await cookiesOf(url, capture?.cookies ?? storedCookies);
+  const contextUnknown = unknownCookies || capture?.contextUnknown ||
+    (input.origin === "intercept" && !capture) ? true : undefined;
 
   const request: DownloadRequest = {
     url,
     filename: filename || "",
-    cookies: cookieString,
-    ...browserReplayContext(url, referrer, extraHeaders, input.pageReferrer),
+    cookies,
+    ...browserReplayContext(url, referrer, capture?.headers ?? storedHeaders ?? {}, input.pageReferrer, contextUnknown),
     fileSize,
     mimeType,
-    method: reqRecord.method,
-    body: reqRecord.body,
+    method: capture?.method,
+    body: capture?.body,
     audioUrl: audioUrl || undefined,
     saveDir: await resolveSaveDir(input),
   };
 
-  rejectedSends.delete(url);
+  if (useProtocol && canUseLegacyProtocol(request)) {
+    const ok = await openProtocolUrl(url, filename);
+    await incrementStat(ok ? "sent" : "failed");
+    if (ok && (await shouldNotifyChannel("local"))) {
+      const shownName = filename || extractCleanFilename(undefined, url) || url;
+      notify(t("notify.downloadSent"), t("notify.sentToFluxDown", { name: shownName }));
+    }
+    return { success: ok, channel: "local" };
+  }
+  if (useProtocol) warmupNativeHost();
   failedPostRecords.delete(url);
-  const response = await sendDownloadRequest(request, channel);
+  const response = await sendDownloadRequest(request, useProtocol ? "local" : channel);
   const notifyOk = await shouldNotifyChannel(response.channel);
 
   if (response.success) {
@@ -265,18 +272,19 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
 
   await incrementStat("failed");
   logWarn("[FluxDown] sendToFluxDown failed:", response.message, "url:", url);
-  if (notifyOk) {
+  const delivery = response.delivery;
+  const mayHaveDelivered = delivery === "uncertain" || delivery === "partial";
+  const notified = notifyOk || mayHaveDelivered;
+  if (mayHaveDelivered) {
+    notify(t("notify.deliveryIssue"), t("notify.deliveryReport", { failed: "0", uncertain: "1" }));
+  } else if (notifyOk) {
     notify(t("notify.sendFailed"), describeSendError(response.message));
   }
-  if (!isUnreachableFailure(response)) {
-    if (rejectedSends.size >= 64) rejectedSends.clear();
-    rejectedSends.set(url, { message: response.message, notified: notifyOk });
-  }
-  if (reqRecord.method) {
+  if (!mayHaveDelivered && capture?.method) {
     if (failedPostRecords.size >= 32) failedPostRecords.clear();
-    failedPostRecords.set(url, { body: reqRecord.body });
+    failedPostRecords.add(url);
   }
-  return { success: false, message: response.message, channel: response.channel };
+  return { success: false, message: response.message, channel: response.channel, delivery, notified };
 }
 
 /**
@@ -308,44 +316,6 @@ export async function shouldNotifyChannel(
     : settings.notifyLocalTask === true;
 }
 
-/** 把捕获的 POST 请求体还原为 downloads.download 可用的字符串 body；无法还原返回 null。 */
-function buildPostReplay(
-  url: string,
-  body?: CapturedBody,
-): { body: string; headers: { name: string; value: string }[] } | null {
-  if (!body) return { body: "", headers: [] };
-  if (body.kind === "formData") {
-    const params = new URLSearchParams();
-    for (const [field, values] of Object.entries(body.fields)) {
-      for (const value of values) params.append(field, value);
-    }
-    return {
-      body: params.toString(),
-      headers: [
-        {
-          name: "Content-Type",
-          value: "application/x-www-form-urlencoded",
-        },
-      ],
-    };
-  }
-  try {
-    const binary = atob(body.bytesB64);
-    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    const cached = extractAuthFromCache(url).headers ?? {};
-    const contentType = Object.entries(cached).find(
-      ([name]) => name.toLowerCase() === "content-type",
-    )?.[1];
-    return {
-      body: text,
-      headers: contentType ? [{ name: "Content-Type", value: contentType }] : [],
-    };
-  } catch {
-    return null;
-  }
-}
-
 /**
  * 回退到浏览器下载：当发送到 FluxDown 失败时，重新发起浏览器下载。
  * 用于 onDeterminingFilename 同步路径中，下载已被 cancel+erase 后需要恢复的场景。
@@ -362,9 +332,8 @@ export async function fallbackToBrowserDownload(
 ) {
   // 设置 bypass token，15 秒内对该 URL 的下载不拦截
   allowBypass(url);
-  // 表单 POST 触发的下载必须以原 method/body 重放，GET 会拿到错误页。
-  const post = failedPostRecords.get(url);
-  failedPostRecords.delete(url);
+  // Non-idempotent requests cannot be recreated by browser fallback.
+  const post = failedPostRecords.delete(url);
   try {
     if (!hasDownloadsApi()) {
       // Firefox for Android 没有 downloads API：在新标签页导航到该链接，交给浏览器自己下载
@@ -401,78 +370,54 @@ export async function fallbackToBrowserDownload(
   }
 }
 
-/**
- * sendToFluxDown 失败后的智能回退。
- *
- * 失败分两类：
- * - 业务拒绝（App/远端明确回了失败：队列满、鉴权失败、建任务失败…）：请求没有
- *   被处理，直接回退浏览器下载，不探活、不动熔断器（App 明明在线）。
- * - 不可达/超时/未知：NMH 通信存在瞬态失败，消息可能已送达 App 但响应丢失，
- *   直接回退会导致"双下载"。此时先 ping：在线 → 视为已送达，跳过回退；
- *   不可达 → 回退并启动熔断。
- */
+/** A ping only informs the breaker; it never determines a request's delivery. */
 export async function fallbackAfterSendFailure(
   url: string,
+  outcome: SendOutcome,
   filename?: string,
   silent = false,
   channel?: DispatchTarget,
 ): Promise<void> {
-  const rejection = rejectedSends.get(url);
-  rejectedSends.delete(url);
-  // 显式通道（用户手动选「本机 / 远程」）：失败只通知，不探活、不熔断、不回退浏览器下载。
+  if (outcome.success || outcome.delivery === "uncertain" || outcome.delivery === "partial") return;
+  // An explicitly selected channel must not fall back to the browser.
   if (channel) {
-    if (rejection && !rejection.notified) {
-      notify(t("notify.sendFailed"), describeSendError(rejection.message));
-    }
+    if (!outcome.notified) notify(t("notify.sendFailed"), describeSendError(outcome.message));
     return;
   }
-  if (rejection) {
+  if (outcome.delivery !== "not_delivered") {
     const { fallbackOnReject } = await getCachedSettings();
     const now = Date.now();
     // 回退关闭时只通知：用户明确不希望被拒绝的下载落回浏览器。
-    const mustNotify = !fallbackOnReject && !rejection.notified;
+    const mustNotify = !fallbackOnReject && !outcome.notified;
     if (
       mustNotify ||
-      (!silent && !rejection.notified && now - _lastRejectNotifyAt > REJECT_NOTIFY_INTERVAL_MS)
+      (!silent && !outcome.notified && now - _lastRejectNotifyAt > REJECT_NOTIFY_INTERVAL_MS)
     ) {
       _lastRejectNotifyAt = now;
-      notify(t("notify.sendFailed"), describeSendError(rejection.message));
+      notify(t("notify.sendFailed"), describeSendError(outcome.message));
     }
     if (!fallbackOnReject) return;
     logWarn(
       "[FluxDown] Send rejected by FluxDown — falling back to browser download:",
-      rejection.message,
+      outcome.message,
       url,
     );
     await fallbackToBrowserDownload(url, filename, true);
     return;
   }
 
-  try {
-    // 用带重连重试的探测确认 App 状态：给 App 冷启动/瞬时繁忙第二次机会，
-    // 避免单次瞬态 ping 失败把已安装的 App 误判为不可用而误熔断（review 发现 #3）。
-    // 经单航班守卫复用并发探测（review round2 发现 #4）。
-    const appAlive = await probeAppReachable();
-    if (appAlive) {
-      // App 在线（消息大概率已送达）→ 解除熔断，跳过回退避免双下载。
-      markAppUp();
-      console.log(
-        "[FluxDown] App is alive after send failure — skipping browser fallback (message likely delivered):",
-        url,
-      );
-      return;
-    }
-  } catch {
-    // ping 本身异常，视为 App 不可达，继续回退
-  }
-
-  // App 二次确认仍不可达 → 启动熔断：冷却期内后续下载直接放行给浏览器，
-  // 不再反复"拦截→失败→回退"。同时"未检测到 App"提示每轮熔断只弹一次，
-  // 替代过去逐次回退都弹"已回退到浏览器下载"造成的弹窗风暴（#308 #346）。
-  markAppDown();
-  if (!silent && claimAppDownNotice()) {
-    notify(t("notify.appUnavailable"), t("notify.appUnavailableDetail"));
-  }
-  // 内层回退强制 silent：通知已由上面的一次性提示统一接管。
+  // No write occurred. Restore this download regardless of liveness, and
+  // probe separately to decide whether to bypass future interceptions.
+  const probe = probeAppReachable().then(
+    (alive) => {
+      if (alive) markAppUp();
+      else {
+        markAppDown();
+        if (!silent && claimAppDownNotice()) notify(t("notify.appUnavailable"), t("notify.appUnavailableDetail"));
+      }
+    },
+    () => markAppDown(),
+  );
   await fallbackToBrowserDownload(url, filename, true);
+  await probe;
 }

@@ -20,6 +20,14 @@ nonisolated enum BuildFlavor {
 
 /// 需要 P2P 能力才能处理的链接（magnet / ed2k / `torrent-file://` 哨兵）。store 构建对任何主机都不提交。
 nonisolated enum P2PLink {
+    static var supportsSubmission: Bool {
+        #if FULL_FLAVOR
+        true
+        #else
+        false
+        #endif
+    }
+
     static func isP2P(_ url: String) -> Bool {
         let proto = protocolOf(url)
         return proto == .bt || proto == .ed2k

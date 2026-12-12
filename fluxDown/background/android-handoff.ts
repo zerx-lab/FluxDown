@@ -23,7 +23,7 @@ export const ANDROID_UNSUPPORTED_MESSAGES: ReadonlySet<string> = new Set([
   "android_scheme_unsupported",
 ]);
 
-/** 批量逐条唤起的间隔：App 的「新建下载」弹窗把弹窗打开期间到达的后续唤起追加进同一表单。 */
+/** 批量逐条唤起间隔；App 在打开确认表单前合并连续的兼容请求。 */
 const BATCH_INTERVAL_MS = 800;
 
 function unsupportedReason(item: DownloadRequest): string | null {

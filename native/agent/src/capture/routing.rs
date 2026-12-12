@@ -60,7 +60,9 @@ pub(super) fn is_fallback_ua(name: &str) -> bool {
 
 pub(super) fn portable(request: &DownloadRequest) -> bool {
     let hints = request.routing_hints.unwrap_or_default();
-    http_url(&request.url).is_some_and(|url| url.username().is_empty() && url.password().is_none())
+    !hints.context_unknown
+        && http_url(&request.url)
+            .is_some_and(|url| url.username().is_empty() && url.password().is_none())
         && request.cookies.trim().is_empty()
         && (request.referrer.trim().is_empty() || hints.page_referrer)
         && request.headers.as_ref().is_none_or(|headers| {
@@ -197,8 +199,7 @@ impl CaptureService {
         target: String,
         form: Option<CreateTaskRequest>,
     ) -> Result<Value, CaptureError> {
-        self.resolve_route(transaction_id, target, form, false)
-            .await
+        self.resolve_route(transaction_id, target, form, None).await
     }
 
     pub(super) async fn resolve_route(
@@ -206,8 +207,16 @@ impl CaptureService {
         transaction_id: &str,
         target: String,
         form: Option<CreateTaskRequest>,
-        silent: bool,
+        silent_deadline: Option<tokio::time::Instant>,
     ) -> Result<Value, CaptureError> {
+        // A silent route already owns its batch's guard. Only manual confirmation
+        // acquires a new one, and that guard moves into the detached worker.
+        let work = if silent_deadline.is_none() {
+            Some(self.events.begin_capture().ok_or(CaptureError::Stopping)?)
+        } else {
+            None
+        };
+        let deadline = silent_deadline.unwrap_or_else(super::capture_deadline);
         let invalid = || {
             CaptureError::Daemon(RpcErrorData::new(
                 ApplicationErrorCode::InvalidArgument,
@@ -243,7 +252,8 @@ impl CaptureService {
             let transaction = pending
                 .iter_mut()
                 .find(|tx| {
-                    tx.settling_silently == silent && tx.public.transaction_id == transaction_id
+                    tx.settling_silently == silent_deadline.is_some()
+                        && tx.public.transaction_id == transaction_id
                 })
                 .ok_or(CaptureError::NotFound)?;
             if transaction.public.suggested_target.is_none()
@@ -263,12 +273,22 @@ impl CaptureService {
         let service = Arc::clone(self);
         let id = transaction_id.to_owned();
         tokio::spawn(async move {
+            let _work = work;
             let name = form.as_ref().map_or("", |form| form.file_name.as_str());
             let dir = form
                 .as_ref()
                 .map(|form| form.save_dir.trim())
                 .filter(|dir| !dir.is_empty());
-            let result = service.dispatch_routed(&target, &request, name, dir).await;
+            let result = if tokio::time::Instant::now() >= deadline {
+                Err(CaptureError::NotDelivered)
+            } else {
+                tokio::time::timeout_at(
+                    deadline,
+                    service.dispatch_routed(&target, &request, name, dir),
+                )
+                .await
+                .unwrap_or(Ok(false))
+            };
             let mut pending = service.pending.lock().await;
             let delivered = match result {
                 Ok(delivered) => delivered,
@@ -277,7 +297,10 @@ impl CaptureService {
                         .iter_mut()
                         .find(|row| row.public.transaction_id == id)
                     {
-                        row.public.routing_error = Some("captureRoutingDispatchFailed".to_owned());
+                        if !matches!(error, CaptureError::NotDelivered) {
+                            row.public.routing_error =
+                                Some("captureRoutingDispatchFailed".to_owned());
+                        }
                         row.settling_silently = false;
                     }
                     drop(claim);
@@ -340,6 +363,10 @@ mod tests {
             ("headers", json!({"Referer": "https://host.test/required"})),
             ("headers", json!({"Cookie": "session=secret"})),
             ("headers", json!({"User-Agent": "request-specific"})),
+            (
+                "routingHints",
+                json!({"contextUnknown": true, "pageReferrer": true, "fallbackUserAgent": true}),
+            ),
         ] {
             let mut captured = wire.clone();
             captured[field] = value;

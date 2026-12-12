@@ -3640,7 +3640,7 @@
           "takeover"
         ],
         "summary": "批量提交下载请求",
-        "description": "支持 `{\"urls\":[...]}` 与 `{\"items\":[{...}]}` 两种请求格式，\n多个请求合并为一次确认。鉴权方式与 `/download` 相同。",
+        "description": "`{\"urls\":[...]}` 共用保存目录及请求上下文；`{\"items\":[{...}]}` 逐项保留文件名、目录和请求上下文。\n整批一次受理，按需要分组确认。鉴权方式与 `/download` 相同。",
         "operationId": "takeover_download_batch",
         "responses": {
           "200": {
@@ -4637,7 +4637,7 @@
       },
       "ExternalDownloadReceipt": {
         "type": "object",
-        "description": "Terminal outcomes recorded while accepting an external capture.",
+        "description": "Delivery outcomes and deferred confirmations for an external capture.",
         "required": [
           "dispatchedCount",
           "failedCount",
@@ -4652,6 +4652,15 @@
           "failedCount": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "pendingCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Admitted rows requiring confirmation after the silent dispatch budget expired.",
             "minimum": 0
           },
           "uncertainCount": {

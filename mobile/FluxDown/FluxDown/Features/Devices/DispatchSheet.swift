@@ -13,19 +13,21 @@ struct DispatchSummary {
     var uncertain = 0
 
     mutating func recordFailure(_ error: HostError, entry: UrlEntry, preserveUncertainty: Bool) {
-        if preserveUncertainty {
-            switch error.code {
-            case .unavailable, .timeout, .cancelled, .internal:
-                // A lost response can conceal a successful delivery. Definite link preflight rejections use Conflict.
-                uncertain += 1
-                return
-            default:
-                break
-            }
+        if preserveUncertainty, Self.receiptUncertain(error) {
+            uncertain += 1
+            return
         }
         failures += 1
         failedEntries.append(entry)
         if firstError == nil { firstError = error }
+    }
+
+    static func receiptUncertain(_ error: HostError) -> Bool {
+        switch error.code {
+        // A lost response can conceal a successful delivery. Definite link preflight rejections use Conflict.
+        case .unavailable, .timeout, .cancelled, .internal: true
+        default: false
+        }
     }
 }
 
@@ -45,10 +47,19 @@ enum Dispatcher {
         saveDir: String?,
         agent: AgentAPI,
         preserveUncertainty: Bool = false,
+        canSend: () -> Bool = { true },
         progress: (Int) -> Void = { _ in }
     ) async -> DispatchSummary {
         var summary = DispatchSummary()
         for (index, item) in items.enumerated() {
+            guard canSend() else {
+                // These items never entered the transport and can be retried on the same draft.
+                let error = HostError(.unavailable)
+                for pending in items[index...] {
+                    summary.recordFailure(error, entry: pending.entry, preserveUncertainty: false)
+                }
+                break
+            }
             do throws(HostError) {
                 try await dispatch(item, to: target, saveDir: saveDir, agent: agent)
                 summary.successes += 1

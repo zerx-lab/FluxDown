@@ -2,7 +2,6 @@
  * UI / 右键菜单触发的下载：候选（含清晰度）、资源行、任意 URL 列表、整页转交桌面端解析。
  */
 import { browser } from "wxt/browser";
-import type { Browser } from "wxt/browser";
 import { sendBatchDownloadRequest, warmupNativeHost } from "@/utils/download-dispatch";
 import type { DispatchTarget } from "@/utils/download-dispatch";
 import { extractCleanFilename } from "@/utils/filename";
@@ -16,10 +15,10 @@ import { notify, sleep } from "./notify";
 import { CANCELLED_SELECTION, createManualBatches } from "./manual-batches";
 import { chooseManualTarget } from "./manual-target";
 import type { SendResult } from "./protocol";
-import { extractAuthFromCache, requestHeaderCache, requestRecordCache } from "./request-cache";
-import { lookupRequestRecord } from "./request-record";
 import {
+  browserCookieContext,
   browserReplayContext,
+  canUseLegacyProtocol,
   captureDeliveryWarning,
   describeSendError,
   openProtocolUrl,
@@ -64,9 +63,8 @@ export async function downloadCandidate(
   // 播放器没请求过的档（其它清晰度 / 主清单）没有自己的记录：退回同一候选里同域名的资源，
   // 同一 CDN 上的鉴权头（Referer / Origin / 自定义签名头）通常一致。Cookie 不跨域名借用。
   const sibling = (url: string) => {
-    const host = hostOf(url);
     const ids = new Set(candidate.rawResourceIds);
-    return stored.find((r) => ids.has(r.id) && hostOf(r.url) === host && (r.headers || r.cookies));
+    return stored.find((r) => ids.has(r.id) && sameOrigin(r.url, url) && (r.headers || r.cookies));
   };
   const video = findStoredResource(stored, variant.videoUrl) ?? sibling(variant.videoUrl);
   const audio =
@@ -81,7 +79,8 @@ export async function downloadCandidate(
     mimeType: variant.mimeType,
     referrer: view.pageUrl,
     pageReferrer: true,
-    storedCookies: video?.cookies || audio?.cookies,
+    tabId,
+    storedCookies: video?.cookies ?? audio?.cookies,
     storedHeaders: mergeStoredHeaders(video?.headers, audio?.headers),
     channel,
     pageHost: view.site.host,
@@ -126,6 +125,8 @@ interface BatchInput {
   filename?: string;
   fileSize?: number;
   mimeType?: string;
+  storedCookies?: string;
+  storedHeaders?: Record<string, string>;
 }
 
 /**
@@ -154,11 +155,31 @@ async function sendBatch(
     }));
   if (items.length === 0) return { success: false, message: "No valid items" };
 
-  // === fluxdown:// 协议模式（仅桌面；Android 由 Intent 交接取代）：逐条唤起（认证信息无法携带；带音频轨的必须走 NMH/远程） ===
   const settings = await getCachedSettings();
-  if (settings.enableFluxdownProtocol && !channel && !items.some((item) => item.audioUrl) && !(await isAndroidPlatform())) {
+  const useProtocol = settings.enableFluxdownProtocol && !channel && !items.some((item) => item.audioUrl) && !(await isAndroidPlatform());
+  if (!useProtocol && (!channel || channel === "local")) warmupNativeHost();
+  const cookiesOf = browserCookieContext(tabId);
+  const contextualItems = await Promise.all(items.map(async (item) => ({
+    item,
+    ...(await cookiesOf(item.url, item.storedCookies)),
+  })));
+
+  const batchItems: BatchDownloadItem[] = await Promise.all(
+    contextualItems.map(async ({ item, cookies, contextUnknown }) => ({
+      url: item.url,
+      audioUrl: item.audioUrl,
+      filename: item.filename,
+      cookies,
+      ...browserReplayContext(item.url, item.referrer, item.storedHeaders ?? {}, item.pageReferrer, contextUnknown),
+      fileSize: item.fileSize,
+      mimeType: item.mimeType,
+      saveDir: await resolveSaveDir({ url: item.url, referrer: item.referrer, pageHost }),
+    })),
+  );
+
+  if (useProtocol && batchItems.every(canUseLegacyProtocol)) {
     let sent = 0;
-    for (const item of items) {
+    for (const item of batchItems) {
       if (await openProtocolUrl(item.url, item.filename)) sent++;
       await sleep(800);
     }
@@ -169,59 +190,8 @@ async function sendBatch(
     return { success: sent > 0, channel: "local" };
   }
 
-  // 预热 NMH：App 冷启动与下方逐项 cookie 收集（各 500ms 上限）并行
-  if (!channel || channel === "local") warmupNativeHost();
-  const tabResources = tabId !== undefined && tabId >= 0 ? getResources(tabId) : [];
-
-  const batchItems: BatchDownloadItem[] = await Promise.all(
-    items.map(async (item) => {
-      const reqRecord = lookupRequestRecord(requestRecordCache, item.url);
-      if (reqRecord.method || reqRecord.body) requestRecordCache.delete(item.url);
-      const itemAuth = extractAuthFromCache(item.url);
-      let cookieString = itemAuth.cookies || "";
-      let extraHeaders: Record<string, string> = itemAuth.headers || {};
-      if (itemAuth.cookies || itemAuth.headers) requestHeaderCache.delete(item.url);
-      if (!cookieString) {
-        try {
-          const cookies = await Promise.race([
-            browser.cookies.getAll({ url: item.url }),
-            new Promise<Browser.cookies.Cookie[]>((_, reject) =>
-              setTimeout(() => reject(new Error("cookies timeout")), 500),
-            ),
-          ]);
-          cookieString = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
-        } catch {
-          /* timeout 或权限不足，跳过 */
-        }
-      }
-      // 兜底：从 tab 资源恢复认证信息
-      if (!cookieString || Object.keys(extraHeaders).length === 0) {
-        const matched = findStoredResource(tabResources, item.url);
-        const audioMatched =
-          item.audioUrl && sameOrigin(item.url, item.audioUrl)
-            ? findStoredResource(tabResources, item.audioUrl)
-            : undefined;
-        if (!cookieString) cookieString = matched?.cookies || audioMatched?.cookies || "";
-        if (Object.keys(extraHeaders).length === 0) {
-          extraHeaders = mergeStoredHeaders(matched?.headers, audioMatched?.headers) || {};
-        }
-      }
-      return {
-        url: item.url,
-        audioUrl: item.audioUrl,
-        filename: item.filename,
-        cookies: cookieString,
-        ...browserReplayContext(item.url, item.referrer, extraHeaders, item.pageReferrer),
-        method: reqRecord.method,
-        body: reqRecord.body,
-        fileSize: item.fileSize,
-        mimeType: item.mimeType,
-        saveDir: await resolveSaveDir({ url: item.url, referrer: item.referrer, pageHost }),
-      };
-    }),
-  );
-
-  const response = await sendBatchDownloadRequest(batchItems, channel);
+  if (useProtocol) warmupNativeHost();
+  const response = await sendBatchDownloadRequest(batchItems, useProtocol ? "local" : channel);
   const notifyOk = await shouldNotifyChannel(response.channel);
   const issues = captureDeliveryIssues(response.data);
   const warning = captureDeliveryWarning(issues);
@@ -264,6 +234,7 @@ export async function downloadResources(
       // IDM/NDM 策略：嗅探来源跳过 probe（一次性 token URL 会被 probe 消耗）。
       fileSize: r.size > 0 ? r.size : -1,
       mimeType: r.mimeType,
+      tabId,
       storedCookies: r.cookies,
       storedHeaders: r.headers,
       channel,
@@ -279,6 +250,8 @@ export async function downloadResources(
       filename: r.filename,
       fileSize: r.size > 0 ? r.size : -1,
       mimeType: r.mimeType,
+      storedCookies: r.cookies,
+      storedHeaders: r.headers,
     })),
     tabId,
     channel,
@@ -311,25 +284,30 @@ async function sendUrlChunk(
   tabId: number | undefined,
   channel: DispatchTarget | undefined,
 ): Promise<SendResult> {
-  const effectiveReferrer = pageUrl || (tabId !== undefined && tabId >= 0 ? getTabPageUrl(tabId) : undefined);
+  const scoped = tabId !== undefined && tabId >= 0;
+  const effectiveReferrer = pageUrl || (scoped ? getTabPageUrl(tabId) : undefined);
   const pageHost = hostOf(effectiveReferrer ?? "");
-
-  if (urls.length === 1) {
-    const url = urls[0];
-    const result = await sendToFluxDown({
+  const stored = scoped ? getResources(tabId) : undefined;
+  const itemOf = (url: string): BatchInput => {
+    const matched = stored?.find((resource) => resource.url === url);
+    return {
       url,
       referrer: effectiveReferrer,
       pageReferrer: true,
       filename: magnetName(url),
       fileSize: 0,
-      channel,
-      pageHost,
-    });
+      storedCookies: matched?.cookies,
+      storedHeaders: matched?.headers,
+    };
+  };
+
+  if (urls.length === 1) {
+    const result = await sendToFluxDown({ ...itemOf(urls[0]), tabId, channel, pageHost });
     return { success: result.success, message: result.message, warning: result.warning, channel: result.channel };
   }
 
   return sendBatch(
-    urls.map((url) => ({ url, referrer: effectiveReferrer, pageReferrer: true, filename: magnetName(url), fileSize: 0 })),
+    urls.map(itemOf),
     tabId,
     channel,
     pageHost,
@@ -365,7 +343,7 @@ export async function handoffPage(tabId: number): Promise<SendResult> {
   if (!pageUrl) return { success: false, message: "No page url" };
   const channel = await chooseManualTarget();
   if (channel === null) return CANCELLED_SELECTION;
-  const result = await sendToFluxDown({ url: pageUrl, referrer: pageUrl, pageReferrer: true, fileSize: 0, channel });
+  const result = await sendToFluxDown({ url: pageUrl, referrer: pageUrl, pageReferrer: true, fileSize: 0, tabId, channel });
   return {
     success: result.success,
     message: result.message,

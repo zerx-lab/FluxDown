@@ -98,20 +98,37 @@ final class NewDownloadForm {
     var probe: ManifestProbe?
     /// 「下载到」所选远端目标的 ``DispatchTarget/id``；nil = 当前主机。
     var targetId: String?
-    let capture: ExternalCapture?
+    let confirmation: CaptureConfirmation?
+    @ObservationIgnored private let capturedSources: [String: (capture: ExternalCapture, canDispatchManually: Bool)]
     var captureTargetEdited = false
 
-    var captureUnreadableContext: Bool { capture?.unsupported == true }
+    var captureUnreadableContext: Bool { confirmation?.unsupported == true }
 
-    var inferredCaptureTarget: Bool {
-        guard !captureTargetEdited, let capture, targetId != nil, targetId == capture.targetId else { return false }
-        return entries.contains { $0.url == capture.link }
+    var inferredCaptureTarget: Bool { hasInferredCaptureTarget(entries) }
+
+    private func hasInferredCaptureTarget(_ entries: [UrlEntry]) -> Bool {
+        guard !captureTargetEdited, targetId != nil, targetId == confirmation?.targetId else { return false }
+        return entries.contains { capturedSources[$0.url] != nil }
     }
 
-    var captureBlocksRemote: Bool {
-        guard let capture, entries.contains(where: { $0.url == capture.link }) else { return false }
-        return !capture.portable || advanced.saveSiteAuth || entries.contains { !$0.checksum.isEmpty }
-            || !advanced.modified(single: true, singleHttp: true).isEmpty
+    func mixesInferredTarget(with entries: [UrlEntry]) -> Bool {
+        hasInferredCaptureTarget(entries) && entries.contains { capturedSources[$0.url] == nil }
+    }
+
+    func captureBlocksRemote(_ entries: [UrlEntry]) -> Bool {
+        guard confirmation != nil else { return false }
+        var containsCapturedSource = false
+        for entry in entries {
+            guard let source = capturedSources[entry.url] else { continue }
+            if !source.canDispatchManually { return true }
+            containsCapturedSource = true
+        }
+        return containsCapturedSource && (advanced.saveSiteAuth || entries.contains { !$0.checksum.isEmpty }
+            || !advanced.modified(single: true, singleHttp: true).isEmpty)
+    }
+
+    static func blocksP2PSubmission(_ entries: [UrlEntry]) -> Bool {
+        !P2PLink.supportsSubmission && entries.contains { P2PLink.isP2P($0.url) }
     }
     /// 远端保存目录（与 `saveDir` 各自保留，来回切换目标不互相覆盖）；空 = 目标设备默认目录。
     var remoteSaveDir = ""
@@ -124,9 +141,17 @@ final class NewDownloadForm {
     @ObservationIgnored private let initialSaveDir: String
     @ObservationIgnored private let initialQueueId: String
 
-    init(prefill: String, state: HostState, capture: ExternalCapture? = nil) {
-        self.capture = capture
-        targetId = capture?.targetId
+    init(prefill: String = "", state: HostState, confirmation: CaptureConfirmation? = nil) {
+        self.confirmation = confirmation
+        var sources: [String: (ExternalCapture, Bool)] = [:]
+        if let confirmation {
+            for capture in confirmation.captures {
+                let canDispatch = capture.canDispatchManually
+                for url in capture.sourceURLs { sources[url] = (capture, canDispatch) }
+            }
+        }
+        capturedSources = sources
+        targetId = confirmation?.targetId
         let cfg = state.config
         let queue = cfg["default_queue_id"].flatMap { id in state.queues.contains { $0.queueId == id } ? id : nil }
             ?? state.queues.first { $0.queueId == TaskQueue.main }?.queueId
@@ -134,7 +159,7 @@ final class NewDownloadForm {
             ?? ""
         let dir = (cfg["default_save_dir"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let segments = Int(cfg["default_segments"] ?? "") ?? 0
-        urlText = prefill.trimmingCharacters(in: .whitespacesAndNewlines)
+        urlText = (confirmation?.prefill ?? prefill).trimmingCharacters(in: .whitespacesAndNewlines)
         saveDir = dir
         queueId = queue
         initialSaveDir = dir
@@ -150,9 +175,9 @@ final class NewDownloadForm {
         if let restoredDir = categoryState.select(mode, offered: dir, options: options, predicted: nil) {
             saveDir = restoredDir
         }
-        if let capture, !capture.saveDir.isEmpty {
+        if let confirmation, !confirmation.saveDir.isEmpty {
             _ = categoryState.select(.noCategory, offered: dir, options: options, predicted: nil)
-            saveDir = capture.saveDir
+            saveDir = confirmation.saveDir
         }
     }
 
@@ -161,8 +186,13 @@ final class NewDownloadForm {
         return name
     }
 
+    private func capturedFileName(for url: String) -> String? {
+        guard let name = capturedSources[url]?.capture.fileName, !name.isEmpty else { return nil }
+        return name
+    }
+
     func filenameText(for entry: UrlEntry) -> String {
-        renameDraft ?? inferName(entry)
+        renameDraft ?? capturedFileName(for: entry.url) ?? inferName(entry)
     }
 
     func editFilename(_ text: String, for entry: UrlEntry) {
@@ -188,14 +218,17 @@ final class NewDownloadForm {
     /// 分类预测的输入签名（第一条链接的文件名 + 链接）；变化时重新预测并按「自动」规则跟随目录。
     var categoryPredictionKey: String {
         guard let first = entries.first else { return "" }
-        return SaveDirCategoryState.predictionName(rename: renameDraft ?? "", entryFileName: first.fileName) + "\n" + first.url
+        return predictionName(for: first) + "\n" + first.url
+    }
+
+    private func predictionName(for entry: UrlEntry) -> String {
+        SaveDirCategoryState.predictionName(rename: renameDraft ?? "", entryFileName: capturedFileName(for: entry.url) ?? entry.fileName)
     }
 
     /// 预测第一条链接命中的分类目录（Rust `route_save_dir`，与建任务时同一套匹配）。
     private func predictCategoryDir(session: any HostSession) -> String? {
         guard let first = entries.first else { return nil }
-        let name = SaveDirCategoryState.predictionName(rename: renameDraft ?? "", entryFileName: first.fileName)
-        return session.categorySaveDir(fileName: name, url: first.url)
+        return session.categorySaveDir(fileName: predictionName(for: first), url: first.url)
     }
 
     /// 预测输入变化（含打开表单）：重算预测并按「自动」规则决定是否改写目录框。
@@ -241,7 +274,7 @@ final class NewDownloadForm {
     /// 当前选中的远端目标；目标已不在候选里（登出 / 解除配对）时回落到当前主机。
     func target(in targets: [DispatchTarget]) -> DispatchTarget? {
         guard let targetId else { return nil }
-        if !captureTargetEdited, let capture, targetId == capture.targetId, !inferredCaptureTarget { return nil }
+        if !captureTargetEdited, targetId == confirmation?.targetId, !inferredCaptureTarget { return nil }
         return DeviceRules.resolveTarget(id: targetId, in: targets)
     }
 
@@ -251,8 +284,7 @@ final class NewDownloadForm {
         let list = entries
         let renamed = list.count == 1 ? manualFilename : nil
         return list.map { entry in
-            let capturedName = capture?.link == entry.url ? capture?.fileName : nil
-            let name = renamed ?? capturedName.flatMap { $0.isEmpty ? nil : $0 } ?? entry.fileName
+            let name = renamed ?? capturedFileName(for: entry.url) ?? entry.fileName
             return DispatchItem(entry: entry, fileName: name.isEmpty ? nil : name)
         }
     }
@@ -283,15 +315,13 @@ final class NewDownloadForm {
         let adv = advanced
         let proxy = adv.proxyChoice.wire(manualUrl: manualProxy, customUrl: adv.proxyCustom)
         let headers = adv.headerMap()
-        let editedHeaderNames = capture?.headers.isEmpty == false && !headers.isEmpty
-            ? Set(headers.keys.map { $0.lowercased() }) : []
+        let editedHeaderNames = confirmation != nil && !headers.isEmpty ? Set(headers.keys.map { $0.lowercased() }) : []
         let panelChecksum = single ? checksumSpec(algorithm: adv.checksumAlgo, hash: adv.checksumHex) : ""
         let authOk = single && Self.isHttpLike(list[0].url)
         let renamed = single ? manualFilename : nil
         let threadsOk = Self.threadsApplicable(list)
         return list.map { e in
-            let external = capture.flatMap { $0.link == e.url ? $0 : nil }
-            let capturedName = external.flatMap { $0.fileName.isEmpty ? nil : $0.fileName }
+            let external = capturedSources[e.url]?.capture
             let effectiveHeaders: [String: String]
             if let external, !external.headers.isEmpty {
                 if headers.isEmpty {
@@ -308,7 +338,7 @@ final class NewDownloadForm {
             }
             return CreateTaskRequest(
                 url: e.url,
-                fileName: renamed ?? capturedName ?? e.fileName,
+                fileName: renamed ?? capturedFileName(for: e.url) ?? e.fileName,
                 saveDir: saveDir.trimmingCharacters(in: .whitespacesAndNewlines),
                 segments: threadsOk ? Int32(segments) : 0,
                 queueId: queue,

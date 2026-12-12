@@ -176,6 +176,7 @@ const ru: Record<MessageKey, string> = {
   "notify.sendFailed": "Ошибка отправки",
   "notify.deliveryIssue": "Проблема с доставкой загрузок",
   "notify.deliveryReport": "С ошибкой: {failed}, без подтверждения: {uncertain}. Перед повторной отправкой проверьте FluxDown или целевое устройство.",
+  "notify.deliveryPending": "Ожидают подтверждения в FluxDown: {count}.",
   "notify.connectionFailed": "Не удалось подключиться к приложению FluxDown: {message}",
   "notify.androidUnsupported": "Эту загрузку нельзя передать приложению FluxDown для Android (пары аудио/видеодорожек, отправка форм и FTP-ссылки требуют канал ПК или удалённый сервер)",
   "notify.androidHandoffFailed": "Браузер отказался открывать приложение FluxDown для Android",

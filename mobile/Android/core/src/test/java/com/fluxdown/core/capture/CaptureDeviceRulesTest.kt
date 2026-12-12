@@ -42,6 +42,16 @@ class CaptureDeviceRulesTest {
         assertFalse(CaptureDeviceRules.canDispatch(request.copy(headers = request.headers + ("Referer" to request.referrer))))
     }
 
+    @Test fun unknownCookieContextStaysLocalEvenWithMarkedFallbacks() {
+        val request = ExternalIntake.fromView(
+            "https://host.test/a.zip",
+            referer = "https://host.test/page",
+            headersJson = """{"User-Agent":"Fallback UA"}""",
+            routingHintsJson = """{"pageReferrer":true,"fallbackUserAgent":true,"contextUnknown":true}""",
+        )!!
+        assertFalse(CaptureDeviceRules.canDispatch(request))
+    }
+
     @Test fun truncatedOrAmbiguousProtocolContextStaysLocal() {
         val protocol = "fluxdown://download?url=https%3A%2F%2Fhost.test%2Fa.zip"
         fun withHeaders(json: String) = "$protocol&headers=" + URLEncoder.encode(json, "UTF-8")

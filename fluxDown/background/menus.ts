@@ -23,7 +23,7 @@ import { fallbackAfterSendFailure, sendToFluxDown } from "./sender";
 import { getCachedSettings, onSettingsChanged } from "./settings-cache";
 import type { FluxDownSettings } from "@/utils/settings";
 import { rebuildMenus, type MenuApi, type MenuItemSpec } from "./menu-build";
-import { getContextTarget } from "./tab-state";
+import { getContextTarget, getResources } from "./tab-state";
 import { buildTabView } from "./tab-view";
 import { allRows, rowsForElement } from "./view-model";
 import { logWarn } from "@/utils/error-log";
@@ -158,6 +158,16 @@ async function handleMenuClick(info: Browser.contextMenus.OnClickData, tab?: Bro
   const channel = await chooseManualTarget(parsed.channel);
   if (channel === null) return;
   const referrer = tab?.url || info.pageUrl || "";
+  const tabId = tab?.id;
+  const send = (url: string) => {
+    const stored = tabId !== undefined && tabId >= 0
+      ? getResources(tabId).find((resource) => resource.url === url)
+      : undefined;
+    return sendToFluxDown({
+      url, referrer, pageReferrer: true, channel, tabId,
+      storedCookies: stored?.cookies, storedHeaders: stored?.headers,
+    });
+  };
 
   let downloadUrl: string | undefined;
   switch (base) {
@@ -178,10 +188,10 @@ async function handleMenuClick(info: Browser.contextMenus.OnClickData, tab?: Bro
         notify(t("notify.selectionInvalidTitle"), t("notify.selectionInvalidDetail"));
         return;
       }
-      const result = await sendToFluxDown({ url: selectionUrl, referrer, pageReferrer: true, channel });
+      const result = await send(selectionUrl);
       if (!result.success) {
         // magnet:/ed2k: 无法回退浏览器原生下载，只提示失败。
-        if (/^https?:/i.test(selectionUrl)) await fallbackAfterSendFailure(selectionUrl, undefined, false, channel);
+        if (/^https?:/i.test(selectionUrl)) await fallbackAfterSendFailure(selectionUrl, result, undefined, false, channel);
         else notify(t("notify.sendFailed"), selectionUrl);
       }
       return;
@@ -220,17 +230,18 @@ async function handleMenuClick(info: Browser.contextMenus.OnClickData, tab?: Bro
 
   if (
     base === "fluxdown-send-link" &&
+    !tab?.incognito &&
     /^https?:/i.test(downloadUrl) &&
     (await canCaptureLinkViaBrowser()) &&
-    (await linkCapture.capture({ url: downloadUrl, referrer, channel }))
+    (await linkCapture.capture({ url: downloadUrl, referrer, channel, tabId }))
   ) {
     return;
   }
 
-  const result = await sendToFluxDown({ url: downloadUrl, referrer, pageReferrer: true, channel });
+  const result = await send(downloadUrl);
   // 成功提示已收敛到 sendToFluxDown 内部统一发送，此处只处理失败回退。
   if (!result.success) {
-    if (/^(https?|ftp):/i.test(downloadUrl)) await fallbackAfterSendFailure(downloadUrl, undefined, false, channel);
+    if (/^(https?|ftp):/i.test(downloadUrl)) await fallbackAfterSendFailure(downloadUrl, result, undefined, false, channel);
     else notify(t("notify.sendFailed"), downloadUrl);
   }
 }

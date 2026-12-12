@@ -497,7 +497,7 @@ impl ApiHost for BareHost {
     }
     async fn submit_external(
         &self,
-        _req: DownloadRequest,
+        _requests: Vec<DownloadRequest>,
     ) -> Result<Option<crate::service::ExternalDownloadReceipt>, ApiError> {
         Ok(None)
     }

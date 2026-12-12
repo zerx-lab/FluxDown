@@ -15,10 +15,12 @@ export interface LinkCaptureRequest<Channel = string> {
   url: string;
   referrer: string;
   channel?: Channel;
+  tabId?: number;
 }
 
 /** 注入的浏览器下载能力。 */
 export interface LinkCaptureDeps {
+  extensionId: string;
   /** 发起浏览器下载，返回下载 id。 */
   download(url: string): Promise<number>;
   cancel(downloadId: number): Promise<void>;
@@ -36,6 +38,7 @@ export interface LinkCaptureOptions {
 export interface LinkCaptureItem {
   id: number;
   url: string;
+  byExtensionId?: string;
 }
 
 /**
@@ -147,7 +150,9 @@ export class LinkCaptureRegistry<Channel = string> {
   private find(item: LinkCaptureItem): Entry<Channel> | undefined {
     const key = normalizeUrl(item.url);
     for (const entry of this.entries) {
-      if (entry.downloadId !== undefined ? entry.downloadId === item.id : entry.key === key) return entry;
+      if (entry.downloadId !== undefined
+        ? entry.downloadId === item.id
+        : item.byExtensionId === this.deps.extensionId && entry.key === key) return entry;
     }
     return undefined;
   }

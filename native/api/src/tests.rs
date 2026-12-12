@@ -404,10 +404,10 @@ impl ApiHost for MockHost {
 
     async fn submit_external(
         &self,
-        req: DownloadRequest,
+        requests: Vec<DownloadRequest>,
     ) -> Result<Option<ExternalDownloadReceipt>, ApiError> {
         let mut inner = self.inner.lock().unwrap();
-        inner.submitted.push(req);
+        inner.submitted.extend(requests);
         Ok(inner.external_receipt)
     }
 
@@ -820,7 +820,8 @@ async fn download_batch_joins_urls_and_acknowledges_terminal_failures_without_re
     host.inner.lock().unwrap().external_receipt = Some(ExternalDownloadReceipt {
         dispatched_count: 0,
         failed_count: 1,
-        uncertain_count: 1,
+        uncertain_count: 0,
+        pending_count: Some(1),
     });
     let server = TestServer::start(host, |_| {}).await;
     let body = json!({
@@ -842,7 +843,7 @@ async fn download_batch_joins_urls_and_acknowledges_terminal_failures_without_re
         json!({
             "success": true,
             "message": "download accepted",
-            "data": { "dispatchedCount": 0, "failedCount": 1, "uncertainCount": 1 },
+            "data": { "dispatchedCount": 0, "failedCount": 1, "uncertainCount": 0, "pendingCount": 1 },
         })
     );
     let submitted = server.host.submitted();

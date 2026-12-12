@@ -13,6 +13,8 @@ import com.fluxdown.core.protocol.HostMethod
 import com.fluxdown.core.protocol.LinkDispatchParams
 import com.fluxdown.core.protocol.RemoteDispatchParams
 import com.fluxdown.core.protocol.callUnit
+import com.fluxdown.core.store.HostState
+import kotlinx.coroutines.flow.StateFlow
 
 /** 下发的一条链接；[fileName] 为 null 时由目标设备按 URL 推断。 */
 internal data class DispatchItem(val entry: UrlEntry, val fileName: String?)
@@ -39,6 +41,7 @@ internal object Dispatcher {
         target: DispatchTarget,
         saveDir: String?,
         session: HostSession,
+        states: StateFlow<HostState>,
         isSessionCurrent: () -> Boolean,
         preserveUncertainty: Boolean = false,
         progress: (Int) -> Unit,
@@ -48,10 +51,15 @@ internal object Dispatcher {
         var firstError: HostException? = null
         val failed = ArrayList<UrlEntry>()
         for ((index, item) in items.withIndex()) {
-            // The main-thread session can change while the previous RPC is suspended.
-            if (!isSessionCurrent()) {
+            // Either the session or its connection can change while the previous RPC is suspended.
+            val unavailable = when {
+                !isSessionCurrent() -> "dispatch session changed"
+                states.value.isReadOnly -> "dispatch host disconnected"
+                else -> null
+            }
+            if (unavailable != null) {
                 if (firstError == null) {
-                    firstError = HostException(HostErrorCode.Unavailable, message = "dispatch session changed")
+                    firstError = HostException(HostErrorCode.Unavailable, message = unavailable)
                 }
                 for (remaining in index until items.size) failed += items[remaining].entry
                 break

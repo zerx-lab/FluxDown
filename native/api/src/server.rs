@@ -1471,13 +1471,13 @@ pub(crate) async fn takeover_download(
             );
         }
     };
-    submit_external(&state, dl).await
+    submit_external(&state, vec![dl]).await
 }
 
 /// 批量提交下载请求
 ///
-/// 支持 `{"urls":[...]}` 与 `{"items":[{...}]}` 两种请求格式，
-/// 多个请求合并为一次确认。鉴权方式与 `/download` 相同。
+/// `{"urls":[...]}` 共用保存目录及请求上下文；`{"items":[{...}]}` 逐项保留文件名、目录和请求上下文。
+/// 整批一次受理，按需要分组确认。鉴权方式与 `/download` 相同。
 #[utoipa::path(post, path = "/download/batch", tag = "takeover",
     responses(
         (status = 200, description = "已受理；可附带终态计数，不应重试整批", body = ExternalDownloadResponse),
@@ -1494,21 +1494,17 @@ pub(crate) async fn takeover_download_batch(
         return result_response(status_from(code), false, msg);
     }
     match parse_batch(&body) {
-        Ok(dl) => {
-            let count = dl.url.split('\n').filter(|s| !s.trim().is_empty()).count();
-            tracing::info!(url_count = count, "received external download batch");
-            submit_external(&state, dl).await
-        }
+        Ok(requests) => submit_external(&state, requests).await,
         Err(e) => result_response(StatusCode::BAD_REQUEST, false, &e),
     }
 }
 
-async fn submit_external(state: &AppState, dl: DownloadRequest) -> Response {
-    if dl.url.trim().is_empty() {
+async fn submit_external(state: &AppState, requests: Vec<DownloadRequest>) -> Response {
+    if requests.iter().any(|request| request.url.trim().is_empty()) {
         return result_response(StatusCode::BAD_REQUEST, false, "url is required");
     }
-    tracing::info!(url = %dl.url, "received external download");
-    match state.host.submit_external(dl).await {
+    tracing::info!(requests = requests.len(), "received external download");
+    match state.host.submit_external(requests).await {
         Ok(data) => (
             [(header::CACHE_CONTROL, "no-store")],
             Json(ExternalDownloadResponse {

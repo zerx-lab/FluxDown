@@ -1,7 +1,8 @@
-/** Terminal results from the agent are acknowledgments, not transport errors to retry. */
+/** Agent receipts are acknowledgments, not transport errors to retry. */
 export interface CaptureDeliveryIssues {
   failedCount: number;
   uncertainCount: number;
+  pendingCount: number;
 }
 
 function count(value: unknown): number {
@@ -9,10 +10,11 @@ function count(value: unknown): number {
 }
 
 export function captureDeliveryIssues(data: unknown): CaptureDeliveryIssues {
-  if (!data || typeof data !== "object") return { failedCount: 0, uncertainCount: 0 };
+  if (!data || typeof data !== "object") return { failedCount: 0, uncertainCount: 0, pendingCount: 0 };
   return {
     failedCount: count("failedCount" in data ? data.failedCount : undefined),
     uncertainCount: count("uncertainCount" in data ? data.uncertainCount : undefined),
+    pendingCount: count("pendingCount" in data ? data.pendingCount : undefined),
   };
 }
 
@@ -22,6 +24,7 @@ export class CaptureReceipt {
   private dispatchedCount = 0;
   private failedCount = 0;
   private uncertainCount = 0;
+  private pendingCount = 0;
 
   add(data: unknown): void {
     if (!data || typeof data !== "object") return;
@@ -32,12 +35,13 @@ export class CaptureReceipt {
     const issues = captureDeliveryIssues(data);
     this.failedCount += issues.failedCount;
     this.uncertainCount += issues.uncertainCount;
+    this.pendingCount += issues.pendingCount;
   }
 
   data() {
-    const { transactionIds, taskIds, dispatchedCount, failedCount, uncertainCount } = this;
-    return transactionIds.length || taskIds.length || dispatchedCount || failedCount || uncertainCount
-      ? { transactionIds, taskIds, dispatchedCount, failedCount, uncertainCount }
+    const { transactionIds, taskIds, dispatchedCount, failedCount, uncertainCount, pendingCount } = this;
+    return transactionIds.length || taskIds.length || dispatchedCount || failedCount || uncertainCount || pendingCount
+      ? { transactionIds, taskIds, dispatchedCount, failedCount, uncertainCount, ...(pendingCount > 0 && { pendingCount }) }
       : undefined;
   }
 }

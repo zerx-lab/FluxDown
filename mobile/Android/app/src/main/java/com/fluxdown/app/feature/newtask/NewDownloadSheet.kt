@@ -161,7 +161,7 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
                 return@LaunchedEffect
             }
             appliedRoute = route
-            draft = host.id to NewDownloadState.create(route.prefill, container.store.state.value, route.external, route.targetId)
+            draft = host.id to NewDownloadState.create(route.prefill, container.store.state.value, route.externalRequests, route.targetId)
         }
     }
     val (draftHostId, form) = draft ?: return
@@ -181,8 +181,6 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
     LaunchedEffect(route) {
         if (route == appliedRoute) return@LaunchedEffect
         appliedRoute = route
-        // 打开期间的后续唤起追加进同一表单（批量协议唤起逐条到达）
-        route.external?.let(form::addExternal)
         val existing = form.urlText.lineSequence().map(String::trim).toHashSet()
         val extra = route.prefill.trim().lineSequence()
             .filter { it.isNotBlank() && existing.add(it.trim()) }
@@ -358,14 +356,15 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
             is DeviceRules.SaveDirCheck.Explicit -> check.dir
         }
         val items = form.dispatchItems()
+        val preserveUncertainty = form.hasRoutedEntries
         val session = origin?.session ?: container.session
         form.submitting = true
         form.dispatchFailure = null
         form.dispatchProgress = 0 to items.size
         container.appScope.launch {
-            val summary = Dispatcher.run(items, target, saveDir, session,
+            val summary = Dispatcher.run(items, target, saveDir, session, container.store.state,
                 isSessionCurrent = { container.session === session && isDraftCurrent() },
-                preserveUncertainty = form.hasRoutedEntries,
+                preserveUncertainty = preserveUncertainty,
             ) { done ->
                 form.dispatchProgress = done to items.size
             }
@@ -754,7 +753,7 @@ private fun NewDownloadContent(
         val routeWarning = when {
             form.unavailableCaptureTarget(target) -> R.string.captureRoutingTargetUnavailable
             form.routedContextRequired || form.captureContextRequired -> R.string.captureRoutingContextRequired
-            form.hasInferredTarget && form.entries.size > 1 -> R.string.captureRoutingMixedDraft
+            form.mixesInferredTarget -> R.string.captureRoutingMixedDraft
             target != null && !form.remoteContextSupported() -> R.string.captureRoutingContextRequired
             form.routedDispatchFailed -> R.string.captureRoutingDispatchFailed
             else -> null

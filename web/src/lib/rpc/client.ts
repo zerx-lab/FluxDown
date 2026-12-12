@@ -572,7 +572,7 @@ class RpcConnection {
     this.cursor = null
     this.buffered = []
     this.discardPending()
-    this.rejectAll(transportError('connection closed', 'unavailable'))
+    this.rejectAll(transportError('connection closed', 'unavailable', 'receiptLost'))
     if (!this.wanted) return
 
     if (event.reason === CLOSE_REASON_SERVICE_RESTART) {
@@ -645,7 +645,7 @@ class RpcConnection {
     this.cursor = null
     this.buffered = []
     this.discardPending()
-    this.rejectAll(transportError('connection closed', 'unavailable'))
+    this.rejectAll(transportError('connection closed', 'unavailable', 'receiptLost'))
   }
 
   // ---- keepalive ---------------------------------------------------------
@@ -675,14 +675,14 @@ class RpcConnection {
   private request<R>(method: string, params: object | undefined, timeoutMs: number, handshake: boolean): Promise<R> {
     const ws = this.ws
     if (!ws || ws.readyState !== WebSocket.OPEN || (!handshake && !this.helloDone)) {
-      return Promise.reject(transportError('not connected', 'unavailable', method))
+      return Promise.reject(transportError('not connected', 'unavailable', 'notSent', method))
     }
     const id = this.nextId++
     const frame = { jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) }
     return new Promise<R>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(transportError(`request timed out: ${method}`, 'timeout', method))
+        reject(transportError(`request timed out: ${method}`, 'timeout', 'receiptLost', method))
       }, timeoutMs)
       this.pending.set(id, { method, resolve: resolve as (value: unknown) => void, reject, timer })
       try {
@@ -690,7 +690,7 @@ class RpcConnection {
       } catch (error) {
         clearTimeout(timer)
         this.pending.delete(id)
-        reject(transportError(errorMessage(error), 'unavailable', method))
+        reject(transportError(errorMessage(error), 'unavailable', 'notSent', method))
       }
     })
   }

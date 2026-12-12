@@ -73,7 +73,7 @@ fn write_frame(writer: &mut impl Write, value: &Value) -> std::io::Result<()> {
     writer.flush()
 }
 
-/// Stand-in for the agent's NMH endpoint: answers every frame with `pong`. Dropping it closes
+/// Stand-in for the agent's NMH endpoint: answers pings and drops batch replies. Dropping it closes
 /// the listener and every connection, like the App's process exiting (the socket file stays
 /// behind, as after a crash).
 struct FakeApp {
@@ -164,6 +164,13 @@ impl Drop for FakeApp {
 fn answer_pings(mut stream: UnixStream) {
     while let Some(frame) = read_frame(&mut stream) {
         let request: Value = serde_json::from_slice(&frame).expect("request is JSON");
+        if request["action"] == "batch_download" {
+            // The agent consumed the complete request but lost its reply.
+            stream
+                .shutdown(Shutdown::Both)
+                .expect("close accepted batch connection");
+            return;
+        }
         let reply = json!({ "success": true, "message": "pong", "msg_id": request["msg_id"] });
         if write_frame(&mut stream, &reply).is_err() {
             return;
@@ -207,8 +214,12 @@ impl Relay {
     }
 
     fn ping(&mut self, msg_id: u64) -> Value {
+        self.request(json!({ "action": "ping", "msg_id": msg_id }))
+    }
+
+    fn request(&mut self, frame: Value) -> Value {
         let stdin = self.stdin.as_mut().expect("relay stdin is open");
-        write_frame(stdin, &json!({ "action": "ping", "msg_id": msg_id })).expect("send ping");
+        write_frame(stdin, &frame).expect("send request");
         self.replies
             .recv_timeout(REPLY_TIMEOUT)
             .expect("the relay answers every request")
@@ -291,6 +302,18 @@ fn a_relay_stays_while_the_app_is_still_reachable() {
 
     assert_eq!(relay.ping(2), pong(2));
     assert!(relay.is_running());
+}
+
+#[test]
+fn a_missing_batch_receipt_is_uncertain_even_if_the_agent_remains_available() {
+    let home = Home::new();
+    let _app = FakeApp::start(&home);
+    let mut relay = Relay::spawn(&home);
+    assert_eq!(
+        relay.request(json!({ "action": "batch_download", "msg_id": 1, "items": [] })),
+        json!({ "success": false, "message": "native_delivery_uncertain", "msg_id": 1 })
+    );
+    assert_eq!(relay.ping(2), pong(2));
 }
 
 #[test]

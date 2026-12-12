@@ -18,10 +18,9 @@ struct DownloadDraftHost {
 /// - 粘贴用系统 `PasteButton`（不主动读剪贴板，避免「允许粘贴」弹窗）。
 /// - 表单每次打开新建一份，默认值来自主机配置。
 struct NewDownloadSheet: View {
-    let prefill: String
+    var prefill = ""
 
-    var capture: ExternalCapture? = nil
-    var captureSessionGeneration: UInt64? = nil
+    var confirmation: CaptureConfirmation? = nil
     var remainingGroups = 0
 
     @Environment(AppContainer.self) private var container
@@ -38,15 +37,20 @@ struct NewDownloadSheet: View {
         }
         .task {
             if draft == nil {
-                let host = DownloadDraftHost(id: container.host.id, captureSessionGeneration: captureSessionGeneration)
+                let host = DownloadDraftHost(id: container.host.id, captureSessionGeneration: confirmation?.sessionGeneration)
                 guard host.matches(container) else {
                     container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
                     dismiss()
                     return
                 }
                 container.supersedeHostRestore()
-                draft = (host, NewDownloadForm(prefill: prefill, state: container.store.state, capture: capture))
+                draft = (host, NewDownloadForm(prefill: prefill, state: container.store.state, confirmation: confirmation))
             }
+        }
+        .onChange(of: container.sessionGeneration) { _, generation in
+            guard let confirmation, generation != confirmation.sessionGeneration, draft != nil else { return }
+            container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
+            dismiss()
         }
         // 关闭 Sheet 即取消进行中的清单预解析（在途 RPC 的晚到结果被忽略）。
         .onDisappear { draft?.form.cancelProbe() }
@@ -95,7 +99,7 @@ private struct NewDownloadContent: View {
             cloud: state.cloudDevices,
             link: state.linkDevices,
             cloudPresenceKnown: CloudPresence.isKnown(sections.connection(state), localReady: live),
-            localReady: live, mergePaired: form.capture?.targetId == nil && form.capture?.routingIssue == nil
+            localReady: live, mergePaired: form.confirmation?.targetId == nil && form.confirmation?.routingIssue == nil
         )
     }
 
@@ -116,11 +120,11 @@ private struct NewDownloadContent: View {
                     }
                     if unavailable {
                         Banner(text: L("captureRoutingTargetUnavailable"), tone: .warning, slim: true)
-                    } else if form.captureUnreadableContext || (target != nil && form.captureBlocksRemote) {
+                    } else if form.captureUnreadableContext || (target != nil && form.captureBlocksRemote(entries)) {
                         Banner(text: L("captureRoutingContextRequired"), tone: .warning, slim: true)
-                    } else if let issue = form.capture?.routingIssue {
+                    } else if let issue = form.confirmation?.routingIssue {
                         Banner(text: L(issue.messageKey), tone: .warning, slim: true)
-                    } else if form.inferredCaptureTarget && entries.count > 1 {
+                    } else if form.mixesInferredTarget(with: entries) {
                         Banner(text: L("captureRoutingMixedDraft"), tone: .warning, slim: true)
                     }
                     if !entries.isEmpty { previewSection(entries) }
@@ -450,7 +454,7 @@ private struct NewDownloadContent: View {
     }
 
     private func unavailableCaptureTarget(_ selected: DispatchTarget?) -> Bool {
-        form.capture != nil && form.targetId != nil && selected == nil &&
+        form.confirmation != nil && form.targetId != nil && selected == nil &&
             (form.captureTargetEdited || form.inferredCaptureTarget)
     }
 
@@ -733,11 +737,10 @@ private struct NewDownloadContent: View {
         let startLabel = entries.count > 1
             ? L("startBatchDownload", ["count": entries.count])
             : L("startDownload")
-        let inferred = form.inferredCaptureTarget
         let canSubmit = !form.submitting && form.probe == nil && !entries.isEmpty
             && !unavailableCaptureTarget(target)
-            && (!inferred || entries.count == 1)
-            && (target == nil || !form.captureBlocksRemote)
+            && !form.mixesInferredTarget(with: entries)
+            && (target == nil || !form.captureBlocksRemote(entries))
             && !form.captureUnreadableContext
         if let target {
             // 下发只有「立即开始」：没有队列，也没有稍后下载（同 GPUI）。
@@ -839,24 +842,22 @@ private struct NewDownloadContent: View {
             container.toasts.show(text: L("localServiceDisconnected"), tone: .error, systemImage: FluxSymbol.offline)
             return
         }
-        if form.entries.isEmpty {
+        let entries = form.entries
+        if entries.isEmpty {
             reject()
             form.showEmptyError = true
             return
         }
-        #if !FULL_FLAVOR
-        // 商店构建不含 P2P：任何主机（本机 / 远端 / 下发到其它设备）都不提交 magnet / ed2k。
-        if form.entries.contains(where: { P2PLink.isP2P($0.url) }) {
+        if NewDownloadForm.blocksP2PSubmission(entries) {
             reject()
             container.toasts.show(text: L("webChangeUrlErrProtocolUnsupported"), tone: .warning)
             return
         }
-        #endif
         if !container.isLocalHost, !form.saveDirValid {
             reject()
             return
         }
-        if form.entries.count == 1, !checksumHexValid(form.advanced.checksumHex) {
+        if entries.count == 1, !checksumHexValid(form.advanced.checksumHex) {
             reject()
             return
         }
@@ -920,27 +921,51 @@ private struct NewDownloadContent: View {
         form.submitting = true
         let session = container.session
         let toasts = container.toasts
+        let isCapture = form.confirmation != nil
         Task {
-            var done = Set<String>()
+            defer { form.submitting = false }
+            var completed = Set<String>()
+            var successes = 0
+            var uncertain = false
             var failure: HostError?
             for request in requests {
+                if isCapture {
+                    guard draftHost.matches(container) else { return }
+                    guard !state.isReadOnly else {
+                        failure = HostError(.unavailable)
+                        break
+                    }
+                }
                 do throws(HostError) {
                     _ = try await session.createTask(request)
-                    done.insert(request.url)
+                    completed.insert(request.url)
+                    successes += 1
                 } catch {
-                    failure = error
+                    if isCapture, DispatchSummary.receiptUncertain(error) {
+                        completed.insert(request.url)
+                        uncertain = true
+                    } else {
+                        failure = error
+                    }
                 }
             }
-            if !done.isEmpty { await session.rememberCategoryMode(categoryMode) }
-            form.submitting = false
+            if isCapture, !draftHost.matches(container) { return }
+            if successes > 0 { await session.rememberCategoryMode(categoryMode) }
+            if isCapture, !draftHost.matches(container) { return }
             if let failure {
                 reject()
-                form.removeUrls(done)
                 toasts.show(text: ErrorText.describe(failure), tone: .error)
+            }
+            if uncertain {
+                toasts.show(text: L("captureRoutingDeliveryUncertain"), tone: .warning)
+            }
+            if failure != nil || uncertain {
+                form.removeUrls(completed)
+                if form.entries.isEmpty { close() }
             } else {
                 FluxHaptic.success.play()
                 let text =
-                    if done.count > 1 { L("mobileDownloadStartedN", ["n": done.count]) }
+                    if successes > 1 { L("mobileDownloadStartedN", ["n": successes]) }
                     else if startPaused { L("taskCreatedToast") }
                     else { L("mobileDownloadStarted") }
                 toasts.show(text: text, tone: .success, systemImage: startPaused ? "clock" : "arrow.down")
@@ -953,8 +978,14 @@ private struct NewDownloadContent: View {
     /// 全部成功关闭表单；有失败时只把失败的链接留在文本框里，成功的不会被重复下发。
     private func submitRemote(_ target: DispatchTarget) {
         guard !form.submitting, form.probe == nil else { return }
-        guard !form.captureBlocksRemote, !form.captureUnreadableContext,
-              !form.inferredCaptureTarget || form.entries.count == 1 else {
+        let entries = form.entries
+        if NewDownloadForm.blocksP2PSubmission(entries) {
+            reject()
+            container.toasts.show(text: L("webChangeUrlErrProtocolUnsupported"), tone: .warning)
+            return
+        }
+        guard !form.captureBlocksRemote(entries), !form.captureUnreadableContext,
+              !form.mixesInferredTarget(with: entries) else {
             reject()
             container.toasts.show(text: L("captureRoutingContextRequired"), tone: .warning)
             return
@@ -969,7 +1000,7 @@ private struct NewDownloadContent: View {
             container.toasts.show(text: L("localServiceDisconnected"), tone: .error, systemImage: FluxSymbol.offline)
             return
         }
-        if form.entries.isEmpty {
+        if entries.isEmpty {
             reject()
             form.showEmptyError = true
             return
@@ -990,12 +1021,19 @@ private struct NewDownloadContent: View {
         dispatchProgress = (0, items.count)
         let agent = container.agent
         let toasts = container.toasts
+        let isCapture = form.confirmation != nil
         Task {
-            let summary = await Dispatcher.run(items, to: target, saveDir: saveDir, agent: agent, preserveUncertainty: form.capture != nil) { done in
+            defer {
+                dispatchProgress = nil
+                form.submitting = false
+            }
+            let summary = await Dispatcher.run(
+                items, to: target, saveDir: saveDir, agent: agent, preserveUncertainty: isCapture,
+                canSend: { !isCapture || (draftHost.matches(container) && !state.isReadOnly) }
+            ) { done in
                 dispatchProgress = (done, items.count)
             }
-            dispatchProgress = nil
-            form.submitting = false
+            if isCapture, !draftHost.matches(container) { return }
             if summary.failures > 0, summary.uncertain > 0 {
                 toasts.show(text: L("captureRoutingDeliveryUncertain"), tone: .warning)
             }

@@ -325,6 +325,7 @@ async fn reload_in_the_connection_loop_routes_command_replies_and_defers_later_f
             method: method::DAEMON_TASK_PAUSE.to_owned(),
             params: Some(json!({"taskId": task_id(1)})),
             ack: ack_one,
+            capture_boundary: None,
         })
         .await
         .expect("send first command");
@@ -365,6 +366,7 @@ async fn reload_in_the_connection_loop_routes_command_replies_and_defers_later_f
             method: method::DAEMON_TASK_PAUSE.to_owned(),
             params: Some(json!({"taskId": task_id(2)})),
             ack: ack_two,
+            capture_boundary: None,
         })
         .await
         .expect("send second command");

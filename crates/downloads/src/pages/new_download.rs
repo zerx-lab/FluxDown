@@ -43,9 +43,10 @@ use crate::{
             BuiltRequests, DEFAULT_HASH_ALGORITHM, DraftOptions, MAX_THREADS, OfflineDraft,
             ProxyChoice, SubfolderError, ThreadChoice, UA_PRESET_CUSTOM, UA_PRESET_DEFAULT,
             UrlEntry, append_entries, build_offline_items, build_requests, capture_entry,
-            captured_referrer, check_subfolder, checksum_spec, compose_request, custom_segments,
-            detect_ua_preset, manual_proxy_url, parse_entries, parse_manual_input,
-            retain_literal_urls, suggested_subfolder, ua_preset_value,
+            capture_task_request, captured_referrer, check_subfolder, checksum_spec,
+            custom_segments, detect_ua_preset, manual_proxy_url, parse_entries, parse_manual_input,
+            remove_resolved_capture_lines, retain_literal_urls, suggested_subfolder,
+            ua_preset_value,
         },
         save_dir_category::{
             CategoryMode, NewDownloadCategory, category_mode_preference, category_options,
@@ -829,20 +830,16 @@ impl NewDownloadView {
         }
         if current.trim().is_empty()
             && !self.category_dir_manually_edited
-            && let Some(capture) = fresh
-                .iter()
-                .find(|capture| !capture.save_dir.trim().is_empty())
+            && let Some(capture) = fresh.iter().find(|capture| {
+                !capture.save_dir.trim().is_empty()
+                    && (capture.save_dir_explicit || self.category_mode == CategoryMode::Auto)
+            })
         {
             let save_dir = capture.save_dir.trim().to_owned();
             if capture.save_dir_explicit {
                 self.category_dir_manually_edited = true;
                 self.category_written_dir = None;
-            } else if self
-                .context
-                .category_route
-                .as_ref()
-                .is_some_and(|route| route.follows(&save_dir, &self.context.save_dir))
-            {
+            } else {
                 self.category_written_dir = Some(save_dir.clone());
             }
             self.save_dir
@@ -887,7 +884,7 @@ impl NewDownloadView {
         self.refresh_entries(window, cx);
     }
 
-    /// 同步表单内捕获的状态；其余已在别处处理 / agent 重启丢失，对应链接行保留为普通链接。
+    /// 同步表单内捕获的状态；已消失的捕获不再当普通链接提交（否则可能丢失原请求上下文或重复投递）。
     pub fn retain_captures(
         &mut self,
         pending: &[PendingCaptureDto],
@@ -895,12 +892,14 @@ impl NewDownloadView {
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
+        let mut removed = HashSet::new();
         self.captures.retain_mut(|capture| {
             let Some(update) = pending
                 .iter()
                 .find(|pending| pending.transaction_id == capture.transaction_id)
             else {
                 changed = true;
+                removed.insert(std::mem::take(&mut capture.url));
                 return false;
             };
             if *update != *capture {
@@ -909,6 +908,13 @@ impl NewDownloadView {
             }
             true
         });
+        if !removed.is_empty() {
+            let current = self.urls.read(cx).value();
+            if let Some(text) = remove_resolved_capture_lines(&current, &removed) {
+                self.urls
+                    .update(cx, |input, cx| input.set_value(text, window, cx));
+            }
+        }
         if changed {
             self.refresh_entries(window, cx);
         }
@@ -1536,7 +1542,19 @@ impl NewDownloadView {
         let options = self.draft_options(later, queue_override, cx);
         let built = build_requests(&self.entries, &options);
         if let [item] = built.items.as_slice() {
-            let request = built.request_for(item);
+            let request = if let Some(capture) = self.capture_for(&item.url) {
+                capture_task_request(
+                    &built.common,
+                    item.clone(),
+                    capture,
+                    &self.context.save_dir,
+                    self.context.category_route.as_ref(),
+                    self.routes_by_category(cx),
+                )
+                .0
+            } else {
+                built.request_for(item)
+            };
             if crate::model::preview::previewable(&request) {
                 self.start_preview(request, window, cx);
                 return;
@@ -1641,6 +1659,7 @@ impl NewDownloadView {
         cx: &mut Context<Self>,
     ) {
         let BuiltRequests { common, items } = built;
+        let follows_category = subfolder_base.is_none() && self.routes_by_category(cx);
         let mut tasks = Vec::with_capacity(items.len());
         let mut captures = Vec::new();
         for item in items {
@@ -1649,10 +1668,22 @@ impl NewDownloadView {
                 .iter()
                 .position(|capture| capture.url == item.url)
             {
-                Some(index) => captures.push(CapturedTask {
-                    transaction_id: self.captures.remove(index).transaction_id,
-                    request: compose_request(&common, item),
-                }),
+                Some(index) => {
+                    let capture = self.captures.remove(index);
+                    let (request, disable_intake_category_route) = capture_task_request(
+                        &common,
+                        item,
+                        &capture,
+                        &self.context.save_dir,
+                        self.context.category_route.as_ref(),
+                        follows_category,
+                    );
+                    captures.push(CapturedTask {
+                        transaction_id: capture.transaction_id,
+                        request,
+                        disable_intake_category_route,
+                    });
+                }
                 None => tasks.push(item),
             }
         }
@@ -1668,7 +1699,7 @@ impl NewDownloadView {
                     .context
                     .category_route
                     .clone()
-                    .filter(|_| subfolder_base.is_none() && self.routes_by_category(cx)),
+                    .filter(|_| follows_category),
                 subfolder_base,
                 last_category_mode: category_mode_preference(&self.category_mode),
                 offered_save_dir,

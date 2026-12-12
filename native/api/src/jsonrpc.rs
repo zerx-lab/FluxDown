@@ -744,7 +744,7 @@ mod tests {
         }
         async fn submit_external(
             &self,
-            _req: fluxdown_protocol::daemon::DownloadRequest,
+            _requests: Vec<fluxdown_protocol::daemon::DownloadRequest>,
         ) -> Result<Option<crate::service::ExternalDownloadReceipt>, ApiError> {
             Ok(None)
         }

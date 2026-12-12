@@ -49,6 +49,20 @@ const CANCEL_GRACE: Duration = Duration::from_secs(3);
 pub struct CapturedTask {
     pub transaction_id: String,
     pub request: CreateTaskRequest,
+    /// The form's current prediction differs from the agent's intake prediction.
+    pub disable_intake_category_route: bool,
+}
+
+/// A capture confirmation may be dismissed on cancellation only before the
+/// transport crosses this boundary. Cancellation and transport claim it exactly once.
+#[derive(Clone, Debug, Default)]
+pub struct CaptureSendBoundary(Arc<AtomicBool>);
+
+impl CaptureSendBoundary {
+    #[must_use]
+    pub fn try_claim(&self) -> bool {
+        !self.0.swap(true, Ordering::Relaxed)
+    }
 }
 
 /// 下发到其他设备的一条链接。
@@ -274,9 +288,9 @@ impl NewDownloadSubmission {
                 ..
             } => {
                 let mut common = *common;
+                let disable_category_route = category_route.is_none();
                 let category_route =
                     route_for_batch(&mut common, category_route, &offered_save_dir);
-                let disable_category_route = category_route.is_none();
                 SubmissionPlan {
                     batch: (!items.is_empty()).then_some(TaskBatch {
                         common,
@@ -286,14 +300,18 @@ impl NewDownloadSubmission {
                     commands: captures
                         .into_iter()
                         .map(|capture| {
-                            DownloadsCommand::CaptureResolve(Box::new(CaptureResolveParams {
-                                transaction_id: capture.transaction_id,
-                                accepted: true,
-                                failed: false,
-                                disable_category_route,
-                                route_target: None,
-                                request: Some(capture.request),
-                            }))
+                            DownloadsCommand::CaptureResolve(
+                                Box::new(CaptureResolveParams {
+                                    transaction_id: capture.transaction_id,
+                                    accepted: true,
+                                    failed: false,
+                                    disable_category_route: disable_category_route
+                                        || capture.disable_intake_category_route,
+                                    route_target: None,
+                                    request: Some(capture.request),
+                                }),
+                                Some(CaptureSendBoundary::default()),
+                            )
                         })
                         .collect(),
                     best_effort,
@@ -352,8 +370,8 @@ impl NewDownloadSubmission {
                     .into_iter()
                     .filter_map(|item| {
                         if let Some((transaction_id, route_target)) = item.capture_route {
-                            return Some(DownloadsCommand::CaptureResolve(Box::new(
-                                CaptureResolveParams {
+                            return Some(DownloadsCommand::CaptureResolve(
+                                Box::new(CaptureResolveParams {
                                     transaction_id,
                                     accepted: true,
                                     failed: false,
@@ -365,8 +383,9 @@ impl NewDownloadSubmission {
                                         save_dir: save_dir.clone().unwrap_or_default(),
                                         ..Default::default()
                                     }),
-                                },
-                            )));
+                                }),
+                                Some(CaptureSendBoundary::default()),
+                            ));
                         }
                         match &target {
                             DispatchTarget::Cloud(device_id) => {
@@ -390,16 +409,7 @@ impl NewDownloadSubmission {
                     })
                     .collect();
                 // 捕获链接已经下发：忽略 agent 里对应的待确认事务，避免悬挂到超时。
-                best_effort.extend(captures.into_iter().map(|transaction_id| {
-                    DownloadsCommand::CaptureResolve(Box::new(CaptureResolveParams {
-                        transaction_id,
-                        accepted: false,
-                        failed: false,
-                        disable_category_route: true,
-                        route_target: None,
-                        request: None,
-                    }))
-                }));
+                best_effort.extend(captures.into_iter().map(dismiss_capture));
                 SubmissionPlan {
                     batch: None,
                     commands,
@@ -426,7 +436,7 @@ fn creates_local_task(command: &DownloadsCommand) -> bool {
             | DownloadsCommand::SeedLocal(_)
     ) || matches!(
         command,
-        DownloadsCommand::CaptureResolve(params) if params.accepted && params.route_target.is_none()
+        DownloadsCommand::CaptureResolve(params, _) if params.accepted && params.route_target.is_none()
     )
 }
 
@@ -814,18 +824,25 @@ impl Run {
 
 fn capture_rejection(command: &DownloadsCommand) -> Option<DownloadsCommand> {
     match command {
-        DownloadsCommand::CaptureResolve(params) if params.accepted => Some(
-            DownloadsCommand::CaptureResolve(Box::new(CaptureResolveParams {
-                transaction_id: params.transaction_id.clone(),
-                accepted: false,
-                failed: false,
-                disable_category_route: true,
-                route_target: None,
-                request: None,
-            })),
-        ),
+        DownloadsCommand::CaptureResolve(params, _) if params.accepted => {
+            Some(dismiss_capture(params.transaction_id.clone()))
+        }
         _ => None,
     }
+}
+
+fn dismiss_capture(transaction_id: String) -> DownloadsCommand {
+    DownloadsCommand::CaptureResolve(
+        Box::new(CaptureResolveParams {
+            transaction_id,
+            accepted: false,
+            failed: false,
+            disable_category_route: true,
+            route_target: None,
+            request: None,
+        }),
+        None,
+    )
 }
 
 fn internal_error() -> RpcErrorData {
@@ -1027,21 +1044,31 @@ where
         }
         let creates = creates_local_task(&command);
         let capture_confirmation = match &command {
-            DownloadsCommand::CaptureResolve(params) if params.accepted => {
-                Some(params.transaction_id.clone())
+            DownloadsCommand::CaptureResolve(params, Some(boundary)) => {
+                Some((params.transaction_id.clone(), boundary.clone()))
             }
             _ => None,
         };
         let mut future = execute(command);
         match settle(&mut future, &cancel, &sleep).await {
-            Settled::Finished(result) => run.record_command(creates, capture_confirmation, result),
+            Settled::Finished(result) => {
+                run.record_command(creates, capture_confirmation.map(|(id, _)| id), result);
+            }
             Settled::Cancelled(settled) => {
                 run.cancelled = true;
                 match settled {
-                    Some(result) => run.record_command(creates, capture_confirmation, result),
+                    Some(result) => {
+                        run.record_command(creates, capture_confirmation.map(|(id, _)| id), result);
+                    }
                     None => {
                         run.not_submitted += 1;
-                        run.delivery_uncertain |= capture_confirmation.is_some();
+                        if let Some((id, boundary)) = capture_confirmation {
+                            if boundary.try_claim() {
+                                best_effort.push(dismiss_capture(id));
+                            } else {
+                                run.delivery_uncertain = true;
+                            }
+                        }
                     }
                 }
                 break;
@@ -1150,7 +1177,7 @@ mod tests {
         )));
         assert!(plan.best_effort.iter().any(|command| matches!(
             command,
-            DownloadsCommand::CaptureResolve(params) if !params.accepted && params.transaction_id == "cap-1"
+            DownloadsCommand::CaptureResolve(params, _) if !params.accepted && params.transaction_id == "cap-1"
         )));
         assert!(plan.best_effort.iter().any(|command| matches!(
             command,
@@ -1176,7 +1203,7 @@ mod tests {
                 NewDownloadSubmission::Remote(submission.clone()),
                 |command| {
                     match command {
-                        DownloadsCommand::CaptureResolve(params) => {
+                        DownloadsCommand::CaptureResolve(params, _) => {
                             assert_eq!(params.route_target.as_deref(), Some("link:fingerprint"));
                         }
                         DownloadsCommand::SetLocalPreference {
@@ -1231,7 +1258,7 @@ mod tests {
             NewDownloadSubmission::Remote(submission),
             |command| {
                 let result = match command {
-                    DownloadsCommand::CaptureResolve(params) => {
+                    DownloadsCommand::CaptureResolve(params, _) => {
                         assert!(params.accepted);
                         match params.transaction_id.as_str() {
                             "rejected" => {
@@ -1845,6 +1872,7 @@ mod tests {
             captures: vec![CapturedTask {
                 transaction_id: "cap-1".to_owned(),
                 request: blank_request(""),
+                disable_intake_category_route: false,
             }],
             category_route: None,
             last_category_mode: "none".to_owned(),
@@ -1856,7 +1884,7 @@ mod tests {
         let report = block_on(run_submission(
             submission,
             |command| {
-                if let DownloadsCommand::CaptureResolve(params) = &command {
+                if let DownloadsCommand::CaptureResolve(params, _) = &command {
                     resolved
                         .borrow_mut()
                         .push((params.transaction_id.clone(), params.accepted));
@@ -2037,13 +2065,18 @@ mod tests {
 
     #[test]
     fn capture_confirmation_disables_category_route_after_manual_directory_choice() {
-        fn disable_flag(route: Option<CategoryRouteDto>, save_dir: &str) -> bool {
+        fn disable_flag(
+            route: Option<CategoryRouteDto>,
+            save_dir: &str,
+            disable_intake_category_route: bool,
+        ) -> bool {
             let plan = NewDownloadSubmission::Tasks {
                 common: Box::new(blank_request(save_dir)),
                 items: Vec::new(),
                 captures: vec![CapturedTask {
                     transaction_id: "capture".to_owned(),
                     request: blank_request(save_dir),
+                    disable_intake_category_route,
                 }],
                 category_route: route,
                 last_category_mode: "auto".to_owned(),
@@ -2051,14 +2084,15 @@ mod tests {
                 subfolder_base: None,
             }
             .plan();
-            let Some(DownloadsCommand::CaptureResolve(params)) = plan.commands.first() else {
+            let Some(DownloadsCommand::CaptureResolve(params, _)) = plan.commands.first() else {
                 panic!("capture confirmation command");
             };
             params.disable_category_route
         }
 
-        assert!(!disable_flag(Some(route()), "/downloads"));
-        assert!(disable_flag(None, "/data/video"));
+        assert!(!disable_flag(Some(route()), "/downloads", false));
+        assert!(disable_flag(None, "/data/video", false));
+        assert!(disable_flag(Some(route()), "/data/video", true));
     }
 
     #[test]

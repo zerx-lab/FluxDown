@@ -240,7 +240,10 @@ struct NewDownloadCategoryMemoryTests {
         let capture = ExternalCapture(try #require(URL(string:
             "fluxdown://download?url=https%3A%2F%2Fhost.test%2Fa.zip&saveDir=%2Fexplicit"
         )))
-        let form = NewDownloadForm(prefill: capture.link, state: try state(mode: .string("category:" + category.id)), capture: capture)
+        let form = NewDownloadForm(
+            state: try state(mode: .string("category:" + category.id)),
+            confirmation: CaptureConfirmation(capture, sessionGeneration: 1)
+        )
         let request = try #require(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first)
         #expect(form.categoryState.mode == .noCategory)
         #expect(request.saveDir == "/explicit")

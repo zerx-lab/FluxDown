@@ -2,6 +2,7 @@ package com.fluxdown.app.feature.newtask
 
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshots.Snapshot
+import com.fluxdown.app.ExternalSnapshot
 import com.fluxdown.app.ExternalTorrentGuide
 import com.fluxdown.app.ExternalTorrentQueue
 import com.fluxdown.app.awaitExternalSnapshot
@@ -75,8 +76,8 @@ class PublicDownloadGuideTest {
         val terminal = HostException(HostErrorCode.ProtocolIncompatible)
         val job = launch(start = CoroutineStart.UNDISPATCHED) {
             suspend fun writable(): HostState? {
-                val result = awaitExternalSnapshot(origin, selected, state)
-                val failure = result?.connection as? Connection.Failed ?: return result
+                val result = awaitExternalSnapshot(origin, selected, state) as ExternalSnapshot.Available
+                val failure = result.state.connection as? Connection.Failed ?: return result.state
                 queue.fail(first) { errors.add(failure.error) }
                 return null
             }
@@ -110,7 +111,7 @@ class PublicDownloadGuideTest {
         }
         assertFalse(handoff.isCompleted)
         state.value = ready
-        assertSame(ready, handoff.await())
+        assertSame(ready, (handoff.await() as ExternalSnapshot.Available).state)
     }
 
     @Test fun partialTaskTableDoesNotSuppressGuide() {
@@ -245,8 +246,8 @@ class PublicDownloadGuideTest {
 
         val failed = ready.copy(connection = Connection.Failed(HostException(HostErrorCode.Unauthorized)))
         state.value = failed
-        assertSame(failed, outcome.await())
-        assertSame(failed, awaitExternalSnapshot(origin, selected, state))
+        assertSame(failed, (outcome.await() as ExternalSnapshot.Available).state)
+        assertSame(failed, (awaitExternalSnapshot(origin, selected, state) as ExternalSnapshot.Available).state)
     }
 
     @Test(timeout = 5_000)

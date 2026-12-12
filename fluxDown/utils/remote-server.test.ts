@@ -29,10 +29,23 @@ test("a single remote capture can be acknowledged with an uncertain outcome", as
   }
 });
 
+test("a gateway timeout is not proof that the capture was rejected", async () => {
+  const fetch = spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(new Response("Gateway Timeout", { status: 504 }));
+  try {
+    expect(await remoteSendDownloadRequest({ url: "https://example.com/file" }, config)).toMatchObject({
+      success: false, delivery: "uncertain",
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
 test("mixed remote batch fan-out merges per-request receipts without replaying acknowledged items", async () => {
   const fetch = spyOn(globalThis, "fetch")
     .mockResolvedValueOnce(Response.json({
-      success: true, data: { dispatchedCount: 1, failedCount: 1, uncertainCount: 0 },
+      success: true, data: { dispatchedCount: 0, failedCount: 1, uncertainCount: 0, pendingCount: 1 },
     }))
     .mockResolvedValueOnce(Response.json({
       success: true, data: { dispatchedCount: 0, failedCount: 0, uncertainCount: 1 },
@@ -50,7 +63,7 @@ test("mixed remote batch fan-out merges per-request receipts without replaying a
     expect(await remoteSendBatchPreservingAudio(items, config)).toEqual({
       success: true,
       message: "3/5 items sent (2 failed)",
-      data: { dispatchedCount: 1, failedCount: 2, uncertainCount: 2 },
+      data: { dispatchedCount: 0, failedCount: 2, uncertainCount: 2, pendingCount: 1 },
     });
     expect(fetch.mock.calls.map(([url, options]) => [url, JSON.parse(String(options?.body))])).toEqual([
       [`${config.remoteUrl}/download/batch`, { items: items.slice(0, 2) }],
@@ -65,7 +78,7 @@ test("mixed remote batch fan-out merges per-request receipts without replaying a
 
 test("remote fan-out preserves each capture directory and does not replay a lost batch receipt", async () => {
   const items = [
-    { url: "https://example.com/a.zip", saveDir: "/first", routingHints: { pageReferrer: true } },
+    { url: "https://example.com/a.zip", saveDir: "/first", routingHints: { pageReferrer: true, contextUnknown: true } },
     { url: "https://example.com/b.zip", saveDir: "/second" },
   ];
   const fetch = spyOn(globalThis, "fetch")

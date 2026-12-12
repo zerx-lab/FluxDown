@@ -223,14 +223,11 @@ impl ApiHost for AgentApiHost {
 
     async fn submit_external(
         &self,
-        request: DownloadRequest,
+        requests: Vec<DownloadRequest>,
     ) -> Result<Option<ExternalDownloadReceipt>, ApiError> {
-        if request.url.lines().all(|line| line.trim().is_empty()) {
-            return Err(ApiError::BadRequest("url is required".to_owned()));
-        }
         let result = self
             .capture
-            .submit(request, crate::capture::CaptureOrigin::External)
+            .submit_many(requests, crate::capture::CaptureOrigin::External)
             .await
             .map_err(capture_error)?;
         Ok(result
@@ -239,6 +236,7 @@ impl ApiHost for AgentApiHost {
                 dispatched_count: count.as_u64().unwrap_or_default(),
                 failed_count: result["failedCount"].as_u64().unwrap_or_default(),
                 uncertain_count: result["uncertainCount"].as_u64().unwrap_or_default(),
+                pending_count: result["pendingCount"].as_u64().filter(|count| *count > 0),
             }))
     }
 
@@ -746,7 +744,9 @@ fn capture_error(error: CaptureError) -> ApiError {
             "daemon capture create failed",
             data,
         )),
-        CaptureError::Full => ApiError::Unavailable,
+        CaptureError::Full | CaptureError::Stopping | CaptureError::NotDelivered => {
+            ApiError::Unavailable
+        }
         CaptureError::InvalidBatchContext => ApiError::BadRequest(error.to_string()),
         other => ApiError::Internal(other.to_string()),
     }

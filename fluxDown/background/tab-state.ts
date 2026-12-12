@@ -491,11 +491,11 @@ function mergeResource(
   if (incoming.url !== existing.url) {
     existing.url = incoming.url;
     existing.detectedAt = Date.now();
-    if (ctx.cookies) existing.cookies = ctx.cookies;
-    if (ctx.headers && Object.keys(ctx.headers).length > 0) existing.headers = ctx.headers;
+    existing.cookies = ctx.cookies;
+    existing.headers = ctx.headers;
     changed = true;
   }
-  if (ctx.cookies && !existing.cookies) {
+  if (ctx.cookies !== undefined && ctx.cookies !== existing.cookies) {
     existing.cookies = ctx.cookies;
     changed = true;
   }
@@ -579,7 +579,7 @@ export function ingestResources(
       pageUrl: effectivePageUrl,
       confidence: computeConfidence(type, size, payload.detectedBy, payload.isAttachment),
       isAttachment: payload.isAttachment,
-      cookies: ctx.cookies || undefined,
+      cookies: ctx.cookies,
       headers: ctx.headers && Object.keys(ctx.headers).length > 0 ? ctx.headers : undefined,
       ruleIds: ctx.ruleIds && ctx.ruleIds.length > 0 ? [...ctx.ruleIds] : undefined,
       frameId: ctx.frameId,
@@ -744,21 +744,23 @@ export function findStoredResource(
   const engine = getEngine();
   const key = (u: string) => engine.dedupeKey(u, "");
   const normalized = key(url);
-  return stored.find((resource) => key(resource.url) === normalized);
+  return stored.find((resource) => sameOrigin(resource.url, url) && key(resource.url) === normalized);
 }
 
 export function mergeStoredHeaders(
   primary: Record<string, string> | undefined,
   secondary: Record<string, string> | undefined,
 ): Record<string, string> | undefined {
-  if (!primary && !secondary) return undefined;
-  const merged = { ...(secondary || {}), ...(primary || {}) };
-  return Object.keys(merged).length > 0 ? merged : undefined;
+  if (!primary || !secondary) return primary ?? secondary;
+  const present = new Set(Object.keys(primary).map((name) => name.toLowerCase()));
+  const missing = Object.entries(secondary).filter(([name]) => !present.has(name.toLowerCase()));
+  return missing.length > 0 ? { ...primary, ...Object.fromEntries(missing) } : primary;
 }
 
 export function sameOrigin(firstUrl: string, secondUrl: string): boolean {
   try {
-    return new URL(firstUrl).origin === new URL(secondUrl).origin;
+    const origin = new URL(firstUrl).origin;
+    return origin !== "null" && origin === new URL(secondUrl).origin;
   } catch {
     return false;
   }

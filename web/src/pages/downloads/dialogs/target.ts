@@ -48,12 +48,23 @@ export function buildRemoteTargets(
 }
 
 /** 持久化 / 外部传入的目标值解析：`link:<fp>` 已挂接到云条目时解析为该云条目。 */
-export function resolveTargetValue(value: string, targets: readonly RemoteTarget[]): RemoteTarget | null {
+export function resolveTargetValue(value: string, targets: readonly RemoteTarget[], exactOnly = false): RemoteTarget | null {
   const exact = targets.find((item) => item.value === value)
   if (exact) return exact
-  if (!value.startsWith('link:')) return null
+  if (exactOnly || !value.startsWith('link:')) return null
   const fingerprint = value.slice('link:'.length)
   return targets.find((item) => item.kind === 'cloud' && item.linkFingerprint === fingerprint) ?? null
+}
+
+/** Explicitly selected and retry destinations must not fall back to a different device or to local. */
+export function resolveDownloadDestination(
+  value: string,
+  targets: readonly RemoteTarget[],
+  pinned: boolean,
+  requiresTarget: boolean,
+) {
+  const target = resolveTargetValue(value, targets, pinned)
+  return { target, unavailable: (pinned || requiresTarget) && value !== LOCAL_TARGET && target === null }
 }
 
 /** A device dispatch carries no browser request context. Resolve the live alias,
@@ -75,15 +86,48 @@ export function isRoutedCapture(capture: PendingCaptureDto): boolean {
   return capture.suggestedTarget !== undefined || capture.routingError !== undefined
 }
 
-/** A pending transaction still owns its URL, even after a lost RPC reply. Only a ready
- * agent snapshot can establish absence, and another capture of the URL is not the same transaction. */
-export function reconcileCaptures(current: PendingCaptureDto[], pending: readonly PendingCaptureDto[]) {
+export type CaptureDeliveryEvidence = NonNullable<RpcError['requestDelivery']>
+
+/** A later never-sent attempt must not erase an earlier lost receipt for the same transaction. */
+export function markUnsentCaptures(
+  captures: readonly PendingCaptureDto[],
+  unsent: readonly { url: string }[],
+  delivery: ReadonlyMap<string, CaptureDeliveryEvidence>,
+): ReadonlyMap<string, CaptureDeliveryEvidence> {
+  let next: Map<string, CaptureDeliveryEvidence> | undefined
+  for (const entry of unsent) {
+    const capture = captures.find((item) => item.url === entry.url)
+    if (capture && !delivery.has(capture.transactionId)) {
+      next ??= new Map(delivery)
+      next.set(capture.transactionId, 'notSent')
+    }
+  }
+  return next ?? delivery
+}
+
+export function captureContextUnavailable(
+  capture: PendingCaptureDto,
+  pending: readonly PendingCaptureDto[],
+  delivery: ReadonlyMap<string, CaptureDeliveryEvidence>,
+): boolean {
+  return delivery.get(capture.transactionId) === 'notSent' &&
+    !pending.some((item) => item.transactionId === capture.transactionId)
+}
+
+/** A ready snapshot can establish absence only by transaction ID, not by URL.
+ * Keep known-unsent captures attached to the draft, even if a restart lost their context. */
+export function reconcileCaptures(
+  current: PendingCaptureDto[],
+  pending: readonly PendingCaptureDto[],
+  delivery?: ReadonlyMap<string, CaptureDeliveryEvidence>,
+) {
   const retiredUrls = new Set<string>()
   const remaining: PendingCaptureDto[] = []
   for (const capture of current) {
     const live = pending.find((item) => item.transactionId === capture.transactionId)
-    if (live) remaining.push(live)
-    else if (capture.saveDirExplicit || isRoutedCapture(capture)) retiredUrls.add(capture.url)
+    const evidence = delivery?.get(capture.transactionId)
+    if (live || evidence === 'notSent') remaining.push(live ?? capture)
+    else if (evidence === 'receiptLost' || capture.saveDirExplicit || isRoutedCapture(capture)) retiredUrls.add(capture.url)
   }
   return {
     captures: remaining.length === current.length && remaining.every((item, index) => item === current[index])
@@ -94,7 +138,23 @@ export function reconcileCaptures(current: PendingCaptureDto[], pending: readonl
 }
 
 function captureGroupKey(capture: PendingCaptureDto): string {
-  return JSON.stringify([capture.suggestedTarget, capture.routingError, capture.saveDir, capture.saveDirExplicit === true])
+  return JSON.stringify([capture.suggestedTarget, capture.routingError, capture.saveDirExplicit ? capture.saveDir.trim() : null])
+}
+
+/** A category prefill is per capture; a user-selected folder applies to the entire form. */
+export function localCaptureSaveDir(capture: PendingCaptureDto, formDir: string, followCategories: boolean): string {
+  return followCategories && !capture.saveDirExplicit ? capture.saveDir.trim() : formDir
+}
+
+/** Range overflow suppresses all parsed rows, but is not evidence that their links were removed. */
+export function inferredDestinationStillApplies(
+  targetValue: string,
+  captures: readonly PendingCaptureDto[],
+  entries: readonly { url: string }[],
+  rangeLimitExceeded: boolean,
+): boolean {
+  return rangeLimitExceeded || captures.some((capture) =>
+    capture.suggestedTarget === targetValue && entries.some((entry) => entry.url === capture.url))
 }
 
 /** Different rule destinations use successive openings of the existing dialog.
@@ -184,8 +244,7 @@ export function linkDispatchParams(fingerprint: string, input: DispatchInput, sa
   return { fingerprint, url: input.url, ...optionalFields(input, saveDir) }
 }
 
-/** Only definite rejections can be retried without a capture transaction. */
-export function isDispatchRejection(error: unknown): boolean {
+function isDispatchRejection(error: unknown): boolean {
   if (!(error instanceof RpcError)) return false
   switch (error.appCode) {
     case 'invalidArgument':
@@ -199,24 +258,47 @@ export function isDispatchRejection(error: unknown): boolean {
   }
 }
 
+function lostConnectionAfterSend(error: unknown): boolean {
+  return error instanceof RpcError && error.requestDelivery === 'receiptLost' && error.appCode === 'unavailable'
+}
+
+export function uncertainDispatch(error: unknown): 'uncertain' | 'uncertainDisconnected' {
+  return lostConnectionAfterSend(error) ? 'uncertainDisconnected' : 'uncertain'
+}
+
+/** Without a capture transaction, retry only if the request was never sent or was definitely rejected. */
+export function rawDispatchError(error: unknown): ReturnType<typeof uncertainDispatch> {
+  if ((error instanceof RpcError && error.requestDelivery === 'notSent') || isDispatchRejection(error)) throw error
+  return uncertainDispatch(error)
+}
+
 /** Each dispatch uses the same serial gateway lane. Await its reply before sending the next. */
 export async function dispatchSequentially<T>(
   items: readonly T[],
-  send: (item: T) => Promise<void | 'uncertain'>,
+  send: (item: T) => Promise<void | ReturnType<typeof uncertainDispatch>>,
   signal: AbortSignal,
   onProgress: (done: number, failed: number) => void,
 ) {
   const failed: { item: T; reason: unknown }[] = []
   const uncertain: T[] = []
   let done = 0
+  let disconnected = false
   for (const item of items) {
     if (signal.aborted) break
     try {
-      if (await send(item) === 'uncertain') uncertain.push(item)
+      const result = await send(item)
+      if (result) uncertain.push(item)
+      disconnected = result === 'uncertainDisconnected'
     } catch (reason) {
+      if (reason instanceof RpcError && reason.requestDelivery === 'notSent') {
+        disconnected = true
+        break
+      }
       failed.push({ item, reason })
+      disconnected = lostConnectionAfterSend(reason)
     }
     onProgress(++done, failed.length)
+    if (disconnected) break
   }
-  return { ok: done - failed.length - uncertain.length, failed, uncertain, unsent: items.slice(done) }
+  return { ok: done - failed.length - uncertain.length, failed, uncertain, unsent: items.slice(done), disconnected }
 }

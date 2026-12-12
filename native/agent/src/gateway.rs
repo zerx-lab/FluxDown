@@ -2045,7 +2045,9 @@ fn capture_value<T: serde::Serialize>(
         Ok(value) => {
             serde_json::to_value(value).map_err(|error| internal_error("capture result", error))
         }
-        Err(CaptureError::Full) => Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true)),
+        Err(CaptureError::Full | CaptureError::Stopping | CaptureError::NotDelivered) => {
+            Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true))
+        }
         Err(CaptureError::NotFound) => {
             Err(RpcErrorData::new(ApplicationErrorCode::NotFound, false))
         }
@@ -3614,6 +3616,7 @@ mod tests {
                         "127.0.0.1:9".parse().expect("test daemon address"),
                     ))),
                     dir.clone(),
+                    events.clone(),
                 )),
                 notifier: Arc::new(crate::notification::Notifier::new(dir.clone())),
             };

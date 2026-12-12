@@ -62,7 +62,7 @@ object ExternalIntake {
     private const val PROTOCOL_PREFIX = "fluxdown://"
 
     private val ROUTING_FIELDS = setOf("url", "filename", "saveDir", "dir", "cookies", "referrer", "headers", "autoStart")
-    private val ROUTING_HINT_FIELDS = setOf("pageReferrer", "fallbackUserAgent")
+    private val ROUTING_HINT_FIELDS = setOf("pageReferrer", "fallbackUserAgent", "contextUnknown")
     /** 首个可下载链接：magnet / ed2k / http(s) / ftp（空白含 Unicode 空格）。 */
     private val urlPattern = Regex(
         """(magnet:\?[^\s\p{Z}\uFEFF]+|ed2k://[^\s\p{Z}\uFEFF]+|(?:https?|ftp)://[^\s\p{Z}\uFEFF]+)""",
@@ -116,7 +116,8 @@ object ExternalIntake {
         return normalize(
             raw, fileName.orEmpty(), cookie.orEmpty(), referer.orEmpty(), headers,
             saveDir = saveDir,
-            lossy = lossyHeaders || lossyUa || (routingHintsJson != null && !validHints),
+            lossy = lossyHeaders || lossyUa || (routingHintsJson != null && !validHints) ||
+                hints?.get("contextUnknown").boolOrNull == true,
         )?.copy(
             pageReferrerHint = validHints && hints?.get("pageReferrer").boolOrNull == true,
             fallbackUserAgentHint = validHints && headerUa != null && hints?.get("fallbackUserAgent").boolOrNull == true,

@@ -3562,6 +3562,7 @@
   "captureRoutingMixedDraft": "Choose a destination explicitly before sending links added to this capture.",
   "captureRoutingOptionsBlocked": "These options cannot be sent to another device: {options}.",
   "captureRoutingContextRequired": "This download needs request settings that cannot be sent to another device.",
+  "captureRoutingOriginalContextLost": "The original browser request is no longer available and will not be retried automatically. Remove this link or start the download again from your browser: {url}",
   "captureRoutingTargetUnavailable": "The selected device is no longer available. Choose a destination to continue.",
   "captureRoutingDeliveryUncertain": "Delivery could not be confirmed. Check the destination before trying again.",
   "downloadToTorrentLocalOnly": "Torrent files can't be sent to another device. Switch \"Download to\" back to start them here.",

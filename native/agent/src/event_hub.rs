@@ -368,6 +368,8 @@ impl TrayRound {
 pub struct AgentEventHub {
     state: Arc<Mutex<AgentEventState>>,
     events: broadcast::Sender<Arc<EventFrame>>,
+    // Reader = capture in flight, writer = install/shutdown; true = permanently closed.
+    captures: Arc<tokio::sync::RwLock<bool>>,
 }
 
 impl AgentEventHub {
@@ -385,7 +387,38 @@ impl AgentEventHub {
                 tray: TrayRound::default(),
             })),
             events,
+            captures: Arc::default(),
         }
+    }
+
+    pub(crate) fn begin_capture(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<bool>> {
+        let guard = Arc::clone(&self.captures).try_read_owned().ok()?;
+        (!*guard).then_some(guard)
+    }
+
+    pub(crate) async fn wait_to_begin_capture(
+        &self,
+    ) -> Option<tokio::sync::OwnedRwLockReadGuard<bool>> {
+        let guard = Arc::clone(&self.captures).read_owned().await;
+        (!*guard).then_some(guard)
+    }
+
+    pub(crate) fn captures_idle(&self) -> bool {
+        self.captures.try_write().is_ok_and(|guard| !*guard)
+    }
+
+    pub(crate) fn try_pause_captures(&self) -> Option<tokio::sync::RwLockWriteGuard<'_, bool>> {
+        let guard = self.captures.try_write().ok()?;
+        (!*guard).then_some(guard)
+    }
+
+    pub(crate) async fn pause_captures(&self) -> Option<tokio::sync::RwLockWriteGuard<'_, bool>> {
+        let guard = self.captures.write().await;
+        (!*guard).then_some(guard)
+    }
+
+    pub(crate) async fn close_captures(&self) {
+        *self.captures.write().await = true;
     }
 
     /// 进程内的**完整**快照（含任务表，O(任务数) 克隆）。线上一律走 [`Self::wire_snapshot`]；

@@ -3,12 +3,14 @@ import { LinkCaptureRegistry } from "./link-capture";
 import type { LinkCaptureDeps } from "./link-capture";
 
 const URL_A = "https://github.com/cli/cli/releases/download/v2.62.0/gh.zip";
+const EXTENSION = "fluxdown-test";
 
 function harness() {
   const calls: string[] = [];
   let resolveDownload: (id: number) => void = () => {};
   let rejectDownload: (error: Error) => void = () => {};
   const deps: LinkCaptureDeps = {
+    extensionId: EXTENSION,
     download: (url) => {
       calls.push(`download ${url}`);
       const { promise, resolve, reject } = Promise.withResolvers<number>();
@@ -57,11 +59,13 @@ describe("LinkCaptureRegistry", () => {
     expect(h.registry.owns({ id: 7, url: URL_A })).toBe(false);
   });
 
-  test("onDeterminingFilename may arrive before download() resolves: matched by URL", async () => {
+  test("an early filename event can only claim the extension's own download of that URL", async () => {
     const h = harness();
+    const url = "https://example.com/a%20b.zip";
     const outcome = h.registry.capture({ url: "https://Example.com/a b.zip", referrer: "" });
-    // 浏览器下载项里的 url 是规范化后的形式。
-    expect(h.registry.claim({ id: 3, url: "https://example.com/a%20b.zip" }, true)?.kind).toBe("claimed");
+    expect(h.registry.claim({ id: 9, url }, true)).toBeNull();
+    expect(h.registry.claim({ id: 8, url, byExtensionId: "another-extension" }, true)).toBeNull();
+    expect(h.registry.claim({ id: 3, url, byExtensionId: EXTENSION }, true)?.kind).toBe("claimed");
     expect(await outcome).toBe(true);
     h.started(3);
     await flush();
@@ -126,9 +130,10 @@ describe("LinkCaptureRegistry", () => {
     const outcome = h.registry.capture({ url: URL_A, referrer: "" });
     vi.advanceTimersByTime(1_000);
     expect(await outcome).toBe(false);
-    expect(h.registry.owns({ id: 9, url: URL_A })).toBe(true);
+    const item = { id: 9, url: URL_A, byExtensionId: EXTENSION };
+    expect(h.registry.owns(item)).toBe(true);
     vi.advanceTimersByTime(5_000);
-    expect(h.registry.owns({ id: 9, url: URL_A })).toBe(false);
+    expect(h.registry.owns(item)).toBe(false);
   });
 
   test("timeout before download() resolves cancels the download once its id arrives", async () => {
