@@ -24,8 +24,8 @@ use axum::routing::get;
 use fluxdown_protocol::error::RSS_IMAGE_PROXY_UNVERIFIABLE_HEADER;
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
-    ApplicationErrorCode, ClientHello, ErrorReason, EventFrame, RpcErrorData, RpcErrorObject,
-    RpcRequest, RpcResponse, ServiceHello, ServiceRole, validate_first_request,
+    ApplicationErrorCode, ClientHello, EventFrame, RpcErrorData, RpcErrorObject, RpcRequest,
+    RpcResponse, ServiceHello, ServiceRole, validate_first_request,
 };
 use futures_util::StreamExt;
 use reqwest::Method;
