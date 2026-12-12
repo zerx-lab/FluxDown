@@ -258,6 +258,41 @@ async fn lazy_resolve_rewrites_and_downloads() {
     );
     assert!(!work.join("browser.bin").exists());
 
+    let renamed = work.join("renamed");
+    tokio::fs::create_dir(&renamed).await.unwrap();
+    let tid = engine
+        .manager
+        .create_task(fluxdown_engine::download_manager::NewTaskSpec {
+            url: "http://origin.test/watch?v=rename".into(),
+            save_dir: renamed.to_string_lossy().into_owned(),
+            file_name: "suggestion.bin".into(),
+            name_is_hint: true,
+            start_paused: true,
+            segments: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    engine
+        .manager
+        .rename_task(&tid, "chosen.bin")
+        .await
+        .unwrap();
+    engine.manager.resume_task(&tid).await;
+    let done = loop {
+        tokio::select! {
+            Some(out) = resolve_rx.recv() => engine.manager.on_resolve_ready(out).await,
+            Some(done) = done_rx.recv() => break done,
+            _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("renamed download did not complete"),
+        }
+    };
+    engine.manager.on_task_done(&done).await;
+    assert_eq!(
+        tokio::fs::read(renamed.join("chosen.bin")).await.unwrap(),
+        CAPTURED_BODY
+    );
+    assert!(!renamed.join("plugin.bin").exists());
+
     if let Err(error) = tokio::fs::remove_dir_all(&work).await
         && error.kind() != std::io::ErrorKind::NotFound
     {

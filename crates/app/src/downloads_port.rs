@@ -280,11 +280,12 @@ impl DownloadsPort for AgentDownloadsPort {
             }
             if submission
                 && result.as_ref().is_err_and(|error| {
-                    matches!(
-                        error.code,
-                        fluxdown_protocol::ApplicationErrorCode::Unavailable
-                            | fluxdown_protocol::ApplicationErrorCode::Timeout
-                    )
+                    error.reason != Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted)
+                        && matches!(
+                            error.code,
+                            fluxdown_protocol::ApplicationErrorCode::Unavailable
+                                | fluxdown_protocol::ApplicationErrorCode::Timeout
+                        )
                 })
             {
                 // The server may have committed this command. Never retry it;

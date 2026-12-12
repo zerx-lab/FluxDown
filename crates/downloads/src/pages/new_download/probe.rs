@@ -737,7 +737,7 @@ mod tests {
             (Edit::AppendedIdentically, ("t", true, NAME)),
             (Edit::Chosen, ("t", true, NAME)),
             (Edit::Cleared, ("t", false, "")),
-            (Edit::OriginalCaptureExpires, ("later", false, NAME)),
+            (Edit::OriginalCaptureExpires, ("later", false, "")),
         ] {
             with_download_view(|win, app| {
                 let text = format!("{URL}\n  out={NAME}");
@@ -1099,11 +1099,13 @@ mod tests {
 
         const BROWSER: &str = "Browser title.pdf";
         const EXPLICIT: &str = "Explicit title.pdf";
-        for (explicit_out, chosen_name, manual_rename, expected, hint) in [
-            (false, false, false, BROWSER, true),
-            (true, false, false, BROWSER, false),
-            (false, true, false, EXPLICIT, false),
-            (false, false, true, EXPLICIT, false),
+        for (explicit_out, chosen_name, manual_rename, replaced, expected, hint) in [
+            (false, false, false, false, BROWSER, true),
+            (true, false, false, false, BROWSER, false),
+            (false, true, false, false, EXPLICIT, false),
+            (false, false, true, false, EXPLICIT, false),
+            (false, false, false, true, "Replacement.pdf", true),
+            (true, false, false, true, BROWSER, false),
         ] {
             with_download_view(|win, _| {
                 let submitted = Rc::new(RefCell::new(None));
@@ -1114,6 +1116,12 @@ mod tests {
                         });
                     }
                     view.add_captures(vec![capture(URL, BROWSER, 0)], window, cx);
+                    if replaced {
+                        view.retain_captures(&[], window, cx);
+                        let mut next = capture(URL, "Replacement.pdf", 0);
+                        next.transaction_id = "next".to_owned();
+                        view.add_captures(vec![next], window, cx);
+                    }
                     if chosen_name {
                         view.choose_capture_name("t".into(), EXPLICIT.into(), window, cx);
                     }

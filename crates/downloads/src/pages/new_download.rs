@@ -881,6 +881,25 @@ impl NewDownloadView {
             prefilled_lines.next_if_eq(&row).is_some()
         });
         self.entries = parsed.entries;
+        // Duplicate URLs share one editor row. Its generated out= can outlive the
+        // transaction that inserted it; only the first pending transaction owns it now.
+        // Without a pending capture the original name remains an ordinary task hint.
+        if !self.capture_name_prefills.is_empty() && !self.captures.is_empty() {
+            let mut names = HashMap::with_capacity(self.captures.len());
+            for capture in &self.captures {
+                names
+                    .entry(capture.url.as_str())
+                    .or_insert_with(|| capture.file_name.trim());
+            }
+            for entry in &mut self.entries {
+                if entry.file_name_prefilled
+                    && let Some(&name) = names.get(entry.url.as_str())
+                    && entry.file_name != name
+                {
+                    name.clone_into(&mut entry.file_name);
+                }
+            }
+        }
         self.ranges = parsed.ranges;
         self.sync_site_auth(window, cx);
         self.sync_referrer(&parsed.hints.referrer, window, cx);
@@ -1727,9 +1746,9 @@ impl NewDownloadView {
                         item.file_name = choice.name.to_string();
                         file_name_explicit = true;
                     }
-                    // Only omit the default when this exact capture will supply the name.
-                    // The full draft must survive preview and any fallback to an ordinary task.
-                    if single && !file_name_explicit && capture.file_name.trim() == item.file_name {
+                    // The confirmed transaction supplies its own default. Keep the full
+                    // draft until this point for preview and ordinary-task fallback.
+                    if single && !file_name_explicit {
                         item.file_name.clear();
                     }
                     captures.push(CapturedTask {

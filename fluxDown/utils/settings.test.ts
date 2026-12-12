@@ -32,6 +32,14 @@ describe("shouldIntercept 站点配置", () => {
     ).toBe(false);
   });
 
+  test("redirect exclusions work in both directions without request metadata", () => {
+    const allowed = "https://allowed.test/report.zip";
+    const excluded = "https://excluded.test/report.zip";
+    const profiles = { "allowed.test": profile("always"), "excluded.test": profile("never") };
+    expect(shouldIntercept({ url: allowed, finalUrl: excluded }, settings, profiles)).toBe(false);
+    expect(shouldIntercept({ url: excluded, finalUrl: allowed }, settings, profiles)).toBe(false);
+  });
+
   test("never：来源页主机命中同样不拦截（CDN 托管下载）", () => {
     const profiles = { "example.com": profile("never") };
     expect(

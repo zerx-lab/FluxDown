@@ -691,6 +691,31 @@ if (process.env[isolated] !== "1") {
     }
   });
 
+  test.each(paths.flatMap((path) => ["first", "last", "neither"].map((excluded) => [path, excluded] as const)))(
+    "a redirect without source policy respects either download host (%s, excluded: %s)",
+    async (path, excluded) => {
+      local.data[profilesKey] = {
+        "mirror.test": { intercept: excluded === "first" ? "never" : "always" },
+        "cdn.test": { intercept: excluded === "last" ? "never" : "always" },
+      };
+      await currentPolicy();
+      await loadServiceWorkerScopes();
+      // A network response can be matched without a click, initiator or tab policy record.
+      const first = `https://mirror.test/download/${seq}`;
+      const id = `unattributed-${seq}`;
+      const now = Date.now();
+      requestRecordCache.record(id, first, "GET", undefined, now);
+      requestRecordCache.redirect(id, first, file, "GET", 302, now);
+      requestRecordCache.record(id, file, "GET", undefined, now);
+      requestRecordCache.recordHeaders(id, file, "GET", { cookies: "", headers: {}, ts: now, navigationPreload: false });
+      requestRecordCache.recordResponse(id, file, "GET", now, undefined, now);
+      const item = download(first, file);
+      await decideDownload(item, path);
+      expect(cancelled).toEqual(excluded === "neither" ? [item.id] : []);
+      expect(sent.map((input) => input.url)).toEqual(excluded === "neither" ? [file] : []);
+    },
+  );
+
   const longAttachmentPaths = process.env.FIREFOX ? ["onCreated"] as const : paths;
   test.each(longAttachmentPaths)(
     `${process.env.FIREFOX ? "Firefox" : "Chromium"} keeps Never intercept for a long attachment redirect without Referer (%s)`,

@@ -964,6 +964,7 @@ function applyNonDaemonAgentEvent(snapshot: AgentSnapshot, event: Exclude<AgentE
     case 'assistantChanged':
       return { ...snapshot, assistant: event.data }
     case 'captureTasksStarted':
+    case 'captureBatchTasksStarted':
     case 'captureTasksResumed':
     case 'sessionRevoked':
       return snapshot

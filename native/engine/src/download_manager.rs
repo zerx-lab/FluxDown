@@ -18649,9 +18649,11 @@ impl DownloadManager {
         if naming::sanitize_filename(new_name) != new_name {
             return Err("invalid-name".to_string());
         }
+        let mut t = t;
+        t.properties.name_explicit = true;
         if t.file_clear_state.retains_path_only() {
             self.db
-                .rename_task_outputs(task_id, new_name, None, None, None)
+                .rename_task_outputs(&t, new_name, None, None, None)
                 .await
                 .map_err(|error| format!("db: {error}"))?;
         } else {
@@ -18794,7 +18796,7 @@ impl DownloadManager {
         };
         if let Err(error) = self
             .db
-            .rename_task_outputs(task_id, new_name, renamed(1), renamed(2), renamed(3))
+            .rename_task_outputs(t, new_name, renamed(1), renamed(2), renamed(3))
             .await
         {
             return Err(rollback_rename(&paths, &moved, format!("db: {error}")).await);

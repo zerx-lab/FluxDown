@@ -114,6 +114,25 @@ fn rpc_import_pause_failure_disconnect_and_resume_preserve_unsent_order() {
                 assert!(result.is_err(), "peer deliberately disconnects");
                 (command_rx, transport)
             });
+            // A full gateway lane rejects before admission. Report that failure to the
+            // caller, but allow the next create through without a manual resume.
+            let rejected = tokio::spawn(port.execute(create_command("lane-full")));
+            let queued = request(&mut peer, method::DAEMON_TASK_CREATE).await;
+            let data = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted);
+            peer.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0", "id": queued["id"],
+                    "error": fluxdown_protocol::RpcErrorObject::application("queue full", data.clone()),
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("queue rejection");
+            assert_eq!(rejected.await.expect("rejected create").err(), Some(data));
+            assert!(interruptions.borrow().is_none());
+            assert!(!client.submissions.subscribe().borrow().suspended());
             // Non-idempotent creates: an uncertain one is never retried and suspends the rest.
             let submit_port = port.clone();
             let submission = tokio::spawn(async move {

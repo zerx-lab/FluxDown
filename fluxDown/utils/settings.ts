@@ -508,6 +508,8 @@ export async function resetSettings(): Promise<void> {
  */
 export interface DownloadItemInfo {
   url: string;
+  /** The browser can report a redirect destination even without webRequest metadata. */
+  finalUrl?: string;
   /** A distinct original request URL also participates in site exclusions. */
   originalUrl?: string;
   fileSize?: number;
@@ -556,7 +558,9 @@ export function downloadInterceptionDecision(
   // 否则会形成持续创建任务的死循环。命中依据：下载来源页（referrer）或下载
   // URL 本身的 origin 与已配置的远程服务地址一致；或下载 URL 的路径就是
   // fluxdown_server 的文件导出端点（覆盖经反代/不同主机名访问 Web UI 的情况）。
-  if (isFluxDownServerDownload(url, referrerUrl, settings.remoteUrl)) {
+  const finalUrl = item.finalUrl !== url ? item.finalUrl : undefined;
+  if (isFluxDownServerDownload(url, referrerUrl, settings.remoteUrl) ||
+      (finalUrl && isFluxDownServerDownload(finalUrl, undefined, settings.remoteUrl))) {
     return "release";
   }
 
@@ -571,7 +575,7 @@ export function downloadInterceptionDecision(
     return "release";
   }
   const hosts = [urlHost];
-  for (const source of [referrerUrl, pageUrl, sourcePageUrl]) {
+  for (const source of [finalUrl, referrerUrl, pageUrl, sourcePageUrl]) {
     if (!source) continue;
     try {
       hosts.push(new URL(source).hostname);

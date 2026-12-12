@@ -358,6 +358,7 @@ async function startFallbackInterception(
   const referrer = item.referrer || originalItem.referrer || undefined;
   const itemInfo: DownloadItemInfo = {
     url,
+    finalUrl: target,
     originalUrl: request?.originalUrl,
     fileSize: item.fileSize > 0 ? item.fileSize
       : originalItem.fileSize > 0 ? originalItem.fileSize
@@ -538,6 +539,8 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
     return {
       itemInfo: {
         url,
+        finalUrl: downloadUrl,
+        originalUrl: request?.originalUrl,
         fileSize,
         mime,
         filename,

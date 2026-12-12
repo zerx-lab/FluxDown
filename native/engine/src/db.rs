@@ -3224,12 +3224,15 @@ impl Db {
 
     pub(crate) async fn rename_task_outputs(
         &self,
-        task: &str,
+        task: &TaskInfo,
         name: &str,
         partial: Option<(&str, &str)>,
         audio: Option<(&str, &str)>,
         audio_partial: Option<(&str, &str)>,
     ) -> Result<(), DbError> {
+        let properties = serde_json::to_string(&task.properties)
+            .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
+        let task = task.task_id.as_str();
         let (old_partial, new_partial) = partial.unzip();
         let (old_audio, new_audio) = audio.unzip();
         let (old_audio_partial, new_audio_partial) = audio_partial.unzip();
@@ -3238,8 +3241,9 @@ impl Db {
             "UPDATE tasks SET file_name = $1, name_inferred = 0, exists_decision = '',
                  http_partial_name = CASE WHEN http_partial_name = $2 THEN $3 ELSE http_partial_name END,
                  audio_output_name = CASE WHEN audio_output_name = $4 THEN $5 ELSE audio_output_name END,
-                 audio_partial_name = CASE WHEN audio_partial_name = $6 THEN $7 ELSE audio_partial_name END
-             WHERE id = $8",
+                 audio_partial_name = CASE WHEN audio_partial_name = $6 THEN $7 ELSE audio_partial_name END,
+                 edit_properties = $8
+             WHERE id = $9",
         )
         .bind(name)
         .bind(old_partial)
@@ -3248,6 +3252,7 @@ impl Db {
         .bind(new_audio)
         .bind(old_audio_partial)
         .bind(new_audio_partial)
+        .bind(properties)
         .bind(task)
         .execute(&mut *tx)
         .await?;
