@@ -149,6 +149,7 @@
   "installAndRestart": "Install & Restart",
   "newDownload": "New Download",
   "newTask": "New Task",
+  "downloadSortCompletedAt": "Completion time",
   "searchPlaceholder": "Search tasks or settings...",
   "searchTasksPlaceholder": "Search tasks...",
   "searchGroupTasks": "Downloads",

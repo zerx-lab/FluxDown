@@ -417,7 +417,14 @@ impl DownloadTaskView {
             view.kind = FileKind::Directory;
         }
         if view.state == TaskState::Completed {
-            view.completed_at_secs = parse_timestamp_secs(&task.completed_at).max(0);
+            // Match Web's positive safe-integer Unix seconds; no date fallback.
+            view.completed_at_secs = task
+                .completed_at
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|seconds| (1..=(1_i64 << 53) - 1).contains(seconds))
+                .unwrap_or(0);
         }
         view.duplicate_download = task.duplicate_download;
         view.queue_order = task.queue_order;

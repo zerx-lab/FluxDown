@@ -202,6 +202,12 @@ const REMOTE_STATUS: Record<RemoteTaskDto['status'], number> = {
   unknown: 0,
 }
 
+function parseUnixSeconds(text: string): number | null {
+  if (!/^[+-]?\d+$/.test(text)) return null
+  const seconds = Number(text)
+  return Number.isSafeInteger(seconds) ? seconds : 0
+}
+
 /**
  * 时间戳 → Unix 秒：本地任务是 Unix 秒字符串，远程任务（FluxCloud `DateTime<Utc>`）是 RFC3339；
  * 纯数字串按数值，否则按日期解析，都失败为 0。
@@ -209,7 +215,8 @@ const REMOTE_STATUS: Record<RemoteTaskDto['status'], number> = {
 export function parseTimestampSecs(value: string): number {
   const text = value.trim()
   if (text === '') return 0
-  if (/^\d+$/.test(text)) return Number(text)
+  const seconds = parseUnixSeconds(text)
+  if (seconds !== null) return seconds
   const ms = Date.parse(text)
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0
 }
@@ -248,7 +255,7 @@ export function buildLocalView(
     runtimeConnected,
     etaSeconds: base.etaSeconds,
     createdAtSecs: parseTimestampSecs(task.createdAt),
-    completedAtSecs: task.status === 3 ? Math.max(0, parseTimestampSecs(task.completedAt)) : 0,
+    completedAtSecs: task.status === 3 ? Math.max(0, parseUnixSeconds(task.completedAt.trim()) ?? 0) : 0,
     kind: task.isDirectory ? 'directory' : fileKindOf(task.fileName),
     protocol: detectProtocol(task.url, task.fileName),
     progress: base.progress,

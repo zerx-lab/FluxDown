@@ -13,6 +13,7 @@ interface FixtureMember {
   downloadedBytes?: number
   speed?: number
   saveDir?: string
+  completedAt?: string
 }
 
 interface Fixture {
@@ -21,6 +22,7 @@ interface Fixture {
   compressPath: { path: string; expect: string }[]
   sparklineSample: { len: number; max: number; expect: number[] }[]
   sparklineHeight: { progress: number; status: number; expect: number }[]
+  completionSort: { members: FixtureMember[]; expect: number }[]
   aggregate: {
     title: string
     members: FixtureMember[]
@@ -65,7 +67,7 @@ function viewOf(member: FixtureMember): DownloadTaskView {
     totalBytes: member.totalBytes,
     errorMessage: '',
     createdAt: '1',
-    completedAt: '',
+    completedAt: member.completedAt ?? '',
     proxyUrl: '',
     queueId: 'main',
     checksum: '',
@@ -151,6 +153,13 @@ describe('group tree (shared fixtures)', () => {
           : { dir: row.path, count: row.count, sizeBytes: row.sizeBytes, collapsed: row.collapsed },
       )
       expect(actual).toEqual(item.expect)
+    })
+  }
+  for (const item of fixture.completionSort) {
+    test(`completion sort proxy: ${item.expect}`, () => {
+      const members = item.members.map(viewOf)
+      const proxy = groupSortView({ groupId: 'g1', name: 'Pack', sourceUrl: '', createdAtSecs: 0 }, aggregateOf(members), members)
+      expect(proxy.completedAtSecs).toBe(item.expect)
     })
   }
 })
