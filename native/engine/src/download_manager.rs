@@ -25407,8 +25407,9 @@ mod tests {
         assert_eq!(db.load_segments(id).await.unwrap()[0].downloaded_bytes, 4);
         assert_eq!(std::fs::read(primary).unwrap(), b"video");
         assert_eq!(std::fs::read(audio).unwrap(), b"audio");
+        drop(manager);
         injector.close().await;
-        drop((manager, db));
+        db.close().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -29891,7 +29892,8 @@ mod tests {
             for (name, bytes) in &unrelated {
                 std::fs::write(dir.join(name), bytes).expect("seed unrelated file");
             }
-            db.set_config("hls_resume_same-task", "2:5")
+            let resume_key = "hls_resume_same-task";
+            db.set_config(resume_key, "2:5")
                 .await
                 .expect("seed checkpoint");
             if pair {
@@ -29903,6 +29905,9 @@ mod tests {
                 .expect("redownload");
             if pair {
                 assert!(manager.pending_queue.iter().any(|task| task.task_id == id));
+                // The stale checkpoint must be gone before the new pair can
+                // write its own checkpoint and finalized marker to this key.
+                assert!(db.get_config(resume_key).await.unwrap().is_none());
                 assert_eq!(std::fs::read(dir.join("done.mp4")).unwrap(), b"old video");
                 let busy = manager.active_tasks.remove("busy").expect("occupied slot");
                 busy.token.cancel();
@@ -29946,16 +29951,12 @@ mod tests {
                     std::fs::read(dir.join("done (2).audio.m4a")).unwrap(),
                     b"new audio"
                 );
+            } else {
+                assert!(db.get_config(resume_key).await.unwrap().is_none());
             }
             for (name, bytes) in unrelated {
                 assert_eq!(std::fs::read(dir.join(name)).unwrap().as_slice(), bytes);
             }
-            assert!(
-                db.get_config("hls_resume_same-task")
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
             std::fs::remove_dir_all(dir).expect("remove test directory");
         }
         server.abort();
