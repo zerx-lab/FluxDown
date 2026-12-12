@@ -4770,6 +4770,10 @@
               "type": "string"
             }
           },
+          "hlsHint": {
+            "type": "boolean",
+            "description": "调用方选择下载 HLS 媒体。缺省按 URL 自动分派，mimeType 本身不改变下载意图。"
+          },
           "method": {
             "type": [
               "string",

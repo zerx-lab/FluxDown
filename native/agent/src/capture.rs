@@ -824,6 +824,7 @@ fn split_batch(request: DownloadRequest) -> Vec<DownloadRequest> {
             headers: request.headers.clone(),
             file_size: None,
             mime_type: None,
+            hls_hint: false,
             method: None,
             body: None,
             audio_url: None,
@@ -847,26 +848,14 @@ struct CaptureHints {
 }
 
 fn capture_hints(request: &DownloadRequest) -> CaptureHints {
-    let hls = request
-        .method
-        .as_deref()
-        .is_none_or(|m| m.eq_ignore_ascii_case("GET"))
+    // 普通歌单与 HLS 可以有相同的 MIME，只有发起下载的一方知道要保存哪种产物。
+    let hls = request.hls_hint
+        && request
+            .method
+            .as_deref()
+            .is_none_or(|m| m.eq_ignore_ascii_case("GET"))
         && request.body.is_none()
-        && request.audio_url.is_none()
-        && request.mime_type.as_deref().is_some_and(|value| {
-            let mime = value.split(';').next().unwrap_or_default().trim();
-            matches!(
-                mime.to_ascii_lowercase().as_str(),
-                "application/vnd.apple.mpegurl"
-                    | "application/x-mpegurl"
-                    | "application/mpegurl"
-                    | "application/octet-stream-m3u8"
-                    | "audio/mpegurl"
-                    | "audio/x-mpegurl"
-                    | "video/mpegurl"
-                    | "video/x-mpegurl"
-            )
-        });
+        && request.audio_url.is_none();
     CaptureHints {
         // 清单的 Content-Length 只描述文本，不能用于确认页或成品大小提示。
         file_size: request.file_size.filter(|size| *size > 0 && !hls),
@@ -1574,6 +1563,7 @@ mod tests {
     fn batch_request_splits_per_url_sharing_only_request_context() {
         let mut batch = captured();
         batch.url = "https://example.com/a.bin\n\n  https://example.com/b.bin  \n".to_owned();
+        batch.hls_hint = true;
         let split = split_batch(batch);
         assert_eq!(split.len(), 2);
         assert_eq!(split[0].url, "https://example.com/a.bin");
@@ -1586,6 +1576,7 @@ mod tests {
             assert!(request.filename.is_empty());
             assert!(request.method.is_none() && request.body.is_none());
             assert!(request.audio_url.is_none() && request.file_size.is_none());
+            assert!(!request.hls_hint);
         }
 
         let single = split_batch(captured());
@@ -1610,6 +1601,7 @@ mod tests {
             ])),
             file_size: Some(-1),
             mime_type: None,
+            hls_hint: false,
             method: Some("POST".to_owned()),
             body: Some(RequestBody::Urlencoded {
                 raw: "k=v".to_owned(),
@@ -2467,11 +2459,38 @@ mod tests {
     }
 
     #[test]
+    fn playlist_mime_alone_preserves_file_download_even_after_rename() {
+        for mime in [
+            "audio/x-mpegurl",
+            "audio/mpegurl",
+            "application/x-mpegurl",
+            "Application/Vnd.Apple.MpegURL; charset=utf-8",
+        ] {
+            let request: DownloadRequest = serde_json::from_value(json!({
+                "url": "https://radio.example/export?id=123",
+                "filename": "stations.m3u",
+                "mimeType": mime,
+                "fileSize": 20487
+            }))
+            .unwrap();
+            assert_eq!(pending_capture_dto(&request).file_size, 20487);
+            for spec in [
+                captured_create_request(request.clone()),
+                merge_confirmed_request(request, form(json!({"url": "", "fileName": "music.mp4"}))),
+            ] {
+                assert!(!spec.hints.hls);
+                assert_eq!(spec.hints.file_size, Some(20487));
+            }
+        }
+    }
+
+    #[test]
     fn captured_hls_preserves_signed_url_and_ignores_playlist_size() {
         let request = DownloadRequest {
             url: "https://cdn.test/encfile?sign=a%2Fb".into(),
             filename: "clip.mp4".into(),
-            mime_type: Some("Application/Vnd.Apple.MpegURL; charset=utf-8".into()),
+            mime_type: Some("application/octet-stream".into()),
+            hls_hint: true,
             file_size: Some(20487),
             method: None,
             body: None,
@@ -2492,7 +2511,7 @@ mod tests {
         }
         for other in [
             DownloadRequest {
-                mime_type: Some("video/mp4".into()),
+                hls_hint: false,
                 ..request.clone()
             },
             DownloadRequest {

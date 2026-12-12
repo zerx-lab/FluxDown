@@ -1887,6 +1887,9 @@ pub struct DownloadRequest {
     #[serde(rename = "mimeType")]
     #[serde(default)]
     pub mime_type: Option<String>,
+    /// 调用方选择下载 HLS 媒体。缺省按 URL 自动分派，mimeType 本身不改变下载意图。
+    #[serde(rename = "hlsHint", default, skip_serializing_if = "is_false")]
+    pub hls_hint: bool,
     /// 浏览器原始请求方法（"GET" / "POST" / ...）。
     /// 缺省 = "GET"。POST/PUT/PATCH 类请求由 `body` 携带请求体。
     #[serde(default)]

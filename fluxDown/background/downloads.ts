@@ -6,10 +6,12 @@ import type { Browser } from "wxt/browser";
 import { sendBatchDownloadRequest, warmupNativeHost } from "@/utils/download-dispatch";
 import type { DispatchTarget } from "@/utils/download-dispatch";
 import { extractCleanFilename } from "@/utils/filename";
+import { isHlsMime } from "@/utils/hls-playlist";
 import { t } from "@/utils/i18n";
 import { candidateFilename, defaultCandidateVariant } from "@/utils/media-candidates";
 import type { BatchDownloadItem } from "@/utils/native-messaging";
 import { isAndroidPlatform } from "@/utils/platform";
+import type { DetectedResource } from "@/utils/resource-types";
 import { trackCaptureResponse } from "./capture-tracker";
 import { getCachedSettings } from "./settings-cache";
 import { notify, sleep } from "./notify";
@@ -79,6 +81,7 @@ export async function downloadCandidate(
     filename: candidateFilename(candidate, variant),
     fileSize: variant.fileSize && variant.fileSize > 0 ? variant.fileSize : -1,
     mimeType: variant.mimeType,
+    hlsHint: candidate.source === "hls",
     referrer: view.pageUrl,
     storedCookies: video?.cookies || audio?.cookies,
     storedHeaders: mergeStoredHeaders(video?.headers, audio?.headers),
@@ -119,14 +122,10 @@ export async function downloadPlayingMedia(): Promise<void> {
   }
 }
 
-interface BatchInput {
-  url: string;
-  audioUrl?: string;
-  referrer?: string;
-  filename?: string;
-  fileSize?: number;
-  mimeType?: string;
-}
+type BatchInput = Pick<
+  BatchDownloadItem,
+  "url" | "audioUrl" | "referrer" | "filename" | "fileSize" | "mimeType" | "hlsHint"
+>;
 
 /**
  * 批量发送。本地通道单条 batch_download 携带全部条目（超大批量由 native-messaging 分块），
@@ -247,6 +246,18 @@ async function sendBatch(
   };
 }
 
+/** 在嗅探列表选择流时下载媒体；作为附件提供的列表仍按文件下载。 */
+function resourceDownload(resource: DetectedResource, pageUrl: string): BatchInput {
+  return {
+    url: resource.url,
+    referrer: resource.pageUrl || pageUrl,
+    filename: resource.filename,
+    fileSize: resource.size > 0 ? resource.size : -1,
+    mimeType: resource.mimeType,
+    hlsHint: !resource.isAttachment && resource.type === "stream" && isHlsMime(resource.mimeType),
+  };
+}
+
 /** 资源行下载：只有一条走 sendToFluxDown（可携带完整认证与请求事务），多条走批量。 */
 export async function downloadResources(
   tabId: number,
@@ -262,12 +273,8 @@ export async function downloadResources(
   if (resources.length === 1) {
     const r = resources[0];
     const result = await sendToFluxDown({
-      url: r.url,
-      referrer: r.pageUrl || pageUrl,
+      ...resourceDownload(r, pageUrl),
       filename: extractCleanFilename(r.filename, r.url, r.mimeType),
-      // IDM/NDM 策略：嗅探来源跳过 probe（一次性 token URL 会被 probe 消耗）。
-      fileSize: r.size > 0 ? r.size : -1,
-      mimeType: r.mimeType,
       storedCookies: r.cookies,
       storedHeaders: r.headers,
       channel,
@@ -276,13 +283,7 @@ export async function downloadResources(
     return { success: result.success, message: result.message, channel: result.channel, deliveryUncertain: result.deliveryUncertain };
   }
   return sendBatch(
-    resources.map((r) => ({
-      url: r.url,
-      referrer: r.pageUrl || pageUrl,
-      filename: r.filename,
-      fileSize: r.size > 0 ? r.size : -1,
-      mimeType: r.mimeType,
-    })),
+    resources.map((r) => resourceDownload(r, pageUrl)),
     tabId,
     channel,
     pageHost,

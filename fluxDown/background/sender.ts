@@ -8,7 +8,7 @@ import { sendDownloadRequest, warmupNativeHost, isUnreachableFailure } from "@/u
 import type { DispatchTarget } from "@/utils/download-dispatch";
 import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 import { extractCleanFilename } from "@/utils/filename";
-import { HLS_MIME, hasHlsExtension, isHlsMime } from "@/utils/hls-playlist";
+import { hasHlsExtension } from "@/utils/hls-playlist";
 import { t } from "@/utils/i18n";
 import { allowBypass, claimAppDownNotice, isAppKnownDown, markAppDown, markAppUp, probeAppReachable } from "./breaker";
 import { notify } from "./notify";
@@ -43,6 +43,7 @@ export interface SendInput {
   filename?: string;
   fileSize?: number;
   mimeType?: string;
+  hlsHint?: boolean;
   /** 重定向前的 URL：用于回退查找 headers。 */
   originalUrl?: string;
   /** Download URL's transaction, snapshotted before canceling the browser request. */
@@ -91,18 +92,18 @@ export async function resolveSaveDir(input: SendInput): Promise<string | undefin
   return undefined;
 }
 
-type DownloadSource = Pick<SendInput, "url" | "audioUrl" | "mimeType" | "fileSize">;
+type DownloadSource = Pick<SendInput, "url" | "audioUrl" | "mimeType" | "fileSize" | "hlsHint">;
 
-/** 清单的字节数只描述文本。资源行、浏览器接管和媒体候选使用相同的交接字段。 */
-export function downloadHints({ url, audioUrl, mimeType, fileSize }: DownloadSource) {
-  return !audioUrl && (isHlsMime(mimeType) || hasHlsExtension(url))
-    ? { mimeType: HLS_MIME, fileSize: -1 }
+/** URL 后缀沿用引擎的 HLS 分派并跳过排队探测；无后缀时只有媒体入口能指定 HLS。 */
+export function downloadHints({ url, audioUrl, mimeType, fileSize, hlsHint }: DownloadSource) {
+  return !audioUrl && (hlsHint || hasHlsExtension(url))
+    ? { mimeType, fileSize: -1, hlsHint: true }
     : { mimeType, fileSize };
 }
 
 /** fluxdown:// 只有地址和文件名。无后缀清单改走本机消息，避免丢失类型或切换到远端。 */
 export function needsHlsHint(item: DownloadSource): boolean {
-  return !item.audioUrl && isHlsMime(item.mimeType) && !hasHlsExtension(item.url);
+  return !item.audioUrl && item.hlsHint === true && !hasHlsExtension(item.url);
 }
 
 /**

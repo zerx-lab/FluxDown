@@ -407,6 +407,7 @@ export interface DownloadRequest {
   /** >0 已知大小；-1 未知但确认是下载资源（跳过 probe）；0/null 正常 probe。 */
   fileSize?: number | null;
   mimeType?: string | null;
+  hlsHint?: boolean;
   method?: string | null;
   body?: RequestBody | null;
   audioUrl?: string | null;

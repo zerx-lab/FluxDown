@@ -63,6 +63,8 @@ export interface DownloadRequest {
   headers?: Record<string, string>;
   fileSize?: number;
   mimeType?: string;
+  /** 明确下载 HLS 媒体；缺省按 URL 自动分派，普通文件的 MIME 不表达下载意图。 */
+  hlsHint?: boolean;
   /**
    * 浏览器原始 HTTP method。省略 = "GET"。
    * 在 form-POST 触发的下载场景下必传，否则 FluxDown 会用 GET 重发拿到错误内容。
@@ -114,19 +116,7 @@ export interface ApiResponse {
  * DownloadRequest 完全一致，经 toBatchWireItem 精简后随 batch_download
  * action 一次性发出（含 method/body：与单条协议同构，App 侧按 URL 缓存恢复）。
  */
-export interface BatchDownloadItem {
-  url: string;
-  audioUrl?: string;
-  filename?: string;
-  referrer?: string;
-  cookies?: string;
-  headers?: Record<string, string>;
-  fileSize?: number;
-  mimeType?: string;
-  method?: string;
-  body?: RequestBody;
-  saveDir?: string;
-}
+export type BatchDownloadItem = DownloadRequest;
 
 /**
  * 任务面板简要信息（action:"tasks" 响应条目，字段与 Rust 端 camelCase 契约一一对应）。
@@ -324,6 +314,7 @@ function toBatchWireItem(item: BatchDownloadItem): Record<string, any> {
   }
   if (item.fileSize != null) wire.fileSize = item.fileSize;
   if (item.mimeType) wire.mimeType = item.mimeType;
+  if (item.hlsHint) wire.hlsHint = true;
   if (item.method) wire.method = item.method;
   if (item.body) wire.body = item.body;
   if (item.saveDir) wire.saveDir = item.saveDir;
@@ -376,17 +367,9 @@ async function nmhSendBatchDownloadLegacy(
   const results = await Promise.allSettled(
     items.map((item) =>
       nmhSendDownloadRequest({
-        url: item.url,
-        audioUrl: item.audioUrl,
+        ...item,
         filename: item.filename || "",
         referrer: item.referrer || "",
-        cookies: item.cookies,
-        headers: item.headers,
-        fileSize: item.fileSize,
-        mimeType: item.mimeType,
-        method: item.method,
-        body: item.body,
-        saveDir: item.saveDir,
       }),
     ),
   );

@@ -48,6 +48,7 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<Vec<DownloadRequest>, String> {
             headers,
             file_size: v.get("fileSize").and_then(|f| f.as_i64()),
             mime_type: None,
+            hls_hint: false,
             method: None,
             body: None,
             audio_url: None,
@@ -101,6 +102,19 @@ mod tests {
         assert_eq!(dl.save_dir, "D:/dl");
         assert_eq!(dl.referrer, "https://p.com/");
         assert_eq!(dl.cookies, "s=1");
+    }
+
+    #[test]
+    fn parse_batch_keeps_hls_intent_per_item() {
+        let parsed = parse_batch(
+            br#"{"items":[
+                {"url":"https://radio.example/export","mimeType":"audio/x-mpegurl"},
+                {"url":"https://radio.example/play","mimeType":"audio/x-mpegurl","hlsHint":true}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(!parsed[0].hls_hint);
+        assert!(parsed[1].hls_hint);
     }
 
     #[test]

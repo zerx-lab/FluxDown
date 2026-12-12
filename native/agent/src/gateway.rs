@@ -1705,6 +1705,7 @@ impl GatewayService {
             headers: None,
             file_size: None,
             mime_type: None,
+            hls_hint: false,
             method: None,
             body: None,
             audio_url: None,

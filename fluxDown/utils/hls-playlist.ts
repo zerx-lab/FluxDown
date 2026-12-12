@@ -8,7 +8,7 @@
 
 export const HLS_MIME = "application/vnd.apple.mpegurl";
 
-// 与 agent 的 capture_hints 一致，避免仅凭类型名的尾缀误报。
+// MIME 只用于嗅探候选，浏览器接管文件时不能据此决定是否下载媒体。
 const HLS_TYPES = new Set([
   HLS_MIME, "application/x-mpegurl", "application/mpegurl", "application/octet-stream-m3u8",
   "audio/mpegurl", "audio/x-mpegurl", "video/mpegurl", "video/x-mpegurl",

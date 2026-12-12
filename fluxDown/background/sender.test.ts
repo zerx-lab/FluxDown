@@ -10,6 +10,7 @@ const notification = mock((_options: { message: string }) => {});
 const remoteUrl = "https://handoff.example.com";
 const remoteToken = "connection-for-routing-test";
 const nativeDownloadUrls: string[] = [];
+const nativeBatchItems: DownloadRequest[][] = [];
 let nativeDownloadReply: Record<string, unknown> | undefined;
 let heldNativeDownload: { url: string; reply?: () => void } | undefined;
 const availableDownloads = new Map<number, Browser.downloads.DownloadItem>();
@@ -50,6 +51,10 @@ mock.module("wxt/browser", () => ({
     storage: { local, sync },
     runtime: {
       getPlatformInfo: async () => ({ os: "linux" }),
+      sendMessage: async ({ type }: { type: string }) => {
+        if (type === "diagnostics-record") return { ok: true };
+        throw new Error(`Unexpected runtime message: ${type}`);
+      },
       connectNative: () => {
         let onMessage: (reply: object) => void;
         let connected = true;
@@ -57,7 +62,12 @@ mock.module("wxt/browser", () => ({
           onMessage: { addListener: (listener: typeof onMessage) => { onMessage = listener; } },
           onDisconnect: { addListener: () => {} },
           disconnect: () => { connected = false; },
-          postMessage: ({ action, url, msg_id }: { action: string; url?: string; msg_id: number }) => {
+          postMessage: ({ action, url, msg_id, items }: { action: string; url?: string; msg_id: number; items?: DownloadRequest[] }) => {
+            if (action === "batch_download" && items) {
+              nativeBatchItems.push(items);
+              queueMicrotask(() => onMessage({ success: true, msg_id }));
+              return;
+            }
             if (action === "download" && url) nativeDownloadUrls.push(url);
             // A timeout after the host received the download, and two failed ping attempts.
             const reply = action === "download" ? nativeDownloadReply : undefined;
@@ -1367,6 +1377,34 @@ test("a magnet still opens the configured FluxDown protocol during NMH cooldown"
   }
 });
 
+test("智能接管导出的 M3U 歌单时保留原文件和长度，不声明下载媒体", async () => {
+  const { DEFAULT_SETTINGS } = await import("@/utils/settings");
+  Object.assign(await getCachedSettings(), DEFAULT_SETTINGS);
+  const onFilename = await listenForFilenames();
+  url = "https://radio.example/export?id=123";
+  const mime = "audio/x-mpegurl";
+  const item = { ...downloadItem(18200), filename: "stations.m3u", mime, fileSize: 20487 };
+  capturedGet("radio");
+  requestRecordCache.recordResponse("radio", url, "GET", responseTime, mime, Date.now());
+  onFilename(item, () => {});
+  await Bun.sleep(0);
+
+  expect(cancel.mock.calls).toEqual([[item.id]]);
+  expect(dispatched).toHaveLength(1);
+  expect(dispatched[0]).toMatchObject({ url, filename: item.filename, mimeType: mime, fileSize: item.fileSize });
+  expect(dispatched[0].hlsHint).toBeUndefined();
+});
+
+test("路径上的 HLS 后缀保留免探测标记，查询参数中的文件名不改变意图", async () => {
+  const mimeType = "application/vnd.apple.mpegurl";
+  const stream = "https://cdn.example/list.M3U8?sign=a%2Fb";
+  const file = "https://radio.example/export?name=list.m3u8";
+  for (const url of [stream, file]) await sendToFluxDown({ url, mimeType, fileSize: 20487 });
+  expect(dispatched[0]).toMatchObject({ url: stream, hlsHint: true, fileSize: -1 });
+  expect(dispatched[1]).toMatchObject({ url: file, mimeType, fileSize: 20487 });
+  expect(dispatched[1].hlsHint).toBeUndefined();
+});
+
 test("无后缀 HLS 的自动档、指定画质和资源行均保留签名、类型和本机目标", async () => {
   const { downloadCandidate, downloadResources } = await import("./downloads");
   const { buildTabView } = await import("./tab-view");
@@ -1397,16 +1435,27 @@ test("无后缀 HLS 的自动档、指定画质和资源行均保留签名、类
     expect(navigate).not.toHaveBeenCalled();
     expect(dispatched.map((request) => request.url)).toEqual([master, hd, master]);
     for (const request of dispatched) {
-      expect(request).toMatchObject({ fileSize: -1, mimeType: "application/vnd.apple.mpegurl", cookies: "session=test" });
+      expect(request).toMatchObject({ hlsHint: true, fileSize: -1, mimeType: "application/vnd.apple.mpegurl", cookies: "session=test" });
     }
     expect(sendDownloadRequest.mock.calls.map(([, channel]) => channel)).toEqual(["local", "local", "local"]);
     await downloadCandidate(tab, id, variants[2].id, "remote");
     expect(sendDownloadRequest.mock.calls.at(-1)?.[1]).toBe("remote");
-    expect(dispatched.at(-1)?.url).toBe(sd);
+    expect(dispatched.at(-1)).toMatchObject({ url: sd, hlsHint: true });
   } finally {
     navigate.mockRestore();
     tabState.removeTab(tab);
   }
+});
+
+test("本机批量消息按条目保留 HLS 意图，不能用相同 MIME 替代", async () => {
+  nativeBatchItems.length = 0;
+  const mimeType = "audio/x-mpegurl";
+  const items = [
+    { url: "https://radio.example/export", mimeType, fileSize: 20487 },
+    { url: "https://radio.example/play", mimeType, fileSize: -1, hlsHint: true },
+  ];
+  expect((await nativeMessaging.nmhSendBatchDownloadRequest(items)).success).toBe(true);
+  expect(nativeBatchItems).toEqual([items]);
 });
 
 test("批量下载里只有 HLS 忽略清单大小，普通 MP4 仍带文件大小", async () => {
@@ -1414,6 +1463,7 @@ test("批量下载里只有 HLS 忽略清单大小，普通 MP4 仍带文件大�
   const tab = 18202;
   const page = "https://site.example/watch";
   const playlist = "https://cdn.example/encfile?sign=a%2Fb";
+  const attachment = "https://radio.example/export?id=456";
   const video = "https://cdn.example/clip.mp4";
   const batch = spyOn(dispatch, "sendBatchDownloadRequest").mockResolvedValue({ success: true, channel: "local" });
   const settings = await getCachedSettings();
@@ -1422,13 +1472,18 @@ test("批量下载里只有 HLS 忽略清单大小，普通 MP4 仍带文件大�
   try {
     tabState.ingestResources(tab, page, [
       { url: playlist, type: "stream", mimeType: "audio/mpegurl", size: 20487, detectedBy: "webRequest" },
+      { url: attachment, type: "stream", mimeType: "audio/mpegurl", size: 4096, detectedBy: "webRequest",
+        filename: "stations.m3u", isAttachment: true },
       { url: video, type: "video", mimeType: "video/mp4", size: 9_000_000, detectedBy: "webRequest" },
     ]);
     await downloadResources(tab, tabState.getResources(tab).map((r) => r.id), undefined);
     expect(batch).toHaveBeenCalledTimes(1);
     const [items, target] = batch.mock.calls[0];
     expect(target).toBe("local");
-    expect(items.find((item) => item.url === playlist)).toMatchObject({ mimeType: "application/vnd.apple.mpegurl", fileSize: -1 });
+    expect(items.find((item) => item.url === playlist)).toMatchObject({ hlsHint: true, mimeType: "application/vnd.apple.mpegurl", fileSize: -1 });
+    const file = items.find((item) => item.url === attachment);
+    expect(file).toMatchObject({ filename: "stations.m3u", fileSize: 4096 });
+    expect(file?.hlsHint).toBeUndefined();
     expect(items.find((item) => item.url === video)).toMatchObject({ mimeType: "video/mp4", fileSize: 9_000_000 });
   } finally {
     batch.mockRestore();
