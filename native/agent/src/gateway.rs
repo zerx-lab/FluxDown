@@ -4675,7 +4675,7 @@ mod tests {
                 assert_eq!(method_name, method::DAEMON_TASK_CREATE);
                 let unavailable = RpcErrorData::new(ApplicationErrorCode::Unavailable, true);
                 let data = match calls.fetch_add(1, Ordering::Relaxed) {
-                    0 | 2 => unavailable,
+                    0 | 2 => unavailable.with_reason(ErrorReason::RpcRequestNotSubmitted),
                     1 => return Ok(json!({ "taskId": "accepted", "created": true })),
                     3 => unavailable.with_reason(ErrorReason::RpcReplyLost),
                     _ => panic!("unexpected task creation"),
