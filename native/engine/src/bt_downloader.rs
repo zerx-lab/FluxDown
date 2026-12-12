@@ -15543,6 +15543,17 @@ mod tests {
             }
         }
 
+        fn uses_local_ntfs(&self) -> bool {
+            #[cfg(windows)]
+            {
+                crate::bt_durability::require_local_ntfs(&self.to).is_ok()
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        }
+
         fn run(
             &mut self,
             resume: bool,
@@ -15904,6 +15915,7 @@ mod tests {
     #[test]
     fn resumed_flat_move_revalidates_moved_unmoved_and_in_flight_siblings() {
         let mut fixture = FlatMoveFixture::new(&["moved", "in-flight", "unmoved"]);
+        let simulate_transient_ids = !fixture.uses_local_ntfs();
         let durable = std::cell::RefCell::new(Vec::new());
         assert!(matches!(
             fixture.run(false, &|journal| {
@@ -15930,16 +15942,19 @@ mod tests {
             b"unmoved"
         );
         fixture.journal = serde_json::from_slice(&durable.into_inner()).unwrap();
-        for stamp in fixture.journal.published_files.values_mut() {
-            change_flat_identity(&mut stamp.identity);
+        if simulate_transient_ids {
+            // Local NTFS preserves file IDs, including the retired source's.
+            for stamp in fixture.journal.published_files.values_mut() {
+                change_flat_identity(&mut stamp.identity);
+            }
+            let batch = fixture.journal.move_batch.as_mut().unwrap();
+            change_flat_directory_identities(&mut batch.directories);
+            let pending = fixture.journal.relocation.as_mut().unwrap();
+            change_flat_directory_identities(pending.directories.as_mut().unwrap());
+            change_flat_identity(&mut pending.source.identity);
+            let ready = pending.private.as_mut().unwrap().ready.as_mut().unwrap();
+            change_flat_identity(&mut ready.identity);
         }
-        let batch = fixture.journal.move_batch.as_mut().unwrap();
-        change_flat_directory_identities(&mut batch.directories);
-        let pending = fixture.journal.relocation.as_mut().unwrap();
-        change_flat_directory_identities(pending.directories.as_mut().unwrap());
-        change_flat_identity(&mut pending.source.identity);
-        let ready = pending.private.as_mut().unwrap().ready.as_mut().unwrap();
-        change_flat_identity(&mut ready.identity);
 
         let occupied = fixture.to.join("unmoved");
         std::fs::write(&occupied, b"foreign").unwrap();
@@ -15967,10 +15982,12 @@ mod tests {
 
         // The worker finished, but the outer journal can still be replayed
         // if the process stops before committing the new task location.
-        let batch = fixture.journal.move_batch.as_mut().unwrap();
-        change_flat_directory_identities(&mut batch.directories);
-        for stamp in fixture.journal.published_files.values_mut() {
-            change_flat_identity(&mut stamp.identity);
+        if simulate_transient_ids {
+            let batch = fixture.journal.move_batch.as_mut().unwrap();
+            change_flat_directory_identities(&mut batch.directories);
+            for stamp in fixture.journal.published_files.values_mut() {
+                change_flat_identity(&mut stamp.identity);
+            }
         }
         assert_eq!(fixture.run(true, &|_| Ok(())), Ok(0));
         for name in &fixture.names {
@@ -16325,7 +16342,7 @@ mod tests {
         let mut fixture = FlatMoveFixture::new(&["a.bin", "b.bin"]);
         let saved = std::cell::RefCell::new(Vec::new());
         let source_id = fixture.journal.published_files["a.bin"].identity;
-        // Leave only the pre-publication journal after the source is gone.
+        // Leave only the pre-settlement journal after the source name is gone.
         let result = fixture.run(false, &|journal| {
             if matches!(
                 journal
@@ -16343,7 +16360,9 @@ mod tests {
         assert!(matches!(result, Err(crate::bt_move::MoveError::Split(_))));
         assert!(!fixture.from.join("a.bin").exists());
         assert!(fixture.from.join("b.bin").exists());
-        fixture.journal = serde_json::from_slice(&saved.into_inner()).unwrap();
+        let saved = saved.into_inner();
+        fixture.journal = serde_json::from_slice(&saved).unwrap();
+        // Simulate a remount that changes the destination's directory and file IDs.
         let pending = fixture.journal.relocation.as_mut().unwrap();
         pending.directories.as_mut().unwrap().destination.identity.1 ^= 1;
         pending
@@ -16355,6 +16374,19 @@ mod tests {
             .unwrap()
             .identity
             .1 ^= 1;
+        if fixture.uses_local_ntfs() {
+            // NTFS retains file IDs. A different ID on the same volume is
+            // not proof of publication, even with matching contents.
+            assert!(matches!(
+                fixture.run(true, &|_| panic!(
+                    "unverified destination must not advance the journal"
+                )),
+                Err(crate::bt_move::MoveError::Split(_))
+            ));
+            assert_eq!(std::fs::read(fixture.to.join("a.bin")).unwrap(), b"a.bin");
+            assert!(fixture.from.join("b.bin").exists());
+            fixture.journal = serde_json::from_slice(&saved).unwrap();
+        }
         assert_eq!(fixture.run(true, &|_| Ok(())), Ok(1));
         let moved = fixture.to.join("a.bin");
         assert_eq!(std::fs::read(&moved).unwrap(), b"a.bin");
