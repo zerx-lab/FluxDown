@@ -28,7 +28,7 @@ export interface RemoteServerConfig {
   remoteUrl: string;
   /** 鉴权 token（server 端强制校验，恒非空） */
   remoteToken: string;
-  /** Explicit destinations must not forward credentials or request bodies on redirects. */
+  /** Do not follow redirects on credentialed admissions or verification requests. */
   rejectRedirects?: boolean;
 }
 
@@ -53,6 +53,12 @@ function buildHeaders(cfg: RemoteServerConfig): HeadersInit {
   };
 }
 
+function postFailure(message: string, deliveryUncertain: boolean): ApiResponse {
+  return deliveryUncertain
+    ? { success: false, message, deliveryUncertain: true }
+    : { success: false, message };
+}
+
 /**
  * 统一 POST JSON 请求，把 fetch 异常/HTTP 状态码整形为 ApiResponse。
  *
@@ -68,63 +74,54 @@ async function postJson(
   url: string,
   cfg: RemoteServerConfig,
   body: unknown,
-  timeoutMs: number,
+  kind: "admission" | "status" = "admission",
 ): Promise<ApiResponse> {
   if (!cfg.remoteUrl) {
     return { success: false, message: "remote_not_configured" };
   }
 
+  const isAdmission = kind === "admission";
   let resp: Response;
   try {
     resp = await fetch(url, {
       method: "POST",
       headers: buildHeaders(cfg),
       body: JSON.stringify(body),
-      redirect: cfg.rejectRedirects ? "error" : "follow",
-      signal: AbortSignal.timeout(timeoutMs),
+      redirect: "error",
+      signal: AbortSignal.timeout(isAdmission ? DOWNLOAD_TIMEOUT_MS : PING_TIMEOUT_MS),
     });
   } catch (err) {
-    return { success: false, message: `remote_unreachable: ${String(err)}` };
+    return postFailure(`remote_unreachable: ${String(err)}`, isAdmission);
   }
 
-  if (resp.status === 401 || resp.status === 403) {
-    return { success: false, message: "remote_auth_failed" };
-  }
-
-  // SSO 反代在会话过期时会 302 到登录页，fetch 跟随后得到 200 text/html；
-  // 服务端真实响应恒为 {success,message} JSON，因此只认显式 success===true。
+  // A response from a redirect target cannot prove the original refused the
+  // download, even when the new response is a 401/403.
   if (resp.redirected) {
-    return { success: false, message: "remote_bad_response: redirected" };
+    return postFailure("remote_bad_response: redirected", isAdmission);
   }
 
-  const data = await resp.json().catch(() => null) as Record<
-    string,
-    unknown
-  > | null;
+  const reply = await resp.json().catch(() => null) as Record<string, unknown> | null;
 
-  if (!resp.ok) {
-    return {
-      success: false,
-      message:
-        typeof data?.message === "string"
-          ? data.message
-          : `HTTP ${resp.status}`,
-    };
-  }
-
-  if (data?.success !== true) {
-    return {
-      success: false,
-      message:
-        typeof data?.message === "string"
-          ? data.message
-          : "remote_bad_response: not a FluxDown JSON reply",
-    };
+  if (!resp.ok || reply?.success !== true) {
+    const authRefusal = resp.status === 401 || resp.status === 403;
+    // Only an explicit FluxDown pre-admission rejection proves that no task
+    // was created. A proxy error or an old host's unmarked 5xx cannot.
+    const refused = reply?.success === false && (
+      (resp.status === 503 && reply.code === "queue_full") ||
+      (reply.code === "capture_rejected" && (authRefusal || resp.status === 400 || resp.status === 404))
+    );
+    const message = authRefusal
+      ? "remote_auth_failed"
+      : typeof reply?.message === "string"
+        ? reply.message
+        : resp.ok ? "remote_bad_response: not a FluxDown JSON reply" : `HTTP ${resp.status}`;
+    return postFailure(message, isAdmission && !refused);
   }
 
   return {
     success: true,
-    message: typeof data.message === "string" ? data.message : undefined,
+    message: typeof reply.message === "string" ? reply.message : undefined,
+    data: reply.data,
   };
 }
 
@@ -133,7 +130,7 @@ export async function remoteSendDownloadRequest(
   req: DownloadRequest,
   cfg: RemoteServerConfig,
 ): Promise<ApiResponse> {
-  return postJson(`${cfg.remoteUrl}/download`, cfg, req, DOWNLOAD_TIMEOUT_MS);
+  return postJson(`${cfg.remoteUrl}/download`, cfg, req);
 }
 
 /** 批量投递下载请求：POST {remoteUrl}/download/batch，body 为 {items:[...]} */
@@ -141,12 +138,15 @@ export async function remoteSendBatchDownloadRequest(
   items: BatchDownloadItem[],
   cfg: RemoteServerConfig,
 ): Promise<ApiResponse> {
-  return postJson(
-    `${cfg.remoteUrl}/download/batch`,
-    cfg,
-    { items },
-    DOWNLOAD_TIMEOUT_MS,
-  );
+  return postJson(`${cfg.remoteUrl}/download/batch`, cfg, { items });
+}
+
+/** Poll the HTTP server that admitted the capture, using its takeover credentials. */
+export async function remoteCaptureStatus(
+  transactionIds: string[],
+  cfg: RemoteServerConfig,
+): Promise<ApiResponse> {
+  return postJson(`${cfg.remoteUrl}/download/status`, cfg, { transactionIds }, "status");
 }
 
 type RemoteTask = Omit<import("./native-messaging").TaskBrief, "speed">;

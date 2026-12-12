@@ -220,8 +220,8 @@ export interface GroupProxy {
 /**
  * 组行的排序 / 分桶代理：把组投影成一个「任务视图」，复用任务的排序比较器与分桶规则。
  * 名称 = 组显示名，大小 / 进度 / 速度 / 状态取聚合值，创建时间取组的创建时间（缺失时取成员最早的），
- * 排队键与插入序取成员最小值，来源取组的来源链接。`key` 只用于比较器的最终平局，
- * 不能拿去查任务存储。
+ * 完成时间取当前成员中最新的有效完成时间，排队键与插入序取成员最小值，来源取组的来源链接。
+ * `key` 只用于比较器最终平局，不能拿去查任务存储。
  */
 export function groupSortView(
   group: GroupProxy,
@@ -229,6 +229,7 @@ export function groupSortView(
   members: Iterable<DownloadTaskView>,
 ): DownloadTaskView {
   let createdAtSecs = group.createdAtSecs
+  let completedAtSecs = 0
   let queueOrder = Number.POSITIVE_INFINITY
   let queueKey: number | null = null
   let queueId: string | null = null
@@ -236,6 +237,7 @@ export function groupSortView(
     if (group.createdAtSecs <= 0 && member.createdAtSecs > 0) {
       createdAtSecs = createdAtSecs <= 0 ? member.createdAtSecs : Math.min(createdAtSecs, member.createdAtSecs)
     }
+    completedAtSecs = Math.max(completedAtSecs, member.completedAtSecs)
     queueOrder = Math.min(queueOrder, member.queueOrder)
     if (member.queueKey !== null) queueKey = queueKey === null ? member.queueKey : Math.min(queueKey, member.queueKey)
     queueId ??= member.queueId
@@ -254,7 +256,7 @@ export function groupSortView(
     runtimeConnected: false,
     etaSeconds: aggregate.etaSeconds,
     createdAtSecs,
-    completedAtSecs: 0,
+    completedAtSecs,
     kind: fileKindOf(group.name),
     protocol: 'http',
     progress: aggregate.progress,

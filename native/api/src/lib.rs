@@ -35,7 +35,9 @@
 //!     async fn pause_all(&self) -> Result<(), ApiError> { Ok(()) }
 //!     async fn continue_all(&self) -> Result<(), ApiError> { Ok(()) }
 //!     async fn list_queues(&self) -> Result<Vec<QueueDto>, ApiError> { Ok(vec![]) }
-//!     async fn submit_external(&self, _req: DownloadRequest) -> Result<(), ApiError> { Ok(()) }
+//!     async fn submit_external(&self, _requests: Vec<DownloadRequest>) -> Result<serde_json::Value, ApiError> {
+//!         Err(ApiError::Unavailable)
+//!     }
 //! }
 //!
 //! # async fn run() {

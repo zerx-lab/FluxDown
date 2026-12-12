@@ -21,11 +21,15 @@ export async function chooseManualTarget(channel?: SendChannel): Promise<Dispatc
     choices.push({
       name: t("remote.manualDefault"),
       address: defaultUrl,
-      target: { remoteUrl: defaultUrl, remoteToken: settings.remoteToken, rejectRedirects: true },
+      target: { remoteUrl: settings.remoteUrl.trim(), remoteToken: settings.remoteToken, rejectRedirects: true },
     });
   }
-  for (const { name, remoteUrl, remoteToken } of servers) {
-    choices.push({ name, address: remoteUrl, target: { remoteUrl, remoteToken, rejectRedirects: true } });
+  for (const { id, name, remoteUrl, remoteToken } of servers) {
+    choices.push({
+      name,
+      address: remoteUrl,
+      target: { remoteUrl, remoteToken, rejectRedirects: true, manualServerId: id },
+    });
   }
   const url = browser.runtime.getURL("/manual-target.html") + "?request=" + crypto.randomUUID();
   let tabId: number | undefined;

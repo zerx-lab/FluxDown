@@ -94,6 +94,7 @@ pub(crate) enum ViewSortKey {
     #[default]
     Smart,
     Created,
+    CompletedAt,
     Name,
     Size,
     Progress,
@@ -103,9 +104,10 @@ pub(crate) enum ViewSortKey {
 }
 
 impl ViewSortKey {
-    pub(super) const CYCLE: [Self; 7] = [
+    pub(crate) const OPTIONS: [Self; 8] = [
         Self::Smart,
         Self::Created,
+        Self::CompletedAt,
         Self::Name,
         Self::Size,
         Self::Progress,
@@ -114,11 +116,13 @@ impl ViewSortKey {
     ];
 
     pub(crate) fn next(self) -> Self {
-        let ix = Self::CYCLE
-            .iter()
-            .position(|item| *item == self)
-            .unwrap_or(0);
-        Self::CYCLE[(ix + 1) % Self::CYCLE.len()]
+        // 完成时间只从视图菜单显式选择，不改变快捷键的既有循环。
+        Self::OPTIONS
+            .into_iter()
+            .skip_while(|&item| item != self)
+            .skip(1)
+            .find(|&item| item != Self::CompletedAt)
+            .unwrap_or(Self::Smart)
     }
 
     /// 首次选中该键时的方向：名称 A→Z，其余（含智能）从大到小。
@@ -137,7 +141,7 @@ impl ViewSortKey {
     /// 该键在 [`TaskStore`](super::TaskStore) 变更记录里的位掩码（与 `RowChange::Updated::sort`
     /// 的下标一致）。
     pub(crate) fn change_bit(self) -> u16 {
-        Self::CYCLE
+        Self::OPTIONS
             .iter()
             .position(|candidate| *candidate == self)
             .map_or(u16::MAX, |ix| 1 << ix)
@@ -152,6 +156,7 @@ impl ViewSortKey {
         match self {
             Self::Smart => compare_smart(left, right) == Ordering::Equal,
             Self::Created => true,
+            Self::CompletedAt => left.completed_at_secs == right.completed_at_secs,
             Self::Name => left.name_fold == right.name_fold,
             Self::Size => left.size_bytes == right.size_bytes,
             Self::Progress => left.progress == right.progress,
@@ -323,6 +328,14 @@ impl ViewPrefs {
         let ordering = match self.sort_key {
             ViewSortKey::Smart => return compare_smart(left, right),
             ViewSortKey::Created => left.created_at_secs.cmp(&right.created_at_secs),
+            ViewSortKey::CompletedAt => {
+                // 缺省值始终垫底，只有两个有效完成时间之间的顺序随方向改变。
+                let missing = (left.completed_at_secs == 0).cmp(&(right.completed_at_secs == 0));
+                if missing != Ordering::Equal {
+                    return missing;
+                }
+                left.completed_at_secs.cmp(&right.completed_at_secs)
+            }
             ViewSortKey::Name => natural_cmp(&left.name_fold, &right.name_fold),
             ViewSortKey::Size => left.size_bytes.cmp(&right.size_bytes),
             ViewSortKey::Progress => left
@@ -530,6 +543,39 @@ mod tests {
         assert_eq!(
             (prefs.sort_key, prefs.sort_dir),
             (ViewSortKey::Size, SortDir::Desc)
+        );
+    }
+
+    #[test]
+    fn completion_sort_is_explicit_and_keeps_missing_last_in_both_directions() {
+        let make = |id, created, queue_order, completed_at_secs| {
+            let mut row = task(id, 3, created, 1);
+            row.queue_order = queue_order;
+            row.completed_at_secs = completed_at_secs;
+            row
+        };
+        let rows = vec![
+            make("old", "12", 0, 10),
+            make("undated", "20", 0, 0),
+            make("tie-b", "1", 4, 30),
+            make("tie-a", "1", 4, 30),
+            make("early-insert", "1", 1, 30),
+        ];
+        let mut prefs = ViewPrefs::default();
+        assert_eq!(prefs.sort_key, ViewSortKey::Smart);
+        prefs.cycle_sort();
+        prefs.cycle_sort();
+        assert_eq!(prefs.sort_key, ViewSortKey::Name);
+        prefs.select_sort_key(ViewSortKey::CompletedAt);
+        assert_eq!(prefs.sort_dir, SortDir::Desc);
+        assert_eq!(
+            sorted_ids(&prefs, rows.clone()),
+            ["tie-a", "tie-b", "early-insert", "old", "undated"]
+        );
+        prefs.sort_dir = SortDir::Asc;
+        assert_eq!(
+            sorted_ids(&prefs, rows),
+            ["old", "tie-a", "tie-b", "early-insert", "undated"]
         );
     }
 
