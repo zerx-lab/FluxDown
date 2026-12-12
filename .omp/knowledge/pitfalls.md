@@ -130,6 +130,8 @@
 
 另见 AGENTS.md §4：quickjs-jit 与 gpui-shell 同版本、持有引擎的 actor 必须 drain `resolve_rx` / `plugin_retry_rx`、插件页面脚本只经 `userScripts`。
 
+- **无后缀 HLS 在 `prepare` 换签时要保留协议判定**。仅按新 URL 后缀判断会把签名更新误判为 HTTP，连同补丁内的请求头一起拒绝。只有去掉查询串后地址仍相同时才沿用 HLS 提示，换路径仍须独立判断协议；运行中的 `refresh` 继续禁止改写 HLS 地址 → `native/engine/src/intercept/patch.rs::validate_url_rewrite`、`native/engine/tests/engine/plugin_interceptors.rs::prepare_renews_hinted_hls_signature_for_this_run_only`。
+
 - **插件视图 `view.event` 的应答只确认入队**：图片释放等异步处理的测试要等对应会话的视图帧，再检查 HTTP 结果；直接请求会与 JS 回调抢跑，偶发拿到 200 → `native/daemon/src/plugin_host_rpc.rs::tests::image_resources_cross_js_and_authenticated_http_and_expire_on_close`。
 - **QuickJS 抛 `null` 要按异常值识别为 OOM**：内存紧贴上限时 QuickJS 连 `"out of memory"` 错误对象都分配不出，改抛 `null`，字符串匹配的 `reclassify_oom` 认不出，该次 OOM 不计入熔断；必须在仍持有异常值时判定（代价：插件主动 `throw null` 也计 OOM） → `native/engine/src/plugin/quickjs.rs::caught_error`、回归 `null_exception_sentinel_counts_as_memory_limit_exceeded`。
 - **拦截器链必须显式按 identity 升序排序，不能依赖插件加载顺序**：目录遍历和去重都不保证 identity 顺序，后续插件会看到前一个插件改写后的请求，乱序会改变下载行为 → `native/engine/src/plugin/interceptors.rs::PluginManager::task_interceptor`；回归 `plugin::manager::tests::task_interceptors_follow_identity_order_not_load_order`。
