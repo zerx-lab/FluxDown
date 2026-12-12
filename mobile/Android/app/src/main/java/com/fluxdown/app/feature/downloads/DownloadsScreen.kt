@@ -38,6 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -168,7 +169,7 @@ fun DownloadsScreen(expanded: Boolean) {
         }
         CompositionLocalProvider(LocalFluxBackdrop provides listBackdrop) {
             if (!expanded) {
-                FiltersOverlay(tracker, onHeight = { filtersHeight = it })
+                FiltersOverlay(tracker, topInsetPx, onHeight = { filtersHeight = it })
                 TopStripHost(tracker, topInset)
             } else {
                 Box(
@@ -547,17 +548,54 @@ private fun BoxScope.TopStripHost(tracker: ListTracker, topInset: androidx.compo
 
 // ── 粘性区：ScopeTabs + 分类胶囊 + 范围徽章 ─────────────────────────────────────
 
+internal data class FiltersOverlayGeometry(
+    val pin: Float,
+    val translationY: Float,
+    val stuckAlpha: Float,
+    val backdropTop: Float,
+    val backdropHeight: Float,
+)
+
+internal fun filtersOverlayGeometry(
+    topPx: Float,
+    insetPx: Float,
+    collapse: Float,
+    slotY: Float,
+    fadePx: Float,
+    contentHeight: Float,
+): FiltersOverlayGeometry {
+    val pin = topPx + insetPx * collapse
+    val translationY = max(slotY, pin)
+    val stuckAlpha = if (fadePx > 0f) {
+        ((pin - slotY) / fadePx).coerceIn(0f, 1f)
+    } else if (slotY < pin) {
+        1f
+    } else {
+        0f
+    }
+    return FiltersOverlayGeometry(
+        pin = pin,
+        translationY = translationY,
+        stuckAlpha = stuckAlpha,
+        backdropTop = -translationY,
+        backdropHeight = contentHeight + translationY,
+    )
+}
+
 /**
  * 粘性筛选区。作为列表外的覆盖层按「占位项屏幕 y 与吸顶线取大」定位（draw 阶段读取，滚动零重组）；
- * 吸顶线 = 状态栏 + 54dp × 读数条折叠进度，吸顶后出现 canvas 底。
+ * 吸顶线 = 状态栏 + 54dp × 读数条折叠进度，吸顶后出现自屏幕顶端延伸至筛选区底部的 canvas 底。
  */
 @Composable
-private fun BoxScope.FiltersOverlay(tracker: ListTracker, onHeight: (Int) -> Unit) {
+private fun BoxScope.FiltersOverlay(
+    tracker: ListTracker,
+    topPx: Float,
+    onHeight: (Int) -> Unit,
+) {
     val c = FluxTheme.colors
     val density = LocalDensity.current
     val inset54 = with(density) { 54.dp.toPx() }
     val fadePx = with(density) { 8.dp.toPx() }
-    val topPx = with(density) { WindowInsets.statusBars.getTop(this).toFloat() }
 
     Column(
         Modifier
@@ -565,19 +603,31 @@ private fun BoxScope.FiltersOverlay(tracker: ListTracker, onHeight: (Int) -> Uni
             .fillMaxWidth()
             .onSizeChanged { onHeight(it.height) }
             .graphicsLayer {
-                val pin = topPx + inset54 * tracker.collapse()
-                translationY = max(tracker.slotY(), pin)
+                translationY = filtersOverlayGeometry(
+                    topPx = topPx,
+                    insetPx = inset54,
+                    collapse = tracker.collapse(),
+                    slotY = tracker.slotY(),
+                    fadePx = fadePx,
+                    contentHeight = size.height,
+                ).translationY
             }
             .drawBehind {
-                val pin = topPx + inset54 * tracker.collapse()
-                val stuck = ((pin - tracker.slotY()) / fadePx).coerceIn(0f, 1f)
-                if (stuck > 0f) {
+                val geometry = filtersOverlayGeometry(
+                    topPx = topPx,
+                    insetPx = inset54,
+                    collapse = tracker.collapse(),
+                    slotY = tracker.slotY(),
+                    fadePx = fadePx,
+                    contentHeight = size.height,
+                )
+                if (geometry.stuckAlpha > 0f) {
                     val fill = c.canvas.copy(alpha = 0.88f)
                     drawRect(
                         fill,
-                        topLeft = Offset(0f, -topPx),
-                        size = androidx.compose.ui.geometry.Size(size.width, size.height + topPx),
-                        alpha = stuck,
+                        topLeft = Offset(0f, geometry.backdropTop),
+                        size = Size(size.width, geometry.backdropHeight),
+                        alpha = geometry.stuckAlpha,
                     )
                 }
             },
