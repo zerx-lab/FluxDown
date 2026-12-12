@@ -1503,7 +1503,7 @@ mod tests {
         };
         manager.finish_bt_move(job.await).await.unwrap();
         let task = db.load_task_by_id(task_id).await.unwrap().unwrap();
-        assert_eq!(task.save_dir, to_path);
+        assert_eq!(Path::new(&task.save_dir), to.as_path());
         assert_eq!(task.status, 2);
         assert!(to.is_dir());
         assert!(!from.exists());
