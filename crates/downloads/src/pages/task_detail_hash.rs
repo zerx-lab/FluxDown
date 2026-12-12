@@ -721,7 +721,7 @@ mod tests {
     #[test]
     fn completion_timestamp_reschedules_the_pending_automatic_hash() {
         let mut task = completed_task();
-        let (mut app, mut win, store, port) = open_hash_detail(&task);
+        let (app, mut win, store, port) = open_hash_detail(&task);
         app.advance_clock(AUTO_FILE_HASH_DELAY / 2);
         task.completed_at = "2".to_owned();
         store.replace_local(vec![DownloadTaskView::local(&task, None, false)]);
@@ -742,7 +742,7 @@ mod tests {
 
     #[test]
     fn clearing_the_expected_digest_reschedules_only_an_unstarted_automatic_hash() {
-        let (mut app, mut win, _, port) = open_hash_detail(&completed_task());
+        let (app, mut win, _, port) = open_hash_detail(&completed_task());
         let edit = |win: &mut TestAppWindow<TaskDetailView>, value: &'static str| {
             win.update(|view, window, cx| {
                 view.file_hash_expected

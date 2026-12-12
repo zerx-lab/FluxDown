@@ -4746,6 +4746,8 @@ impl Db {
         }
         let mut tx = self.pool.begin().await?;
         // Reusing elsewhere would remove a member from its manifest's directory layout.
+        // RSS enclosure placement follows the subscription or its archive route;
+        // a verified duplicate must not silently redirect it to another directory.
         // An actor-validated resume may verify its existing name before worker
         // progress changes the persisted paused status.
         let result = sqlx::query(
@@ -4754,6 +4756,7 @@ impl Db {
                     name_inferred = 0, file_missing = 0, is_directory = 0, error_message = ''
              WHERE id = $7 AND exists_decision = $8
                AND (status IN (0, 1, 5) OR (status = 2 AND save_dir = $1 AND file_name = $2))
+               AND (rss_source_id = '' OR save_dir = $1)
                AND (($8 = '' AND group_id = '' AND resolver_item = '' AND manifest_singleton = 0)
                     OR (save_dir = $1 AND file_name = $2))",
         )
