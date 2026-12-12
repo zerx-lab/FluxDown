@@ -36,6 +36,8 @@ const SIGNED_PATH: &str = "/signed/OneDrive.zip";
 const HTML_PATH: &str = "/share";
 const DIRECT_HTML_PATH: &str = "/page.html";
 const HTML_BODY: &[u8] = b"<!doctype html><p>Shared file</p>";
+const REPLACEMENT_HTML_PATH: &str = "/replacement-page.html";
+const REPLACEMENT_HTML_BODY: &[u8] = b"<!doctype html><p>New page</p>";
 const CHECKSUM: &str = "sha256=0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Read the request line, complete body, and headers.
@@ -120,8 +122,25 @@ async fn serve(mut stream: TcpStream, server: Arc<Server>) {
         )
         .into_bytes();
         if method != "HEAD" {
-            response.extend_from_slice(body);
+            let truncated = server.truncate_next_html.swap(false, Ordering::SeqCst);
+            response.extend_from_slice(if truncated {
+                &body[..body.len() / 2]
+            } else {
+                body
+            });
         }
+        response
+    } else if path == REPLACEMENT_HTML_PATH && method == "GET" {
+        assert!(!head.lines().any(|line| {
+            line.split_once(':')
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("range"))
+        }));
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            REPLACEMENT_HTML_BODY.len(),
+        )
+        .into_bytes();
+        response.extend_from_slice(REPLACEMENT_HTML_BODY);
         response
     } else if path == PLAIN_PATH && method == "GET" {
         zip_response(ZIP_BODY)
@@ -148,6 +167,7 @@ type ShareResponse = (&'static str, &'static str, &'static [u8]);
 struct Server {
     log: Mutex<Vec<String>>,
     truncate_next_zip: AtomicBool,
+    truncate_next_html: AtomicBool,
     share_response: Mutex<Option<ShareResponse>>,
 }
 
@@ -581,6 +601,54 @@ async fn save_html_keeps_original_and_existing_file_and_rejects_changed_response
             .contains("did not return a complete HTML page")
     );
     assert!(!h.work_dir.join(changed.file_name).exists());
+    h.cleanup().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn changed_url_restarts_an_interrupted_html_save() {
+    let mut h = Harness::new("save_html_changed_url").await;
+    h.engine.manager.set_max_auto_retries(0);
+    let mut spec = h.share_spec(None);
+    spec.hint_file_size = -1;
+    let original = h.engine.manager.create_task(spec).await.unwrap();
+    let failed = h.finish(&original).await;
+    assert_eq!(failed.status, 4);
+
+    h.server.truncate_next_html.store(true, Ordering::SeqCst);
+    let saved = h
+        .engine
+        .manager
+        .save_html_response(&original)
+        .await
+        .unwrap();
+    let interrupted = h.finish(&saved).await;
+    assert_eq!(interrupted.status, 4);
+    assert!(
+        interrupted.error_message.contains("incomplete download"),
+        "{}",
+        interrupted.error_message
+    );
+    let partial = h
+        .work_dir
+        .join(format!("{}.fdownloading", interrupted.file_name));
+    assert_eq!(
+        tokio::fs::read(&partial).await.unwrap(),
+        &HTML_BODY[..HTML_BODY.len() / 2]
+    );
+
+    h.clear_requests();
+    let replacement = format!("http://{}{REPLACEMENT_HTML_PATH}", h.addr);
+    h.engine
+        .manager
+        .change_task_url(&saved, &replacement, None)
+        .await
+        .unwrap();
+    h.engine.manager.resume_task(&saved).await;
+    let page = h.finish(&saved).await;
+    assert_eq!(page.status, 3, "{}", page.error_message);
+    assert_eq!(h.output(&page).await, REPLACEMENT_HTML_BODY);
+    assert_eq!(h.requests(), [format!("GET {REPLACEMENT_HTML_PATH}")]);
+    assert!(!partial.exists());
     h.cleanup().await;
 }
 

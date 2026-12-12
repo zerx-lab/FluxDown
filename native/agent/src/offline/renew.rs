@@ -1,18 +1,37 @@
-//! 取回任务的下载地址续签：FluxCloud 签发的地址约 15 分钟过期，交付域名也可能故障。本机任务因此
-//! 失败（daemon 状态 4）时，按失败原因换发新地址（必要时排除故障域名）→ `daemon.task.changeUrl`
-//! → `daemon.task.resume`，已下载的分段保留。
+//! FluxCloud 文件的签名地址会过期，交付域名也可能故障。本机任务因此失败时，按失败原因换发
+//! 地址（必要时排除故障域名），再用 `daemon.task.renewOffline` 从新地址重新下载。
 //!
-//! 只由任务失败事件驱动，没有周期任务（空闲静默）；每个本机任务在时间窗内的换发次数有上限，
-//! 避免源头真的不可用时无限循环。
+//! 由失败事件驱动；只重试明确未提交的写操作，以及重连后失败的只读查询。
+//! 每个本机任务在时间窗内的换发次数有上限，避免源头真的不可用时无限循环。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, RpcErrorData};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 /// 时间窗内单个本机任务最多换发的次数。
 const MAX_RENEWALS: usize = 6;
 /// 换发计数的时间窗。
 const RENEWAL_WINDOW: Duration = Duration::from_secs(30 * 60);
+
+pub(super) const FIRST_BUSY_RETRY_DELAY: Duration = Duration::from_millis(250);
+pub(super) const MAX_BUSY_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Renew again before the roughly 15-minute lifetime of the signed links elapses.
+pub(super) const MAX_PENDING_ISSUANCE_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Only these pre-commit conflicts guarantee that resending the same renewal is safe.
+pub(super) fn precommit_busy(error: &RpcErrorData) -> bool {
+    error.code == ApplicationErrorCode::Conflict
+        && error.retryable
+        && matches!(
+            error.reason,
+            Some(ErrorReason::OfflinePublicationBusy | ErrorReason::OfflineTaskBusy)
+        )
+}
 
 /// 本机任务失败的原因中可以靠换发地址解决的两类。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,18 +111,170 @@ impl Attempts {
     }
 }
 
-/// 合并同一本机任务的多条续签请求（保持首次出现的顺序）；交付侧故障优先，换发时要排除故障域名。
-pub(super) fn coalesce(jobs: Vec<(String, Failure)>) -> Vec<(String, Failure)> {
-    let mut out: Vec<(String, Failure)> = Vec::with_capacity(jobs.len());
-    for (local_id, failure) in jobs {
-        match out.iter_mut().find(|(id, _)| *id == local_id) {
-            Some((_, existing)) => {
-                if failure == Failure::Delivery {
-                    *existing = Failure::Delivery;
-                }
-            }
-            None => out.push((local_id, failure)),
+#[derive(Default)]
+enum Indication {
+    #[default]
+    AwaitingFailure,
+    Queued,
+    RetryOnReconnect,
+    Handled,
+}
+
+pub(super) struct Job {
+    pub(super) ended: CancellationToken,
+    revision: AtomicI64,
+    pub(super) commit_possible: AtomicBool,
+    pub(super) retry_on_reconnect: AtomicBool,
+}
+
+impl Job {
+    pub(super) fn new(revision: Option<i64>) -> Self {
+        Self {
+            ended: CancellationToken::new(),
+            revision: AtomicI64::new(revision.unwrap_or(-1)),
+            commit_possible: AtomicBool::new(false),
+            retry_on_reconnect: AtomicBool::new(false),
         }
     }
-    out
+
+    pub(super) fn revision(&self) -> Option<i64> {
+        let revision = self.revision.load(Ordering::Relaxed);
+        (revision >= 0).then_some(revision)
+    }
+
+    pub(super) fn match_revision(&self, revision: i64) -> bool {
+        let previous =
+            self.revision
+                .compare_exchange(-1, revision, Ordering::Relaxed, Ordering::Relaxed);
+        previous.is_ok() || previous == Err(revision)
+    }
+}
+
+#[derive(Default)]
+struct TaskRenewal {
+    running: Option<Arc<Job>>,
+    revision: Option<i64>,
+    indication: Indication,
+    reconnected: bool,
+}
+
+/// A restart starts a new attempt, even while the previous renewal RPC is
+/// in flight. Only one renewal for a task can run at a time.
+#[derive(Default)]
+pub(super) struct Queue {
+    tasks: HashMap<Arc<str>, TaskRenewal>,
+    ready: VecDeque<Arc<str>>,
+}
+
+impl Queue {
+    pub(super) fn failed(&mut self, id: Arc<str>, revision: Option<i64>) {
+        let task = self.tasks.entry(Arc::clone(&id)).or_default();
+        if let Some(revision) = revision {
+            let previous = task.revision.or_else(|| task.running.as_ref()?.revision());
+            if previous.is_some_and(|previous| previous > revision) {
+                return;
+            }
+            if previous.is_some_and(|previous| previous < revision) {
+                if let Some(job) = &task.running {
+                    job.ended.cancel();
+                }
+                task.indication = Indication::AwaitingFailure;
+            } else if let Some(job) = &task.running {
+                job.match_revision(revision);
+            }
+            task.revision = Some(revision);
+        }
+        if matches!(task.indication, Indication::AwaitingFailure) {
+            task.indication = Indication::Queued;
+            if task.running.is_none() {
+                self.ready.push_back(id);
+            }
+        }
+    }
+
+    pub(super) fn reconnected(&mut self, id: &str, revision: Option<i64>) {
+        // Only a versioned snapshot can establish a previously unseen failure.
+        // A same-revision or unversioned reconnect may retry a lost read, never
+        // a mutation whose reply was lost.
+        if revision.is_some() {
+            self.failed(Arc::from(id), revision);
+        }
+        let Some(task) = self.tasks.get_mut(id) else {
+            return;
+        };
+        if revision.is_some() && task.revision != revision {
+            return;
+        }
+        task.reconnected = true;
+        if let Indication::RetryOnReconnect = task.indication {
+            task.indication = Indication::Queued;
+            self.ready
+                .extend(self.tasks.get_key_value(id).map(|(key, _)| Arc::clone(key)));
+        }
+    }
+
+    pub(super) fn restarted(&mut self, id: &str) {
+        if let Some(task) = self.tasks.get_mut(id) {
+            if let Some(job) = &task.running {
+                job.ended.cancel();
+                task.revision = None;
+                task.indication = Indication::AwaitingFailure;
+            } else {
+                self.tasks.remove(id);
+            }
+        }
+    }
+
+    pub(super) fn lagged(&mut self) {
+        // A gap is not proof of a new attempt. Cancel pre-commit work and
+        // consult the job on completion to distinguish it from an ambiguous RPC.
+        for task in self.tasks.values() {
+            if let Some(job) = &task.running {
+                job.ended.cancel();
+            }
+        }
+    }
+
+    pub(super) fn completed(&mut self, id: Arc<str>) {
+        let Some(task) = self.tasks.get_mut(&id) else {
+            return;
+        };
+        let Some(job) = task.running.take() else {
+            return;
+        };
+        if matches!(task.indication, Indication::Handled) {
+            task.revision = task.revision.or_else(|| job.revision());
+            if !job.commit_possible.load(Ordering::Relaxed) {
+                let retry = job.retry_on_reconnect.load(Ordering::Relaxed);
+                if retry && !task.reconnected {
+                    task.indication = Indication::RetryOnReconnect;
+                } else if retry || job.ended.is_cancelled() {
+                    task.indication = Indication::Queued;
+                }
+            }
+        }
+        match task.indication {
+            Indication::Queued => self.ready.push_back(id),
+            Indication::AwaitingFailure => {
+                self.tasks.remove(&id);
+            }
+            Indication::Handled | Indication::RetryOnReconnect => {}
+        }
+    }
+
+    pub(super) fn next(&mut self) -> Option<(Arc<str>, Arc<Job>)> {
+        while let Some(id) = self.ready.pop_front() {
+            if let Some(task) = self.tasks.get_mut(&id)
+                && task.running.is_none()
+                && let Indication::Queued = task.indication
+            {
+                let job = Arc::new(Job::new(task.revision));
+                task.running = Some(Arc::clone(&job));
+                task.indication = Indication::Handled;
+                task.reconnected = false;
+                return Some((id, job));
+            }
+        }
+        None
+    }
 }

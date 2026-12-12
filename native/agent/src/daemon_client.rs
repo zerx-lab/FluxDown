@@ -483,7 +483,7 @@ impl DaemonClient {
             }
         }
         if !self.is_connected() {
-            return Err(unavailable_object());
+            return Err(not_dispatched_object());
         }
         let params = match params {
             Some(params) => Some(
@@ -500,11 +500,13 @@ impl DaemonClient {
                 ack,
             })
             .await
-            .map_err(|_| unavailable_object())?;
+            .map_err(|_| not_dispatched_object())?;
         if let Some(queued) = queued {
             *queued = true;
         }
-        let value = response.await.map_err(|_| unavailable_object())??;
+        // The worker may have stopped after sending the request but before
+        // acknowledging it. A closed response channel cannot prove otherwise.
+        let value = response.await.map_err(|_| reply_lost_object())??;
         serde_json::from_value(value)
             .map_err(|_| RpcErrorObject::application("invalid daemon result", internal_error()))
     }
@@ -918,7 +920,7 @@ async fn relaunch_or_poll(
 
 fn fail_queued_commands(commands: &mut mpsc::Receiver<ClientCommand>) {
     while let Ok(command) = commands.try_recv() {
-        if command.ack.send(Err(unavailable_object())).is_err() {
+        if command.ack.send(Err(not_dispatched_object())).is_err() {
             tracing::trace!("queued daemon caller dropped its response receiver");
         }
     }
@@ -1255,7 +1257,7 @@ async fn run_connected(
     };
     let outcome = drive_link(&mut socket, commands, events, &mut link).await;
     for (id, ack) in link.pending {
-        if ack.send(Err(unavailable_object())).is_err() {
+        if ack.send(Err(reply_lost_object())).is_err() {
             tracing::trace!(
                 id,
                 "pending daemon caller dropped its response receiver during disconnect"
@@ -1746,8 +1748,18 @@ fn unavailable_error() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
 }
 
-fn unavailable_object() -> RpcErrorObject {
-    RpcErrorObject::application("daemon unavailable", unavailable_error())
+fn not_dispatched_object() -> RpcErrorObject {
+    RpcErrorObject::application(
+        "daemon unavailable",
+        unavailable_error().with_reason(fluxdown_protocol::ErrorReason::RpcNotDispatched),
+    )
+}
+
+fn reply_lost_object() -> RpcErrorObject {
+    RpcErrorObject::application(
+        "daemon reply lost",
+        unavailable_error().with_reason(fluxdown_protocol::ErrorReason::RpcReplyLost),
+    )
 }
 
 fn internal_error() -> RpcErrorData {
@@ -1800,6 +1812,10 @@ mod tests {
         let error = result.expect_err("disconnected command must fail");
         assert_eq!(error.code, ApplicationErrorCode::Unavailable);
         assert!(error.retryable);
+        assert_eq!(
+            error.reason,
+            Some(fluxdown_protocol::ErrorReason::RpcNotDispatched)
+        );
     }
 
     fn pending_client() -> (

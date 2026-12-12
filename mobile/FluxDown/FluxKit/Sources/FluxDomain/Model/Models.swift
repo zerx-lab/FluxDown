@@ -71,6 +71,7 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
     /// 0 = 未知大小。
     public var totalBytes: Int64
     public var errorMessage: String
+    public var offlineFailureRevision: Int64?
     /// Unix 秒；0 = 无。
     public var createdAt: Int64
     public var completedAt: Int64
@@ -106,6 +107,7 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
         downloadedBytes: Int64 = 0,
         totalBytes: Int64 = 0,
         errorMessage: String = "",
+        offlineFailureRevision: Int64? = nil,
         createdAt: Int64 = 0,
         completedAt: Int64 = 0,
         queueId: String = "",
@@ -133,6 +135,7 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
         self.downloadedBytes = downloadedBytes
         self.totalBytes = totalBytes
         self.errorMessage = errorMessage
+        self.offlineFailureRevision = offlineFailureRevision
         self.createdAt = createdAt
         self.completedAt = completedAt
         self.queueId = queueId

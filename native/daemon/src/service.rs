@@ -579,6 +579,38 @@ impl DaemonService {
                 })
                 .await
             }
+            method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET => {
+                require_local_agent(is_local_agent)?;
+                let params = parse_params::<IdParams>(params)?;
+                let target = self
+                    .db
+                    .offline_renewal_target(&params.id)
+                    .await
+                    .map_err(|error| internal_error(error.to_string()))?
+                    .ok_or_else(not_found)?;
+                Ok(json!(fluxdown_protocol::daemon::OfflineRenewalTarget {
+                    audio_only: target.audio_only,
+                    failed_audio: Some(target.failed_audio),
+                    failure_revision: target.failure_revision,
+                    error_message: target.error_message,
+                    domain: target.domain.map(|domain| {
+                        fluxdown_protocol::daemon::OfflineDeliveryDomain { id: domain.id }
+                    }),
+                }))
+            }
+            method::DAEMON_TASK_RENEW_OFFLINE => {
+                require_local_agent(is_local_agent)?;
+                let params =
+                    parse_params::<Box<fluxdown_protocol::daemon::RenewOfflineTaskParams>>(params)?;
+                if let Some(primary) = &params.primary {
+                    self.demo_guard(&primary.url)?;
+                }
+                if let Some(audio) = &params.audio {
+                    self.demo_guard(&audio.url)?;
+                }
+                self.execute_unit(ActorOperation::RenewOfflineTask(params))
+                    .await
+            }
             method::DAEMON_TASK_SET_SEGMENTS => {
                 let params = parse_params::<fluxdown_protocol::SetTaskSegmentsParams>(params)?;
                 if params.segments > fluxdown_protocol::MAX_TASK_SEGMENTS {
@@ -3369,6 +3401,41 @@ fn actor_error(error: ActorCallError) -> RpcErrorObject {
                     .with_reason(fluxdown_protocol::ErrorReason::TaskFileClearPending),
             )
         }
+        ActorCallError::Operation(error @ ActorError::ChangeUrlCredentialOrigin) => {
+            RpcErrorObject::application(
+                error.to_string(),
+                RpcErrorData::new(ApplicationErrorCode::Conflict, false)
+                    .with_reason(fluxdown_protocol::ErrorReason::ChangeUrlCredentialOrigin),
+            )
+        }
+        ActorCallError::Operation(error @ ActorError::ChangeUrlCheckpoint) => {
+            RpcErrorObject::application(
+                error.to_string(),
+                RpcErrorData::new(ApplicationErrorCode::Conflict, false)
+                    .with_reason(fluxdown_protocol::ErrorReason::ChangeUrlCheckpoint),
+            )
+        }
+        ActorCallError::Operation(error @ ActorError::OfflinePublicationBusy) => {
+            RpcErrorObject::application(
+                error.to_string(),
+                RpcErrorData::new(ApplicationErrorCode::Conflict, true)
+                    .with_reason(fluxdown_protocol::ErrorReason::OfflinePublicationBusy),
+            )
+        }
+        ActorCallError::Operation(error @ ActorError::OfflineTaskBusy) => {
+            RpcErrorObject::application(
+                error.to_string(),
+                RpcErrorData::new(ApplicationErrorCode::Conflict, true)
+                    .with_reason(fluxdown_protocol::ErrorReason::OfflineTaskBusy),
+            )
+        }
+        ActorCallError::Operation(error @ ActorError::OfflineTargetChanged) => {
+            RpcErrorObject::application(
+                error.to_string(),
+                RpcErrorData::new(ApplicationErrorCode::Conflict, true)
+                    .with_reason(fluxdown_protocol::ErrorReason::OfflineTargetChanged),
+            )
+        }
         ActorCallError::Operation(ActorError::BrowserRequestRequired) => {
             RpcErrorObject::application(
                 fluxdown_engine::downloader::POST_ONLY_RESUME_MESSAGE,
@@ -3579,6 +3646,31 @@ mod tests {
         DaemonService, QueueScheduleParams, match_site_auth, validate_create_tasks,
         validate_queue_schedule, validate_queue_stop,
     };
+
+    #[test]
+    fn change_url_rejections_keep_distinct_rpc_causes() {
+        use super::{ActorCallError, ActorError, actor_error};
+
+        for (error, message, reason) in [
+            (
+                ActorError::ChangeUrlCredentialOrigin,
+                "credential-origin-mismatch",
+                "changeUrlCredentialOrigin",
+            ),
+            (
+                ActorError::ChangeUrlCheckpoint,
+                "checkpoint-unsupported",
+                "changeUrlCheckpoint",
+            ),
+        ] {
+            let response = actor_error(ActorCallError::Operation(error));
+            assert_eq!(response.message, message);
+            assert_eq!(
+                serde_json::to_value(response.data).expect("serialize conflict details"),
+                json!({"code": "conflict", "retryable": false, "reason": reason})
+            );
+        }
+    }
 
     #[test]
     fn rss_order_only_uses_explicit_synced_position() {
@@ -4117,6 +4209,27 @@ mod tests {
             #[cfg(feature = "plugins")]
             None,
         );
+        for method in [
+            fluxdown_protocol::method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET,
+            fluxdown_protocol::method::DAEMON_TASK_RENEW_OFFLINE,
+        ] {
+            let error = service
+                .call_inner(
+                    "unauthorized-offline-renewal",
+                    false,
+                    method,
+                    Some(json!({
+                        "taskId": "other-task",
+                        "primary": { "url": "https://example.test/f" }
+                    })),
+                )
+                .await
+                .expect_err("non-agent peers cannot renew offline delivery");
+            assert_eq!(
+                error.data.map(|data| data.code),
+                Some(ApplicationErrorCode::Unauthorized)
+            );
+        }
 
         tokio::fs::write(dir.join("retained.zip"), b"")
             .await

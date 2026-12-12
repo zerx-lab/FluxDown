@@ -1512,6 +1512,50 @@ impl GenerationEvidence {
     }
 }
 
+struct SegmentByteCounts {
+    // Bytes that can be retained across a failed response. Normal ranges
+    // checkpoint incrementally; replacement ranges only add to this on commit.
+    retained: AtomicI64,
+    replacement: Option<ReplacementByteCounts>,
+}
+
+struct ReplacementByteCounts {
+    displayed: AtomicI64,
+    received: AtomicI64,
+}
+
+impl SegmentByteCounts {
+    fn new(baseline: i64, verifies_replacement: bool) -> Self {
+        Self {
+            retained: AtomicI64::new(baseline),
+            replacement: verifies_replacement.then(|| ReplacementByteCounts {
+                displayed: AtomicI64::new(baseline),
+                received: AtomicI64::new(0),
+            }),
+        }
+    }
+
+    fn retained(&self) -> i64 {
+        self.retained.load(Ordering::Relaxed)
+    }
+
+    fn displayed(&self) -> i64 {
+        self.replacement
+            .as_ref()
+            .map_or_else(|| self.retained(), |p| p.displayed.load(Ordering::Relaxed))
+    }
+
+    fn received(&self) -> Option<i64> {
+        self.replacement
+            .as_ref()
+            .map(|p| p.received.load(Ordering::Relaxed))
+    }
+
+    fn throughput_count(&self) -> i64 {
+        self.received().unwrap_or_else(|| self.retained())
+    }
+}
+
 /// spawn_worker 所需共享句柄的集合，支持事件循环中途（ramp-up 扩容）动态增开
 /// worker——启动时与扩容时走完全相同的 spawn 路径，避免两处参数漂移。
 ///
@@ -1533,7 +1577,7 @@ struct WorkerSpawnCtx {
     conn_sensitive: Arc<AtomicBool>,
     reconnect_hostile: Arc<AtomicBool>,
     range_verdict: Arc<AtomicU8>,
-    total_downloaded: Arc<AtomicI64>,
+    byte_counts: Arc<SegmentByteCounts>,
     generation_evidence: Arc<GenerationEvidence>,
     request_path: Arc<RequestPath>,
     seg_states: Arc<StdMutex<Vec<SegmentProgressInfo>>>,
@@ -1572,7 +1616,7 @@ impl WorkerSpawnCtx {
             self.conn_sensitive.clone(),
             self.reconnect_hostile.clone(),
             self.range_verdict.clone(),
-            self.total_downloaded.clone(),
+            self.byte_counts.clone(),
             self.generation_evidence.clone(),
             self.request_path.clone(),
             self.seg_states.clone(),
@@ -1669,10 +1713,26 @@ pub async fn run_coordinated_download(
         initial_segment_count
     };
 
+    // A replacement must use an existing regular partial. Check the entry
+    // before the Unix layout probe can open it for writing.
+    let replacement_len = if spec.verifies_replacement() {
+        match tokio::fs::symlink_metadata(dest).await {
+            Ok(meta) if meta.is_file() => Some(meta.len() as i64),
+            Ok(_) => return Err(DownloadError::UnverifiedSource),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(DownloadError::UnverifiedSource);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        None
+    };
+
     // 落盘布局：非稀疏文件系统（FAT32 / exFAT SD 卡等）上整文件预分配与高偏移
     // 起写都要同步写零，起步延迟随文件大小线性增长（#974）。须先于建段：布局
     // 决定新建段数与续传完整性判据。
-    let file_layout = file_layout::detect(dest, total_bytes as u64).await?;
+    let file_layout =
+        file_layout::detect(dest, total_bytes as u64, replacement_len.is_some()).await?;
     if !file_layout.preallocates() {
         log_info!(
             "[coordinator] task {} 目标文件系统延伸需写零：不预分配，贴近 EOF 推进写入（窗口 {} 字节）",
@@ -1787,6 +1847,9 @@ pub async fn run_coordinated_download(
             .unwrap_or(total_bytes); // unreachable, defensive only
 
         if db_total != total_bytes {
+            if spec.verifies_replacement() {
+                return Err(DownloadError::UnverifiedSource);
+            }
             log_info!(
                 "[coordinator] task {} total_bytes probe={} vs db_segments={}",
                 task_id,
@@ -1872,6 +1935,9 @@ pub async fn run_coordinated_download(
     };
 
     if let Err(msg) = validate_coverage(&segments, effective_total_bytes) {
+        if spec.verifies_replacement() {
+            return Err(DownloadError::UnverifiedSource);
+        }
         log_info!(
             "[coordinator] task {} segment coverage invalid: {}. Resetting all segments.",
             task_id,
@@ -1916,16 +1982,24 @@ pub async fn run_coordinated_download(
     // （durable 水位只在 fsync 覆盖后推进），判据随之换成该高水位。
     {
         let db_downloaded: i64 = segments.values().map(|s| s.downloaded_bytes).sum();
-        let file_len = match tokio::fs::metadata(dest).await {
-            Ok(m) => m.len() as i64,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error.into()),
+        let file_len = match replacement_len {
+            Some(len) => len,
+            None => match tokio::fs::metadata(dest).await {
+                Ok(meta) => meta.len() as i64,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(error) => return Err(error.into()),
+            },
         };
         let required_len = if file_layout.preallocates() {
             effective_total_bytes
         } else {
             written_high_water(&segments)
         };
+        if spec.verifies_replacement()
+            && (file_len < required_len || file_len > effective_total_bytes)
+        {
+            return Err(DownloadError::UnverifiedSource);
+        }
         // 与 required_len 比较（而非更弱的 db_downloaded）：预分配后合规
         // 续传文件长度恒 >= effective_total_bytes，低于即为外部截断/删除。
         if db_downloaded > 0
@@ -1965,25 +2039,36 @@ pub async fn run_coordinated_download(
     // 平台策略（fallocate / SetFileInformationByHandle / set_len 回退）见
     // preallocate_file_len——就地扩容（TrueSizeLarger）复用同一助手延长文件。
     // GrowOnWrite 布局跳过：文件随写入增长（见 file_layout 模块文档）。
-    truncate_stale_tail(dest, effective_total_bytes as u64).await?;
-    if file_layout.preallocates() {
-        preallocate_file_len(dest, effective_total_bytes as u64, &temp_file_guard).await?;
+    if !spec.verifies_replacement() {
+        truncate_stale_tail(dest, effective_total_bytes as u64).await?;
+        if file_layout.preallocates() {
+            preallocate_file_len(dest, effective_total_bytes as u64, &temp_file_guard).await?;
+        }
     }
-    let split_window = file_layout.split_window();
+    // Each verified replacement response must finish the exact requested
+    // interval. Do not shrink a live interval under a worker.
+    let split_window = if spec.verifies_replacement() {
+        Some(0)
+    } else {
+        file_layout.split_window()
+    };
 
     // ----- 3. Shared state for progress reporting ---------------------------
-    let total_downloaded = Arc::new(AtomicI64::new(
-        segments.values().map(|s| s.downloaded_bytes).sum::<i64>(),
+    let byte_counts = Arc::new(SegmentByteCounts::new(
+        segments.values().map(|s| s.downloaded_bytes).sum(),
+        spec.verifies_replacement(),
     ));
     // Segment restoration/coverage repair can move the real starting counter
     // in either direction relative to tasks.downloaded_bytes. Establish it
     // before spawning workers, through the same ordered progress channel.
-    let baseline = total_downloaded.load(Ordering::Relaxed) + scope.base;
+    let baseline = byte_counts.retained() + scope.base;
     if progress_tx
         .send(ProgressUpdate {
             task_id: task_id.to_owned(),
             downloaded_bytes: baseline,
             download_baseline: Some(baseline),
+            transfer_bytes: byte_counts.received(),
+            staged_download: spec.verifies_replacement(),
             total_bytes: if scope.total_override > 0 {
                 scope.total_override
             } else {
@@ -2093,9 +2178,10 @@ pub async fn run_coordinated_download(
     // 其他 worker 并发启动会竞速消耗请求配额——竞速输掉 = 生命线永远 400 =
     // 任务死（实测随机复现）。其余 worker 由 ramp tick（RAMP_TICK_SECS=2s）
     // 自然补齐，正常服务器仅第二连接晚 2s，多段吞吐无感。
-    let has_open_ended_candidate = segments
-        .values()
-        .any(|s| s.state == SegState::Pending && s.start_byte + s.downloaded_bytes == 0);
+    let has_open_ended_candidate = !spec.verifies_replacement()
+        && segments
+            .values()
+            .any(|s| s.state == SegState::Pending && s.start_byte + s.downloaded_bytes == 0);
     let initial_workers = if has_open_ended_candidate {
         pending_count.min(allowed_workers).min(1)
     } else {
@@ -2126,7 +2212,7 @@ pub async fn run_coordinated_download(
             seg_end: s.end_byte,
             // 从字节 0 起始的段用开放式 Range（fresh 下载恒有且仅有一个；
             // resume 时仅当该段零进度）。其余段闭区间。
-            open_ended: s.start_byte + s.downloaded_bytes == 0,
+            open_ended: !spec.verifies_replacement() && s.start_byte + s.downloaded_bytes == 0,
             // hint 模式（Range 未验证）的首连接完全不带 Range 头——配额型
             // 端点对 bounded Range 一律 400 且作废 token（fnOS 实测）。
             no_range: size_is_estimate && s.start_byte + s.downloaded_bytes == 0,
@@ -2184,7 +2270,7 @@ pub async fn run_coordinated_download(
         worker_cancel: worker_cancel.clone(),
         conn_sensitive: conn_sensitive.clone(),
         reconnect_hostile: reconnect_hostile.clone(),
-        total_downloaded: total_downloaded.clone(),
+        byte_counts: byte_counts.clone(),
         generation_evidence: generation_evidence.clone(),
         request_path: request_path.clone(),
         range_verdict: range_verdict.clone(),
@@ -2234,6 +2320,18 @@ pub async fn run_coordinated_download(
 
     // If all segments are already completed (rare but possible), exit early.
     if all_done(&segments) {
+        if spec.verifies_replacement() {
+            let client = nodes.sys_client().ok_or(DownloadError::UnverifiedSource)?;
+            spec.verify_completed_checkpoint(
+                &client,
+                db,
+                task_id,
+                url,
+                effective_total_bytes,
+                cancel_token,
+            )
+            .await?;
+        }
         for tx in &mut worker_assign_txs {
             *tx = None;
         }
@@ -2293,7 +2391,7 @@ pub async fn run_coordinated_download(
     let mut expansions: u32 = 0;
 
     // 吞吐量跟踪：用于动态调整 MIN_SPLIT_BYTES
-    let mut last_throughput_bytes = total_downloaded.load(Ordering::Relaxed);
+    let mut last_throughput_bytes = byte_counts.throughput_count();
     let mut last_throughput_time = Instant::now();
     let mut current_min_split = MIN_SPLIT_BYTES;
     // 与 current_min_split 同节拍刷新的单连接速率估计，供拆分代价模型在逐段
@@ -2348,7 +2446,7 @@ pub async fn run_coordinated_download(
     // 成功完成时作为同域名起步提示落盘（见函数末尾第 9 步）。
     let mut proven_scale: usize = 0;
     // ramp 独立采样窗口（与上方 min_split 采样解耦，互不污染窗口边界）。
-    let mut ramp_last_bytes = total_downloaded.load(Ordering::Relaxed);
+    let mut ramp_last_bytes = byte_counts.throughput_count();
     let mut ramp_last_throttle_waits = speed_limiter.throttle_waits();
     let mut ramp_last_time = Instant::now();
     let mut ramp_interval = tokio::time::interval(Duration::from_secs(RAMP_TICK_SECS));
@@ -2467,7 +2565,7 @@ pub async fn run_coordinated_download(
                             let now = Instant::now();
                             let elapsed = now.duration_since(last_throughput_time);
                             if elapsed.as_millis() >= 500 {
-                                let current_bytes = total_downloaded.load(Ordering::Relaxed);
+                                let current_bytes = byte_counts.throughput_count();
                                 let delta = (current_bytes - last_throughput_bytes).max(0) as f64;
                                 let throughput = delta / elapsed.as_secs_f64();
                                 current_min_split = dynamic_min_split_bytes(throughput);
@@ -2559,6 +2657,11 @@ pub async fn run_coordinated_download(
                     }
 
                     Some(WorkerEvent::Failed { worker_id, seg_index, error }) => {
+                        if spec.verifies_replacement() {
+                            // The worker has rolled back its provisional bytes.
+                            // Do not use a previously sampled live offset to reassign it.
+                            sync_downloaded_from_shared(&mut segments, &seg_states);
+                        }
                         // 段失败即其响应流已断；若正是开放式首段则解除跟踪
                         //（重派 assignment 均为闭区间，不再具备开放式语义）。
                         if open_ended_streaming == Some(seg_index) {
@@ -2925,7 +3028,7 @@ pub async fn run_coordinated_download(
                             matches!(error, DownloadError::RangeNotSupported(_));
                         // 是否存在任何可保留进度；这里允许历史进度参与，只用于决定
                         // 重试/清盘，不用于学习跨任务域名连接上限。
-                        let any_data = total_downloaded.load(Ordering::Relaxed) > 0;
+                        let any_data = byte_counts.retained() > 0;
                         // Active 只代表当前 generation 请求仍在途；Completed 是历史
                         // 状态，绝不能作为“当前还有其它连接”的证据。
                         let other_in_flight = has_other_in_flight(&segments, seg_index);
@@ -3108,7 +3211,7 @@ pub async fn run_coordinated_download(
                             let any_alive = worker_assign_txs.iter().any(|tx| tx.is_some())
                                 || segments.values().any(|s| s.state == SegState::Active);
                             if !any_alive && !all_done(&segments) {
-                                let downloaded = total_downloaded.load(Ordering::Relaxed);
+                                let downloaded = byte_counts.retained();
                                 let range_family =
                                     matches!(error, DownloadError::RangeNotSupported(_));
                                 let discard_ok = downloaded < RANGE_FAMILY_DISCARD_MAX;
@@ -3382,7 +3485,6 @@ pub async fn run_coordinated_download(
             // 补充 worker（优先领 Pending 段，否则拆分最大 Active 段）。
             _ = ramp_interval.tick() => {
                 let now = Instant::now();
-                let bytes = total_downloaded.load(Ordering::Relaxed);
 
                 // 槽位对账：worker task 可能未经事件通道即消亡（panic 展开、
                 // Done 派工时 send 失败但槽位仍为 Some 的历史缝隙）。以
@@ -3504,12 +3606,14 @@ pub async fn run_coordinated_download(
 
                 // 1. 测量本窗口总吞吐（独立采样窗口，与 min_split 采样解耦）。
                 let elapsed = now.duration_since(ramp_last_time).as_secs_f64();
+                let bytes = byte_counts.displayed();
+                let sampled_bytes = byte_counts.throughput_count();
                 let throughput = if elapsed > 0.0 {
-                    (bytes - ramp_last_bytes).max(0) as f64 / elapsed
+                    (sampled_bytes - ramp_last_bytes).max(0) as f64 / elapsed
                 } else {
                     0.0
                 };
-                ramp_last_bytes = bytes;
+                ramp_last_bytes = sampled_bytes;
                 // 与吞吐同窗：本窗口内限速器令牌耗尽的等待次数增量。
                 let limiter_waits_now = speed_limiter.throttle_waits();
                 let limiter_waits_delta =
@@ -3995,11 +4099,11 @@ pub async fn run_coordinated_download(
 
             // --- UI progress snapshot ------------------------------------
             // 单点汇总：字段与原 worker 内 200ms 上报完全一致（status=1、
-            // downloaded_bytes = total_downloaded + scope.base、total_bytes 取
+            // downloaded_bytes 包含在途已写字节；total_bytes 取
             // total_override 或 planned_total、segment_details 经 map_snapshot）。
             _ = ui_interval.tick() => {
                 if progress_tx.is_closed() { continue; }
-                let current_total = total_downloaded.load(Ordering::Relaxed);
+                let current_total = byte_counts.displayed();
                 let report_total = if scope.total_override > 0 {
                     scope.total_override
                 } else {
@@ -4016,6 +4120,8 @@ pub async fn run_coordinated_download(
                     .send(ProgressUpdate {
                         task_id: task_id.to_string(),
                         downloaded_bytes: current_total + scope.base,
+                        transfer_bytes: byte_counts.received(),
+                        staged_download: spec.verifies_replacement(),
                         total_bytes: report_total,
                         status: 1,
                         error_message: String::new(),
@@ -4085,7 +4191,7 @@ pub async fn run_coordinated_download(
         record_shutdown_worker_event(event, &mut final_error);
     }
     // Preserve range geometry after the last body reader leaves.
-    let (_, mut runtime) = sampled_http_runtime(
+    let (snapshot, mut runtime) = sampled_http_runtime(
         task_id,
         if scope.total_override > 0 {
             scope.total_override
@@ -4104,7 +4210,12 @@ pub async fn run_coordinated_download(
         source_base,
         &mut source_peak,
     );
-    sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+    let replacement_failure_geometry = if final_error.is_some() && spec.verifies_replacement() {
+        Some((snapshot, runtime))
+    } else {
+        sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+        None
+    };
 
     // 多路径：主导链路最终定论 + 各路径实测估计写入跨任务先验（成功与
     // 取消/失败同样有效——估计来自已发生的真实传输）。
@@ -4134,6 +4245,30 @@ pub async fn run_coordinated_download(
     flush_source_bytes(db, task_id, spawn_gen, source_peak, &mut source_flushed).await;
 
     if let Some(err) = final_error {
+        // Report traffic from rejected attempts that arrived after the final UI tick.
+        if let (Some(transfer_bytes), Some((snapshot, runtime))) =
+            (byte_counts.received(), replacement_failure_geometry)
+            && progress_tx
+                .send(ProgressUpdate {
+                    task_id: task_id.to_owned(),
+                    downloaded_bytes: byte_counts.retained() + scope.base,
+                    transfer_bytes: Some(transfer_bytes),
+                    staged_download: true,
+                    total_bytes: if scope.total_override > 0 {
+                        scope.total_override
+                    } else {
+                        planned_total.load(Ordering::Relaxed)
+                    },
+                    status: 1,
+                    segment_details: Some(snapshot),
+                    runtime: Some(runtime),
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+        {
+            tracing::debug!("HTTP progress receiver closed");
+        }
         return Err(err);
     }
 
@@ -4226,6 +4361,8 @@ pub async fn run_coordinated_download(
         .send(ProgressUpdate {
             task_id: task_id.to_owned(),
             downloaded_bytes: seg_total + scope.base,
+            transfer_bytes: byte_counts.received(),
+            staged_download: spec.verifies_replacement(),
             total_bytes: report_total,
             status: 1,
             segment_details: Some(snapshot),
@@ -4703,6 +4840,9 @@ fn plan_split(
     min_split: i64,
     cost: SplitCost,
 ) -> Option<(i32, i64, i64, i64)> {
+    if cost.max_keep == Some(0) {
+        return None;
+    }
     let helper_bps = segments
         .values()
         .filter(|s| s.state == SegState::Active)
@@ -5195,7 +5335,7 @@ fn spawn_worker(
     conn_sensitive: Arc<AtomicBool>,
     reconnect_hostile: Arc<AtomicBool>,
     range_verdict: Arc<AtomicU8>,
-    total_downloaded: Arc<AtomicI64>,
+    byte_counts: Arc<SegmentByteCounts>,
     generation_evidence: Arc<GenerationEvidence>,
     request_path: Arc<RequestPath>,
     seg_states: Arc<StdMutex<Vec<SegmentProgressInfo>>>,
@@ -5264,7 +5404,7 @@ fn spawn_worker(
                 &reconnect_hostile,
                 &range_verdict,
                 &event_tx,
-                &total_downloaded,
+                &byte_counts,
                 &generation_evidence,
                 &request_path,
                 &planned_total,
@@ -5485,7 +5625,7 @@ async fn do_segment_with_retry(
     reconnect_hostile: &AtomicBool,
     range_verdict: &AtomicU8,
     event_tx: &mpsc::Sender<WorkerEvent>,
-    total_downloaded: &AtomicI64,
+    byte_counts: &SegmentByteCounts,
     generation_evidence: &GenerationEvidence,
     request_path: &RequestPath,
     planned_total: &AtomicI64,
@@ -5528,7 +5668,7 @@ async fn do_segment_with_retry(
             &mut open_ended_established_sent,
             range_verdict,
             event_tx,
-            total_downloaded,
+            byte_counts,
             generation_evidence,
             request_path,
             planned_total,
@@ -5575,6 +5715,8 @@ async fn do_segment_with_retry(
                 attempts = 0;
             }
             Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+            Err(e @ DownloadError::UnverifiedSource) => return Err(e),
+            Err(e @ DownloadError::UnexpectedHtml(_)) => return Err(e),
             // 文件版本变化：重试必然拿到同样的 200（validator 永不再匹配），且旧数据
             // 已作废。立即返回，让 coordinator 走 Path B → run_download_inner 清空临时
             // 文件 + 重下新版本；绝不当瞬时错误退避重试（那会空烧退避并误入串行降级
@@ -5594,9 +5736,7 @@ async fn do_segment_with_retry(
             //   • 没有任何可保留进度：立即返回，让 coordinator 快速回退单流；
             //   • 已有进度（含恢复前历史进度）：按瞬时 200 重试，避免一次响应
             //     波动清掉大文件断点。
-            Err(e @ DownloadError::RangeNotSupported(_))
-                if total_downloaded.load(Ordering::Relaxed) == 0 =>
-            {
+            Err(e @ DownloadError::RangeNotSupported(_)) if byte_counts.retained() == 0 => {
                 return Err(e);
             }
             // 插件在凭据刷新阶段以 `onFailure: "fail"` 中止任务：重试不会改变插件的决定，
@@ -5767,7 +5907,7 @@ async fn do_segment(
     // 并经 `event_tx` 通知 coordinator（吸收/放行 ramp）。
     range_verdict: &AtomicU8,
     event_tx: &mpsc::Sender<WorkerEvent>,
-    total_downloaded: &AtomicI64,
+    byte_counts: &SegmentByteCounts,
     generation_evidence: &GenerationEvidence,
     // 跨 worker 共享的重定向终点与请求建立延迟观测（见 request_path 模块）。
     request_path: &RequestPath,
@@ -5816,7 +5956,7 @@ async fn do_segment(
     // 收到 403 后再重试纯 Range 已无法恢复。版本一致性由 206 响应的
     // ETag/Last-Modified 后验校验保证。有 cap 的源拒绝无 Range / 开放式 Range，
     // 首连接也必须带有界 Range。
-    let plain_first = no_range && actual_start == 0 && !windowed;
+    let plain_first = no_range && actual_start == 0 && !windowed && !spec.verifies_replacement();
     // 多段下载始终用 GET——上游 resolve_file_info 已确保 spec.is_get_like()。
     let range = if open_ended && !windowed {
         format!("bytes={actual_start}-")
@@ -5852,13 +5992,16 @@ async fn do_segment(
         if plain_first && let Some(held) = spec.take_held_response() {
             break held;
         }
-        // 仅任务 URL 经凭据刷新改写；重定向终点 `direct` 保持不变。凭据锚点恒为（改写后的）
-        // 任务 URL：直连终点与经跳转链抵达终点携带完全相同的 Cookie / Authorization。
+        // A cached target is only a shortcut; credentials and track-specific delivery headers
+        // still belong to the (possibly refreshed) source URL.
         let routed = spec.route_url(url);
         let origin_target = routed.as_deref().unwrap_or(url);
-        let target = direct.as_deref().unwrap_or(origin_target);
-        let mut req = crate::downloader::build_request(client, target, reqwest::Method::GET, &used)
-            .anchor(origin_target);
+        let mut req = if let Some(target) = direct.as_deref() {
+            crate::downloader::build_request(client, target, reqwest::Method::GET, &used)
+                .cached_redirect_from(origin_target)
+        } else {
+            crate::downloader::build_request(client, origin_target, reqwest::Method::GET, &used)
+        };
         if !plain_first {
             req = req.header("Range", &range);
         }
@@ -5930,7 +6073,30 @@ async fn do_segment(
             }
         }
     };
+    let total = planned_total.load(Ordering::Relaxed);
+    let upper_bound = if open_ended && !windowed {
+        total - 1
+    } else {
+        request_end
+    };
+    spec.confirm_replacement_range(
+        &resp,
+        (!plain_first).then_some((actual_start, upper_bound)),
+        total,
+    )?;
     let resp = resp.error_for_status()?;
+    // A 200 HTML response cannot be written or reused for a binary task.
+    // For a Range request, retain the existing retry as a plain GET.
+    let html_check = spec.check_html_response(&resp, url, &reqwest::Method::GET);
+    let safe_for_reuse = html_check.is_ok();
+    let accepted_open_ended_200 = safe_for_reuse
+        && open_ended
+        && actual_start == 0
+        && resp.status() == reqwest::StatusCode::OK
+        && request_end >= seg_end;
+    if plain_first || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        html_check?;
+    }
     spec.confirm(&used);
     // 记录 SYS 租约实际连接的 HTTPS 对端（域名取跟随重定向后的最终 URL）。
     if sys_lease
@@ -6026,10 +6192,6 @@ async fn do_segment(
         // 忽略/不支持 Range 时对 `bytes=0-` 返回整文件），直接采用——写循环按
         // 共享预算截断，行为与 206 无异。不置 conn_sensitive、不记录单连接
         // 缓存（这条流本身就是最优路径；其余 worker 的非 206 照常走信号路径）。
-        let accepted_open_ended_200 = open_ended
-            && actual_start == 0
-            && resp.status() == reqwest::StatusCode::OK
-            && request_end >= seg_end;
         if !accepted_open_ended_200 {
             // 连接敏感信号：服务器对 Range 请求返回了非 206（且非版本变化）——典型于 alist
             // 代理云盘在连接压力下偶发全量响应。置位后 coordinator 衰减【主动拆分】以降低连接
@@ -6045,7 +6207,7 @@ async fn do_segment(
             }
             // 历史或本轮任一成功 Range 都证明该主机具备 Range 能力；偶发 200
             // 不能把整个域名标记成单连接。
-            if sys_lease && total_downloaded.load(Ordering::Relaxed) == 0 {
+            if sys_lease && byte_counts.retained() == 0 {
                 record_single_conn_domain_persist(url, db);
             }
             return Err(DownloadError::RangeNotSupported(RangeRejection::Http(
@@ -6339,6 +6501,11 @@ async fn do_segment(
         )));
     }
 
+    if scope.owns_task_total {
+        spec.record_data_response(db, task_id, &resp, true, false)
+            .await?;
+    }
+
     // 注：旧版本会在 segment 0 响应中提取 Content-Disposition 的"更好文件名"
     // 写入 DB 并通知客户端 UI，run_download_inner 末尾再据此 dedup + 重定向
     // dest_path。该机制已移除——新架构下文件名由 DownloadManager 在
@@ -6366,7 +6533,13 @@ async fn do_segment(
     // 并存，才有资格学习域名连接上限。
     let _active_response = generation_evidence.response_started(seg_idx);
 
-    let mut stream = resp.bytes_stream();
+    let mut stream = resp.bytes_stream().inspect(|chunk| {
+        if let (Some(counts), Ok(bytes)) = (&byte_counts.replacement, chunk) {
+            counts
+                .received
+                .fetch_add(bytes.len() as i64, Ordering::Relaxed);
+        }
+    });
 
     let file = OpenOptions::new().write(true).open(dest).await?;
     let seg_remaining = request_end - actual_start + 1;
@@ -6404,10 +6577,27 @@ async fn do_segment(
     // 聚合检查 seg_total < effective_total_bytes 捕获，迫使整任务重启而非廉价
     // 的单段重试）。
     let mut boundary_reached = false;
+    let mut verified_remaining = spec
+        .verifies_replacement()
+        .then(|| upper_bound - actual_start + 1);
 
-    loop {
+    let mut provisional =
+        byte_counts
+            .replacement
+            .as_ref()
+            .map(|counts| ProvisionalSegmentProgress {
+                counts,
+                seg_states,
+                seg_idx,
+                initial: seg_downloaded,
+                written: 0,
+            });
+    let body_result = 'body: loop {
         tokio::select! {
             _ = cancel.cancelled() => {
+                if provisional.is_some() {
+                    break 'body Err(DownloadError::Cancelled);
+                }
                 file.flush().await?;
                 // Resume trusts this offset: a failed sync must not advance its checkpoint.
                 file.get_ref().sync_data().await?;
@@ -6436,33 +6626,45 @@ async fn do_segment(
                 let chunk = match result {
                     Ok(c) => c,
                     Err(_) => {
-                        let checkpoint = async {
-                            file.flush().await?;
-                            file.get_ref().sync_data().await?;
-                            update_seg_state(seg_states, seg_idx, seg_downloaded);
-                            db
-                                .update_segment_progress_bounded(
-                                    task_id, seg_idx, seg_downloaded, seg_start, spawn_gen,
-                                )
-                                .await?;
-                            Ok::<(), DownloadError>(())
-                        }.await;
-                        if let Err(cleanup_error) = checkpoint {
-                            crate::logger::report_warning("http-coordinator", "persist segment after stall", &cleanup_error);
-                            update_seg_state(seg_states, seg_idx, durable_offset);
+                        if provisional.is_none() {
+                            let checkpoint = async {
+                                file.flush().await?;
+                                file.get_ref().sync_data().await?;
+                                update_seg_state(seg_states, seg_idx, seg_downloaded);
+                                db
+                                    .update_segment_progress_bounded(
+                                        task_id, seg_idx, seg_downloaded, seg_start, spawn_gen,
+                                    )
+                                    .await?;
+                                Ok::<(), DownloadError>(())
+                            }.await;
+                            if let Err(cleanup_error) = checkpoint {
+                                crate::logger::report_warning("http-coordinator", "persist segment after stall", &cleanup_error);
+                                update_seg_state(seg_states, seg_idx, durable_offset);
+                            }
                         }
                         let stall_secs = if reconnect_hostile.load(Ordering::Relaxed) {
                             CHUNK_STALL_TIMEOUT_HOSTILE.as_secs()
                         } else {
                             CHUNK_STALL_TIMEOUT.as_secs()
                         };
-                        return Err(DownloadError::Other(format!(
+                        break 'body Err(DownloadError::Other(format!(
                             "segment {seg_idx} stalled: no data received for {stall_secs}s"
                         )));
                     }
                 };
                 match chunk {
                     Some(Ok(bytes)) => {
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        if let Some(remaining) = &mut verified_remaining
+                            && let Err(error) = crate::downloader::check_verified_range_chunk(
+                                remaining, bytes.len(), &mut stream, cancel, CHUNK_STALL_TIMEOUT,
+                            ).await
+                        {
+                            break 'body Err(error);
+                        }
                         // --- Boundary check BEFORE writing ---
                         // Read the possibly-shrunk end_byte from shared state.
                         if let Ok(states) = seg_states.lock()
@@ -6477,8 +6679,11 @@ async fn do_segment(
 
                         if write_len == 0 {
                             // Reached the (possibly shrunk) boundary — stop.
+                            if verified_remaining.is_some_and(|remaining| remaining > 0) {
+                                continue;
+                            }
                             boundary_reached = true;
-                            break;
+                            break 'body Ok(());
                         }
 
                         let write_slice = &bytes[..write_len];
@@ -6491,10 +6696,13 @@ async fn do_segment(
                             let remaining = (write_len - offset) as u64;
                             let allowed = tokio::select! {
                                 _ = cancel.cancelled() => {
+                                    if provisional.is_some() {
+                                        break 'body Err(DownloadError::Cancelled);
+                                    }
                                     // 已写入的子块计入进度，与上方取消分支的落库一致。
                                     let written = offset as i64;
                                     seg_downloaded += written;
-                                    total_downloaded.fetch_add(written, Ordering::Relaxed);
+                                    byte_counts.retained.fetch_add(written, Ordering::Relaxed);
                                     file.flush().await?;
                                     file.get_ref().sync_data().await?;
                                     update_seg_state(seg_states, seg_idx, seg_downloaded);
@@ -6508,17 +6716,29 @@ async fn do_segment(
                                 allowed = speed_limiter.consume(remaining) => allowed,
                             };
                             let end = offset + allowed as usize;
-                            file.write_all(&write_slice[offset..end]).await?;
+                            if let Err(error) = file.write_all(&write_slice[offset..end]).await {
+                                break 'body Err(error.into());
+                            }
+                            if let Some(progress) = &mut provisional {
+                                progress.advance((end - offset) as i64);
+                            }
                             offset = end;
                         }
 
-                        let len = write_len as i64;
-                        seg_downloaded += len;
-                        total_downloaded.fetch_add(len, Ordering::Relaxed);
+                        seg_downloaded += write_len as i64;
+                        if provisional.is_none() {
+                            byte_counts.retained.fetch_add(write_len as i64, Ordering::Relaxed);
+                            update_seg_state(seg_states, seg_idx, seg_downloaded);
+                        }
 
-                        // Only `downloaded_bytes` is written — `end_byte` is
-                        // exclusively owned by the coordinator.
-                        update_seg_state(seg_states, seg_idx, seg_downloaded);
+                        if let Some(remaining) = verified_remaining {
+                            if remaining == 0 {
+                                break 'body Ok(());
+                            }
+                            // A split may shrink the write budget, but the original
+                            // response still needs verification through its end.
+                            continue;
+                        }
 
                         // 边界截断：仅 flush 页缓存，DB 满段写统一走循环后完成路径
                         // （覆盖式 fdatasync → update_segment_progress_bounded），
@@ -6526,9 +6746,8 @@ async fn do_segment(
                         if write_len < bytes.len() {
                             boundary_reached = true;
                             file.flush().await?;
-                            break;
+                            break 'body Ok(());
                         }
-
 
                         // --- DB persistence (periodic) ---
                         // 落库前必须保证偏移已 fdatasync 落盘：DB 记录的偏移是 resume
@@ -6583,6 +6802,9 @@ async fn do_segment(
                         }
                     }
                     Some(Err(e)) => {
+                        if provisional.is_some() {
+                            break 'body Err(DownloadError::Request(e));
+                        }
                         let checkpoint = async {
                             file.flush().await?;
                             file.get_ref().sync_data().await?;
@@ -6600,10 +6822,29 @@ async fn do_segment(
                         }
                         return Err(DownloadError::Request(e));
                     }
-                    None => break,
+                    None => break 'body if verified_remaining.is_some_and(|n| n != 0) {
+                        Err(DownloadError::UnverifiedSource)
+                    } else {
+                        Ok(())
+                    },
                 }
             }
         }
+    };
+
+    if let Err(error) = body_result {
+        // Discard bytes still buffered in userspace, but wait for any submitted
+        // write before retrying this range with a fresh file handle.
+        if provisional.is_some()
+            && let Err(cleanup_error) = file.get_mut().flush().await
+        {
+            crate::logger::report_warning(
+                "http-coordinator",
+                "drain writes for rejected range",
+                &cleanup_error,
+            );
+        }
+        return Err(error);
     }
 
     drop(_active_response);
@@ -6624,7 +6865,7 @@ async fn do_segment(
     //
     // 重新读取共享状态里可能已被 split 收窄的 end_byte：若 split 恰好把边界
     // 收窄到我们停下的位置，本段实际已完成，不应误报截断。
-    if !boundary_reached && !cancel.is_cancelled() {
+    if provisional.is_none() && !boundary_reached && !cancel.is_cancelled() {
         if let Ok(states) = seg_states.lock()
             && let Some(pos) = seg_state_pos(&states, seg_idx)
         {
@@ -6635,7 +6876,7 @@ async fn do_segment(
             // 已写到磁盘的部分进度已通过 update_seg_state / update_segment_progress
             // 在循环内持久化（见 DB_SAVE_INTERVAL_SECS 分支）。这里仅补一次落库，
             // 确保 do_segment_with_retry 以 seg_start + downloaded_bytes 续传本段，
-            // 而非从头重下，也不污染 total_downloaded 计数。
+            // 而非从头重下，也不污染已下载字节计数。
             update_seg_state(seg_states, seg_idx, seg_downloaded);
             db.update_segment_progress_bounded(
                 task_id,
@@ -6685,11 +6926,46 @@ async fn do_segment(
     update_seg_state(seg_states, seg_idx, seg_downloaded);
     db.update_segment_progress_bounded(task_id, seg_idx, seg_downloaded, seg_start, spawn_gen)
         .await?;
+    if let Some(progress) = &mut provisional {
+        byte_counts
+            .retained
+            .fetch_add(progress.written, Ordering::Relaxed);
+        progress.written = 0;
+    }
 
     Ok(seg_downloaded)
 }
 
-/// During shutdown only local persistence failures can replace a normal cancellation.
+/// A replacement range may write beyond its old checkpoint, but those bytes
+/// must not become resumable until the complete response is verified and synced.
+struct ProvisionalSegmentProgress<'a> {
+    counts: &'a ReplacementByteCounts,
+    seg_states: &'a Arc<StdMutex<Vec<SegmentProgressInfo>>>,
+    seg_idx: i32,
+    initial: i64,
+    written: i64,
+}
+
+impl ProvisionalSegmentProgress<'_> {
+    fn advance(&mut self, written: i64) {
+        self.written += written;
+        self.counts.displayed.fetch_add(written, Ordering::Relaxed);
+        update_seg_state(self.seg_states, self.seg_idx, self.initial + self.written);
+    }
+}
+
+impl Drop for ProvisionalSegmentProgress<'_> {
+    fn drop(&mut self) {
+        if self.written > 0 {
+            update_seg_state(self.seg_states, self.seg_idx, self.initial);
+            self.counts
+                .displayed
+                .fetch_sub(self.written, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Only local persistence failures can replace cancellation during shutdown.
 fn record_shutdown_worker_event(event: WorkerEvent, final_error: &mut Option<DownloadError>) {
     if let WorkerEvent::Failed { error, .. } = event {
         if matches!(error, DownloadError::Io(_) | DownloadError::Db(_)) {

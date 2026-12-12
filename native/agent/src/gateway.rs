@@ -2892,6 +2892,8 @@ fn internal_daemon_method(method_name: &str) -> bool {
             | method::DAEMON_BT_GUARD_EVIDENCE_DRAIN
             | method::DAEMON_PLUGIN_INSTALL_PRIVATE
             | method::DAEMON_PLUGIN_REVOKE_PRIVATE
+            | method::DAEMON_TASK_RENEW_OFFLINE
+            | method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET
     )
 }
 
@@ -5108,6 +5110,8 @@ mod tests {
             method::DAEMON_BT_GUARD_EVIDENCE_DRAIN,
             method::DAEMON_PLUGIN_INSTALL_PRIVATE,
             method::DAEMON_PLUGIN_REVOKE_PRIVATE,
+            method::DAEMON_TASK_RENEW_OFFLINE,
+            method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET,
         ];
         let forwarded = [
             method::DAEMON_BT_GUARD_STATE,

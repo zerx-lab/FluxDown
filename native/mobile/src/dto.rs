@@ -28,6 +28,7 @@ pub struct TaskDto {
     pub downloaded_bytes: i64,
     pub total_bytes: i64,
     pub error_message: String,
+    pub offline_failure_revision: Option<i64>,
     /// Unix 秒；0 = 无。
     pub created_at: i64,
     pub completed_at: i64,
@@ -69,6 +70,7 @@ impl From<&proto::TaskDto> for TaskDto {
             downloaded_bytes: task.downloaded_bytes,
             total_bytes: task.total_bytes,
             error_message: task.error_message.clone(),
+            offline_failure_revision: task.offline_failure_revision,
             created_at: unix_secs(&task.created_at),
             completed_at: unix_secs(&task.completed_at),
             queue_id: task.queue_id.clone(),
@@ -1027,12 +1029,14 @@ mod tests {
         let wire = task_json(json!({
             "completedAt": "1700000100",
             "originUrl": "https://origin/a",
+            "offlineFailureRevision": 3_000_000_000_i64,
             "sourceBytes": { "cdnBytes": 1, "proxyBytes": 2, "nicBytes": 3 }
         }))?;
         let dto = TaskDto::from(&wire);
         assert_eq!(dto.created_at, 1_700_000_000);
         assert_eq!(dto.completed_at, 1_700_000_100);
         assert_eq!(dto.origin_url, "https://origin/a");
+        assert_eq!(dto.offline_failure_revision, Some(3_000_000_000));
         assert_eq!(
             (dto.source_cdn, dto.source_proxy, dto.source_nic),
             (1, 2, 3)

@@ -48,6 +48,9 @@ tray-icon = { version = "0.24.2", default-features = false, features = ["gtk"], 
 uuid = { version = "1.23.4", features = ["v4", "serde"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
+[dev-dependencies]
+tokio = { version = "1.52.3", features = ["test-util"] }
+
 # 阻止系统休眠仅在桌面三平台存在（keepawake 不支持 Android / iOS）。
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
 keepawake = "0.6"

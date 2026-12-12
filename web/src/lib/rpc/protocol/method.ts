@@ -28,6 +28,9 @@ export const METHOD = {
   DAEMON_TASK_RESUME: 'daemon.task.resume',
   DAEMON_TASK_RENAME: 'daemon.task.rename',
   DAEMON_TASK_CHANGE_URL: 'daemon.task.changeUrl',
+  // Local agent only; the gateway never forwards these methods.
+  DAEMON_TASK_RENEW_OFFLINE: 'daemon.task.renewOffline',
+  DAEMON_TASK_OFFLINE_RENEWAL_TARGET: 'daemon.task.offlineRenewalTarget',
   /** 修改任务线程数（`{taskId, segments}`，≤0 = 自动），已下进度保留；完成或不存在的任务返回 not-found。 */
   DAEMON_TASK_SET_SEGMENTS: 'daemon.task.setSegments',
   /** 更新未完成 HTTP/FTP 任务的代理（`{taskId, proxyUrl}`）。 */

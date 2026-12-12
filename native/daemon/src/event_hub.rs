@@ -332,8 +332,8 @@ struct TaskSample {
     explicit_baseline: bool,
     /// The engine reports received body bytes for this transfer interval
     /// (`EngineEvent::TaskTransferred`): they are the traffic, and progress
-    /// deltas only move the high-water mark. Cleared when the task leaves the
-    /// active states or gets a new explicit baseline.
+    /// deltas only move the high-water mark. Cleared at an explicit handoff
+    /// or baseline, or when the task leaves the active states.
     transfer_measured: bool,
     /// When this task's bytes were last accounted (or it became active):
     /// the start of the interval the next delta is spread over.
@@ -750,6 +750,13 @@ impl fluxdown_engine::events::EventSink for DaemonEngineEventSink {
                     bytes,
                     Instant::now(),
                 );
+                return;
+            }
+            EngineEvent::TaskTransferMeasurementEnded { task_id } => {
+                let mut state = lock_or_recover(&self.0.state);
+                if let Some(sample) = state.accounting.tasks.get_mut(&task_id) {
+                    sample.transfer_measured = false;
+                }
                 return;
             }
             EngineEvent::TaskTransferBaseline {
@@ -1409,6 +1416,7 @@ mod tests {
             downloaded_bytes: 0,
             total_bytes: 0,
             error_message: String::new(),
+            offline_failure_revision: 0,
             created_at: "1".to_owned(),
             proxy_url: String::new(),
             queue_id: String::new(),
@@ -1894,6 +1902,38 @@ mod tests {
         );
         accounting.apply(&traffic_progress("hls", 1, 6 * MIB, 0), start);
         assert_eq!(accounting.window_bytes().0, 3 * MIB);
+    }
+
+    #[test]
+    fn verification_traffic_hands_off_to_audio_progress_without_resetting_resume_baseline() {
+        let hub = DaemonEventHub::new(
+            DaemonSnapshot {
+                tasks: vec![traffic_task("dash", 1, 12, 0)],
+                ..Default::default()
+            },
+            16,
+        );
+        let sink = DaemonEngineEventSink(hub.clone());
+        sink.emit(EngineEvent::TaskTransferred {
+            task_id: "dash".into(),
+            bytes: 9,
+        });
+        {
+            let mut state = super::lock_or_recover(&hub.state);
+            let now = state.accounting.origin;
+            state
+                .accounting
+                .apply(&traffic_progress("dash", 1, 9, 0), now);
+        }
+        sink.emit(EngineEvent::TaskTransferMeasurementEnded {
+            task_id: "dash".into(),
+        });
+        let mut state = super::lock_or_recover(&hub.state);
+        let now = state.accounting.origin;
+        state
+            .accounting
+            .apply(&traffic_progress("dash", 1, 16, 0), now);
+        assert_eq!(state.accounting.window_bytes().0, 13);
     }
 
     #[test]

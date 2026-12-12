@@ -715,6 +715,8 @@ fn engine_code_error(error: RpcErrorObject, codes: RenameCodes) -> ApiError {
                 "bt-unsupported",
                 "protocol-unsupported",
                 "protocol-mismatch",
+                "credential-origin-mismatch",
+                "checkpoint-unsupported",
             ],
         ),
     };
@@ -802,6 +804,8 @@ mod tests {
             "bt-unsupported",
             "protocol-unsupported",
             "protocol-mismatch",
+            "credential-origin-mismatch",
+            "checkpoint-unsupported",
         ] {
             assert!(
                 matches!(map(code), ApiError::Conflict(m) if m == code),

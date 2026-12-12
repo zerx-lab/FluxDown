@@ -3547,7 +3547,7 @@
             }
           },
           "409": {
-            "description": "业务拒绝（message 为错误码 `task-active` / `task-completed` / `bt-unsupported` / `protocol-unsupported` / `protocol-mismatch`）",
+            "description": "业务拒绝（message 为错误码 `task-active` / `task-completed` / `bt-unsupported` / `protocol-unsupported` / `protocol-mismatch` / `credential-origin-mismatch` / `checkpoint-unsupported`）",
             "content": {
               "application/json": {
                 "schema": {
@@ -7043,6 +7043,14 @@
           "ignoreTlsErrors": {
             "type": "boolean",
             "description": "是否显式忽略 HTTPS 证书错误。默认 false（严格验证）。"
+          },
+          "offlineFailureRevision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Distinguishes failures of successive attempts at the same delivery URL."
           },
           "originUrl": {
             "type": "string",

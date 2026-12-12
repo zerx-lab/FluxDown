@@ -13,17 +13,19 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use fluxdown_protocol::{
-    AgentSnapshot, ApplicationErrorCode, DaemonEvent, DownloadRequest, ErrorReason,
-    OfflineCreateParams, OfflineFetchParams, OfflineHttpRequestDto, OfflineListParams,
-    OfflineSourceDto, OfflineSourceKind, RpcErrorData, WsServerMsg, method,
+    AgentSnapshot, ApplicationErrorCode, DaemonEvent, DaemonSnapshot, DownloadRequest, ErrorReason,
+    METHOD_NOT_FOUND_CODE, OfflineCreateParams, OfflineFetchParams, OfflineHttpRequestDto,
+    OfflineListParams, OfflineSourceDto, OfflineSourceKind, RpcErrorData, RpcErrorObject, TaskDto,
+    WsServerMsg, method,
 };
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::{OfflineCaptures, OfflineDaemon, OfflineService};
+use super::{OfflineCaptures, OfflineDaemon, OfflineService, renew};
 use crate::capture::CaptureOutcome;
 use crate::cloud::{CloudApi, CloudClient};
+use crate::daemon_client::DaemonClient;
 use crate::event_hub::AgentEventHub;
 use crate::state::{AgentState, CloudCredentials, StateStore};
 
@@ -32,6 +34,7 @@ const TASK_ID: &str = "0b1d6f9e-2c1a-4a43-9e0e-6b2f4f0c9a11";
 #[derive(Clone, Copy, PartialEq)]
 enum Delivery {
     Normal,
+    Headerless,
     /// 被篡改的响应：试图让 daemon 带上 Cookie。
     HostileHeader,
     /// 被篡改的响应：非 http(s) 地址。
@@ -53,6 +56,7 @@ enum CreateReply {
 struct Mock {
     calls: AtomicUsize,
     url_queries: std::sync::Mutex<Vec<HashMap<String, String>>>,
+    next_issuance: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     delivery: std::sync::Mutex<Delivery>,
     /// 云端已删除 / 过期清理该任务：详情与签发都 404。
     gone: AtomicBool,
@@ -176,11 +180,20 @@ async fn file_url(
         queries.push(query);
         queries.len()
     };
+    let blocked = mock.next_issuance.lock().await.take();
+    if let Some((started, release)) = blocked {
+        started.send(()).unwrap();
+        release.await.unwrap();
+    }
     let delivery = *mock.delivery.lock().unwrap();
     let (url, headers) = match delivery {
         Delivery::Normal => (
             format!("https://dl.example.com/c/{file}?auth_key=sig{serial}"),
             json!({ "X-Fd-Key": "k1" }),
+        ),
+        Delivery::Headerless => (
+            format!("https://dl.example.com/c/{file}?auth_key=sig{serial}"),
+            json!({}),
         ),
         Delivery::HostileHeader => (
             "https://dl.example.com/c/x".to_owned(),
@@ -210,12 +223,29 @@ struct ScriptedDaemon {
     saved_auth: AtomicBool,
     /// `daemon.plugin.resolveSource` 的脚本化应答；缺省 = 没有插件命中。
     resolve: std::sync::Mutex<Option<Result<Value, RpcErrorData>>>,
+    next_renewal_error: Mutex<Option<oneshot::Receiver<RpcErrorData>>>,
+    next_renewal_not_dispatched: Mutex<Option<oneshot::Sender<()>>>,
+    next_target_error: Mutex<Option<oneshot::Receiver<RpcErrorData>>>,
+    busy_renewal_task: std::sync::Mutex<Option<String>>,
+    audio_only_renewal: AtomicBool,
+    failed_audio_renewal: AtomicBool,
+    failure_revision: AtomicUsize,
+    failure_messages: std::sync::Mutex<HashMap<String, String>>,
+    installed_sources: Mutex<HashMap<String, Value>>,
+    legacy: AtomicBool,
 }
 
 #[async_trait::async_trait]
 impl OfflineDaemon for ScriptedDaemon {
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcErrorData> {
         let members = params["items"].as_array().map_or(0, Vec::len);
+        let busy = method == method::DAEMON_TASK_RENEW_OFFLINE
+            && self
+                .busy_renewal_task
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|task_id| params["taskId"] == task_id);
         let mut calls = self.calls.lock().await;
         calls.push((method.to_owned(), params));
         let serial = calls.len();
@@ -248,11 +278,114 @@ impl OfflineDaemon for ScriptedDaemon {
                 .collect();
             return Ok(json!({ "groupId": format!("group-{serial}"), "taskIds": ids }));
         }
+        if method == method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET {
+            let task_id = calls.last().unwrap().1["taskId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let error_message = self
+                .failure_messages
+                .lock()
+                .unwrap()
+                .get(&task_id)
+                .cloned()
+                .unwrap_or_else(|| "HTTP 403".into());
+            drop(calls);
+            let reply = self.next_target_error.lock().await.take();
+            if let Some(reply) = reply {
+                return Err(reply.await.unwrap());
+            }
+            let audio_only = self.audio_only_renewal.load(Ordering::SeqCst);
+            let mut target = json!({
+                "audioOnly": audio_only,
+                "failureRevision": self.failure_revision.load(Ordering::SeqCst).max(1),
+                "errorMessage": error_message,
+            });
+            let failed_audio = self.failed_audio_renewal.load(Ordering::SeqCst);
+            if failed_audio {
+                target["failedAudio"] = json!(true);
+            }
+            if let Some(domain) =
+                self.installed_sources
+                    .lock()
+                    .await
+                    .get(&task_id)
+                    .and_then(|sources| {
+                        sources[if failed_audio || audio_only {
+                            "audio"
+                        } else {
+                            "primary"
+                        }]
+                        .get("domain")
+                    })
+            {
+                target["domain"] = domain.clone();
+            }
+            return Ok(target);
+        }
+        if method == method::DAEMON_TASK_RENEW_OFFLINE {
+            drop(calls);
+            if busy {
+                return Err(publication_busy());
+            }
+            let reply = self.next_renewal_error.lock().await.take();
+            if let Some(reply) = reply {
+                return Err(reply.await.unwrap());
+            }
+        }
         Ok(json!({ "ok": true }))
+    }
+
+    async fn call_optional(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Option<Value>, RpcErrorData> {
+        if method == method::DAEMON_TASK_RENEW_OFFLINE {
+            let rejected = self.next_renewal_not_dispatched.lock().await.take();
+            if let Some(rejected) = rejected {
+                let result = DaemonClient::disconnected()
+                    .call_optional(method, params)
+                    .await;
+                rejected.send(()).unwrap();
+                return result;
+            }
+        }
+        if matches!(
+            method,
+            method::DAEMON_TASK_RENEW_OFFLINE | method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET
+        ) && self.legacy.load(Ordering::SeqCst)
+        {
+            self.calls
+                .lock()
+                .await
+                .push((method.to_owned(), params.clone()));
+            return DaemonClient::answering(|_| {
+                Err(RpcErrorObject::application(
+                    "method is not supported by this daemon build",
+                    RpcErrorData::new(ApplicationErrorCode::Unsupported, false),
+                ))
+            })
+            .call_optional(method, params)
+            .await;
+        }
+        self.call(method, params).await.map(Some)
     }
 }
 
 impl ScriptedDaemon {
+    async fn script_renewal_error(&self) -> oneshot::Sender<RpcErrorData> {
+        let (reply, receive) = oneshot::channel();
+        assert!(
+            self.next_renewal_error
+                .lock()
+                .await
+                .replace(receive)
+                .is_none()
+        );
+        reply
+    }
+
     async fn calls_of(&self, name: &str) -> Vec<Value> {
         self.calls
             .lock()
@@ -337,6 +470,7 @@ impl Fixture {
         let mock = Arc::new(Mock {
             calls: AtomicUsize::new(0),
             url_queries: std::sync::Mutex::new(Vec::new()),
+            next_issuance: Mutex::new(None),
             delivery: std::sync::Mutex::new(Delivery::Normal),
             gone: AtomicBool::new(false),
             track_pair: AtomicBool::new(false),
@@ -415,10 +549,44 @@ impl Fixture {
     }
 
     fn fail(&self, local_id: &str, message: &str) {
+        self.daemon
+            .failure_messages
+            .lock()
+            .unwrap()
+            .insert(local_id.to_owned(), message.to_owned());
+        self.progress(local_id, 4, message);
+    }
+
+    fn restart(&self, local_id: &str) {
+        self.progress(local_id, 0, "");
+    }
+
+    fn reconnect_failed(&self, id: &str, message: &str, revision: i64) {
+        self.events.replace_daemon_snapshot(DaemonSnapshot {
+            tasks: vec![
+                serde_json::from_value(json!({
+                    "taskId": id,
+                    "url": "https://dl.example.com/c/1?auth_key=sig1",
+                    "fileName": "b.bin",
+                    "saveDir": self.save_dir,
+                    "status": 4,
+                    "errorMessage": message,
+                    "offlineFailureRevision": revision,
+                    "downloadedBytes": 0,
+                    "totalBytes": 100,
+                    "createdAt": ""
+                }))
+                .unwrap(),
+            ],
+            ..DaemonSnapshot::default()
+        });
+    }
+
+    fn progress(&self, local_id: &str, status: i32, message: &str) {
         self.events
             .apply_daemon_event(DaemonEvent::Engine(WsServerMsg::TaskProgress {
                 task_id: local_id.to_owned(),
-                status: 4,
+                status,
                 downloaded_bytes: 10,
                 total_bytes: 100,
                 speed: 0,
@@ -434,6 +602,39 @@ impl Fixture {
             }));
     }
 
+    async fn fetch_one(&self) -> String {
+        self.service
+            .fetch(OfflineFetchParams {
+                files: vec![1],
+                ..self.fetch_all()
+            })
+            .await
+            .unwrap()
+            .task_ids
+            .pop()
+            .unwrap()
+    }
+
+    fn install_legacy_task(&self, task_id: &str) {
+        let task: TaskDto = serde_json::from_value(json!({
+            "taskId": task_id,
+            "url": "https://dl.example.com/c/1?auth_key=sig1",
+            "fileName": "b.bin",
+            "saveDir": self.save_dir,
+            "status": 4,
+            "errorMessage": "HTTP 403",
+            "downloadedBytes": 0,
+            "totalBytes": 100,
+            "createdAt": ""
+        }))
+        .unwrap();
+        self.daemon.legacy.store(true, Ordering::SeqCst);
+        self.events.replace_daemon_snapshot(DaemonSnapshot {
+            tasks: vec![task],
+            ..DaemonSnapshot::default()
+        });
+    }
+
     async fn wait_for(&self, method: &str, count: usize) -> Vec<Value> {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -446,6 +647,20 @@ impl Fixture {
         })
         .await
         .unwrap()
+    }
+
+    async fn wait_for_domain(&self, local_id: &str, domain: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.state.lock().await.offline_bindings[local_id]
+                .domain_id
+                .as_deref()
+                != Some(domain)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }
 
@@ -651,21 +866,38 @@ async fn failed_fetches_renew_the_address_and_resume() {
         &local_id,
         "HTTP status client error (403 Forbidden) for url (https://dl.example.com/c/1)",
     );
-    let changes = fixture.wait_for(method::DAEMON_TASK_CHANGE_URL, 1).await;
+    let changes = fixture.wait_for(method::DAEMON_TASK_RENEW_OFFLINE, 1).await;
     assert_eq!(changes[0]["taskId"], json!(local_id));
     assert!(
-        changes[0]["url"]
+        changes[0]["primary"]["url"]
             .as_str()
             .unwrap()
             .ends_with("auth_key=sig2")
     );
-    fixture.wait_for(method::DAEMON_TASK_RESUME, 1).await;
+    assert_eq!(changes[0]["primary"]["headers"]["X-Fd-Key"], "k1");
     assert!(!fixture.mock.url_queries.lock().unwrap()[1].contains_key("exclude"));
+    fixture.wait_for_domain(&local_id, "d2").await;
 
-    // 交付故障：换发时排除上一次（d2）的交付域名。
+    // Reconnect sees the restarted task without an incremental running update.
+    // Its next delivery failure should exclude the previously used domain (d2).
+    fixture.events.replace_daemon_snapshot(DaemonSnapshot {
+        tasks: vec![
+            serde_json::from_value(json!({
+                "taskId": local_id,
+                "url": "https://dl.example.com/c/1?auth_key=sig2",
+                "fileName": "b.bin",
+                "saveDir": fixture.save_dir,
+                "status": 0,
+                "downloadedBytes": 0,
+                "totalBytes": 100,
+                "createdAt": ""
+            }))
+            .unwrap(),
+        ],
+        ..DaemonSnapshot::default()
+    });
     fixture.fail(&local_id, "error sending request [net:timeout]");
-    fixture.wait_for(method::DAEMON_TASK_CHANGE_URL, 2).await;
-    fixture.wait_for(method::DAEMON_TASK_RESUME, 2).await;
+    fixture.wait_for(method::DAEMON_TASK_RENEW_OFFLINE, 2).await;
     assert_eq!(
         fixture.mock.url_queries.lock().unwrap()[2]
             .get("exclude")
@@ -674,12 +906,13 @@ async fn failed_fetches_renew_the_address_and_resume() {
     );
 
     // 本地错误（磁盘满）不续签。
+    fixture.restart(&local_id);
     fixture.fail(&local_id, "No space left on device (os error 28)");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
         fixture
             .daemon
-            .calls_of(method::DAEMON_TASK_CHANGE_URL)
+            .calls_of(method::DAEMON_TASK_RENEW_OFFLINE)
             .await
             .len(),
         2
@@ -687,6 +920,7 @@ async fn failed_fetches_renew_the_address_and_resume() {
 
     // 云端任务已删除：不再续签并解绑。
     fixture.mock.gone.store(true, Ordering::SeqCst);
+    fixture.restart(&local_id);
     fixture.fail(&local_id, "HTTP 403");
     tokio::time::timeout(Duration::from_secs(5), async {
         while !fixture.state.lock().await.offline_bindings.is_empty() {
@@ -698,11 +932,792 @@ async fn failed_fetches_renew_the_address_and_resume() {
     assert_eq!(
         fixture
             .daemon
-            .calls_of(method::DAEMON_TASK_CHANGE_URL)
+            .calls_of(method::DAEMON_TASK_RENEW_OFFLINE)
             .await
             .len(),
         2
     );
+}
+
+#[tokio::test]
+async fn offline_pair_renewal_issues_only_the_outstanding_audio_address() {
+    let fixture = Fixture::start(true).await;
+    fixture.mock.track_pair.store(true, Ordering::SeqCst);
+    let id = fixture
+        .service
+        .fetch(fixture.fetch_all())
+        .await
+        .unwrap()
+        .task_ids
+        .remove(0);
+    let initial = fixture.state.lock().await.offline_bindings[&id].clone();
+    assert_eq!(fixture.mock.url_queries.lock().unwrap().len(), 2);
+    fixture
+        .daemon
+        .audio_only_renewal
+        .store(true, Ordering::SeqCst);
+    *fixture.mock.delivery.lock().unwrap() = Delivery::SplitKeys;
+
+    fixture
+        .service
+        .renew(&id, &fixture.cancel, &renew::Job::new(None))
+        .await;
+    let renewed = fixture.state.lock().await.offline_bindings[&id].clone();
+    fixture.daemon.failure_messages.lock().unwrap().insert(
+        id.clone(),
+        "HTTP status 503 Service Unavailable: retained direct-track checkpoint".into(),
+    );
+    assert_eq!(renewed.domain_id, initial.domain_id);
+    assert_ne!(renewed.audio_domain_id, initial.audio_domain_id);
+    fixture
+        .service
+        .renew(&id, &fixture.cancel, &renew::Job::new(None))
+        .await;
+
+    let changes = fixture
+        .daemon
+        .calls_of(method::DAEMON_TASK_RENEW_OFFLINE)
+        .await;
+    assert_eq!(changes.len(), 2);
+    assert!(changes.iter().all(|change| change.get("primary").is_none()));
+    assert_eq!(changes[0]["audio"]["headers"]["X-Fd-Key"], "k1");
+    let queries = fixture.mock.url_queries.lock().unwrap();
+    assert_eq!(
+        queries.len(),
+        4,
+        "the completed video must not get reissued"
+    );
+    assert!(queries[2..].iter().all(|query| query["file"] == "1"));
+    assert!(!queries[2].contains_key("exclude"));
+    assert_eq!(queries[3].get("exclude"), renewed.audio_domain_id.as_ref());
+}
+
+#[tokio::test]
+async fn offline_pair_renewal_reissues_for_the_current_target() {
+    for audio_only in [false, true] {
+        let fixture = Fixture::start(true).await;
+        fixture.mock.track_pair.store(true, Ordering::SeqCst);
+        let id = fixture
+            .service
+            .fetch(fixture.fetch_all())
+            .await
+            .unwrap()
+            .task_ids
+            .remove(0);
+        fixture
+            .daemon
+            .audio_only_renewal
+            .store(audio_only, Ordering::SeqCst);
+
+        let (started, uploading) = oneshot::channel();
+        let (release, blocked) = oneshot::channel();
+        *fixture.mock.next_issuance.lock().await = Some((started, blocked));
+        let job = renew::Job::new(None);
+        let renewal = fixture.service.renew(&id, &fixture.cancel, &job);
+        tokio::pin!(renewal);
+        tokio::select! {
+            () = async { uploading.await.unwrap() } => {}
+            _ = &mut renewal => panic!("renewal completed before issuance was released"),
+        }
+        fixture
+            .daemon
+            .audio_only_renewal
+            .store(!audio_only, Ordering::SeqCst);
+        release.send(()).unwrap();
+        assert!(renewal.await.is_some());
+
+        let changes = fixture
+            .daemon
+            .calls_of(method::DAEMON_TASK_RENEW_OFFLINE)
+            .await;
+        assert_eq!(
+            changes.len(),
+            1,
+            "the obsolete issuance must not reach the daemon"
+        );
+        assert_eq!(changes[0].get("primary").is_some(), audio_only);
+        let queries = fixture.mock.url_queries.lock().unwrap();
+        assert_eq!(
+            queries.len(),
+            5,
+            "two initial addresses and three renewed addresses"
+        );
+        let audio = changes[0]["audio"]["url"].as_str().unwrap();
+        assert!(audio.ends_with("sig5") || (audio_only && audio.ends_with("sig4")));
+    }
+}
+
+#[tokio::test]
+async fn offline_renewal_requires_ownership_checks_even_for_checkpoint_free_legacy_tasks() {
+    for (pair, delivery, partial) in [
+        (true, Delivery::Headerless, false),
+        (false, Delivery::Normal, false),
+        (false, Delivery::Headerless, false),
+        (false, Delivery::Headerless, true),
+    ] {
+        let fixture = Fixture::start(true).await;
+        *fixture.mock.delivery.lock().unwrap() = delivery;
+        fixture.mock.track_pair.store(pair, Ordering::SeqCst);
+        let id = if pair {
+            fixture
+                .service
+                .fetch(fixture.fetch_all())
+                .await
+                .unwrap()
+                .task_ids
+                .remove(0)
+        } else {
+            fixture.fetch_one().await
+        };
+        fixture.install_legacy_task(&id);
+        let partial_path = fixture.save_dir.join("b.bin.fdownloading");
+        if partial {
+            std::fs::create_dir_all(&fixture.save_dir).unwrap();
+            std::fs::write(&partial_path, b"uncommitted bytes").unwrap();
+        }
+
+        assert_eq!(
+            fixture
+                .service
+                .renew(&id, &fixture.cancel, &renew::Job::new(None))
+                .await,
+            None
+        );
+        assert_eq!(
+            fixture
+                .events
+                .inspect(|snapshot| { snapshot.daemon.task(&id).unwrap().error_message.clone() }),
+            super::RENEWAL_REQUIRES_UPGRADE
+        );
+        assert!(
+            fixture
+                .daemon
+                .calls_of(method::DAEMON_TASK_CHANGE_URL)
+                .await
+                .is_empty()
+        );
+        assert!(
+            fixture
+                .daemon
+                .calls_of(method::DAEMON_TASK_RESUME)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            fixture.mock.url_queries.lock().unwrap().len(),
+            if pair { 2 } else { 1 },
+            "no new signed URL without proof of ownership"
+        );
+        if partial {
+            assert_eq!(std::fs::read(partial_path).unwrap(), b"uncommitted bytes");
+        }
+    }
+}
+
+#[tokio::test]
+async fn offline_renewal_only_treats_method_not_found_as_missing_support() {
+    let modern_method = method::DAEMON_TASK_RENEW_OFFLINE;
+    let legacy = DaemonClient::answering(|_| {
+        Err(RpcErrorObject {
+            code: METHOD_NOT_FOUND_CODE,
+            message: "method not found".into(),
+            data: None,
+        })
+    });
+    assert!(
+        legacy
+            .call_optional(modern_method, json!({}))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let unsupported = DaemonClient::answering(|_| {
+        Err(RpcErrorObject::application(
+            "operation unavailable",
+            RpcErrorData::new(ApplicationErrorCode::Unsupported, false),
+        ))
+    });
+    assert_eq!(
+        unsupported
+            .call_optional(modern_method, json!({}))
+            .await
+            .unwrap_err()
+            .code,
+        ApplicationErrorCode::Unsupported
+    );
+}
+
+fn publication_busy() -> RpcErrorData {
+    RpcErrorData::new(ApplicationErrorCode::Conflict, true)
+        .with_reason(ErrorReason::OfflinePublicationBusy)
+}
+
+#[tokio::test]
+async fn offline_renewal_retries_precommit_contention_without_a_new_failure_event() {
+    for reason in [
+        ErrorReason::OfflinePublicationBusy,
+        ErrorReason::OfflineTaskBusy,
+    ] {
+        let fixture = Fixture::start(true).await;
+        let local_id = fixture.fetch_one().await;
+        let reply = fixture.daemon.script_renewal_error().await;
+        let renew_method = method::DAEMON_TASK_RENEW_OFFLINE;
+        fixture.fail(&local_id, "HTTP 403");
+        fixture.wait_for(renew_method, 1).await;
+        reply
+            .send(RpcErrorData::new(ApplicationErrorCode::Conflict, true).with_reason(reason))
+            .unwrap();
+
+        let calls = fixture.wait_for(renew_method, 2).await;
+        assert_eq!(calls[0], calls[1], "retry must reuse the signed issuance");
+        assert_eq!(fixture.mock.url_queries.lock().unwrap().len(), 2);
+        fixture.wait_for_domain(&local_id, "d2").await;
+    }
+}
+
+#[tokio::test]
+async fn offline_renewal_publication_backoff_does_not_delay_another_task() {
+    let fixture = Fixture::start(true).await;
+    let [busy, other]: [String; 2] = fixture
+        .service
+        .fetch(fixture.fetch_all())
+        .await
+        .unwrap()
+        .task_ids
+        .try_into()
+        .unwrap();
+    let renew_method = method::DAEMON_TASK_RENEW_OFFLINE;
+    *fixture.daemon.busy_renewal_task.lock().unwrap() = Some(busy.clone());
+    fixture.fail(&busy, "HTTP 403");
+    let first = fixture.wait_for(renew_method, 1).await.remove(0);
+
+    fixture.fail(&busy, "HTTP 403"); // Duplicate indication of the original failure.
+    fixture.fail(&other, "HTTP 403");
+    fixture.wait_for_domain(&other, "d4").await;
+
+    // The first task cannot succeed until the second renewal has committed.
+    *fixture.daemon.busy_renewal_task.lock().unwrap() = None;
+    fixture.wait_for_domain(&busy, "d3").await;
+    for change in fixture.daemon.calls_of(renew_method).await {
+        if change["taskId"] == busy.as_str() {
+            assert_eq!(
+                change, first,
+                "busy retries must reuse the original issuance"
+            );
+        }
+    }
+    assert_eq!(fixture.mock.url_queries.lock().unwrap().len(), 4);
+}
+
+async fn advance_renewal_clock(duration: Duration) {
+    // Only jump while there are no cloud requests in flight, to keep HTTP timeouts on real time.
+    tokio::time::pause();
+    tokio::time::advance(duration).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn offline_renewal_refresh_is_charged_to_the_rolling_budget() {
+    let fixture = Fixture::start(true).await;
+    let local_id = fixture.fetch_one().await;
+    let renew_method = method::DAEMON_TASK_RENEW_OFFLINE;
+    let renew = || async {
+        fixture
+            .service
+            .renew(&local_id, &fixture.cancel, &renew::Job::new(None))
+            .await
+    };
+    for _ in 0..4 {
+        renew().await;
+    }
+    advance_renewal_clock(Duration::from_secs(5 * 60)).await;
+
+    let fifth = fixture.daemon.script_renewal_error().await;
+    let worker = tokio::spawn({
+        let service = fixture.service.clone();
+        let local_id = local_id.clone();
+        let cancel = fixture.cancel.clone();
+        async move {
+            service
+                .renew(&local_id, &cancel, &renew::Job::new(None))
+                .await
+        }
+    });
+    fixture.wait_for(renew_method, 5).await;
+    let sixth = fixture.daemon.script_renewal_error().await;
+    advance_renewal_clock(Duration::from_secs(11 * 60)).await;
+    fifth.send(publication_busy()).unwrap();
+
+    let calls = fixture.wait_for(renew_method, 6).await;
+    assert_ne!(calls[4]["primary"]["url"], calls[5]["primary"]["url"]);
+    let retry = fixture.daemon.script_renewal_error().await;
+    sixth.send(publication_busy()).unwrap();
+    let calls = fixture.wait_for(renew_method, 7).await;
+    assert_eq!(calls[5], calls[6], "same-URL retry is free even at the cap");
+
+    advance_renewal_clock(Duration::from_secs(11 * 60)).await;
+    retry.send(publication_busy()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    // One URL for the initial fetch, six renewals, and no issuance or replay on rejection.
+    assert_eq!(fixture.mock.url_queries.lock().unwrap().len(), 7);
+    assert_eq!(fixture.daemon.calls_of(renew_method).await.len(), 7);
+
+    // Only the older renewals have aged out; a new failure can now issue a fresh URL.
+    advance_renewal_clock(Duration::from_secs(4 * 60)).await;
+    renew().await;
+    assert_eq!(fixture.mock.url_queries.lock().unwrap().len(), 8);
+    let calls = fixture.daemon.calls_of(renew_method).await;
+    assert_eq!(calls.len(), 8);
+    assert_ne!(calls[6]["primary"]["url"], calls[7]["primary"]["url"]);
+}
+
+#[tokio::test]
+async fn offline_renewal_does_not_resend_after_a_lost_reply() {
+    let fixture = Fixture::start(true).await;
+    let local_id = fixture.fetch_one().await;
+    fixture
+        .daemon
+        .script_renewal_error()
+        .await
+        .send(
+            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(ErrorReason::RpcReplyLost),
+        )
+        .unwrap();
+    fixture
+        .service
+        .renew(&local_id, &fixture.cancel, &renew::Job::new(None))
+        .await;
+
+    let calls = fixture
+        .daemon
+        .calls_of(method::DAEMON_TASK_RENEW_OFFLINE)
+        .await;
+    assert_eq!(calls.len(), 1);
+    assert!(
+        fixture
+            .daemon
+            .calls_of(method::DAEMON_TASK_CHANGE_URL)
+            .await
+            .is_empty()
+    );
+    assert!(
+        fixture
+            .daemon
+            .calls_of(method::DAEMON_TASK_RESUME)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        fixture.state.lock().await.offline_bindings[&local_id]
+            .domain_id
+            .as_deref(),
+        Some("d1"),
+    );
+}
+
+#[tokio::test]
+async fn offline_renewal_retries_a_lost_lookup_for_the_same_failure_on_reconnect() {
+    let fixture = Fixture::start(true).await;
+    let id = fixture.fetch_one().await;
+    let (reply, receive) = oneshot::channel();
+    *fixture.daemon.next_target_error.lock().await = Some(receive);
+    let target = method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET;
+    fixture.fail(&id, "HTTP 403");
+    fixture.wait_for(target, 1).await;
+    reply
+        .send(
+            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(ErrorReason::RpcReplyLost),
+        )
+        .unwrap();
+    fixture.reconnect_failed(&id, "HTTP 403", 1);
+    let calls = fixture.wait_for(method::DAEMON_TASK_RENEW_OFFLINE, 1).await;
+    assert_eq!(calls[0]["expectedFailureRevision"], 1);
+    assert_eq!(fixture.daemon.calls_of(target).await.len(), 2);
+    assert_eq!(fixture.mock.url_queries.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn offline_renewal_retries_a_mutation_rejected_before_dispatch_on_reconnect() {
+    let fixture = Fixture::start(true).await;
+    let id = fixture.fetch_one().await;
+    let (rejected, rejection) = oneshot::channel();
+    *fixture.daemon.next_renewal_not_dispatched.lock().await = Some(rejected);
+    fixture.fail(&id, "HTTP 403");
+    tokio::time::timeout(Duration::from_secs(5), rejection)
+        .await
+        .expect("issued URL reached the disconnected client")
+        .unwrap();
+    let renew = method::DAEMON_TASK_RENEW_OFFLINE;
+    assert!(fixture.daemon.calls_of(renew).await.is_empty());
+    assert_eq!(fixture.mock.url_queries.lock().unwrap().len(), 2);
+
+    fixture.reconnect_failed(&id, "HTTP 403", 1);
+    let calls = fixture.wait_for(renew, 1).await;
+    assert_eq!(calls[0]["expectedFailureRevision"], 1);
+    assert_eq!(fixture.mock.url_queries.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn offline_renewal_uses_the_lookup_failure_instead_of_delayed_progress() {
+    let fixture = Fixture::start(true).await;
+    let id = fixture.fetch_one().await;
+    fixture.daemon.failure_revision.store(2, Ordering::SeqCst);
+    fixture
+        .daemon
+        .failure_messages
+        .lock()
+        .unwrap()
+        .insert(id.clone(), "HTTP 503".into());
+    fixture.progress(&id, 4, "HTTP 403");
+    let calls = fixture.wait_for(method::DAEMON_TASK_RENEW_OFFLINE, 1).await;
+    assert_eq!(calls[0]["expectedFailureRevision"], 2);
+    let queries = fixture.mock.url_queries.lock().unwrap();
+    assert_eq!(queries[1].get("exclude").map(String::as_str), Some("d1"));
+}
+
+#[tokio::test]
+async fn offline_renewal_reconciles_a_failure_missed_after_successful_restart() {
+    let fixture = Fixture::start(true).await;
+    let id = fixture.fetch_one().await;
+    fixture.fail(&id, "HTTP 403");
+    fixture.wait_for_domain(&id, "d2").await;
+    fixture.progress(&id, 1, "");
+
+    // No failure frame was delivered while disconnected. The reconnect
+    // snapshot is the only evidence that the new attempt failed.
+    fixture.daemon.failure_revision.store(2, Ordering::SeqCst);
+    fixture.reconnect_failed(&id, "HTTP 403", 2);
+    fixture.wait_for_domain(&id, "d3").await;
+    let calls = fixture
+        .daemon
+        .calls_of(method::DAEMON_TASK_RENEW_OFFLINE)
+        .await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["expectedFailureRevision"], 1);
+    assert_eq!(calls[1]["expectedFailureRevision"], 2);
+}
+
+#[tokio::test]
+async fn offline_renewal_does_not_replace_a_manually_changed_source() {
+    let fixture = Fixture::start(true).await;
+    let [id, other]: [String; 2] = fixture
+        .service
+        .fetch(fixture.fetch_all())
+        .await
+        .unwrap()
+        .task_ids
+        .try_into()
+        .unwrap();
+    fixture.fail(&id, "HTTP 403");
+    fixture.wait_for_domain(&id, "d3").await;
+    fixture.progress(&id, 2, "");
+
+    // The binding survives a manual URL change, but the daemon has revoked
+    // ownership. NotFound is not a missing method or permission to changeUrl.
+    let (reply, receive) = oneshot::channel();
+    *fixture.daemon.next_target_error.lock().await = Some(receive);
+    reply
+        .send(RpcErrorData::new(ApplicationErrorCode::NotFound, false))
+        .unwrap();
+    fixture.fail(&id, "HTTP 403");
+    fixture
+        .wait_for(method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET, 2)
+        .await;
+
+    // A subsequent successful renewal is a barrier for the serialized slot.
+    fixture.fail(&other, "HTTP 403");
+    fixture.wait_for_domain(&other, "d4").await;
+    let calls = fixture
+        .daemon
+        .calls_of(method::DAEMON_TASK_RENEW_OFFLINE)
+        .await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1]["taskId"], other);
+    assert!(
+        fixture
+            .daemon
+            .calls_of(method::DAEMON_TASK_CHANGE_URL)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        fixture.state.lock().await.offline_bindings[&id]
+            .domain_id
+            .as_deref(),
+        Some("d3")
+    );
+}
+
+#[tokio::test]
+async fn offline_renewal_reconnects_to_a_new_failed_revision_after_lost_reply() {
+    let fixture = Fixture::start(true).await;
+    let id = fixture.fetch_one().await;
+    let reply = fixture.daemon.script_renewal_error().await;
+    fixture.fail(&id, "HTTP 403");
+    let initial = fixture.wait_for(method::DAEMON_TASK_RENEW_OFFLINE, 1).await;
+    assert_eq!(initial[0]["expectedFailureRevision"], 1);
+    reply
+        .send(
+            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(ErrorReason::RpcReplyLost),
+        )
+        .unwrap();
+
+    fixture.daemon.failure_revision.store(2, Ordering::SeqCst);
+    // The primary URL does not need to change (e.g. an audio-only renewal).
+    fixture.reconnect_failed(&id, "HTTP 403", 2);
+    let calls = fixture.wait_for(method::DAEMON_TASK_RENEW_OFFLINE, 2).await;
+    assert_eq!(calls[1]["expectedFailureRevision"], 2);
+    assert_ne!(calls[0]["primary"]["url"], calls[1]["primary"]["url"]);
+}
+
+#[tokio::test]
+async fn offline_renewal_excludes_the_installed_track_domain_after_a_lost_reply() {
+    const DELIVERY_ERROR: &str = "HTTP status 503 Service Unavailable";
+    for (audio_only, failed_audio) in [(false, false), (true, true), (false, true)] {
+        let fixture = Fixture::start(true).await;
+        fixture.mock.track_pair.store(true, Ordering::SeqCst);
+        let id = fixture
+            .service
+            .fetch(fixture.fetch_all())
+            .await
+            .unwrap()
+            .task_ids
+            .remove(0);
+        let initial_binding = fixture.state.lock().await.offline_bindings[&id].clone();
+        let renew = method::DAEMON_TASK_RENEW_OFFLINE;
+        let reply = fixture.daemon.script_renewal_error().await;
+        fixture.fail(&id, "HTTP 403");
+        let initial = fixture.wait_for(renew, 1).await;
+        let installed = &initial[0];
+        assert_eq!(installed["expectedFailureRevision"], 1);
+        let track = if failed_audio { "audio" } else { "primary" };
+        let active_domain = installed[track]["domain"]["id"].as_str().unwrap();
+        // Commit both addresses to the daemon before disconnecting. The
+        // agent's primary and audio binding may both still be stale.
+        fixture
+            .daemon
+            .installed_sources
+            .lock()
+            .await
+            .insert(id.clone(), installed.clone());
+        reply
+            .send(
+                RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                    .with_reason(ErrorReason::RpcReplyLost),
+            )
+            .unwrap();
+        assert!(fixture.state.lock().await.offline_bindings[&id] == initial_binding);
+
+        fixture
+            .daemon
+            .audio_only_renewal
+            .store(audio_only, Ordering::SeqCst);
+        fixture
+            .daemon
+            .failed_audio_renewal
+            .store(failed_audio, Ordering::SeqCst);
+        fixture.daemon.failure_revision.store(2, Ordering::SeqCst);
+        fixture
+            .daemon
+            .failure_messages
+            .lock()
+            .unwrap()
+            .insert(id.clone(), DELIVERY_ERROR.into());
+        fixture.reconnect_failed(&id, DELIVERY_ERROR, 2);
+        let calls = fixture.wait_for(renew, 2).await;
+        assert_eq!(calls[1]["expectedFailureRevision"], 2);
+        assert_eq!(calls[1].get("primary").is_none(), audio_only);
+        let queries = fixture.mock.url_queries.lock().unwrap();
+        let retries = &queries[4..];
+        assert_eq!(retries.len(), if audio_only { 1 } else { 2 });
+        assert!(
+            retries
+                .iter()
+                .all(|query| { query.get("exclude").map(String::as_str) == Some(active_domain) })
+        );
+        if audio_only {
+            assert_eq!(retries[0]["file"], "1");
+        }
+    }
+}
+
+#[tokio::test]
+async fn offline_pair_renewal_excludes_failed_audio_binding_when_both_tracks_are_needed() {
+    let fixture = Fixture::start(true).await;
+    fixture.mock.track_pair.store(true, Ordering::SeqCst);
+    let id = fixture
+        .service
+        .fetch(fixture.fetch_all())
+        .await
+        .unwrap()
+        .task_ids
+        .remove(0);
+    let binding = fixture.state.lock().await.offline_bindings[&id].clone();
+    let failed_domain = binding.audio_domain_id.as_deref().unwrap();
+    assert_ne!(binding.domain_id.as_deref(), Some(failed_domain));
+    // On the first failure the daemon knows the track, but only the binding
+    // has the initial issuance's domain.
+    fixture
+        .daemon
+        .failed_audio_renewal
+        .store(true, Ordering::SeqCst);
+    fixture.daemon.failure_revision.store(2, Ordering::SeqCst);
+    fixture
+        .daemon
+        .failure_messages
+        .lock()
+        .unwrap()
+        .insert(id.clone(), "HTTP status 503 Service Unavailable".into());
+
+    assert!(
+        fixture
+            .service
+            .renew(&id, &fixture.cancel, &renew::Job::new(Some(2)))
+            .await
+            .is_some()
+    );
+    let changes = fixture
+        .daemon
+        .calls_of(method::DAEMON_TASK_RENEW_OFFLINE)
+        .await;
+    let [change] = changes.as_slice() else {
+        panic!("expected one renewal");
+    };
+    assert_eq!(change["expectedFailureRevision"], 2);
+    assert!(change["primary"]["url"].is_string());
+    assert!(change["audio"]["url"].is_string());
+    let queries = fixture.mock.url_queries.lock().unwrap();
+    let mut files: Vec<_> = queries[2..]
+        .iter()
+        .map(|query| {
+            assert_eq!(
+                query.get("exclude").map(String::as_str),
+                Some(failed_domain)
+            );
+            query["file"].as_str()
+        })
+        .collect();
+    files.sort_unstable();
+    assert_eq!(files, ["0", "1"]);
+}
+
+#[tokio::test]
+async fn offline_renewal_observer_processes_deletion_while_state_writes_are_blocked() {
+    let fixture = Fixture::start(true).await;
+    let ids = fixture
+        .service
+        .fetch(fixture.fetch_all())
+        .await
+        .unwrap()
+        .task_ids;
+    let [missing, deleted]: [String; 2] = ids.try_into().unwrap();
+    let another = "another".to_owned();
+    {
+        let mut state = fixture.state.lock().await;
+        let binding = state.offline_bindings[&deleted].clone();
+        state.offline_bindings.insert(another.clone(), binding);
+    }
+    let write_gate = fixture.service.store.hold_state_write().await;
+    fixture.mock.gone.store(true, Ordering::SeqCst);
+    fixture.fail(&missing, "HTTP 403");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture
+            .state
+            .lock()
+            .await
+            .offline_bindings
+            .contains_key(&missing)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.events.apply_daemon_event(DaemonEvent::TaskDeleted {
+        task_id: deleted.clone(),
+    });
+    fixture.mock.gone.store(false, Ordering::SeqCst);
+    fixture.fail(&another, "HTTP 403");
+    let renewals = fixture.wait_for(method::DAEMON_TASK_RENEW_OFFLINE, 1).await;
+    assert_eq!(renewals[0]["taskId"], another);
+    assert!(
+        !fixture
+            .state
+            .lock()
+            .await
+            .offline_bindings
+            .contains_key(&deleted)
+    );
+    drop(write_gate);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let saved = fixture.service.store.load().await.unwrap();
+            if !saved.offline_bindings.contains_key(&missing)
+                && !saved.offline_bindings.contains_key(&deleted)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn offline_renewal_stops_on_cancellation_or_task_deletion() {
+    for cancel in [true, false] {
+        let fixture = Fixture::start(true).await;
+        let local_id = fixture.fetch_one().await;
+        let reply = fixture.daemon.script_renewal_error().await;
+        let worker = tokio::spawn({
+            let service = fixture.service.clone();
+            let local_id = local_id.clone();
+            let cancel = fixture.cancel.clone();
+            async move {
+                service
+                    .renew(&local_id, &cancel, &renew::Job::new(None))
+                    .await
+            }
+        });
+        fixture.wait_for(method::DAEMON_TASK_RENEW_OFFLINE, 1).await;
+        if cancel {
+            fixture.cancel.cancel();
+        } else {
+            fixture.events.apply_daemon_event(DaemonEvent::TaskDeleted {
+                task_id: local_id.clone(),
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture
+                    .state
+                    .lock()
+                    .await
+                    .offline_bindings
+                    .contains_key(&local_id)
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            reply.send(publication_busy()).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        let calls = fixture
+            .daemon
+            .calls_of(method::DAEMON_TASK_RENEW_OFFLINE)
+            .await;
+        assert_eq!(calls.len(), 1, "cancel={cancel}");
+    }
 }
 
 #[tokio::test]
@@ -1471,26 +2486,31 @@ async fn track_pair_renewals_issue_both_addresses() {
         .clone();
     let issued_before = fixture.mock.url_queries.lock().unwrap().len();
     assert_eq!(issued_before, 2);
+    let old_domain = fixture.state.lock().await.offline_bindings[&local_id]
+        .domain_id
+        .clone();
+    *fixture.mock.delivery.lock().unwrap() = Delivery::SplitKeys;
 
     fixture.fail(
         &local_id,
         "HTTP status client error (403 Forbidden) for url (https://dl.example.com/c/0)",
     );
-    let changes = fixture.wait_for(method::DAEMON_TASK_CHANGE_URL, 1).await;
+    let changes = fixture.wait_for(method::DAEMON_TASK_RENEW_OFFLINE, 1).await;
     assert_eq!(changes[0]["taskId"], json!(local_id));
     assert!(
-        changes[0]["url"]
+        changes[0]["primary"]["url"]
             .as_str()
             .unwrap()
             .starts_with("https://dl.example.com/c/0?auth_key=")
     );
     assert!(
-        changes[0]["audioUrl"]
+        changes[0]["audio"]["url"]
             .as_str()
             .unwrap()
             .starts_with("https://dl.example.com/c/1?auth_key=")
     );
-    fixture.wait_for(method::DAEMON_TASK_RESUME, 1).await;
+    assert_eq!(changes[0]["primary"]["headers"]["X-Fd-Key"], "k0");
+    assert_eq!(changes[0]["audio"]["headers"]["X-Fd-Key"], "k1");
     let files: Vec<String> = {
         let queries = fixture.mock.url_queries.lock().unwrap();
         let mut files: Vec<String> = queries[issued_before..]
@@ -1508,12 +2528,22 @@ async fn track_pair_renewals_issue_both_addresses() {
     assert_eq!(files, ["0", "1"]);
 
     // 交付故障：两条轨的换发都排除上一次的交付域名（视频轨记下的那个）。
-    let domain = fixture.state.lock().await.offline_bindings[&local_id]
-        .domain_id
-        .clone()
-        .unwrap();
+    let domain = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let domain = fixture.state.lock().await.offline_bindings[&local_id]
+                .domain_id
+                .clone();
+            if domain != old_domain {
+                break domain.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.restart(&local_id);
     fixture.fail(&local_id, "error sending request [net:timeout]");
-    fixture.wait_for(method::DAEMON_TASK_CHANGE_URL, 2).await;
+    fixture.wait_for(method::DAEMON_TASK_RENEW_OFFLINE, 2).await;
     let queries = fixture.mock.url_queries.lock().unwrap().clone();
     assert_eq!(queries.len(), issued_before + 4);
     for query in &queries[issued_before + 2..] {

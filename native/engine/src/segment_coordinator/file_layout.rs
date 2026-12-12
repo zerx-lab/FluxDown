@@ -62,8 +62,8 @@ impl FileLayout {
     }
 }
 
-/// 判定 `dest` 的布局。`dest` 不存在时创建为空文件（随后的预分配 / worker 写入
-/// 本就会创建它）。已至少有 `target_len` 字节（上一会话已预分配）时无需延伸，
+/// 判定 `dest` 的布局。新任务的 `dest` 不存在时创建为空文件；续传换源时
+/// 只探测已存在的普通文件。已有长度至少为 `target_len` 时无需延伸，
 /// 任何段布局都不会再触发零填充，按 [`FileLayout::Preallocated`] 处理。
 ///
 /// Unix：在当前末尾试延伸 [`EXTEND_PROBE_BYTES`]，看分配块是否随之增长（稀疏
@@ -72,9 +72,13 @@ impl FileLayout {
 /// Windows：NTFS 走 sparse 标记，非 NTFS 退回物理预分配（见 `preallocate_file_len`），
 /// 保持原行为。
 #[cfg(unix)]
-pub(super) async fn detect(dest: &Path, target_len: u64) -> Result<FileLayout, DownloadError> {
+pub(super) async fn detect(
+    dest: &Path,
+    target_len: u64,
+    require_existing: bool,
+) -> Result<FileLayout, DownloadError> {
     let dest = dest.to_path_buf();
-    tokio::task::spawn_blocking(move || probe_unix(&dest, target_len))
+    tokio::task::spawn_blocking(move || probe_unix(&dest, target_len, require_existing))
         .await
         .map_err(|e| DownloadError::Other(format!("layout probe task panicked: {e}")))?
         .map_err(DownloadError::Io)
@@ -82,18 +86,27 @@ pub(super) async fn detect(dest: &Path, target_len: u64) -> Result<FileLayout, D
 
 /// 见 unix 版文档：Windows 保持原有预分配策略。
 #[cfg(not(unix))]
-pub(super) async fn detect(_dest: &Path, _target_len: u64) -> Result<FileLayout, DownloadError> {
+pub(super) async fn detect(
+    _dest: &Path,
+    _target_len: u64,
+    _require_existing: bool,
+) -> Result<FileLayout, DownloadError> {
     Ok(FileLayout::Preallocated)
 }
 
 #[cfg(unix)]
-fn probe_unix(dest: &Path, target_len: u64) -> std::io::Result<FileLayout> {
-    use std::os::unix::fs::MetadataExt;
+fn probe_unix(dest: &Path, target_len: u64, require_existing: bool) -> std::io::Result<FileLayout> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let file = std::fs::OpenOptions::new()
-        .create(true)
+        .create(!require_existing)
         .write(true)
         .truncate(false)
+        .custom_flags(if require_existing {
+            libc::O_NOFOLLOW
+        } else {
+            0
+        })
         .open(dest)?;
     let before = file.metadata()?;
     if before.len() >= target_len {
@@ -132,7 +145,7 @@ mod tests {
         let path = dir.join("payload.bin");
         std::fs::write(&path, b"partial-data").unwrap();
 
-        let layout = detect(&path, 64 * 1024 * 1024).await.unwrap();
+        let layout = detect(&path, 64 * 1024 * 1024, false).await.unwrap();
 
         assert_eq!(layout, FileLayout::Preallocated);
         assert_eq!(std::fs::read(&path).unwrap(), b"partial-data");

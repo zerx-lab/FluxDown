@@ -1921,6 +1921,9 @@ pub struct TaskDto {
     pub total_bytes: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error_message: String,
+    /// Distinguishes failures of successive attempts at the same delivery URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_failure_revision: Option<i64>,
     /// Unix 秒级时间戳（字符串）。
     pub created_at: String,
     /// 单任务代理 URL（空 = 使用全局代理）。
@@ -2694,6 +2697,55 @@ pub struct ChangeTaskUrlParams {
     /// 任务有效。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_url: Option<String>,
+}
+
+/// Change Link could not verify the replacement without risking existing bytes.
+pub const UNVERIFIED_SOURCE_ERROR: &str = "download address changed; the existing partial file was kept because the new source could not be verified";
+
+/// One authoritatively issued download address and its origin-bound headers.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineDeliverySource {
+    pub url: String,
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<OfflineDeliveryDomain>,
+}
+
+/// Present for issuances whose domain ID (or lack thereof) is known.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OfflineDeliveryDomain {
+    pub id: Option<String>,
+}
+
+/// Renewal scope and failed delivery metadata for one failed attempt.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineRenewalTarget {
+    pub audio_only: bool,
+    /// Independent of `audio_only`; absent on daemons that predate track attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_audio: Option<bool>,
+    pub failure_revision: i64,
+    pub error_message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<OfflineDeliveryDomain>,
+}
+
+/// Internal `daemon.task.renewOffline` parameters; never forwarded by the agent gateway.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenewOfflineTaskParams {
+    pub task_id: String,
+    /// Optional on decode for older senders; renewal requires a verified failure revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_failure_revision: Option<i64>,
+    /// Omitted only when renewing the outstanding audio of a direct pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<OfflineDeliverySource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<OfflineDeliverySource>,
 }
 
 /// `daemon.task.setSegments` 参数：修改未完成任务的线程（分段）数，已下进度保留。
