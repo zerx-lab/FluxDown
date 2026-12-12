@@ -109,7 +109,7 @@ export function extractFilenameFromUrl(url: string): string {
   }
 }
 
-/** 页面钩子和 sensor 各去重一次。响应头或正文确认 HLS 后，允许同一地址再上报一次。 */
+/** 页面钩子和 sensor 各去重一次。响应头确认 HLS 后可补报一次，清单正文单独走 hlsObserved。 */
 export function acceptResourceReport(seen: Map<string, boolean>, key: string, mimeType?: string): boolean {
   const wasHls = seen.get(key);
   const hls = isHlsMime(mimeType);

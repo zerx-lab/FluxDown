@@ -601,20 +601,16 @@ describe("同一媒体的多份清单与画质档", () => {
 });
 
 describe("播放列表与分片的归属", () => {
-  test("无后缀 HLS 可分别由响应类型或已解析的清单正文识别", () => {
+  test("无后缀 HLS 可以只靠响应类型识别", () => {
     const url = "https://cdn.example.com/encfile?sign=a%2Fb";
-    const mimeOnly = buildMediaCandidates([
-      resource({ url, mimeType: "Application/Vnd.Apple.MpegURL; charset=utf-8", size: 20487 }),
+    const mimeType = "Application/Vnd.Apple.MpegURL; charset=utf-8";
+    const [candidate] = buildMediaCandidates([
+      resource({ url, type: rules.classify(url, mimeType), mimeType, size: 20487 }),
     ], { fallbackTitle: "Video" });
-    const bodyOnly = buildMediaCandidates([
-      resource({ url, mimeType: "application/octet-stream", size: 20487 }),
-    ], { fallbackTitle: "Video", hlsPlaylists: [{ url, playlist: { children: [], segmentDirs: [] } }] });
-    for (const [candidate] of [mimeOnly, bodyOnly]) {
-      expect(candidate.source).toBe("hls");
-      expect(candidate.variants[0].videoUrl).toBe(url);
-      expect(candidate.variants[0].mimeType).toBe("application/vnd.apple.mpegurl");
-      expect(candidate.variants[0].fileSize).toBeUndefined();
-    }
+    expect(candidate.source).toBe("hls");
+    expect(candidate.variants[0].videoUrl).toBe(url);
+    expect(candidate.variants[0].mimeType).toBe("application/vnd.apple.mpegurl");
+    expect(candidate.variants[0].fileSize).toBeUndefined();
   });
 
   test("无后缀 HLS 的自动与指定画质都保留签名地址和协议，不使用清单大小", () => {

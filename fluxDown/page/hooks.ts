@@ -28,7 +28,7 @@ import {
   scanForMediaUrls,
   sniffManifestMagic,
 } from "@/utils/media-sniff";
-import { HLS_MIME, hasHlsExtension, isHlsMime, parseHlsPlaylist } from "@/utils/hls-playlist";
+import { HLS_MIME, hasHlsExtension, isHlsMime, parseHlsResponse } from "@/utils/hls-playlist";
 import { acceptResourceReport, isStreamingUrl } from "@/utils/resource-types";
 import {
   EV_CONFIG,
@@ -284,24 +284,28 @@ export function start(): void {
 
   /** 直播播放列表会被反复轮询：关联信息没变就不重复上报。 */
   const lastHlsReport = new Map<string, string>();
-  function emitHlsPlaylist(text: string, url: string): void {
-    const playlist = parseHlsPlaylist(text, url);
+  function emitHlsPlaylist(text: string, url: string, ct: string, via: "fetch" | "xhr"): void {
+    const playlist = parseHlsResponse(text, url, ct);
     if (!playlist) return;
     const signature = JSON.stringify(playlist);
     if (lastHlsReport.get(url) === signature) return;
     if (lastHlsReport.size >= 256) lastHlsReport.clear();
     lastHlsReport.set(url, signature);
-    dispatchReport({ t: "hls", url, playlist });
+    // 确认后的清单一次上报，后台同步建立资源。不能在解析前把普通 M3U 文件头当作 HLS MIME。
+    dispatchReport({ t: "hls", url, playlist, via });
   }
 
   function sniffTextForMedia(text: string, url: string, ct: string, via: "fetch" | "xhr"): void {
     try {
       if (!text) return;
       const magic = sniffManifestMagic(text.slice(0, 512));
-      if (magic) {
-        if (magic === "dash-manifest") emitManifest(parseDashXml(text, url), url);
-        notify(via, url, magic === "hls-manifest" ? HLS_MIME : "application/dash+xml");
-        if (magic === "hls-manifest") emitHlsPlaylist(text, url);
+      if (magic === "hls-manifest") {
+        emitHlsPlaylist(text, url, ct, via);
+        return;
+      }
+      if (magic === "dash-manifest") {
+        emitManifest(parseDashXml(text, url), url);
+        notify(via, url, "application/dash+xml");
         return;
       }
       if (text.length <= MAX_SNIFF_CL && looksLikeJson(ct, text)) {
@@ -854,11 +858,10 @@ export function start(): void {
         } else if (rt === "arraybuffer" && this.response instanceof ArrayBuffer) {
           const prefix = new Uint8Array(this.response).subarray(0, 512);
           const magic = sniffManifestMagic(new TextDecoder().decode(prefix));
-          if (magic) {
-            notify("xhr", responseUrl, magic === "hls-manifest" ? HLS_MIME : "application/dash+xml");
-          }
-          if (magic === "hls-manifest" && this.response.byteLength <= MAX_SNIFF_READ) {
-            emitHlsPlaylist(new TextDecoder().decode(this.response), responseUrl);
+          if (magic === "dash-manifest") {
+            notify("xhr", responseUrl, "application/dash+xml");
+          } else if (magic === "hls-manifest" && this.response.byteLength <= MAX_SNIFF_READ) {
+            emitHlsPlaylist(new TextDecoder().decode(this.response), responseUrl, ct, "xhr");
           }
         }
       }

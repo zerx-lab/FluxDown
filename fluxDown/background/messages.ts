@@ -268,8 +268,7 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
     if (tabId === undefined || !(await sniffEnabled(tabId, req.pageUrl))) return { ok: false };
     const playlist = normalizeHlsPlaylist(req.playlist);
     if (!playlist || !isCurrentFramePage(tabId, sender.frameId ?? 0, req.pageUrl)) return { ok: false };
-    addHlsPlaylist(tabId, req.url, playlist, req.pageUrl);
-    return { ok: true };
+    return { ok: addHlsPlaylist(tabId, req.url, playlist, req.pageUrl, req.via, sender.frameId ?? 0) };
   },
 
   async bodyObserved(req, sender) {

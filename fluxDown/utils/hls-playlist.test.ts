@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { normalizeHlsPlaylist, parseHlsPlaylist } from "./hls-playlist";
+import { normalizeHlsPlaylist, parseHlsPlaylist, parseHlsResponse } from "./hls-playlist";
 
 const MASTER = `#EXTM3U
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="en",URI="audio/en.m3u8"
@@ -23,6 +23,22 @@ https://edge.example.com/abs/seg_3.ts?token=1
 `;
 
 describe("parseHlsPlaylist", () => {
+  test("无后缀的正文需要 HLS 结构和有效引用，普通 M3U 或残缺清单不足以确认", () => {
+    const url = "https://cdn.example.com/encfile?sign=a%2Fb";
+    const sniff = (text: string) => parseHlsResponse(text, url, "application/octet-stream");
+    for (const text of [
+      "#EXTM3U\n", "#EXTM3U\n#EXTINF:223,Example Song\nsong.mp3\n",
+      "#EXTM3U\n#EXTINF:-1,Station\nhttps://radio.example/live\n",
+      "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000\n",
+      "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\ndata:invalid\n",
+      "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MAP:URI=\"init.mp4\"\n",
+      "#EXTM3U\n#EXT-X-VERSION:3\nsong.mp3\n",
+    ]) expect(sniff(text)).toBeNull();
+    expect(sniff(MASTER)?.variants).toHaveLength(2);
+    expect(sniff(MEDIA)?.segmentDirs).toContain("https://cdn.example.com/init/");
+    expect(sniff("#EXTM3U\n#EXTINF:6,\nseg.ts\n#EXT-X-ENDLIST\n")).not.toBeNull();
+  });
+
   test("主播放列表：子列表含各档视频、独立音轨与 I 帧列表，全部绝对化", () => {
     const info = parseHlsPlaylist(MASTER, "https://cdn.example.com/x/master.m3u8");
     expect(info?.children).toEqual([

@@ -81,8 +81,7 @@ interface TabState {
    */
   carriedManifests: Set<string>;
   /**
-   * HLS 播放列表 URL 键 → 关联信息（子列表、分片目录）。只描述 URL 之间的关系、不生成候选，
-   * 换页不清空：播放器可能在换页前就取到下一个视频的播放列表。
+   * HLS 播放列表 URL 键 → 关联信息（子列表、分片和目录），随预取清单保留一代。
    */
   hlsPlaylists: Map<string, HlsPlaylistInfo>;
   elements: Map<string, ElementState>;
@@ -547,18 +546,52 @@ export function ingestResources(
   payloads: ResourceMessagePayload[],
   ctx: IngestContext = {},
 ): number {
+  return ingestBatch(tabId, pageUrl, payloads, ctx).added;
+}
+
+/** 清单正文可能先于合批的响应头到达，也可能是小文件被过滤后仅剩的证据。 */
+export function addHlsPlaylist(
+  tabId: number,
+  url: string,
+  playlist: HlsPlaylistInfo,
+  pageUrl: string,
+  via: "fetch" | "xhr" = "fetch",
+  frameId?: number,
+): boolean {
+  if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return false;
+  const resource: ResourceMessagePayload = {
+    url, type: "stream", mimeType: HLS_MIME,
+    detectedBy: via === "xhr" ? "xhr-intercept" : "fetch-intercept",
+  };
+  return ingestBatch(tabId, pageUrl, { resource, playlist }, { frameId }).changed;
+}
+
+/** 一次应用一批普通资源或一份已校验的清单，统一执行忽略、合并和淘汰，只通知一次。 */
+function ingestBatch(
+  tabId: number,
+  pageUrl: string,
+  input: ResourceMessagePayload[] | { resource: ResourceMessagePayload; playlist: HlsPlaylistInfo },
+  ctx: IngestContext,
+) {
   const state = stateOf(tabId);
   const engine = getEngine();
   let added = 0;
   let changed = false;
 
+  const payloads = Array.isArray(input) ? input : [input.resource];
   for (const payload of payloads) {
     const url = payload.url;
     if (!url || url.startsWith("blob:") || url.startsWith("data:")) continue;
     const effectivePageUrl = payload.pageUrl || pageUrl || state.pageUrl;
     if (engine.isIgnored(url, effectivePageUrl, payload.isAttachment === true, payload.mimeType)) continue;
 
-    const id = engine.dedupeKey(url, effectivePageUrl);
+    let id: string;
+    if (Array.isArray(input)) {
+      id = engine.dedupeKey(url, effectivePageUrl);
+    } else {
+      id = rememberHlsPlaylist(tabId, url, input.playlist, effectivePageUrl);
+      changed = true;
+    }
     const existing = state.resources.get(id);
     const hls = state.hlsPlaylists.has(id) || isHlsMime(payload.mimeType);
     if (existing) {
@@ -614,7 +647,7 @@ export function ingestResources(
   }
 
   if (changed) touch(tabId);
-  return added;
+  return { added, changed };
 }
 
 /** 按可信度降序、检测时间降序排列的资源。 */
@@ -661,20 +694,18 @@ export function getManifests(tabId: number): DashManifestEntry[] {
   );
 }
 
-/** 保存一份 HLS 播放列表的关联信息（同 URL 取最新，按 tab 有界）。 */
-export function addHlsPlaylist(tabId: number, url: string, playlist: HlsPlaylistInfo, pageUrl: string): void {
+/** 保存关联并返回资源键；键可能剥离查询参数，不能替代原始请求 URL。 */
+function rememberHlsPlaylist(tabId: number, url: string, playlist: HlsPlaylistInfo, pageUrl: string): string {
   const state = stateOf(tabId);
   const key = getEngine().dedupeKey(url, pageUrl || state.pageUrl);
   state.hlsPlaylists.delete(key);
   state.hlsPlaylists.set(key, playlist);
-  const resource = state.resources.get(key);
-  if (resource) markHls(resource);
   while (state.hlsPlaylists.size > MAX_HLS_PLAYLISTS_PER_TAB) {
     const oldest = state.hlsPlaylists.keys().next().value;
     if (typeof oldest !== "string") break;
     state.hlsPlaylists.delete(oldest);
   }
-  touch(tabId);
+  return key;
 }
 
 export function getHlsPlaylists(tabId: number): HlsPlaylistEntry[] {

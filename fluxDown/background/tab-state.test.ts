@@ -1,6 +1,8 @@
 import { describe, expect, mock, test } from "bun:test";
 import { compileBundled } from "@/rules/engine";
 import { checkElement } from "@/page/dom-scan";
+import { HLS_MIME, normalizeHlsPlaylist, parseHlsResponse } from "@/utils/hls-playlist";
+import { buildMediaCandidates } from "@/utils/media-candidates";
 import type { ElementState } from "./protocol";
 
 // storage.session 缺省：不持久化；tab-state 只在 installTabState 里注册浏览器监听（本测试不调用）。
@@ -11,8 +13,10 @@ mock.module("./rules-store", () => ({ getEngine: () => engine }));
 const {
   getElements,
   addHlsPlaylist,
+  getHlsPlaylists,
   getResources,
   getRetiredElements,
+  getTabVersion,
   ingestResources,
   isCurrentFramePage,
   registerSession,
@@ -141,35 +145,62 @@ describe("按元素证据补报资源", () => {
 
 describe("无后缀 HLS 资源合并", () => {
   const page = "https://site.example/watch";
-  const url = "https://cdn.example/encfile?sign=a%2Fb";
+  const url = "https://cdn.example/encfile?sign=a%2Fb&cb=1&arg=a%20b";
+  const mimeType = "application/octet-stream";
   const generic = {
-    url, type: "video", mimeType: "application/octet-stream", detectedBy: "webRequest", size: 20487,
+    url, type: engine.classify(url, mimeType), mimeType, detectedBy: "fetch-intercept", size: 20487,
   } as const;
+  const body = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg.ts\n#EXT-X-ENDLIST\n";
+  const playlist = normalizeHlsPlaylist(parseHlsResponse(body, url, mimeType))!;
 
-  test("通用响应与清单正文先后抵达都能识别，保留原请求的认证信息", () => {
-    for (const bodyFirst of [true, false]) {
-      const tab = nextTab++;
-      const reportBody = () => addHlsPlaylist(tab, url, { children: [], segmentDirs: ["https://cdn.example/"] }, page);
-      if (bodyFirst) reportBody();
-      ingestResources(tab, page, [generic], { cookies: "session=test" });
-      if (!bodyFirst) reportBody();
-      expect(getResources(tab)).toMatchObject([{
-        url, type: "stream", mimeType: "application/vnd.apple.mpegurl", confidence: "high", cookies: "session=test",
-      }]);
+  test("清单正文单独到达或与通用响应以任一顺序到达，最终只有一个可下载的原始签名地址", () => {
+    expect(generic.type).toBe("other");
+    expect(engine.dedupeKey(url, page)).not.toBe(url);
+    for (const size of [20487, 65536, -1]) {
+      for (const order of ["body-first", "headers-first", "body-only"]) {
+        const tab = nextTab++;
+        const headers = () => ingestResources(tab, page, [{ ...generic, size }], { frameId: 7 });
+        if (order === "headers-first") expect(headers()).toBe(size === 20487 ? 0 : 1);
+        const version = getTabVersion(tab);
+        addHlsPlaylist(tab, url, playlist, page, "fetch", 7);
+        expect(getTabVersion(tab)).toBe(version + 1);
+        if (order === "body-first") expect(headers()).toBe(0);
+        const resources = getResources(tab);
+        expect(resources).toHaveLength(1);
+        expect(resources[0]).toMatchObject({ url, type: "stream", mimeType: HLS_MIME, confidence: "high", frameId: 7 });
+        const candidates = buildMediaCandidates(resources, {
+          fallbackTitle: "Video", hlsPlaylists: getHlsPlaylists(tab), key: (u) => engine.dedupeKey(u, page),
+        });
+        expect(candidates).toHaveLength(1);
+        expect(candidates[0]).toMatchObject({ source: "hls", downloadable: true });
+        expect(candidates[0].variants[0]).toMatchObject({ videoUrl: url, mimeType: HLS_MIME });
+        expect(candidates[0].variants[0].fileSize).toBeUndefined();
+      }
     }
   });
 
-  test("小型通用响应被过滤后，正文确认的清单可以重新入库，跨站不沿用", () => {
+  test("重新观察已入库的通用响应时保留请求凭据、来源和大小，重复上报不新增资源", () => {
+    const tab = nextTab++;
+    const auth = { cookies: "session=test", headers: { Authorization: "test" }, frameId: 3 };
+    ingestResources(tab, page, [{ ...generic, size: 65536, detectedBy: "webRequest" }], auth);
+    addHlsPlaylist(tab, url, playlist, page, "xhr", 3);
+    addHlsPlaylist(tab, url, playlist, page, "xhr", 3);
+    expect(getResources(tab)).toMatchObject([{
+      ...auth, url, type: "stream", mimeType: HLS_MIME, size: 65536, detectedBy: "webRequest",
+    }]);
+  });
+
+  test("清单与资源遵循同一忽略规则，换站后不沿用之前的正文", () => {
     const tab = nextTab++;
     syncTabPageUrl(tab, page, "document");
-    const raw = { ...generic, type: "other" } as const;
-    expect(ingestResources(tab, page, [raw])).toBe(0);
-    addHlsPlaylist(tab, url, { children: [], segmentDirs: ["https://cdn.example/"] }, page);
-    expect(ingestResources(tab, page, [raw])).toBe(1);
-    expect(getResources(tab)[0].type).toBe("stream");
+    addHlsPlaylist(tab, "https://pixel.facebook.com/encfile", playlist, page, "fetch", 0);
+    expect(getResources(tab)).toHaveLength(0);
+    expect(getHlsPlaylists(tab)).toHaveLength(0);
+    addHlsPlaylist(tab, url, playlist, page, "xhr", 0);
+    expect(getResources(tab)[0].detectedBy).toBe("xhr-intercept");
     const next = "https://other.example/watch";
     syncTabPageUrl(tab, next, "document");
-    ingestResources(tab, next, [{ ...generic, mimeType: "video/mp4" }]);
+    ingestResources(tab, next, [{ ...generic, type: "video", mimeType: "video/mp4" }]);
     expect(getResources(tab)[0].mimeType).toBe("video/mp4");
   });
 

@@ -499,7 +499,9 @@ export default defineContentScript({
         case "hls": {
           const playlist = normalizeHlsPlaylist(detail.playlist);
           if (!isHttpUrl(detail.url) || !playlist) return;
-          swallow(sendAction({ action: "hlsObserved", url: detail.url, playlist, pageUrl: location.href }));
+          swallow(sendAction({
+            action: "hlsObserved", url: detail.url, playlist, pageUrl: location.href, via: detail.via,
+          }));
           return;
         }
         case "preempt":

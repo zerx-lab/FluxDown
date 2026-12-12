@@ -108,19 +108,40 @@ function isDrmKey(line: string): boolean {
   return format !== "identity";
 }
 
-/** 解析 m3u8 文本；不是 HLS 播放列表时返回 null。 */
-export function parseHlsPlaylist(text: string, baseUrl: string): HlsPlaylistInfo | null {
-  if (!text.trimStart().startsWith("#EXTM3U")) return null;
+/**
+ * 仅凭正文认定 HLS 时，普通 M3U 也有的 #EXTM3U 和 #EXTINF 不能单独作为证据。
+ * 已由 URL / 响应头识别的清单仍允许从简化文本提取分片关联。
+ */
+export function parseHlsResponse(text: string, url: string, mime: string): HlsPlaylistInfo | null {
+  return parseHlsPlaylist(text, url, { requireHlsTags: !hasHlsExtension(url) && !isHlsMime(mime) });
+}
+
+/** 已知播放列表只提取关联，嗅探未知响应还需验证主列表或媒体列表结构。 */
+export function parseHlsPlaylist(
+  text: string,
+  baseUrl: string,
+  { requireHlsTags = false } = {},
+): HlsPlaylistInfo | null {
+  if (!/^#EXTM3U[ \t]*(?:\r?\n|$)/.test(text.trimStart())) return null;
   const children = new Set<string>();
   const segmentDirs = new Set<string>();
   const variants: HlsVariant[] = [];
   let pendingVariant: Omit<HlsVariant, "url"> | null = null;
   let drm = false;
+  let mediaTag = false;
+  let pendingSegment = false;
+  let hasSegment = false;
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
     if (line.startsWith("#")) {
-      if (line.startsWith("#EXT-X-STREAM-INF")) {
+      if (requireHlsTags && !hasSegment && line.startsWith("#EXTINF:")) {
+        pendingSegment = /^#EXTINF:\s*\d+(?:\.\d*)?\s*(?:,|$)/.test(line);
+      }
+      if (requireHlsTags && !mediaTag) {
+        mediaTag = line === "#EXT-X-ENDLIST" || /^#EXT-X-(?:TARGETDURATION|MEDIA-SEQUENCE|VERSION):\s*\d+$/.test(line);
+      }
+      if (line.startsWith("#EXT-X-STREAM-INF:")) {
         const attrs = attributes(line);
         const resolution = /^(\d+)x(\d+)$/i.exec(attrs.RESOLUTION ?? "");
         const bandwidth = positiveNumber(attrs["AVERAGE-BANDWIDTH"]) ?? positiveNumber(attrs.BANDWIDTH);
@@ -132,7 +153,7 @@ export function parseHlsPlaylist(text: string, baseUrl: string): HlsPlaylistInfo
           ...(attrs.CODECS ? { codecs: attrs.CODECS } : {}),
           ...(attrs.AUDIO ? { audioGroup: true } : {}),
         };
-      } else if (line.startsWith("#EXT-X-MEDIA:") || line.startsWith("#EXT-X-I-FRAME-STREAM-INF")) {
+      } else if (line.startsWith("#EXT-X-MEDIA:") || line.startsWith("#EXT-X-I-FRAME-STREAM-INF:")) {
         const uri = uriAttribute(line);
         const url = uri ? absolute(uri, baseUrl) : null;
         if (url && children.size < MAX_CHILDREN) children.add(url);
@@ -147,6 +168,8 @@ export function parseHlsPlaylist(text: string, baseUrl: string): HlsPlaylistInfo
       continue;
     }
     const url = absolute(line, baseUrl);
+    if (url && pendingSegment && !pendingVariant) hasSegment = true;
+    pendingSegment = false;
     if (!url) {
       pendingVariant = null;
       continue;
@@ -163,6 +186,7 @@ export function parseHlsPlaylist(text: string, baseUrl: string): HlsPlaylistInfo
     if (dir) segmentDirs.add(dir);
   }
   if (children.size === 0 && segmentDirs.size === 0) return null;
+  if (requireHlsTags && children.size === 0 && !(mediaTag && hasSegment)) return null;
   const info: HlsPlaylistInfo = { children: [...children], segmentDirs: compactDirs([...segmentDirs]) };
   if (variants.length > 0) info.variants = variants;
   if (drm) info.protected = true;
