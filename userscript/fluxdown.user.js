@@ -389,7 +389,17 @@
   // ==========================================================================
 
   function gmRequest(opts) {
+    const timeout = opts.timeout ?? 8000;
     return new Promise((resolve, reject) => {
+      const settle = (finish, value) => {
+        if (timer === undefined) return;
+        clearTimeout(timer);
+        timer = undefined;
+        finish(value);
+      };
+      const onTimeout = () => settle(reject, new Error('timeout'));
+      // Tampermonkey can ignore its own timeout in fetch mode.
+      let timer = setTimeout(onTimeout, timeout);
       try {
         GM_xmlhttpRequest({
           method: opts.method || 'GET',
@@ -397,15 +407,15 @@
           headers: opts.headers || {},
           data: opts.data,
           ...(opts.redirect ? { redirect: opts.redirect } : {}),
-          timeout: opts.timeout || 8000,
+          timeout,
           anonymous: true,
-          onload: (r) => resolve(r),
-          onerror: (e) => reject(e),
-          onabort: () => reject(new Error('aborted')),
-          ontimeout: () => reject(new Error('timeout')),
+          onload: (r) => settle(resolve, r),
+          onerror: (e) => settle(reject, e),
+          onabort: () => settle(reject, new Error('aborted')),
+          ontimeout: onTimeout,
         });
       } catch (e) {
-        reject(e);
+        settle(reject, e);
       }
     });
   }
@@ -436,19 +446,11 @@
   }
   async function probeConnection(origin, previous) {
     let alive = false;
-    let timer;
     try {
-      // Tampermonkey can ignore its own timeout in fetch mode.
-      const timeout = 1500;
-      const r = await Promise.race([
-        gmRequest({ method: 'GET', url: `${origin}/ping`, timeout, redirect: 'error' }),
-        new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeout); }),
-      ]);
-      alive = r !== null && r.status >= 200 && r.status < 300;
+      const r = await gmRequest({ method: 'GET', url: `${origin}/ping`, timeout: 1500, redirect: 'error' });
+      alive = r.status >= 200 && r.status < 300;
     } catch (_) {
       alive = false;
-    } finally {
-      clearTimeout(timer);
     }
     if (origin === base() && lastPing === previous) {
       lastPing = { origin, alive, ts: Date.now() };
@@ -485,9 +487,10 @@
         return { outcome: 'accepted' };
       }
       // Only known pre-admission failures prove browser fallback is safe.
-      if ((status === 503 && reply?.success === false &&
-          reply.code === 'queue_full') ||
-          (reply?.success === false && reply.code == null && [400, 401, 403, 404].includes(status))) {
+      if (reply?.success === false &&
+          ((status === 503 && reply.code === 'queue_full') ||
+           (reply.code === 'capture_rejected' &&
+            (status === 400 || status === 401 || status === 403 || status === 404)))) {
         return { outcome: 'refused', status, code: reply.code };
       }
       return unconfirmedAdmission(origin);

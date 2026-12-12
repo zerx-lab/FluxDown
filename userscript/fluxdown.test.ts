@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 
 const script = await Bun.file(new URL("./fluxdown.user.js", import.meta.url)).text();
@@ -13,7 +14,10 @@ function loadUserscript(replies: (Reply | undefined | "stall")[], links: string[
   const settings = new Map<string, unknown>();
   const menus = new Map<string, () => Promise<void>>();
   const toast = Promise.withResolvers<string>();
-  let pingDeadline: (() => void) | undefined;
+  const notifications: string[] = [];
+  const stalled = Promise.withResolvers<Request>();
+  const deadlines = new Map<number, { callback: () => void; delay: number }>();
+  let nextTimer = 0;
   const window = { open: (url: string) => { opened.push(url); } };
   runInNewContext(script, {
     URL, window, location: new URL("https://example.test/"),
@@ -24,26 +28,39 @@ function loadUserscript(replies: (Reply | undefined | "stall")[], links: string[
     console: { log() {}, warn() {} },
     setInterval() {},
     setTimeout(callback: () => void, delay: number) {
-      if (delay === 1500) pingDeadline = callback;
+      const id = ++nextTimer;
+      deadlines.set(id, { callback, delay });
+      return id;
     },
-    clearTimeout() { pingDeadline = undefined; },
+    clearTimeout(id: number) { deadlines.delete(id); },
     GM_getValue: (key: string, fallback: unknown) => settings.get(key) ?? fallback,
     GM_setValue: (key: string, value: unknown) => settings.set(key, value),
     GM_registerMenuCommand: (name: string, run: () => Promise<void>) => menus.set(name, run),
-    GM_notification: ({ text }: { text: string }) => toast.resolve(text),
+    GM_notification: ({ text }: { text: string }) => {
+      notifications.push(text);
+      toast.resolve(text);
+    },
     GM_xmlhttpRequest(request: Request) {
       requests.push({ path: new URL(request.url).pathname, body: JSON.parse(request.data || "{}") });
       const reply = replies.shift();
-      if (reply === "stall") return;
-      if (reply) request.onload(reply);
+      if (reply === "stall") stalled.resolve(request);
+      else if (reply) request.onload(reply);
       else request.onerror(new Error("reply lost"));
     },
   });
   return {
-    window, requests, opened, menus, toast: toast.promise,
-    expirePing() {
-      if (!pingDeadline) throw new Error("Expected a script-owned ping deadline");
-      pingDeadline();
+    window, requests, opened, notifications, toast: toast.promise, stalled: stalled.promise,
+    expireDeadline(delay: number) {
+      const entry = [...deadlines].find(([, timer]) => timer.delay === delay);
+      if (!entry) throw new Error(`Expected a script-owned ${delay}ms deadline`);
+      const [id, { callback }] = entry;
+      deadlines.delete(id);
+      callback();
+    },
+    runMenu(caption: string) {
+      const run = [...menus].find(([name]) => name.includes(caption))?.[1];
+      if (!run) throw new Error(`Expected the ${caption} menu command`);
+      return run();
     },
   };
 }
@@ -52,16 +69,37 @@ const receipt = (status: number, body: object): Reply => ({ status, responseText
 
 test.each([
   ["lost reply", undefined],
-  ["unsigned 503", receipt(503, { success: false })],
+  ["unmarked 403", receipt(403, { success: false })],
+  ["unmarked 503", receipt(503, { success: false })],
+  ["queue code on 403", receipt(403, { success: false, code: "queue_full" })],
+  ["capture refusal code on 503", receipt(503, { success: false, code: "capture_rejected" })],
+  ["refusal code without explicit failure", receipt(403, { code: "capture_rejected" })],
   ["uncertain server reply", receipt(500, { success: false, message: "download admission uncertain" })],
   ["timeout response", receipt(408, { success: false })],
   ["malformed success", { status: 200, responseText: "<html>login</html>" }],
-  ["redirect target's refusal", { ...receipt(403, { success: false }), finalUrl: "http://127.0.0.1:17800/other" }],
+  ["redirect target's refusal", { ...receipt(403, { success: false, code: "capture_rejected" }), finalUrl: "http://127.0.0.1:17800/other" }],
 ] as const)("userscript does not reopen the download on %s", async (_name, reply) => {
   const app = loadUserscript([reply, receipt(200, {})]);
   app.window.open(target);
 
   expect(await app.toast).toContain("may have received");
+  expect(app.opened).toEqual([]);
+  expect(app.requests.map(({ path }) => path)).toEqual(["/download", "/ping"]);
+});
+
+test("userscript bounds a stalled POST and ignores a late refusal", async () => {
+  const app = loadUserscript(["stall", receipt(200, {})]);
+  app.window.open(target);
+
+  const request = await app.stalled;
+  app.expireDeadline(8000);
+  const message = await app.toast;
+  expect(message).toContain("may have received");
+
+  request.onload(receipt(403, { success: false, code: "capture_rejected" }));
+  await setImmediate();
+
+  expect(app.notifications).toEqual([message]);
   expect(app.opened).toEqual([]);
   expect(app.requests.map(({ path }) => path)).toEqual(["/download", "/ping"]);
 });
@@ -94,35 +132,41 @@ test("a manager that ignores the ping timeout cannot keep later probes stuck", a
   app.window.open(target);
   expect(await app.toast).toContain("may have received");
 
-  const testConnection = [...app.menus].find(([name]) => name.includes("Test connection"))?.[1];
-  if (!testConnection) throw new Error("Expected the connection-test menu command");
-  const coalesced = testConnection();
-  app.expirePing();
+  const coalesced = app.runMenu("Test connection");
+  app.expireDeadline(1500);
   await coalesced;
   expect(app.opened).toEqual([]);
   expect(app.requests.map(({ path }) => path)).toEqual(["/download", "/ping"]);
 
-  await testConnection();
+  await app.runMenu("Test connection");
   app.window.open("https://example.test/next.zip");
   expect(app.opened).toEqual([]);
   expect(app.requests.map(({ path }) => path)).toEqual(["/download", "/ping", "/ping", "/download"]);
 });
 
-test("userscript reopens the browser after the server proves the confirmation queue was full", async () => {
-  const app = loadUserscript([receipt(503, { success: false, code: "queue_full" })]);
+test.each([
+  [400, "capture_rejected", "returned status 400"],
+  [401, "capture_rejected", "missing or wrong token"],
+  [403, "capture_rejected", "missing or wrong token"],
+  [404, "capture_rejected", "capture is turned off"],
+  [503, "queue_full", "confirmation queue is full"],
+] as const)("userscript reopens the browser on proven refusal %i (%s)", async (status, code, reason) => {
+  const app = loadUserscript([receipt(status, { success: false, code })]);
   app.window.open(target);
 
-  expect(await app.toast).toContain("handed back to the browser");
+  const message = await app.toast;
+  expect(message).toContain(reason);
+  expect(message).toContain("handed back to the browser");
   expect(app.opened).toEqual([target]);
   expect(app.requests.map(({ path }) => path)).toEqual(["/download"]);
 });
 
-test("userscript stops after an uncertain batch without replaying the confirmed or possibly admitted links", async () => {
-  const links = Array.from({ length: 110 }, (_, i) => `https://example.test/${i}.zip`);
-  const app = loadUserscript([receipt(200, { success: true }), receipt(503, { success: false }), receipt(200, {})], links);
-  const batch = [...app.menus].find(([name]) => name.includes("Download all links"));
-  if (!batch) throw new Error("Expected the download-all menu command");
-  await batch[1]();
+const links = Array.from({ length: 110 }, (_, i) => `https://example.test/${i}.zip`);
+const accepted = receipt(200, { success: true });
+
+test.each([403, 503])("userscript stops a batch with an unmarked %i response", async (status) => {
+  const app = loadUserscript([accepted, receipt(status, { success: false }), receipt(200, {})], links);
+  await app.runMenu("Download all links");
 
   expect(await app.toast).toContain("50/110 confirmed; the last batch may have been received");
   expect(app.requests).toEqual([
@@ -130,5 +174,35 @@ test("userscript stops after an uncertain batch without replaying the confirmed 
     { path: "/download/batch", body: { urls: links.slice(50, 100), referrer: "https://example.test/", cookies: "" } },
     { path: "/ping", body: {} },
   ]);
+  expect(app.opened).toEqual([]);
+});
+
+test.each([
+  [403, "capture_rejected", "Sending interrupted; sent 50/110"],
+  [503, "queue_full", "confirmation queue is full; 50/110 confirmed"],
+] as const)("userscript stops a batch on proven refusal %i (%s)", async (status, code, message) => {
+  const app = loadUserscript([accepted, receipt(status, { success: false, code })], links);
+  await app.runMenu("Download all links");
+
+  expect(await app.toast).toContain(message);
+  expect(app.requests.map(({ path }) => path)).toEqual(["/download/batch", "/download/batch"]);
+  expect(app.opened).toEqual([]);
+});
+
+test("userscript stops a batch on a POST deadline and ignores late acceptance", async () => {
+  const app = loadUserscript([accepted, "stall", receipt(200, {})], links);
+  const done = app.runMenu("Download all links");
+
+  const request = await app.stalled;
+  app.expireDeadline(8000);
+  await done;
+  const message = await app.toast;
+  expect(message).toContain("50/110 confirmed; the last batch may have been received");
+
+  request.onload(accepted);
+  await setImmediate();
+
+  expect(app.notifications).toEqual([message]);
+  expect(app.requests.map(({ path }) => path)).toEqual(["/download/batch", "/download/batch", "/ping"]);
   expect(app.opened).toEqual([]);
 });
