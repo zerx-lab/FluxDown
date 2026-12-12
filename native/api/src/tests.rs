@@ -976,11 +976,11 @@ async fn download_batch_preserves_each_items_context_and_admission_order() {
             "cookies": "two=second",
             "headers": { "User-Agent": "test-browser" },
             "audioUrl": "https://b/audio",
-            "routingHints": { "contextUnknown": true },
         },
     ]);
     let mut payload = items.clone();
     payload[0]["url"] = json!(" \r\nhttps://a/1.zip\t\n ");
+    payload[1]["routingHints"] = json!({ "contextUnknown": true });
     let resp = server
         .send(&request(
             "POST",
@@ -1002,6 +1002,13 @@ async fn download_batch_preserves_each_items_context_and_admission_order() {
             assert_eq!(&submitted[key.as_str()], value, "field {key}");
         }
     }
+    assert!(submitted[0].routing_hints.is_none());
+    let hints = submitted[1]
+        .routing_hints
+        .expect("second item's routing hints");
+    assert!(hints.context_unknown);
+    assert!(!hints.page_referrer);
+    assert!(!hints.fallback_user_agent);
     assert!(submitted[1].body.is_none());
     assert!(submitted[1].method.is_none());
 }
