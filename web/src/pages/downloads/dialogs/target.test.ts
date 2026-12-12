@@ -53,6 +53,14 @@ describe('远端保存目录校验', () => {
 })
 
 describe('下发参数', () => {
+  test('only forwards the hint flag for a provisional, nonblank capture name', () => {
+    const input = { url: 'https://a/x', fileName: 'capture.pdf', nameIsHint: true }
+    expect(remoteDispatchParams('d', input, '')).toEqual({ toDevice: 'd', ...input })
+    expect(linkDispatchParams('fp', input, '')).toEqual({ fingerprint: 'fp', ...input })
+    expect(remoteDispatchParams('d', { ...input, nameIsHint: false }, '').nameIsHint).toBeUndefined()
+    expect(linkDispatchParams('fp', { ...input, fileName: ' ' }, '').nameIsHint).toBeUndefined()
+  })
+
   test('空目录省略 saveDir；空文件名省略 fileName', () => {
     expect(remoteDispatchParams('d', { url: 'http://x/a', fileName: ' ' }, '')).toEqual({ toDevice: 'd', url: 'http://x/a' })
     expect(remoteDispatchParams('d', { url: 'u', fileName: 'a.bin' }, ' /dl ')).toEqual({
