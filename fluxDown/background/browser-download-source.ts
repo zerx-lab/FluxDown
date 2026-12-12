@@ -272,9 +272,13 @@ export class BrowserDownloadSourceCapture {
     return request && this.sourcePage(request, referrer);
   }
 
-  takeDownload(originalUrl: string | undefined, finalUrl: string, referrer: string | undefined, startTime: string): BrowserDownloadSource | undefined {
+  takeDownload(
+    originalUrl: string | undefined, finalUrl: string, referrer: string | undefined, startTime: string, expectedRequestId?: string,
+  ): BrowserDownloadSource | undefined {
     const request = this.matchDownload(originalUrl, finalUrl, startTime);
-    if (request) return this.take(request, referrer);
+    if (request) return expectedRequestId === undefined || request.requestId === expectedRequestId
+      ? this.take(request, referrer) : undefined;
+    if (expectedRequestId !== undefined) return undefined;
     const policy = this.matchPolicyDownload(originalUrl, finalUrl, startTime);
     if (typeof policy === "object") this.retire(policy);
     return undefined;

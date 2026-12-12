@@ -251,10 +251,10 @@ export type SendChannel = "local" | "remote";
 
 export interface SendResult {
   success: boolean;
-  /** No definite reply: the app may already have started this download. */
-  outcomeUnknown?: true;
   /** 用户取消选择目标，尚未投递。 */
   cancelled?: true;
+  /** 已经可能投递，不能自动回退或再次发送。 */
+  deliveryUncertain?: true;
   message?: string;
   channel?: SendChannel;
   /** Confirmed acceptance across a successful batch submission. */

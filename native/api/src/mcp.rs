@@ -559,9 +559,9 @@ mod tests {
         }
         async fn submit_external(
             &self,
-            _req: DownloadRequest,
-        ) -> Result<Option<crate::service::CaptureReceipt>, ApiError> {
-            Ok(None)
+            _requests: Vec<DownloadRequest>,
+        ) -> Result<Value, ApiError> {
+            Ok(Value::Null)
         }
     }
 

@@ -1509,11 +1509,11 @@
           "link"
         ],
         "summary": "接收设备下载任务",
-        "description": "数据面（v2）：已配对设备下发下载任务（一次性投递）。**无 management token**，鉴权靠 `X-FluxLink-Device`/`X-FluxLink-Ts`/`X-FluxLink-Nonce`/`X-FluxLink-Tag`/`X-FluxLink-Enc: v2` 头：Tag 是每对设备独立密钥对 `fluxlink-v2\\n{METHOD}\\n{path}\\n{ts}\\n{nonce}\\n{sender_fp}\\n{receiver_fp}\\n{hex(sha256(密文 body))}` 的 HMAC-SHA256（绑定收发双方指纹）。\n\n请求体是对明文 JSON 任务描述做 ChaCha20-Poly1305 加密后的**二进制密文**（`Content-Type: application/octet-stream`，AAD 绑定方向、方法、路径、收发双方指纹与 nonce），非普通 JSON。**成功响应同样是封装后的二进制密文**（响应头 `X-FluxLink-Enc: v2`，AAD 绑定方向与请求 nonce，明文为 `{\"taskId\":…}`），发起方解封失败按鉴权失败处理。`Enc` 缺失或不是 `v2`（含旧的 `v1`）一律 401。",
+        "description": "数据面（v2）：已配对设备下发下载任务（一次性投递）。**无 management token**，鉴权靠 `X-FluxLink-Device`/`X-FluxLink-Ts`/`X-FluxLink-Nonce`/`X-FluxLink-Tag`/`X-FluxLink-Enc: v2` 头：Tag 是每对设备独立密钥对 `fluxlink-v2\\n{METHOD}\\n{path}\\n{ts}\\n{nonce}\\n{sender_fp}\\n{receiver_fp}\\n{hex(sha256(密文 body))}` 的 HMAC-SHA256（绑定收发双方指纹）。\n\n请求体是对明文 JSON 任务描述做 ChaCha20-Poly1305 加密后的**二进制密文**（`Content-Type: application/octet-stream`，AAD 绑定方向、方法、路径、收发双方指纹与 nonce），非普通 JSON。创建成功或建任务前的验证拒绝也会以密文返回（响应头 `X-FluxLink-Enc: v2`，AAD 绑定方向与请求 nonce）。无法认证响应时，不应重发可能已创建的任务。`Enc` 缺失或不是 `v2`（含旧的 `v1`）一律 401。",
         "operationId": "api_link_create_task",
         "responses": {
           "200": {
-            "description": "创建成功：封装后的 `{\"taskId\":…}`（二进制）"
+            "description": "封装的二进制回执：`{\"taskId\":…}` 表示已创建，`{\"validationError\":…}` 表示创建前拒绝"
           },
           "400": {
             "description": "载荷非法（含解密失败）",
@@ -3573,7 +3573,7 @@
           "takeover"
         ],
         "summary": "提交下载请求",
-        "description": "提交单个外部下载请求，进入下载确认流程。\n支持未设置 `application/json` Content-Type 的脚本请求。",
+        "description": "提交单个外部下载请求，进入下载确认流程或静默创建任务。\n仅带 `capture_rejected` 的上述 4xx 或带 `queue_full` 的 503 证明未受理；其他失败的 `data` 可能包含静默接管收据，请勿自动重发。\n支持未设置 `application/json` Content-Type 的脚本请求。",
         "operationId": "takeover_download",
         "requestBody": {
           "content": {
@@ -3587,17 +3587,181 @@
         },
         "responses": {
           "200": {
-            "description": "已受理，进入快速下载确认流程",
+            "description": "已受理，data 包含接管事务 ID 或静默接管收据",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ResultMessage"
+                  "$ref": "#/components/schemas/TakeoverReply"
                 }
               }
             }
           },
           "400": {
-            "description": "载荷非法或缺少 url",
+            "description": "载荷非法",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureRefusal"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "token 无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureRefusal"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "接管鉴权失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureRefusal"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "接管未启用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureRefusal"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "仅 queue_full 确认未受理；静默接管失败时可能包含收据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureUnavailable"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "tokenHeader": []
+          }
+        ]
+      }
+    },
+    "/download/batch": {
+      "post": {
+        "tags": [
+          "takeover"
+        ],
+        "summary": "批量提交下载请求",
+        "description": "支持共享下载上下文的 `{\"urls\":[...]}` 与逐项下载上下文的 `{\"items\":[{...}]}`。\n鉴权方式与 `/download` 相同。\n仅带 `capture_rejected` 的上述 4xx 或带 `queue_full` 的 503 证明未受理；其他失败的 `data` 可能包含部分静默接管收据，请勿自动重发。",
+        "operationId": "takeover_download_batch",
+        "responses": {
+          "200": {
+            "description": "已受理，data 包含接管事务 ID 或静默接管收据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverReply"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "载荷非法",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureRefusal"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "token 无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureRefusal"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "接管鉴权失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureRefusal"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "接管未启用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureRefusal"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "仅 queue_full 确认整批未受理；静默接管失败时可能包含部分收据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureUnavailable"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "tokenHeader": []
+          }
+        ]
+      }
+    },
+    "/download/status": {
+      "post": {
+        "tags": [
+          "takeover"
+        ],
+        "summary": "查询接管事务状态",
+        "description": "与 NMH `capture_status` 一致：结局不明返回 `uncertain`，未知事务 ID 返回 `unknown`。\n鉴权方式与 `/download` 相同。",
+        "operationId": "takeover_status",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CaptureStatusRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "data.statuses 按事务 ID 返回状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverReply"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "载荷非法或事务 ID 数量不在 1–256",
             "content": {
               "application/json": {
                 "schema": {
@@ -3618,43 +3782,6 @@
           },
           "403": {
             "description": "缺少 X-FluxDown-Client 头",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResultMessage"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "tokenHeader": []
-          }
-        ]
-      }
-    },
-    "/download/batch": {
-      "post": {
-        "tags": [
-          "takeover"
-        ],
-        "summary": "批量提交下载请求",
-        "description": "支持 `{\"urls\":[...]}` 与 `{\"items\":[{...}]}` 两种请求格式，\n多个请求合并为一次确认。鉴权方式与 `/download` 相同。",
-        "operationId": "takeover_download_batch",
-        "responses": {
-          "200": {
-            "description": "已受理",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResultMessage"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "载荷非法",
             "content": {
               "application/json": {
                 "schema": {
@@ -3806,6 +3933,26 @@
           "seriesTitle": {
             "type": "string",
             "default": ""
+          }
+        }
+      },
+      "BrowserSource": {
+        "type": "object",
+        "description": "Browser-observed navigation, independent from the transmitted HTTP Referer.",
+        "properties": {
+          "firstUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "pageUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
           }
         }
       },
@@ -4255,6 +4402,142 @@
           }
         }
       },
+      "CaptureNameHints": {
+        "type": "object",
+        "description": "Display-only naming candidates for the download confirmation form.",
+        "properties": {
+          "linkText": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pageTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CaptureReceipt": {
+        "type": "object",
+        "description": "Confirmed and uncertain results of a silent external capture, including\nthe untouched tail when the daemon stopped accepting requests.",
+        "required": [
+          "taskIds",
+          "accepted",
+          "createdCount",
+          "creationUnknown",
+          "rejected",
+          "unknown",
+          "unattempted"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "createdCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "creationUnknown": {
+            "type": "integer",
+            "description": "Accepted by an older daemon that did not report whether it inserted a task.",
+            "minimum": 0
+          },
+          "outcomeUnknown": {
+            "type": "boolean"
+          },
+          "rejected": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "taskIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "unattempted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unknown": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unsafeToReplay": {
+            "type": "boolean"
+          }
+        }
+      },
+      "CaptureRefusal": {
+        "type": "object",
+        "required": [
+          "success",
+          "message",
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        }
+      },
+      "CaptureStatusRequest": {
+        "type": "object",
+        "required": [
+          "transactionIds"
+        ],
+        "properties": {
+          "transactionIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "CaptureUnavailable": {
+        "type": "object",
+        "required": [
+          "success",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`queue_full` is the only replay-safe 503 response."
+          },
+          "data": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CaptureReceipt",
+                "description": "Partial or failed receipt from a silent submission."
+              }
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        }
+      },
       "CategoryRouteDto": {
         "type": "object",
         "description": "分类保存目录路由：外部捕获未指定保存目录时，agent 把 `custom_categories` 中与落点\n有关的规则随 `daemon.task.create` 交给 daemon；引擎建任务时按初始名定初始目录，\n下载完成、最终文件名确定后（插件改名、按响应推断的名字、HLS 转封装后的 `.mp4`）\n再按同一规则复核并把产物移入命中分类的目录。任务组成员与 BT / eD2K 任务不参与。\n\n匹配语义（唯一事实源为 agent `category_dir.rs` 与引擎 `category_route.rs`，两端共用\n夹具 `native/engine/src/fixtures/category_route_cases.json`）：网址规则固定优先于\n扩展名 / 正则分类（不看列表位置），网址规则之间按列表顺序取首个配置了目录且命中的；\n未被网址规则认领的任务再按文件名规则取首个配置了目录且命中的普通分类；都不命中时\n取「其他」的目录。",
@@ -4334,6 +4617,17 @@
               {
                 "$ref": "#/components/schemas/ArchiveMetadataDto",
                 "description": "Root metadata shared by all selected members, never per item."
+              }
+            ]
+          },
+          "browserSource": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BrowserSource",
+                "description": "Browser-observed navigation shared by all selected members."
               }
             ]
           },
@@ -4583,6 +4877,16 @@
               }
             ]
           },
+          "browserSource": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BrowserSource"
+              }
+            ]
+          },
           "cookies": {
             "type": "string"
           },
@@ -4621,6 +4925,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "nameHints": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CaptureNameHints",
+                "description": "Optional names observed by the browser. Never substitutes for `filename`."
+              }
             ]
           },
           "referrer": {
@@ -4854,6 +5169,10 @@
               "string",
               "null"
             ]
+          },
+          "nameIsHint": {
+            "type": "boolean",
+            "description": "Omitted or false means an explicitly provided `file_name`."
           },
           "saveDir": {
             "type": [
@@ -6794,6 +7113,23 @@
           }
         }
       },
+      "TakeoverReply": {
+        "type": "object",
+        "required": [
+          "success",
+          "message",
+          "data"
+        ],
+        "properties": {
+          "data": {},
+          "message": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        }
+      },
       "TaskDto": {
         "type": "object",
         "description": "任务信息（`GET /api/v1/tasks`、`GET /api/v1/tasks/{id}` 响应）。\n\n# Examples\n",
@@ -6891,6 +7227,10 @@
           "referrer": {
             "type": "string",
             "description": "Source page URL captured by the browser extension (empty = none)."
+          },
+          "requestMethod": {
+            "type": "string",
+            "description": "浏览器捕获的非 GET HTTP 方法（如 `\"POST\"`）；空串 = 普通 GET。\n前端据此在重试 / 恢复前提示用户可能重复提交表单。"
           },
           "rssSourceId": {
             "type": "string",

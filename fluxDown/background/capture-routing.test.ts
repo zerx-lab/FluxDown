@@ -51,6 +51,7 @@ if (process.env[isolated] !== "1") {
   const onBeforeRequest = event<[Request]>((details) => details.type);
   const onBeforeRedirect = event<[Redirect]>((details) => details.type);
   const onHeadersReceived = event<[Response]>((details) => details.type);
+  const onSendHeaders = event<[Browser.webRequest.OnSendHeadersDetails]>((details) => details.type);
   const onCompleted = event<[Request]>((details) => details.type);
   const onErrorOccurred = event<[Request]>((details) => details.type);
   const onCreated = event<[Item]>();
@@ -107,7 +108,7 @@ if (process.env[isolated] !== "1") {
         },
       },
       storage: { sync, local, onChanged },
-      webRequest: { onBeforeRequest, onBeforeRedirect, onHeadersReceived, onCompleted, onErrorOccurred, onSendHeaders: event() },
+      webRequest: { onBeforeRequest, onBeforeRedirect, onHeadersReceived, onCompleted, onErrorOccurred, onSendHeaders },
       tabs: { get: async () => ({ url: await coldTabPage }) },
       cookies: { getAll: async () => [] },
       notifications: {
@@ -134,10 +135,10 @@ if (process.env[isolated] !== "1") {
 
   const { browserDownloadSource } = await import("./browser-download-source");
   const { downloadNameHints } = await import("./download-name-hints");
-  const { installIntercept, isInterceptActive, responseDownloadCache, setInterceptListenersActive } = await import("./intercept");
+  const { markAppUp } = await import("./breaker");
+  const { installIntercept, isInterceptActive, setInterceptListenersActive } = await import("./intercept");
   const { installMessages } = await import("./messages");
   const { installRequestCache, requestRecordCache } = await import("./request-cache");
-  const { recordCapturedRequest } = await import("./request-record");
   const { getCachedProfiles, getCachedSettings, installSettingsCacheListener } = await import("./settings-cache");
   const { installSniff } = await import("./sniff");
   const { loadServiceWorkerScopes } = await import("./sw-scopes");
@@ -181,7 +182,8 @@ if (process.env[isolated] !== "1") {
     useWireDelivery = false;
     nativeDownloadReply = { ...rejection, data: { quiet: true } };
     searched = undefined;
-    responseDownloadCache.clear();
+    requestRecordCache.clear();
+    markAppUp();
     setInterceptListenersActive(false);
     setInterceptListenersActive(true);
   });
@@ -206,18 +208,20 @@ if (process.env[isolated] !== "1") {
 
   function request(type: Request["type"], url: string, requestId = `request-${seq}`): Request {
     return {
-      type, requestId, url, tabId: seq, frameId: 0, method: "GET", initiator: "https://press.test",
+      type, requestId, url, tabId: seq, frameId: 0, method: "GET", timeStamp: Date.now(), initiator: "https://press.test",
     } as Request;
   }
 
   function headers(details: Request, responseHeaders: Browser.webRequest.HttpHeader[] = []) {
-    return onHeadersReceived.emit({ ...details, statusCode: 200, responseHeaders } as Response);
+    const timeStamp = Date.now();
+    onSendHeaders.emit({ ...details, timeStamp, requestHeaders: [] } as Browser.webRequest.OnSendHeadersDetails);
+    return onHeadersReceived.emit({ ...details, timeStamp, statusCode: 200, responseHeaders } as Response);
   }
 
   function download(url: string, finalUrl = url, referrer?: string): Item {
     return {
       id: seq, url, finalUrl, referrer, startTime: new Date().toISOString(), state: "in_progress",
-      fileSize: 128, mime: "text/plain", filename: "notice.txt",
+      fileSize: 128, mime: "", filename: "notice.txt",
     } as Item;
   }
 
@@ -232,14 +236,13 @@ if (process.env[isolated] !== "1") {
   const drain = () => new Promise<void>((resolve) => setImmediate(resolve));
   const currentPolicy = () => Promise.all([getCachedSettings(), getCachedProfiles()]);
 
-  const paths = ["cached fallback", "metadata fallback", "warm filename", "cold filename"] as const;
+  const paths = ["onCreated", "warm filename", "cold filename"] as const;
   type InterceptPath = (typeof paths)[number];
   const attachment = [{ name: "Content-Type", value: "application/octet-stream" }];
 
   async function decideDownload(item: Item, path: InterceptPath): Promise<void> {
     searched = item;
-    if (path === "cached fallback" || path === "metadata fallback") {
-      if (path === "metadata fallback") responseDownloadCache.delete(item.finalUrl ?? item.url);
+    if (path === "onCreated") {
       onCreated.emit(item);
       await drain();
       return;
@@ -266,9 +269,9 @@ if (process.env[isolated] !== "1") {
   ])("quiet desktop rejection preserves browser retry policy: %o", async ({ fallbackOnReject, channel }) => {
     sync.data.settings = { ...sync.data.settings as object, fallbackOnReject, notifyLocalTask: true };
 
-    const outcome = await sendToFluxDown({ url: href, origin: "intercept", channel });
+    const outcome = await sendToFluxDown({ url: href, filename: "report.pdf", origin: "intercept", channel });
     expect(outcome).toMatchObject(rejection);
-    await fallbackAfterSendFailure(outcome, href, "report.pdf", false, channel);
+    await fallbackAfterSendFailure(outcome);
 
     expect(notices).toEqual([]);
     expect(retried).toEqual(fallbackOnReject && !channel ? [{
@@ -283,7 +286,7 @@ if (process.env[isolated] !== "1") {
 
     const outcome = await sendToFluxDown({ url: href, origin: "intercept" });
     expect(outcome).toMatchObject(rejection);
-    await fallbackAfterSendFailure(outcome, href);
+    await fallbackAfterSendFailure(outcome);
 
     expect(notices).toEqual([expect.objectContaining({ message: expect.stringContaining("queue_full") })]);
     expect(retried).toEqual([]);
@@ -304,8 +307,11 @@ if (process.env[isolated] !== "1") {
     const item = download(href, href, PAGE);
     try {
       expect(await effectiveRemoteMode()).toBe("fallback");
+      const details = request("main_frame", href);
+      onBeforeRequest.emit(details);
+      headers(details, attachment);
       for (const id of [item.id, item.id + 1000]) {
-        searched = { ...item, id };
+        searched = { ...item, id, startTime: new Date().toISOString() };
         onDeterminingFilename.emit(searched, () => {});
         await drain();
       }
@@ -314,20 +320,21 @@ if (process.env[isolated] !== "1") {
         expect.objectContaining({ url: href }),
       ]);
       expect(retried).toEqual([]);
-      expect(remoteFetch).not.toHaveBeenCalled();
-      expect(local.data.stats).toBeUndefined();
-      expect(notices).toEqual([expect.objectContaining({ message: t("notify.captureOutcomeUnknown") })]);
+      expect(remoteFetch.mock.calls.map(([address, init]) => [address, init?.method])).toEqual([
+        [`${remoteUrl}/ping`, "GET"],
+      ]);
+      expect(local.data.stats).toMatchObject({ sent: 0, failed: 1 });
+      expect(notices).toEqual([expect.objectContaining({ message: t("notify.deliveryUncertainDetail") })]);
     } finally {
       remoteFetch.mockRestore();
     }
   });
 
   test("a browser POST response is not cancelled or replayed", async () => {
-    const item = download(href, href, PAGE);
-    recordCapturedRequest(requestRecordCache, href, "POST", {
-      kind: "formData", fields: { id: ["42"] },
-    }, Date.now());
-    await decideDownload(item, "cold filename");
+    const details = { ...request("main_frame", href), method: "POST", requestBody: { formData: { id: ["42"] } } };
+    onBeforeRequest.emit(details);
+    headers(details, attachment);
+    await decideDownload(download(href, href, PAGE), "cold filename");
     expect(cancelled).toEqual([]);
     expect(sent).toEqual([]);
     expect(retried).toEqual([]);
@@ -337,7 +344,7 @@ if (process.env[isolated] !== "1") {
     nativeBatchReplies = [{ success: true }, lostReply];
     const items = Array.from({ length: 2_001 }, (_, id) => ({ url: `https://press.test/item/${id}` }));
     expect(await sendBatchDownloadRequest(items, "local")).toMatchObject({
-      success: false, outcomeUnknown: true, skippedBatchItems: 1, channel: "local",
+      success: false, deliveryUncertain: true, skippedBatchItems: 1, channel: "local",
     });
     expect(nativeFrames.map((frame) => frame.action)).toEqual(["batch_download", "batch_download"]);
   });
@@ -352,7 +359,7 @@ if (process.env[isolated] !== "1") {
 
     const result = await downloadManualUrls(urls, undefined, undefined, "local");
     expect(result.success).toBe(false);
-    expect(result.outcomeUnknown).toBeUndefined();
+    expect(result.deliveryUncertain).toBeUndefined();
     expect(result.message).toContain(t("notify.batchSentDetail", { count: "1" }));
     expect(result.message).toContain(t("notify.batchNotSubmitted", { count: "999" }));
     expect(result.message).toContain("app_not_running");
@@ -408,13 +415,13 @@ if (process.env[isolated] !== "1") {
       const urls = [1, 2, 3].map((id) => `https://press.test/item/${id}?${query}`);
       for (let id = 3; id < count; id++) urls.push(`https://press.test/short/${id}`);
       const skipped = t("notify.batchNotSubmitted", { count: String(count - 2) });
-      const failure = unknown ? t("notify.captureOutcomeUnknown") : rejection.message;
+      const failure = unknown ? t("notify.deliveryUncertainDetail") : rejection.message;
 
       const result = await downloadManualUrls(urls, undefined, undefined, "local");
       expect(result.success).toBe(false);
       expect(result.message).toContain(skipped);
       expect(result.message).toContain(failure);
-      expect(Boolean(result.outcomeUnknown)).toBe(unknown);
+      expect(Boolean(result.deliveryUncertain)).toBe(unknown);
       expect(nativeFrames.filter((frame) => frame.action === "batch_download")).toHaveLength(2);
       expect(notices).toEqual([expect.objectContaining({ message: unknown ? result.message : skipped })]);
     },
@@ -430,18 +437,25 @@ if (process.env[isolated] !== "1") {
       remoteVerified: new Bun.CryptoHasher("sha256")
         .update(JSON.stringify([remoteUrl, remoteToken])).digest("hex"),
     };
-    const remoteFetch = spyOn(globalThis, "fetch").mockImplementation(async () =>
-      Response.json(unknown ? lostReply : rejection, { status: 503 }));
+    const remoteFetch = spyOn(globalThis, "fetch").mockImplementation(async (address) =>
+      String(address).endsWith("/ping")
+        ? Response.json({ message: "pong" })
+        : Response.json(unknown ? lostReply : { ...rejection, code: "queue_full" }, { status: 503 }));
     try {
       expect(await effectiveRemoteMode()).toBe("always");
+      const details = request("main_frame", href);
+      onBeforeRequest.emit(details);
+      headers(details, attachment);
       const item = download(href);
       searched = item;
       onDeterminingFilename.emit(item, () => {});
       await drain();
 
       expect(cancelled).toEqual([item.id]);
-      expect(remoteFetch).toHaveBeenCalledTimes(1);
-      expect(remoteFetch.mock.calls[0]?.[0]).toBe(`${remoteUrl}/download`);
+      expect(remoteFetch.mock.calls.map(([address, init]) => [address, init?.method])).toEqual([
+        [`${remoteUrl}/download`, "POST"],
+        ...(unknown ? [[`${remoteUrl}/ping`, "GET"]] : []),
+      ]);
       expect(nativeFrames).toEqual([]);
       expect(retried.map((retry) => retry.url)).toEqual(unknown ? [] : [href]);
     } finally {
@@ -460,7 +474,7 @@ if (process.env[isolated] !== "1") {
       expect(await sendBatchDownloadRequest(
         mixed ? [...items, { url: PAGE, filename: "page.txt" }] : items,
         remote,
-      )).toMatchObject({ success: false, outcomeUnknown: true, channel: "remote" });
+      )).toMatchObject({ success: false, deliveryUncertain: true, channel: "remote" });
       expect(remoteFetch.mock.calls.map(([url]) => url).sort()).toEqual([
         ...(mixed ? [`${remote.remoteUrl}/download`] : []),
         `${remote.remoteUrl}/download/batch`,
@@ -470,7 +484,7 @@ if (process.env[isolated] !== "1") {
     }
   });
 
-  test("a definite HTTP partial batch stays definite when another unit succeeds", async () => {
+  test("an unmarked HTTP partial batch keeps counts without authorizing replay", async () => {
     const items = [{ url: href }, { url: file }, { url: "https://press.test/untouched.zip" }];
     const remote = { remoteUrl: "https://remote.test", remoteToken: "test-token" };
     const receipt = {
@@ -487,7 +501,7 @@ if (process.env[isolated] !== "1") {
         success: false, unsafeToReplay: true, acceptedBatchItems: 2, skippedBatchItems: 1,
         message: rejection.message, captureReceipt: receipt, channel: "remote",
       });
-      expect(result.outcomeUnknown).toBeUndefined();
+      expect(result.deliveryUncertain).toBe(true);
     } finally {
       remoteFetch.mockRestore();
     }
@@ -500,15 +514,23 @@ if (process.env[isolated] !== "1") {
     const unrelated = request("other", "https://press.test/favicon", `unrelated-${seq}`);
     onBeforeRequest.emit(unrelated);
     onBeforeRedirect.emit({ ...unrelated, statusCode: 302, redirectUrl: href } as Redirect);
-    onBeforeRequest.emit({ ...unrelated, url: href });
-    onBeforeRequest.emit({ ...request("other", href, `subframe-${seq}`), frameId: 2 });
+    const unrelatedFinal = { ...unrelated, url: href };
+    onBeforeRequest.emit(unrelatedFinal);
+    headers(unrelatedFinal, [{ name: "Content-Type", value: "image/x-icon" }]);
+    const subframe = { ...request("other", href, `subframe-${seq}`), frameId: 2 };
+    onBeforeRequest.emit(subframe);
+    headers(subframe, [{ name: "Content-Type", value: "text/html" }]);
     const first = request("other", href);
     onBeforeRequest.emit(first);
     onBeforeRedirect.emit({ ...first, statusCode: 302, redirectUrl: file } as Redirect);
     const last = request("other", file);
     onBeforeRequest.emit(last);
-    headers(last, [{ name: "Content-Type", value: "text/plain" }]);
+    headers(last, [
+      { name: "Content-Type", value: "text/plain" },
+      { name: "Content-Disposition", value: "attachment; filename=official-notice.txt" },
+    ]);
     const item = download(href, file, PAGE);
+    searched = item;
     const suggest = mock(() => {});
     onDeterminingFilename.emit(item, suggest);
     expect(browserDownloadSource.peekDownloadPage(href, file, undefined, item.startTime)).toBeUndefined();
@@ -520,7 +542,7 @@ if (process.env[isolated] !== "1") {
     await drain();
     expect(cancelled).toEqual([item.id]);
     expect(sent).toMatchObject([{
-      url: file, originalUrl: href, referrer: PAGE,
+      url: file, filename: "official-notice.txt", referrer: PAGE,
       nameHints: { linkText: "December notice", pageTitle: "Announcements" },
       browserSource: { pageUrl: PAGE, firstUrl: href },
     }]);
@@ -549,7 +571,8 @@ if (process.env[isolated] !== "1") {
       const details = request("other", href);
       onBeforeRequest.emit(details);
       headers(details, [{ name: "Content-Type", value: "text/plain" }]);
-      onDeterminingFilename.emit(download(href, href, PAGE), () => {});
+      searched = download(href, href, PAGE);
+      onDeterminingFilename.emit(searched, () => {});
       await drain();
       expect(sent).toMatchObject([{
         url: href,
@@ -607,7 +630,6 @@ if (process.env[isolated] !== "1") {
       await drain();
       expect(cancelled).toEqual([]);
 
-      responseDownloadCache.delete(file);
       const suggest = mock(() => {});
       onDeterminingFilename.emit(item, suggest);
       await drain();
@@ -647,7 +669,7 @@ if (process.env[isolated] !== "1") {
     }
   });
 
-  const longAttachmentPaths = process.env.FIREFOX ? ["cached fallback", "metadata fallback"] as const : paths;
+  const longAttachmentPaths = process.env.FIREFOX ? ["onCreated"] as const : paths;
   test.each(longAttachmentPaths)(
     `${process.env.FIREFOX ? "Firefox" : "Chromium"} keeps Never intercept for a long attachment redirect without Referer (%s)`,
     async (path) => {
@@ -673,7 +695,7 @@ if (process.env[isolated] !== "1") {
     },
   );
 
-  test.each(["cached fallback", "metadata fallback", "filename"])(
+  test.each(["onCreated", "filename"])(
     "an attachment keeps its original Never intercept policy under unrelated response pressure (%s)",
     async (path) => {
       local.data[profilesKey] = { "press.test": { intercept: "never" }, "cdn.test": { intercept: "always" } };
@@ -690,7 +712,6 @@ if (process.env[isolated] !== "1") {
         headers(other);
       }
 
-      if (path === "metadata fallback") responseDownloadCache.delete(file);
       searched = item;
       const suggest = mock(() => {});
       if (path === "filename") onDeterminingFilename.emit(item, suggest);
@@ -837,12 +858,12 @@ if (process.env[isolated] !== "1") {
       const allowed = { ...request("other", file), originUrl: allowedPage, initiator: allowedPage };
       onBeforeRequest.emit(allowed);
       if (responseSeen) headers(allowed, [{ name: "Content-Type", value: "text/plain" }]);
-      const item = download(file);
+      const item = { ...download(file), mime: "text/plain" };
       await decideDownload(item, path);
 
-      expect(cancelled).toEqual([item.id]);
-      expect(sent).toMatchObject([{ url: file, origin: "intercept" }]);
-      expect(sent[0].browserSource).toBeUndefined();
+      expect(cancelled).toEqual(responseSeen ? [item.id] : []);
+      if (responseSeen) expect(sent).toMatchObject([{ url: file, origin: "intercept", browserSource: undefined }]);
+      else expect(sent).toEqual([]);
     },
   );
 
@@ -855,12 +876,14 @@ if (process.env[isolated] !== "1") {
       const navigation = request("main_frame", file);
       syncTabPageUrl(navigation.tabId, PAGE, "document");
       onBeforeRequest.emit(navigation);
-      onBeforeRequest.emit({
+      const originless = {
         ...request("other", file, `originless-${seq}`), tabId: navigation.tabId + 1_000,
         originUrl: undefined, initiator: undefined,
-      });
+      };
+      onBeforeRequest.emit(originless);
       headers(navigation, attachment);
-      const item = download(file);
+      headers(originless, [{ name: "Content-Type", value: "text/plain" }]);
+      const item = { ...download(file), mime: "application/octet-stream" };
       await decideDownload(item, path);
       expect(cancelled).toEqual(policy === "never" ? [] : [item.id]);
       if (policy === "always") expect(sent).toMatchObject([{ url: file, browserSource: undefined }]);
@@ -888,13 +911,13 @@ if (process.env[isolated] !== "1") {
       { name: "Content-Type", value: "text/html" },
     ]);
     const item = { ...download(url), mime: "text/html", filename: "page.html" };
-    await decideDownload(item, "cached fallback");
+    await decideDownload(item, "onCreated");
     expect(cancelled).toEqual(competing ? [] : [item.id]);
     expect(sent).toHaveLength(competing ? 0 : 1);
   });
 
   if (process.env.FIREFOX) {
-    test.each(["cached fallback", "metadata fallback"] as const)(
+    test.each(["onCreated"] as const)(
       "Firefox final-only redirect keeps the click's filename suggestions and browser source (%s)",
       async (path) => {
         syncTabPageUrl(seq, PAGE, "document");
@@ -915,7 +938,8 @@ if (process.env[isolated] !== "1") {
         await decideDownload(item, path);
         expect(cancelled).toEqual([item.id]);
         expect(sent).toMatchObject([{
-          url: file, originalUrl: undefined, referrer: PAGE,
+          url: file, referrer: PAGE,
+          capturedRequest: { originalUrl: href, url: file },
           browserSource: { pageUrl: PAGE, firstUrl: href },
           nameHints: { linkText: "December notice", pageTitle: "Announcements" },
         }]);
@@ -923,7 +947,7 @@ if (process.env[isolated] !== "1") {
     );
 
     test.each(
-      (["cached fallback", "metadata fallback"] as const)
+      (["onCreated"] as const)
         .flatMap((path) => [false, true].map((competing) => [path, competing] as const)),
     )("Firefox final-only redirect applies Never intercept with a possible matching origin (%s, competing=%s)",
       async (path, competing) => {
@@ -951,7 +975,7 @@ if (process.env[isolated] !== "1") {
       },
     );
 
-    test.each(["cached fallback", "metadata fallback"] as const)(
+    test.each(["onCreated"] as const)(
       "Firefox cold blocking defers same-origin exclusion agreement to download interception (%s)",
       async (path) => {
         local.data[profilesKey] = { "press.test": { intercept: "never" }, "cdn.test": { intercept: "always" } };
@@ -986,7 +1010,7 @@ if (process.env[isolated] !== "1") {
           expect(headers(details, attachment)).toBeUndefined();
           onCompleted.emit(details);
           const item = { ...download(file), id: 10_000 + i, startTime: new Date(now).toISOString() };
-          await decideDownload(item, "cached fallback");
+          await decideDownload(item, "onCreated");
           expect(cancelled).toEqual([]);
           expect(sent).toEqual([]);
           now += 100;
@@ -1009,7 +1033,7 @@ if (process.env[isolated] !== "1") {
     });
   }
 
-  test("fallback B ignores an unrelated tab's cached response for a newly revealed final URL", async () => {
+  test("fallback does not take over a newly revealed final URL without a matching request", async () => {
     local.data[profilesKey] = { "press.test": { intercept: "never" } };
     await currentPolicy();
     const unrelatedTab = 1000 + seq;
@@ -1024,12 +1048,8 @@ if (process.env[isolated] !== "1") {
     onCreated.emit(item);
     await drain();
 
-    expect(cancelled).toEqual([item.id]);
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ url: file, originalUrl: url, origin: "intercept" });
-    expect(sent[0].referrer).toBeUndefined();
-    expect(sent[0].browserSource).toBeUndefined();
-    expect(sent[0].nameHints).toBeUndefined();
+    expect(cancelled).toEqual([]);
+    expect(sent).toEqual([]);
   });
 
   test.each(paths)("a restarted worker honors Never intercept for an orphaned cross-origin response (%s)", async (path) => {

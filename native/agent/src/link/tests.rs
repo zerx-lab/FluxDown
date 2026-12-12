@@ -101,8 +101,8 @@ impl ApiHost for LinkOnlyHost {
     }
     async fn submit_external(
         &self,
-        _req: DownloadRequest,
-    ) -> Result<Option<fluxdown_api::service::CaptureReceipt>, ApiError> {
+        _requests: Vec<DownloadRequest>,
+    ) -> Result<serde_json::Value, ApiError> {
         Err(ApiError::Unavailable)
     }
 

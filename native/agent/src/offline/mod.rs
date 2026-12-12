@@ -36,12 +36,12 @@ use fluxdown_protocol::{
     ResolveSourceResponse, RpcErrorData, ServiceEvent, SiteAuthCredentialDto, WsServerMsg, method,
 };
 use reqwest::Method;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::capture::CaptureOutcome;
 use crate::cloud::{CloudApi, CloudError, RequestEpoch, encode_path_segment};
 use crate::daemon_client::DaemonClient;
 use crate::event_hub::AgentEventHub;
@@ -78,8 +78,7 @@ impl OfflineDaemon for DaemonClient {
 pub(crate) trait OfflineCaptures: Send + Sync {
     /// 取出待确认事务的捕获原请求；之后它不再出现在确认队列。
     async fn take(&self, transaction_id: &str) -> Result<DownloadRequest, RpcErrorData>;
-    /// 记结局：`true` = 离线任务已建成（`accepted`），否则 `failed`（浏览器扩展据此回退）。
-    fn settle(&self, transaction_id: &str, created: bool);
+    fn settle(&self, transaction_id: &str, outcome: CaptureOutcome);
 }
 
 #[async_trait::async_trait]
@@ -102,8 +101,8 @@ impl OfflineCaptures for crate::capture::CaptureService {
             })
     }
 
-    fn settle(&self, transaction_id: &str, created: bool) {
-        self.settle_offline(transaction_id, created);
+    fn settle(&self, transaction_id: &str, outcome: CaptureOutcome) {
+        self.settle_offline(transaction_id, outcome);
     }
 }
 
@@ -111,12 +110,20 @@ impl OfflineCaptures for crate::capture::CaptureService {
 struct Settle<'a> {
     captures: &'a dyn OfflineCaptures,
     transaction_id: &'a str,
+    may_have_sent: bool,
     created: bool,
 }
 
 impl Drop for Settle<'_> {
     fn drop(&mut self) {
-        self.captures.settle(self.transaction_id, self.created);
+        let outcome = if self.created {
+            CaptureOutcome::Accepted
+        } else if self.may_have_sent {
+            CaptureOutcome::Uncertain
+        } else {
+            CaptureOutcome::Failed
+        };
+        self.captures.settle(self.transaction_id, outcome);
     }
 }
 
@@ -207,9 +214,7 @@ impl OfflineService {
             return Ok(OfflineQuotaDto::default());
         }
         let epoch = self.cloud.request_epoch();
-        let quota: cloud::CloudQuota = self
-            .request(Method::GET, QUOTA_PATH, None::<&()>, epoch, None)
-            .await?;
+        let quota: cloud::CloudQuota = self.request(Method::GET, QUOTA_PATH, epoch).await?;
         Ok(cloud::quota_dto(quota))
     }
 
@@ -231,9 +236,7 @@ impl OfflineService {
             path.push_str("&cursor=");
             path.push_str(&encode_path_segment(cursor));
         }
-        let page: cloud::CloudPage = self
-            .request(Method::GET, &path, None::<&()>, epoch, None)
-            .await?;
+        let page: cloud::CloudPage = self.request(Method::GET, &path, epoch).await?;
         let local = self.local_files().await;
         Ok(OfflineTaskPageDto {
             signed_in: true,
@@ -277,18 +280,18 @@ impl OfflineService {
             } else {
                 None
             };
-            return self.post_create(&params, request, epoch).await;
+            return self.post_create(&params, request, epoch, None).await;
         };
         let captured = captures.take(&capture_id).await?;
-        // 取出后必须记下结局；请求在途被取消（future 被丢弃）时按失败记，扩展不会一直等。
+        // 取出后必须记下结局，取消也按创建请求是否可能已送达来记。
         let mut settle = Settle {
             captures,
             transaction_id: &capture_id,
+            may_have_sent: false,
             created: false,
         };
-        let result = self.create_captured(params, captured, form, epoch).await;
-        settle.created = result.is_ok();
-        result
+        self.create_captured(params, captured, form, epoch, &mut settle)
+            .await
     }
 
     /// 以捕获原请求为底建任务：来源地址恒取捕获地址（表单看不到 method / body，不能改它），
@@ -305,6 +308,7 @@ impl OfflineService {
         captured: DownloadRequest,
         form: Option<OfflineHttpRequestDto>,
         epoch: RequestEpoch,
+        settle: &mut Settle<'_>,
     ) -> Result<OfflineCreateResultDto, RpcErrorData> {
         let audio_url = captured
             .audio_url
@@ -329,7 +333,8 @@ impl OfflineService {
             Some(url) => self.source_request(url, context).await?,
             None => None,
         };
-        self.post_create(&params, request, epoch).await
+        self.post_create(&params, request, epoch, Some(settle))
+            .await
     }
 
     /// 把链接交 daemon 的插件无人值守解析；命中且成功时替换来源地址 / 音频轨、补任务名并把解析
@@ -443,6 +448,7 @@ impl OfflineService {
         params: &OfflineCreateParams,
         request: Option<request::SourceRequest>,
         epoch: RequestEpoch,
+        mut settle: Option<&mut Settle<'_>>,
     ) -> Result<OfflineCreateResultDto, RpcErrorData> {
         let timeout =
             (params.source.kind == OfflineSourceKind::Torrent).then_some(CREATE_TORRENT_TIMEOUT);
@@ -451,9 +457,24 @@ impl OfflineService {
             name: params.name.as_deref(),
             request,
         };
-        let created: cloud::CloudCreated = self
-            .request(Method::POST, TASKS_PATH, Some(&body), epoch, timeout)
-            .await?;
+        let mut direct_send = false;
+        let may_have_sent = settle
+            .as_mut()
+            .map_or(&mut direct_send, |settle| &mut settle.may_have_sent);
+        let result = self
+            .cloud
+            .offline_create(TASKS_PATH, &body, epoch, timeout, may_have_sent)
+            .await;
+        let created: cloud::CloudCreated = result.map_err(|error| {
+            let mut data = cloud_error(error);
+            if *may_have_sent {
+                data.retryable = false;
+            }
+            data
+        })?;
+        if let Some(settle) = settle {
+            settle.created = true;
+        }
         let local = self.local_files().await;
         let fetched = local.get(&created.task.id);
         Ok(OfflineCreateResultDto {
@@ -477,13 +498,7 @@ impl OfflineService {
         let task_id = valid_task_id(task_id)?;
         let epoch = self.signed_in().await?;
         let deleted: Result<Value, RpcErrorData> = self
-            .request(
-                Method::DELETE,
-                &task_path(task_id),
-                None::<&()>,
-                epoch,
-                None,
-            )
+            .request(Method::DELETE, &task_path(task_id), epoch)
             .await;
         match deleted {
             Ok(_) => {}
@@ -1178,8 +1193,7 @@ impl OfflineService {
         task_id: &str,
         epoch: RequestEpoch,
     ) -> Result<cloud::CloudTask, RpcErrorData> {
-        self.request(Method::GET, &task_path(task_id), None::<&()>, epoch, None)
-            .await
+        self.request(Method::GET, &task_path(task_id), epoch).await
     }
 
     /// 签发一个文件的下载地址；`exclude` = 上一次故障的交付域名。
@@ -1195,9 +1209,7 @@ impl OfflineService {
             path.push_str("&exclude=");
             path.push_str(&encode_path_segment(domain));
         }
-        let issued: cloud::CloudFileUrl = self
-            .request(Method::GET, &path, None::<&()>, epoch, None)
-            .await?;
+        let issued: cloud::CloudFileUrl = self.request(Method::GET, &path, epoch).await?;
         let allow_http = self.cloud.endpoint().base_url.starts_with("http://");
         if !delivery_url_ok(&issued.url, allow_http) || !delivery_headers_ok(&issued.headers) {
             tracing::warn!("FluxCloud returned an unusable offline download address");
@@ -1235,16 +1247,14 @@ impl OfflineService {
         }
     }
 
-    async fn request<P: Serialize, R: DeserializeOwned>(
+    async fn request<R: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
-        body: Option<&P>,
         epoch: RequestEpoch,
-        timeout: Option<Duration>,
     ) -> Result<R, RpcErrorData> {
         self.cloud
-            .offline_request(method, path, body, epoch, timeout)
+            .offline_request(method, path, epoch)
             .await
             .map_err(cloud_error)
     }

@@ -30,15 +30,19 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
       if (target === null) return CANCELLED_SELECTION;
 
       let failure: SendResult | undefined;
+      let deliveryUncertain: true | undefined;
       for (const { candidateId, variantId } of candidates) {
         const result = await sendCandidate(tabId, candidateId, variantId, target);
-        if (!result.success && (!failure || result.outcomeUnknown)) failure = result;
+        deliveryUncertain ||= result.deliveryUncertain;
+        if (!result.success) failure ??= result;
       }
       if (resourceIds.length > 0) {
         const result = await sendResources(tabId, resourceIds, target);
-        if (!result.success && (!failure || result.outcomeUnknown)) failure = result;
+        deliveryUncertain ||= result.deliveryUncertain;
+        if (!result.success) failure ??= result;
       }
-      return failure ?? { success: true };
+      const result = failure ?? { success: true };
+      return deliveryUncertain ? { ...result, deliveryUncertain } : result;
     },
 
     async downloadManualUrls(
@@ -47,21 +51,23 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
       tabId: number | undefined,
       channel?: SendChannel,
     ): Promise<SendResult> {
-      const unique = [...new Set(urls.map((url) => url.trim()).filter(Boolean))];
-      if (unique.length === 0) return { success: false, message: "No items" };
+      const uniqueUrls = [...new Set(urls.map((url) => url.trim()).filter(Boolean))];
+      if (uniqueUrls.length === 0) return { success: false, message: "No items" };
       const target = await chooseTarget(channel);
       if (target === null) return CANCELLED_SELECTION;
 
-      if (unique.length <= BATCH_LIMIT) return sendUrlChunk(unique, referrer, tabId, target);
+      if (uniqueUrls.length <= BATCH_LIMIT) return sendUrlChunk(uniqueUrls, referrer, tabId, target);
       let result: SendResult = { success: true };
       let accepted = 0;
-      for (let i = 0; i < unique.length; i += BATCH_LIMIT) {
-        const end = Math.min(i + BATCH_LIMIT, unique.length);
-        result = await sendUrlChunk(unique.slice(i, end), referrer, tabId, target, unique.length - end, accepted);
-        if (!result.success) return result;
+      let deliveryUncertain: true | undefined;
+      for (let i = 0; i < uniqueUrls.length; i += BATCH_LIMIT) {
+        const end = Math.min(i + BATCH_LIMIT, uniqueUrls.length);
+        result = await sendUrlChunk(uniqueUrls.slice(i, end), referrer, tabId, target, uniqueUrls.length - end, accepted);
+        deliveryUncertain ||= result.deliveryUncertain;
+        if (!result.success) return deliveryUncertain ? { ...result, deliveryUncertain } : result;
         accepted += result.acceptedBatchItems ?? end - i;
       }
-      return { ...result, acceptedBatchItems: accepted };
+      return { ...result, acceptedBatchItems: accepted, ...(deliveryUncertain ? { deliveryUncertain } : {}) };
     },
   };
 }

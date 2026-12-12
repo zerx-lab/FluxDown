@@ -1,0 +1,92 @@
+import { expect, test } from "bun:test";
+import { captureReceiptsOf } from "./capture-receipts";
+import { sendNmhBatch } from "./nmh-download-batch";
+
+const unexpectedLegacy = () => {
+  throw new Error("batch must not be replayed through legacy delivery");
+};
+
+test("a lost later NMH reply retains earlier receipts and their original URL positions", async () => {
+  const sent: string[] = [];
+  const items = ["direct.zip", "first.zip", "third.zip", "unconfirmed.zip", "unsent.zip"];
+  const response = await sendNmhBatch(
+    [[items[0]], items.slice(1, 3), [items[3]], [items[4]]],
+    async (chunk) => {
+      sent.push(...chunk);
+      if (chunk[0] === items[0]) return { success: true, data: { taskIds: ["direct"] } };
+      if (chunk[0] === items[1]) return { success: true, data: { transactionIds: ["a", "b"] } };
+      return { success: false, message: "timeout", deliveryUncertain: true };
+    },
+    unexpectedLegacy,
+  );
+  expect(sent).toEqual(items.slice(0, 4));
+  expect(response.success).toBe(false);
+  expect(response).toMatchObject({ deliveryUncertain: true, acceptedBatchItems: 3, skippedBatchItems: 1 });
+  expect(captureReceiptsOf(response.data).map(({ id, itemIndex }) => [id, items[itemIndex]])).toEqual([
+    ["a", "first.zip"], ["b", "third.zip"],
+  ]);
+});
+
+test("an action rejection after admission does not replay the prefix through legacy delivery", async () => {
+  const response = await sendNmhBatch(
+    [["first"], ["second"]],
+    async ([item]) => item === "first"
+      ? { success: true, data: { transactionIds: ["admitted"] } }
+      : { success: false, message: "unknown action: batch_download" },
+    unexpectedLegacy,
+  );
+  expect(response.message).toMatch(/^partial batch:/);
+  expect(captureReceiptsOf(response.data)).toEqual([{ id: "admitted", itemIndex: 0 }]);
+});
+
+test("a pre-send refusal after one batch chunk was admitted cannot trigger whole-batch fallback", async () => {
+  const response = await sendNmhBatch(
+    [["first"], ["second"]],
+    async ([item]) => item === "first"
+      ? { success: true, data: { transactionIds: ["admitted"] } }
+      : { success: false, message: "capture unavailable", deliveryNotSent: true },
+    unexpectedLegacy,
+  );
+  expect(response.deliveryNotSent).toBeUndefined();
+  expect(captureReceiptsOf(response.data)).toEqual([{ id: "admitted", itemIndex: 0 }]);
+});
+
+test("an uncertain admission is not lost when the next chunk succeeds", async () => {
+  const response = await sendNmhBatch(
+    [["first"], ["second"]],
+    async ([item]) => item === "first"
+      ? { success: true, deliveryUncertain: true }
+      : { success: true, data: { transactionIds: ["second-tx"] } },
+    unexpectedLegacy,
+  );
+  expect(response).toMatchObject({ success: true, deliveryUncertain: true });
+  expect(captureReceiptsOf(response.data)).toEqual([{ id: "second-tx", itemIndex: 1 }]);
+});
+
+test("quiet receipts retain positional capture tracking across native batch chunks", async () => {
+  const response = await sendNmhBatch(
+    [["direct", "dialog"], ["second dialog"]],
+    async ([item]) => item === "direct"
+      ? { success: true, data: { quiet: true, captureReceipts: [{ id: "first", itemIndex: 1 }] } }
+      : { success: true, data: { quiet: true, transactionIds: ["second"] } },
+    unexpectedLegacy,
+  );
+  expect(response).toMatchObject({ success: true, acceptedBatchItems: 3, data: { quiet: true } });
+  expect(captureReceiptsOf(response.data)).toEqual([
+    { id: "first", itemIndex: 1 }, { id: "second", itemIndex: 2 },
+  ]);
+});
+
+test("a first-chunk rejection reports later native chunks that were never submitted", async () => {
+  const submitted: string[] = [];
+  const response = await sendNmhBatch(
+    [["refused"], ["unsent", "still unsent"]],
+    async (chunk) => {
+      submitted.push(...chunk);
+      return { success: false, message: "queue_full", data: { quiet: true } };
+    },
+    unexpectedLegacy,
+  );
+  expect(submitted).toEqual(["refused"]);
+  expect(response).toMatchObject({ success: false, skippedBatchItems: 2, data: { quiet: true } });
+});

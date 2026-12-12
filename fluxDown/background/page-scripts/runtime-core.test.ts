@@ -131,4 +131,10 @@ describe("bridge calls", () => {
     expect(await fluxdown.addMedia([{ url: "https://a.test/f" }])).toBe(3);
     await expect(fluxdown.addMedia("x" as never)).rejects.toThrow(TypeError);
   });
+
+  test("download exposes uncertain delivery separately from definitive refusal", async () => {
+    const value = { ok: false, message: "reply lost", deliveryUncertain: true };
+    const fluxdown = createFluxdown(BOOT, async () => ({ ok: true, value }));
+    expect(await fluxdown.download({ url: "https://a.test/f" })).toEqual(value);
+  });
 });

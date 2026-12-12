@@ -6,9 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::routing::get;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use fluxdown_protocol::{
     AgentSnapshot, ApplicationErrorCode, DaemonEvent, DownloadRequest, ErrorReason,
@@ -20,6 +22,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::{OfflineCaptures, OfflineDaemon, OfflineService};
+use crate::capture::CaptureOutcome;
 use crate::cloud::{CloudApi, CloudClient};
 use crate::event_hub::AgentEventHub;
 use crate::state::{AgentState, CloudCredentials, StateStore};
@@ -37,6 +40,16 @@ enum Delivery {
     SplitKeys,
 }
 
+#[derive(Clone, Copy)]
+enum CreateReply {
+    Accepted,
+    Refused,
+    UnknownRefusal(StatusCode),
+    Unreadable,
+    GatewayError,
+    Redirect,
+}
+
 struct Mock {
     calls: AtomicUsize,
     url_queries: std::sync::Mutex<Vec<HashMap<String, String>>>,
@@ -45,6 +58,7 @@ struct Mock {
     gone: AtomicBool,
     /// `POST tasks` 收到的正文。
     created: std::sync::Mutex<Vec<Value>>,
+    create_reply: std::sync::Mutex<CreateReply>,
     /// 任务视图是视频 + 音频分轨任务（0 号文件 = 视频、1 号文件 = 音频）。
     track_pair: AtomicBool,
 }
@@ -103,12 +117,39 @@ async fn list(State(mock): State<Arc<Mock>>) -> Json<Value> {
     Json(json!({ "items": [task_json(false, pair)], "nextCursor": null }))
 }
 
-async fn create_task(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Json<Value> {
+async fn create_task(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Response {
     mock.calls.fetch_add(1, Ordering::SeqCst);
     mock.created.lock().unwrap().push(body);
+    match *mock.create_reply.lock().unwrap() {
+        CreateReply::Accepted => {}
+        CreateReply::Refused => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "code": "offline_source_invalid" })),
+            )
+                .into_response();
+        }
+        CreateReply::UnknownRefusal(status) => {
+            return (status, Json(json!({ "code": "gateway_error" }))).into_response();
+        }
+        CreateReply::Unreadable => {
+            return Body::from_stream(futures_util::stream::once(async {
+                Err::<String, _>(std::io::Error::other("lost create receipt"))
+            }))
+            .into_response();
+        }
+        CreateReply::GatewayError => return StatusCode::BAD_GATEWAY.into_response(),
+        CreateReply::Redirect => {
+            return (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(header::LOCATION, "/api/v1/offline/tasks/redirect-target")],
+            )
+                .into_response();
+        }
+    }
     let mut task = task_json(false, false);
     task["created"] = json!(true);
-    Json(task)
+    Json(task).into_response()
 }
 
 async fn task(State(mock): State<Arc<Mock>>, Path(id): Path<String>) -> (StatusCode, Json<Value>) {
@@ -227,7 +268,7 @@ impl ScriptedDaemon {
 #[derive(Default)]
 struct FakeCaptures {
     pending: std::sync::Mutex<HashMap<String, DownloadRequest>>,
-    settled: std::sync::Mutex<Vec<(String, bool)>>,
+    settled: std::sync::Mutex<Vec<(String, CaptureOutcome)>>,
 }
 
 impl FakeCaptures {
@@ -241,7 +282,7 @@ impl FakeCaptures {
         captures
     }
 
-    fn settled(&self) -> Vec<(String, bool)> {
+    fn settled(&self) -> Vec<(String, CaptureOutcome)> {
         self.settled.lock().unwrap().clone()
     }
 }
@@ -256,11 +297,11 @@ impl OfflineCaptures for FakeCaptures {
             .ok_or_else(|| RpcErrorData::new(ApplicationErrorCode::NotFound, false))
     }
 
-    fn settle(&self, transaction_id: &str, created: bool) {
+    fn settle(&self, transaction_id: &str, outcome: CaptureOutcome) {
         self.settled
             .lock()
             .unwrap()
-            .push((transaction_id.to_owned(), created));
+            .push((transaction_id.to_owned(), outcome));
     }
 }
 
@@ -300,10 +341,12 @@ impl Fixture {
             gone: AtomicBool::new(false),
             track_pair: AtomicBool::new(false),
             created: std::sync::Mutex::new(Vec::new()),
+            create_reply: std::sync::Mutex::new(CreateReply::Accepted),
         });
         let router = Router::new()
             .route("/api/v1/offline/quota", get(quota))
             .route("/api/v1/offline/tasks", get(list).post(create_task))
+            .route("/api/v1/offline/tasks/redirect-target", post(create_task))
             .route(
                 "/api/v1/offline/tasks/{id}",
                 get(task).delete(|| async { StatusCode::NO_CONTENT }),
@@ -706,7 +749,10 @@ async fn captured_requests_reach_the_cloud_merged_with_the_form() {
     });
     let created = fixture.service.create(params, &captures).await.unwrap();
     assert!(created.created);
-    assert_eq!(captures.settled(), [("tx-1".to_owned(), true)]);
+    assert_eq!(
+        captures.settled(),
+        [("tx-1".to_owned(), CaptureOutcome::Accepted)]
+    );
 
     let body = fixture.mock.created.lock().unwrap()[0].clone();
     assert_eq!(body["source"], json!({ "kind": "http", "url": url }));
@@ -789,7 +835,10 @@ async fn captures_are_kept_when_signed_out_and_failed_when_unusable() {
     let created = fixture.service.create(params, &captures).await.unwrap();
     // 视频 + 音频轨成对的捕获：音频轨作为 `audioUrl` 发给云端，由离线节点分别取回两轨。
     assert!(created.created);
-    assert_eq!(captures.settled(), [("tx-pair".to_owned(), true)]);
+    assert_eq!(
+        captures.settled(),
+        [("tx-pair".to_owned(), CaptureOutcome::Accepted)]
+    );
     let body = fixture.mock.created.lock().unwrap()[0].clone();
     assert_eq!(
         body["source"],
@@ -827,7 +876,52 @@ async fn captures_are_kept_when_signed_out_and_failed_when_unusable() {
         .await
         .unwrap_err();
     assert_eq!(error.field.as_deref(), Some("request"));
-    assert_eq!(oversized.settled(), [("tx-big".to_owned(), false)]);
+    assert_eq!(
+        oversized.settled(),
+        [("tx-big".to_owned(), CaptureOutcome::Failed)]
+    );
+}
+
+#[tokio::test]
+async fn cloud_create_distinguishes_explicit_refusal_from_a_missing_receipt() {
+    let fixture = Fixture::start(true).await;
+    let url = "https://example.com/captured";
+    for (index, (reply, outcome)) in [
+        (CreateReply::Refused, CaptureOutcome::Failed),
+        (
+            CreateReply::UnknownRefusal(StatusCode::UNPROCESSABLE_ENTITY),
+            CaptureOutcome::Uncertain,
+        ),
+        (
+            CreateReply::UnknownRefusal(StatusCode::UNAUTHORIZED),
+            CaptureOutcome::Uncertain,
+        ),
+        (CreateReply::Unreadable, CaptureOutcome::Uncertain),
+        (CreateReply::GatewayError, CaptureOutcome::Uncertain),
+        (CreateReply::Redirect, CaptureOutcome::Uncertain),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *fixture.mock.create_reply.lock().unwrap() = reply;
+        let id = format!("tx-{index}");
+        let captures = FakeCaptures::with(&id, json!({ "url": url }));
+        let mut params = http_params(url);
+        params.capture_id = Some(id.clone());
+
+        let error = fixture
+            .service
+            .create(params.clone(), &captures)
+            .await
+            .unwrap_err();
+        if outcome == CaptureOutcome::Uncertain {
+            assert!(!error.retryable);
+        }
+        assert_eq!(captures.settled(), [(id, outcome)]);
+        let retry = fixture.service.create(params, &captures).await.unwrap_err();
+        assert_eq!(retry.code, ApplicationErrorCode::NotFound);
+        assert_eq!(fixture.mock.created.lock().unwrap().len(), index + 1);
+    }
 }
 
 #[tokio::test]
@@ -856,7 +950,10 @@ async fn captured_manifests_and_manifest_audio_tracks_fail_the_capture() {
             "{id}"
         );
         // 拒绝并记 failed：扩展据此回退到本机下载。
-        assert_eq!(captures.settled(), [(id.to_owned(), false)]);
+        assert_eq!(
+            captures.settled(),
+            [(id.to_owned(), CaptureOutcome::Failed)]
+        );
     }
     assert!(fixture.mock.created.lock().unwrap().is_empty());
 }
@@ -1134,7 +1231,10 @@ async fn plugin_task_captures_are_resolved_before_reaching_the_cloud() {
     params.capture_id = Some("tx-plugin".to_owned());
     let created = fixture.service.create(params, &captures).await.unwrap();
     assert!(created.created);
-    assert_eq!(captures.settled(), [("tx-plugin".to_owned(), true)]);
+    assert_eq!(
+        captures.settled(),
+        [("tx-plugin".to_owned(), CaptureOutcome::Accepted)]
+    );
 
     // 交给插件的是捕获的上下文。
     let asked = fixture
@@ -1165,7 +1265,10 @@ async fn plugin_task_captures_are_resolved_before_reaching_the_cloud() {
     params.capture_id = Some("tx-folder".to_owned());
     let error = fixture.service.create(params, &captures).await.unwrap_err();
     assert_eq!(error.reason, Some(ErrorReason::OfflineSourceUnsupported));
-    assert_eq!(captures.settled(), [("tx-folder".to_owned(), false)]);
+    assert_eq!(
+        captures.settled(),
+        [("tx-folder".to_owned(), CaptureOutcome::Failed)]
+    );
     assert_eq!(fixture.mock.created.lock().unwrap().len(), 1);
 }
 

@@ -27,7 +27,7 @@ use fluxdown_protocol::{
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 
 use crate::capture::{BlobError, BlobKind, CaptureError, CaptureService, DaemonBlobClient};
@@ -223,24 +223,18 @@ impl ApiHost for AgentApiHost {
             .inspect(|snapshot| snapshot.daemon.queues.clone()))
     }
 
-    async fn submit_external(
-        &self,
-        request: DownloadRequest,
-    ) -> Result<Option<fluxdown_api::service::CaptureReceipt>, ApiError> {
-        if request.url.lines().all(|line| line.trim().is_empty()) {
-            return Err(ApiError::BadRequest("url is required".to_owned()));
-        }
-        let submission = self
+    async fn submit_external(&self, requests: Vec<DownloadRequest>) -> Result<Value, ApiError> {
+        use crate::capture::{CaptureOrigin, CaptureSubmission};
+
+        match self
             .capture
-            .submit_with_receipt(vec![request], crate::capture::CaptureOrigin::External)
-            .await;
-        match submission {
-            crate::capture::CaptureSubmission::Prompt(result) => {
-                result.map(|_| None).map_err(capture_error)
-            }
-            crate::capture::CaptureSubmission::Quiet { receipt, error, .. } => match error {
-                None => Ok(Some(receipt)),
-                Some(error) if receipt.unsafe_to_replay || receipt.unattempted != 0 => {
+            .submit_with_receipt(requests, CaptureOrigin::External)
+            .await
+        {
+            CaptureSubmission::Prompt(result) => result.map_err(capture_error),
+            CaptureSubmission::Quiet { receipt, error, .. } => match error {
+                None => Ok(json!(receipt)),
+                Some(error) => {
                     let message = if receipt.outcome_unknown {
                         crate::notification::english_text("captureBatchResultUnknown", None)
                     } else {
@@ -248,9 +242,12 @@ impl ApiHost for AgentApiHost {
                     };
                     Err(ApiError::CaptureFailed { message, receipt })
                 }
-                Some(error) => Err(capture_error(error)),
             },
         }
+    }
+
+    async fn capture_statuses(&self, ids: &[String]) -> Result<Map<String, Value>, ApiError> {
+        Ok(self.capture.statuses(ids).await)
     }
 
     async fn get_config(&self) -> Result<HashMap<String, String>, ApiError> {
@@ -754,11 +751,7 @@ fn engine_code_error(error: RpcErrorObject, codes: RenameCodes) -> ApiError {
 
 fn capture_error(error: CaptureError) -> ApiError {
     match error {
-        CaptureError::Daemon(data) => object_error(RpcErrorObject::application(
-            "daemon capture create failed",
-            data,
-        )),
-        CaptureError::Full => ApiError::Unavailable,
+        CaptureError::Full => ApiError::CaptureQueueFull,
         other => ApiError::Internal(other.to_string()),
     }
 }

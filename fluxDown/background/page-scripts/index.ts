@@ -25,6 +25,7 @@ import type { PageScriptStore } from "./store";
 import { buildStatus } from "./status";
 import { createPageScriptSync } from "./sync";
 import type { PageScriptSync, SyncCaps, SyncTrigger, UserScriptsApi } from "./sync";
+import type { BridgeDownloadResult } from "./wire";
 import { logWarn } from "@/utils/error-log";
 
 const SYNC_ALARM = "fluxdown-page-scripts-sync";
@@ -64,7 +65,7 @@ const browserScripts: UserScriptsApi = {
 
 // ===== 桥能力 =====
 
-async function download(call: DownloadCall): Promise<{ ok: boolean; message?: string }> {
+async function download(call: DownloadCall): Promise<BridgeDownloadResult> {
   const outcome = await sendToFluxDown({
     url: call.url,
     filename: call.filename,
@@ -74,9 +75,10 @@ async function download(call: DownloadCall): Promise<{ ok: boolean; message?: st
     fileSize: 0,
     pageHost: hostOf(call.referrer),
   });
-  return outcome.success ? { ok: true } : {
-    ok: false,
-    message: outcome.outcomeUnknown ? outcome.message : describeSendError(outcome.message),
+  return {
+    ok: outcome.success,
+    ...(!outcome.success ? { message: describeSendError(outcome.message) } : {}),
+    ...(outcome.deliveryUncertain ? { deliveryUncertain: true } : {}),
   };
 }
 

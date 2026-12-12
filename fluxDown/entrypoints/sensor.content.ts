@@ -700,14 +700,10 @@ export default defineContentScript({
       if (!href || !href.toLowerCase().startsWith("magnet:")) return;
       e.preventDefault();
       e.stopPropagation();
-      sendAction({ action: "interceptMagnet", url: href, referrer: location.href })
-        .then((res) => {
-          // 结局不明时可能已经添加，不能再交给系统处理程序。
-          if (!res || (!res.success && !res.outcomeUnknown)) location.href = href;
-        })
-        .catch(() => {
-          location.href = href;
-        });
+      swallow(sendAction({ action: "interceptMagnet", url: href, referrer: location.href }).then((res) => {
+        // 只有明确拒绝才交还系统；后台回复丢失时也可能已成功投递。
+        if (res?.success === false && !res.deliveryUncertain) location.href = href;
+      }));
     }
     document.addEventListener("click", onClick, true);
 

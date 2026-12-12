@@ -11,10 +11,9 @@
  *   - "off"（默认）：直透 NMH，行为与远程功能上线前完全一致。
  *   - "always"：直透远程 HTTP；warmupNativeHost 变为 no-op（远程通道无冷启动
  *     问题，无需预热），checkFluxDownAvailable* 改为 remotePing。
- *   - "fallback"：优先 NMH；仅当 NMH 失败原因是"不可达"（连接层/超时，而非
- *     App 主动业务拒绝）或调用抛异常时，才改投远程——避免把一次已被 App
- *     明确拒绝的请求（如参数非法）无意义地在远程重试一遍。可用性探测取
- *     "NMH ping 或 remote ping 任一成功"。
+ *   - "fallback"：优先 NMH；仅确认请求还未送达或 Android Intent 无法承载时改投远程。
+ *     已发送但没有回执时不重放；探测确认只有远程可达时，后续自动接管直接走远程。
+ *     可用性探测取 "NMH ping 或 remote ping 任一成功"。
  *
  * remoteUrl 未配置或当前地址/token 未验证时，远程通道视为不可用，路由退化为
  * "off"。需要远程且凭据齐全时先自动补验；失败后 30 秒内不重复等待网络超时，
@@ -39,6 +38,7 @@
  */
 
 import * as nmh from "./native-messaging";
+import { captureReceiptData, captureReceiptsOf, hasQuietCaptureReceipt, type CaptureReceipt } from "./capture-receipts";
 import {
   getCachedSettings,
   peekCachedSettings,
@@ -63,12 +63,20 @@ import {
   androidSendDownloadRequest,
 } from "@/background/android-handoff";
 
+// In fallback mode a fresh automatic capture can use a healthy remote directly
+// after the local retry probe failed. This never changes an in-flight send or a manual choice.
+const LOCAL_RETRY_COOLDOWN_MS = 30_000;
+let preferredRemote: { verified: string; until: number } | undefined;
 // ──────────────────────────────────────────────────────────────
 // 本机通道：桌面 = NMH；Android（浏览器没有 Native Messaging）= Intent 唤起 FluxDown App。
 // ──────────────────────────────────────────────────────────────
 
 async function localSend(request: DownloadRequest): Promise<ApiResponse> {
-  return (await isAndroidPlatform()) ? androidSendDownloadRequest(request) : nmh.nmhSendDownloadRequest(request);
+  const response = (await isAndroidPlatform())
+    ? await androidSendDownloadRequest(request)
+    : await nmh.nmhSendDownloadRequest(request);
+  if (response.success) preferredRemote = undefined;
+  return response;
 }
 
 async function localSendBatch(items: BatchDownloadItem[]): Promise<ApiResponse> {
@@ -85,28 +93,27 @@ async function localAvailable(withRetry: boolean): Promise<boolean> {
 
 /** fallback 模式下本机结果是否应改投远程：本机不可达，或 Android Intent 承载不了该请求。 */
 function shouldTryRemote(response: ApiResponse): boolean {
-  if (response.outcomeUnknown || response.unsafeToReplay) return false;
-  return (
-    isNmhUnreachable(response) ||
-    (!response.success && response.message !== undefined && ANDROID_UNSUPPORTED_MESSAGES.has(response.message))
+  return !response.success && !response.deliveryUncertain && !response.unsafeToReplay && (
+    response.deliveryNotSent === true ||
+    (response.message !== undefined && ANDROID_UNSUPPORTED_MESSAGES.has(response.message))
   );
 }
 
 // NMH 侧代表"不可达"（连接层/瞬态失败）而非 App 业务拒绝的 message 集合，
 // 与 nmh-shared.ts 的连接层失败（SharedFailure）及中继应答的 app_not_running 一一对应。
-// 只有命中此集合，fallback 模式才允许改投远程；其余失败视为 App 已收到请求
-// 并主动拒绝，原样返回，不重复投递。
+// 可用性诊断还需识别超时与断开；它们不是改投远程的依据。
 const NMH_UNREACHABLE_MESSAGES = new Set<string>([
   "native_messaging_unavailable", // connectNative() 不可用/抛异常
   "timeout", // 请求超时无响应
   "port disconnected", // NMH 进程连接中断
   "postMessage failed", // 端口写入失败
   "app_not_running", // NMH 明确回报 App 未运行
+  "app_not_reached", // relay did not open a pipe, so it could not forward the request
 ]);
 
 function isNmhUnreachable(response: ApiResponse): boolean {
   return (
-    !response.success && !response.outcomeUnknown && !response.unsafeToReplay &&
+    !response.success && !response.deliveryUncertain && !response.unsafeToReplay &&
     typeof response.message === "string" &&
     NMH_UNREACHABLE_MESSAGES.has(response.message)
   );
@@ -140,12 +147,23 @@ export async function effectiveRemoteMode(): Promise<RemoteMode> {
 
 interface RoutingConfig {
   mode: RemoteMode;
+  verified: string;
   remote: RemoteServerConfig;
 }
 
 /** 给路由结果盖上实际处理通道的戳（供上层按通道分流通知等行为） */
 function stamp(response: ApiResponse, channel: "local" | "remote"): ApiResponse {
   return { ...response, channel };
+}
+
+type RemoteDispatchTarget = RemoteServerConfig & { manualServerId?: string };
+
+function stampRemote(response: ApiResponse, target: RemoteDispatchTarget): ApiResponse {
+  return {
+    ...response,
+    channel: "remote",
+    captureTarget: { remoteUrl: target.remoteUrl, manualServerId: target.manualServerId },
+  };
 }
 
 function remoteConfigOf(settings: FluxDownSettings): RemoteServerConfig {
@@ -158,6 +176,7 @@ function remoteConfigOf(settings: FluxDownSettings): RemoteServerConfig {
 function toRoutingConfig(settings: FluxDownSettings): RoutingConfig {
   return {
     mode: settings.remoteVerified ? settings.remoteMode : "off",
+    verified: settings.remoteVerified ?? "",
     remote: {
       remoteUrl: settings.remoteUrl?.trim() ?? "",
       remoteToken: settings.remoteToken ?? "",
@@ -170,24 +189,29 @@ function effectiveMode(cfg: RoutingConfig): RemoteMode {
   return cfg.remote.remoteUrl ? cfg.mode : "off";
 }
 
+function prefersRemote(cfg: RoutingConfig): boolean {
+  return preferredRemote?.verified === cfg.verified && Date.now() < preferredRemote.until;
+}
+
 /** 显式指定通道时（UI 的「发到本机 / 发到远程」）绕过 remoteMode 路由。 */
 export type DispatchChannel = "local" | "remote";
-export type DispatchTarget = DispatchChannel | RemoteServerConfig;
+export type DispatchTarget = DispatchChannel | RemoteDispatchTarget;
 
 export async function sendDownloadRequest(
   request: DownloadRequest,
   channel?: DispatchTarget,
+  automatic = false,
 ): Promise<ApiResponse> {
   if (channel === "local") {
     return stamp(await localSend(request), "local");
   }
   if (typeof channel === "object") {
-    return stamp(await remoteSendDownloadRequest(request, channel), "remote");
+    return stampRemote(await remoteSendDownloadRequest(request, channel), channel);
   }
   if (channel === "remote") {
     const remote = remoteConfigOf(await getRoutingSettings());
     if (!remote.remoteUrl) return stamp({ success: false, message: "remote_not_configured" }, "remote");
-    return stamp(await remoteSendDownloadRequest(request, remote), "remote");
+    return stampRemote(await remoteSendDownloadRequest(request, remote), remote);
   }
   const cfg = toRoutingConfig(await getRoutingSettings());
   const mode = effectiveMode(cfg);
@@ -195,20 +219,14 @@ export async function sendDownloadRequest(
   if (mode === "off") {
     return stamp(await localSend(request), "local");
   }
-  if (mode === "always") {
-    return stamp(await remoteSendDownloadRequest(request, cfg.remote), "remote");
+  if (mode === "always" || (automatic && prefersRemote(cfg))) {
+    return stampRemote(await remoteSendDownloadRequest(request, cfg.remote), cfg.remote);
   }
 
-  // fallback：先本机，仅"不可达"/Android 承载不了或抛异常时改投远程。
-  try {
-    const result = await localSend(request);
-    if (!shouldTryRemote(result)) {
-      return stamp(result, "local");
-    }
-    return stamp(await remoteSendDownloadRequest(request, cfg.remote), "remote");
-  } catch {
-    return stamp(await remoteSendDownloadRequest(request, cfg.remote), "remote");
-  }
+  const result = await localSend(request);
+  return shouldTryRemote(result)
+    ? stampRemote(await remoteSendDownloadRequest(request, cfg.remote), cfg.remote)
+    : stamp(result, "local");
 }
 
 /**
@@ -268,30 +286,29 @@ async function remoteSendBatchPreservingAudio(
   items: BatchDownloadItem[],
   cfg: RemoteServerConfig,
 ): Promise<ApiResponse> {
-  const groups = new Map<string, BatchDownloadItem[]>();
-  const singles: BatchDownloadItem[] = [];
-  for (const item of items) {
+  const groups = new Map<string, number[]>();
+  const singles: number[] = [];
+  items.forEach((item, index) => {
     const key = batchContextKey(item);
     if (key === null) {
-      singles.push(item);
-      continue;
+      singles.push(index);
+      return;
     }
     const group = groups.get(key);
-    if (group) group.push(item);
-    else groups.set(key, [item]);
-  }
+    if (group) group.push(index);
+    else groups.set(key, [index]);
+  });
   // 单条成组没有合并收益，走单条端点（保留 filename 之外的全部字段）。
-  const units: Array<{ size: number; run: () => Promise<ApiResponse> }> = [];
-  for (const group of groups.values()) {
-    if (group.length === 1) singles.push(group[0]);
-    else
-      units.push({
-        size: group.length,
-        run: () => remoteSendBatchDownloadRequest(group, cfg),
-      });
+  const units: Array<{ indexes: number[]; run: () => Promise<ApiResponse> }> = [];
+  for (const indexes of groups.values()) {
+    if (indexes.length === 1) singles.push(indexes[0]);
+    else units.push({
+      indexes,
+      run: () => remoteSendBatchDownloadRequest(indexes.map((index) => items[index]), cfg),
+    });
   }
-  for (const item of singles) {
-    units.push({ size: 1, run: () => remoteSendDownloadRequest(item, cfg) });
+  for (const index of singles) {
+    units.push({ indexes: [index], run: () => remoteSendDownloadRequest(items[index], cfg) });
   }
 
   // 各单元互相独立，受统一并发闸门约束（见 mapWithConcurrency）。
@@ -305,20 +322,30 @@ async function remoteSendBatchPreservingAudio(
 
   let succeeded = 0;
   let unattempted = 0;
+  let deliveryUncertain: true | undefined;
   let incomplete: ApiResponse | undefined;
-  for (let i = 0; i < results.length; i++) {
-    const result = results[i];
-    if (result.success) {
-      succeeded += units[i].size;
-    } else {
-      succeeded += result.captureReceipt?.accepted ?? 0;
-      unattempted += result.captureReceipt?.unattempted ?? 0;
-      if (result.outcomeUnknown || (!incomplete && result.captureReceipt)) incomplete = result;
+  let quiet = true;
+  const receipts: CaptureReceipt[] = [];
+  results.forEach((result, i) => {
+    const { indexes } = units[i];
+    succeeded += result.acceptedBatchItems ?? result.captureReceipt?.accepted ?? (result.success ? indexes.length : 0);
+    unattempted += result.skippedBatchItems ?? result.captureReceipt?.unattempted ?? 0;
+    deliveryUncertain ||= result.deliveryUncertain;
+    quiet &&= hasQuietCaptureReceipt(result.data);
+    if (!result.success && (result.captureReceipt || result.deliveryUncertain)) {
+      if (!incomplete || result.deliveryUncertain) incomplete = result;
     }
-  }
+    for (const receipt of captureReceiptsOf(result.data)) {
+      const itemIndex = indexes[receipt.itemIndex];
+      if (itemIndex !== undefined) receipts.push({ id: receipt.id, itemIndex });
+    }
+  });
+  const data = captureReceiptData(receipts, quiet);
   if (incomplete) {
     return {
       ...incomplete,
+      data,
+      deliveryUncertain,
       unsafeToReplay: succeeded > 0 ? true : incomplete.unsafeToReplay,
       acceptedBatchItems: succeeded || undefined,
       skippedBatchItems: unattempted || undefined,
@@ -330,11 +357,12 @@ async function remoteSendBatchPreservingAudio(
   if (succeeded === 0) {
     const firstFailureMessage =
       results.find((result) => !result.success)?.message ?? "All items failed";
-    return { success: false, message: `Batch failed: ${firstFailureMessage}` };
+    return { success: false, message: `Batch failed: ${firstFailureMessage}`, data };
   }
   return {
     success: true,
     acceptedBatchItems: succeeded,
+    data,
     message: failed > 0
       ? `${succeeded}/${total} items sent (${failed} failed)`
       : `${succeeded} items sent`,
@@ -349,12 +377,12 @@ export async function sendBatchDownloadRequest(
     return stamp(await localSendBatch(items), "local");
   }
   if (typeof channel === "object") {
-    return stamp(await remoteSendBatchPreservingAudio(items, channel), "remote");
+    return stampRemote(await remoteSendBatchPreservingAudio(items, channel), channel);
   }
   if (channel === "remote") {
     const remote = remoteConfigOf(await getRoutingSettings());
     if (!remote.remoteUrl) return stamp({ success: false, message: "remote_not_configured" }, "remote");
-    return stamp(await remoteSendBatchPreservingAudio(items, remote), "remote");
+    return stampRemote(await remoteSendBatchPreservingAudio(items, remote), remote);
   }
   const cfg = toRoutingConfig(await getRoutingSettings());
   const mode = effectiveMode(cfg);
@@ -363,38 +391,25 @@ export async function sendBatchDownloadRequest(
     return stamp(await localSendBatch(items), "local");
   }
   if (mode === "always") {
-    return stamp(
-      await remoteSendBatchPreservingAudio(items, cfg.remote),
-      "remote",
-    );
+    return stampRemote(await remoteSendBatchPreservingAudio(items, cfg.remote), cfg.remote);
   }
 
-  try {
-    const result = await localSendBatch(items);
-    if (!shouldTryRemote(result)) {
-      return stamp(result, "local");
-    }
-    return stamp(
-      await remoteSendBatchPreservingAudio(items, cfg.remote),
-      "remote",
-    );
-  } catch {
-    return stamp(
-      await remoteSendBatchPreservingAudio(items, cfg.remote),
-      "remote",
-    );
-  }
+  const result = await localSendBatch(items);
+  return shouldTryRemote(result)
+    ? stampRemote(await remoteSendBatchPreservingAudio(items, cfg.remote), cfg.remote)
+    : stamp(result, "local");
 }
 
 /**
  * 预热链路（同步 fire-and-forget，见文件头缓存策略说明）。
- * 远程 HTTP 通道无冷启动问题，仅当已确认 "always" 模式时才 no-op；
- * 缓存未命中或 "off"/"fallback" 一律照常预热 NMH。
+ * 选择远程 HTTP 通道时无需预热本机。
+ * 缓存未命中直接预热；fallback 自动接管如果已确认应先走远程则跳过。
  */
-export function warmupNativeHost(): void {
+export function warmupNativeHost(automatic = false): void {
   const cached = peekCachedSettings();
   const cfg = cached ? toRoutingConfig(cached) : null;
-  if (cfg && effectiveMode(cfg) === "always") return;
+  const mode = cfg ? effectiveMode(cfg) : "off";
+  if (mode === "always" || (automatic && cfg && mode === "fallback" && prefersRemote(cfg))) return;
   // Android 没有 Native Messaging，本机通道是 Intent，无需预热。
   if (peekAndroidPlatform() === true) return;
 
@@ -443,6 +458,7 @@ export async function checkFluxDownAvailableWithRetry(): Promise<boolean> {
   const cfg = toRoutingConfig(await getRoutingSettings());
   const mode = effectiveMode(cfg);
 
+  if (mode !== "fallback") preferredRemote = undefined;
   if (mode === "off") {
     return localAvailable(true);
   }
@@ -457,5 +473,8 @@ export async function checkFluxDownAvailableWithRetry(): Promise<boolean> {
       .then((r) => r.success === true)
       .catch(() => false),
   ]);
+  preferredRemote = !nmhUp && remoteUp
+    ? { verified: cfg.verified, until: Date.now() + LOCAL_RETRY_COOLDOWN_MS }
+    : undefined;
   return nmhUp || remoteUp;
 }

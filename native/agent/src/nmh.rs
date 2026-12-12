@@ -154,11 +154,8 @@ impl PipeResponse {
     /// 失败应答带结构化 `data`（如嗅探规则分享的 `{ code, issues? }`）。
     fn error_with_data(msg_id: u64, message: impl Into<String>, data: Value) -> Self {
         Self {
-            success: false,
-            message: Some(message.into()),
-            msg_id,
-            tasks: None,
             data: Some(data),
+            ..Self::error(msg_id, message)
         }
     }
 
@@ -174,11 +171,8 @@ impl PipeResponse {
 
     fn ok_data(msg_id: u64, message: impl Into<String>, data: Value) -> Self {
         Self {
-            success: true,
-            message: Some(message.into()),
-            msg_id,
-            tasks: None,
             data: Some(data),
+            ..Self::ok(msg_id, message)
         }
     }
 
@@ -203,6 +197,8 @@ impl PipeResponse {
                 match error {
                     None => Self::ok_data(msg_id, message, data),
                     Some(error) => {
+                        // Older extensions use this guard even when they cannot read the receipt.
+                        data["deliveryStatus"] = Value::from("uncertain");
                         let message = if receipt.outcome_unknown {
                             crate::notification::english_text("captureBatchResultUnknown", None)
                         } else {
@@ -3347,8 +3343,14 @@ mod tests {
     fn service_with(
         daemon: Arc<crate::daemon_client::DaemonClient>,
     ) -> (NmhService, Arc<crate::capture::CaptureService>) {
-        let events =
-            crate::event_hub::AgentEventHub::new(fluxdown_protocol::AgentSnapshot::default());
+        service_with_snapshot(daemon, fluxdown_protocol::AgentSnapshot::default())
+    }
+
+    fn service_with_snapshot(
+        daemon: Arc<crate::daemon_client::DaemonClient>,
+        snapshot: fluxdown_protocol::AgentSnapshot,
+    ) -> (NmhService, Arc<crate::capture::CaptureService>) {
+        let events = crate::event_hub::AgentEventHub::new(snapshot);
         let shell = crate::shell::ShellState::new(
             crate::shell::TrayAvailability::Unavailable(
                 fluxdown_protocol::TrayUnavailableReason::NotBuilt,
@@ -3613,6 +3615,39 @@ mod tests {
             .await
             .expect("join")
             .expect("clean client EOF closes NMH stream");
+    }
+
+    #[tokio::test]
+    async fn download_reply_keeps_a_missing_daemon_receipt_uncertain() {
+        use crate::daemon_client::DaemonClient;
+        use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, RpcErrorObject};
+
+        let mut snapshot = fluxdown_protocol::AgentSnapshot::default();
+        snapshot
+            .preferences
+            .values
+            .insert(crate::capture::SILENT_DOWNLOAD_PREF.into(), json!(true));
+        let daemon = DaemonClient::answering(|_| {
+            Err(RpcErrorObject::application(
+                "daemon cannot confirm creation",
+                RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
+            ))
+        });
+        let (service, _) = service_with_snapshot(Arc::new(daemon), snapshot);
+        let (mut client, server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(handle_stream(server, service));
+        let reply = exchange(
+            &mut client,
+            json!({"action": "download", "msg_id": 1, "url": "https://example.test/a.zip"}),
+        )
+        .await;
+        assert_eq!(reply["success"], false);
+        assert_eq!(reply["data"]["deliveryStatus"], "uncertain");
+        assert_eq!(reply["data"]["outcomeUnknown"], true);
+        assert_eq!(reply["data"]["unknown"], 1);
+        assert_eq!(reply["data"]["rejected"], 0);
+        drop(client);
+        server_task.await.expect("join").expect("serve response");
     }
 
     #[tokio::test]

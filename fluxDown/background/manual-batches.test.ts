@@ -39,6 +39,15 @@ test("a mixed resource selection keeps the chosen server and variants across eve
   expect(sendResources.mock.calls).toEqual([[tabId, resourceIds, remote]]);
 });
 
+test("a mixed selection preserves uncertain resource delivery despite an earlier rejection", async () => {
+  const { actions, sendCandidate, sendResources } = setup(remote);
+  sendCandidate.mockResolvedValueOnce(rejected);
+  sendResources.mockResolvedValueOnce({ ...sent, deliveryUncertain: true });
+
+  expect(await actions.downloadSelection(tabId, candidates, resourceIds))
+    .toEqual({ ...rejected, deliveryUncertain: true });
+});
+
 test("cancelling a mixed resource selection sends neither candidates nor files", async () => {
   const { actions, chooseTarget, sendCandidate, sendResources } = setup(null);
 
@@ -57,6 +66,15 @@ test("a link selection over the per-request cap keeps one destination and sends 
     [links.slice(0, 1000), referrer, tabId, remote, 1, 0],
     [links.slice(1000), referrer, tabId, remote, 0, 1_000],
   ]);
+});
+
+test("a later successful link chunk does not erase earlier delivery uncertainty", async () => {
+  const { actions, sendUrlChunk } = setup(remote);
+  sendUrlChunk.mockResolvedValueOnce({ ...sent, deliveryUncertain: true });
+
+  expect(await actions.downloadManualUrls(links, referrer, tabId))
+    .toEqual({ ...sent, deliveryUncertain: true, acceptedBatchItems: links.length });
+  expect(sendUrlChunk).toHaveBeenCalledTimes(2);
 });
 
 test("cancelling a multi-chunk link selection sends no chunks", async () => {

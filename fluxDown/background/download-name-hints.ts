@@ -144,9 +144,10 @@ export class DownloadNameHintCapture {
     finalUrl: string,
     referrer: string | undefined,
     startTime: string,
+    expectedRequestId?: string,
   ): DownloadNameHints | undefined {
     const response = this.responses.get(finalUrl);
-    if (!response?.requestId) return undefined;
+    if (!response?.requestId || (expectedRequestId !== undefined && response.requestId !== expectedRequestId)) return undefined;
     const click = this.requests.get(response.requestId);
     if (!click || click.tabId !== response.tabId) return undefined;
     const now = this.now();

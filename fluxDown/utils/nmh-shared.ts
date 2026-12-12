@@ -11,7 +11,8 @@
  * - 请求超时：该请求以 `timeout` 失败。若队首（最早发出仍未应答的请求，含已超时的）已超过自身时限，
  *   说明连接卡死，排在后面的请求注定全部超时 → 立即回收连接，下一次请求换新的 NMH 进程；
  *   只是排在合法慢请求（如强制规则同步）后面而超时的请求不回收；
- * - 连接断开 / 回收：其上等待中的请求以 `port disconnected` 失败（下载类请求据此先探活再决定是否重发）；
+ * - 断开 / 回收：等待中的请求通常失败为 `port disconnected`，不代表未投递；
+ *   浏览器明确拒绝启动 NMH 时才返回 `native_messaging_unavailable`。
  *   旧连接迟到的断开事件不会波及新连接。
  */
 import type { ConnectionDiagnostic } from "./connection-diagnostics-store";
@@ -26,7 +27,8 @@ export type SharedReply = Record<string, unknown>;
 /** A capture reached the agent but the daemon did not confirm its outcome. */
 export function hasUnknownCaptureOutcome(data: unknown): boolean {
   return data !== null && typeof data === "object" &&
-    "outcomeUnknown" in data && data.outcomeUnknown === true;
+    (("outcomeUnknown" in data && data.outcomeUnknown === true) ||
+     ("deliveryStatus" in data && data.deliveryStatus === "uncertain"));
 }
 
 export interface CaptureReceipt {
@@ -82,6 +84,7 @@ interface InFlight {
 interface Lane {
   port: NmhPortLike;
   inFlight: InFlight[];
+  hasReplied: boolean;
 }
 
 interface Pending {
@@ -102,7 +105,7 @@ export function createSharedChannel(options: SharedChannelOptions): SharedChanne
   const pending = new Map<number, Pending>();
 
   /** `reason` 为 null 时调用方已另行记录诊断。 */
-  function close(lane: Lane, reason: string | null): void {
+  function close(lane: Lane, reason: string | null, message: SharedFailure = "port disconnected"): void {
     if (current !== lane) return;
     current = null;
     connected = false;
@@ -116,11 +119,13 @@ export function createSharedChannel(options: SharedChannelOptions): SharedChanne
       if (request.lane !== lane) continue;
       clearTimeout(request.timer);
       pending.delete(id);
-      request.resolve(failure("port disconnected"));
+      request.resolve(failure(message));
     }
   }
 
   function onReply(lane: Lane, message: unknown): void {
+    if (current !== lane) return;
+    lane.hasReplied = true;
     const reply: SharedReply = message !== null && typeof message === "object" ? (message as SharedReply) : {};
     const msgId = reply.msg_id;
     // 每条请求恰好按序应答一次；无法解析的请求应答 msg_id 为 0，按队首出队。
@@ -159,18 +164,22 @@ export function createSharedChannel(options: SharedChannelOptions): SharedChanne
       options.record({ event: "native.connect_failed", detail: e instanceof Error ? e.message : String(e) });
       return null;
     }
-    const opened: Lane = { port, inFlight: [] };
+    const opened: Lane = { port, inFlight: [], hasReplied: false };
     current = opened;
     port.onMessage.addListener((message) => onReply(opened, message));
     port.onDisconnect.addListener(() => {
       // 常见原因："No such native application"、"Access to the specified native messaging host
       // is forbidden"（扩展 ID 与 NMH manifest 的 allowed_origins 不符）。
       const reason = options.disconnectReason(port);
+      if (current !== opened) return;
       // 没有在途请求的断开不是故障（桌面端退出后中继自行退出），下一次请求按需重连。
       if (!reason) logWarn("[FluxDown NMH] port disconnected (no error reason)");
       else if (opened.inFlight.length === 0) logWarn("[FluxDown NMH] port closed while idle, reason:", reason);
       else logError("[FluxDown NMH] port disconnected, reason:", reason);
-      close(opened, reason || "port disconnected (no error reason)");
+      const notOpened = !opened.hasReplied && reason !== undefined &&
+        /^(Specified native messaging host not found\.?|No such native application(?:\s.*)?|Access to the specified native messaging host is forbidden\.?|Failed to start native messaging host\.)$/.test(reason);
+      close(opened, reason || "port disconnected (no error reason)",
+        notOpened ? "native_messaging_unavailable" : "port disconnected");
     });
     return opened;
   }

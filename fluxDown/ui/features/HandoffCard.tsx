@@ -84,6 +84,8 @@ export function HandoffCard({ handoff: h, canChoosePageTarget, tabId }: {
       const res = await sendAction<"handoffPage">({ action: "handoffPage", tabId });
       if (res?.cancelled) {
         showToast(t("remote.manualCancelled"));
+      } else if (res?.deliveryUncertain) {
+        showToast(t("notify.deliveryUncertainDetail"));
       } else if (res?.success) {
         if (res.taskId) setResolving(res.taskId);
         else showToast(t(res.channel === "remote" ? "notify.downloadSent" : "handoff.sent"), "success");

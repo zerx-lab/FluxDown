@@ -393,7 +393,7 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
     const [settings, profiles] = await Promise.all([getCachedSettings(), getCachedProfiles()]);
     const pageUrl = sender.tab?.url || sender.url;
     if (isLikelyDownloadClick(href, req.download === true, pageUrl, settings, profiles)) {
-      warmupNativeHost();
+      warmupNativeHost(true);
     }
     return { ok: true };
   },

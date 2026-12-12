@@ -8,8 +8,10 @@ import type { DispatchTarget } from "@/utils/download-dispatch";
 import { extractCleanFilename } from "@/utils/filename";
 import { t } from "@/utils/i18n";
 import { candidateFilename, defaultCandidateVariant } from "@/utils/media-candidates";
-import { hasQuietCaptureReceipt, type BatchDownloadItem } from "@/utils/native-messaging";
+import { hasQuietCaptureReceipt } from "@/utils/capture-receipts";
+import type { BatchDownloadItem } from "@/utils/native-messaging";
 import { isAndroidPlatform } from "@/utils/platform";
+import { trackCaptureResponse } from "./capture-tracker";
 import { getCachedSettings } from "./settings-cache";
 import { notify, sleep } from "./notify";
 import { CANCELLED_SELECTION, createManualBatches } from "./manual-batches";
@@ -18,7 +20,6 @@ import type { SendResult } from "./protocol";
 import { extractAuthFromCache, requestHeaderCache, withBrowserUserAgent } from "./request-cache";
 import {
   describeSendError,
-  notifyCaptureOutcomeUnknown,
   openProtocolUrl,
   resolveSaveDir,
   sendToFluxDown,
@@ -85,9 +86,9 @@ export async function downloadCandidate(
   });
   return {
     success: result.success,
-    outcomeUnknown: result.outcomeUnknown,
     message: result.success ? undefined : result.message ?? t("notify.sendFailed"),
     channel: result.channel,
+    deliveryUncertain: result.deliveryUncertain,
   };
 }
 
@@ -112,7 +113,9 @@ export async function downloadPlayingMedia(): Promise<void> {
     return;
   }
   const result = await downloadCandidate(tab.id, row.candidate.id, row.playingVariantId ?? undefined, channel);
-  if (!result.success && !result.outcomeUnknown) notify(t("shortcut.downloadTitle"), result.message ?? t("notify.sendFailed"));
+  if (!result.success && !result.deliveryUncertain) {
+    notify(t("shortcut.downloadTitle"), result.message ?? t("notify.sendFailed"));
+  }
 }
 
 interface BatchInput {
@@ -225,6 +228,7 @@ async function sendBatch(
   );
 
   const response = await sendBatchDownloadRequest(batchItems, channel);
+  trackCaptureResponse(response, items, "manual");
   const receiptSkipped = response.captureReceipt?.unattempted ?? 0;
   const skipped = (response.skippedBatchItems ?? receiptSkipped) + (response.success ? 0 : remaining);
   const accepted = response.acceptedBatchItems ?? response.captureReceipt?.accepted ?? (response.success ? items.length : 0);
@@ -233,10 +237,11 @@ async function sendBatch(
     totalAccepted ? t("notify.batchSentDetail", { count: String(totalAccepted) }) : undefined,
     skipped ? t("notify.batchNotSubmitted", { count: String(skipped) }) : undefined,
   ].filter(Boolean).join(" ");
-  if (response.outcomeUnknown) {
-    return {
-      success: false, outcomeUnknown: true, message: notifyCaptureOutcomeUnknown(details || undefined), channel: response.channel,
-    };
+  if (response.deliveryUncertain) {
+    const detail = t("notify.deliveryUncertainDetail");
+    const message = details ? `${details} ${detail}` : detail;
+    notify(t("notify.deliveryUncertain"), message);
+    return { success: response.success, deliveryUncertain: true, message, channel: response.channel, acceptedBatchItems: accepted };
   }
   const quietReceipt = hasQuietCaptureReceipt(response.data);
   const notifyOk = !quietReceipt && await shouldNotifyChannel(response.channel);
@@ -294,7 +299,7 @@ export async function downloadResources(
       channel,
       pageHost,
     });
-    return { success: result.success, outcomeUnknown: result.outcomeUnknown, message: result.message, channel: result.channel };
+    return { success: result.success, message: result.message, channel: result.channel, deliveryUncertain: result.deliveryUncertain };
   }
   return sendBatch(
     resources.map((r) => ({
@@ -336,6 +341,7 @@ async function sendUrlChunk(
   channel: DispatchTarget | undefined,
   remaining = 0,
   acceptedBefore = 0,
+  origin?: "magnet",
 ): Promise<SendResult> {
   const pageUrl = tabId !== undefined && tabId >= 0 ? getTabPageUrl(tabId) : "";
   const effectiveReferrer = referrer || pageUrl || undefined;
@@ -350,11 +356,12 @@ async function sendUrlChunk(
       fileSize: 0,
       channel,
       pageHost,
+      origin,
     });
     const message = !result.success && acceptedBefore
       ? [t("notify.batchSentDetail", { count: String(acceptedBefore) }), result.message].filter(Boolean).join(" ")
       : result.message;
-    return { success: result.success, outcomeUnknown: result.outcomeUnknown, message, channel: result.channel };
+    return { success: result.success, deliveryUncertain: result.deliveryUncertain, message, channel: result.channel };
   }
 
   return sendBatch(
@@ -380,7 +387,7 @@ export function downloadInterceptedMagnet(
   referrer: string,
   tabId: number | undefined,
 ): Promise<SendResult> {
-  return sendUrlChunk([url.trim()], referrer, tabId, undefined);
+  return sendUrlChunk([url.trim()], referrer, tabId, undefined, 0, 0, "magnet");
 }
 
 /** 把页面 URL 交给桌面端；命中解析插件时由桌面端选择清晰度。 */
@@ -399,9 +406,9 @@ export async function handoffPage(tabId: number): Promise<SendResult> {
   const result = await sendToFluxDown({ url: pageUrl, referrer: pageUrl, fileSize: 0, channel });
   return {
     success: result.success,
-    outcomeUnknown: result.outcomeUnknown,
     message: result.message,
     channel: result.channel,
+    deliveryUncertain: result.deliveryUncertain,
     taskId: result.channel === "local" ? createdTaskId(result.data) : undefined,
   };
 }
