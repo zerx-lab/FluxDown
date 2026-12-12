@@ -75,7 +75,6 @@ import {
   getManifests,
   getHlsPlaylists,
   getElements,
-  getResources,
   getRetiredElements,
   getTabPageUrl,
   ingestResources,
@@ -89,7 +88,7 @@ import {
   whenRestored,
 } from "./tab-state";
 import { scheduleProbeCheck } from "./probe";
-import { buildTabView } from "./tab-view";
+import { buildTabView, downloadResourcesForTab } from "./tab-view";
 import { processTasksPollResult } from "./tasks";
 import { rowsForElement } from "./view-model";
 import type { ResourceMessagePayload } from "@/utils/resource-types";
@@ -574,7 +573,7 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
     const view = await buildTabView(tabId, { withHandoff: false });
     const engine = getEngine();
     const key = (url: string) => engine.dedupeKey(url, view.pageUrl);
-    const resources = getResources(tabId);
+    const resources = downloadResourcesForTab(tabId, view.pageUrl);
     const manifests = getManifests(tabId);
     const built = buildMediaCandidates(resources, {
       fallbackTitle: "Video",

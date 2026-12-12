@@ -447,9 +447,11 @@ function mergeRuleIds(existing: DetectedResource, ruleIds: string[] | undefined)
 
 /** 已确认的播放列表优先于较早的通用响应类型。保留原请求的大小和认证信息供诊断与重放。 */
 function markHls(resource: DetectedResource): boolean {
-  if (resource.type === "stream" && resource.mimeType === HLS_MIME) return false;
+  // 附件可能是普通歌单。保留服务器的 MIME，投影到面板时再结合正文和播放证据决定。
+  const mimeType = resource.isAttachment && resource.mimeType ? resource.mimeType : HLS_MIME;
+  if (resource.type === "stream" && resource.mimeType === mimeType) return false;
   resource.type = "stream";
-  resource.mimeType = HLS_MIME;
+  resource.mimeType = mimeType;
   resource.confidence = computeConfidence("stream", resource.size, resource.detectedBy, resource.isAttachment);
   return true;
 }
@@ -465,15 +467,17 @@ function mergeResource(
     existing.type = incoming.type;
     changed = true;
   }
-  if (!existing.filename && incoming.filename) {
+  // 页面先上报播放列表时，已有的文件名可能只是 URL 末段，MIME 也可能是推断值。
+  const attachment = incoming.isAttachment && !existing.isAttachment;
+  if ((!existing.filename || attachment) && incoming.filename) {
     existing.filename = incoming.filename;
     changed = true;
   }
-  if (existing.size <= 0 && incoming.size && incoming.size > 0) {
+  if ((existing.size <= 0 || attachment) && incoming.size && incoming.size > 0) {
     existing.size = incoming.size;
     changed = true;
   }
-  if (!existing.mimeType && incoming.mimeType) {
+  if ((!existing.mimeType || attachment) && incoming.mimeType) {
     existing.mimeType = incoming.mimeType;
     changed = true;
   }
@@ -481,7 +485,7 @@ function mergeResource(
     existing.quality = incoming.quality;
     changed = true;
   }
-  if (incoming.isAttachment && !existing.isAttachment) {
+  if (attachment) {
     existing.isAttachment = true;
     changed = true;
   }

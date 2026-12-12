@@ -38,7 +38,7 @@ import {
   mergeStoredHeaders,
   sameOrigin,
 } from "./tab-state";
-import { buildTabView } from "./tab-view";
+import { buildTabView, downloadResourcesForTab } from "./tab-view";
 import { allRows } from "./view-model";
 
 /** 候选下载（可指定清晰度）。 */
@@ -246,7 +246,7 @@ async function sendBatch(
   };
 }
 
-/** 在嗅探列表选择流时下载媒体；作为附件提供的列表仍按文件下载。 */
+/** 附件在面板投影时已按播放证据区分为普通文件或媒体。 */
 function resourceDownload(resource: DetectedResource, pageUrl: string): BatchInput {
   return {
     url: resource.url,
@@ -254,7 +254,7 @@ function resourceDownload(resource: DetectedResource, pageUrl: string): BatchInp
     filename: resource.filename,
     fileSize: resource.size > 0 ? resource.size : -1,
     mimeType: resource.mimeType,
-    hlsHint: !resource.isAttachment && resource.type === "stream" && isHlsMime(resource.mimeType),
+    hlsHint: resource.type === "stream" && isHlsMime(resource.mimeType),
   };
 }
 
@@ -265,7 +265,7 @@ export async function downloadResources(
   channel: DispatchTarget | undefined,
 ): Promise<SendResult> {
   const wanted = new Set(resourceIds);
-  const resources = getResources(tabId).filter((r) => wanted.has(r.id));
+  const resources = downloadResourcesForTab(tabId).filter((r) => wanted.has(r.id));
   if (resources.length === 0) return { success: false, message: "No items" };
   const pageUrl = getTabPageUrl(tabId);
   const pageHost = hostOf(pageUrl);

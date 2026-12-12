@@ -29,6 +29,8 @@ export interface HlsPlaylistInfo {
   children: string[];
   /** 媒体播放列表的分片所在目录（`origin + 目录路径`，不含文件名）。 */
   segmentDirs: string[];
+  /** 正文满足 HLS 结构校验。仅凭 URL / MIME 宽松提取的歌单引用不算。 */
+  confirmed?: true;
   /** 正文明确列出的分片和初始化段。旧钩子 / 旧快照只有目录。 */
   segmentUrls?: readonly string[];
   /** 主播放列表的各档视频（EXT-X-STREAM-INF 属性）。 */
@@ -173,10 +175,10 @@ export function parseHlsPlaylist(
     const line = raw.trim();
     if (!line) continue;
     if (line.startsWith("#")) {
-      if (requireHlsTags && !hasSegment && line.startsWith("#EXTINF:")) {
+      if (!hasSegment && line.startsWith("#EXTINF:")) {
         pendingSegment = /^#EXTINF:\s*\d+(?:\.\d*)?\s*(?:,|$)/.test(line);
       }
-      if (requireHlsTags && !mediaTag) {
+      if (!mediaTag) {
         mediaTag = line === "#EXT-X-ENDLIST" || /^#EXT-X-(?:TARGETDURATION|MEDIA-SEQUENCE|VERSION):\s*\d+$/.test(line);
       }
       if (line.startsWith("#EXT-X-STREAM-INF:")) {
@@ -222,8 +224,10 @@ export function parseHlsPlaylist(
     addSegment(url);
   }
   if (children.size === 0 && segmentDirs.size === 0) return null;
-  if (requireHlsTags && children.size === 0 && !(mediaTag && hasSegment)) return null;
+  const confirmed = children.size > 0 || (mediaTag && hasSegment);
+  if (requireHlsTags && !confirmed) return null;
   const info: HlsPlaylistInfo = { children: [...children], segmentDirs: compactDirs([...segmentDirs]) };
+  if (confirmed) info.confirmed = true;
   segments.attach(info);
   if (variants.length > 0) info.variants = variants;
   if (drm) info.protected = true;
@@ -302,6 +306,7 @@ export function normalizeHlsPlaylist(raw: unknown): HlsPlaylistInfo | null {
     segments.attach(info);
   }
   if (variants.length > 0) info.variants = variants;
+  if (record.confirmed === true) info.confirmed = true;
   if (record.protected === true) info.protected = true;
   return info;
 }

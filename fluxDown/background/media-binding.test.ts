@@ -341,6 +341,68 @@ describe("元素事实与推断关联", () => {
     confidence: "high",
   });
 
+  const playlistUrl = "https://cdn.example.com/v/export?token=a%2Fb";
+  const attachment: DetectedResource = {
+    ...mp4(0), id: engine.dedupeKey(playlistUrl, PAGE_URL), url: playlistUrl, type: "stream",
+    filename: "stations.m3u", mimeType: "audio/x-mpegurl", isAttachment: true, size: 4096,
+  };
+
+  test("仅有 MIME 或普通 M3U 引用时保留文件行，不认领独立视频，也不靠唯一播放元素推断 HLS", () => {
+    const clip = mp4(1);
+    const playlist = parseHlsPlaylist(`#EXTM3U\n#EXTINF:223,Song\n${clip.url}`, playlistUrl)!;
+    for (const hlsPlaylists of [[], [{ url: playlistUrl, playlist }]]) {
+      const view = composeTabView(input({ resources: [attachment, clip], hlsPlaylists, elements: [element()] }));
+      expect(view.files.map((r) => r.resource.filename)).toEqual(["stations.m3u"]);
+      expect(view.playing.map((r) => r.candidate.source)).toEqual(["direct"]);
+      expect(view.unbound).toHaveLength(0);
+      expect(badgeCount(view)).toBe(2);
+    }
+    expect(attachment.type).toBe("stream");
+  });
+
+  test("宽松解析出的分片必须实际请求且匹配清单引用，同目录分片不足以提升歌单", () => {
+    const url = "https://cdn.example.com/v/1.ts";
+    const segment = { ...mp4(1), url, id: engine.dedupeKey(url, PAGE_URL), mimeType: "video/mp2t", filename: "1.ts" };
+    for (const name of ["1.ts", "2.ts"]) {
+      const playlist = parseHlsPlaylist(`#EXTM3U\n#EXTINF:6,\n${name}`, playlistUrl)!;
+      const view = composeTabView(input({
+        resources: [attachment, segment], hlsPlaylists: [{ url: playlistUrl, playlist }],
+      }));
+      expect(view.files).toHaveLength(name === "1.ts" ? 0 : 1);
+      expect(view.unbound.some((row) => row.candidate.source === "hls")).toBe(name === "1.ts");
+    }
+  });
+
+  test("附件有播放器直连或已播放分片的精确证据时保留 HLS", () => {
+    const segment = mp4(2);
+    const playlist = parseHlsPlaylist(`#EXTM3U\n#EXTINF:6,\n${segment.url}`, playlistUrl)!;
+    const binding = { sbId: 1, mime: "video/mp4", kind: "video" as const, exact: [segment.url], temporal: [] };
+    for (const el of [element({ currentSrc: playlistUrl }), element({ bindings: [binding] })]) {
+      const view = composeTabView(input({
+        resources: [attachment, segment], elements: [el], hlsPlaylists: [{ url: playlistUrl, playlist }],
+      }));
+      expect(view.playing.map((r) => r.candidate.source)).toEqual(["hls"]);
+      expect(view.playing[0].candidate.variants[0].videoUrl).toBe(playlistUrl);
+      expect(view.files).toHaveLength(0);
+    }
+  });
+
+  test("带附件头的主子清单仍合并为可选画质的一个 HLS 候选", () => {
+    const child = "https://cdn.example.com/v/play?sign=hd";
+    const sd = "https://cdn.example.com/v/sd?sign=sd";
+    const playlist = parseHlsPlaylist([
+      "#EXTM3U", "#EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1920x1080", child,
+      "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720", sd,
+    ].join("\n"), playlistUrl)!;
+    const view = composeTabView(input({
+      resources: [attachment, { ...attachment, id: engine.dedupeKey(child, PAGE_URL), url: child }],
+      hlsPlaylists: [{ url: playlistUrl, playlist }],
+    }));
+    expect(view.files).toHaveLength(0);
+    expect(view.unbound).toHaveLength(1);
+    expect(view.unbound[0].candidate.variants.map((v) => v.videoUrl)).toEqual([playlistUrl, child, sd]);
+  });
+
   test("同目录的两套 HLS 与独立视频各自绑定播放元素，关联与清单顺序无关", () => {
     const playlists = ["a", "b"].map((name) => {
       const url = `https://cdn.example.com/v/${name}.m3u8`;

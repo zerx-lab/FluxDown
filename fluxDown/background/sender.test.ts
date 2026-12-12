@@ -1458,6 +1458,74 @@ test("本机批量消息按条目保留 HLS 意图，不能用相同 MIME 替代
   expect(nativeBatchItems).toEqual([items]);
 });
 
+test("嗅探面板单条和勾选下载保留 M3U 附件，只有确认的媒体按 HLS 发送", async () => {
+  const { installSniff } = await import("./sniff");
+  const { downloadCandidate, downloadResources, downloadSelection } = await import("./downloads");
+  const { buildTabView } = await import("./tab-view");
+  const { allRows } = await import("./view-model");
+  const { parseHlsResponse, normalizeHlsPlaylist } = await import("@/utils/hls-playlist");
+  const tab = 18203;
+  const page = "https://radio.example/list";
+  const url = "https://radio.example/export?id=456";
+  const mimeType = "audio/mpegurl";
+  const file = { url, filename: "stations.m3u", mimeType, fileSize: 4096 };
+  const view = () => buildTabView(tab, { withHandoff: false });
+  const observe = (text: string) => {
+    const playlist = normalizeHlsPlaylist(parseHlsResponse(text, url, mimeType));
+    if (!playlist) throw new Error("missing playlist");
+    tabState.addHlsPlaylist(tab, url, playlist, page);
+  };
+  installSniff();
+  const onMainFrame = addHeadersReceived.mock.calls.at(-2)![0];
+  tabState.syncTabPageUrl(tab, page, "document");
+  try {
+    // 页面钩子先上报宽松解析出的关联信息，文件名和原始 MIME 随后由响应头补齐。
+    observe("#EXTM3U\n#EXTINF:-1,Station\nhttps://radio.example/live\n");
+    onMainFrame({
+      tabId: tab, url, type: "main_frame", frameId: 0, statusCode: 200,
+      responseHeaders: [
+        { name: "Content-Type", value: mimeType },
+        { name: "Content-Length", value: "4096" },
+        { name: "Content-Disposition", value: 'attachment; filename="stations.m3u"' },
+      ],
+    } as Browser.webRequest.OnHeadersReceivedDetails);
+    const panel = await view();
+    expect(allRows(panel)).toHaveLength(0);
+    expect(panel.files).toHaveLength(1);
+    const { resource } = panel.files[0];
+    expect(resource).toMatchObject({ url, filename: file.filename, size: file.fileSize, mimeType });
+    await downloadResources(tab, [resource.id], undefined);
+    expect(dispatched[0]).toMatchObject(file);
+    expect(dispatched[0].hlsHint).toBeUndefined();
+
+    // 勾选同 MIME 的真实媒体和歌单，按面板行分别投递。
+    const media = "https://radio.example/play?sign=a%2Fb";
+    tabState.ingestResources(tab, page, [{ url: media, type: "stream", mimeType, detectedBy: "webRequest" }]);
+    const mixed = await view();
+    const [{ candidate }] = allRows(mixed);
+    await downloadSelection(tab, [{ candidateId: candidate.id, variantId: candidate.variants[0].id }], [mixed.files[0].resource.id]);
+    expect(dispatched).toHaveLength(3);
+    expect(dispatched[1]).toMatchObject({ url: media, fileSize: -1, hlsHint: true });
+    expect(dispatched[2]).toMatchObject(file);
+    expect(dispatched[2].hlsHint).toBeUndefined();
+
+    // 同一请求后续获得明确的 HLS 结构，面板与资源投递一起升级。
+    observe("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\n1.ts\n#EXT-X-ENDLIST\n");
+    const updated = await view();
+    expect(updated.files).toHaveLength(0);
+    const row = allRows(updated).find((r) => r.candidate.variants[0].videoUrl === url)!;
+    expect(row.candidate.source).toBe("hls");
+    await downloadCandidate(tab, row.candidate.id, row.candidate.variants[0].id, undefined);
+    await downloadResources(tab, [resource.id], undefined);
+    expect(dispatched).toHaveLength(5);
+    for (const request of dispatched.slice(3)) {
+      expect(request).toMatchObject({ url, fileSize: -1, hlsHint: true, mimeType: "application/vnd.apple.mpegurl" });
+    }
+  } finally {
+    tabState.removeTab(tab);
+  }
+});
+
 test("批量下载里只有 HLS 忽略清单大小，普通 MP4 仍带文件大小", async () => {
   const { downloadResources } = await import("./downloads");
   const tab = 18202;
