@@ -264,7 +264,9 @@ mod tests {
 
     impl Drop for TestDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("CLI test directory cleanup failed: {error}");
+            }
         }
     }
 
@@ -317,9 +319,12 @@ mod tests {
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                let _ = socket.write_all(response.as_bytes()).await;
-                if !head {
-                    let _ = socket.write_all(body).await;
+                if let Err(error) = socket.write_all(response.as_bytes()).await {
+                    eprintln!("CLI fixture response headers could not be sent: {error}");
+                    continue;
+                }
+                if !head && let Err(error) = socket.write_all(body).await {
+                    eprintln!("CLI fixture response body could not be sent: {error}");
                 }
             }
         });
