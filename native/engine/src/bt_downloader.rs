@@ -4081,7 +4081,7 @@ impl FlatFileStamp {
         self.identity.1 != 0 && self.identity == other.identity && self.created == other.created
     }
     #[cfg(windows)]
-    fn matches_ntfs_publication(
+    pub(crate) fn matches_ntfs_publication(
         &self,
         path: &Path,
         observed: &Self,

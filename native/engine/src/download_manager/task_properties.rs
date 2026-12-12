@@ -1053,6 +1053,8 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn flat_properties_windows_existing_storage_retires_without_volume_flush() {
+        use std::{fs::FileTimes, os::windows::fs::FileTimesExt as _, time::SystemTime};
+
         use task_edit::storage::recover_with;
 
         fn reject_volume_flush(_: &Path) -> std::io::Result<()> {
@@ -1082,6 +1084,7 @@ mod tests {
         let id = uuid::Uuid::from_bytes(serde_json::from_value(token).unwrap());
         let tombstone = from.join(format!(".fluxdown-flat-edit-{id}-retired"));
 
+        let source_stamp = FlatFileStamp::read(&source).unwrap().unwrap();
         std::fs::write(&tombstone, b"foreign").unwrap();
         assert!(recover_with(db, reject_volume_flush).await.is_err());
         assert_eq!(std::fs::read(&tombstone).unwrap(), b"foreign");
