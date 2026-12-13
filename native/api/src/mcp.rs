@@ -470,15 +470,18 @@ impl SelectionArgs {
                 if self.option_index.is_some() {
                     return Err("use fileIndices instead of optionIndex for bt".to_owned());
                 }
-                if !self.file_indices.is_empty() {
-                    let available: HashSet<_> = files.iter().map(|f| f.index).collect();
-                    if let Some(index) = self.file_indices.iter().find(|&i| !available.contains(i))
-                    {
+                let mut indices = self.file_indices;
+                if indices.is_empty() {
+                    indices = files.iter().map(|f| f.index).collect();
+                } else {
+                    let mut available: HashSet<_> = files.iter().map(|f| f.index).collect();
+                    if let Some(index) = indices.iter().find(|&i| !available.contains(i)) {
                         return Err(format!("invalid file index: {index}"));
                     }
+                    indices.retain(|i| available.remove(i));
                 }
                 Ok(SelectionOutcome::Bt {
-                    indices: self.file_indices,
+                    indices,
                     save_dir: self.save_dir,
                     custom_name: self.custom_name,
                 })
@@ -816,9 +819,17 @@ mod tests {
                 },
             ),
             (
+                json!({"fileIndices": [0, 0]}),
+                SelectionOutcome::Bt {
+                    indices: vec![0],
+                    save_dir: None,
+                    custom_name: None,
+                },
+            ),
+            (
                 json!({"fileIndices": []}),
                 SelectionOutcome::Bt {
-                    indices: vec![],
+                    indices: vec![0, 4],
                     save_dir: None,
                     custom_name: None,
                 },
@@ -826,7 +837,7 @@ mod tests {
             (
                 json!({}),
                 SelectionOutcome::Bt {
-                    indices: vec![],
+                    indices: vec![0, 4],
                     save_dir: None,
                     custom_name: None,
                 },
