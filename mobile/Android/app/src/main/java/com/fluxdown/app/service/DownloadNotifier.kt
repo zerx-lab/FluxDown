@@ -16,6 +16,8 @@ import androidx.core.content.FileProvider
 import com.fluxdown.app.AppContainer
 import com.fluxdown.app.HomeActivity
 import com.fluxdown.app.R
+import com.fluxdown.app.actions.fileViewIntent
+import com.fluxdown.app.actions.mimeForFile
 import com.fluxdown.app.data.DeviceSettings
 import com.fluxdown.app.i18n.localizedTaskError
 import com.fluxdown.app.i18n.str
@@ -379,11 +381,8 @@ object DownloadNotifier {
         } catch (e: IllegalArgumentException) {
             return
         }
-        val mime = com.fluxdown.app.actions.mimeForFile(file.name)
-        fun viewIntent(type: String) = Intent(Intent.ACTION_VIEW).setDataAndType(uri, type)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        // PendingIntent 无法事后重试：精确类型无人处理时退回 */*（保持以前至少能弹选择器）
-        val view = viewIntent(mime).takeIf { it.resolveActivity(context.packageManager) != null } ?: viewIntent("*/*")
+        val mime = mimeForFile(file.name)
+        val view = fileViewIntent(uri, mime) { it.resolveActivity(context.packageManager) != null }
         val send = Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, uri)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         val chooser = Intent.createChooser(send, task.fileName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
