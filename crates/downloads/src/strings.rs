@@ -79,6 +79,8 @@ pub(crate) struct DownloadStrings {
     pub(crate) main_queue: SharedString,
     pub(crate) open_file: SharedString,
     pub(crate) open_folder: SharedString,
+    /// 右键「复制文件」：产物以文件写入系统剪贴板。
+    pub(crate) copy_file: SharedString,
     pub(crate) remote_tasks: SharedString,
     pub(crate) directory_default: SharedString,
     pub(crate) directory_external: SharedString,
@@ -285,6 +287,7 @@ impl DownloadStrings {
             resume_all_queue_stopped: shared(translator.text("resumeAllQueueStopped")),
             open_file: shared(translator.text("openFile")),
             open_folder: shared(translator.text("openFolder")),
+            copy_file: shared(translator.text("copyFileAction")),
             remote_tasks: shared(translator.text("remoteTasksGroup")),
             directory_default: shared(translator.text("viewDirectoryDefault")),
             directory_external: shared(translator.text("viewDirectoryExternal")),

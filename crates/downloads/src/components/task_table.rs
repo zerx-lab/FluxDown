@@ -644,6 +644,8 @@ pub(crate) enum MenuEntry {
     IgnorePluginRetry,
     OpenFile,
     OpenFolder,
+    /// 复制文件：产物以文件写入系统剪贴板（条件同 [`MenuEntry::OpenFile`]）。
+    CopyFile,
     /// Edit all supported properties of a single local task.
     EditTask,
     Redownload,
@@ -689,6 +691,9 @@ pub(crate) fn context_menu_items(selection: &[TaskMenuFacts]) -> Vec<MenuEntry> 
     }
     if selection.iter().all(|task| task.is_local) {
         items.push(MenuEntry::OpenFolder);
+    }
+    if selection.iter().all(TaskMenuFacts::has_product_on_disk) {
+        items.push(MenuEntry::CopyFile);
     }
     if let [only] = selection
         && only.is_local
@@ -3438,6 +3443,11 @@ impl DownloadTableDelegate {
                 FluxIcon::FolderOpen,
                 Box::new(crate::actions::RevealSelected),
             ),
+            MenuEntry::CopyFile => menu.menu_with_icon(
+                self.strings.copy_file.clone(),
+                FluxIcon::Copy,
+                Box::new(crate::actions::CopySelectedFiles),
+            ),
             MenuEntry::EditTask => menu.menu_with_icon(
                 self.strings.task_edit_title.clone(),
                 FluxIcon::Pen,
@@ -3587,6 +3597,16 @@ impl DownloadTableDelegate {
             group_id,
             DownloadView::group_open_folder,
         ));
+        if self.group_has_copyable_member(group_id) {
+            menu = menu.item(group_menu_item_windowed(
+                self.strings.copy_file.clone(),
+                FluxIcon::Copy,
+                None,
+                host,
+                group_id,
+                DownloadView::group_copy_files,
+            ));
+        }
         if has_source {
             menu = menu.item(group_menu_item_windowed(
                 self.strings.group_copy_source_link.clone(),
@@ -8520,11 +8540,34 @@ mod context_menu_tests {
         missing.file_missing = true;
         let items = context_menu_items(&[missing]);
         assert!(!items.contains(&MenuEntry::OpenFile));
+        assert!(!items.contains(&MenuEntry::CopyFile));
         assert!(items.contains(&MenuEntry::OpenFolder));
         assert!(items.contains(&MenuEntry::Redownload));
-        // 与可打开的任务混选：「打开文件」要求全体成立。
+        // 与可打开的任务混选：「打开文件」「复制文件」都要求全体成立。
         let mixed = context_menu_items(&[task(true, TaskState::Completed), missing]);
         assert!(!mixed.contains(&MenuEntry::OpenFile));
+        assert!(!mixed.contains(&MenuEntry::CopyFile));
+    }
+
+    #[test]
+    fn completed_local_task_offers_copy_file_after_open_folder() {
+        let items = context_menu_items(&[task(true, TaskState::Completed)]);
+        let pos = |entry: MenuEntry| items.iter().position(|item| *item == entry);
+        let (open_file, open_folder, copy_file) = (
+            pos(MenuEntry::OpenFile),
+            pos(MenuEntry::OpenFolder),
+            pos(MenuEntry::CopyFile),
+        );
+        let (Some(open_file), Some(open_folder), Some(copy_file)) =
+            (open_file, open_folder, copy_file)
+        else {
+            panic!("missing entries: {items:?}");
+        };
+        assert!(open_file < open_folder && open_folder < copy_file);
+        assert!(
+            !context_menu_items(&[task(false, TaskState::Completed)])
+                .contains(&MenuEntry::CopyFile)
+        );
     }
 
     #[test]
