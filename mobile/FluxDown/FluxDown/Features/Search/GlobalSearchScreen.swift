@@ -316,7 +316,7 @@ private struct TaskHitRow: View {
     var body: some View {
         Button(action: action) {
             HitRow(title: title, sub: subtitle, chevron: true, accessibilityTitle: task.fileName) {
-                KindIcon(kind: FileKind.from(fileName: task.fileName), size: 32, dimmed: task.fileMissing)
+                KindIcon(kind: FileKind.from(fileName: task.fileName, isDirectory: task.isDirectory), size: 32, dimmed: task.fileMissing)
             }
         }
         .buttonStyle(.plain)

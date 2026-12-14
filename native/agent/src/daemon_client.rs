@@ -338,10 +338,27 @@ pub enum DaemonClientEvent {
     Fatal(RpcErrorData),
 }
 
+#[derive(Debug)]
+pub(crate) enum DaemonCallFailure {
+    NotSent(RpcErrorObject),
+    Rejected(RpcErrorObject),
+    Uncertain(RpcErrorObject),
+}
+
+impl DaemonCallFailure {
+    pub(crate) fn into_object(self) -> RpcErrorObject {
+        match self {
+            Self::NotSent(error) | Self::Rejected(error) | Self::Uncertain(error) => error,
+        }
+    }
+}
+
+type CallAck = oneshot::Sender<Result<Value, DaemonCallFailure>>;
+
 struct ClientCommand {
     method: String,
     params: Option<Value>,
-    ack: oneshot::Sender<Result<Value, RpcErrorObject>>,
+    ack: CallAck,
 }
 
 /// 首次连上 daemon 之前（agent 冷启动，Gateway 已先行服务）的调用等待上限，与 agent 启动
@@ -444,19 +461,27 @@ impl DaemonClient {
         method: &str,
         params: Option<P>,
     ) -> Result<R, RpcErrorData> {
-        self.call_with_delivery(method, params, None).await
+        self.call_detailed(method, params)
+            .await
+            .map_err(|error| error.data.unwrap_or_else(internal_error))
     }
 
-    /// 跟踪命令是否已经进入发送队列。入队前的失败能证明未送达，入队后丢失回复则不能。
+    /// 跟踪命令是否已经进入发送队列，调用取消后仍可判断是否允许回退。
     pub(crate) async fn call_with_delivery<P: Serialize, R: DeserializeOwned>(
         &self,
         method: &str,
         params: Option<P>,
         queued: Option<&mut bool>,
     ) -> Result<R, RpcErrorData> {
-        self.call_detailed_with_delivery(method, params, queued)
-            .await
-            .map_err(|error| error.data.unwrap_or_else(internal_error))
+        self.call_classified_before_enqueue(method, params, async {
+            // No suspension between setting the marker and sending through the permit.
+            if let Some(queued) = queued {
+                *queued = true;
+            }
+            Some(())
+        })
+        .await
+        .map_err(|error| error.into_object().data.unwrap_or_else(internal_error))
     }
 
     /// 同 [`Self::call`]，但失败时保留 daemon 返回的完整 JSON-RPC 错误对象（含 `message`）。
@@ -465,15 +490,30 @@ impl DaemonClient {
         method: &str,
         params: Option<P>,
     ) -> Result<R, RpcErrorObject> {
-        self.call_detailed_with_delivery(method, params, None).await
+        self.call_classified(method, params)
+            .await
+            .map_err(DaemonCallFailure::into_object)
     }
 
-    async fn call_detailed_with_delivery<P: Serialize, R: DeserializeOwned>(
+    /// Preserve whether a failed call reached the send boundary.
+    pub(crate) async fn call_classified<P: Serialize, R: DeserializeOwned>(
         &self,
         method: &str,
         params: Option<P>,
-        queued: Option<&mut bool>,
-    ) -> Result<R, RpcErrorObject> {
+    ) -> Result<R, DaemonCallFailure> {
+        self.call_classified_before_enqueue(method, params, std::future::ready(Some(())))
+            .await
+    }
+
+    /// Acquire an optional commit guard after waiting for queue space, and hold
+    /// it through enqueue. From that point the caller may be dropped but the
+    /// command can still be sent. A missing guard declines the enqueue.
+    pub(crate) async fn call_classified_before_enqueue<P: Serialize, R: DeserializeOwned, G>(
+        &self,
+        method: &str,
+        params: Option<P>,
+        before_enqueue: impl Future<Output = Option<G>>,
+    ) -> Result<R, DaemonCallFailure> {
         if !self.is_connected() && !self.settled.load(Ordering::Acquire) {
             tokio::select! {
                 _ = self.cancel.cancelled() => {}
@@ -483,30 +523,42 @@ impl DaemonClient {
             }
         }
         if !self.is_connected() {
-            return Err(unavailable_object());
+            return Err(DaemonCallFailure::NotSent(unavailable_object()));
         }
         let params = match params {
-            Some(params) => Some(
-                serde_json::to_value(params)
-                    .map_err(|_| RpcErrorObject::application("invalid params", internal_error()))?,
-            ),
+            Some(params) => Some(serde_json::to_value(params).map_err(|_| {
+                DaemonCallFailure::NotSent(RpcErrorObject::application(
+                    "invalid params",
+                    internal_error(),
+                ))
+            })?),
             None => None,
         };
-        let (ack, response) = oneshot::channel();
-        self.commands
-            .send(ClientCommand {
-                method: method.to_owned(),
-                params,
-                ack,
-            })
+        let permit = self
+            .commands
+            .reserve()
             .await
-            .map_err(|_| unavailable_object())?;
-        if let Some(queued) = queued {
-            *queued = true;
-        }
-        let value = response.await.map_err(|_| unavailable_object())??;
-        serde_json::from_value(value)
-            .map_err(|_| RpcErrorObject::application("invalid daemon result", internal_error()))
+            .map_err(|_| DaemonCallFailure::NotSent(unavailable_object()))?;
+        let (ack, response) = oneshot::channel();
+        let command = ClientCommand {
+            method: method.to_owned(),
+            params,
+            ack,
+        };
+        let guard = before_enqueue
+            .await
+            .ok_or_else(|| DaemonCallFailure::NotSent(unavailable_object()))?;
+        permit.send(command);
+        drop(guard);
+        let value = response
+            .await
+            .map_err(|_| DaemonCallFailure::Uncertain(unavailable_object()))??;
+        serde_json::from_value(value).map_err(|_| {
+            DaemonCallFailure::Uncertain(RpcErrorObject::application(
+                "invalid daemon result",
+                internal_error(),
+            ))
+        })
     }
 
     pub async fn wait_ready(&self, timeout: Duration) -> Result<(), RpcErrorData> {
@@ -608,7 +660,11 @@ impl DaemonClient {
         let (commands, mut receiver) = mpsc::channel::<ClientCommand>(16);
         tokio::spawn(async move {
             while let Some(command) = receiver.recv().await {
-                if command.ack.send(reply(&command.method)).is_err() {
+                if command
+                    .ack
+                    .send(reply(&command.method).map_err(DaemonCallFailure::Rejected))
+                    .is_err()
+                {
                     tracing::trace!("scripted daemon caller dropped its response receiver");
                 }
             }
@@ -918,7 +974,11 @@ async fn relaunch_or_poll(
 
 fn fail_queued_commands(commands: &mut mpsc::Receiver<ClientCommand>) {
     while let Ok(command) = commands.try_recv() {
-        if command.ack.send(Err(unavailable_object())).is_err() {
+        if command
+            .ack
+            .send(Err(DaemonCallFailure::NotSent(unavailable_object())))
+            .is_err()
+        {
             tracing::trace!("queued daemon caller dropped its response receiver");
         }
     }
@@ -1229,7 +1289,7 @@ struct Link {
     cursor: (String, u64),
     /// 待处理的事件帧（握手窗口内缓冲的、表重载期间到达的）；先于套接字里的新帧处理。
     backlog: VecDeque<EventFrame>,
-    pending: HashMap<i64, oneshot::Sender<Result<Value, RpcErrorObject>>>,
+    pending: HashMap<i64, CallAck>,
     /// 在途的可中止慢调用（`CANCELLABLE_DAEMON_METHODS`）：调用方放弃等待（丢弃接收端）时向
     /// daemon 发 `system.cancel` 中止它，而不是让测速等只读探测跑完。
     slow: HashSet<i64>,
@@ -1255,7 +1315,10 @@ async fn run_connected(
     };
     let outcome = drive_link(&mut socket, commands, events, &mut link).await;
     for (id, ack) in link.pending {
-        if ack.send(Err(unavailable_object())).is_err() {
+        if ack
+            .send(Err(DaemonCallFailure::Uncertain(unavailable_object())))
+            .is_err()
+        {
             tracing::trace!(
                 id,
                 "pending daemon caller dropped its response receiver during disconnect"
@@ -1288,7 +1351,20 @@ async fn drive_link(
                     link.slow.insert(id);
                 }
                 let request = RpcRequest::new(RequestId::Integer(id), command.method, command.params);
-                let text = serde_json::to_string(&request).map_err(|_| ())?;
+                let text = match serde_json::to_string(&request) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not encode daemon request");
+                        let failure = DaemonCallFailure::NotSent(RpcErrorObject::application(
+                            "invalid daemon request",
+                            internal_error(),
+                        ));
+                        if command.ack.send(Err(failure)).is_err() {
+                            tracing::trace!(id, "daemon caller dropped its response receiver");
+                        }
+                        return Err(());
+                    }
+                };
                 link.pending.insert(id, command.ack);
                 if let Err(error) = socket.send(Message::Text(text.into())).await {
                     tracing::warn!(%error, "daemon link dropped: request send failed");
@@ -1396,10 +1472,7 @@ fn decode_incoming(
 }
 
 /// 把响应交给等它的调用方。
-fn route_response(
-    pending: &mut HashMap<i64, oneshot::Sender<Result<Value, RpcErrorObject>>>,
-    response: RpcResponse,
-) {
+fn route_response(pending: &mut HashMap<i64, CallAck>, response: RpcResponse) {
     match response {
         RpcResponse::Success(success) => {
             if let RequestId::Integer(id) = success.id
@@ -1412,7 +1485,9 @@ fn route_response(
         RpcResponse::Failure(failure) => {
             if let Some(RequestId::Integer(id)) = failure.id
                 && let Some(ack) = pending.remove(&id)
-                && ack.send(Err(failure.error)).is_err()
+                && ack
+                    .send(Err(DaemonCallFailure::Rejected(failure.error)))
+                    .is_err()
             {
                 tracing::trace!(id, "daemon caller dropped its error response receiver");
             }
@@ -1821,6 +1896,49 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
         };
         (client, receiver, super::SettleOnExit { settled, ready })
+    }
+
+    #[tokio::test]
+    async fn delivery_marker_survives_cancellation_only_after_enqueue() {
+        let (client, mut commands, settle) = pending_client();
+        client
+            .connected
+            .store(true, std::sync::atomic::Ordering::Release);
+        settle.settle();
+
+        let mut enqueued = false;
+        {
+            let call = std::pin::pin!(client.call_with_delivery::<(), serde_json::Value>(
+                method::DAEMON_TASK_CREATE,
+                None,
+                Some(&mut enqueued),
+            ));
+            assert!(futures_util::poll!(call).is_pending(), "waiting for reply");
+        }
+        assert!(
+            enqueued,
+            "cancellation must not permit fallback after enqueue"
+        );
+
+        let mut waiting = false;
+        {
+            let call = std::pin::pin!(client.call_with_delivery::<(), serde_json::Value>(
+                method::DAEMON_TASK_CREATE,
+                None,
+                Some(&mut waiting),
+            ));
+            assert!(
+                futures_util::poll!(call).is_pending(),
+                "waiting for queue space"
+            );
+        }
+        assert!(!waiting, "cancellation before enqueue must permit fallback");
+
+        commands.try_recv().expect("first call was enqueued");
+        assert!(matches!(
+            commands.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
@@ -2475,7 +2593,10 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let error = response.await.unwrap().unwrap_err();
+            let super::DaemonCallFailure::Rejected(error) = response.await.unwrap().unwrap_err()
+            else {
+                panic!("daemon rejection must not be confused with a transport failure");
+            };
             let data = error.data.expect("application error data");
             assert_eq!(data.code, ApplicationErrorCode::InvalidArgument);
             assert_eq!(data.field.as_deref(), Some("maxItems"));

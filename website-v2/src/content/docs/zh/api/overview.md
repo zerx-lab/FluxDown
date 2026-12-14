@@ -116,23 +116,30 @@ FluxDown 支持通过 HTTP 提供 [MCP](https://modelcontextprotocol.io) 服务,
 
 MCP 是"JSON-RPC 2.0 over 单 HTTP 端点"(不是 REST)——每个操作都是一次 POST 到 `/mcp`,靠请求体里的 `method` 区分,采用 Streamable HTTP 传输的无状态子集:请求返回 `application/json`,通知返回 `202 Accepted`,不跟踪会话 id。用 `Authorization: Bearer <token>`(或 `X-FluxDown-Token`)鉴权;规范允许内部部署用静态 bearer token 代替 OAuth 2.1。
 
-### 工具列表
+### 工具列表（14 个）
 
 客户端先调 `tools/list` 在运行时发现这些工具(每个都自带完整的参数 JSON Schema),再用 `tools/call` 调用其中之一:
 
 | 工具 | 作用 | 参数 |
 |---|---|---|
-| `download_add` | 新建下载任务(HTTP/HTTPS/FTP/磁力/BitTorrent)。返回新任务 id。 | `url`(必填);可选 `fileName`、`saveDir`、`segments`、`proxyUrl`、`cookies`、`referrer`、`userAgent`、`queueId`、`checksum` |
+| `download_add` | 新建下载任务(HTTP/HTTPS/FTP/磁力/BitTorrent)。返回新任务 id。 | 必填 `url`，可选 `fileName`、`saveDir`、`segments`、`proxyUrl`、`cookies`、`referrer`、`userAgent`、`queueId`、`checksum`、`autoSelect`（布尔，默认 `false`） |
 | `download_list` | 列出任务,可按状态过滤。 | `status`(可选:`all`/`pending`/`downloading`/`paused`/`completed`/`error`/`preparing`) |
-| `download_get` | 按 id 查询单个任务的完整详情。 | `taskId`(必填) |
+| `download_get` | 返回 `{ task, pendingSelection }`。状态为 5（准备中）且 `pendingSelection` 不为 `null` 时，任务正在等待选择。 | 必填 `taskId` |
+| `download_selection_list` | 查询待处理的选择请求，返回 `{ selections, count }`。 | 可选 `taskId` |
+| `download_selection_resolve` | 答复选择请求，返回 `{ resolved: requestId }`。 | 必填 `taskId`、`requestId`。HLS 和媒体版本需传 `optionIndex`。BT 用 `fileIndices`（省略或传 `[]` 表示全选），可选 `saveDir`、`customName`。 |
 | `download_pause` | 暂停指定任务。 | `taskId`(必填) |
 | `download_resume` | 恢复指定的已暂停任务。 | `taskId`(必填) |
 | `download_pause_all` | 暂停全部活跃任务(pending / downloading / preparing)。 | 无 |
 | `download_resume_all` | 恢复全部已暂停任务。 | 无 |
 | `download_remove` | 删除任务,可选同时删除磁盘文件。 | `taskId`(必填);可选 `deleteFiles`(布尔) |
 | `queue_list` | 列出全部命名队列及其配置。 | 无 |
+| `rss_list` | 列出 RSS 订阅及其运行状态。 | 无 |
+| `rss_add` | 添加 RSS 订阅。 | 必填 `url`，可选 `name`、`queueId`、`saveDir`、`intervalMinutes`、`autoDownload`。 |
+| `rss_remove` | 删除订阅及其已收集条目。 | 必填 `sourceId` |
 
-这九个工具全部直接映射到管理 API 的宿主能力,所以 MCP 客户端与 REST 客户端看到的是完全相同的任务与队列。
+每个请求都包含 `taskId`、`requestId`、`kind`、`defaultChoice` 和 `deadlineUnixMs`。`kind.type` 为 `hls` 或 `variant` 时，把 `kind.options` 中目标选项的 `index` 作为 `optionIndex` 提交。选择 BT 文件时使用 `kind.files` 中的索引。`fileExists` 和 `plugin` 请求请在 FluxDown 窗口中处理。请求超时或已被其他客户端答复时，请重新查询列表。
+
+只有桌面端、Web 界面或托盘订阅了选择请求时，才会出现待处理请求。无人订阅时，守护进程会立即采用默认值。无人值守时，在 `download_add` 中设置 `autoSelect: true`，即使有客户端连接也会跳过弹窗，自动选择全部 BT 文件、带宽最高的 HLS 画质和插件默认项。
 
 ### 接入客户端
 

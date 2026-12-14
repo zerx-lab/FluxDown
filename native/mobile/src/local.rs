@@ -12,7 +12,7 @@ use fluxdown_agent::{
 };
 use fluxdown_daemon::config::DaemonConfig;
 use fluxdown_daemon::runtime::{DaemonReady, run_with};
-use fluxdown_protocol::{RequestId, RpcRequest, RpcResponse};
+use fluxdown_protocol::{RequestId, RpcRequest};
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{ErrorCodeDto, FluxError, HostErrorDto};
 use crate::link::{
-    Caller, CloseInfo, ConnectFailure, Connector, Established, EventSource, LinkEvent,
+    Caller, CloseInfo, ConnectFailure, Connector, Established, EventSource, LinkEvent, call_result,
 };
 
 /// daemon 首次启动（含数据库迁移）到开始监听的上限。
@@ -278,10 +278,7 @@ impl Caller for LocalCaller {
     async fn call(&self, method: &str, params: Option<Value>) -> Result<Value, FluxError> {
         // 连接会改写请求 id 并在应答中还原，这里的 id 只是占位。
         let request = RpcRequest::new(RequestId::Integer(0), method, params);
-        match self.0.call(request).await {
-            RpcResponse::Success(success) => Ok(success.result),
-            RpcResponse::Failure(failure) => Err(failure.error.into()),
-        }
+        call_result(method, self.0.call(request).await)
     }
 }
 

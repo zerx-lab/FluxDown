@@ -158,6 +158,7 @@ android {
 
     defaultConfig {
         applicationId = "com.fluxdown.app"
+        testInstrumentationRunner = "android.test.InstrumentationTestRunner"
         // API 26（Android 8.0）：模糊材质 / 系统启动画面 / 字体回退链等高版本能力按 SDK_INT 分支降级（见 :fluxui FluxPerf）
         minSdk = 26
         targetSdk = 37
@@ -229,4 +230,5 @@ dependencies {
     implementation(libs.androidx.compose.ui.tooling.preview)
     debugImplementation(libs.androidx.compose.ui.tooling)
     testImplementation(libs.junit)
+    androidTestImplementation(libs.junit)
 }

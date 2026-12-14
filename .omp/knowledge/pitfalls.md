@@ -313,6 +313,7 @@
 - **FileProvider 要声明 `root-path` 覆盖 `/storage/`**：可移动存储卡上的文件（`/storage/6BF9-89B3/...`）否则生成不了 content URI，打开已下载文件会崩；文件不在声明根内时提示失败而不是抛异常 → `mobile/Android/app/src/main/res/xml/file_paths.xml`（`storage_volumes`）。
 - **公共下载目录引导不能依赖任务表是否为空**：已有任务不代表用户选过目录；系统文件管理器打开 `.torrent` 又绕过新建表单。Android 本机外部种子先等主机配置，必要时在提交前展示同一引导；选择目录须通过写入探针且成功保存宿主配置，跳过才继续使用原默认目录 → `ExternalDownloadActivity.kt`、`feature/newtask/PublicDownloadGuide.kt`。
 - **等待文件探测不等于文件不可打开**：Android 已完成本机任务行在探测期间仍尝试打开，点击时在 IO 再验证 `isFile`，目录或缺失回到详情。已打开的菜单由外壳的协程探测，不依赖原任务行；在固定位置预留不可见、不可点击的「打开文件」槽位，只对普通文件显示，不能为此重建已有菜单行 → `actions/TaskActions.kt::showProbingTaskMenu`、`overlay/FluxMenu.kt`。
+- **Android 的 `*/*` 不等于弹出选择器**：未知后缀（如 `.pth`）和精确类型无人处理时，直接启动通配 `ACTION_VIEW` 可能交给不支持该文件的默认应用。任务和完成通知都用 `actions/FileMimes.kt::fileViewIntent` 包装系统选择器，已知且可处理的类型保留默认关联。
 - **外部种子引导的关闭不依赖主机在线**：已展示本机引导后断连，关闭仍记录设备本地的跳过，不写主机配置；种子留在可取消的等待页，连接恢复时才提交 → `ExternalDownloadActivity.kt::ExternalTorrentGuide`。任务详情没有列表的导航回退，不得在探测完成前提供可点击的打开文件动作 → `feature/task/TaskDetailScreen.kt`。
 - **外部种子的断连等待页只取消当前导入**：从冷启动即显示；按钮、返回与关闭都绑定到已显示的队首，用引用区分同一 URI 的多次唤起，后续种子保持顺序 → `ExternalDownloadActivity.kt::ExternalTorrentQueue`。
 - **外部种子准备期间可断连，创建请求不能盲目重发**：在读取与编码种子后、发起创建 RPC 前重新等主机可写；`Connecting` / `Stale` 保留队首，`Failed` 结束该会话的排队导入，只提示一次并收窗。请求发出后不自动重试，避免结果未知时重复创建 → `ExternalDownloadActivity.kt::awaitTorrentWrite`、`feature/newtask/TorrentImport.kt`。

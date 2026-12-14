@@ -3577,6 +3577,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "gtk",
+ "h2",
  "hex 0.4.3",
  "image",
  "keepawake",

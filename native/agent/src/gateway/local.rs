@@ -95,6 +95,8 @@ impl LocalConnection {
     /// 与 WebSocket 相同的通道语义：同一通道内按到达顺序处理，慢通道不阻塞其它通道。
     /// 响应的 `id` 恒为调用方给出的 `id`（同一连接上并发的重复 `id` 也不会串线）。
     pub async fn call(&self, mut request: RpcRequest) -> RpcResponse {
+        let dispatch =
+            fluxdown_protocol::method::dispatch_task_id_pointer(&request.method).is_some();
         let initial_snapshot =
             self.ui_client && request.method == fluxdown_protocol::method::SYSTEM_SNAPSHOT;
         let wire_id = RequestId::Integer(self.next_id.fetch_add(1, Ordering::Relaxed));
@@ -103,7 +105,7 @@ impl LocalConnection {
         lock(&self.waiters).insert(wire_id.clone(), waiter);
         let rejected = match &self.lanes {
             Some(lanes) => lanes.submit(request),
-            None => Some(unavailable(wire_id.clone())),
+            None => Some(super::rejected_request(request)),
         };
         if let Some(rejected) = rejected {
             lock(&self.waiters).remove(&wire_id);
@@ -120,7 +122,7 @@ impl LocalConnection {
                 }
                 with_id(response, caller_id)
             }
-            Err(_) => with_id(unavailable(wire_id), caller_id),
+            Err(_) => unavailable(caller_id, dispatch),
         }
     }
 
@@ -216,12 +218,11 @@ fn with_id(mut response: RpcResponse, id: RequestId) -> RpcResponse {
     response
 }
 
-fn unavailable(id: RequestId) -> RpcResponse {
-    RpcResponse::failure(
-        id,
-        RpcErrorObject::application(
-            "agent RPC failed",
-            RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
-        ),
-    )
+fn unavailable(id: RequestId, dispatch: bool) -> RpcResponse {
+    let data = if dispatch {
+        RpcErrorData::dispatch_delivery_uncertain()
+    } else {
+        RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+    };
+    RpcResponse::failure(id, RpcErrorObject::application("agent RPC failed", data))
 }

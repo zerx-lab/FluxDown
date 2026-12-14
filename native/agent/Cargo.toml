@@ -27,6 +27,7 @@ fluxdown_protocol = { path = "../protocol" }
 fluxdown_ui_i18n = { version = "0.1.0", path = "../../crates/i18n", optional = true }
 fs2 = "0.4.3"
 futures-util = "0.3.32"
+h2 = "0.4"
 hex = "0.4"
 # 账户头像规范化（cloud/avatar.rs，所有构建）与桌面应用图标（app_icon，desktop）共用。
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
