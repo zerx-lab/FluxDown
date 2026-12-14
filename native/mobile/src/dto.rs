@@ -976,6 +976,8 @@ pub struct CreateTaskRequestDto {
     /// 任一分类目录）则以初始目录为基准目录交给 daemon 按分类路由，用户改选了别的目录则不路由。
     pub offered_save_dir: Option<String>,
     pub fresh_download: bool,
+    /// 浏览器检测出的建议名，解析器可替换；仅 `create_task` 使用。
+    pub name_is_hint: bool,
 }
 
 impl From<CreateTaskRequestDto> for proto::CreateTaskRequest {

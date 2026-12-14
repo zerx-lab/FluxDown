@@ -22,6 +22,7 @@ impl RedownloadProjection {
             request,
             torrent_blob_id: None,
             unattended: false,
+            fresh_download: true,
             hint_file_size: None,
             name_hint: None,
             // Older daemons only report browserSource; keep their prior behavior.
@@ -594,15 +595,7 @@ impl AgentDownloadsPort {
                     }
                     (
                         method::DAEMON_TASK_CREATE,
-                        serialize(fluxdown_protocol::DaemonCreateTaskParams {
-                            request: *request,
-                            torrent_blob_id: None,
-                            unattended: false,
-                            fresh_download: true,
-                            hint_file_size: None,
-                            name_hint: None,
-                            category_route: None,
-                        })?,
+                        serialize(projection.recreate(*request))?,
                     )
                 }
                 DownloadsCommand::MoveToQueue { task_id, queue_id } => (

@@ -3882,6 +3882,10 @@ pub struct NewTaskSpec {
     pub name_hint: String,
     /// Explicit Re-download: fetch new bytes even when a verified copy already exists.
     pub fresh_download: bool,
+    /// The supplied name was inferred by the capture source, not chosen by the user.
+    pub name_is_hint: bool,
+    /// Browser navigation metadata; not used as a request header.
+    pub browser_source: Option<crate::task_edit::BrowserSource>,
     /// 分段数（<=0 = 自动）。
     pub segments: i32,
     /// 浏览器 cookies（空 = 无）。
@@ -4045,6 +4049,8 @@ struct PreparedTask {
     file_name: String,
     manifest_singleton: bool,
     fresh_download: bool,
+    name_explicit: bool,
+    browser_source: Option<crate::task_edit::BrowserSource>,
     /// hint 稍后下载任务的 URL 推断占位名及其「推断」标记；随创建行一并落库。
     provisional_name: Option<(String, bool)>,
     segments: i32,
@@ -4115,6 +4121,8 @@ impl PreparedTask {
             name_inferred,
             manifest_singleton: self.manifest_singleton,
             fresh_download: self.fresh_download,
+            name_explicit: self.name_explicit,
+            browser_source: self.browser_source.as_ref(),
             save_dir: &self.save_dir,
             segments: self.segments,
             status,
@@ -11588,6 +11596,11 @@ impl DownloadManager {
     /// 与 [`Self::create_tasks_batch`] 共用同一条「准备 → 落库 → 发布」流水线，
     /// 单个创建就是只含一项、无幂等记录的批次，创建事实以 `TaskChanged` 发布。
     pub async fn create_task(&mut self, spec: NewTaskSpec) -> Option<String> {
+        self.create_task_with_receipt(spec).await.map(|(id, _)| id)
+    }
+
+    /// Return the task ID and whether this request created it.
+    pub async fn create_task_with_receipt(&mut self, spec: NewTaskSpec) -> Option<(String, bool)> {
         self.create_single_task(spec, false).await
     }
 
@@ -11595,7 +11608,7 @@ impl DownloadManager {
         &mut self,
         spec: NewTaskSpec,
         manifest_singleton: bool,
-    ) -> Option<String> {
+    ) -> Option<(String, bool)> {
         match self
             .create_tasks_inner(
                 None,
@@ -12507,6 +12520,8 @@ impl DownloadManager {
             file_name,
             manifest_singleton,
             fresh_download,
+            name_explicit,
+            browser_source,
             provisional_name,
             segments,
             hint_file_size,
@@ -19459,7 +19474,7 @@ impl DownloadManager {
             category_route,
             ..Default::default()
         };
-        self.create_single_task(task, true).await
+        self.create_single_task(task, true).await.map(|(id, _)| id)
     }
 
     /// 暂停组内成员（批量路径：排队成员批量摘除落库、活跃成员逐个取消，

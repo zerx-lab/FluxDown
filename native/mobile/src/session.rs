@@ -249,6 +249,7 @@ pub(crate) fn routed_create_params(
 ) -> DaemonCreateTaskParams {
     let unattended = request.unattended;
     let fresh_download = request.fresh_download;
+    let name_is_hint = request.name_is_hint;
     let (request, category_route) = routed_request(request, route);
     DaemonCreateTaskParams {
         request,
@@ -598,6 +599,7 @@ mod tests {
             unattended: false,
             offered_save_dir: None,
             fresh_download: false,
+            name_is_hint: false,
         }
     }
 

@@ -63,6 +63,8 @@ pub struct TaskProperties {
     /// An explicit Re-download must not adopt any local artifact, including after a restart.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) fresh_download: bool,
+    /// A resolver can complete the extension but cannot replace a user's own basename.
+    pub(crate) name_explicit: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_source: Option<BrowserSource>,
 }

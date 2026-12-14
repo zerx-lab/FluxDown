@@ -1007,6 +1007,8 @@ pub struct NewTaskRow<'a> {
     pub name_inferred: bool,
     pub(crate) manifest_singleton: bool,
     pub(crate) fresh_download: bool,
+    pub name_explicit: bool,
+    pub browser_source: Option<&'a crate::task_edit::BrowserSource>,
     pub save_dir: &'a str,
     pub segments: i32,
     /// 初始状态：0 pending / 2 paused / 4 error（创建即失败）。
@@ -2135,13 +2137,17 @@ impl Db {
             let task_properties;
             let edit_properties = if let Some(properties) = row.edit_properties {
                 properties
-            } else if row.fresh_download {
+            } else if row.fresh_download || row.browser_source.is_some() {
                 task_properties = serde_json::to_string(&crate::task_edit::TaskProperties {
                     fresh_download: row.fresh_download,
+                    name_explicit: row.name_explicit,
+                    browser_source: row.browser_source.cloned(),
                     ..Default::default()
                 })
                 .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
                 task_properties.as_str()
+            } else if row.name_explicit {
+                explicit_properties.as_deref().unwrap_or("{}")
             } else {
                 "{}"
             };
@@ -6396,9 +6402,10 @@ impl Db {
                 .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
         // Share the new-copy intent, not task-specific overrides.
         let sibling_properties;
-        let edit_properties = if properties.fresh_download {
+        let edit_properties = if properties.fresh_download || properties.browser_source.is_some() {
             sibling_properties = serde_json::to_string(&crate::task_edit::TaskProperties {
                 fresh_download: properties.fresh_download,
+                browser_source: properties.browser_source,
                 ..Default::default()
             })
             .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
