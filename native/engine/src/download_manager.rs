@@ -59,7 +59,9 @@ mod task_properties;
 pub use boost::BoostError;
 #[cfg(feature = "bt")]
 pub use bt_storage_ops::{BtMoveJob, BtMoveOutcome, BtMoveStart};
-pub use task_properties::{TaskEditJob, TaskEditOutcome, TaskEditSession, TaskEditStep};
+pub use task_properties::{
+    SettledTaskEdit, TaskEditJob, TaskEditOutcome, TaskEditSession, TaskEditStep,
+};
 #[cfg(test)]
 mod egress_tests;
 #[cfg(test)]

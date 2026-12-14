@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fluxdown_protocol::method::{SERVICE_EVENT, SYSTEM_PING, dispatch_task_id_pointer};
+use fluxdown_protocol::method::{
+    DAEMON_TASK_CREATE_FROM_TORRENT, SERVICE_EVENT, SYSTEM_PING, dispatch_task_id_pointer,
+};
 use fluxdown_protocol::{
     ApplicationErrorCode, CLOSE_REASON_CAPABILITIES_CHANGED, CLOSE_REASON_SERVICE_QUIT,
     ErrorReason, EventFrame, RequestId, RpcErrorData, RpcErrorObject, RpcRequest, RpcResponse,
@@ -304,6 +306,7 @@ struct RemoteCaller {
 impl RemoteCaller {
     async fn round_trip(&self, request: RpcRequest) -> Result<RpcResponse, FluxError> {
         let dispatch = dispatch_task_id_pointer(&request.method).is_some();
+        let torrent_import = request.method == DAEMON_TASK_CREATE_FROM_TORRENT;
         let text = serde_json::to_string(&request)
             .map_err(|error| FluxError::internal(format!("encode request failed: {error}")))?;
         let (tx, rx) = oneshot::channel();
@@ -312,7 +315,7 @@ impl RemoteCaller {
             pending: &self.pending,
             id: request.id,
         };
-        let (write_started, started) = if dispatch {
+        let (write_started, started) = if dispatch || torrent_import {
             let (tx, rx) = oneshot::channel();
             (Some(tx), Some(rx))
         } else {
@@ -325,14 +328,28 @@ impl RemoteCaller {
                 write_started,
             })
             .await
-            .map_err(|_| FluxError::transport("connection closed"))?;
-        rx.await.map_err(|_| {
+            .is_ok()
+            && let Ok(response) = rx.await
+        {
+            return Ok(response);
+        }
+
+        let write_started = started.is_some_and(|mut started| started.try_recv().is_ok());
+        Err(if dispatch {
+            if write_started {
+                uncertain_dispatch("connection closed before the dispatch receipt")
+            } else {
+                unsent_dispatch()
+            }
+        } else if torrent_import && write_started {
             RpcErrorObject::application(
-                "connection closed before a reply",
+                "connection closed before the torrent import reply",
                 RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
                     .with_reason(ErrorReason::RpcReplyLost),
             )
             .into()
+        } else {
+            FluxError::transport("connection closed")
         })
     }
 }
@@ -541,38 +558,203 @@ fn dispatch(
 
 #[cfg(test)]
 mod tests {
-    use super::{Caller, ErrorCodeDto, FluxError, PendingMap, RemoteCaller, normalize_endpoint};
-    use std::sync::{Arc, atomic::AtomicI64};
-    use tokio::sync::mpsc;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Duration;
 
-    #[tokio::test]
-    async fn torrent_create_distinguishes_lost_reply_from_closed_write_queue() {
-        let (out, mut writes) = mpsc::channel(1);
+    use fluxdown_protocol::method::{
+        AGENT_LINK_DISPATCH, DAEMON_TASK_CREATE_FROM_TORRENT, SYSTEM_PING,
+    };
+    use futures_util::poll;
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+
+    use super::{
+        Caller, ErrorCodeDto, FluxError, Outgoing, PendingMap, RemoteCaller, normalize_endpoint,
+    };
+
+    fn single_slot_send_queue() -> (RemoteCaller, mpsc::Receiver<Outgoing>) {
+        let (out, receiver) = mpsc::channel(1);
         let caller = RemoteCaller {
             out,
             pending: Arc::new(PendingMap::default()),
-            next_id: AtomicI64::new(2),
+            next_id: AtomicI64::new(1),
         };
-        let method = fluxdown_protocol::method::DAEMON_TASK_CREATE_FROM_TORRENT;
-        let (result, ()) = tokio::join!(caller.call(method, None), async {
-            writes.recv().await.expect("request was sent");
-            drop(writes);
-            caller.pending.fail_all();
-        });
+        (caller, receiver)
+    }
 
+    fn assert_dispatch_not_sent(reply: Result<serde_json::Value, FluxError>) {
         assert!(matches!(
-            result,
+            reply,
             Err(FluxError::Rpc {
                 code: ErrorCodeDto::Unavailable,
-                reason: Some(reason),
-                retryable: false,
+                reason,
+                retryable: true,
                 ..
-            }) if reason == "rpcReplyLost"
+            }) if reason.as_deref() != Some("dispatchDeliveryUncertain")
         ));
+    }
+
+    #[tokio::test]
+    async fn missing_response_id_cannot_authorize_resending_a_written_dispatch() {
+        let (caller, mut receiver) = single_slot_send_queue();
+        let request = caller.call(AGENT_LINK_DISPATCH, None);
+        tokio::pin!(request);
+        assert!(poll!(&mut request).is_pending());
+        drop(receiver.try_recv().expect("queued dispatch").begin_write());
+        let (events, _rx) = mpsc::channel(1);
+        let frame = serde_json::from_str(r#"{"error":{"code":-32602,"message":"bad params"}}"#)
+            .expect("response without id");
         assert!(matches!(
-            caller.call(method, None).await,
+            super::dispatch(frame, &caller.pending, &events),
+            Some(super::CloseInfo::Lost(_))
+        ));
+        caller.pending.fail_all();
+        assert!(matches!(
+            request.await,
+            Err(FluxError::Rpc { reason: Some(reason), retryable: false, .. })
+                if reason == "dispatchDeliveryUncertain"
+        ));
+    }
+
+    #[tokio::test]
+    async fn dispatch_retries_only_an_unambiguous_refusal() {
+        let refusal = serde_json::json!({"code": -32602, "message": "invalid params"});
+        for (mut frame, uncertain) in [
+            (serde_json::json!({"error": refusal}), false),
+            (serde_json::json!({"result": {}}), true),
+            (serde_json::json!({"result": null, "error": refusal}), true),
+            (
+                serde_json::json!({"result": {"taskId": "created"}, "error": refusal}),
+                true,
+            ),
+            (
+                serde_json::json!({"result": {"taskId": "created"}, "error": null}),
+                true,
+            ),
+        ] {
+            let (caller, mut receiver) = single_slot_send_queue();
+            let request = caller.call(AGENT_LINK_DISPATCH, None);
+            tokio::pin!(request);
+            assert!(poll!(&mut request).is_pending());
+            let text = receiver.try_recv().expect("queued dispatch").begin_write();
+            let sent: serde_json::Value = serde_json::from_str(&text).expect("request");
+            frame["id"] = sent["id"].clone();
+            let (events, _rx) = mpsc::channel(1);
+            assert!(
+                super::dispatch(
+                    serde_json::from_value(frame).expect("response"),
+                    &caller.pending,
+                    &events,
+                )
+                .is_none()
+            );
+            let Err(FluxError::Rpc { reason, .. }) = request.await else {
+                panic!("expected RPC failure");
+            };
+            assert_eq!(
+                reason.as_deref() == Some("dispatchDeliveryUncertain"),
+                uncertain
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_a_full_queue_leaves_both_buffered_and_waiting_dispatches_unsent() {
+        let (caller, receiver) = single_slot_send_queue();
+        let buffered = caller.call(AGENT_LINK_DISPATCH, None);
+        let waiting_for_capacity = caller.call(AGENT_LINK_DISPATCH, None);
+        tokio::pin!(buffered, waiting_for_capacity);
+        assert!(poll!(&mut buffered).is_pending());
+        assert_eq!(caller.out.capacity(), 0);
+        assert!(poll!(&mut waiting_for_capacity).is_pending());
+
+        drop(receiver);
+        caller.pending.fail_all();
+        let (buffered, waiting_for_capacity) = timeout(Duration::from_secs(2), async {
+            tokio::join!(buffered, waiting_for_capacity)
+        })
+        .await
+        .expect("dispatches completed");
+        assert_dispatch_not_sent(buffered);
+        assert_dispatch_not_sent(waiting_for_capacity);
+    }
+
+    #[tokio::test]
+    async fn closing_before_enqueue_rejects_dispatch_but_other_calls_keep_transport_error() {
+        let (caller, receiver) = single_slot_send_queue();
+        drop(receiver);
+        assert_dispatch_not_sent(caller.call(AGENT_LINK_DISPATCH, None).await);
+        assert!(matches!(
+            caller.call(SYSTEM_PING, None).await,
             Err(FluxError::Transport { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn closing_after_dispatch_write_starts_is_uncertain() {
+        let (caller, mut receiver) = single_slot_send_queue();
+        let dispatch = caller.call(AGENT_LINK_DISPATCH, None);
+        let disconnect = async {
+            drop(
+                receiver
+                    .recv()
+                    .await
+                    .expect("queued dispatch")
+                    .begin_write(),
+            );
+            drop(receiver);
+            caller.pending.fail_all();
+        };
+        let (reply, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(dispatch, disconnect)
+        })
+        .await
+        .expect("dispatch completed");
+        assert!(matches!(
+            reply,
+            Err(FluxError::Rpc { reason: Some(reason), retryable: false, .. })
+                if reason == "dispatchDeliveryUncertain"
+        ));
+    }
+
+    #[tokio::test]
+    async fn torrent_create_distinguishes_lost_reply_from_closed_write_queue() {
+        for write_started in [false, true] {
+            let (caller, mut writes) = single_slot_send_queue();
+            let request = caller.call(DAEMON_TASK_CREATE_FROM_TORRENT, None);
+            tokio::pin!(request);
+            assert!(poll!(&mut request).is_pending());
+            if write_started {
+                drop(
+                    writes
+                        .try_recv()
+                        .expect("queued torrent import")
+                        .begin_write(),
+                );
+            }
+            drop(writes);
+            caller.pending.fail_all();
+
+            let result = request.await;
+            if write_started {
+                assert!(matches!(
+                    result,
+                    Err(FluxError::Rpc {
+                        code: ErrorCodeDto::Unavailable,
+                        reason: Some(reason),
+                        retryable: false,
+                        ..
+                    }) if reason == "rpcReplyLost"
+                ));
+            } else {
+                assert!(matches!(result, Err(FluxError::Transport { .. })));
+            }
+            assert!(matches!(
+                caller.call(DAEMON_TASK_CREATE_FROM_TORRENT, None).await,
+                Err(FluxError::Transport { .. })
+            ));
+        }
     }
 
     #[tokio::test]
@@ -583,7 +765,6 @@ mod tests {
         };
         use fluxdown_protocol::method::SYSTEM_SNAPSHOT;
         use futures_util::{SinkExt, StreamExt};
-        use std::time::Duration;
         use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
         tokio::time::timeout(Duration::from_secs(3), async {

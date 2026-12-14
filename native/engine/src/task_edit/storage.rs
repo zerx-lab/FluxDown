@@ -10,7 +10,7 @@ use crate::{
 };
 #[cfg(feature = "bt")]
 use crate::{
-    bt_downloader::{FlatCompletionPaths, FlatFileStamp, FlatMoveDirs},
+    bt_downloader::{FlatCompletionPaths, FlatFileStamp, FlatMoveDirs, flat_move_digest},
     bt_durability::sync_dir,
 };
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,8 @@ pub(crate) struct MovePlan {
 pub(crate) struct FlatEditCopies {
     #[serde(skip)]
     names: HashSet<String>,
+    #[serde(skip)]
+    prepared: Option<(String, String, String)>,
     files: BTreeMap<PathBuf, FlatEditFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     directories: Option<FlatMoveDirs>,
@@ -100,6 +102,66 @@ struct CopyProof {
 }
 
 #[cfg(feature = "bt")]
+#[derive(PartialEq, Eq)]
+struct CopyVersion {
+    stamp: FlatFileStamp,
+    // On Unix a same-length write can restore mtime, but still changes ctime.
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+#[cfg(feature = "bt")]
+impl CopyVersion {
+    #[cfg(unix)]
+    fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let file = match std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ELOOP) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            stamp: FlatFileStamp::from_file(&file)?,
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }))
+    }
+
+    #[cfg(not(unix))]
+    fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        Ok(FlatFileStamp::read(path)?.map(|stamp| Self { stamp }))
+    }
+}
+
+#[cfg(feature = "bt")]
+struct VerifiedCopy {
+    source: Option<CopyVersion>,
+    target: CopyVersion,
+    // Deny Windows writes and renames until the verified source is retired.
+    #[cfg(windows)]
+    _target_pin: Option<std::fs::File>,
+}
+
+#[cfg(feature = "bt")]
 impl FlatEditFile {
     fn proof(&self) -> CopyProof {
         let digest = self.copy_digest.as_ref();
@@ -121,30 +183,86 @@ impl FlatEditFile {
 
 #[cfg(feature = "bt")]
 impl CopyProof {
-    fn verify(&self, source: &Path, target: &Path) -> std::io::Result<FlatFileStamp> {
-        use crate::bt_downloader::flat_move_digest;
-        let observed = FlatFileStamp::read(target)?
-            .filter(|stamp| self.target.same_owner(stamp))
+    fn verify(&self, source: &Path, target: &Path) -> std::io::Result<VerifiedCopy> {
+        let proof = self.verify_from(source, target, &self.source, flat_move_digest)?;
+        proof.verify_bindings(source, target)?;
+        Ok(proof)
+    }
+
+    fn verify_from(
+        &self,
+        source: &Path,
+        target: &Path,
+        source_owner: &FlatFileStamp,
+        mut digest: impl FnMut(&Path, &FlatFileStamp) -> std::io::Result<String>,
+    ) -> std::io::Result<VerifiedCopy> {
+        let original =
+            CopyVersion::read(source)?.filter(|version| source_owner.same_owner(&version.stamp));
+        // Hard links share bytes. For a separate copy, hash the source first so
+        // a target write during that read cannot escape the final target hash.
+        let linked = self.source.same_owner(&self.target);
+        let source_digest = if !linked {
+            original
+                .as_ref()
+                .map(|version| digest(source, &version.stamp))
+                .transpose()?
+        } else {
+            None
+        };
+        if let (Some(expected), Some(actual)) = (&self.digest, &source_digest)
+            && expected != actual
+        {
+            return Err(flat_target_changed());
+        }
+
+        #[cfg(windows)]
+        let target_pin = (!linked)
+            .then(|| pin_windows_flat_target(target))
+            .transpose()?;
+        #[cfg(windows)]
+        let observed = match &target_pin {
+            Some(handle) => Some(CopyVersion {
+                stamp: FlatFileStamp::from_file(handle)?,
+            }),
+            None => CopyVersion::read(target)?,
+        };
+        #[cfg(not(windows))]
+        let observed = CopyVersion::read(target)?;
+        let observed = observed
+            .filter(|version| self.target.same_owner(&version.stamp))
             .ok_or_else(flat_target_changed)?;
-        // Hard links are the same object. A separately copied file needs proof
-        // of the bytes, not merely the identity of the initially empty output.
-        if !self.source.same_owner(&observed) {
-            let actual = flat_move_digest(target, &observed)?;
-            if self.digest.as_ref().is_some_and(|digest| *digest != actual) {
-                return Err(flat_target_changed());
-            }
-            if let Some(original) =
-                FlatFileStamp::read(source)?.filter(|stamp| self.source.same_owner(stamp))
-            {
-                if flat_move_digest(source, &original)? != actual {
-                    return Err(flat_target_changed());
-                }
-            } else if self.digest.is_none() {
-                // An older copy journal can only be upgraded from an intact source.
+        if !linked {
+            // Older copy journals are usable only while the source still exists.
+            let expected = self
+                .digest
+                .as_deref()
+                .or(source_digest.as_deref())
+                .ok_or_else(flat_target_changed)?;
+            if digest(target, &observed.stamp)? != expected {
                 return Err(flat_target_changed());
             }
         }
-        Ok(observed)
+        Ok(VerifiedCopy {
+            source: original,
+            target: observed,
+            #[cfg(windows)]
+            _target_pin: target_pin,
+        })
+    }
+}
+
+#[cfg(feature = "bt")]
+impl VerifiedCopy {
+    fn verify_bindings(&self, source: &Path, target: &Path) -> std::io::Result<()> {
+        if let Some(original) = &self.source
+            && CopyVersion::read(source)?.as_ref() != Some(original)
+        {
+            return Err(flat_target_changed());
+        }
+        if CopyVersion::read(target)?.as_ref() != Some(&self.target) {
+            return Err(flat_target_changed());
+        }
+        Ok(())
     }
 }
 
@@ -168,10 +286,21 @@ impl FlatEditCopies {
             .is_some_and(|name| self.names.contains(name))
     }
 
+    pub(crate) async fn prepare_replacement(
+        &mut self,
+        db: &Db,
+        task: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(), String> {
+        self.prepared = self.replacement(db, task, from, to).await?;
+        Ok(())
+    }
+
     /// Derive the replacement from the open-handle proof recorded by publication,
     /// not from an arbitrary file now present at the new path.
     pub(crate) async fn replacement(
-        &self,
+        &mut self,
         db: &Db,
         task_id: &str,
         from: &str,
@@ -179,6 +308,9 @@ impl FlatEditCopies {
     ) -> Result<Option<(String, String, String)>, String> {
         if self.is_empty() {
             return Ok(None);
+        }
+        if let Some(prepared) = self.prepared.take() {
+            return Ok(Some(prepared));
         }
         let key = format!("bt_completion_flat_{task_id}");
         let old = db
@@ -193,7 +325,12 @@ impl FlatEditCopies {
                 Path::new(from).join(path.file_name().ok_or("invalid flat torrent target name")?);
             let destination = path.clone();
             let proof = file.proof();
-            let stamp = flat_io(move || proof.verify(&source, &destination)).await?;
+            let stamp = flat_io(move || {
+                proof
+                    .verify(&source, &destination)
+                    .map(|proof| proof.target.stamp)
+            })
+            .await?;
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -553,7 +690,7 @@ impl MovePlan {
             let windows = false;
             if !windows {
                 plan = flat_io(move || {
-                    plan.clean_flat_sources(sync_directory)?;
+                    plan.clean_flat_sources(sync_directory, flat_move_digest)?;
                     Ok(plan)
                 })
                 .await?;
@@ -602,7 +739,11 @@ impl MovePlan {
     }
 
     #[cfg(feature = "bt")]
-    fn clean_flat_sources(&self, sync_directory: SyncDir) -> std::io::Result<()> {
+    fn clean_flat_sources(
+        &self,
+        sync_directory: SyncDir,
+        mut digest: impl FnMut(&Path, &FlatFileStamp) -> std::io::Result<String>,
+    ) -> std::io::Result<()> {
         let (from, to) = (Path::new(&self.old_dir), Path::new(&self.new_dir));
         let directories = self
             .flat
@@ -614,9 +755,12 @@ impl MovePlan {
         sync_directory(from)?;
         for (source, target) in &self.pairs {
             if let Some(file) = self.flat.files.get(target) {
-                file.proof().verify(source, target)?;
-                if owns_file(source, &file.source)? {
-                    verify_flat_directories(from, to, directories)?;
+                let proof = file
+                    .proof()
+                    .verify_from(source, target, &file.source, &mut digest)?;
+                verify_flat_directories(from, to, directories)?;
+                proof.verify_bindings(source, target)?;
+                if proof.source.is_some() {
                     match std::fs::remove_file(source) {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -683,24 +827,29 @@ impl MovePlan {
             .get_mut(target)
             .ok_or_else(flat_target_changed)?;
         verify_flat_directories(from, to, directories)?;
-        file.proof().verify(source, target)?;
+        let proof = file.proof().verify(source, target)?;
         let windows = file.windows.as_mut().ok_or_else(flat_directories_changed)?;
         let tombstone = windows.sibling(source, "retired");
         let reasserted = if require_local_ntfs(from).is_ok() {
             reassert_windows_flat_binding(&tombstone, source, |path, stamp| {
-                if file.source.same_owner(stamp) {
-                    return Ok(true);
-                }
-                // Renaming over a previously used name can change NTFS creation time.
-                // The pre-rename ID, metadata and copy digest prove the same source.
-                file.source.matches_ntfs_publication(
-                    path,
-                    stamp,
-                    windows
-                        .publication
-                        .as_ref()
-                        .map(|proof| proof.digest.as_str()),
-                )
+                let verified = if path == source {
+                    proof.source.as_ref().map(|version| &version.stamp) == Some(stamp)
+                } else {
+                    // Renaming over a previously used name can change NTFS creation time.
+                    // The pre-rename ID, metadata and copy digest prove the same source.
+                    file.source.same_owner(stamp)
+                        || file.source.matches_ntfs_publication(
+                            path,
+                            stamp,
+                            windows
+                                .publication
+                                .as_ref()
+                                .map(|proof| proof.digest.as_str()),
+                        )?
+                };
+                verify_flat_directories(from, to, directories)?;
+                proof.verify_bindings(source, target)?;
+                Ok(verified)
             })?
         } else {
             None
@@ -740,20 +889,34 @@ impl MovePlan {
                 continue;
             };
             let windows = file.windows.as_ref().ok_or_else(flat_directories_changed)?;
-            if !owns_file(target, &file.target)? {
-                return Err(flat_target_changed());
-            }
             let owner = windows.tombstone.as_ref().unwrap_or(&file.source);
+            let tombstone = windows.sibling(source, "retired");
+            let handle = if owns_file(&tombstone, owner)? {
+                Some(open_rename_file(&tombstone)?)
+            } else {
+                None
+            };
+            // A durable retirement proves the source rename, not that the
+            // published copy still contains the verified bytes.
+            let proof = file
+                .proof()
+                .verify_from(&tombstone, target, owner, flat_move_digest)?;
+            verify_flat_directories(from, to, directories)?;
             if owns_file(source, &file.source)? || owns_file(source, owner)? {
                 return Err(flat_directories_changed());
             }
-            let tombstone = windows.sibling(source, "retired");
-            if owns_file(&tombstone, owner)? {
-                match std::fs::remove_file(tombstone) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
+            let handle = match (handle, &proof.source) {
+                (Some(handle), Some(version))
+                    if FlatFileStamp::from_file(&handle)? == version.stamp =>
+                {
+                    Some(handle)
                 }
+                (None, None) => None,
+                _ => return Err(flat_directories_changed()),
+            };
+            proof.verify_bindings(&tombstone, target)?;
+            if let Some(handle) = handle {
+                crate::bt_durability::delete_open_file(handle)?;
             }
         }
         verify_flat_directories(from, to, directories)
@@ -1008,6 +1171,25 @@ fn flat_target_changed() -> std::io::Error {
         std::io::ErrorKind::InvalidData,
         "published flat torrent target changed",
     )
+}
+
+#[cfg(all(feature = "bt", windows))]
+fn pin_windows_flat_target(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(flat_target_changed());
+    }
+    Ok(file)
 }
 
 #[cfg(all(feature = "bt", windows))]
@@ -1280,4 +1462,156 @@ async fn copy_directory(
         .map_err(|e| format!("move: {e}"))?;
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "bt", any(unix, windows)))]
+mod tests {
+    #[cfg(windows)]
+    use super::recover;
+    use super::{FlatEditCopies, FlatFileStamp, MovePlan, sync_dir};
+    #[cfg(unix)]
+    use super::{flat_move_digest, flat_target_changed};
+    use crate::db::Db;
+    use std::{collections::HashSet, path::Path};
+    use tokio_util::sync::CancellationToken;
+
+    const CONTENTS: &[u8] = b"original";
+    const CHANGED: &[u8] = b"modified";
+
+    async fn publish_flat_copy(root: &Path) -> Result<(Db, MovePlan), Box<dyn std::error::Error>> {
+        let from = root.join("from");
+        let to = root.join("to");
+        std::fs::create_dir(&from)?;
+        let name = "file.bin";
+        let source = from.join(name);
+        std::fs::write(&source, CONTENTS)?;
+        let mut plan = MovePlan {
+            task_id: "flat-copy-proof".into(),
+            old_dir: from.to_str().ok_or("non-UTF-8 source")?.into(),
+            old_name: name.into(),
+            new_dir: to.to_str().ok_or("non-UTF-8 destination")?.into(),
+            new_name: name.into(),
+            pairs: vec![(source, to.join(name))],
+            flat: FlatEditCopies::new(HashSet::from([name.into()])),
+            ..Default::default()
+        };
+        let db = Db::connect("sqlite::memory:").await?;
+        plan.publish_with(&db, &CancellationToken::new(), true, sync_dir)
+            .await?;
+        Ok((db, plan))
+    }
+
+    fn change_contents_preserving_stamp(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+        let before = FlatFileStamp::read(path)?.ok_or(std::io::ErrorKind::NotFound)?;
+        let modified = path.metadata()?.modified()?;
+        std::fs::write(path, contents)?;
+        std::fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(modified)?;
+        assert!(FlatFileStamp::read(path)?.as_ref() == Some(&before));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn flat_copy_cleanup_rejects_target_write_during_source_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, plan) = publish_flat_copy(root.path()).await.unwrap();
+        let (source, target) = &plan.pairs[0];
+        let error = plan
+            .clean_flat_sources(sync_dir, |path, stamp| {
+                if path == source {
+                    change_contents_preserving_stamp(target, CHANGED)?;
+                }
+                flat_move_digest(path, stamp)
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), flat_target_changed().to_string());
+        assert_eq!(std::fs::read(source).unwrap(), CONTENTS);
+        assert_eq!(std::fs::read(target).unwrap(), CHANGED);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn flat_copy_cleanup_rejects_rebound_target_after_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, plan) = publish_flat_copy(root.path()).await.unwrap();
+        let (source, target) = &plan.pairs[0];
+        let error = plan
+            .clean_flat_sources(sync_dir, |path, stamp| {
+                let digest = flat_move_digest(path, stamp)?;
+                if path == target {
+                    std::fs::rename(target, target.with_extension("parked"))?;
+                    std::fs::write(target, CONTENTS)?;
+                }
+                Ok(digest)
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), flat_target_changed().to_string());
+        assert_eq!(std::fs::read(source).unwrap(), CONTENTS);
+        assert_eq!(std::fs::read(target).unwrap(), CONTENTS);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn flat_copy_cleanup_preserves_new_source_version_after_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, plan) = publish_flat_copy(root.path()).await.unwrap();
+        let (source, target) = &plan.pairs[0];
+        let new_source = b"updated original";
+        let error = plan
+            .clean_flat_sources(sync_dir, |path, stamp| {
+                let digest = flat_move_digest(path, stamp)?;
+                if path == target {
+                    std::fs::write(source, new_source)?;
+                }
+                Ok(digest)
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), flat_target_changed().to_string());
+        assert_eq!(std::fs::read(source).unwrap(), new_source);
+        assert_eq!(std::fs::read(target).unwrap(), CONTENTS);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn flat_copy_recovery_preserves_retired_source_until_target_digest_matches() {
+        let root = tempfile::tempdir().unwrap();
+        let (db, mut plan) = publish_flat_copy(root.path()).await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        db.insert_task(
+            &plan.task_id,
+            "torrent-file://fixture.torrent",
+            &plan.new_name,
+            &plan.new_dir,
+            1,
+            CONTENTS.len() as i64,
+            "",
+            crate::model::MAIN_QUEUE_ID,
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+        plan.flat.cleanup_armed = true;
+        plan.retire_windows_flat_source(0, sync_dir).unwrap();
+        plan.save_flat_proof(&db).await.unwrap();
+
+        let (source, target) = &plan.pairs[0];
+        let windows = plan.flat.files[target].windows.as_ref().unwrap();
+        let tombstone = windows.sibling(source, "retired");
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&tombstone).unwrap(), CONTENTS);
+        change_contents_preserving_stamp(target, CHANGED).unwrap();
+        assert!(recover(&db).await.is_err());
+        assert_eq!(std::fs::read(&tombstone).unwrap(), CONTENTS);
+        assert!(db.get_config(&plan.key()).await.unwrap().is_some());
+
+        std::fs::write(target, CONTENTS).unwrap();
+        recover(&db).await.unwrap();
+        assert!(!tombstone.exists());
+        assert_eq!(std::fs::read(target).unwrap(), CONTENTS);
+        assert!(db.get_config(&plan.key()).await.unwrap().is_none());
+    }
 }

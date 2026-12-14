@@ -328,6 +328,72 @@ fn definite_non_dispatch_does_not_suspend_downloads_after_reconnect() {
 }
 
 #[test]
+fn dispatch_distinguishes_refresh_rejection_from_uncorrelated_receipt() {
+    use fluxdown_protocol::{
+        ApplicationErrorCode, ErrorReason, RpcErrorData, RpcErrorObject, RpcResponse,
+    };
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for confirmed in [true, false] {
+                let (client, mut commands) = test_client(&runtime);
+                let (events, _event_rx) = mpsc::channel(8);
+                let mut transport = SubmissionTransport::new(client.submissions.clone());
+                let (socket, mut peer) = connected_pair().await;
+                let dispatch =
+                    tokio::spawn(client.call::<Value, Value>(method::AGENT_LINK_DISPATCH, None));
+                let rejection = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                    .with_reason(ErrorReason::RpcCapabilitiesRefreshing)
+                    .confirm_dispatch_rejection();
+                let (_, session) = tokio::join!(
+                    async {
+                        let sent = request(&mut peer, method::AGENT_LINK_DISPATCH).await;
+                        let text = if confirmed {
+                            let response = RpcResponse::failure(
+                                serde_json::from_value(sent["id"].clone()).expect("request ID"),
+                                RpcErrorObject::application("not submitted", rejection.clone()),
+                            );
+                            serde_json::to_string(&response).expect("refresh rejection JSON")
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0", "id": null,
+                                "error": {"code": -32602, "message": "invalid params"},
+                            })
+                            .to_string()
+                        };
+                        peer.send(Message::Text(text.into())).await.expect("reply");
+                        if confirmed {
+                            peer.close(None).await.expect("refresh close");
+                        }
+                    },
+                    run_connected(
+                        socket,
+                        &mut commands,
+                        &events,
+                        Bootstrap::at("test", 0),
+                        PreferenceWrites::new(0),
+                        &mut transport,
+                    ),
+                );
+                assert!(session.is_err(), "connection refreshes");
+                let error = dispatch
+                    .await
+                    .expect("dispatch response")
+                    .expect_err("dispatch should fail");
+                if confirmed {
+                    assert_eq!(error, rejection);
+                } else {
+                    assert_eq!(error, RpcErrorData::dispatch_delivery_uncertain());
+                }
+            }
+        })
+        .await
+        .expect("the connection must settle both dispatches");
+    });
+}
+
+#[test]
 fn torrent_import_resync_reports_lost_reply_for_event_gaps_and_bad_responses() {
     use fluxdown_protocol::{AgentEvent, ErrorReason, EventFrame, ServiceEvent};
 

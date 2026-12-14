@@ -39,6 +39,12 @@ pub struct TaskEditOutcome {
     result: Result<(), String>,
 }
 
+/// A completed or rejected relocation awaiting actor-side scheduling and notification.
+pub struct SettledTaskEdit {
+    session: TaskEditSession,
+    result: Result<(), String>,
+}
+
 impl DownloadManager {
     /// Validate a complete save before cancelling a writer or touching files.
     pub async fn begin_task_edit(&mut self, patch: EditTask) -> Result<TaskEditStep, String> {
@@ -148,7 +154,20 @@ impl DownloadManager {
                 Ok(mut plan) => {
                     let db = self.db.clone();
                     Ok(TaskEditStep::Started(Box::pin(async move {
-                        let result = plan.publish(&db, &session.guard.token()).await;
+                        let result = async {
+                            plan.publish(&db, &session.guard.token()).await?;
+                            #[cfg(feature = "bt")]
+                            plan.flat
+                                .prepare_replacement(
+                                    &db,
+                                    &plan.task_id,
+                                    &plan.old_dir,
+                                    &plan.new_dir,
+                                )
+                                .await?;
+                            Ok(())
+                        }
+                        .await;
                         TaskEditOutcome {
                             session,
                             plan,
@@ -162,31 +181,59 @@ impl DownloadManager {
                 }
             }
         } else {
-            self.commit_task_property_edit(session, None).await?;
+            let result = self
+                .db
+                .commit_task_edit(&session.edit, None)
+                .await
+                .map_err(|error| format!("db: {error:#}"));
+            self.complete_task_edit(SettledTaskEdit { session, result })
+                .await?;
             Ok(TaskEditStep::Applied)
         }
     }
 
     /// Roll back published targets on failure; old files remain intact throughout.
     pub async fn finish_task_edit(&mut self, outcome: TaskEditOutcome) -> Result<(), String> {
+        let cleanup = self.commit_task_relocation(outcome).await?;
+        self.complete_task_edit(cleanup.await).await
+    }
+
+    /// Commit the task and its journal in the actor, then run the returned cleanup off-actor.
+    pub async fn commit_task_relocation(
+        &mut self,
+        outcome: TaskEditOutcome,
+    ) -> Result<impl Future<Output = SettledTaskEdit> + Send + 'static + use<>, String> {
         let TaskEditOutcome {
             session,
-            plan,
-            result,
+            mut plan,
+            mut result,
         } = outcome;
-        let result = if session.guard.token().is_cancelled() {
-            Err("edit-cancelled".into())
-        } else {
-            result
-        };
-        if let Err(mut error) = result {
-            if let Err(rollback) = plan.rollback(&self.db).await {
-                error.push_str(&format!("; {rollback}"));
-            }
-            self.abandon_task_edit(session).await;
-            return Err(error);
+        if session.guard.token().is_cancelled() {
+            result = Err("edit-cancelled".into());
         }
-        self.commit_task_property_edit(session, Some(plan)).await
+        if result.is_ok()
+            && let Err(error) = self
+                .db
+                .commit_task_edit(&session.edit, Some(&mut plan))
+                .await
+        {
+            if matches!(&error, task_edit::TaskEditCommitError::Unconfirmed(_)) {
+                // Recovery needs both copies until it can read the committed location.
+                return Err(format!("db: {error:#}; task edit commit unconfirmed"));
+            }
+            result = Err(format!("db: {error:#}"));
+        }
+        let db = self.db.clone();
+        Ok(async move {
+            if let Err(error) = &mut result {
+                if let Err(rollback) = plan.rollback(&db).await {
+                    error.push_str(&format!("; {rollback}"));
+                }
+            } else if let Err(error) = plan.clean_sources(&db).await {
+                crate::log_warn!("[task-edit] source cleanup failed (journal retained): {error}");
+            }
+            SettledTaskEdit { session, result }
+        })
     }
 
     /// Cancel an unfinished save, restoring only the state interrupted by this save.
@@ -210,11 +257,13 @@ impl DownloadManager {
         }
     }
 
-    async fn commit_task_property_edit(
-        &mut self,
-        session: TaskEditSession,
-        mut plan: Option<MovePlan>,
-    ) -> Result<(), String> {
+    /// Release the edit guard and apply the result once storage work has finished.
+    pub async fn complete_task_edit(&mut self, settled: SettledTaskEdit) -> Result<(), String> {
+        let SettledTaskEdit { session, result } = settled;
+        if let Err(error) = result {
+            self.abandon_task_edit(session).await;
+            return Err(error);
+        }
         let TaskEditSession {
             edit,
             guard,
@@ -223,28 +272,7 @@ impl DownloadManager {
             reseed,
         } = session;
         let id = edit.updated.task_id.clone();
-        if let Err(error) = self.db.commit_task_edit(&edit, plan.as_mut()).await {
-            if matches!(&error, task_edit::TaskEditCommitError::Unconfirmed(_)) {
-                // A disconnected commit can have succeeded. Retain both
-                // copies so recovery can use the persisted task location.
-                return Err(format!("db: {error:#}; task edit commit unconfirmed"));
-            }
-            let mut error = format!("db: {error:#}");
-            if let Some(plan) = plan
-                && let Err(rollback) = plan.rollback(&self.db).await
-            {
-                error.push_str(&format!("; {rollback}"));
-            }
-            drop(guard);
-            if resume_after {
-                self.resume_task(&id).await;
-            }
-            #[cfg(feature = "bt")]
-            if reseed {
-                self.restore_after_move(&id, true, false).await;
-            }
-            return Err(error);
-        }
+        let cancelled = guard.token().is_cancelled();
         if let Some(limiter) = self.task_limiters.get(&id) {
             limiter.set_task_override(edit.updated.properties.download_limit_bps as u64);
         }
@@ -272,19 +300,14 @@ impl DownloadManager {
         }
         self.auto_failover_pending.remove(&id);
         self.auto_failover_attempts.remove(&id);
-        if let Some(plan) = plan
-            && let Err(error) = plan.clean_sources(&self.db).await
-        {
-            crate::log_warn!("[task-edit] source cleanup failed (journal retained): {error}");
-        }
         drop(guard);
-        if scheduled > crate::auth::now_unix() {
+        if cancelled || scheduled > crate::auth::now_unix() {
             self.pause_task_silent(&id).await;
         } else if resume_after {
             self.resume_task(&id).await;
         }
         #[cfg(feature = "bt")]
-        if reseed {
+        if reseed && !cancelled {
             self.restore_after_move(&id, true, false).await;
         }
         self.send_tasks_snapshot().await;
@@ -868,8 +891,43 @@ mod tests {
             .await
             .unwrap();
 
-        let successful = publish_flat_copy(&manager, patch).await;
-        manager.finish_task_edit(successful).await.unwrap();
+        let mut successful = publish_flat_copy(&manager, patch).await;
+        let plan = &mut successful.plan;
+        plan.flat
+            .prepare_replacement(&db, id, &plan.old_dir, &plan.new_dir)
+            .await
+            .unwrap();
+        let cleanup = manager.commit_task_relocation(successful).await.unwrap();
+        assert!(source.exists());
+        assert!(manager.edit_jobs.is_running(id));
+        db.insert_task(
+            "unrelated",
+            "https://example.org/other",
+            "other",
+            from_path,
+            1,
+            1,
+            "",
+            "",
+            "",
+            2,
+        )
+        .await
+        .unwrap();
+        manager
+            .set_task_proxy("unrelated", "http://localhost:8080")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.load_task_by_id("unrelated")
+                .await
+                .unwrap()
+                .unwrap()
+                .proxy_url,
+            "http://localhost:8080"
+        );
+        manager.complete_task_edit(cleanup.await).await.unwrap();
+        assert!(!manager.edit_jobs.is_running(id));
         assert!(!source.exists());
         assert_eq!(std::fs::read(&target).unwrap(), b"torrent");
         let BtMoveStart::Started(job) = manager

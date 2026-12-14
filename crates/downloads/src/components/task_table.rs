@@ -662,6 +662,8 @@ pub(crate) enum MenuEntry {
     IgnorePluginRetry,
     OpenFile,
     OpenFolder,
+    /// 复制文件：产物以文件写入系统剪贴板（条件同 [`MenuEntry::OpenFile`]）。
+    CopyFile,
     CreateFromTorrent,
     /// Edit all supported properties of a single local task.
     EditTask,
@@ -8389,8 +8391,12 @@ mod context_menu_tests {
     fn torrent_import_requires_one_completed_present_torrent_artifact() {
         let mut torrent = task(true, TaskState::Completed);
         torrent.is_torrent_file = true;
-        assert!(task_menu_entries(&[torrent], 0, true).contains(&MenuEntry::CreateFromTorrent));
-        assert!(!task_menu_entries(&[torrent], 0, false).contains(&MenuEntry::CreateFromTorrent));
+        let capable = task_menu_entries(&[torrent], 0, true);
+        assert!(capable.contains(&MenuEntry::CreateFromTorrent));
+        assert!(capable.contains(&MenuEntry::CopyFile));
+        let legacy = task_menu_entries(&[torrent], 0, false);
+        assert!(!legacy.contains(&MenuEntry::CreateFromTorrent));
+        assert!(legacy.contains(&MenuEntry::CopyFile));
         assert!(!context_menu_items(&[torrent, torrent]).contains(&MenuEntry::CreateFromTorrent));
         torrent.file_missing = true;
         assert!(!context_menu_items(&[torrent]).contains(&MenuEntry::CreateFromTorrent));

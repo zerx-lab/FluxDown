@@ -159,6 +159,7 @@ impl SubmissionTransport {
 
 struct PendingCommand {
     ack: oneshot::Sender<Result<Value, RpcErrorData>>,
+    dispatch: bool,
     torrent_import: bool,
     _admission: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
@@ -1296,6 +1297,11 @@ async fn run_connected(
                     end = Ok(SessionEnd::ClientDropped);
                     break;
                 };
+                if command.ack.is_closed()
+                    && method::dispatch_task_id_pointer(&command.method).is_some()
+                {
+                    continue;
+                }
                 if command.is_submission() {
                     submissions.unsent.push_back(command);
                     continue;
@@ -1429,6 +1435,10 @@ async fn run_connected(
                         }
                     }
                     RpcResponse::Failure(failure) => {
+                        if failure.id.is_none() {
+                            // No request can own this response. Resolve in-flight writes as interrupted.
+                            break;
+                        }
                         if !refreshing_capabilities
                             && failure.error.data.as_ref().is_some_and(|data| {
                                 data.reason == Some(ErrorReason::RpcCapabilitiesRefreshing)
@@ -1531,6 +1541,7 @@ async fn send_command(
     admission: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<(), ()> {
     preference_writes.stage(id, &command.method, command.params.as_ref());
+    let dispatch = method::dispatch_task_id_pointer(&command.method).is_some();
     let torrent_import = command.method == method::DAEMON_TASK_CREATE_FROM_TORRENT;
     let request = RpcRequest::new(RequestId::Integer(id), command.method, command.params);
     let text = serde_json::to_string(&request).map_err(|error| {
@@ -1540,6 +1551,7 @@ async fn send_command(
         id,
         PendingCommand {
             ack: command.ack,
+            dispatch,
             torrent_import,
             _admission: admission,
         },
@@ -1794,7 +1806,9 @@ fn unavailable_error() -> RpcErrorData {
 }
 
 fn interrupted_command(command: &PendingCommand) -> RpcErrorData {
-    if command.torrent_import {
+    if command.dispatch {
+        RpcErrorData::dispatch_delivery_uncertain()
+    } else if command.torrent_import {
         RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
             .with_reason(ErrorReason::RpcReplyLost)
     } else {

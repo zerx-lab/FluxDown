@@ -573,7 +573,7 @@ class RpcConnection {
     this.cursor = null
     this.buffered = []
     this.discardPending()
-    this.rejectAll(transportError('connection closed', 'unavailable', undefined, 'rpcReplyLost'))
+    this.rejectRequestsOnClose()
     this.clearHello()
     if (!this.wanted) return
 
@@ -647,7 +647,7 @@ class RpcConnection {
     this.cursor = null
     this.buffered = []
     this.discardPending()
-    this.rejectAll(transportError('connection closed', 'unavailable', undefined, 'rpcReplyLost'))
+    this.rejectRequestsOnClose()
     this.clearHello()
   }
 
@@ -689,7 +689,7 @@ class RpcConnection {
     return new Promise<R>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(transportError(`request timed out: ${method}`, 'timeout', method, 'rpcReplyLost'))
+        reject(transportError(`request timed out: ${method}`, 'timeout', method, true))
       }, timeoutMs)
       this.pending.set(id, { method, resolve: resolve as (value: unknown) => void, reject, timer })
       try {

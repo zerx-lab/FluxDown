@@ -2762,7 +2762,7 @@ async fn run_socket(
                         _ if refresh_rejections.len() >= OUTBOX_CAPACITY => continue,
                         Ok(request) => {
                             let legacy_page = legacy_desktop && request.method == method::SYSTEM_TASK_PAGE;
-                            (not_submitted(request.id, fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing), legacy_page)
+                            (not_submitted(request, fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing), legacy_page)
                         }
                         Err(error) => (RpcResponse::parse_failure(error.to_string()), false),
                     };
@@ -2892,7 +2892,7 @@ async fn run_socket(
                         &out, &mut launch_owner, Some(events.desktop_launch_gate()),
                     ).await.is_err() { break; }
                     refresh_rejections.push((
-                        not_submitted(request.id, fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing),
+                        not_submitted(request, fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing),
                         false,
                     ));
                     continue;
@@ -3123,16 +3123,14 @@ async fn send_close(
     }
 }
 
-fn not_submitted(
-    id: fluxdown_protocol::RequestId,
-    reason: fluxdown_protocol::ErrorReason,
-) -> RpcResponse {
+fn not_submitted(request: RpcRequest, reason: fluxdown_protocol::ErrorReason) -> RpcResponse {
+    let mut data = RpcErrorData::new(ApplicationErrorCode::Unavailable, true).with_reason(reason);
+    if method::dispatch_task_id_pointer(&request.method).is_some() {
+        data = data.confirm_dispatch_rejection();
+    }
     RpcResponse::failure(
-        id,
-        RpcErrorObject::application(
-            "agent RPC request not submitted",
-            RpcErrorData::new(ApplicationErrorCode::Unavailable, true).with_reason(reason),
-        ),
+        request.id,
+        RpcErrorObject::application("agent RPC request not submitted", data),
     )
 }
 
@@ -3522,23 +3520,16 @@ impl RequestLanes {
             Ok(()) => None,
             Err(error) => {
                 tracing::warn!(error = %error, "RPC request lane rejected a request");
-                Some(not_submitted(
-                    id,
-                    fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted,
-                ))
+                Some(rejected_request(error.into_inner()))
             }
         }
     }
 }
 
 fn rejected_request(request: RpcRequest) -> RpcResponse {
-    let mut data = RpcErrorData::new(ApplicationErrorCode::Unavailable, true);
-    if method::dispatch_task_id_pointer(&request.method).is_some() {
-        data = data.confirm_dispatch_rejection();
-    }
-    RpcResponse::failure(
-        request.id,
-        RpcErrorObject::application("agent RPC failed", data),
+    not_submitted(
+        request,
+        fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted,
     )
 }
 
@@ -6602,6 +6593,7 @@ mod tests {
                 Some(json!({"taskId": "not-submitted"})),
             )
             .await;
+            send_drain_request(&mut busy, patch_id + 4, method::AGENT_LINK_DISPATCH, None).await;
             wait_for_drain_reader(&mut busy).await;
             wait_for_drain_reader(&mut reloading).await;
             let mut captures = hub.subscribe();
@@ -6645,17 +6637,20 @@ mod tests {
                 page.error.data.and_then(|data| data.reason),
                 Some(fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing)
             );
-            let response = socket_response(&mut busy, patch_id + 3).await;
-            let RpcResponse::Failure(response) = response else {
-                panic!("the draining gateway admitted a new torrent import: {response:?}");
-            };
-            let data = response.error.data.expect("explicit admission rejection");
-            assert_eq!(data.code, ApplicationErrorCode::Unavailable);
-            assert!(data.retryable);
-            assert_eq!(
-                data.reason,
-                Some(fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing)
-            );
+            for (id, is_dispatch) in [(patch_id + 3, false), (patch_id + 4, true)] {
+                let response = socket_response(&mut busy, id).await;
+                let RpcResponse::Failure(response) = response else {
+                    panic!("the draining gateway admitted a new submission: {response:?}");
+                };
+                let data = response.error.data.expect("explicit admission rejection");
+                assert_eq!(data.code, ApplicationErrorCode::Unavailable);
+                assert!(data.retryable);
+                assert_eq!(
+                    data.reason,
+                    Some(fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing)
+                );
+                assert_eq!(data.dispatch_not_delivered, is_dispatch);
+            }
             assert!(matches!(
                 socket_request(&mut stale_ui, 2, method::SYSTEM_SNAPSHOT, json!({})).await,
                 RpcResponse::Success(_)
@@ -6927,14 +6922,14 @@ mod tests {
         let session = super::SessionContext::local(true);
         let lanes = super::RequestLanes::spawn(&harness.service, responses, &session);
         let permits = lanes
-            .daemon
+            .daemon_slow
             .try_reserve_many(super::LANE_QUEUE)
             .expect("fill lane");
         let create = || {
             RpcRequest::new(
                 RequestId::Integer(1),
-                super::method::DAEMON_TASK_CREATE,
-                None,
+                super::method::DAEMON_TASK_CREATE_FROM_TORRENT,
+                Some(serde_json::json!({ "taskId": "completed-torrent" })),
             )
         };
         let Some(RpcResponse::Failure(rejection)) = lanes.submit(create()) else {

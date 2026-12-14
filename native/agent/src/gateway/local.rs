@@ -102,6 +102,8 @@ impl LocalConnection {
     /// 与 WebSocket 相同的通道语义：同一通道内按到达顺序处理，慢通道不阻塞其它通道。
     /// 响应的 `id` 恒为调用方给出的 `id`（同一连接上并发的重复 `id` 也不会串线）。
     pub async fn call(&self, mut request: RpcRequest) -> RpcResponse {
+        let dispatch =
+            fluxdown_protocol::method::dispatch_task_id_pointer(&request.method).is_some();
         let wire_id = RequestId::Integer(self.next_id.fetch_add(1, Ordering::Relaxed));
         let caller_id = std::mem::replace(&mut request.id, wire_id.clone());
         let (waiter, response) = oneshot::channel();
@@ -116,7 +118,7 @@ impl LocalConnection {
         }
         match response.await {
             Ok(response) => with_id(response, caller_id),
-            Err(_) => with_id(unavailable(wire_id), caller_id),
+            Err(_) => unavailable(caller_id, dispatch),
         }
     }
 

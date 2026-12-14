@@ -1363,7 +1363,9 @@ async fn run_connected(
     for (id, ack) in link.pending {
         let error = unavailable_error().with_reason(fluxdown_protocol::ErrorReason::RpcReplyLost);
         if ack
-            .send(Err(RpcErrorObject::application("daemon reply lost", error)))
+            .send(Err(DaemonCallFailure::Uncertain(
+                RpcErrorObject::application("daemon reply lost", error),
+            )))
             .is_err()
         {
             tracing::trace!(

@@ -543,6 +543,10 @@ pub enum MaintenanceEvent {
         ack: oneshot::Sender<Result<ActorResult, ActorError>>,
     },
     TaskEditWait(Box<task_edit::PendingEdit>),
+    TaskEditSettled {
+        settled: Box<fluxdown_engine::download_manager::SettledTaskEdit>,
+        ack: oneshot::Sender<Result<ActorResult, ActorError>>,
+    },
     TaskEditDone {
         outcome: Box<fluxdown_engine::download_manager::TaskEditOutcome>,
         ack: oneshot::Sender<Result<ActorResult, ActorError>>,
@@ -2630,9 +2634,26 @@ async fn commit_maintenance(
             task_edit::step(result, ack, deadline, engine, maintenance_tx).await;
         }
         MaintenanceEvent::TaskEditDone { outcome, ack } => {
+            match engine.manager.commit_task_relocation(*outcome).await {
+                Ok(cleanup) => {
+                    let tx = maintenance_tx.clone();
+                    tokio::spawn(async move {
+                        let settled = Box::new(cleanup.await);
+                        if tx
+                            .send(MaintenanceEvent::TaskEditSettled { settled, ack })
+                            .is_err()
+                        {
+                            tracing::debug!("daemon closed after task edit cleanup");
+                        }
+                    });
+                }
+                Err(error) => task_edit::reply(ack, Err(task_edit::edit_error(error))),
+            }
+        }
+        MaintenanceEvent::TaskEditSettled { settled, ack } => {
             let result = engine
                 .manager
-                .finish_task_edit(*outcome)
+                .complete_task_edit(*settled)
                 .await
                 .map(|()| ActorResult::Unit)
                 .map_err(task_edit::edit_error);
