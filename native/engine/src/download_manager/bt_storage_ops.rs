@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
+use super::content_reuse::canonicalize_lenient;
 use super::{
     DownloadManager, ReseedStart, SEEDING_STATUS_ACTIVE, SEEDING_STATUS_QUEUED, is_bt_url,
     is_magnet, is_safe_file_name,
@@ -95,8 +96,8 @@ pub struct BtMoveOutcome {
     task_id: String,
     journal: MoveJournal,
     resume_after: bool,
-    result: Result<usize, MoveError>,
-    guard: TaskJobGuard,
+    result: Result<(usize, Vec<Arc<Path>>), MoveError>,
+    guard: Arc<TaskJobGuard>,
 }
 
 impl DownloadManager {
@@ -173,6 +174,16 @@ impl DownloadManager {
             .unwrap_or_default();
         let mut table = parse_rename_table(&renames_text);
         let layout = self.stored_bt_layout(&task).await?;
+        let _publication = self
+            .db
+            .try_lock_reuse_publication()
+            .ok_or_else(|| BtTaskOpError::StateConflict("file operations are busy".to_owned()))?;
+        let stage = bt_downloader::bt_stage_dir(&task.save_dir, task_id);
+        if self.db.is_bt_move_path(&stage).await {
+            return Err(BtTaskOpError::StateConflict(
+                "the file is being moved".to_owned(),
+            ));
+        }
         let live = match &self.bt_session {
             Some(bt) if bt.cached_handle(task_id).await.is_some() => {
                 Some(bt.rename_file(task_id, index, path).await?)
@@ -195,7 +206,6 @@ impl DownloadManager {
                         BtTaskOpError::InvalidArgument(format!("file {index} does not exist"))
                     })?;
                 if from != normalized {
-                    let stage = bt_downloader::bt_stage_dir(&task.save_dir, task_id);
                     let to = normalized.clone();
                     let moved =
                         tokio::task::spawn_blocking(move || rename_staged_file(&stage, &from, &to))
@@ -1182,31 +1192,6 @@ fn check_move_target(from: &Path, to: &Path, names: &[String]) -> Result<(), BtT
         )));
     }
     Ok(())
-}
-
-/// 规范化一个不一定存在的路径：最近的已存在上级按文件系统解析（符号链接、`..`、大小写），
-/// 其余组件原样接上。
-fn canonicalize_lenient(path: &Path) -> std::io::Result<PathBuf> {
-    let mut rest = Vec::new();
-    let mut current = path;
-    loop {
-        match std::fs::canonicalize(current) {
-            Ok(mut resolved) => {
-                for component in rest.iter().rev() {
-                    resolved.push(component);
-                }
-                return Ok(resolved);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
-                    return Err(error);
-                };
-                rest.push(name.to_os_string());
-                current = parent;
-            }
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 #[cfg(test)]

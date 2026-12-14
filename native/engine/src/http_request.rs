@@ -1698,7 +1698,7 @@ mod tests {
     #[tokio::test]
     async fn site_user_agent_rules_are_reloaded_on_resume() {
         use crate::bt_config::BtConfig;
-        use crate::download_manager::NewTaskSpec;
+        use crate::download_manager::{NewTaskSpec, TaskDone, TaskDonePhase};
         use crate::proxy_config::ProxyConfig;
         use crate::site_user_agent::Rules;
         use crate::{Engine, EngineConfig, NoopSelection, NoopSink};
@@ -1831,12 +1831,29 @@ mod tests {
             Ok(hops(log))
         }
 
+        // Forward intermediate events without retiring the worker's request identity.
+        async fn wait_for_worker_exit(
+            engine: &mut Engine,
+            done: &mut tokio::sync::mpsc::Receiver<TaskDone>,
+            id: &str,
+        ) -> TaskDone {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let event = done.recv().await.expect("worker reports completion");
+                    assert_eq!(event.task_id, id);
+                    if matches!(event.phase, TaskDonePhase::Finished) {
+                        return event;
+                    }
+                    engine.manager.on_task_done(&event).await;
+                }
+            })
+            .await
+            .expect("worker exits")
+        }
+
         set(&mut engine, "After-UA");
         engine.manager.resume_task(&id).await;
-        let event = tokio::time::timeout(Duration::from_secs(5), done.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let event = wait_for_worker_exit(&mut engine, &mut done, &id).await;
         // A worker's generation is still active until the actor processes its completion.
         set(&mut engine, "New-Default-UA");
         let download_hops = hops(&log);
@@ -1904,11 +1921,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let event = tokio::time::timeout(Duration::from_secs(5), done.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(event.task_id, id);
+            let event = wait_for_worker_exit(&mut engine, &mut done, &id).await;
             assert_eq!(
                 engine
                     .db

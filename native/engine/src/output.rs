@@ -1,7 +1,9 @@
+use std::collections::HashSet;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::db::Db;
+use crate::download_manager::content_reuse::ReusePublication;
 use crate::downloader::DownloadError;
 use crate::temp_file_guard::TempFileGuard;
 
@@ -28,6 +30,15 @@ pub(crate) fn file_name(path: &Path) -> io::Result<&str> {
     path.file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid output file name"))
+}
+
+pub(crate) async fn regular_file_bytes(path: &Path) -> io::Result<Option<i64>> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.is_file() => Ok(i64::try_from(metadata.len()).ok()),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Track actual audio output, not the existence of a manifest or audio URL.
@@ -64,7 +75,33 @@ pub(crate) async fn publish_audio(
     register_audio_publication(db, task, temp, dest).await
 }
 
-pub(crate) async fn register_audio_publication(
+/// Publish a deduplicated sidecar without exposing its tentative name to
+/// reuse before registration succeeds or the rename has been rolled back.
+pub(crate) async fn publish_numbered_audio(
+    db: &Db,
+    task: &str,
+    temp: &Path,
+    dir: &Path,
+    name: &str,
+    avoid: &HashSet<String>,
+) -> Result<PathBuf, DownloadError> {
+    let publication = ReusePublication::lock(db).await;
+    let chosen = crate::downloader::claim_output_name_locked(
+        &publication,
+        temp,
+        dir,
+        name,
+        &crate::file_exists::OverwritePolicy::Never,
+        avoid,
+        false,
+    )
+    .await?;
+    let dest = dir.join(chosen);
+    register_audio_publication(db, task, temp, &dest).await?;
+    Ok(dest)
+}
+
+async fn register_audio_publication(
     db: &Db,
     task: &str,
     temp: &Path,
@@ -146,6 +183,43 @@ mod tests {
             !output_exists,
             "failed publication must not leave a sidecar"
         );
+    }
+
+    #[tokio::test]
+    async fn numbered_sidecar_registration_failure_restores_partial_without_clobbering_output() {
+        let root =
+            std::env::temp_dir().join(format!("fluxdown-numbered-audio-{}", uuid::Uuid::new_v4()));
+        ensure_dir(&root).await.expect("create output directory");
+        let partial = root.join("track.audio.m4a.fdownloading");
+        let desired = "track.audio.m4a";
+        let original = root.join(desired);
+        let numbered = root.join("track.audio (1).m4a");
+        let db = Db::connect("sqlite::memory:").await.expect("open database");
+        std::fs::write(&partial, b"audio").expect("write partial");
+        std::fs::write(&original, b"existing").expect("write occupied sidecar");
+
+        let result = super::publish_numbered_audio(
+            &db,
+            "missing",
+            &partial,
+            &root,
+            desired,
+            &Default::default(),
+        )
+        .await;
+
+        let partial_bytes = std::fs::read(&partial);
+        let original_bytes = std::fs::read(&original);
+        let numbered_exists = numbered.exists();
+        std::fs::remove_dir_all(root).expect("clean test directory");
+
+        assert!(matches!(
+            result,
+            Err(crate::downloader::DownloadError::Db(_))
+        ));
+        assert_eq!(partial_bytes.expect("restored partial"), b"audio");
+        assert_eq!(original_bytes.expect("original file"), b"existing");
+        assert!(!numbered_exists, "the tentative name must be rolled back");
     }
 
     #[tokio::test]

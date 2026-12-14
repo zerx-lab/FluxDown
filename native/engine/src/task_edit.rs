@@ -3,6 +3,7 @@
 use crate::{
     auth,
     db::{Db, DbError},
+    file_exists::ExistsDecision,
     model::TaskInfo,
 };
 use serde::{Deserialize, Serialize};
@@ -59,7 +60,7 @@ pub struct TaskProperties {
     pub scheduled_at: i64,
     /// Reference to this task's own protected request material (never projected).
     pub(crate) credential_ref: String,
-    /// Explicit re-download must not adopt an existing artifact, even after restart.
+    /// An explicit Re-download must not adopt any local artifact, including after a restart.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) fresh_download: bool,
     /// A resolver can complete the extension but cannot replace a user's own basename.
@@ -267,7 +268,7 @@ pub async fn snapshot(db: &Db, task_id: &str) -> Result<EditSnapshot, String> {
     let mut capabilities = capabilities(&task);
     if task.status == 3
         && db.get_exists_decision(task_id).await.map_or(true, |value| {
-            crate::file_exists::ExistsDecision::from_db(&value).has_unowned_path()
+            ExistsDecision::from_db(&value).has_unowned_path()
         })
     {
         capabilities.storage = false;
@@ -627,13 +628,15 @@ impl Db {
         let headers = serde_json::to_string(&edit.headers)
             .map_err(|_| DbError::InvalidConfig("task headers encoding failed".into()))?;
         // An unchanged field must not overwrite a name concurrently bound by the start prelude.
+        // Keep the collision decision on metadata-only edits and keep adopted outputs unowned.
         let result = sqlx::query("UPDATE tasks SET name_inferred = CASE WHEN $11 AND file_name <> $1 THEN 0 ELSE name_inferred END,
             category_route = CASE WHEN $12 AND save_dir <> $2 THEN '' ELSE category_route END,
             file_name = CASE WHEN $11 THEN $1 ELSE file_name END,
             save_dir = CASE WHEN $12 THEN $2 ELSE save_dir END,
             proxy_url = $3, segments = $4, edit_properties = $5,
             cookies = $6, referrer = $7, extra_headers = $8,
-            exists_decision = CASE WHEN $11 OR $12 THEN '' ELSE exists_decision END,
+            exists_decision = CASE WHEN NOT ($11 OR $12)
+                OR (status = 3 AND exists_decision IN ($13, $14)) THEN exists_decision ELSE '' END,
             bt_download_limit_bps = $9
             WHERE id = $10")
             .bind(&edit.updated.file_name).bind(&edit.updated.save_dir).bind(&edit.updated.proxy_url)

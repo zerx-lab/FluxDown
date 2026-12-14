@@ -117,13 +117,15 @@ struct RowText {
             }
             return StatusLine(text: base, tone: .failure)
         case .completed:
-            return StatusLine(text: t("statusCompleted"), tone: .secondary)
+            return StatusLine(text: t(task.duplicateDownload ? "statusDuplicateDownload" : "statusCompleted"), tone: .secondary)
         case .seeding:
             var text = t(item.task.seedingStatus == .queuedForSlot ? "seedingStatusQueued" : "statusSeeding")
             if item.speedUp > 0, let up = Format.speed(item.speedUp, style: units) { text += " · ↑ " + up.description }
             return StatusLine(text: text, tone: .success)
         case .missing:
-            return StatusLine(text: t("statusFileMissing"), tone: .warning)
+            let missing = t("statusFileMissing")
+            let text = task.duplicateDownload ? missing + " · " + t("statusDuplicateDownload") : missing
+            return StatusLine(text: text, tone: .warning)
         }
     }
 

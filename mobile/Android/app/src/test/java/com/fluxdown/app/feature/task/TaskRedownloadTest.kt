@@ -39,12 +39,22 @@ class TaskRedownloadTest {
     }
 
     @Test fun browserOnlyTasksHaveNoRedownloadInMissingDetailOrAvailableMenu() {
-        for (url in listOf("  BLoB:https://example.com/opaque", "data:application/octet-stream;base64,AA==")) {
-            val available = completed(url, "https://example.com/page")
+        for (available in listOf(
+            completed("  BLoB:https://example.com/opaque", "https://example.com/page"),
+            completed("https://example.com/a.bin", "data:application/octet-stream;base64,AA=="),
+        )) {
             assertFalse(available.canRedownload)
             val missing = detail(available.copy(fileMissing = true))
             assertEquals(TaskVisualState.Missing, missing.visual)
             assertFalse(missing.showsMissingFileRedownload)
+        }
+    }
+
+    @Test fun capturedRequestsCannotBeRedownloaded() {
+        for (status in listOf(TaskStatus.Completed, TaskStatus.Failed)) {
+            val captured = completed("https://example.com/a.bin").copy(status = status, requestMethod = "POST")
+            assertFalse(captured.canRedownload)
+            assertFalse(detail(captured.copy(fileMissing = true)).showsMissingFileRedownload)
         }
     }
 

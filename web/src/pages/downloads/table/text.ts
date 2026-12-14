@@ -10,6 +10,7 @@ import { stateLabel } from '../state'
 export type Translate = (key: string, params?: Record<string, string | number>) => string
 
 const KIND_LABEL_KEY: Record<FileKind, string> = {
+  directory: 'viewGroupDirectory',
   video: 'categoryVideo',
   audio: 'categoryAudio',
   document: 'categoryDocument',
@@ -18,7 +19,6 @@ const KIND_LABEL_KEY: Record<FileKind, string> = {
   diskImage: 'categoryArchive',
   application: 'categoryProgram',
   mobile: 'categoryProgram',
-  directory: 'categoryOther',
   other: 'categoryOther',
 }
 
@@ -54,11 +54,12 @@ export function formatEta(t: Translate, seconds: number): string {
  */
 export function taskStateLabel(
   t: Translate,
-  view: Pick<DownloadTaskView, 'state' | 'preparing' | 'source' | 'seedingStatus'>,
+  view: Pick<DownloadTaskView, 'state' | 'preparing' | 'source' | 'seedingStatus' | 'duplicateDownload'>,
 ): string {
   if (view.state === 'pending' && view.preparing) return t('statusPreparing')
   // 做种中 / 排队做种覆盖「已完成」；停止做种的完成态保持普通已完成文案。
   if (isSeeding(view)) return t(view.seedingStatus === 8 ? 'seedingStatusQueued' : 'statusSeeding')
+  if (view.state === 'completed' && view.duplicateDownload) return t('statusDuplicateDownload')
   return stateLabel(t, view.state)
 }
 

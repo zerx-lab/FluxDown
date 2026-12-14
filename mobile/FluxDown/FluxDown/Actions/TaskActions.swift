@@ -17,7 +17,8 @@ nonisolated extension DownloadTask {
     /// 浏览器专用链接和 torrent 文件哨兵不可重放；store 构建也不重新下载 P2P。
     var canRedownload: Bool {
         guard status == .completed || status == .failed,
-              !isBrowserOnlyUrl, !url.hasPrefix("torrent-file://") else { return false }
+              requestMethod.isEmpty, !hasBrowserOnlySource,
+              !url.hasPrefix("torrent-file://") else { return false }
         #if FULL_FLAVOR
         return true
         #else
@@ -202,7 +203,7 @@ final class TaskActions {
         dialog = .redownload(task, owner: container.session)
     }
 
-    /// 由任务所在主机决定原地重下还是按原参数重建。
+    /// 由任务所在主机决定原地重启还是按原参数重建。
     func redownload(_ task: DownloadTask, owner: any HostSession) {
         guard container.session === owner else { return }
         run(onSuccess: { [toasts] in
