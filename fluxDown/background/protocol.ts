@@ -255,10 +255,17 @@ export interface SendResult {
   cancelled?: true;
   /** 已经可能投递，不能自动回退或再次发送。 */
   deliveryUncertain?: true;
+  failedCount?: number;
+  uncertainCount?: number;
+  pendingCount?: number;
+  /** Acknowledgment is not necessarily dispatch; ask the user to check before retrying. */
+  warning?: string;
   message?: string;
   channel?: SendChannel;
-  /** Confirmed acceptance across a successful batch submission. */
+  /** Confirmed acceptance, including partial batch submissions. */
   acceptedBatchItems?: number;
+  /** Links left unsubmitted when batch delivery stopped. */
+  skippedBatchItems?: number;
   /** 桌面端直接建好的任务 ID；交给桌面确认框（尚未建任务）或批量发送时为空。 */
   taskId?: string;
 }
@@ -375,7 +382,7 @@ export interface MessageMap {
     res: SendResult;
   };
   downloadUrls: {
-    req: { urls: string[]; referrer?: string; tabId?: number; channel?: SendChannel };
+    req: { urls: string[]; pageUrl?: string; tabId?: number; channel?: SendChannel };
     res: SendResult;
   };
   interceptMagnet: { req: { url: string; referrer: string }; res: SendResult };

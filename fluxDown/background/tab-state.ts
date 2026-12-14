@@ -21,7 +21,7 @@ import type {
 import type { ElementState, HooksInfo } from "./protocol";
 import { computeConfidence, isWorthShowing } from "./resource-policy";
 import { getEngine } from "./rules-store";
-import { mergeRestoredTab } from "./tab-restore";
+import { mergeRestoredTab, resourceForSession } from "./tab-restore";
 import type { PersistedTab } from "./tab-restore";
 import { logWarn } from "@/utils/error-log";
 import { SNIFF_MAX_RESOURCES_DEFAULT, normalizeSniffMaxResources } from "@/utils/sniff-limit";
@@ -376,6 +376,7 @@ export interface IngestContext {
   frameId?: number;
   ruleIds?: string[];
   cookies?: string;
+  contextUnknown?: boolean;
   headers?: Record<string, string>;
 }
 
@@ -491,17 +492,18 @@ function mergeResource(
   if (incoming.url !== existing.url) {
     existing.url = incoming.url;
     existing.detectedAt = Date.now();
-    if (ctx.cookies) existing.cookies = ctx.cookies;
-    if (ctx.headers && Object.keys(ctx.headers).length > 0) existing.headers = ctx.headers;
-    changed = true;
-  }
-  if (ctx.cookies && !existing.cookies) {
     existing.cookies = ctx.cookies;
-    changed = true;
-  }
-  if (ctx.headers && Object.keys(ctx.headers).length > 0 && !existing.headers) {
     existing.headers = ctx.headers;
+    existing.contextUnknown = ctx.contextUnknown;
     changed = true;
+  } else if (ctx.contextUnknown !== undefined) {
+    if (ctx.cookies !== existing.cookies || ctx.headers !== existing.headers ||
+        ctx.contextUnknown !== existing.contextUnknown) {
+      existing.cookies = ctx.cookies;
+      existing.headers = ctx.headers;
+      existing.contextUnknown = ctx.contextUnknown;
+      changed = true;
+    }
   }
   if (mergeRuleIds(existing, ctx.ruleIds)) changed = true;
   // 只在 API JSON 里出现过的地址后来被页面真正请求：按真实请求重新评估可信度。
@@ -579,7 +581,8 @@ export function ingestResources(
       pageUrl: effectivePageUrl,
       confidence: computeConfidence(type, size, payload.detectedBy, payload.isAttachment),
       isAttachment: payload.isAttachment,
-      cookies: ctx.cookies || undefined,
+      cookies: ctx.cookies,
+      contextUnknown: ctx.contextUnknown,
       headers: ctx.headers && Object.keys(ctx.headers).length > 0 ? ctx.headers : undefined,
       ruleIds: ctx.ruleIds && ctx.ruleIds.length > 0 ? [...ctx.ruleIds] : undefined,
       frameId: ctx.frameId,
@@ -744,21 +747,23 @@ export function findStoredResource(
   const engine = getEngine();
   const key = (u: string) => engine.dedupeKey(u, "");
   const normalized = key(url);
-  return stored.find((resource) => key(resource.url) === normalized);
+  return stored.find((resource) => sameOrigin(resource.url, url) && key(resource.url) === normalized);
 }
 
 export function mergeStoredHeaders(
   primary: Record<string, string> | undefined,
   secondary: Record<string, string> | undefined,
 ): Record<string, string> | undefined {
-  if (!primary && !secondary) return undefined;
-  const merged = { ...(secondary || {}), ...(primary || {}) };
-  return Object.keys(merged).length > 0 ? merged : undefined;
+  if (!primary || !secondary) return primary ?? secondary;
+  const present = new Set(Object.keys(primary).map((name) => name.toLowerCase()));
+  const missing = Object.entries(secondary).filter(([name]) => !present.has(name.toLowerCase()));
+  return missing.length > 0 ? { ...primary, ...Object.fromEntries(missing) } : primary;
 }
 
 export function sameOrigin(firstUrl: string, secondUrl: string): boolean {
   try {
-    return new URL(firstUrl).origin === new URL(secondUrl).origin;
+    const origin = new URL(firstUrl).origin;
+    return origin !== "null" && origin === new URL(secondUrl).origin;
   } catch {
     return false;
   }
@@ -796,7 +801,7 @@ function snapshotOf(tabId: number): PersistedTab | null {
     pageUrl: state.pageUrl,
     resources: getResources(tabId)
       .slice(0, Math.min(MAX_PERSISTED_RESOURCES, Math.max(MIN_PERSISTED_RESOURCES, sniffLimit)))
-      .map(({ cookies: _cookies, ...rest }) => rest),
+      .map(resourceForSession),
     manifests: getManifests(tabId),
     hlsPlaylists: getHlsPlaylists(tabId),
     elements: [...state.elements.values()],

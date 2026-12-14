@@ -13,7 +13,8 @@ use super::{
 };
 use crate::downloads_port::AgentDownloadsPort;
 use fluxdown_ui_downloads::{
-    DownloadsCommand, DownloadsPort, NewDownloadSubmission, SubmissionHooks, run_submission,
+    CancelToken, CapturedTask, DownloadsCommand, DownloadsPort, DownloadsResult,
+    NewDownloadSubmission, SubmissionHooks, run_submission,
 };
 use serde_json::{Value, json};
 
@@ -375,6 +376,332 @@ fn create_command(name: &str) -> DownloadsCommand {
         browser_source: None,
         category_route: None,
     }))
+}
+
+fn capture_request(name: &str) -> fluxdown_protocol::CreateTaskRequest {
+    fluxdown_protocol::CreateTaskRequest {
+        url: format!("https://example.test/{name}"),
+        ..Default::default()
+    }
+}
+
+fn confirm_capture(name: &str, route_target: Option<&str>) -> DownloadsCommand {
+    DownloadsCommand::CaptureResolve(
+        Box::new(fluxdown_protocol::CaptureResolveParams {
+            transaction_id: name.to_owned(),
+            accepted: true,
+            file_name_explicit: false,
+            failed: false,
+            disable_category_route: true,
+            route_target: route_target.map(str::to_owned),
+            request: Some(capture_request(name)),
+        }),
+        None,
+    )
+}
+
+fn capture_submission(name: &str) -> NewDownloadSubmission {
+    NewDownloadSubmission::Tasks {
+        common: Box::default(),
+        items: Vec::new(),
+        captures: vec![CapturedTask {
+            transaction_id: name.to_owned(),
+            file_name_explicit: false,
+            request: capture_request(name),
+            disable_intake_category_route: false,
+        }],
+        category_route: None,
+        last_category_mode: "auto".to_owned(),
+        offered_save_dir: String::new(),
+        subfolder_base: None,
+    }
+}
+
+#[test]
+fn structured_uncertain_capture_receipt_pauses_only_local_creation() {
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, mut command_rx) = test_client(&runtime);
+            let port = AgentDownloadsPort::new(client.clone());
+            let (events, _event_rx) = mpsc::channel(1024);
+            let (socket, mut peer) = connected_pair().await;
+            client.submissions.set_ready(true);
+            let mut transport = SubmissionTransport::new(client.submissions.clone());
+            let connection = tokio::spawn(async move {
+                run_connected(
+                    socket,
+                    &mut command_rx,
+                    &events,
+                    Bootstrap::at("agent", 0),
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                )
+                .await
+            });
+            let uncertain = json!({"accepted": true, "deliveryStatus": "uncertain"});
+            let routed = tokio::spawn(port.execute(confirm_capture("routed", Some("link:peer"))));
+            let sent = request(&mut peer, method::AGENT_CAPTURE_RESOLVE).await;
+            reply(&mut peer, &sent, uncertain.clone()).await;
+            assert!(matches!(
+                routed.await.unwrap(),
+                Ok(DownloadsResult::Value(_))
+            ));
+            assert!(client.submissions.interruption.borrow().is_none());
+
+            let local = tokio::spawn(port.execute(confirm_capture("local", None)));
+            let sent = request(&mut peer, method::AGENT_CAPTURE_RESOLVE).await;
+            let mut next = port.execute(create_command("queued"));
+            assert!(futures_util::poll!(&mut next).is_pending());
+            let barrier = tokio::spawn(client.call::<Value, Value>(method::SYSTEM_SNAPSHOT, None));
+            let observed = request(&mut peer, method::SYSTEM_SNAPSHOT).await;
+            reply(&mut peer, &observed, json!({})).await;
+            barrier.await.unwrap().unwrap();
+
+            reply(&mut peer, &sent, uncertain).await;
+            assert!(matches!(
+                local.await.unwrap(),
+                Ok(DownloadsResult::Value(_))
+            ));
+            assert_eq!(
+                client
+                    .submissions
+                    .interruption
+                    .borrow()
+                    .as_ref()
+                    .and_then(|notice| notice.url.as_deref()),
+                Some("https://example.test/local")
+            );
+            let resume = tokio::spawn(port.execute(DownloadsCommand::ResumeAll));
+            let sent = request(&mut peer, method::DAEMON_TASK_RESUME_ALL).await;
+            reply(&mut peer, &sent, json!({"ok": true})).await;
+            assert!(resume.await.unwrap().is_ok());
+            let sent = request(&mut peer, method::DAEMON_TASK_CREATE).await;
+            assert_eq!(
+                sent["params"]["request"]["url"],
+                "https://example.test/queued"
+            );
+            reply(&mut peer, &sent, json!({"taskId": "queued"})).await;
+            assert_eq!(next.await.unwrap().created_task_ids(), ["queued"]);
+            drop(peer);
+            assert!(connection.await.unwrap().is_err());
+        })
+        .await
+        .expect("capture receipt gate deadline");
+    });
+}
+
+#[test]
+fn cancel_dismisses_only_captures_that_have_not_crossed_the_send_boundary() {
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, mut command_rx) = test_client(&runtime);
+            let port = Arc::new(AgentDownloadsPort::new(client.clone()));
+            let (events, _event_rx) = mpsc::channel(1024);
+            let (socket, mut peer) = connected_pair().await;
+            let mut transport = SubmissionTransport::new(client.submissions.clone());
+            let connection = tokio::spawn(async move {
+                run_connected(
+                    socket,
+                    &mut command_rx,
+                    &events,
+                    Bootstrap::at("agent", 0),
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                )
+                .await
+            });
+
+            let cancel = CancelToken::default();
+            let submit_port = port.clone();
+            let mut unsent = Box::pin(run_submission(
+                capture_submission("still-queued"),
+                move |command| submit_port.execute(command),
+                SubmissionHooks::new(|_| std::future::ready(())).with_cancel(cancel.clone()),
+            ));
+            assert!(futures_util::poll!(&mut unsent).is_pending());
+            let unsent = tokio::spawn(unsent);
+            // FIFO marker: the gated confirmation is already in the transport queue.
+            let barrier = tokio::spawn(client.call::<Value, Value>(method::SYSTEM_SNAPSHOT, None));
+            let observed = request(&mut peer, method::SYSTEM_SNAPSHOT).await;
+            reply(&mut peer, &observed, json!({})).await;
+            barrier.await.unwrap().unwrap();
+
+            cancel.cancel();
+            for _ in 0..2 {
+                let preference = request(&mut peer, method::AGENT_PREFERENCES_PATCH).await;
+                reply(&mut peer, &preference, json!({"ok": true})).await;
+            }
+            let dismiss = request(&mut peer, method::AGENT_CAPTURE_RESOLVE).await;
+            assert_eq!(dismiss["params"]["transactionId"], "still-queued");
+            assert_eq!(dismiss["params"]["accepted"], false);
+            reply(&mut peer, &dismiss, json!({"accepted": false})).await;
+            let report = unsent.await.unwrap();
+            assert!(report.cancelled() && !report.failed());
+
+            client.submissions.set_ready(true);
+            let cancel = CancelToken::default();
+            let submit_port = port.clone();
+            let mut sent = Box::pin(run_submission(
+                capture_submission("already-sent"),
+                move |command| submit_port.execute(command),
+                SubmissionHooks::new(|_| std::future::ready(())).with_cancel(cancel.clone()),
+            ));
+            assert!(futures_util::poll!(&mut sent).is_pending());
+            let sent = tokio::spawn(sent);
+            let confirm = request(&mut peer, method::AGENT_CAPTURE_RESOLVE).await;
+            assert_eq!(confirm["params"]["transactionId"], "already-sent");
+            assert_eq!(confirm["params"]["accepted"], true);
+
+            cancel.cancel();
+            for _ in 0..2 {
+                let preference = request(&mut peer, method::AGENT_PREFERENCES_PATCH).await;
+                reply(&mut peer, &preference, json!({"ok": true})).await;
+            }
+            let report = sent.await.unwrap();
+            assert!(report.cancelled() && report.failed());
+
+            // Since the transport sent confirmation, the later receipt must still be
+            // handled and no second resolve (accept or dismiss) may be sent.
+            reply(&mut peer, &confirm, json!({"accepted": true})).await;
+            let next = tokio::spawn(port.execute(create_command("after-cancel")));
+            let sent = request(&mut peer, method::DAEMON_TASK_CREATE).await;
+            reply(&mut peer, &sent, json!({"taskId": "after-cancel"})).await;
+            assert!(next.await.unwrap().is_ok());
+            drop(peer);
+            assert!(connection.await.unwrap().is_err());
+        })
+        .await
+        .expect("capture cancellation boundary deadline");
+    });
+}
+
+#[test]
+fn routed_capture_receipt_loss_is_reconciled_without_pausing_local_creates() {
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, mut command_rx) = test_client(&runtime);
+            let port = AgentDownloadsPort::new(client.clone());
+            let (events, _event_rx) = mpsc::channel(1024);
+            client.submissions.set_ready(true);
+            let (socket, mut peer) = connected_pair().await;
+            let mut transport = SubmissionTransport::new(client.submissions.clone());
+            let first_events = events.clone();
+            let first_connection = tokio::spawn(async move {
+                let result = run_connected(
+                    socket,
+                    &mut command_rx,
+                    &first_events,
+                    Bootstrap::at("agent", 0),
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                )
+                .await;
+                assert!(result.is_err());
+                (command_rx, transport)
+            });
+
+            let pause = tokio::spawn(port.execute(DownloadsCommand::PauseAll));
+            let paused = request(&mut peer, method::DAEMON_TASK_PAUSE_ALL).await;
+            reply(&mut peer, &paused, json!({"ok": true})).await;
+            assert!(pause.await.expect("pause command").is_ok());
+
+            let route = |id: &str| port.execute(confirm_capture(id, Some("link:other-device")));
+            let mut local = port.execute(create_command("local-while-route-in-flight"));
+            assert!(futures_util::poll!(&mut local).is_pending());
+            let mut lost = vec![route("retained"), route("consumed")];
+            for confirmation in &mut lost {
+                assert!(futures_util::poll!(confirmation).is_pending());
+            }
+
+            // Both routed confirmations pass while the local create remains paused.
+            for id in ["retained", "consumed"] {
+                let sent = request(&mut peer, method::AGENT_CAPTURE_RESOLVE).await;
+                assert_eq!(sent["params"]["transactionId"], id);
+                assert_eq!(sent["params"]["routeTarget"], "link:other-device");
+            }
+            let resume = tokio::spawn(port.execute(DownloadsCommand::ResumeAll));
+            let resumed = request(&mut peer, method::DAEMON_TASK_RESUME_ALL).await;
+            reply(&mut peer, &resumed, json!({"ok": true})).await;
+            assert!(resume.await.expect("resume command").is_ok());
+            let sent = request(&mut peer, method::DAEMON_TASK_CREATE).await;
+            reply(&mut peer, &sent, json!({"taskId": "local"})).await;
+            assert_eq!(
+                local.await.expect("local create").created_task_ids(),
+                ["local"]
+            );
+
+            // Lose both receipts without assuming whether either capture committed.
+            drop(peer);
+            for confirmation in lost {
+                let Err(error) = confirmation.await else {
+                    panic!("a lost receipt cannot acknowledge delivery");
+                };
+                assert_eq!(
+                    error.code,
+                    fluxdown_protocol::ApplicationErrorCode::Unavailable
+                );
+            }
+            assert!(!client.submissions.subscribe().borrow().suspended());
+            assert!(client.submissions.interruption.borrow().is_none());
+
+            let (mut command_rx, mut transport) = first_connection.await.expect("disconnect");
+            let snapshot = fluxdown_protocol::AgentSnapshot {
+                pending_captures: serde_json::from_value(json!([
+                    {
+                        "transactionId": "retained",
+                        "url": "https://example.test/retained",
+                        "createdAtUnixMs": 0,
+                    },
+                    {
+                        "transactionId": "other",
+                        "url": "https://example.test/other",
+                        "createdAtUnixMs": 0,
+                    },
+                ]))
+                .expect("reconnect snapshot captures"),
+                ..Default::default()
+            };
+            assert_eq!(
+                transport.reconcile_capture_receipts(&snapshot),
+                ["retained"]
+            );
+
+            let (socket, mut peer) = connected_pair().await;
+            let reconnect = tokio::spawn(async move {
+                run_connected(
+                    socket,
+                    &mut command_rx,
+                    &events,
+                    Bootstrap::at("agent", 0),
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                )
+                .await
+            });
+            // Neither routed RPC is replayed. No additional resume is needed for local work.
+            let next = tokio::spawn(port.execute(create_command("local-after-reconnect")));
+            let sent = request(&mut peer, method::DAEMON_TASK_CREATE).await;
+            assert_eq!(
+                sent["params"]["request"]["url"],
+                "https://example.test/local-after-reconnect"
+            );
+            reply(&mut peer, &sent, json!({"taskId": "next"})).await;
+            assert_eq!(
+                next.await
+                    .expect("next create")
+                    .expect("local create")
+                    .created_task_ids(),
+                ["next"]
+            );
+            drop(peer);
+            assert!(reconnect.await.expect("reconnected transport").is_err());
+        })
+        .await
+        .expect("routed capture test deadline");
+    });
 }
 
 async fn reject(peer: &mut Peer, request: &Value) {
@@ -815,7 +1142,12 @@ fn mixed_capture_receipt_pauses_on_unknown_and_reports_unclaimed_not_added_urls(
             };
             let definite = submit("definite");
             let sent = request(&mut peer, method::AGENT_CAPTURE_SUBMIT).await;
-            reply(&mut peer, &sent, json!({"rejected": 2, "unknown": 0})).await;
+            reply(
+                &mut peer,
+                &sent,
+                json!({"rejected": 2, "failedCount": 2, "unknown": 0}),
+            )
+            .await;
             assert_eq!(
                 definite.await.expect("confirmed failure reported"),
                 Some(CaptureSubmissionFailure::BatchNotAdded(2))
@@ -831,6 +1163,7 @@ fn mixed_capture_receipt_pauses_on_unknown_and_reports_unclaimed_not_added_urls(
                 json!({
                     "rejected": 1, "unreportedRejected": 1, "unknown": 1,
                     "unattempted": 5, "unreportedUnattempted": 2,
+                    "failedCount": 1, "uncertainCount": 1,
                 }),
             )
             .await;
@@ -910,7 +1243,7 @@ fn legacy_system_open_sends_single_items_and_never_replays_an_unknown_torrent() 
             assert_eq!(
                 first["params"],
                 json!({
-                    "silent": true, "association": null,
+                    "silent": true, "association": null, "contextUnknown": true,
                     "request": {"url": "https://example.test/one", "filename": "one.zip"},
                 }),
             );
@@ -919,7 +1252,7 @@ fn legacy_system_open_sends_single_items_and_never_replays_an_unknown_torrent() 
             assert_eq!(
                 second["params"],
                 json!({
-                    "silent": true, "association": "magnet",
+                    "silent": true, "association": "magnet", "contextUnknown": false,
                     "request": {"url": "magnet:?xt=urn:btih:two", "filename": ""},
                 }),
             );
@@ -1073,7 +1406,7 @@ fn check_system_open_error_receipt(
                 };
                 assert_eq!(
                     first["params"],
-                    json!({"silent": true, "association": null, "request": {"url": expected, "filename": ""}}),
+                    json!({"silent": true, "association": null, "contextUnknown": with_tail, "request": {"url": expected, "filename": ""}}),
                 );
             } else {
                 assert_eq!(first["params"]["path"], "/tmp/uncertain.torrent");

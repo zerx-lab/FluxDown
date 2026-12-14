@@ -38,7 +38,7 @@
  */
 
 import * as nmh from "./native-messaging";
-import { captureReceiptData, captureReceiptsOf, hasQuietCaptureReceipt, type CaptureReceipt } from "./capture-receipts";
+import { CaptureReceiptBatch, hasQuietCaptureReceipt } from "./capture-receipts";
 import {
   getCachedSettings,
   peekCachedSettings,
@@ -109,6 +109,8 @@ const NMH_UNREACHABLE_MESSAGES = new Set<string>([
   "postMessage failed", // 端口写入失败
   "app_not_running", // NMH 明确回报 App 未运行
   "app_not_reached", // relay did not open a pipe, so it could not forward the request
+  "native_request_not_delivered",
+  "native_delivery_uncertain",
 ]);
 
 function isNmhUnreachable(response: ApiResponse): boolean {
@@ -202,7 +204,7 @@ export async function sendDownloadRequest(
   channel?: DispatchTarget,
   automatic = false,
 ): Promise<ApiResponse> {
-  if (channel === "local") {
+  if (channel === "local" || (channel === undefined && request.routingHints?.contextUnknown)) {
     return stamp(await localSend(request), "local");
   }
   if (typeof channel === "object") {
@@ -234,7 +236,7 @@ export async function sendDownloadRequest(
  * `remoteSendBatchPreservingAudio` 的音轨条目逐条 POST 加并发闸门——批量
  * 入口对条数唯一的约束是 NMH 侧的 1000（`MAX_BATCH_ITEMS`），远程路径此前
  * 没有任何闸门，用户「全选」多清晰度面板会瞬间发起数十~上百条并发连接，
- * 容易撞连接数/限流并让 `DOWNLOAD_TIMEOUT_MS` 虚假超时。
+ * 容易撞连接数/限流并让请求虚假超时。
  */
 async function mapWithConcurrency<T, R>(
   items: T[],
@@ -259,19 +261,23 @@ const TRACK_PAIR_FANOUT_CONCURRENCY = 6;
 
 /**
  * 服务端 /download/batch 把整批 URL 共用「首个非空」的 cookies/referrer/headers，
- * 且丢弃 filename/fileSize/mimeType/method/body/audioUrl/browserSource。因此只有上下文完全相同、
- * 且不带这些逐条字段的条目才能安全合并为一次批量 POST；其余逐条 POST /download，
+ * 且旧版不会保留逐条元数据（如 filename、fileSize、mimeType、nameHints、browserSource、
+ * saveDir、routingHints、method/body、audioUrl）。
+ * 只有上下文完全相同且没有逐条元数据的条目才能合并；其余逐条 POST /download，
  * 避免 A 站的 Cookie/Authorization 被发往批内其他主机。
  */
 function batchContextKey(item: BatchDownloadItem): string | null {
   if (
     item.audioUrl ||
+    item.nameHints ||
     item.browserSource ||
     item.filename ||
     item.mimeType ||
     item.method ||
     item.body ||
-    (item.fileSize !== undefined && item.fileSize > 0)
+    item.saveDir ||
+    item.routingHints ||
+    (item.fileSize !== undefined && item.fileSize !== 0)
   ) {
     return null;
   }
@@ -320,27 +326,22 @@ async function remoteSendBatchPreservingAudio(
   // 整批只有一个请求时原样返回，保留 remote_auth_failed 等稳定 message 前缀。
   if (results.length === 1) return results[0];
 
-  let succeeded = 0;
-  let unattempted = 0;
-  let deliveryUncertain: true | undefined;
   let incomplete: ApiResponse | undefined;
   let quiet = true;
-  const receipts: CaptureReceipt[] = [];
+  let deliveryUncertain: true | undefined;
+  const receipts = new CaptureReceiptBatch(items.length);
   results.forEach((result, i) => {
     const { indexes } = units[i];
-    succeeded += result.acceptedBatchItems ?? result.captureReceipt?.accepted ?? (result.success ? indexes.length : 0);
-    unattempted += result.skippedBatchItems ?? result.captureReceipt?.unattempted ?? 0;
     deliveryUncertain ||= result.deliveryUncertain;
     quiet &&= hasQuietCaptureReceipt(result.data);
-    if (!result.success && (result.captureReceipt || result.deliveryUncertain)) {
+    receipts.add(result, indexes.length, (index) => indexes[index]);
+    // A failed batch endpoint or structured partial receipt stops subsequent manual chunks.
+    if (!result.success && (result.captureReceipt || (indexes.length > 1 && result.deliveryUncertain))) {
       if (!incomplete || result.deliveryUncertain) incomplete = result;
     }
-    for (const receipt of captureReceiptsOf(result.data)) {
-      const itemIndex = indexes[receipt.itemIndex];
-      if (itemIndex !== undefined) receipts.push({ id: receipt.id, itemIndex });
-    }
   });
-  const data = captureReceiptData(receipts, quiet);
+  const { accepted: succeeded, skipped: unattempted } = receipts;
+  const data = receipts.data(quiet);
   if (incomplete) {
     return {
       ...incomplete,
@@ -357,11 +358,19 @@ async function remoteSendBatchPreservingAudio(
   if (succeeded === 0) {
     const firstFailureMessage =
       results.find((result) => !result.success)?.message ?? "All items failed";
-    return { success: false, message: `Batch failed: ${firstFailureMessage}`, data };
+    return {
+      success: false,
+      message: `Batch failed: ${firstFailureMessage}`,
+      deliveryUncertain,
+      skippedBatchItems: unattempted || undefined,
+      data,
+    };
   }
   return {
     success: true,
     acceptedBatchItems: succeeded,
+    skippedBatchItems: unattempted || undefined,
+    deliveryUncertain,
     data,
     message: failed > 0
       ? `${succeeded}/${total} items sent (${failed} failed)`
@@ -373,7 +382,7 @@ export async function sendBatchDownloadRequest(
   items: BatchDownloadItem[],
   channel?: DispatchTarget,
 ): Promise<ApiResponse> {
-  if (channel === "local") {
+  if (channel === "local" || (channel === undefined && items.some((item) => item.routingHints?.contextUnknown))) {
     return stamp(await localSendBatch(items), "local");
   }
   if (typeof channel === "object") {

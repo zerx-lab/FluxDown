@@ -10,6 +10,7 @@ import { ChevronDown, ChevronRight, FileText, FolderOpen, Plus, Sprout, Triangle
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import { useT } from '../../../i18n'
+import { APPLICATION_ERROR_CODE, INVALID_PARAMS_CODE } from '../../../lib/rpc/protocol/error'
 import { CUSTOM_CATEGORIES_PREF_KEY, LATER_QUEUE_ID, MAIN_QUEUE_ID, METHOD, RpcError, call, rpc, rpcStore, useAgent, useConfigValues, useConnection, useDaemon, useTasksLoading } from '../../../lib/rpc'
 import { LAST_CATEGORY_MODE_PREF, autoFollowDir, categoryModeFromPreference, categoryModePreference, eligibleRoute, matchedCategory, modeDir, pickableCategories, routeBaseDir, routeFollows, routeFromCategories, routeSaveDir } from '../../../lib/categoryRoute'
 import type { CategoryPickMode } from '../../../lib/categoryRoute'
@@ -30,8 +31,8 @@ import type { DraftOptions, ProxyChoice, RenameDraft, ThreadChoice, UrlDraft, Ur
 import {
   activeRename, appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry,
   captureNameSuggestions, captureResolveParams, capturedReferrer, checkDraftPreflight, checksumSpec,
-  customSegments, dispatchInput, downloadFileName, draftPreflight, editUrlDraft, isHttpUrl,
-  isMagnetUrl, manualProxyUrl, parseEntries, parseUrlDraft, preflightFileName, proxyWire, threadChoiceFromSegments,
+  customSegments, dispatchInput, downloadFileName, draftPreflight, editUrlDraft, isHttpUrl, isMagnetUrl,
+  manualProxyUrl, parseEntries, parseUrlDraft, preflightFileName, proxyWire, removeDraftUrls, threadChoiceFromSegments,
 } from './model'
 import { applyHints, emptyHints, emptyTracking, hintsEqual, planFieldFill } from './aria2c'
 import type { FillTracking, RequestHints } from './aria2c'
@@ -54,8 +55,8 @@ import {
   saveDirChoices,
 } from '../../../lib/saveDirHistory'
 import { accountErrorKey } from '../../settings/sections/account/errorText'
-import { buildRemoteTargets, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, LOCAL_TARGET, linkDispatchParams, pathExample, remoteDispatchParams, resolveTargetValue } from './target'
-import type { RemoteTarget } from './target'
+import { buildRemoteTargets, captureAllowsRemote, captureContextUnavailable, captureGroup, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, inferredDestinationStillApplies, isRoutedCapture, LOCAL_TARGET, linkDispatchParams, localCaptureSaveDir, markUnsentCaptures, pathExample, reconcileCaptures, remainingCaptureGroups, remoteDispatchParams, resolveDownloadDestination, routedCaptureParams } from './target'
+import type { CaptureDeliveryEvidence, RemoteTarget } from './target'
 import { queueLabel } from './utils'
 
 /** resolvePreview 探测超时（对齐桌面端 90s）：超时 / 异常 / 空清单 / error 均静默回退直接建任务。 */
@@ -108,13 +109,26 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const cloudConnection = useAgent((snapshot) => snapshot.cloudConnection, undefined)
   const localReady = useConnection().phase === 'ready'
   const cloudReady = cloudPresenceKnown(cloudConnection, localReady)
-  const remoteTargets = useMemo(
-    () => buildRemoteTargets(cloudDevices, linkedDevices, { cloud: cloudReady, local: localReady }),
-    [cloudDevices, linkedDevices, cloudReady, localReady],
-  )
   const [targetValue, setTargetValue] = useState(session.target ?? LOCAL_TARGET)
-  // 目标设备消失（登出 / 解除配对）时回落到本服务器。
-  const target: RemoteTarget | null = resolveTargetValue(targetValue, remoteTargets)
+  const [inferredCapture, setInferredCapture] = useState<string | null>(null)
+  const [ruleConfirmed, setRuleConfirmed] = useState(false)
+  const [targetEdited, setTargetEdited] = useState(false)
+  const [retryTargetPinned, setRetryTargetPinned] = useState(false)
+  const [captures, setCaptures] = useState<PendingCaptureDto[]>([])
+  const [captureDelivery, setCaptureDelivery] = useState<ReadonlyMap<string, CaptureDeliveryEvidence>>(() => new Map())
+  const [retiredUrls, setRetiredUrls] = useState<ReadonlySet<string>>(() => new Set())
+  const routed = captures.some(isRoutedCapture)
+  const exactTarget = targetEdited || retryTargetPinned
+  const inferredTarget = inferredCapture !== null
+  const pinnedTarget = exactTarget || inferredTarget
+  const mergePaired = !routed && !(pinnedTarget && targetValue.startsWith('link:'))
+  const remoteTargets = useMemo(
+    () => buildRemoteTargets(cloudDevices, linkedDevices, { cloud: cloudReady, local: localReady }, mergePaired),
+    [cloudDevices, linkedDevices, cloudReady, localReady, mergePaired],
+  )
+  const { target, unavailable: unavailableTarget } = resolveDownloadDestination(
+    targetValue, remoteTargets, pinnedTarget, routed || session.target !== undefined,
+  )
   const [remoteSaveDir, setRemoteSaveDir] = useState('')
   const historyEnabled = useAgent((snapshot) => snapshot.preferences.values[SAVE_DIR_HISTORY_ENABLED_PREF] !== false, true)
   const historyValue = useAgent((snapshot) => snapshot.preferences.values[SAVE_DIR_HISTORY_PREF], undefined)
@@ -126,8 +140,6 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     text: session.initialUrls.join('\n'),
     literalUrls: new Set(session.initialUrls),
   }))
-  const { text } = urlDraft
-  const [captures, setCaptures] = useState<PendingCaptureDto[]>([])
   const [saveDir, setSaveDir] = useState(context.saveDir)
   const [threads, setThreads] = useState<ThreadChoice>(() => threadChoiceFromSegments(context.segments))
   const [customThreads, setCustomThreads] = useState(context.segments > 0 ? String(context.segments) : '')
@@ -139,7 +151,6 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const [proxyChoice, setProxyChoice] = useState<ProxyChoice>('follow')
   const [customProxy, setCustomProxy] = useState('')
   const [ignoreTls, setIgnoreTls] = useState(false)
-  
   const [userAgent, setUserAgent] = useState('')
   const [cookie, setCookie] = useState('')
   const [referrer, setReferrer] = useState('')
@@ -162,8 +173,10 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const txtInput = useRef<HTMLInputElement>(null)
   const resolveToken = useRef(0)
 
+  const { text } = urlDraft
   const parsed = useMemo(() => parseUrlDraft(urlDraft, captures), [urlDraft, captures])
-  const entries = parsed.entries
+  const entries = useMemo(() => retiredUrls.size === 0 ? parsed.entries :
+    parsed.entries.filter((entry) => !retiredUrls.has(entry.url)), [parsed.entries, retiredUrls])
 
   // aria2c 命令带出的 Cookie / UA / 请求头回填到高级字段（规则同桌面端，见 `aria2c.ts`）：
   // 与上次处理的 hints 相同则不处理；用户编辑过的字段 / 行不再覆盖。
@@ -211,34 +224,61 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const allMagnet = count > 0 && entries.every((entry) => isMagnetUrl(entry.url))
   const busy = phase !== 'idle' || busyFiles
   const remoteDirCheck = target ? checkRemoteSaveDir(remoteSaveDir, target.pathStyle) : 'ok'
-  const canSubmit = !busy && !parsed.rangeLimitExceeded && count > 0 && (target ? remoteDirCheck === 'ok' : saveDir.trim() !== '')
+  const inferredApplies = inferredTarget &&
+    inferredDestinationStillApplies(targetValue, captures, entries, parsed.rangeLimitExceeded)
+  const routingBlocked = inferredTarget && (
+    !target || !inferredApplies ||
+    entries.some((entry) => {
+      const capture = captures.find((item) => item.url === entry.url)
+      return !capture || !captureAllowsRemote(capture, target, remoteTargets)
+    })
+  )
+  const remoteContextBlocked = Boolean(target && captures.some((capture) =>
+    entries.some((entry) => entry.url === capture.url) && !captureAllowsRemote(capture, target, remoteTargets, targetEdited)))
+  const hasRoutedCapture = captures.some((capture) =>
+    isRoutedCapture(capture) && entries.some((entry) => entry.url === capture.url))
+  const routedFormContext = Boolean(target && hasRoutedCapture &&
+    (cookie.trim() || referrer.trim() || userAgent.trim() || httpUser || httpPassword ||
+      saveSiteAuth || ignoreTls || checksum.trim() || proxyChoice !== 'follow' ||
+      headers.some((row) => row.key.trim()) || entries.some((entry) => entry.checksum)))
+  const unavailableCapture = captures.find((capture) =>
+    captureContextUnavailable(capture, pendingCaptures, captureDelivery) &&
+    entries.some((entry) => entry.url === capture.url))
+  const localDestination = !target && !unavailableTarget && !inferredTarget
+  const awaitingRuleConfirmation = inferredTarget && target !== null && !ruleConfirmed
+  const routingError = captures.find((capture) => capture.routingError && entries.some((entry) => entry.url === capture.url))?.routingError
+  const canSubmit = localReady && !unavailableCapture && !unavailableTarget && !awaitingRuleConfirmation &&
+    !routedFormContext && !routingBlocked && !remoteContextBlocked && !busy && !parsed.rangeLimitExceeded &&
+    count > 0 && (target ? remoteDirCheck === 'ok' : saveDir.trim() !== '')
 
   const firstEntry = entries[0]
   const firstCapture = firstEntry ? captures.find((capture) => capture.url === firstEntry.url) : undefined
   const singleCapture = count === 1 ? firstCapture : undefined
+  const captureId = singleCapture?.transactionId
   const captureFileName = firstCapture?.fileName.trim() ?? ''
   const explicitFileName = firstEntry?.fileName.trim() || captureFileName
-  const probeUrl = localReady && !target && count === 1 && !explicitFileName && isHttpUrl(firstEntry.url) ? firstEntry.url : ''
-  const [fileProbe, setFileProbe] = useState<{ url: string; fileName: string } | null>(null)
+  const probeUrl = localReady && localDestination && !unavailableCapture && count === 1 && !explicitFileName && isHttpUrl(firstEntry.url) ? firstEntry.url : ''
+  const probeScope = useMemo(() => ({ url: probeUrl, captureId }), [probeUrl, captureId])
+  const [fileProbe, setFileProbe] = useState<{ scope: typeof probeScope; url: string; fileName: string } | null>(null)
   useEffect(() => {
-    if (!probeUrl) return
+    if (!probeScope.url) return
     let cancelled = false
     const timer = setTimeout(() => {
-      void rpc.daemon.link.probe({ url: probeUrl }).then((probe) => {
-        if (!cancelled) setFileProbe({ url: probeUrl, fileName: probe.verdict === 'resource' ? probe.fileName.trim() : '' })
+      void rpc.daemon.link.probe({ url: probeScope.url }).then((probe) => {
+        if (!cancelled) setFileProbe({ scope: probeScope, url: probeScope.url, fileName: probe.verdict === 'resource' ? probe.fileName.trim() : '' })
       }).catch(() => undefined)
     }, DOWNLOAD_LOOKUP_DEBOUNCE_MS)
     return () => {
       cancelled = true
       clearTimeout(timer)
     }
-  }, [probeUrl])
-  const activeProbe = fileProbe?.url === probeUrl ? fileProbe : null
+  }, [probeScope])
+  const activeProbe = fileProbe?.scope === probeScope ? fileProbe : null
   const { value: fileNameValue, override: rename } = downloadFileName(entries, activeRename(renameDraft, singleCapture), captureFileName, activeProbe)
 
   // Task matches take precedence, using the complete host table rather than the visible download rows.
   const tasksLoading = useTasksLoading()
-  const duplicateUrl = localReady && !target && !tasksLoading ? entries[0]?.url : undefined
+  const duplicateUrl = localReady && localDestination && !tasksLoading ? entries[0]?.url : undefined
   const duplicateTaskName = useDaemon((daemon) => {
     if (duplicateUrl === undefined) return null
     const task = daemon.tasks.find((item) => item.url === duplicateUrl || item.originUrl === duplicateUrl)
@@ -261,7 +301,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const lastWrittenDir = useRef<string | null>(null)
   /** 用户直接编辑/浏览选择后明确优先于自动路由，包括目录恰为默认或分类目录。 */
   const [saveDirManuallyChosen, setSaveDirManuallyChosen] = useState(false)
-  const categoryShown = !target
+  const categoryShown = localDestination
   const predictedUrl = entries[0]?.url ?? ''
   useEffect(() => {
     if (!categoryShown || categoryModeInitialized.current) return
@@ -307,13 +347,12 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   }
 
   const submissionRoute = eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen, saveDir, context.saveDir)
-  const preflightVisible = localReady && !busy && manifest === null && !pickerOpen
+  const preflightVisible = localReady && localDestination && !unavailableCapture && !busy && manifest === null && !pickerOpen
   const preflightUrl = count === 1 ? firstEntry.url : ''
-  const preflightTarget = target?.value ?? LOCAL_TARGET
   const captured = singleCapture !== undefined
   const preflight = useMemo(() => draftPreflight({
     visible: preflightVisible,
-    target: preflightTarget,
+    target: LOCAL_TARGET,
     url: preflightUrl,
     fileName: recognizedFileName,
     nameHint: preflightNameHint,
@@ -321,10 +360,10 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     offeredDir: context.saveDir,
     route: submissionRoute,
     captured,
-  }), [preflightVisible, preflightTarget, preflightUrl, recognizedFileName, preflightNameHint, saveDir, context.saveDir, submissionRoute, captured])
+  }), [preflightVisible, preflightUrl, recognizedFileName, preflightNameHint, saveDir, context.saveDir, submissionRoute, captured])
   const duplicateKnown = duplicateTaskName !== null
-  // A live task appearing and then disappearing must not revive an older answer for the same URL.
-  const scope = useMemo(() => ({ preflight, duplicateKnown }), [preflight, duplicateKnown])
+  // Recheck for a new transaction or after a live task appears or disappears.
+  const scope = useMemo(() => ({ preflight, duplicateKnown, captureId }), [preflight, duplicateKnown, captureId])
   const [preflightReply, setPreflightReply] = useState<{ scope: typeof scope; result: DaemonPreflightCreateResult } | null>(null)
   const preflightResult = preflightReply?.scope === scope ? preflightReply.result : null
   useEffect(() => {
@@ -373,26 +412,61 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       : null
 
   // ── 外部捕获并入表单 ──
+  const groupsRemaining = remainingCaptureGroups(pendingCaptures.filter((capture) => !capturesShown.has(capture.transactionId) &&
+    !captures.some((current) => current.transactionId === capture.transactionId)))
   const capturesRef = useRef<PendingCaptureDto[]>([])
-  capturesRef.current = captures
+  const captureUrlsShown = useRef(new Set<string>())
+  const mounted = useRef(false)
   const injectionsDone = useRef(0)
   const pendingTorrentInjections = useRef<File[][]>([])
   const textRef = useRef(text)
   textRef.current = text
+  const editedInferredText = useRef<string | null>(null)
 
   useEffect(() => {
-    const fresh = pendingCaptures.filter((capture) => !capturesShown.has(capture.transactionId))
+    if (busy || !localReady) return
+    const previous = capturesRef.current
+    const reconciled = reconcileCaptures(previous, pendingCaptures, captureDelivery)
+    const retired = reconciled.retiredUrls
+    if (retired.size > 0) {
+      setRetiredUrls((current) => new Set([...current, ...retired]))
+      setUrlDraft((draft) => removeDraftUrls(draft, retired))
+      setFailures((current) => current.filter((failure) => !retired.has(failure.url)))
+      toast.key('captureRoutingDeliveryUncertain', 'warning')
+    }
+    const emptyDraft = textRef.current.trim() === ''
+    const fresh = captureGroup(
+      pendingCaptures.filter((capture) => !capturesShown.has(capture.transactionId)),
+      // Keep this opening pinned to its group until its own URL lines have been reconciled.
+      previous,
+      emptyDraft,
+      {
+        explicitTarget: exactTarget ? targetValue : session.target,
+        urlsAlreadyShown: captureUrlsShown.current,
+      },
+    )
     if (fresh.length > 0) {
-      for (const capture of fresh) capturesShown.add(capture.transactionId)
-      const current = textRef.current
-      if (current.trim() === '') {
-        const dir = fresh.map((capture) => capture.saveDir.trim()).find((value) => value !== '')
-        if (dir) {
-          // 非默认 / 分类目录的捕获目录是显式选择；不得再被 Auto 路由覆盖。
-          const followsRoute = categoryRoute !== null && routeFollows(categoryRoute, dir, context.saveDir)
-          setSaveDirManuallyChosen(!followsRoute && dir !== context.saveDir)
-          if (followsRoute || dir === context.saveDir) lastWrittenDir.current = dir
-          setSaveDir(dir)
+      for (const capture of fresh) {
+        capturesShown.add(capture.transactionId)
+        captureUrlsShown.current.add(capture.url)
+      }
+      if (emptyDraft) {
+        if (!exactTarget) {
+          const suggested = fresh[0].suggestedTarget
+          setInferredCapture(suggested ? fresh[0].transactionId : null)
+          setRuleConfirmed(false)
+          setTargetValue(suggested ?? session.target ?? LOCAL_TARGET)
+        }
+        const dir = fresh[0].saveDir.trim()
+        if (dir && !saveDirManuallyChosen) {
+          // 捕获方显式指定的目录即使等于自动分类目录也不能被改写。
+          if (fresh[0].saveDirExplicit) {
+            setSaveDirManuallyChosen(true)
+            setSaveDir(dir)
+          } else if (categoryMode.kind === 'auto' && categoryRoute && routeFollows(categoryRoute, dir, context.saveDir)) {
+            lastWrittenDir.current = dir
+            setSaveDir(dir)
+          }
         }
       }
       setUrlDraft((current) => {
@@ -404,24 +478,38 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         }
         return { ...draft, literalUrls }
       })
-      setCaptures((prev) => [...prev, ...fresh])
     }
-    // 只保留 agent 仍在等待确认的捕获（其余已在别处处理 / agent 重启丢失）；对应链接行保留为普通链接。
-    setCaptures((prev) => {
-      const kept = prev.filter((capture) => pendingCaptures.some((pending) => pending.transactionId === capture.transactionId))
-      return kept.length === prev.length ? prev : kept
-    })
-  }, [pendingCaptures, categoryRoute, context.saveDir])
+    const next = fresh.length > 0 ? [...reconciled.captures, ...fresh] : reconciled.captures
+    if (next !== previous) {
+      capturesRef.current = next
+      setCaptures(next)
+    }
+  }, [busy, localReady, pendingCaptures, categoryMode.kind, categoryRoute, context.saveDir, saveDirManuallyChosen, session.target, exactTarget, targetValue, captureDelivery])
 
-  // 关闭 / 取消时，仍未确认的捕获一并忽略（agent 不留悬挂事务）。
-  useEffect(
-    () => () => {
-      for (const capture of capturesRef.current) {
-        void rpc.agent.capture.resolve({ transactionId: capture.transactionId, accepted: false }).catch(() => undefined)
-      }
-    },
-    [],
-  )
+  useEffect(() => {
+    if (editedInferredText.current !== text) return
+    editedInferredText.current = null
+    // Removing the bound links is an edit to the routing intent. Losing a device
+    // or retiring a transaction after a receipt is not.
+    if (!busy && inferredTarget && !inferredApplies && !retryTargetPinned) {
+      setInferredCapture(null)
+      setTargetValue(session.target ?? LOCAL_TARGET)
+    }
+  }, [busy, inferredTarget, inferredApplies, retryTargetPinned, session.target, text])
+
+  // Ignore only captures still owned on actual close, not during StrictMode's effect replay.
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      queueMicrotask(() => {
+        if (mounted.current) return
+        for (const capture of capturesRef.current) {
+          void rpc.agent.capture.resolve({ transactionId: capture.transactionId, accepted: false }).catch(() => undefined)
+        }
+      })
+    }
+  }, [])
 
   useEffect(() => () => {
     const active = remoteAbort.current
@@ -435,20 +523,22 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       if (injection.id <= injectionsDone.current) continue
       injectionsDone.current = injection.id
       if (injection.urls.length > 0) {
-        setUrlDraft((current) => appendLiteralEntries(current, injection.urls.map((url) => ({ url, fileName: '', checksum: '' }))))
+        setUrlDraft((current) => appendLiteralEntries(current, injection.urls
+          .filter((url) => !retiredUrls.has(url))
+          .map((url) => ({ url, fileName: '', checksum: '' }))))
       }
       if (injection.torrentFiles.length > 0) {
         if (parsed.rangeLimitExceeded) toast.key('urlRangeLimit', 'error')
         pendingTorrentInjections.current.push(injection.torrentFiles)
       }
     }
-    if (parsed.rangeLimitExceeded || target !== null || busy) return
+    if (parsed.rangeLimitExceeded || !localDestination || !localReady || busy) return
     const pending = pendingTorrentInjections.current
     pendingTorrentInjections.current = []
     for (const files of pending) {
       void submitTorrentFiles(files, { saveDir: saveDir.trim(), queueId: context.queueId })
     }
-  }, [session.injections, saveDir, context.queueId, parsed.rangeLimitExceeded, target, busy])
+  }, [session.injections, saveDir, context.queueId, parsed.rangeLimitExceeded, localDestination, localReady, busy, retiredUrls])
 
   // ── 站点凭据自动回填 ──
   const [anonymousSite, setAnonymousSite] = useState<string | null>(null)
@@ -456,7 +546,8 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const authFilled = useRef(false)
   const usesBrowserAuth =
     count === 1 && captures.some((capture) => capture.url === entries[0].url && capture.headerNames.some((name) => name.toLowerCase() === 'authorization'))
-  const siteTarget = count === 1 && isHttpUrl(entries[0].url) && !usesBrowserAuth ? entries[0].url : null
+  const siteTarget = count === 1 && isHttpUrl(entries[0].url) && !usesBrowserAuth &&
+    !inferredCapture && !(target && hasRoutedCapture) ? entries[0].url : null
 
   useEffect(() => {
     setAnonymousSite(null)
@@ -494,7 +585,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     }
   }, [siteTarget])
 
-  const allowAnonymousName = singleCapture?.plainGet && localReady && !target && !ignoreTls &&
+  const allowAnonymousName = singleCapture?.plainGet && localReady && localDestination && !unavailableCapture && !ignoreTls &&
     anonymousSite === singleCapture.url && proxyChoice === 'follow' && !httpUser.trim() &&
     !cookie.trim() && !userAgent.trim() && !referrer.trim() && headers.every((row) => !row.key.trim()) &&
     queues.every((queue) => !queue.defaultUserAgent || queue.defaultUserAgent === config.global_user_agent)
@@ -584,6 +675,23 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setUrlDraft(appendLiteralEntries({ text: '', literalUrls: new Set() }, retained))
   }
 
+  const recordCaptureDelivery = (id: string, evidence?: CaptureDeliveryEvidence) => {
+    setCaptureDelivery((current) => {
+      const previous = current.get(id)
+      if (previous === evidence || (previous === 'receiptLost' && evidence === 'notSent')) return current
+      const next = new Map(current)
+      if (evidence) next.set(id, evidence)
+      else next.delete(id)
+      return next
+    })
+  }
+
+  const forgetCapture = (id: string) => {
+    recordCaptureDelivery(id)
+    capturesRef.current = capturesRef.current.filter((capture) => capture.transactionId !== id)
+    setCaptures(capturesRef.current)
+  }
+
   /** Keep only proven refusals and unsent entries available to retry. */
   const submitRemote = async (remote: RemoteTarget) => {
     setNotice(null)
@@ -597,38 +705,90 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setProgress({ total: entries.length, done: 0, failed: 0, retry: null })
     const summary = await dispatchSequentially(entries, async (entry) => {
       const input = dispatchInput(entry, rename)
-      if (route.via === 'cloud') {
-        const reply = await rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
-        return reply?.task?.id
+      const capture = capturesRef.current.find((item) => item.url === entry.url)
+      if (capture && captureContextUnavailable(capture, rpcStore.peek().snapshot?.pendingCaptures ?? EMPTY_CAPTURES, captureDelivery)) {
+        throw new RpcError({ code: INVALID_PARAMS_CODE, message: 'The original browser request is no longer available' })
       }
-      const reply = await rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir))
-      return reply?.taskId
+      if (capture && !captureAllowsRemote(capture, remote, remoteTargets, targetEdited)) {
+        throw new RpcError({ code: INVALID_PARAMS_CODE, message: 'The capture requires local confirmation' })
+      }
+      if (capture && isRoutedCapture(capture)) {
+        try {
+          const receipt = await rpc.agent.capture.resolve(
+            routedCaptureParams(capture, input, remoteSaveDir, remote.value),
+          )
+          forgetCapture(capture.transactionId)
+          return receipt && typeof receipt === 'object' && 'accepted' in receipt &&
+            receipt.accepted === true && receipt.deliveryStatus === undefined
+            ? true
+            : undefined
+        } catch (error) {
+          if (error instanceof RpcError && error.requestDelivery) {
+            if (error.requestDelivery === 'receiptLost') recordCaptureDelivery(capture.transactionId, 'receiptLost')
+            throw error
+          }
+          const { connection, snapshot } = rpcStore.peek()
+          if (connection.phase === 'ready' && snapshot &&
+            !snapshot.pendingCaptures.some((item) => item.transactionId === capture.transactionId)) {
+            forgetCapture(capture.transactionId)
+            return undefined
+          }
+          // capture.resolve validates the form independently of the downstream dispatch.
+          if (error instanceof RpcError && error.code === APPLICATION_ERROR_CODE &&
+            error.data?.code === 'invalidArgument' && error.reason === undefined) {
+            throw new RpcError({ code: INVALID_PARAMS_CODE, message: error.message })
+          }
+          throw error
+        }
+      }
+      if (inferredCapture && !capture) {
+        throw new RpcError({ code: INVALID_PARAMS_CODE, message: 'Choose a target for the added links' })
+      }
+      try {
+        const taskId = route.via === 'cloud'
+          ? (await rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir)))?.task?.id
+          : (await rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir)))?.taskId
+        if (capture) recordCaptureDelivery(capture.transactionId)
+        return taskId
+      } catch (error) {
+        if (capture && error instanceof RpcError && error.requestDelivery === 'receiptLost') {
+          recordCaptureDelivery(capture.transactionId, 'receiptLost')
+        }
+        throw error
+      }
     }, controller.signal, (done, failed) => {
       if (remoteAbort.current === controller) setProgress({ total: entries.length, done, failed, retry: null })
     })
     if (remoteAbort.current !== controller) return
     remoteAbort.current = null
     setProgress(null)
-    if (summary.uncertain > 0) {
+    if (summary.uncertain.length > 0) {
+      const urls = summary.uncertain.map((entry) => entry.url)
+      for (const url of urls) captureUrlsShown.current.add(url)
+      setRetiredUrls((current) => new Set([...current, ...urls]))
       toast.key('dispatchDeliveryUncertain', 'warning')
-      if (!summary.failed.length && !summary.unsent.length) {
-        closeNewDownload()
-        return
-      }
     }
     if (summary.unsent.length > 0) {
-      setNotice(t('importCancelled', { added: summary.ok.toLocaleString(), total: entries.length.toLocaleString() }))
+      const owned = capturesRef.current
+      setCaptureDelivery((current) => markUnsentCaptures(owned, summary.unsent, current))
+      setNotice(summary.disconnected
+        ? t('localServiceDisconnected')
+        : t('importCancelled', { added: summary.ok.toLocaleString(), total: entries.length.toLocaleString() }))
     }
     if (summary.failed.length === 0 && summary.unsent.length === 0) {
-      if (route.via === 'link') toast.key('linkDispatchedToDevice', 'success', { device: remote.name })
-      else toast.key(remote.online === false ? 'downloadToDispatchedOffline' : 'downloadToDispatched', 'success', { count: summary.ok, device: remote.name })
+      if (summary.uncertain.length === 0) {
+        if (route.via === 'link') toast.key('linkDispatchedToDevice', 'success', { device: remote.name })
+        else toast.key(remote.online === false ? 'downloadToDispatchedOffline' : 'downloadToDispatched', 'success', { count: summary.ok, device: remote.name })
+      }
       closeNewDownload()
       return
     }
     const failed = summary.failed.map(({ item, reason }) => ({ entry: item, key: accountErrorKey(reason) }))
-    if (summary.uncertain === 0 && summary.unsent.length === 0 && summary.ok > 0) {
+    if (summary.uncertain.length === 0 && summary.unsent.length === 0 && summary.ok > 0 && failed.length > 0) {
       toast.key('downloadToPartial', 'warning', { ok: summary.ok, failed: failed.length, device: remote.name })
     }
+    setTargetValue(remote.value)
+    setRetryTargetPinned(true)
     retryEntries([...failed.map((item) => item.entry), ...summary.unsent])
     setFailures(failed.slice(0, MAX_FAILURE_ROWS).map((item) => ({ url: item.entry.url, message: t(item.key) })))
     setFailureOverflow(Math.max(0, failed.length - MAX_FAILURE_ROWS))
@@ -637,6 +797,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
 
   const submit = async (later: boolean, queueOverride?: string) => {
     if (!canSubmit) return
+    if (inferredCapture && !target) return
     if (target) {
       await submitRemote(target)
       return
@@ -695,10 +856,10 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     }
 
     setPhase('submitting')
-    rememberSaveDir(options.saveDir)
     // 保留在文本框里的条目（失败 / 未提交）及其错误；外部捕获逐条确认，其余走分块 createMany。
     const retained: { index: number; error: unknown }[] = []
     const consumed = new Set<string>()
+    let localDeliveryUncertain = false
     const plain: number[] = []
     for (const [index, request] of requests.entries()) {
       const capture = captures.find((item) => item.url === request.url)
@@ -706,12 +867,18 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         plain.push(index)
         continue
       }
+      request.saveDir = localCaptureSaveDir(capture, request.saveDir ?? '', submissionRoute !== null)
       try {
-        await rpc.agent.capture.resolve(captureResolveParams(
+        const receipt = await rpc.agent.capture.resolve(captureResolveParams(
           capture.transactionId, entries[index], request, rename, submissionRoute === null,
         ))
+        recordCaptureDelivery(capture.transactionId)
         consumed.add(capture.transactionId)
+        if ('deliveryStatus' in receipt && receipt.deliveryStatus === 'uncertain') localDeliveryUncertain = true
       } catch (error) {
+        if (error instanceof RpcError && error.requestDelivery) {
+          recordCaptureDelivery(capture.transactionId, error.requestDelivery)
+        }
         retained.push({ index, error })
       }
     }
@@ -720,6 +887,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       setCaptures(capturesRef.current)
     }
 
+    // Do not make the first row's category prefill the remembered fallback while captures are still routing.
+    rememberSaveDir(options.saveDir)
+    if (localDeliveryUncertain) toast.key('captureRoutingDeliveryUncertain', 'warning')
     let noticeText: string | null = null
     let cancelled = false
     if (plain.length > 0) {
@@ -790,7 +960,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const pickTorrents = async (event: ChangeEvent<HTMLInputElement>) => {
     const files = [...(event.target.files ?? [])].filter(isTorrentFile)
     event.target.value = ''
-    if (files.length === 0 || parsed.rangeLimitExceeded) return
+    if (files.length === 0 || parsed.rangeLimitExceeded || !localDestination || !localReady) return
     setBusyFiles(true)
     try {
       const created = await submitTorrentFiles(files, { saveDir: saveDir.trim(), queueId: context.queueId })
@@ -891,7 +1061,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               toast.key('torrentDropBusy', 'warning')
               return
             }
-            if (target !== null) {
+            if (!localDestination) {
               toast.key('downloadToTorrentLocalOnly', 'warning')
               return
             }
@@ -947,12 +1117,12 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               <Button variant="outline" className="mobile:hidden" disabled={phase === 'submitting'} onClick={closeNewDownload}>
                 {t('cancel')}
               </Button>
-              {target ? (
+              {!localDestination ? (
                 <Button variant="primary" disabled={!canSubmit} loading={phase === 'submitting'} onClick={() => void submit(false)}>
                   {startLabel}
                 </Button>
               ) : null}
-              {target ? null : <SplitButton
+              {!localDestination ? null : <SplitButton
                 label={t('downloadLater')}
                 tooltip={laterQueue ? t('laterIntoQueueTooltip', { name: queueLabel(t, laterQueue) }) : undefined}
                 disabled={!canSubmit}
@@ -961,7 +1131,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                 menuLabel={t('downloadLater')}
                 onClick={() => void submit(true)}
               />}
-              {target ? null : <SplitButton
+              {!localDestination ? null : <SplitButton
                 variant="primary"
                 label={startLabel}
                 tooltip={startQueue ? t('startIntoQueueTooltip', { name: queueLabel(t, startQueue) }) : undefined}
@@ -977,6 +1147,18 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         }
       >
         <Form onSubmit={() => void submit(false)} className="pb-2">
+          {groupsRemaining > 0 ? <p role="status" className="text-sm text-muted-foreground">{t('captureRoutingGroupsRemaining', { count: groupsRemaining })}</p> : null}
+          {unavailableCapture ? <p role="status" className="break-all text-sm text-amber-600">{t('captureRoutingOriginalContextLost', { url: unavailableCapture.url })}</p> : null}
+          {unavailableTarget || routingBlocked || remoteContextBlocked || routedFormContext || routingError ? (
+            <p role="status" className="text-sm text-amber-600">
+              {t(remoteContextBlocked || routedFormContext ? 'captureRoutingContextRequired' :
+                unavailableTarget ? 'captureRoutingTargetUnavailable' :
+                  routingBlocked ? 'captureRoutingMixedDraft' :
+                  routingError === 'captureRoutingContextRequired' ? 'captureRoutingContextRequired' :
+                    routingError === 'captureRoutingDispatchFailed' ? 'captureRoutingDispatchFailed' :
+                      'captureRoutingTargetUnavailable')}
+            </p>
+          ) : null}
           {/* 链接 */}
           <div className="flex w-full flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
@@ -1001,11 +1183,12 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               }}
               onChange={(event) => {
                 const { value, selectionStart } = event.currentTarget
+                if (inferredTarget) editedInferredText.current = value
                 const inserted = (event.nativeEvent as InputEvent).data
                 setUrlDraft((current) => editUrlDraft(current, value, selectionStart, inserted))
               }}
               onKeyDown={(event) => {
-                if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+                if (event.key === 'Enter' && !event.nativeEvent.isComposing && (event.metaKey || event.ctrlKey)) {
                   event.preventDefault()
                   void submit(false)
                 }
@@ -1041,13 +1224,13 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
             ))}
             {failureOverflow > 0 ? <FieldHint>… +{failureOverflow.toLocaleString()}</FieldHint> : null}
             <div className="flex flex-wrap gap-2">
-              <Button variant="ghost" icon={FolderOpen} disabled={busy || parsed.rangeLimitExceeded || target !== null} onClick={() => torrentInput.current?.click()}>
+              <Button variant="ghost" icon={FolderOpen} disabled={busy || parsed.rangeLimitExceeded || !localDestination} onClick={() => torrentInput.current?.click()}>
                 {t('openTorrentFile')}
               </Button>
               <Button
                 variant="ghost"
                 icon={Sprout}
-                disabled={busy || target !== null}
+                disabled={busy || !localDestination}
                 onClick={() => {
                   closeNewDownload()
                   openSeedLocal()
@@ -1064,7 +1247,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
           </div>
 
           {/* 下载到：本服务器 / 云账号其他设备 / 已配对设备 */}
-          {remoteTargets.length > 0 ? (
+          {remoteTargets.length > 0 || unavailableTarget ? (
             <FormField
               label={t('downloadTo')}
               htmlFor="new-download-target"
@@ -1074,8 +1257,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
             >
               <Select
                 id="new-download-target"
-                value={target ? target.value : LOCAL_TARGET}
+                value={target ? target.value : unavailableTarget ? targetValue : LOCAL_TARGET}
                 options={[
+                  ...(unavailableTarget ? [{ value: targetValue, label: t('captureRoutingDeviceUnavailable'), disabled: true }] : []),
                   { value: LOCAL_TARGET, label: t('webDownloadToServer') },
                   ...remoteTargets.map((item) => ({
                     value: item.value,
@@ -1083,8 +1267,24 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                   })),
                 ]}
                 aria-label={t('downloadTo')}
-                onValueChange={setTargetValue}
+                disabled={busy}
+                onValueChange={(value) => {
+                  setTargetEdited(true)
+                  setRetryTargetPinned(false)
+                  setInferredCapture(null)
+                  setTargetValue(value)
+                }}
               />
+              {inferredCapture && target ? (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <span className="rounded bg-muted px-2 py-1 text-xs">{t('captureRoutingByRule')}</span>
+                  {awaitingRuleConfirmation ? (
+                    <Button type="button" variant="outline" disabled={busy} onClick={() => setRuleConfirmed(true)}>
+                      {t('captureRoutingConfirmDestination')}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
             </FormField>
           ) : null}
 
@@ -1114,7 +1314,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                 }
               />
             </FormField>
-          ) : (
+          ) : localDestination ? (
             <FormField label={t('saveDir')} htmlFor="new-download-save-dir">
               <InputWithAction
                 input={
@@ -1142,7 +1342,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                 <FieldHint className="text-warning"><span role="status">{t('downloadPreflightFileExists')}</span></FieldHint>
               ) : null}
             </FormField>
-          )}
+          ) : null}
 
           {/* 文件名：独占一行（与保存目录同宽），批量隐藏 */}
           {!batch ? (

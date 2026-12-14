@@ -1255,6 +1255,7 @@ impl LinkManager {
                 LINK_UNPAIR_PATH,
                 br#"{"v":2}"#,
                 UNPAIR_NOTIFY_TIMEOUT,
+                None,
             )
             .await
             .map(|_| ())
@@ -1415,6 +1416,21 @@ impl LinkManager {
         file_name: Option<&str>,
         name_is_hint: bool,
     ) -> LinkResult<String> {
+        self.dispatch_with_delivery(fingerprint, url, save_dir, file_name, name_is_hint, None)
+            .await
+    }
+
+    /// Track whether the task POST may have been written, including when the caller
+    /// cancels the future. The preceding peer lookup and probes do not send the task.
+    pub async fn dispatch_with_delivery(
+        &self,
+        fingerprint: &str,
+        url: &str,
+        save_dir: Option<&str>,
+        file_name: Option<&str>,
+        name_is_hint: bool,
+        mut may_have_sent: Option<&mut bool>,
+    ) -> LinkResult<String> {
         let record = self.active_record(fingerprint).await?;
         let conn = self.transport.connect(&record).await?;
         // MAC 与发送共用同一份序列化后的密文；旧版接收端仍按空串处理未指定的名字和目录。
@@ -1446,6 +1462,7 @@ impl LinkManager {
                 LINK_TASKS_PATH,
                 &plaintext,
                 Duration::from_secs(15),
+                may_have_sent.as_deref_mut(),
             )
             .await?;
         let json: serde_json::Value = serde_json::from_slice(&reply).map_err(|_| {
@@ -1455,6 +1472,9 @@ impl LinkManager {
             if json.get("taskId").is_none()
                 && let Ok(refusal) = LinkTaskRefusal::deserialize(refusal)
             {
+                if let Some(sent) = may_have_sent {
+                    *sent = false;
+                }
                 return Err(refusal.into_error());
             }
             return Err(dispatch_delivery_uncertain(LinkError::Io(
@@ -1490,6 +1510,7 @@ impl LinkManager {
         path: &str,
         plaintext: &[u8],
         timeout: Duration,
+        mut may_have_sent: Option<&mut bool>,
     ) -> LinkResult<Vec<u8>> {
         if conn.link_protocol < LINK_PROTOCOL_VERSION {
             return Err(LinkError::PeerOutdated);
@@ -1514,7 +1535,7 @@ impl LinkManager {
         let aead_key = derive_link_aead_key(&record.link_secret);
         let sealed = seal_link_body(&aead_key, &request_aad(&exchange), plaintext);
         let tag = link_auth_tag(&record.link_secret, &exchange, ts, &sealed);
-        let resp = self
+        let request = self
             .client
             .post(format!("{}{path}", conn.base_url))
             .header(HEADER_DEVICE, me)
@@ -1525,16 +1546,22 @@ impl LinkManager {
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .body(sealed)
             .timeout(timeout)
-            .send()
-            .await
-            .map_err(|error| {
-                let failure = send_failure(&error);
-                if error.is_connect() || error.is_builder() {
-                    failure
-                } else {
-                    uncertain(failure)
+            .build()
+            .map_err(|e| send_failure(&e))?;
+        if let Some(sent) = may_have_sent.as_deref_mut() {
+            *sent = true;
+        }
+        let resp = self.client.execute(request).await.map_err(|error| {
+            let failure = send_failure(&error);
+            if error.is_connect() || error.is_builder() {
+                if let Some(sent) = may_have_sent {
+                    *sent = false;
                 }
-            })?;
+                failure
+            } else {
+                uncertain(failure)
+            }
+        })?;
         if !resp.status().is_success() {
             // An intermediary can generate an unsealed HTTP error even after the POST
             // reached its destination. Use it for diagnosis, not proof of non-delivery.
@@ -1610,6 +1637,7 @@ impl LinkManager {
                 LINK_INFO_PATH,
                 &encode_peer_info(&mine),
                 Duration::from_secs(8),
+                None,
             )
             .await?;
         let info = decode_peer_info(&reply)

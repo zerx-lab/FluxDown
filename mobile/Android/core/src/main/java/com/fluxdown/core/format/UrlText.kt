@@ -50,7 +50,7 @@ internal object UrlText {
      * 查询串 → 参数（键值均按查询串语义解码，同名取首个，同 `Uri.getQueryParameter`）。
      * [query] 不含前导 `?` 与片段。
      */
-    fun queryParameters(query: String): Map<String, String> {
+    fun queryParameters(query: String, onDuplicateKey: (() -> Unit)? = null): Map<String, String> {
         val out = LinkedHashMap<String, String>()
         if (query.isEmpty()) return out
         for (part in query.split('&')) {
@@ -58,7 +58,7 @@ internal object UrlText {
             val eq = part.indexOf('=')
             val key = percentDecode(if (eq < 0) part else part.substring(0, eq), plusAsSpace = true)
             val value = if (eq < 0) "" else percentDecode(part.substring(eq + 1), plusAsSpace = true)
-            out.putIfAbsent(key, value)
+            if (out.putIfAbsent(key, value) != null) onDuplicateKey?.invoke()
         }
         return out
     }
