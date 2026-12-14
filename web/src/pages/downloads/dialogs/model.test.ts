@@ -91,7 +91,7 @@ describe('capturedReferrer', () => {
   })
 })
 
-describe('buildRequests referrer', () => {
+describe('buildRequests', () => {
   const options: DraftOptions = {
     saveDir: '/dl',
     segments: 0,
@@ -109,6 +109,52 @@ describe('buildRequests referrer', () => {
     httpPassword: '',
     saveSiteAuth: false,
   }
+
+  const url = 'https://example.test/content'
+  const fileName = 'suggestion.zip'
+  const capture = { transactionId: 'original', url, fileName }
+  const original = appendLiteralEntries({ text: '', literalUrls: new Set() }, [captureEntry(url, fileName, capture.transactionId)])
+
+  test('capture.resolve uses the current transaction unless the user explicitly chose a name', () => {
+    const replacement = { ...capture, transactionId: 'replacement', fileName: 'new.pdf' }
+    const explicitOut = editUrlDraft(original, original.text, original.text.length, fileName)
+    const typedFirst = appendLiteralEntries({ text: original.text, literalUrls: new Set() }, [captureEntry(url, fileName, 'original')])
+    const command = `aria2c -o ${fileName} ${url}`
+    const explicitCommand = editUrlDraft(original, command, command.length, command)
+    for (const [draft, pending, rename, explicit] of [
+      [original, capture, '', false],
+      [original, replacement, '', false],
+      [explicitOut, capture, '', true],
+      [typedFirst, capture, '', true],
+      [original, capture, fileName, true],
+      [explicitOut, replacement, '', true],
+      [explicitCommand, capture, '', true],
+      [explicitCommand, replacement, '', true],
+    ] as const) {
+      const { entries } = parseUrlDraft(draft, [pending])
+      const [request] = buildRequests(entries, { ...options, rename })
+      const params = captureResolveParams(pending.transactionId, entries[0], request, rename, true)
+      expect(params).toMatchObject({
+        transactionId: pending.transactionId, accepted: true, disableCategoryRoute: true,
+        fileNameExplicit: explicit, request: { url, fileName: explicit ? fileName : '' },
+      })
+    }
+  })
+
+  test('unrelated edits, command continuations and retries preserve only untouched browser hints', () => {
+    const prefix = 'aria2c -x 2 \\\n  https://example.test/other\n'
+    const withCommand = editUrlDraft(original, prefix + original.text, prefix.length, prefix)
+    const suffix = '\nhttps://example.test/second\n  out=suggestion.zip'
+    const text = withCommand.text + suffix
+    const edited = editUrlDraft(withCommand, text, text.length, suffix)
+    const retained = parseUrlDraft(edited, [capture]).entries.slice(1)
+    const retry = appendLiteralEntries({ text: '', literalUrls: new Set() }, retained)
+    const { items } = buildBatch(parseUrlDraft(retry, []).entries, options)
+    expect(items).toEqual([
+      { url, fileName, checksum: '', nameIsHint: true },
+      { url: 'https://example.test/second', fileName, checksum: '' },
+    ])
+  })
 
   test('来源页进入每条请求，留空保持空串', () => {
     const entries = [
@@ -273,7 +319,7 @@ describe('manual HTTP filename ranges', () => {
     const command = parseManualInput(`aria2c -o retry.zip '${url}'`)
     expect(command.entries).toEqual([{ url, fileName: 'retry.zip', checksum: '' }])
     expect(command.rangeLimitExceeded).toBe(false)
-    const retry = parseManualInput(command.entries.map(entryToText).join('\n'), new Set([url]))
+    const retry = parseUrlDraft(appendLiteralEntries({ text: '', literalUrls: new Set() }, command.entries), [])
     expect(retry.entries).toEqual(command.entries)
     expect(retry.rangeLimitExceeded).toBe(false)
   })

@@ -117,15 +117,16 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const categoryHistoryValue = useAgent((snapshot) => snapshot.preferences.values[CATEGORY_SAVE_DIR_HISTORY_PREF], undefined)
   const categoryHistory = useMemo(() => readCategorySaveDirHistory(categoryHistoryValue), [categoryHistoryValue])
 
-  const [{ text, literalUrls }, setUrlDraft] = useState<UrlDraft>(() => ({
+  const [urlDraft, setUrlDraft] = useState<UrlDraft>(() => ({
     text: session.initialUrls.join('\n'),
     literalUrls: new Set(session.initialUrls),
   }))
+  const { text } = urlDraft
   const [captures, setCaptures] = useState<PendingCaptureDto[]>([])
   const [saveDir, setSaveDir] = useState(context.saveDir)
   const [threads, setThreads] = useState<ThreadChoice>(() => threadChoiceFromSegments(context.segments))
   const [customThreads, setCustomThreads] = useState(context.segments > 0 ? String(context.segments) : '')
-  const [renameDraft, setRenameDraft] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState<RenameDraft>(null)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [httpUser, setHttpUser] = useState('')
   const [httpPassword, setHttpPassword] = useState('')
@@ -156,7 +157,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const txtInput = useRef<HTMLInputElement>(null)
   const resolveToken = useRef(0)
 
-  const parsed = useMemo(() => parseManualInput(text, literalUrls), [text, literalUrls])
+  const parsed = useMemo(() => parseUrlDraft(urlDraft, captures), [urlDraft, captures])
   const entries = parsed.entries
 
   // aria2c 命令带出的 Cookie / UA / 请求头回填到高级字段（规则同桌面端，见 `aria2c.ts`）：
@@ -208,7 +209,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const canSubmit = !busy && !parsed.rangeLimitExceeded && count > 0 && (target ? remoteDirCheck === 'ok' : saveDir.trim() !== '')
 
   const firstEntry = entries[0]
-  const captureFileName = firstEntry ? captures.find((capture) => capture.url === firstEntry.url)?.fileName.trim() ?? '' : ''
+  const firstCapture = firstEntry ? captures.find((capture) => capture.url === firstEntry.url) : undefined
+  const singleCapture = count === 1 ? firstCapture : undefined
+  const captureFileName = firstCapture?.fileName.trim() ?? ''
   const explicitFileName = firstEntry?.fileName.trim() || captureFileName
   const probeUrl = localReady && !target && count === 1 && !explicitFileName && isHttpUrl(firstEntry.url) ? firstEntry.url : ''
   const [fileProbe, setFileProbe] = useState<{ url: string; fileName: string } | null>(null)
@@ -226,7 +229,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     }
   }, [probeUrl])
   const activeProbe = fileProbe?.url === probeUrl ? fileProbe : null
-  const { value: fileNameValue, override: rename } = downloadFileName(entries, renameDraft, captureFileName, activeProbe)
+  const { value: fileNameValue, override: rename } = downloadFileName(entries, activeRename(renameDraft, singleCapture), captureFileName, activeProbe)
 
   // Task matches take precedence, using the complete host table rather than the visible download rows.
   const tasksLoading = useTasksLoading()
@@ -388,7 +391,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         }
       }
       setUrlDraft((current) => {
-        const draft = appendLiteralEntries(current, fresh.map((capture) => captureEntry(capture.url, capture.fileName)))
+        const draft = appendLiteralEntries(current, fresh.map((capture) => captureEntry(capture.url, capture.fileName, capture.transactionId)))
         // An existing URL line can also be used to confirm this newly arrived capture.
         const literalUrls = new Set(draft.literalUrls)
         for (const capture of fresh) {
@@ -443,6 +446,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   }, [session.injections, saveDir, context.queueId, parsed.rangeLimitExceeded, target, busy])
 
   // ── 站点凭据自动回填 ──
+  const [anonymousSite, setAnonymousSite] = useState<string | null>(null)
   const authDirty = useRef(false)
   const authFilled = useRef(false)
   const usesBrowserAuth =
@@ -450,6 +454,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const siteTarget = count === 1 && isHttpUrl(entries[0].url) && !usesBrowserAuth ? entries[0].url : null
 
   useEffect(() => {
+    setAnonymousSite(null)
     if (authDirty.current) return
     if (siteTarget === null) {
       if (authFilled.current) {
@@ -465,6 +470,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         .match({ url: siteTarget })
         .then((credential) => {
           if (cancelled || authDirty.current) return
+          if (!credential) setAnonymousSite(siteTarget)
           if (credential) {
             setHttpUser(credential.user)
             setHttpPassword(credential.pass)
@@ -482,6 +488,13 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       clearTimeout(timer)
     }
   }, [siteTarget])
+
+  const allowAnonymousName = singleCapture?.plainGet && localReady && !target && !ignoreTls &&
+    anonymousSite === singleCapture.url && proxyChoice === 'follow' && !httpUser.trim() &&
+    !cookie.trim() && !userAgent.trim() && !referrer.trim() && headers.every((row) => !row.key.trim()) &&
+    queues.every((queue) => !queue.defaultUserAgent || queue.defaultUserAgent === config.global_user_agent)
+  const anonymousName = allowAnonymousName ? activeProbe?.fileName ?? '' : undefined
+  const nameSuggestions = useMemo(() => captureNameSuggestions(singleCapture, anonymousName), [singleCapture, anonymousName])
 
   // ── 表单动作 ──
   const changeThreads = (next: ThreadChoice) => {
@@ -563,10 +576,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       setRenameDraft(null)
       setChecksum('')
     }
-    setUrlDraft({
-      text: retained.map(entryToText).join('\n'),
-      literalUrls: new Set(retained.map((entry) => entry.url)),
-    })
+    setUrlDraft(appendLiteralEntries({ text: '', literalUrls: new Set() }, retained))
   }
 
   /** Keep only proven refusals and unsent entries available to retry. */
@@ -581,7 +591,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setCancelling(false)
     setProgress({ total: entries.length, done: 0, failed: 0, retry: null })
     const summary = await dispatchSequentially(entries, async (entry) => {
-      const input = { url: entry.url, fileName: rename || entry.fileName }
+      const input = dispatchInput(entry, rename)
       if (route.via === 'cloud') {
         const reply = await rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
         return reply?.task?.id
@@ -981,13 +991,18 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               spellCheck={false}
               autoFocus
               placeholder={t('newDownloadUrlPlaceholder')}
+              onInput={(event) => {
+                // React skips onChange when a selection is replaced with identical text.
+                if (event.currentTarget.value === text && urlDraft.prefills?.size) {
+                  const caret = event.currentTarget.selectionStart
+                  const inserted = (event.nativeEvent as InputEvent).data
+                  setUrlDraft((current) => editUrlDraft(current, text, caret, inserted))
+                }
+              }}
               onChange={(event) => {
-                const value = event.target.value
-                setUrlDraft((current) => {
-                  if (current.literalUrls.size === 0) return { ...current, text: value }
-                  const present = new Set(parseEntries(value, false).map((item) => item.url))
-                  return { text: value, literalUrls: new Set([...current.literalUrls].filter((url) => present.has(url))) }
-                })
+                const { value, selectionStart } = event.currentTarget
+                const inserted = (event.nativeEvent as InputEvent).data
+                setUrlDraft((current) => editUrlDraft(current, value, selectionStart, inserted))
               }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
@@ -1142,6 +1157,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                 autoCorrect="off"
                 autoCapitalize="none"
                 spellCheck={false}
+                onInput={(event) => {
+                  if (event.currentTarget.value === fileNameValue) setRenameDraft(fileNameValue)
+                }}
                 onChange={(event) => setRenameDraft(event.target.value)}
                 onBlur={(event) => {
                   // Keep the field blank while the user replaces its contents.

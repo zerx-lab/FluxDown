@@ -692,11 +692,20 @@ export interface CategoryRuleDto {
 
 // ── 外部捕获 ──
 
+/** 网页显示文本；只有用户选中后才作为文件名。 */
+export interface CaptureNameHints {
+  pageTitle?: string;
+  linkText?: string;
+}
+
 /** 等待官方 UI 确认的外部捕获（不含 cookie/header 原文，仅摘要）。 */
 export interface PendingCaptureDto {
   transactionId: string;
   url: string;
   fileName: string;
+  nameHints?: CaptureNameHints;
+  /** 缺省时无法断定原请求等同于普通 GET。 */
+  plainGet?: boolean;
   createdAtUnixMs: number;
   /** 捕获方声明的文件大小（字节，0 = 未知）。 */
   fileSize: number;
