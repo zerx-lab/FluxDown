@@ -47,6 +47,7 @@ pub(crate) struct CreateSummary {
     pub(crate) instant: usize,
     pub(crate) existing: usize,
     pub(crate) failed: usize,
+    pub(crate) delivery_uncertain: bool,
     /// 第一个失败的原因键。
     pub(crate) first_failure: Option<&'static str>,
 }
@@ -79,7 +80,9 @@ impl CreateSummary {
 
     pub(crate) fn tone(&self) -> Tone {
         let succeeded = self.created + self.instant;
-        if self.failed > 0 && succeeded == 0 && self.existing == 0 {
+        if self.delivery_uncertain {
+            Tone::Warning
+        } else if self.failed > 0 && succeeded == 0 && self.existing == 0 {
             Tone::Error
         } else if self.failed > 0 {
             Tone::Warning
@@ -90,9 +93,9 @@ impl CreateSummary {
         }
     }
 
-    /// 全部来源都没有失败（输入框里对应的行可以清掉）。
+    /// No confirmed or ambiguous outcomes to report.
     pub(crate) fn is_empty(&self) -> bool {
-        self.created + self.instant + self.existing + self.failed == 0
+        !self.delivery_uncertain && self.created + self.instant + self.existing + self.failed == 0
     }
 }
 

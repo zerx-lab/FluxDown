@@ -41,6 +41,7 @@ pub(crate) enum CaptureOutcome {
     Accepted,
     Rejected,
     Failed,
+    /// The daemon or offline provider may already have created the task.
     Uncertain,
 }
 
@@ -729,6 +730,7 @@ impl CaptureService {
             .map(|transaction| transaction.request)
     }
 
+    /// Only a proven offline failure allows the original capture to fall back.
     pub(crate) fn settle_offline(&self, transaction_id: &str, outcome: CaptureOutcome) {
         self.record_outcome(transaction_id, Some(outcome));
     }
@@ -1198,8 +1200,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        CaptureError, CaptureOrigin, CaptureService, CategoryPlan, DownloadRequest, ExternalPolicy,
-        SILENT_DOWNLOAD_PREF, captured_create_request, into_preview_request,
+        CaptureError, CaptureOrigin, CaptureOutcome, CaptureService, CategoryPlan, DownloadRequest,
+        ExternalPolicy, SILENT_DOWNLOAD_PREF, captured_create_request, into_preview_request,
         merge_confirmed_request, merge_group_request, pending_capture_dto, split_batch,
     };
 
@@ -1760,8 +1762,13 @@ mod tests {
         assert!(capture.list().await.is_empty());
         // 出队后、云端往返结束前：扩展仍看到 pending，不会把它当作结束。
         assert_eq!(status(capture.clone(), id.clone()).await, "pending");
-        capture.settle_offline(&id, super::CaptureOutcome::Failed);
+        capture.settle_offline(&id, CaptureOutcome::Failed);
         assert_eq!(status(capture.clone(), id.clone()).await, "failed");
+
+        let id = queued_capture(&capture, get_capture()).await;
+        capture.take_for_offline(&id).await.expect("take");
+        capture.settle_offline(&id, CaptureOutcome::Uncertain);
+        assert_eq!(status(capture.clone(), id).await, "uncertain");
 
         let id = queued_capture(&capture, get_capture()).await;
         capture

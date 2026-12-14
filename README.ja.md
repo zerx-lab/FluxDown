@@ -58,7 +58,7 @@
 | **デスクトップと Web の UI** | GPUI のデスクトップと React の Web の管理画面、ライト/ダークのテーマ、カスタムテーマ、タスクの詳細とセグメントの可視化。デスクトップのトレイによって、UI を閉じたあともサービスを利用できます |
 | **RSS と自動化** | フィードのフィルター、無人のダウンロード、JavaScript のプラグイン、管理された FFmpeg/yt-dlp のコンポーネント、タスクのイベントの Webhook |
 | **リモートのデバイス** | オプションの FluxCloud のアカウント、設定の同期とリモートでのタスク管理、LAN でのデバイスのペアリングと直接の接続 |
-| **API と CLI** | REST/OpenAPI、aria2 互換の JSON-RPC、12 のツールを備えた MCP、スクリプトや単独のダウンロードのための CLI |
+| **API と CLI** | REST/OpenAPI、aria2 互換の JSON-RPC、14 のツールを備えた MCP、スクリプトや単独のダウンロードのための CLI |
 
 **プライバシー：** ローカルのダウンロードに FluxCloud のアカウントは必要ありません。クラウドの機能はオプションです。匿名のインストール数と日次アクティブの統計は `analytics_enabled` で制御され、無効にできます。ダウンロードやタスクの情報は収集しません。テレメトリーがまったくないアプリケーションではありません。
 
@@ -153,13 +153,15 @@ FluxDown は **MCP サーバー** を内蔵しているので、AI エージェ�
 - **認証**：Bearer トークン（`Authorization: Bearer <token>` または `X-FluxDown-Token`）。管理 API と共通です
 - **有効化**：Settings → API Service → *MCP endpoint* をオンにします（トークンは自動で生成されます）。ヘッドレスのサーバーではデフォルトで有効です
 
-### ツール（12）
+### ツール（14）
 
 | ツール | 説明 |
 |---|---|
 | `download_add` | ダウンロードのタスクを作成します（HTTP/HTTPS、FTP、マグネット、BitTorrent） |
 | `download_list` | 進捗/速度/状態とともにタスクを一覧表示します。状態での絞り込みも可能です |
-| `download_get` | ID で 1 つのタスクを取得します |
+| `download_get` | タスクと選択待ちのリクエスト `pendingSelection` を返します。選択待ちでなければ、このフィールドは `null` です |
+| `download_selection_list` | 選択待ちのリクエストを一覧表示します。`taskId` で絞り込めます |
+| `download_selection_resolve` | `taskId` と `requestId` に加え、HLS やメディアのバリエーションには `optionIndex`、BT には `fileIndices` を指定します。BT では省略または `[]` で全ファイルを選択します |
 | `download_pause` / `download_resume` | 1 つのタスクを一時停止 / 再開します |
 | `download_pause_all` / `download_resume_all` | すべてのタスクを一時停止 / 再開します |
 | `download_remove` | タスクを削除します。ダウンロードしたファイルを削除することもできます |
@@ -167,6 +169,8 @@ FluxDown は **MCP サーバー** を内蔵しているので、AI エージェ�
 | `rss_list` | RSS の購読を、その設定と実行時の状態とともに一覧表示します |
 | `rss_add` | RSS フィードを購読し、スケジュールに従ってポーリングを開始します |
 | `rss_remove` | RSS の購読と、それが集めた項目を削除します |
+
+無人運用時は `download_add` で `autoSelect: true` を指定すると、ダイアログを開かずに BT の全ファイル、帯域幅が最大の HLS 画質、プラグインの既定値を選択します。既定は `false` です。選択待ちのリクエストは、デスクトップ、Web UI、トレイのいずれかが購読している場合にだけ表示されます。購読者がいない場合は、既定値がすぐに適用されます。
 
 ### クライアントの設定
 

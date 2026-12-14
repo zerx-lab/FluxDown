@@ -165,6 +165,7 @@ pub struct AccountSyncData {
     /// 远程任务 → 本机 daemon 任务。设备身份跨登出不变、FluxCloud 登出也不终止任务，所以重新登录同一账号后
     /// 本机仍是这些任务的执行端：恢复绑定才能接着上报进度、执行对端的暂停 / 取消，而不是凭 URL 猜。
     pub remote_bindings: BTreeMap<String, String>,
+    pub remote_pending_creates: BTreeSet<String>,
     /// 取回到本机的离线文件（本机任务 → 云端任务文件）；与 `remote_bindings` 同理随账号暂存。
     pub offline_bindings: BTreeMap<String, OfflineBinding>,
     pub collections: SyncCollectionData,
@@ -243,6 +244,8 @@ pub struct AgentState {
     pub remote_tasks: Vec<RemoteTaskDto>,
     /// 已接单的远程任务 → 本机 daemon 任务；持久化以防重启后重复建任务，并恢复进度绑定。
     pub remote_bindings: BTreeMap<String, String>,
+    /// Unconfirmed daemon creates, independent of the current cloud task projection.
+    pub remote_pending_creates: BTreeSet<String>,
     /// 取回到本机的离线文件：本机 daemon 任务 id → 云端任务文件（当前账号）。
     pub offline_bindings: BTreeMap<String, OfflineBinding>,
     pub link_migration_revision: Option<u64>,
@@ -354,6 +357,7 @@ impl AgentState {
             entries: std::mem::take(&mut self.sync_entries),
             pulled: self.sync_pulled,
             remote_bindings: std::mem::take(&mut self.remote_bindings),
+            remote_pending_creates: std::mem::take(&mut self.remote_pending_creates),
             offline_bindings: std::mem::take(&mut self.offline_bindings),
             collections: std::mem::take(&mut self.sync_collections),
         };
@@ -377,6 +381,7 @@ impl AgentState {
                 entries: current.entries,
                 pulled: false,
                 remote_bindings: BTreeMap::new(),
+                remote_pending_creates: BTreeSet::new(),
                 offline_bindings: BTreeMap::new(),
                 collections: SyncCollectionData::default(),
             }),
@@ -387,6 +392,7 @@ impl AgentState {
         self.sync_entries = next.entries;
         self.sync_pulled = next.pulled;
         self.remote_bindings = next.remote_bindings;
+        self.remote_pending_creates = next.remote_pending_creates;
         self.offline_bindings = next.offline_bindings;
         self.sync_collections = next.collections;
         self.sync_runtime = SyncRuntime::default();

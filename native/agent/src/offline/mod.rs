@@ -42,7 +42,10 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::capture::CaptureOutcome;
-use crate::cloud::{CloudApi, CloudError, RequestEpoch, encode_path_segment};
+use crate::cloud::{
+    CloudApi, CloudError, CloudRequestFailure, OFFLINE_TASKS_PATH as TASKS_PATH, RequestEpoch,
+    encode_path_segment,
+};
 use crate::daemon_client::DaemonClient;
 use crate::event_hub::AgentEventHub;
 use crate::state::{AgentState, OfflineBinding, StateStore};
@@ -111,23 +114,20 @@ struct Settle<'a> {
     captures: &'a dyn OfflineCaptures,
     transaction_id: &'a str,
     may_have_sent: bool,
-    created: bool,
+    outcome: Option<CaptureOutcome>,
 }
 
 impl Drop for Settle<'_> {
     fn drop(&mut self) {
-        let outcome = if self.created {
-            CaptureOutcome::Accepted
-        } else if self.may_have_sent {
+        let outcome = self.outcome.unwrap_or(if self.may_have_sent {
             CaptureOutcome::Uncertain
         } else {
             CaptureOutcome::Failed
-        };
+        });
         self.captures.settle(self.transaction_id, outcome);
     }
 }
 
-const TASKS_PATH: &str = "/api/v1/offline/tasks";
 const QUOTA_PATH: &str = "/api/v1/offline/quota";
 /// 与云端来源规范化的上限一致：超限的直接本地拒绝，不浪费一次往返。
 const MAX_SOURCE_URL_BYTES: usize = 4096;
@@ -288,7 +288,7 @@ impl OfflineService {
             captures,
             transaction_id: &capture_id,
             may_have_sent: false,
-            created: false,
+            outcome: None,
         };
         self.create_captured(params, captured, form, epoch, &mut settle)
             .await
@@ -463,18 +463,37 @@ impl OfflineService {
             .map_or(&mut direct_send, |settle| &mut settle.may_have_sent);
         let result = self
             .cloud
-            .offline_create(TASKS_PATH, &body, epoch, timeout, may_have_sent)
+            .offline_create::<_, cloud::CloudCreated>(
+                TASKS_PATH,
+                &body,
+                epoch,
+                timeout,
+                may_have_sent,
+            )
             .await;
-        let created: cloud::CloudCreated = result.map_err(|error| {
-            let mut data = cloud_error(error);
-            if *may_have_sent {
-                data.retryable = false;
+        let (outcome, result) = match result {
+            Ok(created) if !created.task.id.trim().is_empty() => {
+                (CaptureOutcome::Accepted, Ok(created))
             }
-            data
-        })?;
+            Ok(_) => (
+                CaptureOutcome::Uncertain,
+                Err(RpcErrorData::dispatch_delivery_uncertain()),
+            ),
+            Err(CloudRequestFailure::NotDelivered(error)) => {
+                (CaptureOutcome::Failed, Err(cloud_error(error)))
+            }
+            Err(CloudRequestFailure::Uncertain(error)) => {
+                tracing::warn!(%error, "offline creation receipt could not be verified");
+                (
+                    CaptureOutcome::Uncertain,
+                    Err(RpcErrorData::dispatch_delivery_uncertain()),
+                )
+            }
+        };
         if let Some(settle) = settle {
-            settle.created = true;
+            settle.outcome = Some(outcome);
         }
+        let created = result?;
         let local = self.local_files().await;
         let fetched = local.get(&created.task.id);
         Ok(OfflineCreateResultDto {
