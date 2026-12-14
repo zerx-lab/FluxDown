@@ -3,7 +3,7 @@
 
 import { emptyHints, joinContinuations, parseCommand, rustTrim, startsWithLink } from './aria2c'
 import type { ParsedInput, RequestHints } from './aria2c'
-import type { CreateTaskItem, CreateTaskRequest } from '../../../lib/rpc'
+import type { CaptureResolveParams, CreateTaskItem, CreateTaskRequest, PendingCaptureDto } from '../../../lib/rpc'
 import { MAX_TASK_SEGMENTS } from '../../../lib/threadsRisk'
 
 /** 一条解析出的下载条目（aria2 风格：URL + 可选 `out=` / `checksum=` 选项行）。 */
@@ -11,6 +11,13 @@ export interface UrlEntry {
   url: string
   fileName: string
   checksum: string
+  /** Tracks a capture-generated URL and its optional out= while both remain untouched. */
+  hintTransactionId?: string
+}
+
+interface CapturePrefill {
+  transactionId: string
+  hasOutput: boolean
 }
 
 const entry = (url: string): UrlEntry => ({ url, fileName: '', checksum: '' })
@@ -21,11 +28,12 @@ function asciiLower(text: string): string {
 }
 
 /** 外部捕获 → 条目：捕获文件名与链接路径末段（百分号解码后）逐字相同时省略 `out=`。 */
-export function captureEntry(url: string, fileName: string): UrlEntry {
+export function captureEntry(url: string, fileName: string, transactionId?: string): UrlEntry {
   const name = fileName.trim()
   const segment = urlFileSegment(url)
   const redundant = segment !== null && (segment === name || safeDecode(segment) === name)
-  return { url, fileName: redundant ? '' : name, checksum: '' }
+  const item = { url, fileName: redundant ? '' : name, checksum: '' }
+  return transactionId ? { ...item, hintTransactionId: transactionId } : item
 }
 
 /** UTF-8 百分号解码；非法序列返回 null（调用方保留原文）。 */
@@ -91,6 +99,52 @@ export function downloadFileName(
   return { value: suggestion, override: '' }
 }
 
+/** A browser suggestion belongs to one transaction, unlike a manually entered rename. */
+export type RenameDraft = string | { transactionId: string; fileName: string } | null
+
+export function activeRename(draft: RenameDraft, capture?: Pick<PendingCaptureDto, 'transactionId'>): string | null {
+  if (draft === null || typeof draft === 'string') return draft
+  return draft.transactionId === capture?.transactionId ? draft.fileName : null
+}
+
+// Script endpoints and numeric version fragments are not evidence of the downloaded type.
+function referenceExtension(name: string): string {
+  const base = rustTrim(name).split(/[/\\]/).pop() ?? ''
+  const suffix = /\.[a-zA-Z0-9]{1,10}$/.exec(base)
+  if (!suffix || !suffix.index || !/[a-zA-Z]/.test(suffix[0])) return ''
+  if (/^\.(?:php|asp|aspx|jsp|jspx|cgi|pl|do|action|html|htm|shtml)$/i.test(suffix[0])) return ''
+  const start = suffix.index
+  return start > 4 && asciiLower(base.slice(start - 4, start)) === '.tar' ? base.slice(start - 4) : suffix[0]
+}
+
+type NameSuggestion = { label: 'downloadNameFromLinkText' | 'downloadNameFromPageTitle'; fileName: string; extension: string }
+
+export function captureNameSuggestions(
+  capture: Pick<PendingCaptureDto, 'fileName' | 'url' | 'nameHints' | 'plainGet'> | undefined,
+  anonymousProbe?: string,
+): NameSuggestion[] {
+  if (!capture?.nameHints) return []
+  let extension = referenceExtension(capture.fileName)
+  // Without positive evidence of equivalent requests, an anonymous URL can refer to a different file.
+  if (!extension && capture.plainGet && anonymousProbe !== undefined) {
+    extension = referenceExtension(anonymousProbe) || referenceExtension(safeDecode(urlFileSegment(capture.url) ?? '') ?? '')
+  }
+  const suggestions: NameSuggestion[] = []
+  const candidates = [
+    ['downloadNameFromLinkText', capture.nameHints.linkText],
+    ['downloadNameFromPageTitle', capture.nameHints.pageTitle],
+  ] as const
+  for (const [label, candidate] of candidates) {
+    if (!candidate) continue
+    const stem = rustTrim(candidate.replace(/[\p{Cc}\p{Bidi_Control}]/gu, '')).replace(/[/\\:*?"<>|]/g, '_')
+    if (/^[.\p{White_Space}]*$/u.test(stem)) continue
+    const fileName = extension && asciiLower(stem.slice(-extension.length)) !== asciiLower(extension) ? stem + extension : stem
+    if (suggestions.some((item) => item.fileName === fileName)) continue
+    suggestions.push({ label, fileName, extension: extension ? fileName.slice(-extension.length) : referenceExtension(fileName) })
+  }
+  return suggestions
+}
+
 const LEADING_URL = /^(?:https?|ftp):\/\/\S+/i
 const INLINE_URL = /(?:https?|ftp):\/\/\S+/i
 
@@ -125,17 +179,20 @@ export function parseInput(text: string, loose: boolean): ParsedInput {
   return parseLines(text, loose)
 }
 
-function parseLines(text: string, loose: boolean, manualEntries?: Set<UrlEntry>): ParsedInput {
-  const joined = joinContinuations(text.replace(INVISIBLE, ''))
+function parseLines(text: string, loose: boolean, manualEntries?: Set<UrlEntry>, prefills?: ReadonlyMap<number, CapturePrefill>): ParsedInput {
+  const joined = joinContinuations(text.replace(INVISIBLE, ''), !!prefills?.size)
   const entries: UrlEntry[] = []
   let hints: RequestHints | null = null
   let current: UrlEntry | null = null
-  for (const line of joined.split('\n')) {
+  for (const [row, line] of joined.split('\n').entries()) {
     if ((line.startsWith(' ') || line.startsWith('\t')) && !startsWithLink(rustTrim(line))) {
       if (!current) continue
       const trimmed = line.trim()
-      if (trimmed.startsWith('out=')) current.fileName = trimmed.slice(4)
-      else if (trimmed.startsWith('checksum=')) current.checksum = trimmed.slice(9)
+      if (trimmed.startsWith('out=')) {
+        current.fileName = trimmed.slice(4)
+        const prefill = prefills?.get(row - 1)
+        if (!prefill?.hasOutput || prefill.transactionId !== current.hintTransactionId) delete current.hintTransactionId
+      } else if (trimmed.startsWith('checksum=')) current.checksum = trimmed.slice(9)
       continue
     }
     const trimmed = line.trim()
@@ -170,6 +227,8 @@ function parseLines(text: string, loose: boolean, manualEntries?: Set<UrlEntry>)
         manualEntries?.add(current)
       }
     }
+    const prefill = prefills?.get(row)
+    if (current && prefill) current.hintTransactionId = prefill.transactionId
   }
   if (current) entries.push(current)
   return { entries, hints: hints ?? emptyHints() }
@@ -184,9 +243,9 @@ export interface ManualInput extends ParsedInput {
 }
 
 /** Expand one decimal range in each manually entered HTTP(S) filename, without rewriting the URL. */
-export function parseManualInput(text: string, literalUrls?: ReadonlySet<string>): ManualInput {
+export function parseManualInput(text: string, literalUrls?: ReadonlySet<string>, prefills?: ReadonlyMap<number, CapturePrefill>): ManualInput {
   const manualEntries = new Set<UrlEntry>()
-  const parsed = parseLines(text, false, manualEntries)
+  const parsed = parseLines(text, false, manualEntries, prefills)
   const entries: UrlEntry[] = []
   const seen = new Set<string>()
   const append = (item: UrlEntry) => {
@@ -248,6 +307,56 @@ export function entryToText(item: UrlEntry): string {
 export interface UrlDraft {
   text: string
   literalUrls: ReadonlySet<string>
+  prefills?: ReadonlyMap<number, CapturePrefill>
+}
+
+export function parseUrlDraft(draft: UrlDraft, captures: readonly Pick<PendingCaptureDto, 'transactionId' | 'url' | 'fileName'>[]): ManualInput {
+  const parsed = parseManualInput(draft.text, draft.literalUrls, draft.prefills)
+  if (!draft.prefills?.size || !captures.length) return parsed
+  // Duplicate captures share one entry, even if the original name needed no out=.
+  const pending = new Map<string, typeof captures[number]>()
+  for (const capture of captures) if (!pending.has(capture.url)) pending.set(capture.url, capture)
+  for (const item of parsed.entries) {
+    if (!item.hintTransactionId) continue
+    const current = pending.get(item.url)
+    if (current) {
+      item.hintTransactionId = current.transactionId
+      item.fileName = current.fileName.trim()
+    }
+  }
+  return parsed
+}
+
+/** Preserve capture prefills only when their URL and optional out= both survive the edit. */
+export function editUrlDraft(draft: UrlDraft, text: string, caret: number, inserted: string | null): UrlDraft {
+  let literalUrls = draft.literalUrls
+  if (literalUrls.size) {
+    const present = new Set(parseEntries(text, false).map((item) => item.url))
+    literalUrls = new Set([...literalUrls].filter((url) => present.has(url)))
+  }
+  if (!draft.prefills?.size) return { text, literalUrls }
+  const before = draft.text.split('\n')
+  const after = text.split('\n')
+  const start = Math.max(0, caret - (inserted?.length ?? 0))
+  let first = 0
+  let offset = 0
+  while (first < before.length && before[first] === after[first] &&
+    (offset + before[first].length < start || (offset + before[first].length === start && text !== draft.text))) {
+    offset += before[first].length + 1
+    first++
+  }
+  const shift = after.length - before.length
+  let last = before.length
+  offset = text.length
+  while (last > first && before[last - 1] === after[last - 1 + shift] && offset - before[last - 1].length >= caret) {
+    offset -= before[--last].length + 1
+  }
+  const prefills = new Map<number, CapturePrefill>()
+  for (const [row, prefill] of draft.prefills) {
+    if (row + Number(prefill.hasOutput) < first) prefills.set(row, prefill)
+    else if (row >= last) prefills.set(row + shift, prefill)
+  }
+  return { text, literalUrls, prefills }
 }
 
 /** Only newly inserted entries become literal; a skipped duplicate does not change a manual range. */
@@ -255,6 +364,8 @@ export function appendLiteralEntries(draft: UrlDraft, entries: Iterable<UrlEntry
   let literalUrls: Set<string> | undefined
   const seen = new Set(parseEntries(draft.text, false).map((item) => item.url))
   let text = draft.text.replace(/\s+$/, '')
+  let prefills: Map<number, CapturePrefill> | undefined
+  let row = -1
   for (const item of entries) {
     if (seen.has(item.url)) continue
     seen.add(item.url)
@@ -263,9 +374,15 @@ export function appendLiteralEntries(draft: UrlDraft, entries: Iterable<UrlEntry
       literalUrls.add(item.url)
     }
     if (text !== '') text += '\n'
+    if (item.hintTransactionId) {
+      prefills ??= new Map(draft.prefills)
+      if (row < 0) row = text.split('\n').length - 1
+      prefills.set(row, { transactionId: item.hintTransactionId, hasOutput: !!item.fileName })
+    }
     text += entryToText(item)
+    if (row >= 0) row += 1 + Number(!!item.fileName) + Number(!!item.checksum)
   }
-  return { text, literalUrls: literalUrls ?? draft.literalUrls }
+  return { text, literalUrls: literalUrls ?? draft.literalUrls, prefills: prefills ?? draft.prefills }
 }
 
 export type ProxyChoice = 'follow' | 'direct' | 'system' | 'globalManual' | 'custom'
@@ -453,11 +570,29 @@ export function buildBatch(entries: readonly UrlEntry[], options: DraftOptions, 
     saveSiteAuth: single && options.saveSiteAuth,
   }
   const items = entries.map((entry) => ({
-    url: entry.url,
-    fileName: single && options.rename !== '' ? options.rename : entry.fileName,
+    ...dispatchInput(entry, single ? options.rename : ''),
     checksum: single && options.checksum !== '' ? options.checksum : entry.checksum,
   }))
   return { common, items }
+}
+
+/** A rename is explicit even when it restores the exact browser suggestion. */
+export function dispatchInput(entry: UrlEntry, rename: string) {
+  const fileName = rename || entry.fileName
+  return rename || !entry.hintTransactionId || !fileName
+    ? { url: entry.url, fileName }
+    : { url: entry.url, fileName, nameIsHint: true }
+}
+
+export function captureResolveParams(
+  transactionId: string, entry: UrlEntry, request: CreateTaskRequest, rename: string, disableCategoryRoute: boolean,
+): CaptureResolveParams {
+  const fileNameExplicit = !!request.fileName && (!!rename || !entry.hintTransactionId)
+  return {
+    transactionId, accepted: true, disableCategoryRoute, fileNameExplicit,
+    // The agent supplies the original name for this transaction, never a stale prefill.
+    request: fileNameExplicit || !request.fileName ? request : { ...request, fileName: '' },
+  }
 }
 
 /** 是否单条 http(s) 链接（清单预解析 / 站点凭据回填的前置条件）。 */

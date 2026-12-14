@@ -490,6 +490,8 @@
   "configuredThreads": "Thread count",
   "activeSegments": "Active segments",
   "renameOptional": "Rename",
+  "downloadNameFromPageTitle": "Page title",
+  "downloadNameFromLinkText": "Link text",
   "autoDetectFilename": "Auto-detect filename",
   "filenameOptional": "Filename (auto-detect if empty)",
   "fromBrowserExtension": "Download request from browser extension",
