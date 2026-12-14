@@ -1,15 +1,18 @@
 //! composition root：一个 agent 会话、一个窗口注册表、全局菜单与动作；各窗口按需装配。
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     env,
     path::Path,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use fluxdown_protocol::{
     AgentEvent, DaemonEvent, DaemonRuntimeStatsDto, ServiceEvent, ShellStatusDto,
+    capture_link::{SystemOpenCaptureCall, SystemOpenTarget, system_open_capture_calls},
 };
 use fluxdown_ui_account::AccountHost;
 use fluxdown_ui_downloads::DownloadView;
@@ -17,12 +20,15 @@ use fluxdown_ui_i18n::{I18nCatalog, I18nError, Translator, system_locale};
 use fluxdown_ui_settings::{SettingsStore, SettingsView, SlotVisibility, component_locale};
 use fluxdown_ui_shell::ShellView;
 use gpui::{App, AppContext as _, Entity, Global, WeakEntity};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
-use crate::agent_client::{AgentClient, AgentClientConfig, AgentClientError};
+use crate::agent_client::{
+    AgentClient, AgentClientConfig, AgentClientError, CaptureReply, capture_rpc_outcome_unknown,
+};
 use crate::assets::DesktopAssets;
 use crate::instance_ipc::{self, ActivateMessage, ActivationRequest, Endpoint};
 use crate::launch::{self, LaunchOptions};
+use crate::lifecycle::{self, UiHolds};
 use crate::service_bootstrap::ServiceBootstrap;
 use crate::session::{AgentSession, SessionSignal, attach};
 use crate::settings_port::AgentSettingsPort;
@@ -48,6 +54,19 @@ pub(crate) enum RunOutcome {
     Completed,
     NoPrimary,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureSubmissionFailure {
+    Single,
+    SingleUnknown,
+    BatchNotAdded(usize),
+    /// At least one result is unknown; count only URLs confirmed not added and not reported.
+    BatchUnknown {
+        not_added: usize,
+    },
+}
+
+pub(crate) type CaptureSubmission = oneshot::Receiver<Option<CaptureSubmissionFailure>>;
 
 /// 任何协调故障都必须阻止第二个 UI 启动。
 #[derive(Debug, thiserror::Error)]
@@ -136,19 +155,11 @@ impl Desktop {
 }
 
 pub(crate) fn run() -> Result<RunOutcome, AppError> {
-    let launch = LaunchOptions::from_args(env::args().skip(1));
+    let mut launch = LaunchOptions::from_args(env::args().skip(1));
+    let plain = launch.is_plain();
     let token_path = agent_token_path();
     let instance_dir = launch::instance_dir(&token_path);
     let endpoint = Endpoint::for_instance_dir(&instance_dir);
-    let message = ActivateMessage {
-        urls: launch.urls.clone(),
-        files: launch.torrent_files.clone(),
-        activate: launch.activate_existing
-            || (!launch.capture_only && launch.progress_task.is_none()),
-        settings: launch.settings,
-        new_download: launch.new_download,
-        progress_task: launch.progress_task.clone(),
-    };
     let lock_wait = if launch.after_update || launch.relaunch {
         Some(AFTER_UPDATE_LOCK_WAIT)
     } else if launch.agent_initiated() {
@@ -156,6 +167,7 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
     } else {
         None
     };
+    let mut message = take_launch_activation(&mut launch);
     let _instance_lock = match acquire_or_activate(
         &instance_dir,
         &endpoint,
@@ -203,27 +215,35 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
     #[cfg(windows)]
     start_windows_listener(&agent_client, endpoint, activate_tx)
         .map_err(AppError::ActivationListener)?;
-    let launch_submissions = submit_captures_detached(
-        &agent_client,
-        launch.urls.clone(),
-        launch.torrent_files.clone(),
-    );
+    let captures = take_message_captures(&mut message);
+    let capture_batch = captures.as_ref().is_some_and(|captures| captures.batch);
+    let launch_submission =
+        captures.map(|captures| submit_captures_detached(&agent_client, captures));
+    let mut progress_task = message.progress_task;
     let open_urls_client = agent_client.clone();
+    let (native_open_tx, mut native_open_rx) = mpsc::unbounded_channel();
+    let native_batch = Rc::new(Cell::new(false));
+    let startup_native_batch = native_batch.clone();
+    let ui_holds = UiHolds::default();
+    let native_holds = ui_holds.clone();
 
     // GPUI 在非 macOS 默认关掉最后一个窗口即退出；必须让 lifecycle 等待在途提交。
     let application = desktop_application()
         .with_quit_mode(gpui::QuitMode::Explicit)
         .with_assets(DesktopAssets);
     application.on_open_urls(move |urls| {
-        let files = urls
-            .iter()
-            .filter_map(|url| launch::torrent_path(url))
-            .collect();
-        let urls = urls
-            .into_iter()
-            .filter(|url| fluxdown_protocol::capture_link::is_capture_url(url))
-            .collect();
-        drop(submit_captures_detached(&open_urls_client, urls, files));
+        let Some(captures) = native_capture_calls(urls) else {
+            return;
+        };
+        if captures.batch {
+            native_batch.set(true);
+        }
+        // Register before queueing the work: a quiet quit may already have been deferred.
+        let hold = native_holds.reserve();
+        let submission = submit_captures_detached(&open_urls_client, captures);
+        if native_open_tx.send((hold, submission)).is_err() {
+            log::debug!("native open receiver already closed");
+        }
     });
     application.on_reopen(|cx| {
         if cx.has_global::<Desktop>() {
@@ -254,6 +274,7 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
         fluxdown_ui_plugin_ui::set_translator(cx, translator.clone());
         let session = cx.new(|cx| AgentSession::new(agent_client.clone(), cx));
         WindowRegistry::init(cx, agent_client.clone());
+        cx.set_global(ui_holds);
 
         // 设置存储跨窗口存活：窗口关闭后防抖中的写回仍完成，快照/事件持续进入。
         let settings_store =
@@ -376,27 +397,40 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
         })
         .detach();
 
+        if let Some(submission) = launch_submission {
+            let task = capture_submission_task(submission, cx);
+            lifecycle::keep_alive(cx, task).detach();
+        }
+        cx.spawn(async move |cx| {
+            while let Some((hold, submission)) = native_open_rx.recv().await {
+                cx.update(|cx| {
+                    let task = capture_submission_task(submission, cx);
+                    hold.keep_alive(cx, task).detach();
+                });
+            }
+        })
+        .detach();
+
         // 单实例激活通道：链接交给 agent，激活时重建 / 恢复 / 聚焦主窗口。
         let activate_client = agent_client.clone();
         cx.spawn(async move |cx| {
             while let Some(request) = activate_rx.recv().await {
-                let (message, acknowledgement) = request.into_parts();
+                let (mut message, acknowledgement) = request.into_parts();
                 cx.update(|cx| {
-                    if !message.urls.is_empty() || !message.files.is_empty() {
-                        let submitted =
-                            submit_captures_detached(&activate_client, message.urls, message.files);
-                        let task = cx.spawn(async move |_| {
-                            if submitted.await.is_err() {
-                                log::debug!("activation submission owner released");
-                            }
-                        });
-                        crate::lifecycle::keep_alive(cx, task).detach();
+                    let captures = take_message_captures(&mut message);
+                    let capture_batch = captures.as_ref().is_some_and(|captures| captures.batch);
+                    if let Some(captures) = captures {
+                        let submitted = submit_captures_detached(&activate_client, captures);
+                        let task = capture_submission_task(submitted, cx);
+                        lifecycle::keep_alive(cx, task).detach();
                     }
                     if message.settings {
                         crate::windows::settings::open(cx);
                     } else if message.new_download {
                         crate::windows::new_download::open_default(cx);
-                    } else if message.activate {
+                    } else if message.failed_downloads {
+                        crate::windows::main::reveal_failed_downloads(cx);
+                    } else if message.reveals_main(capture_batch) {
                         crate::windows::main::reveal(cx);
                     }
                     // 窗口动作之后再判定：唤起时刚打开的主窗口应先就位，进度窗口按它是否在场决定。
@@ -426,7 +460,7 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
         }
         crate::progress_windows::install(cx);
         if launch.capture_only
-            && let Some(task_id) = launch.progress_task.clone()
+            && let Some(task_id) = progress_task.take()
         {
             // 须先于下方「无待确认即退出」登记：意图的界面保活会推迟那次退出。
             crate::progress_windows::user_started_on_launch(task_id, cx);
@@ -436,33 +470,40 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
             after_session_settled(cx, crate::windows::settings::open);
         } else if launch.new_download {
             after_session_settled(cx, crate::windows::new_download::open_default);
+        } else if launch.failed_downloads {
+            after_session_settled(cx, crate::windows::main::reveal_failed_downloads);
         } else if launch.capture_only {
             // 由 agent 为待确认交互拉起：不开主窗口；确认窗口随快照 / 事件打开，全部关闭后由
             // 窗口注册表退出。启动链接提交完成后若首个快照里已无待确认项，直接退出。
-            quit_when_nothing_to_confirm(launch_submissions, cx);
-        } else if launch.minimized {
+            quit_when_nothing_to_confirm(cx);
+        } else if launch.minimized && !capture_batch {
             // 开机自启且托盘不可见（agent 判定没有其它入口时才拉起）：会话就绪后开最小化主窗口，
             // 新窗口不抢焦点。
             after_session_settled(cx, open_main_minimized);
-        } else if launch.progress_task.is_some() && !launch.activate_existing {
+        } else if progress_task.is_some() && !launch.activate_existing && !capture_batch {
             // A background launch still needs a main window in non-resident mode, but must not
             // activate the app. An explicit reveal arriving while we connect takes precedence.
             after_session_settled(cx, |cx| {
-                if !crate::windows::WindowRegistry::is_open(cx, &crate::windows::WindowKey::Main) {
-                    crate::windows::main::open_unfocused(cx);
+                crate::windows::main::open_unfocused(cx);
+            });
+        } else {
+            after_session_settled(cx, move |cx| {
+                let snapshot = Desktop::global(cx).session.read(cx).agent_snapshot();
+                match startup_window(
+                    capture_batch || startup_native_batch.get(),
+                    plain,
+                    bootstrap.spawned_agent(),
+                    snapshot,
+                ) {
+                    StartupWindow::RevealMain => crate::windows::main::reveal(cx),
+                    StartupWindow::UnfocusedMain => {
+                        crate::windows::main::open_unfocused(cx);
+                    }
+                    StartupWindow::TrayOnly => quit_when_nothing_to_confirm(cx),
                 }
             });
-        } else if launch.is_plain() {
-            // 普通启动：本进程冷启动了服务时按「启动时最小化到托盘」决定；agent 早已驻留时
-            // 这是用户在打开应用，直接开窗。
-            decide_plain_launch(bootstrap, cx);
-        } else {
-            // 等快照就绪后开主窗口，避免首帧闪连接态。
-            after_session_settled(cx, crate::windows::main::reveal);
         }
-        if !launch.capture_only
-            && let Some(task_id) = launch.progress_task.clone()
-        {
+        if let Some(task_id) = progress_task {
             // 非驻留拉起会同时打开主窗口：排在上面的开窗决定之后登记（同一快照信号里后执行），
             // 进度窗口才不会先弹出又被随后打开的主窗口盖住。
             after_session_settled(cx, move |cx| {
@@ -476,6 +517,21 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
 
     Ok(RunOutcome::Completed)
 }
+
+fn take_launch_activation(launch: &mut LaunchOptions) -> ActivateMessage {
+    ActivateMessage {
+        activate: launch.activate_existing
+            || (!launch.capture_only && launch.progress_task.is_none()),
+        force_activate: launch.activate_existing,
+        settings: launch.settings,
+        new_download: launch.new_download,
+        failed_downloads: launch.failed_downloads,
+        progress_task: launch.progress_task.take(),
+        ..ActivateMessage::default()
+    }
+    .with_targets(std::mem::take(&mut launch.targets))
+}
+
 /// `lock_wait` 为 `Some`（`--after-update`、agent 拉起的确认 / 进度界面）时先轮询等待旧主实例
 /// 释放锁，而不是把请求转发给正在退出的旧主实例（它不会再处理请求）；超时后回退到常规的转发 /
 /// 重试路径。
@@ -576,26 +632,37 @@ fn open_main_minimized(cx: &mut App) {
     }
 }
 
-/// 普通启动的开窗判定：会话就绪（快照、宽限到期或致命错误）后执行。
-///
-/// - agent 已在运行（本进程没拉起它）：与其他启动一样直接开窗。
-/// - 本进程冷启动了 agent：会话对首个快照放宽宽限（见 `session::COLD_START_GRACE`），这里据
-///   首个快照读偏好——agent 在 daemon 就绪前就已带偏好与外壳状态提供快照。偏好开启且托盘
-///   可见时不开窗、只退出界面，托盘由 agent 驻留；致命错误或宽限到期仍开窗。
-fn decide_plain_launch(bootstrap: Arc<ServiceBootstrap>, cx: &mut App) {
-    after_session_settled(cx, move |cx| {
-        let snapshot = Desktop::global(cx).session.read(cx).latest().cloned();
-        let tray_only = bootstrap.spawned_agent()
-            && snapshot
-                .as_deref()
-                .and_then(crate::session::agent_body)
-                .is_some_and(launch::start_in_tray);
-        if tray_only {
-            crate::lifecycle::quit_ui(cx);
-        } else {
-            crate::windows::main::reveal(cx);
+#[derive(Debug, PartialEq, Eq)]
+enum StartupWindow {
+    RevealMain,
+    UnfocusedMain,
+    TrayOnly,
+}
+
+fn startup_window(
+    capture_batch: bool,
+    plain: bool,
+    spawned_agent: bool,
+    snapshot: Option<&fluxdown_protocol::AgentSnapshot>,
+) -> StartupWindow {
+    if capture_batch {
+        // Batch opens only stay quiet when silent downloads are enabled. An unfocused
+        // main window remains the entry point if there is no resident tray.
+        if let Some(snapshot) = snapshot
+            && snapshot.preferences.values.get("download.silent_download")
+                == Some(&serde_json::Value::Bool(true))
+        {
+            return if snapshot.shell.tray_available && snapshot.shell.resident {
+                StartupWindow::TrayOnly
+            } else {
+                StartupWindow::UnfocusedMain
+            };
         }
-    });
+    } else if plain && spawned_agent && snapshot.is_some_and(launch::start_in_tray) {
+        // The start-in-tray preference only applies when a plain launch started the agent.
+        return StartupWindow::TrayOnly;
+    }
+    StartupWindow::RevealMain
 }
 
 /// 会话已就绪（拿到快照或已确认离线）立即执行，否则等到就绪后执行一次。
@@ -623,25 +690,10 @@ fn after_session_settled(cx: &mut App, run: impl FnOnce(&mut App) + 'static) {
     }));
 }
 
-/// `--capture`：启动链接提交完、首个快照也已派发确认窗口后仍没有任何窗口（请求已被别处处理
-/// 或已按默认值超时）时退出，避免留下无窗口、无托盘的界面进程。
-fn quit_when_nothing_to_confirm(submissions: tokio::sync::oneshot::Receiver<()>, cx: &mut App) {
-    cx.spawn(async move |cx| {
-        if submissions.await.is_err() {
-            // 后台提交任务随客户端关闭；仍继续执行既有无窗口退出判定。
-            log::debug!("capture submission completion sender released");
-        }
-        cx.update(|cx| {
-            after_first_snapshot(cx, |cx| {
-                cx.defer(|cx| {
-                    if WindowRegistry::open_count(cx) == 0 {
-                        crate::lifecycle::quit_ui(cx);
-                    }
-                });
-            });
-        });
-    })
-    .detach();
+/// Let pending-capture windows consume the first snapshot before a windowless quit.
+/// The lifecycle also waits for every active capture submission and its receipt.
+fn quit_when_nothing_to_confirm(cx: &mut App) {
+    after_first_snapshot(cx, lifecycle::quit_ui);
 }
 
 /// 已有快照立即执行，否则等首个快照到达后执行一次。
@@ -758,82 +810,160 @@ fn apply_activity_bar_preferences(values: &BTreeMap<String, serde_json::Value>, 
     }
 }
 
-/// 系统交来的外部链接 / `.torrent` 文件 → agent 捕获入口的 RPC 列表。声明来源关联
-/// （[`OpenAssociation`]）：用户已在设置中关闭的关联由 agent 拦截，不建任务。
-///
-/// [`OpenAssociation`]: fluxdown_protocol::capture_link::OpenAssociation
-fn capture_calls(
-    client: &Arc<AgentClient>,
-    urls: Vec<String>,
-    files: Vec<std::path::PathBuf>,
-) -> Vec<(
-    &'static str,
-    crate::agent_client::AgentFuture<serde_json::Value>,
-)> {
-    use fluxdown_protocol::capture_link::{
-        OpenAssociation, deep_link_file_name, normalize_capture_url,
-    };
-    let mut calls = Vec::with_capacity(urls.len() + files.len());
-    for url in urls {
-        // 关联按原始 scheme 判定：`fluxdown:` 深链解码出的 `magnet:` 不受 magnet 开关约束。
-        let association = OpenAssociation::of_url(&url);
-        let filename = deep_link_file_name(&url).unwrap_or_default();
-        let url = normalize_capture_url(&url);
-        let future = client.call::<serde_json::Value, serde_json::Value>(
-            fluxdown_protocol::method::AGENT_CAPTURE_SUBMIT,
-            Some(serde_json::json!({
-                "request": { "url": url, "filename": filename },
-                "silent": true,
-                "association": association,
-            })),
-        );
-        calls.push(("link", future));
-    }
-    for file in files {
-        let path = file.display().to_string();
-        let future = client.call::<serde_json::Value, serde_json::Value>(
-            fluxdown_protocol::method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE,
-            Some(serde_json::json!({
-                "path": path,
-                "silent": true,
-                "association": OpenAssociation::Torrent,
-            })),
-        );
-        calls.push(("torrent file", future));
-    }
-    calls
+pub(crate) struct CaptureCalls<I> {
+    batch: bool,
+    gated: bool,
+    calls: I,
 }
 
-/// 主实例：不阻塞 UI 线程，在后台把链接交给 agent；返回的接收端在全部提交结束后完成。
+fn take_message_captures(
+    message: &mut ActivateMessage,
+) -> Option<CaptureCalls<impl Iterator<Item = SystemOpenCaptureCall> + use<>>> {
+    let gated = !message.files.is_empty();
+    capture_calls(message.take_targets(), gated)
+}
+
+fn native_capture_calls(
+    targets: Vec<String>,
+) -> Option<CaptureCalls<impl Iterator<Item = SystemOpenCaptureCall>>> {
+    let targets = targets
+        .into_iter()
+        .filter_map(launch::system_open_target)
+        .collect::<Vec<_>>();
+    let gated = targets
+        .iter()
+        .any(|target| matches!(target, SystemOpenTarget::Torrent(_)));
+    capture_calls(targets, gated)
+}
+
+// Keep each item's original association and build only one RPC chunk at a time.
+pub(crate) fn capture_calls(
+    targets: impl IntoIterator<Item = SystemOpenTarget>,
+    gated: bool,
+) -> Option<CaptureCalls<impl Iterator<Item = SystemOpenCaptureCall>>> {
+    let mut targets = targets.into_iter().peekable();
+    targets.peek()?;
+    let (batch, calls) = system_open_capture_calls(targets);
+    Some(CaptureCalls {
+        batch,
+        gated,
+        calls,
+    })
+}
+
+/// Start the RPCs on the agent runtime; their owner handles the receipt on the UI thread.
 pub(crate) fn submit_captures_detached(
     client: &Arc<AgentClient>,
-    urls: Vec<String>,
-    files: Vec<std::path::PathBuf>,
-) -> tokio::sync::oneshot::Receiver<()> {
-    let (done, finished) = tokio::sync::oneshot::channel();
-    if urls.is_empty() && files.is_empty() {
-        if done.send(()).is_err() {
-            log::trace!("capture submission completion receiver closed");
-        }
-        return finished;
-    }
-    let calls = capture_calls(client, urls, files);
-    let failures = client.clone();
+    captures: CaptureCalls<impl Iterator<Item = SystemOpenCaptureCall> + Send + 'static>,
+) -> CaptureSubmission {
+    let (done, finished) = oneshot::channel();
+    let worker = client.clone();
     client.spawn_background(async move {
-        for (kind, future) in calls {
-            if let Err(error) = future.await {
-                log::warn!("failed to submit captured {kind}: {:?}", error.code);
-                failures
-                    .submissions
-                    .capture_failure
-                    .send_replace(Some(error));
-            }
-        }
-        if done.send(()).is_err() {
+        let failure = submit_capture_calls(captures, |method, params, gated| {
+            worker.call_system_open(method, params, gated)
+        })
+        .await;
+        if done.send(failure).is_err() {
             log::trace!("capture submission completion receiver closed");
         }
     });
     finished
+}
+
+fn capture_submission_task(submission: CaptureSubmission, cx: &App) -> gpui::Task<()> {
+    cx.spawn(async move |cx| match submission.await {
+        Ok(Some(failure)) => {
+            // Display local failures before releasing the hold that may let the app quit.
+            cx.update(|cx| crate::windows::new_download::show_capture_failure(failure, cx));
+        }
+        Ok(None) => {}
+        Err(_) => log::debug!("capture submission completion sender released"),
+    })
+}
+
+async fn submit_capture_calls<F>(
+    CaptureCalls {
+        batch,
+        gated,
+        calls,
+    }: CaptureCalls<impl Iterator<Item = SystemOpenCaptureCall>>,
+    mut call: impl FnMut(&'static str, serde_json::Value, bool) -> F,
+) -> Option<CaptureSubmissionFailure>
+where
+    F: Future<Output = CaptureReply>,
+{
+    use fluxdown_protocol::{
+        ErrorReason, RpcErrorData,
+        capture_link::{
+            system_open_batch_outcome_unknown, system_open_batch_unreported_not_added,
+            system_open_link_count, system_open_single_capture_call,
+        },
+    };
+
+    let mut not_added = 0;
+    let mut oversized = 0;
+    let mut unknown = false;
+    let mut record = |method, count, batch_receipt, result: Result<_, RpcErrorData>| match result {
+        Ok(response) if batch_receipt => {
+            not_added += usize::try_from(system_open_batch_unreported_not_added(&response))
+                .unwrap_or_default();
+            unknown |= system_open_batch_outcome_unknown(&response);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            log::warn!("failed to submit capture via {method}: {:?}", error.code);
+            if capture_rpc_outcome_unknown(&error, !batch_receipt && count > 1) {
+                unknown = true;
+            } else {
+                not_added += count;
+            }
+        }
+    };
+
+    for capture in calls {
+        let (method, params, count) = match capture {
+            Ok(call) => call,
+            Err(count) => {
+                oversized += count;
+                continue;
+            }
+        };
+        let result = call(method, params, gated).await;
+        if !batch {
+            let error = result.into_rpc_result().err()?;
+            log::warn!("failed to submit capture via {method}: {:?}", error.code);
+            return if error.reason == Some(ErrorReason::RpcReplyLost) {
+                // The transport's interruption notice already covers a torrent
+                // file, with its exact path and instructions to check the list.
+                (method != fluxdown_protocol::method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE)
+                    .then_some(CaptureSubmissionFailure::SingleUnknown)
+            } else {
+                Some(CaptureSubmissionFailure::Single)
+            };
+        }
+        match result {
+            CaptureReply::Rpc(result) => record(method, count, true, result),
+            CaptureReply::Legacy(items) => {
+                for item in items {
+                    let count = item["request"]["url"]
+                        .as_str()
+                        .map_or(1, system_open_link_count);
+                    let (method, params) = system_open_single_capture_call(item);
+                    record(
+                        method,
+                        count,
+                        false,
+                        call(method, params, gated).await.into_rpc_result(),
+                    );
+                }
+            }
+        }
+    }
+    match (unknown, not_added + oversized) {
+        (true, not_added) => Some(CaptureSubmissionFailure::BatchUnknown { not_added }),
+        (false, 0) => None,
+        (false, not_added) => Some(CaptureSubmissionFailure::BatchNotAdded(not_added)),
+    }
 }
 
 /// 桌面侧推导的 agent 路径；镜像 `native/agent/src/runtime.rs` 的 `resolve_agent_data_dir`。
@@ -972,6 +1102,558 @@ mod tests {
 
     fn test_dir(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("fluxdown-app-{label}-{}", std::process::id()))
+    }
+
+    fn silent_startup_snapshot() -> fluxdown_protocol::AgentSnapshot {
+        let mut snapshot = fluxdown_protocol::AgentSnapshot::default();
+        snapshot.shell.tray_available = true;
+        snapshot.shell.resident = true;
+        snapshot
+            .preferences
+            .values
+            .insert("download.silent_download".to_owned(), true.into());
+        snapshot
+    }
+
+    #[test]
+    fn finder_multi_open_reuses_quiet_startup_policy_without_argv() {
+        let launch = LaunchOptions::from_args([]);
+        let dir = test_dir("finder-multi-open");
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = vec![dir.join("one.torrent"), dir.join("two.torrent")];
+        let mut targets = vec!["file:///ignored.txt".to_owned()];
+        for file in &files {
+            std::fs::write(file, []).unwrap();
+            targets.push(format!("file://{}", file.display()));
+        }
+        let mut captures = native_capture_calls(targets).expect("Finder capture");
+        std::fs::remove_dir_all(dir).unwrap();
+        let (_, params, _) = captures
+            .calls
+            .next()
+            .expect("Finder batch")
+            .expect("valid batch");
+        assert_eq!(
+            params["items"],
+            serde_json::json!(
+                files
+                    .iter()
+                    .map(|file| serde_json::json!({"path": file, "association": "torrent"}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+
+        let mut snapshot = silent_startup_snapshot();
+        let decide = |snapshot: &fluxdown_protocol::AgentSnapshot| {
+            startup_window(captures.batch, launch.is_plain(), false, Some(snapshot))
+        };
+        assert_eq!(decide(&snapshot), StartupWindow::TrayOnly);
+        snapshot.shell.tray_available = false;
+        assert_eq!(decide(&snapshot), StartupWindow::UnfocusedMain);
+        snapshot.shell.tray_available = true;
+        snapshot.shell.resident = false;
+        assert_eq!(decide(&snapshot), StartupWindow::UnfocusedMain);
+        snapshot
+            .preferences
+            .values
+            .remove("download.silent_download");
+        assert_eq!(decide(&snapshot), StartupWindow::RevealMain);
+    }
+
+    const TWO_LINKS: &str =
+        "fluxdown://download/?url=%20https://example.test/a%20%0D%0A%20%0Ahttps://example.test/b";
+    const ONE_LINK: &str = "fluxdown://download/?url=https://example.test/a%0D%0A%20%0A";
+
+    #[test]
+    fn deep_link_startup_classifies_expanded_argv_and_native_opens() {
+        let snapshot = silent_startup_snapshot();
+        for (link, expected) in [
+            (TWO_LINKS, StartupWindow::TrayOnly),
+            (ONE_LINK, StartupWindow::RevealMain),
+        ] {
+            let mut launch = LaunchOptions::from_args([link.to_owned()]);
+            let plain = launch.is_plain();
+            let mut message = take_launch_activation(&mut launch);
+            let argv = take_message_captures(&mut message).expect("argument capture");
+            assert_eq!(
+                startup_window(argv.batch, plain, false, Some(&snapshot)),
+                expected,
+            );
+
+            let native = native_capture_calls(vec![link.to_owned()]).expect("native capture");
+            assert_eq!(
+                startup_window(native.batch, true, false, Some(&snapshot)),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn deep_link_forwarding_reveals_only_for_single_or_explicit_activation() {
+        for (link, explicit, expected) in [
+            (TWO_LINKS, false, false),
+            (ONE_LINK, false, true),
+            (TWO_LINKS, true, true),
+        ] {
+            let args = std::iter::once(link.to_owned())
+                .chain(explicit.then(|| "--activate-existing".to_owned()));
+            let mut message = take_launch_activation(&mut LaunchOptions::from_args(args));
+            let captures = take_message_captures(&mut message).expect("forwarded capture");
+            assert_eq!(message.reveals_main(captures.batch), expected);
+        }
+    }
+
+    #[test]
+    fn plain_startup_reveals_unless_it_started_an_agent_with_tray_preference() {
+        let mut snapshot = fluxdown_protocol::AgentSnapshot::default();
+        snapshot.shell.tray_available = true;
+        snapshot.shell.resident = true;
+        snapshot
+            .preferences
+            .values
+            .insert("start_minimized_to_tray".to_owned(), true.into());
+        assert_eq!(
+            startup_window(false, true, false, Some(&snapshot)),
+            StartupWindow::RevealMain
+        );
+        assert_eq!(
+            startup_window(false, true, true, Some(&snapshot)),
+            StartupWindow::TrayOnly
+        );
+        assert_eq!(
+            startup_window(false, true, true, None),
+            StartupWindow::RevealMain
+        );
+    }
+
+    #[test]
+    fn mixed_system_open_preserves_native_argv_and_forwarded_order() {
+        use fluxdown_protocol::capture_link::OpenAssociation;
+        use fluxdown_protocol::method::{AGENT_CAPTURE_SUBMIT, AGENT_CAPTURE_SUBMIT_TORRENT_FILE};
+        use serde_json::json;
+
+        let dir = test_dir("mixed-system-open");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("two.torrent");
+        std::fs::write(&file, []).unwrap();
+        let args = [
+            "fluxdown://download?url=magnet%3A%3Fxt%3Dabc&filename=one".to_owned(),
+            file.display().to_string(),
+            "magnet:?xt=def".to_owned(),
+        ];
+        let native = native_capture_calls(args.to_vec()).expect("native capture");
+        let mut primary = take_launch_activation(&mut LaunchOptions::from_args(args));
+        let mut forwarded: ActivateMessage =
+            serde_json::from_str(&serde_json::to_string(&primary).unwrap()).unwrap();
+        let argv = take_message_captures(&mut primary).expect("argv capture");
+        let forwarded = take_message_captures(&mut forwarded).expect("forwarded capture");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        fn mixed_params(
+            mut capture: CaptureCalls<impl Iterator<Item = SystemOpenCaptureCall>>,
+        ) -> serde_json::Value {
+            assert!(capture.batch);
+            let (method, params, _) = capture
+                .calls
+                .next()
+                .expect("mixed batch")
+                .expect("valid batch");
+            assert_eq!(method, AGENT_CAPTURE_SUBMIT);
+            assert!(capture.calls.next().is_none());
+            params
+        }
+        let expected = json!({
+            "silent": true,
+            "items": [
+                {
+                    "request": {"url": "magnet:?xt=abc", "filename": "one"},
+                    "association": null,
+                },
+                {"path": file.display().to_string(), "association": OpenAssociation::Torrent},
+                {
+                    "request": {"url": "magnet:?xt=def", "filename": ""},
+                    "association": OpenAssociation::Magnet,
+                },
+            ],
+        });
+        assert_eq!(mixed_params(native), expected);
+        assert_eq!(mixed_params(argv), expected);
+        assert_eq!(mixed_params(forwarded), expected);
+
+        let CaptureCalls {
+            batch, mut calls, ..
+        } = capture_calls([SystemOpenTarget::Torrent(file.clone())], true)
+            .expect("torrent capture");
+        let (method, params, _) = calls
+            .next()
+            .expect("single torrent")
+            .expect("valid torrent");
+        assert!(!batch);
+        assert_eq!(method, AGENT_CAPTURE_SUBMIT_TORRENT_FILE);
+        assert_eq!(
+            params,
+            json!({
+                "silent": true,
+                "path": file.display().to_string(),
+                "association": OpenAssociation::Torrent,
+            }),
+        );
+    }
+
+    #[test]
+    fn system_open_keeps_all_sources_at_and_above_batch_limit() {
+        use fluxdown_protocol::{capture_link::OpenAssociation, method::AGENT_CAPTURE_SUBMIT};
+        use serde_json::json;
+
+        for (total, expected_sizes) in [(1_000, [1_000].as_slice()), (1_001, [1_000, 1].as_slice())]
+        {
+            let urls = (0..total - 1)
+                .map(|id| format!("magnet:?xt=urn:btih:{id}"))
+                .collect::<Vec<_>>();
+            let targets = urls
+                .iter()
+                .cloned()
+                .map(SystemOpenTarget::Link)
+                .chain([SystemOpenTarget::Torrent("/tmp/last.torrent".into())]);
+            let CaptureCalls { batch, calls, .. } = capture_calls(targets, true).expect("capture");
+            assert!(batch);
+            let calls = calls.collect::<Result<Vec<_>, _>>().expect("valid batches");
+            let chunks = calls
+                .iter()
+                .map(|(method, params, _)| {
+                    assert_eq!(*method, AGENT_CAPTURE_SUBMIT);
+                    assert_eq!(params["silent"], true);
+                    params["items"].as_array().expect("batch items")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                chunks.iter().map(|chunk| chunk.len()).collect::<Vec<_>>(),
+                expected_sizes,
+            );
+            let mut items = chunks.into_iter().flatten();
+            for url in urls {
+                assert_eq!(
+                    items.next(),
+                    Some(&json!({
+                        "request": { "url": url, "filename": "" },
+                        "association": OpenAssociation::Magnet,
+                    })),
+                );
+            }
+            assert_eq!(
+                items.next(),
+                Some(&json!({
+                    "path": "/tmp/last.torrent",
+                    "association": OpenAssociation::Torrent,
+                })),
+            );
+            assert!(items.next().is_none());
+        }
+    }
+
+    #[test]
+    fn system_open_keeps_an_admissible_wrapper_intact() {
+        use fluxdown_protocol::{
+            capture_link::{SYSTEM_OPEN_BATCH_LIMIT, batch_urls},
+            method::AGENT_CAPTURE_SUBMIT,
+        };
+
+        let limit = SYSTEM_OPEN_BATCH_LIMIT;
+        let encoded_urls = (0..limit)
+            .map(|id| format!("%20https://example.test/{id}%20%0D%0A%20%0A"))
+            .collect::<String>();
+        let wrapper = format!("fluxdown://download?url={encoded_urls}&filename=not-for-every-link");
+        let CaptureCalls {
+            batch, mut calls, ..
+        } = capture_calls([SystemOpenTarget::Link(wrapper)], false).expect("wrapper capture");
+        assert!(batch);
+
+        let (method, params, count) = calls.next().expect("wrapper").expect("admissible");
+        assert_eq!(method, AGENT_CAPTURE_SUBMIT);
+        assert_eq!(count, limit);
+        let [item] = params["items"].as_array().expect("batch items").as_slice() else {
+            panic!("a wrapper must be one admission unit");
+        };
+        assert_eq!(item["request"]["filename"], "");
+        assert!(
+            batch_urls(item["request"]["url"].as_str().unwrap())
+                .eq((0..limit).map(|id| format!("https://example.test/{id}")))
+        );
+        assert!(calls.next().is_none());
+    }
+
+    #[tokio::test]
+    async fn system_open_rejects_oversized_wrappers_without_losing_other_targets() {
+        use fluxdown_protocol::{
+            capture_link::SYSTEM_OPEN_BATCH_LIMIT, method::AGENT_CAPTURE_SUBMIT,
+        };
+        use serde_json::json;
+
+        let count = SYSTEM_OPEN_BATCH_LIMIT + 1;
+        let wrapper = format!(
+            "fluxdown://download?url={}",
+            "https://example.test/oversized%0A".repeat(count)
+        );
+        let captures = capture_calls(
+            [
+                SystemOpenTarget::Link(wrapper),
+                SystemOpenTarget::Torrent("/tmp/last.torrent".into()),
+            ],
+            true,
+        )
+        .expect("capture");
+        let mut dispatched = 0;
+        let failure = submit_capture_calls(captures, |method, params, _| {
+            dispatched += 1;
+            assert_eq!(method, AGENT_CAPTURE_SUBMIT);
+            assert_eq!(
+                params["items"],
+                json!([{"path": "/tmp/last.torrent", "association": "torrent"}]),
+            );
+            std::future::ready(CaptureReply::Rpc(Ok(json!({"taskIds": ["torrent"]}))))
+        })
+        .await;
+        assert_eq!(dispatched, 1);
+        assert_eq!(
+            failure,
+            Some(CaptureSubmissionFailure::BatchNotAdded(count))
+        );
+    }
+
+    #[tokio::test]
+    async fn system_open_single_torrent_lost_reply_uses_only_the_interruption_notice() {
+        use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, RpcErrorData};
+
+        for (reason, expected) in [
+            (None, Some(CaptureSubmissionFailure::Single)),
+            (Some(ErrorReason::RpcReplyLost), None),
+        ] {
+            let capture = capture_calls(
+                [SystemOpenTarget::Torrent("/tmp/release.torrent".into())],
+                true,
+            )
+            .expect("single torrent capture");
+            let failure = submit_capture_calls(capture, |_, _, _| {
+                let mut error = RpcErrorData::new(ApplicationErrorCode::Unavailable, true);
+                error.reason = reason;
+                std::future::ready(CaptureReply::Rpc(Err(error)))
+            })
+            .await;
+            assert_eq!(failure, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn system_open_counts_expanded_failures_without_replaying_a_chunk() {
+        use fluxdown_protocol::{
+            ApplicationErrorCode, ErrorReason, RpcErrorData, capture_link::batch_urls,
+        };
+        use serde_json::json;
+
+        let wrapper = |range: std::ops::Range<usize>| {
+            let lines = range
+                .map(|id| format!("https://example.test/{id}%0A"))
+                .collect::<String>();
+            format!("fluxdown://download?url={lines}")
+        };
+        let targets = [
+            SystemOpenTarget::Link(wrapper(0..600)),
+            SystemOpenTarget::Link(wrapper(600..1_200)),
+            SystemOpenTarget::Torrent("/tmp/last.torrent".into()),
+        ];
+        let mut submitted = 0;
+        let mut attempts = 0;
+        let captures = capture_calls(targets, true).expect("capture");
+        let failure = submit_capture_calls(captures, |_, params, _| {
+            let items = params["items"].as_array().expect("batch items");
+            assert_eq!(items.len(), [1, 2][attempts]);
+            for item in items {
+                if let Some(urls) = item["request"]["url"].as_str() {
+                    for url in batch_urls(urls) {
+                        assert_eq!(url, format!("https://example.test/{submitted}"));
+                        submitted += 1;
+                    }
+                } else {
+                    assert_eq!(submitted, 1_200);
+                    assert_eq!(
+                        item,
+                        &json!({ "path": "/tmp/last.torrent", "association": "torrent" })
+                    );
+                    submitted += 1;
+                }
+            }
+            let mut error = RpcErrorData::new(ApplicationErrorCode::Unavailable, true);
+            if attempts == 0 {
+                error = error.with_reason(ErrorReason::RpcReplyLost);
+            }
+            attempts += 1;
+            std::future::ready(CaptureReply::Rpc(Err(error)))
+        })
+        .await;
+        assert_eq!(submitted, 1_201);
+        assert_eq!(
+            failure,
+            Some(CaptureSubmissionFailure::BatchUnknown { not_added: 601 }),
+        );
+    }
+
+    #[tokio::test]
+    async fn system_open_legacy_keeps_partial_wrapper_outcomes_unknown() {
+        use fluxdown_protocol::{
+            ApplicationErrorCode, ErrorReason, RpcErrorData,
+            capture_link::batch_urls,
+            method::{AGENT_CAPTURE_SUBMIT, AGENT_CAPTURE_SUBMIT_TORRENT_FILE},
+        };
+        use serde_json::Value;
+
+        let wrapper =
+            "fluxdown://download?url=https://example.test/first%0Ahttps://example.test/second";
+        for not_submitted in [false, true] {
+            let mut calls = Vec::new();
+            let mut added = Vec::new();
+            let captures = capture_calls(
+                [
+                    SystemOpenTarget::Link(wrapper.to_owned()),
+                    SystemOpenTarget::Torrent("/tmp/last.torrent".into()),
+                ],
+                true,
+            )
+            .expect("capture");
+            let failure = submit_capture_calls(captures, |method, mut params, gated| {
+                assert!(gated);
+                let reply =
+                    if let Some(Value::Array(items)) = params.get_mut("items").map(Value::take) {
+                        assert!(calls.is_empty(), "no batch replay after legacy dispatch");
+                        CaptureReply::Legacy(items)
+                    } else {
+                        assert_eq!(params["silent"], true);
+                        let error = if method == AGENT_CAPTURE_SUBMIT_TORRENT_FILE {
+                            RpcErrorData::new(ApplicationErrorCode::NotFound, false)
+                        } else if not_submitted {
+                            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                                .with_reason(ErrorReason::RpcRequestNotSubmitted)
+                        } else {
+                            let mut urls = batch_urls(params["request"]["url"].as_str().unwrap());
+                            added.push(urls.next().unwrap().to_owned());
+                            assert_eq!(urls.next(), Some("https://example.test/second"));
+                            RpcErrorData::new(ApplicationErrorCode::Conflict, false)
+                        };
+                        calls.push((method, params));
+                        CaptureReply::Rpc(Err(error))
+                    };
+                std::future::ready(reply)
+            })
+            .await;
+
+            assert_eq!(
+                calls
+                    .iter()
+                    .map(|(method, params)| {
+                        (
+                            *method,
+                            params["request"]["url"]
+                                .as_str()
+                                .or_else(|| params["path"].as_str()),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                vec![
+                    (
+                        AGENT_CAPTURE_SUBMIT,
+                        Some("https://example.test/first\nhttps://example.test/second"),
+                    ),
+                    (AGENT_CAPTURE_SUBMIT_TORRENT_FILE, Some("/tmp/last.torrent")),
+                ],
+            );
+            if not_submitted {
+                assert!(added.is_empty());
+                assert_eq!(failure, Some(CaptureSubmissionFailure::BatchNotAdded(3)));
+            } else {
+                assert_eq!(added, ["https://example.test/first"]);
+                assert_eq!(
+                    failure,
+                    Some(CaptureSubmissionFailure::BatchUnknown { not_added: 1 }),
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn system_open_aggregates_receipts_even_after_unknown_chunk() {
+        use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, RpcErrorData};
+        use serde_json::json;
+
+        for (middle, expected) in [
+            (
+                Ok(json!({ "rejected": 4, "quiet": true })),
+                CaptureSubmissionFailure::BatchNotAdded(3),
+            ),
+            (
+                Ok(json!({
+                    "unknown": 2, "rejected": 4, "unreportedRejected": 1,
+                    "unattempted": 5, "unreportedUnattempted": 3,
+                })),
+                CaptureSubmissionFailure::BatchUnknown { not_added: 7 },
+            ),
+            (
+                Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                    .with_reason(ErrorReason::RpcReplyLost)),
+                CaptureSubmissionFailure::BatchUnknown { not_added: 3 },
+            ),
+            (
+                Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true)),
+                CaptureSubmissionFailure::BatchNotAdded(1_003),
+            ),
+        ] {
+            let targets =
+                (0..2_001).map(|id| SystemOpenTarget::Link(format!("https://example.test/{id}")));
+            let mut replies = [
+                Ok(json!({ "rejected": 2, "unreportedRejected": 1 })),
+                middle,
+                Ok(json!({ "rejected": 2 })),
+            ]
+            .into_iter();
+            let captures = capture_calls(targets, false).expect("capture");
+            let failure = submit_capture_calls(captures, |_, _, _| {
+                std::future::ready(CaptureReply::Rpc(
+                    replies.next().expect("three batch submissions"),
+                ))
+            })
+            .await;
+            assert!(replies.next().is_none());
+            assert_eq!(failure, Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn system_open_unknown_receipt_includes_oversized_wrappers() {
+        use fluxdown_protocol::capture_link::SYSTEM_OPEN_BATCH_LIMIT;
+        use serde_json::json;
+
+        let oversized = SYSTEM_OPEN_BATCH_LIMIT + 1;
+        let wrapper = format!(
+            "fluxdown://download?url={}",
+            "https://example.test/oversized%0A".repeat(oversized),
+        );
+        let captures = capture_calls(
+            [
+                SystemOpenTarget::Link("https://example.test/live".into()),
+                SystemOpenTarget::Link(wrapper),
+            ],
+            false,
+        )
+        .expect("capture");
+        let failure = submit_capture_calls(captures, |_, params, _| {
+            assert_eq!(params["items"].as_array().unwrap().len(), 1);
+            std::future::ready(CaptureReply::Rpc(Ok(json!({"unknown": 1}))))
+        })
+        .await;
+        assert_eq!(
+            failure,
+            Some(CaptureSubmissionFailure::BatchUnknown {
+                not_added: oversized
+            }),
+        );
     }
 
     #[test]

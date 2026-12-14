@@ -253,6 +253,7 @@ pub(crate) fn affected(event: &AgentEvent) -> &'static [Section] {
         | AgentEvent::CloudDevicesChanged(_)
         | AgentEvent::LinkedDevicesChanged(_)
         | AgentEvent::CaptureTasksStarted(_)
+        | AgentEvent::CaptureBatchTasksStarted(_)
         // 外部恢复任务只驱动桌面提示窗口，移动端既无分区也不发通知。
         | AgentEvent::CaptureTasksResumed(_)
         // 远端主机的应用内更新只在其桌面 / Web 界面操作，移动端不暴露分区。
@@ -272,7 +273,8 @@ pub(crate) fn notice(event: &AgentEvent) -> Option<(String, String)> {
             NOTICE_SESSION_REVOKED,
             serde_json::to_string(reason),
         )),
-        AgentEvent::CaptureTasksStarted(task_ids) => Some(variant_notice(
+        AgentEvent::CaptureTasksStarted(task_ids)
+        | AgentEvent::CaptureBatchTasksStarted(task_ids) => Some(variant_notice(
             NOTICE_CAPTURE_TASKS_STARTED,
             serde_json::to_string(task_ids),
         )),
