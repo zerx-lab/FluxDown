@@ -2477,7 +2477,6 @@ struct PreludeCtx {
     support: crate::file_exists::AskSupport,
     html_only: bool,
     restart_missing: bool,
-    fresh_download: bool,
 }
 
 /// 协议对「文件已存在」询问/跳过的支持程度。
@@ -14334,7 +14333,6 @@ impl DownloadManager {
                         support,
                         html_only: false,
                         restart_missing: false,
-                        fresh_download: task_properties.fresh_download,
                     }),
                     reserved_set,
                     checksum_prelude,
@@ -16399,7 +16397,6 @@ impl DownloadManager {
                         support,
                         html_only,
                         restart_missing,
-                        fresh_download: restart_missing || task.properties.fresh_download,
                     }),
                     reserved_set,
                     checksum_prelude,
@@ -19732,6 +19729,19 @@ impl DownloadManager {
         recover_offline_audio(&self.db, task_id)
             .await
             .map_err(|e| e.to_string())?;
+        if t.status == 3
+            && !t.file_clear_state.retains_path_only()
+            && (self.has_unowned_existing_path(task_id).await
+                || file_name_claimed_by_others(
+                    &self.db,
+                    &t.save_dir,
+                    &t.file_name,
+                    &[task_id.to_owned()],
+                )
+                .await)
+        {
+            return Err("shared-source-file".into());
+        }
         // 名字未变时上面已直接放行：`out=` 等入口落库的未清洗原名（起跑前尚未被下载器改写）
         // 原样确认不应报错。
         if naming::sanitize_filename(new_name) != new_name {
@@ -33005,35 +33015,6 @@ mod tests {
             std::fs::read(unrelated).unwrap(),
             b"unrelated destination file"
         );
-    }
-
-    #[tokio::test]
-    async fn browser_only_redownload_never_authorizes_recreation() {
-        let dir = FiletrackTestDir::new("browser_only_redownload");
-        let output = dir.0.join("done.bin");
-        std::fs::write(&output, b"original").unwrap();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
-        db.insert_task(
-            "done",
-            "blob:https://example.com/artifact",
-            "done.bin",
-            dir.0.to_str().unwrap(),
-            1,
-            8,
-            "",
-            MAIN_QUEUE_ID,
-            "",
-            3,
-        )
-        .await
-        .unwrap();
-        let mut manager = sched_manager(&db, 1);
-        assert!(matches!(
-            manager.try_restart_missing_task_file("done").await,
-            Err(downloader::DownloadError::BrowserRequestRequired)
-        ));
-        assert_eq!(db.load_task_by_id("done").await.unwrap().unwrap().status, 3);
-        assert_eq!(std::fs::read(output).unwrap(), b"original");
     }
 
     #[tokio::test]

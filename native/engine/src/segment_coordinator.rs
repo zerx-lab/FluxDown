@@ -2045,6 +2045,30 @@ pub async fn run_coordinated_download(
             preallocate_file_len(dest, effective_total_bytes as u64, &temp_file_guard).await?;
         }
     }
+    // Snapshot the preallocation before workers run; never unlink a different file.
+    let reuse_stage = if !spec.verifies_replacement()
+        && spec
+            .reuse
+            .as_ref()
+            .is_some_and(|reuse| reuse.may_check_response())
+    {
+        let path = dest.to_path_buf();
+        match tokio::task::spawn_blocking(move || crate::file_hash::VerifiedFile::capture(&path))
+            .await
+        {
+            Ok(Ok(stage)) => Some(stage),
+            Ok(Err(error)) => {
+                tracing::debug!(task_id, %error, "no verified preallocation to clean up after reuse");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(task_id, %error, "preallocation snapshot worker failed");
+                None
+            }
+        }
+    } else {
+        None
+    };
     // Each verified replacement response must finish the exact requested
     // interval. Do not shrink a live interval under a worker.
     let split_window = if spec.verifies_replacement() {
@@ -2657,6 +2681,12 @@ pub async fn run_coordinated_download(
                     }
 
                     Some(WorkerEvent::Failed { worker_id, seg_index, error }) => {
+                        if matches!(error, DownloadError::ReusedFile { .. }) {
+                            worker_cancel.cancel();
+                            worker_assign_txs.clear();
+                            final_error = Some(error);
+                            break;
+                        }
                         if spec.verifies_replacement() {
                             // The worker has rolled back its provisional bytes.
                             // Do not use a previously sampled live offset to reassign it.
@@ -4245,6 +4275,13 @@ pub async fn run_coordinated_download(
     flush_source_bytes(db, task_id, spawn_gen, source_peak, &mut source_flushed).await;
 
     if let Some(err) = final_error {
+        if matches!(err, DownloadError::ReusedFile { .. }) {
+            if let Some(stage) = reuse_stage {
+                crate::download_manager::content_reuse::discard_staged_file(task_id, dest, stage)
+                    .await;
+            }
+            crate::downloader::discard_reused_segments(db, task_id).await;
+        }
         // Report traffic from rejected attempts that arrived after the final UI tick.
         if let (Some(transfer_bytes), Some((snapshot, runtime))) =
             (byte_counts.received(), replacement_failure_geometry)
@@ -5715,8 +5752,11 @@ async fn do_segment_with_retry(
                 attempts = 0;
             }
             Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
-            Err(e @ DownloadError::UnverifiedSource) => return Err(e),
-            Err(e @ DownloadError::UnexpectedHtml(_)) => return Err(e),
+            Err(
+                e @ (DownloadError::UnverifiedSource
+                | DownloadError::UnexpectedHtml(_)
+                | DownloadError::ReusedFile { .. }),
+            ) => return Err(e),
             // 文件版本变化：重试必然拿到同样的 200（validator 永不再匹配），且旧数据
             // 已作废。立即返回，让 coordinator 走 Path B → run_download_inner 清空临时
             // 文件 + 重下新版本；绝不当瞬时错误退避重试（那会空烧退避并误入串行降级
@@ -6112,6 +6152,7 @@ async fn do_segment(
     }
     spec.persist_confirmed_ua(&used, db, task_id).await;
     if safe_for_reuse
+        && !spec.verifies_replacement()
         && sys_lease
         && scope.owns_task_total
         && actual_start == 0

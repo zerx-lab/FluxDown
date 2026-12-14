@@ -94,6 +94,8 @@ pub struct OfflineRenewalTarget {
     pub error_message: String,
     pub domain: Option<crate::downloader::OfflineDeliveryDomain>,
 }
+/// Directory → registered filename → task IDs that claim it.
+pub(crate) type DeletionFileOwners = HashMap<String, HashMap<String, Vec<String>>>;
 
 /// [`Db::load_deletion_facts`] 的结果：批量删除决定逐任务删哪些文件所需的全部库内事实。
 #[derive(Debug, Default)]
@@ -5188,10 +5190,14 @@ impl Db {
         if updated.rows_affected() == 0 {
             return Err(sqlx::Error::RowNotFound.into());
         }
-        sqlx::query("DELETE FROM config WHERE key = $1")
-            .bind(checkpoint)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "INSERT INTO config (key, value) VALUES ($1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(checkpoint)
+        .bind(Self::DASH_FINALIZED_CHECKPOINT)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -5780,6 +5786,15 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(deleted.rows_affected() > 0)
+    }
+
+    /// Discard a completed reuse task's segment layout without changing its counters.
+    pub(crate) async fn delete_segment_rows(&self, task_id: &str) -> Result<(), DbError> {
+        sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
+            .bind(task_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------

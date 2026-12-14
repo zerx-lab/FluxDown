@@ -582,7 +582,7 @@ impl Db {
             .is_some_and(|(_, partial)| moved.iter().any(|(old, _)| old == partial));
         let mut tx = self.pool().begin().await?;
         // An unchanged field must not overwrite a name concurrently bound by the start prelude.
-        // Metadata-only edits do not change the output's collision policy.
+        // Keep the collision decision on metadata-only edits and keep adopted outputs unowned.
         let result = sqlx::query("UPDATE tasks SET name_inferred = CASE WHEN $11 AND file_name <> $1 THEN 0 ELSE name_inferred END,
             category_route = CASE WHEN $12 AND save_dir <> $2 THEN '' ELSE category_route END,
             file_name = CASE WHEN $11 THEN $1 ELSE file_name END,
@@ -590,14 +590,14 @@ impl Db {
             proxy_url = $3, segments = $4, edit_properties = $5,
             cookies = $6, referrer = $7, extra_headers = $8,
             exists_decision = CASE WHEN NOT ($11 OR $12)
-                OR (status = 3 AND exists_decision = $13) THEN exists_decision ELSE '' END,
+                OR (status = 3 AND exists_decision IN ($13, $14)) THEN exists_decision ELSE '' END,
             bt_download_limit_bps = $9
             WHERE id = $10")
             .bind(&edit.updated.file_name).bind(&edit.updated.save_dir).bind(&edit.updated.proxy_url)
             .bind(edit.updated.segments).bind(props).bind(&edit.cookies).bind(&edit.referrer).bind(headers)
             .bind(edit.updated.bt_download_limit_bps).bind(&edit.updated.task_id)
             .bind(name_changed).bind(dir_changed)
-            .bind(ExistsDecision::Skip.as_db())
+            .bind(ExistsDecision::Skip.as_db()).bind(ExistsDecision::Reuse.as_db())
             .execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             return Err(sqlx::Error::RowNotFound.into());

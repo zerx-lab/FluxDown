@@ -93,7 +93,8 @@ struct SnapshotMappingTests {
     @Test func taskDtoKeepsDuplicateDownloadCompleted() {
         var dto = TaskDto(
             taskId: "t", url: "https://example.com/f", originUrl: "", fileName: "f", saveDir: "/d",
-            status: 3, downloadedBytes: 10, totalBytes: 10, errorMessage: "", createdAt: 0, completedAt: 1,
+            status: 3, downloadedBytes: 10, totalBytes: 10, errorMessage: "",
+            offlineFailureRevision: nil, createdAt: 0, completedAt: 1,
             queueId: "", groupId: "", rssSourceId: "", fileMissing: false, isDirectory: false, autoRoute: "",
             sourceCdn: 0, sourceProxy: 0, sourceNic: 0, uploadedBytes: 0, seedingStatus: 0,
             seedingMessage: "", seedingTimeSecs: 0, btSequential: false, btFirstLastPiecesFirst: false,

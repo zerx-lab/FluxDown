@@ -1829,8 +1829,9 @@ async fn check_hls_fallback_resume(restart: bool) {
     let partial = fx.dir.join(format!("{name}{}", downloader::TEMP_EXT));
     tokio::time::timeout(Duration::from_secs(10), async {
         prefix_sent.notified().await;
-        // Get past the legacy 1 MiB alignment point, with room for a buffered tail.
-        while !std::fs::metadata(&partial).is_ok_and(|metadata| metadata.len() > MIB as u64) {
+        // Get past the legacy alignment point, with room for a buffered tail.
+        while !std::fs::metadata(&partial).is_ok_and(|metadata| metadata.len() > CHECKPOINT as u64)
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1841,12 +1842,20 @@ async fn check_hls_fallback_resume(restart: bool) {
         !mgr.pending_pauses.contains_key(&id)
     })
     .await;
-    assert_eq!(fx.status(&id).await, 2);
-    // The writer flushes and syncs on pause, so the polling threshold is not the checkpoint.
+    let paused = fx
+        .db
+        .load_task_by_id(&id)
+        .await
+        .expect("load paused task")
+        .expect("paused task");
+    assert_eq!(paused.status, 2);
+    // TaskDone follows the writer's flush and DB save. The synced byte count
+    // is the resume offset, even when it is beyond the old alignment boundary.
     let paused_len = std::fs::metadata(&partial)
         .expect("paused HTTP partial")
         .len();
-    assert!((MIB as u64 + 1..=PREFIX as u64).contains(&paused_len));
+    assert!((CHECKPOINT as u64 + 1..=PREFIX as u64).contains(&paused_len));
+    assert_eq!(paused.downloaded_bytes, paused_len as i64);
     assert_eq!(
         fx.db
             .http_single_resume_bytes(&id)

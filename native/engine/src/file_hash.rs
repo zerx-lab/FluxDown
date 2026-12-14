@@ -202,6 +202,21 @@ impl VerifiedFile {
         self.version.len()
     }
 
+    pub(crate) fn persistent_version(&self) -> Option<PersistentFileVersion> {
+        #[cfg(unix)]
+        {
+            Some(PersistentFileVersion::unix(&self.version))
+        }
+        #[cfg(windows)]
+        {
+            Some(self.stamp.clone())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    }
+
     fn open(path: &Path, before: &std::fs::Metadata) -> Result<Self, FileHashError> {
         let file = std::fs::File::open(path).map_err(|error| hash_io_error("open", path, error))?;
         let version = file
@@ -304,7 +319,7 @@ impl VerifiedFile {
 
 /// A durable file stamp; replacing a file or editing it in place need not
 /// change either its modification time or length.
-#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum PersistentFileVersion {
     Unix {
         device: u64,
@@ -330,32 +345,7 @@ impl PersistentFileVersion {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::io::AsRawHandle as _;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
-            };
-            let identity = windows_file_identity(file)?;
-            let mut info = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
-            // SAFETY: the file handle is live and the buffer is sized for FileBasicInfo.
-            if unsafe {
-                GetFileInformationByHandleEx(
-                    file.as_raw_handle() as _,
-                    FileBasicInfo,
-                    info.as_mut_ptr().cast(),
-                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
-                )
-            } == 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: the successful query initialized the complete buffer.
-            let info = unsafe { info.assume_init() };
-            Ok(Self::Windows {
-                identity,
-                len: metadata.len(),
-                modified: info.LastWriteTime,
-                changed: info.ChangeTime,
-            })
+            Self::windows(file, metadata.len())
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -364,105 +354,6 @@ impl PersistentFileVersion {
         }
     }
 
-    #[cfg(unix)]
-    fn unix(metadata: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt as _;
-        Self::Unix {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            len: metadata.len(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        }
-    }
-}
-
-#[cfg(feature = "plugins")]
-pub(crate) type FileIdentity = (u64, u64);
-
-/// Identify regular files without relying on their pathname or mutable timestamps.
-#[cfg(feature = "plugins")]
-pub(crate) fn file_identity(
-    path: &Path,
-    metadata: &std::fs::Metadata,
-    require_hardlinks: bool,
-) -> std::io::Result<Option<FileIdentity>> {
-    if !metadata.is_file() {
-        return Ok(None);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let _ = path;
-        Ok((!require_hardlinks || metadata.nlink() > 1).then(|| (metadata.dev(), metadata.ino())))
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        let file = std::fs::OpenOptions::new().access_mode(0).open(path)?;
-        let info = windows_file_info(&file)?;
-        Ok((!require_hardlinks || info.nNumberOfLinks > 1).then(|| {
-            (
-                u64::from(info.dwVolumeSerialNumber),
-                u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
-            )
-        }))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (path, require_hardlinks);
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
-}
-
-#[cfg(windows)]
-fn windows_file_identity(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
-    let info = windows_file_info(file)?;
-    Ok((
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    ))
-}
-
-#[cfg(windows)]
-fn windows_file_info(
-    file: &std::fs::File,
-) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
-    use std::os::windows::io::AsRawHandle as _;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-    // SAFETY: the borrowed handle is live and the output is read only on success.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: success means the API initialized the complete output.
-    Ok(unsafe { info.assume_init() })
-}
-
-/// A file version that can be stored in a checkpoint across process restarts.
-/// This is deliberately stronger than a timestamp and length: replacing a
-/// file or editing it in place need not change either of those.
-#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum PersistentFileVersion {
-    Unix {
-        device: u64,
-        inode: u64,
-        len: u64,
-        modified: (i64, i64),
-        changed: (i64, i64),
-    },
-    Windows {
-        identity: (u32, u32, u32),
-        len: u64,
-        modified: i64,
-        changed: i64,
-    },
-}
-
-impl PersistentFileVersion {
     /// A rename can change ctime, but cannot change the file's identity or contents.
     pub(crate) fn same_after_rename(&self, other: &Self) -> bool {
         match (self, other) {
@@ -517,11 +408,7 @@ impl PersistentFileVersion {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt as _;
-            use std::os::windows::io::AsRawHandle as _;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FileBasicInfo,
-                GetFileInformationByHandleEx,
-            };
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
             let path = path.to_owned();
             tokio::task::spawn_blocking(move || {
                 let file = match std::fs::OpenOptions::new()
@@ -537,28 +424,7 @@ impl PersistentFileVersion {
                 if !same_file_version(&metadata, &opened) {
                     return Ok(None);
                 }
-                let identity = windows_file_identity(&file)?;
-                let mut info = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
-                // SAFETY: the handle is live; the buffer is correctly sized for FileBasicInfo.
-                if unsafe {
-                    GetFileInformationByHandleEx(
-                        file.as_raw_handle() as _,
-                        FileBasicInfo,
-                        info.as_mut_ptr().cast(),
-                        std::mem::size_of::<FILE_BASIC_INFO>() as u32,
-                    )
-                } == 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                // SAFETY: a successful query initialized the complete buffer.
-                let info = unsafe { info.assume_init() };
-                Ok(Some(Self::Windows {
-                    identity,
-                    len: opened.len(),
-                    modified: info.LastWriteTime,
-                    changed: info.ChangeTime,
-                }))
+                Self::windows(&file, opened.len()).map(Some)
             })
             .await?
         }
@@ -581,6 +447,36 @@ impl PersistentFileVersion {
         }
     }
 
+    #[cfg(windows)]
+    fn windows(file: &std::fs::File, len: u64) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+        };
+        let identity = handle_file_identity(file)?;
+        let mut info = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
+        // SAFETY: the file handle is live and the buffer is sized for FileBasicInfo.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle() as _,
+                FileBasicInfo,
+                info.as_mut_ptr().cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the successful query initialized the complete buffer.
+        let info = unsafe { info.assume_init() };
+        Ok(Self::Windows {
+            identity,
+            len,
+            modified: info.LastWriteTime,
+            changed: info.ChangeTime,
+        })
+    }
+
     pub(crate) fn len(&self) -> u64 {
         match self {
             Self::Unix { len, .. } | Self::Windows { len, .. } => *len,
@@ -588,8 +484,58 @@ impl PersistentFileVersion {
     }
 }
 
+#[cfg(feature = "plugins")]
+pub(crate) type FileIdentity = (u64, u64);
+
+/// Identify regular files without relying on their pathname or mutable timestamps.
+#[cfg(feature = "plugins")]
+pub(crate) fn file_identity(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    require_hardlinks: bool,
+) -> std::io::Result<Option<FileIdentity>> {
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let _ = path;
+        Ok((!require_hardlinks || metadata.nlink() > 1).then(|| (metadata.dev(), metadata.ino())))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let file = std::fs::OpenOptions::new().access_mode(0).open(path)?;
+        let info = windows_file_info(&file)?;
+        Ok((!require_hardlinks || info.nNumberOfLinks > 1).then(|| {
+            (
+                u64::from(info.dwVolumeSerialNumber),
+                u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+            )
+        }))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, require_hardlinks);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 #[cfg(windows)]
-fn windows_file_identity(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
+fn handle_file_identity(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
+    let info = windows_file_info(file)?;
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+#[cfg(windows)]
+fn windows_file_info(
+    file: &std::fs::File,
+) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -600,12 +546,7 @@ fn windows_file_identity(file: &std::fs::File) -> std::io::Result<(u32, u32, u32
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: success means the API initialized the complete output.
-    let info = unsafe { info.assume_init() };
-    Ok((
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    ))
+    Ok(unsafe { info.assume_init() })
 }
 
 pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result<bool> {
@@ -617,7 +558,7 @@ pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result
     }
     #[cfg(windows)]
     {
-        Ok(windows_file_identity(a)? == windows_file_identity(b)?)
+        Ok(handle_file_identity(a)? == handle_file_identity(b)?)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -626,15 +567,27 @@ pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result
     }
 }
 
-#[cfg(windows)]
-fn same_file_version(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    a.is_file()
-        && b.is_file()
-        && a.len() == b.len()
-        && a.modified()
-            .is_ok_and(|time| b.modified().is_ok_and(|other| other == time))
-        && a.created()
-            .is_ok_and(|time| b.created().is_ok_and(|other| other == time))
+fn hash_io_error(operation: &str, path: &Path, error: std::io::Error) -> FileHashError {
+    FileHashError::Failed(format!("{operation} {}: {error}", path.display()))
+}
+
+pub(crate) fn same_file_version(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        a.is_file()
+            && b.is_file()
+            && PersistentFileVersion::unix(a) == PersistentFileVersion::unix(b)
+    }
+    #[cfg(not(unix))]
+    {
+        a.is_file()
+            && b.is_file()
+            && a.len() == b.len()
+            && a.modified()
+                .is_ok_and(|time| b.modified().is_ok_and(|other| other == time))
+            && a.created()
+                .is_ok_and(|time| b.created().is_ok_and(|other| other == time))
+    }
 }
 
 fn digest_reader<D: sha2::Digest>(

@@ -86,6 +86,13 @@ pub enum DownloadError {
     VersionChanged(String),
     #[error("{}", crate::http_resume::UNVERIFIED_SOURCE_ERROR)]
     UnverifiedSource,
+    #[error("download reused a SHA-256-verified local file")]
+    ReusedFile {
+        size: i64,
+        name: String,
+        save_dir: String,
+        after_transfer: bool,
+    },
     /// 服务器对 `Range: bytes=X-Y` 请求回了 `206 Partial Content`，但响应的
     /// `Content-Range` 起点与我们请求的偏移【不一致】（或整体缺失且请求非从 0
     /// 起）——典型于劣质 CDN（如 123 盘免费下载节点）在签名 URL 失效/超配额时，
@@ -1956,6 +1963,7 @@ pub struct DownloadSpec {
     html_only: bool,
     expects_html: bool,
     accepts_html_attachment: bool,
+    pub(crate) reuse: Option<crate::download_manager::content_reuse::ReuseSession>,
     replacement_identity: Option<String>,
     observed_identity: tokio::sync::Mutex<Option<String>>,
 }
@@ -2010,6 +2018,7 @@ impl DownloadSpec {
             html_only: false,
             expects_html: false,
             accepts_html_attachment: false,
+            reuse: None,
             replacement_identity: None,
             observed_identity: tokio::sync::Mutex::new(None),
         }
@@ -4843,6 +4852,81 @@ async fn discard_segment_data(db: &Db, task_id: &str, path: &Path) -> Result<(),
     Ok(())
 }
 
+/// Only discard the file whose digest was read. Keep the old checkpoint when
+/// a speculative full restart fails verification.
+async fn discard_checksum_mismatch(
+    db: &Db,
+    task_id: &str,
+    path: &Path,
+    verified: crate::file_hash::VerifiedFile,
+    restart: bool,
+) -> Result<(), DownloadError> {
+    let publication = ReusePublication::lock(db).await;
+    if publication.is_protected(path).await {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    if !restart {
+        verified.recheck_stage(path)?;
+        let version = verified
+            .persistent_version()
+            .ok_or(DownloadError::UnverifiedSource)?;
+        // Persist the intent before unlinking so resume can finish the cleanup.
+        db.begin_http_checksum_discard(task_id, &version).await?;
+    }
+    remove_staged_file(path, verified).await?;
+    if !restart {
+        db.finish_http_checksum_discard(task_id).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod checksum_stage_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn checksum_mismatch_does_not_unlink_replacement_or_clear_segments() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let root = std::env::temp_dir().join(format!("checksum-stage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let stage = root.join("partial");
+        std::fs::write(&stage, b"bad!").unwrap();
+        db.insert_task("task", "http://localhost/f", "f", "", 2, 4, "", "", "", 1)
+            .await
+            .unwrap();
+        db.insert_segments("task", &[(0, 0, 3)]).await.unwrap();
+        db.update_segment_progress("task", 0, 4).await.unwrap();
+        let checksum = format!("sha256={}", "0".repeat(64));
+        let (result, version) = inspect_checksum(&stage, &checksum, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(DownloadError::ChecksumMismatch(_))));
+        std::fs::rename(&stage, root.join("previous")).unwrap();
+        std::fs::write(&stage, b"good").unwrap();
+
+        assert!(
+            discard_checksum_mismatch(&db, "task", &stage, version, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&stage).unwrap(), b"good");
+        let rows = db.load_segments("task").await.unwrap();
+        assert_eq!(rows.first().map(|row| row.downloaded_bytes), Some(4));
+        assert!(db.http_checksum_discard("task").await.unwrap().is_none());
+
+        let (result, owned) = inspect_checksum(&stage, &checksum, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(DownloadError::ChecksumMismatch(_))));
+        discard_checksum_mismatch(&db, "task", &stage, owned, false)
+            .await
+            .unwrap();
+        assert!(!stage.exists());
+        assert!(db.load_segments("task").await.unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 async fn finish_checksum_discard(
     db: &Db,
     task_id: &str,
@@ -5280,6 +5364,7 @@ async fn run_download_inner(
         };
     }
     spec.replacement_identity = resume_identity;
+    spec.reuse = reuse;
     let spec_ref = std::sync::Arc::new(spec);
 
     // A hinted filename is not response evidence; hinted downloads are checked when data arrives.
@@ -5303,7 +5388,7 @@ async fn run_download_inner(
     if p.cancel_token.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }
-    if let Some(reuse) = &spec_ref.reuse {
+    if !verify_replacement && let Some(reuse) = &spec_ref.reuse {
         reuse
             .check_probe(&p.db, &p.task_id, &p.cancel_token, &info)
             .await?;
@@ -6047,50 +6132,105 @@ async fn run_download_inner(
     // 传入；命令行/手动新建任务也会在 manager 的 do_start_task 中通过 probe
     // 拿到 Content-Disposition。downloader 内部不再二次改名。
 
-    // Only a confirmed checksum mismatch can invalidate the checkpoint.
-    let mut verified_hash = None;
+    // Only a confirmed checksum mismatch can invalidate the checkpoint, and
+    // only if the path still names the file whose digest was read.
+    let mut staged_hash = None;
+    let mut staged_version = None;
     if !p.checksum.is_empty() {
         log_info!(
             "[download] task {} verifying checksum: {}",
             p.task_id,
             p.checksum
         );
-        let version = crate::file_hash::PersistentFileVersion::capture(temp_path).await?;
-        let (hash, _) = match verify_checksum(temp_path, &p.checksum, &p.cancel_token).await {
-            Ok(verified) => verified,
-            Err(error @ DownloadError::ChecksumMismatch(_)) => {
-                let cleanup = async {
-                    if let Some(version) = version
-                        && crate::file_hash::PersistentFileVersion::capture(temp_path)
-                            .await?
-                            .as_ref()
-                            == Some(&version)
-                    {
-                        if range_restart.is_some() {
-                            tokio::fs::remove_file(temp_path).await?;
-                        } else {
-                            // Persist the intent before unlinking. Resume can
-                            // finish the cleanup after either side of the unlink.
-                            p.db.begin_http_checksum_discard(&p.task_id, &version)
-                                .await?;
-                            finish_checksum_discard(&p.db, &p.task_id, temp_path, &version).await?;
+        if let Some(preserve) = preserve_stage.as_deref_mut() {
+            *preserve = true;
+        }
+        let (checksum, version) = inspect_checksum(temp_path, &p.checksum, &p.cancel_token).await?;
+        let hash = match checksum {
+            Ok(hash) => hash,
+            Err(error) => {
+                match discard_checksum_mismatch(
+                    &p.db,
+                    &p.task_id,
+                    temp_path,
+                    version,
+                    used_range_restart,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        if let Some(preserve) = preserve_stage {
+                            *preserve = false;
                         }
                     }
-                    Ok::<(), DownloadError>(())
-                };
-                if let Err(cleanup_error) = cleanup.await {
-                    crate::logger::report_warning(
-                        "http-download",
-                        "discard checksum-invalid partial",
-                        &cleanup_error,
-                    );
+                    Err(cleanup_error) => {
+                        crate::logger::report_warning(
+                            "http-download",
+                            "discard checksum-invalid partial",
+                            &cleanup_error,
+                        );
+                    }
                 }
                 return Err(error);
             }
-            Err(error) => return Err(error),
         };
         log_info!("[download] task {} checksum ok", p.task_id);
-        verified_hash = Some(hash);
+        staged_hash = Some(hash);
+        staged_version = Some(version);
+    }
+
+    if !used_range_restart
+        && let Some(reuse) = &spec_ref.reuse
+        && let Ok(size) = u64::try_from(actual_total)
+    {
+        let adopted = if let Some(digest) = staged_hash
+            .as_deref()
+            .and_then(|hash| hash.strip_prefix("sha256="))
+        {
+            let adopted = reuse
+                .try_reuse(&p.db, &p.task_id, &p.cancel_token, digest, Some(size))
+                .await?;
+            if adopted.is_some()
+                && let Some(version) = staged_version.take()
+            {
+                discard_staged_file(&p.task_id, temp_path, version).await;
+            }
+            adopted
+        } else {
+            let (adopted, stage) = reuse
+                .try_reuse_staged(
+                    &p.db,
+                    &p.task_id,
+                    &p.cancel_token,
+                    temp_path,
+                    size,
+                    staged_hash.as_deref().zip(staged_version.as_ref()),
+                )
+                .await?;
+            if let Some((digest, version)) = stage
+                && staged_version.is_none()
+            {
+                if reuse.record_sha256 {
+                    staged_hash = Some(crate::file_hash::hash_spec(HashAlgorithm::Sha256, &digest));
+                }
+                staged_version = Some(version);
+            }
+            adopted
+        };
+        if let Some(output) = adopted {
+            if actual_use_segments {
+                discard_reused_segments(&p.db, &p.task_id).await;
+            }
+            return Err(DownloadError::ReusedFile {
+                size: output.size,
+                name: output.file_name,
+                save_dir: output.save_dir,
+                after_transfer: true,
+            });
+        }
+        if p.cancel_token.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
     }
 
     // F034: rename 前对临时文件做 sync_all，确保内核页缓存已持久化到存储介质。
@@ -6262,12 +6402,12 @@ async fn run_download_inner(
         *preserve = false;
     }
     // Publish the hash only when the file it describes has been installed.
-    if let Some(hash) = verified_hash
+    if let Some(hash) = staged_hash
         && let Err(error) = p.db.set_task_file_hash(&p.task_id, &hash).await
     {
         crate::logger::report_warning("http-download", "record verified file hash", &error);
     }
-    if range_restart.is_some() {
+    if used_range_restart {
         // The replacement is verified and renamed; the checkpoint path is still guarded.
         if let Err(error) = discard_segment_data(&p.db, &p.task_id, checkpoint_path).await {
             crate::logger::report_warning("http-download", "clean old HTTP checkpoint", &error);
