@@ -49,6 +49,7 @@ jobs:
               - 'native/**'
               - 'crates/**'
               - 'scripts/desktop-dev/**'
+              - 'packaging/uos/**'
               - 'assets/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -184,7 +185,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install system dependencies
+      - &linux-desktop-deps
+        name: Install system dependencies
         run: |
           sudo apt-get update -y
           sudo apt-get install -y \
@@ -227,8 +229,23 @@ jobs:
       # 发布对齐：Linux 桌面包与 release.yml build-linux 同一条命令（同 runner 镜像）。agent 的
       # desktop 特性与 GPUI 同次构建时依赖特性合并（v0.5.8 ashpd tokio+async-io compile_error），
       # 只有这条组合能暴露。check 不做代码生成，几分钟内完成。
-      - name: release desktop build combination (check)
+      - &linux-desktop-check
+        name: release desktop build combination (check)
         run: cargo check --locked -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh --features fluxdown_agent/desktop --bins
+
+  linux-arm64:
+    name: UOS desktop (ARM64)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - *linux-desktop-deps
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-linux-arm64
+      - *linux-desktop-check
 
   windows-tls:
     name: Windows download TLS (${{ matrix.runner }})

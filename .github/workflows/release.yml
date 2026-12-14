@@ -988,14 +988,18 @@ jobs:
 
           exit "$FAIL"
 
-  # ── 并行 Job 3: GPUI 桌面客户端 Linux x64：tar.gz / AppImage / deb / Arch ──
+  # ── 并行 Job 3: Linux x64 通用包；稳定版另产 x64 / ARM64 统信商店 deb ──
   # ubuntu-22.04 构建（glibc 2.35 基线，兼容面与 Flutter 时代一致）；打包逻辑与运行期布局
   # 说明见 scripts/package_gpui_linux.sh（AppRun 保持挂载直到常驻 agent/daemon 退出）。
   build-linux:
-    name: Build Linux (x64)
-    runs-on: ubuntu-22.04
+    name: Build Linux (${{ matrix.arch }})
     needs: [changes]
     if: needs.changes.outputs.app == 'true' && !contains(format(',{0},', needs.changes.outputs.reuse), ',app,')
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.changes.outputs.prerelease == 'false' && '["x64","arm64"]' || '["x64"]') }}
+    runs-on: ${{ matrix.arch == 'x64' && 'ubuntu-22.04' || 'ubuntu-22.04-arm' }}
     env:
       CARGO_HTTP_MULTIPLEXING: "false"
       CARGO_NET_RETRY: "10"
@@ -1022,7 +1026,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: gpui-x86_64-unknown-linux-gnu
+          key: gpui-${{ matrix.arch == 'x64' && 'x86_64' || 'aarch64' }}-unknown-linux-gnu
           cache-on-failure: true
           save-if: ${{ github.ref_type != 'tag' }}
 
@@ -1038,12 +1042,14 @@ jobs:
             --features fluxdown_agent/desktop --bins
 
       - name: Download appimagetool
+        if: matrix.arch == 'x64'
         run: |
           wget -qO "$RUNNER_TEMP/appimagetool" \
             "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
           chmod +x "$RUNNER_TEMP/appimagetool"
 
       - name: Package
+        if: matrix.arch == 'x64'
         env:
           VERSION: ${{ needs.changes.outputs.version }}
           BIN_DIR: target/release
@@ -1053,6 +1059,7 @@ jobs:
       # 安装冒烟：deb 能装（依赖可解析）、四个二进制同目录、/usr/bin 入口解析到 /opt/fluxdown、
       # .desktop 合法、动态库无缺失。
       - name: Verify deb install layout
+        if: matrix.arch == 'x64'
         run: |
           sudo apt-get install -y ./build/installer/FluxDown-*-linux-x64.deb
           for bin in fluxdown-desktop fluxdown-agent fluxdownd fluxdown_nmh; do test -x "/opt/fluxdown/$bin"; done
@@ -1075,24 +1082,29 @@ jobs:
       - name: Verify UOS deb install layout
         if: ${{ !contains(needs.changes.outputs.version, '-') }}
         run: |
-          sudo apt-get remove -y fluxdown
-          sudo apt-get install -y ./build/installer/FluxDown-*-uos-x64.deb
+          if [[ "${{ matrix.arch }}" == x64 ]]; then sudo apt-get remove -y fluxdown; fi
+          deb="./build/installer/FluxDown-${{ needs.changes.outputs.version }}-uos-${{ matrix.arch }}.deb"
+          test "$(dpkg-deb -f "$deb" Architecture)" = "$(dpkg --print-architecture)"
+          sudo apt-get install -y "$deb"
           app=/opt/apps/com.fluxdown.app
           for bin in fluxdown-desktop fluxdown-agent fluxdownd fluxdown_nmh; do test -x "$app/files/bin/$bin"; done
-          python3 -m json.tool "$app/info" >/dev/null
+          jq -e --arg arch "$(dpkg --print-architecture)" --arg version "${{ needs.changes.outputs.version }}" \
+            '.appid == "com.fluxdown.app" and .arch == [$arch] and .version == $version' "$app/info"
           desktop-file-validate "$app/entries/applications/com.fluxdown.app.desktop"
           test -f "$app/entries/icons/hicolor/scalable/apps/com.fluxdown.app.svg"
-          if dpkg-deb --ctrl-tarfile build/installer/FluxDown-*-uos-x64.deb | tar -t | grep -E 'preinst|postinst|prerm|postrm'; then
+          if dpkg-deb --ctrl-tarfile "$deb" | tar -t | grep -E 'preinst|postinst|prerm|postrm'; then
             echo "::error::UOS store package must not ship maintainer scripts"; exit 1
           fi
           if dpkg -L com.fluxdown.app | grep -v -E '^/(\.|opt|opt/apps|opt/apps/com\.fluxdown\.app(/.*)?)$'; then
             echo "::error::UOS store package installs outside /opt/apps/com.fluxdown.app"; exit 1
           fi
-          if ldd "$app/files/bin/fluxdown-desktop" "$app/files/bin/fluxdown-agent" "$app/files/bin/fluxdownd" | grep "not found"; then
+          ldd "$app/files/bin/"* > "$RUNNER_TEMP/uos-libs"
+          if grep "not found" "$RUNNER_TEMP/uos-libs"; then
             echo "::error::missing shared libraries"; exit 1
           fi
 
       - name: Upload Linux AppImage artifact
+        if: matrix.arch == 'x64'
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
@@ -1102,6 +1114,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Linux deb artifact
+        if: matrix.arch == 'x64'
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
@@ -1111,6 +1124,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Linux Arch package artifact
+        if: matrix.arch == 'x64'
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
@@ -1125,11 +1139,12 @@ jobs:
         with:
           overwrite: true
           retention-days: 14
-          name: linux-uos-deb
-          path: build/installer/FluxDown-*-uos-x64.deb
+          name: linux-uos-deb-${{ matrix.arch }}
+          path: build/installer/FluxDown-*-uos-${{ matrix.arch }}.deb
           if-no-files-found: error
 
       - name: Upload Linux portable artifact
+        if: matrix.arch == 'x64'
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
@@ -2055,6 +2070,13 @@ jobs:
           path: release-assets/
           merge-multiple: true
 
+      - name: Require both UOS packages before sealing stable desktop assets
+        if: needs.changes.outputs.prerelease == 'false'
+        run: |
+          for arch in x64 arm64; do
+            test -s "release-assets/FluxDown-${{ needs.changes.outputs.version }}-uos-$arch.deb"
+          done
+
       - name: Download macOS artifacts
         uses: actions/download-artifact@v4
         with:
@@ -2524,6 +2546,94 @@ jobs:
         run: |
           gh release view "$TAG" --json isDraft,isPrerelease,name,url,body > "$RUNNER_TEMP/release.json"
           python3 .github/scripts/release_notify_qq.py "$RUNNER_TEMP/release.json"
+
+  # 统信账号只传给最后一步。演练只读，转正时从 Release 取包，兼容其他组件补齐后才转正。
+  uos-store:
+    name: UOS Store (x64 + ARM64)
+    runs-on: ubuntu-24.04
+    needs: [changes, publish-release]
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 30
+    if: >-
+      always() && !cancelled() && needs.publish-release.result == 'success' &&
+      needs.changes.outputs.prerelease == 'false' && needs.changes.outputs.is_highest_stable == 'true' &&
+      ((needs.changes.outputs.rehearsal == 'true' && needs.changes.outputs.app == 'true') ||
+       (needs.changes.outputs.rehearsal == 'false' && needs.publish-release.outputs.was_draft == 'true'))
+    env:
+      VERSION: ${{ needs.changes.outputs.version }}
+      REHEARSAL: ${{ needs.changes.outputs.rehearsal }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Download rehearsal packages and manifest
+        if: env.REHEARSAL == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "{linux-uos-deb-*,rehearsal-sums-app}"
+          path: uos
+          merge-multiple: true
+
+      - name: Select and verify stable desktop assets
+        id: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          mkdir -p uos
+          cd uos
+          x64="FluxDown-$VERSION-uos-x64.deb"
+          arm="FluxDown-$VERSION-uos-arm64.deb"
+          if [[ "$REHEARSAL" == false ]]; then
+            gh release view "v$VERSION" --json isDraft,isPrerelease,assets > "$RUNNER_TEMP/release.json"
+            jq -e '.isDraft == false and .isPrerelease == false' "$RUNNER_TEMP/release.json"
+            if ! jq -e 'any(.assets[]; .name == "SHA256SUMS-app.txt")' "$RUNNER_TEMP/release.json"; then
+              echo "No desktop component in this release"
+              exit 0
+            fi
+            gh release download "v$VERSION" -p SHA256SUMS-app.txt -p "$x64" -p "$arm"
+          fi
+          awk -v a="$x64" -v b="$arm" '$2==a {x++} $2==b {y++} $2==a || $2==b {print} END {exit !(x==1 && y==1)}' \
+            SHA256SUMS-app.txt | sha256sum --strict -c -
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout reviewed UOS publisher library
+        if: steps.assets.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: guanzi008/appstore
+          ref: cf7a44cab9064571a2f366e8660f8c14eea70763
+          path: publisher
+          sparse-checkout: |
+            appstore
+            openGA
+          persist-credentials: false
+
+      - name: Install publisher runtime and test update plans
+        if: steps.assets.outputs.ready == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-requests python3-openpyxl
+          PYTHONPATH="$PWD/publisher" /usr/bin/python3 .github/scripts/test_release_uos.py
+
+      - name: Validate UOS listing or submit both packages for review
+        if: steps.assets.outputs.ready == 'true'
+        env:
+          UOS_USERNAME: ${{ secrets.UOS_USERNAME }}
+          UOS_PASSWORD: ${{ secrets.UOS_PASSWORD }}
+        run: |
+          if [[ -z "$UOS_USERNAME" && -z "$UOS_PASSWORD" ]]; then
+            echo "::warning::UOS submission disabled until UOS_USERNAME and UOS_PASSWORD are configured"
+            exit 0
+          fi
+          args=()
+          if [[ "$REHEARSAL" == false ]]; then args+=(--submit); fi
+          PYTHONPATH="$PWD/publisher" /usr/bin/python3 -u .github/scripts/release_uos.py "$VERSION" "${args[@]}"
 
   # ── Homebrew Cask：稳定版转正后更新 zerx-lab/homebrew-tap 的 Casks/fluxdown.rb ──
   # 判定与渲染见 .github/scripts/release_homebrew.py：只认已转正的稳定版、带 app 完成哨兵、

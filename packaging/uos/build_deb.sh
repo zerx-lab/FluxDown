@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# 统信 UOS / deepin 应用商店 deb（x64）：按商店打包规范重排 GPUI 客户端，随正式版发布为
-# FluxDown-<ver>-uos-x64.deb（release.yml build-linux）；名字不以 -linux-x64.deb 结尾，
-# 官网 /api/release 与应用内更新只取官方包。上架时把该资产手动上传到 appstore-dev.uniontech.com。
+# 统信 UOS / deepin 应用商店 deb：按商店打包规范重排 GPUI 客户端，随正式版发布为
+# FluxDown-<ver>-uos-{x64,arm64}.deb。保留 uos 前缀，避免官网和应用内更新误选商店包。
 #
 # 与官方 deb（scripts/package_gpui_linux.sh）的差异：
 # - 包名 = appid `com.fluxdown.app`，文件全部在 /opt/apps/com.fluxdown.app/{info,entries,files}，
@@ -13,7 +12,7 @@
 #
 # 用法：VERSION=0.6.9 BIN_DIR=target/release OUT_DIR=build/installer \
 #       packaging/uos/build_deb.sh
-# 依赖：dpkg-deb（macOS 上可在 debian 容器里跑）。
+# 依赖：dpkg-deb、od。默认按本机架构打包，交叉构建时显式指定 DEB_ARCH。
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -30,6 +29,14 @@ if [[ ! $VERSION =~ ^[0-9]+(\.[0-9]+){2,3}$ ]]; then
   exit 1
 fi
 
+DEB_ARCH=${DEB_ARCH:-$(dpkg --print-architecture)}
+# ELF64 little-endian 的 e_machine（偏移 18），避免把不同架构的兄弟进程混进同一包。
+case "$DEB_ARCH" in
+  amd64) suffix=x64; machine=3e00 ;;
+  arm64) suffix=arm64; machine=b700 ;;
+  *) echo "Unsupported UOS architecture: $DEB_ARCH" >&2; exit 1 ;;
+esac
+
 mkdir -p "$OUT_DIR"
 OUT_DIR=$(cd "$OUT_DIR" && pwd)
 WORK=$(mktemp -d)
@@ -41,6 +48,11 @@ mkdir -p "$ROOT/DEBIAN" "$APP/files/bin" "$APP/entries/applications" \
   "$APP/entries/icons/hicolor/scalable/apps"
 
 for bin in "${BINS[@]}"; do
+  header=$(od -An -v -tx1 -N20 "$BIN_DIR/$bin" | tr -d '[:space:]')
+  if [[ $header != 7f454c460201* || ${header:36:4} != "$machine" ]]; then
+    echo "$bin is not a $DEB_ARCH ELF64 binary" >&2
+    exit 1
+  fi
   install -m 0755 "$BIN_DIR/$bin" "$APP/files/bin/$bin"
 done
 install -m 0644 "$ICON_SVG" "$APP/entries/icons/hicolor/scalable/apps/$APPID.svg"
@@ -71,7 +83,7 @@ cat >"$APP/info" <<EOF
   "appid": "$APPID",
   "name": "FluxDown",
   "version": "$VERSION",
-  "arch": ["amd64"],
+  "arch": ["$DEB_ARCH"],
   "permissions": {
     "autostart": true,
     "notification": true,
@@ -90,7 +102,7 @@ INSTALLED_KB=$(du -sk "$ROOT/opt" | awk '{print $1}')
 cat >"$ROOT/DEBIAN/control" <<EOF
 Package: $APPID
 Version: $VERSION
-Architecture: amd64
+Architecture: $DEB_ARCH
 Maintainer: FluxDown Team <contact@fluxdown.app>
 Homepage: https://fluxdown.com
 Section: net
@@ -105,6 +117,6 @@ Description: Free IDM-alternative download manager
  with multi-threaded acceleration and seamless browser integration.
 EOF
 
-DEB_OUT="$OUT_DIR/FluxDown-${VERSION}-uos-x64.deb"
+DEB_OUT="$OUT_DIR/FluxDown-${VERSION}-uos-${suffix}.deb"
 dpkg-deb -Zxz --build --root-owner-group "$ROOT" "$DEB_OUT"
 ls -la "$DEB_OUT"
