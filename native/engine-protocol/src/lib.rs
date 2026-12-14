@@ -254,6 +254,7 @@ pub fn task_info_to_dto(task: TaskInfo) -> TaskDto {
         ignore_tls_errors: task.ignore_tls_errors,
         file_missing: task.file_missing,
         is_directory: task.is_directory,
+        duplicate_download: task.duplicate_download,
         completed_at: task.completed_at,
         file_hash: task.file_hash,
         referrer: task.referrer,

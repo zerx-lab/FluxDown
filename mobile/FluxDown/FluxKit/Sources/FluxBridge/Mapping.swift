@@ -90,7 +90,9 @@ extension TaskDto {
             btFirstLastPiecesFirst: btFirstLastPiecesFirst,
             btDownloadLimitBps: btDownloadLimitBps,
             seedUploadLimitBps: seedUploadLimitBps,
-            btSuperSeeding: btSuperSeeding
+            btSuperSeeding: btSuperSeeding,
+            duplicateDownload: duplicateDownload,
+            requestMethod: requestMethod
         )
     }
 }
@@ -431,6 +433,7 @@ extension CreateTaskRequest {
             saveSiteAuth: saveSiteAuth,
             unattended: false,
             offeredSaveDir: offeredSaveDir,
+            freshDownload: freshDownload,
             nameIsHint: false
         )
     }

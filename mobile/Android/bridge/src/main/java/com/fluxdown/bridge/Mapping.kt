@@ -186,6 +186,8 @@ internal fun TaskDto.toCore() = Task(
     btDownloadLimitBps = btDownloadLimitBps,
     seedUploadLimitBps = seedUploadLimitBps,
     btSuperSeeding = btSuperSeeding,
+    duplicateDownload = duplicateDownload,
+    requestMethod = requestMethod,
 )
 
 internal fun SegmentDto.toCore() = Segment(
@@ -463,6 +465,7 @@ internal fun CreateTaskRequest.toDto() = CreateTaskRequestDto(
     saveSiteAuth = saveSiteAuth,
     offeredSaveDir = offeredSaveDir,
     unattended = unattended,
+    freshDownload = freshDownload,
     nameIsHint = nameIsHint,
 )
 

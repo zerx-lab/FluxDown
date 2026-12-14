@@ -32,11 +32,16 @@ const MAX_MARKED_FILES: usize = 50_000;
 /// `host_url` 为下载源地址、`referrer` 为来源页（均可为空）。目录会被递归展开，
 /// 符号链接不跟随。`keep_mtime` 为 `true` 时标记不得改变文件修改时间（已设为
 /// 服务器时间的产物）；仅 Windows 需要额外回写。
-pub fn spawn_mark_downloaded(path: PathBuf, host_url: String, referrer: String, keep_mtime: bool) {
+pub fn spawn_mark_downloaded(
+    path: PathBuf,
+    host_url: String,
+    referrer: String,
+    keep_mtime: bool,
+) -> Option<tokio::task::JoinHandle<()>> {
     if !cfg!(any(windows, target_os = "macos")) {
-        return;
+        return None;
     }
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let collected = tokio::task::spawn_blocking(move || {
             if !platform::policy_allows_marking() {
                 return Vec::new();
@@ -55,7 +60,7 @@ pub fn spawn_mark_downloaded(path: PathBuf, host_url: String, referrer: String, 
             return;
         }
         platform::apply(files, host_url, referrer, keep_mtime).await;
-    });
+    }))
 }
 
 /// 展开目标：文件 → 自身；目录 → 其下全部普通文件（不跟随符号链接）。

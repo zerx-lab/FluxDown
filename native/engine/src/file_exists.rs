@@ -36,6 +36,7 @@ pub enum ExistsDecision {
     Rename,
     Overwrite,
     Skip,
+    Reuse,
 }
 
 impl ExistsDecision {
@@ -44,6 +45,7 @@ impl ExistsDecision {
             "rename" => Self::Rename,
             "overwrite" => Self::Overwrite,
             "skip" => Self::Skip,
+            "sha256-reuse" => Self::Reuse,
             _ => Self::None,
         }
     }
@@ -54,11 +56,12 @@ impl ExistsDecision {
             Self::Rename => "rename",
             Self::Overwrite => "overwrite",
             Self::Skip => "skip",
+            Self::Reuse => "sha256-reuse",
         }
     }
 
     pub(crate) fn has_unowned_path(self) -> bool {
-        self == Self::Skip
+        matches!(self, Self::Skip | Self::Reuse)
     }
 
     /// 询问答复对应的持久化决定；`Cancel` 不持久化。
@@ -121,7 +124,7 @@ pub fn decide(facts: &ExistsFacts) -> ExistsAction {
     }
     let skip_ok = facts.support == AskSupport::WithSkip;
     let wants_skip = match facts.decision {
-        ExistsDecision::Skip => true,
+        ExistsDecision::Skip | ExistsDecision::Reuse => true,
         ExistsDecision::None => facts.global == FileExistsBehavior::Skip && skip_ok,
         ExistsDecision::Rename | ExistsDecision::Overwrite => false,
     };
@@ -134,7 +137,7 @@ pub fn decide(facts: &ExistsFacts) -> ExistsAction {
     match facts.decision {
         ExistsDecision::Rename => return ExistsAction::Dedup,
         ExistsDecision::Overwrite => return ExistsAction::Overwrite,
-        ExistsDecision::Skip | ExistsDecision::None => {}
+        ExistsDecision::Skip | ExistsDecision::Reuse | ExistsDecision::None => {}
     }
     match facts.global {
         FileExistsBehavior::Rename => ExistsAction::Dedup,

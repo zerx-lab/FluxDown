@@ -759,11 +759,20 @@ async fn rss_tasks_following_the_default_dir_reach_archive_plugins() {
         );
         drain_one_rss_event(&mut engine, &mut rss_rx).await;
 
-        let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
-            .await
-            .expect("task finishes")
-            .expect("done channel open");
-        engine.manager.on_task_done(&done).await;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let done = done_rx.recv().await.expect("done channel open");
+                engine.manager.on_task_done(&done).await;
+                if matches!(
+                    done.phase,
+                    fluxdown_engine::download_manager::TaskDonePhase::Finished
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("task finishes");
         let tasks = engine.db.load_all_tasks().await.expect("tasks");
         let task = tasks
             .iter()

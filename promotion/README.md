@@ -14,7 +14,7 @@
 | headless Web UI | `fluxdown-agent --server` + `fluxdownd`，端口 17800 | `docker/docker-compose.yml`；当前架构见根 README |
 | 公共镜像 | ✅ `ghcr.io/zerx-lab/fluxdown-server`，**多架构 amd64 + arm64** | `release.yml:1678`；GHCR manifest list 实测 |
 | aria2 JSON-RPC | ✅ 覆盖官方 36 方法全集，27 个真实实现 | `native/api/src/aria2.rs:633-670`、`jsonrpc.rs:137-180` |
-| MCP 端点 | ✅ `POST /mcp`，14 个工具，支持选择画质和 BT 文件，桌面默认仅 `127.0.0.1` + token | `native/api/src/mcp.rs` |
+| MCP 端点 | ✅ `POST /mcp`，15 个工具，支持选择画质和 BT 文件，桌面默认仅 `127.0.0.1` + token | `native/api/src/mcp.rs` |
 | crates.io | ❌ 无 `fluxdown` crate（影响 awesome-rust 条目模板） | crates.io API |
 
 > **架构更正**：早期文档写「镜像仅 linux/amd64」是错的。commit `14a9fc6`(2026-07-10) 起

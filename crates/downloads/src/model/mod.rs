@@ -337,12 +337,15 @@ pub(crate) struct DownloadTaskView {
     pub(crate) runtime_connected: bool,
     pub(crate) eta_seconds: Option<u64>,
     pub(crate) created_at_secs: i64,
+    /// 当前已完成任务的有效 Unix 秒；0 = 未完成或时间未知。组代理取成员最大值。
     pub(crate) completed_at_secs: i64,
     pub(crate) kind: FileKind,
     pub(crate) protocol: TaskProtocol,
     pub(crate) progress: f32,
     pub(crate) progress_label: String,
     pub(crate) state: TaskState,
+    /// 完成时通过 SHA-256 匹配并复用已有文件；不改变任务状态。
+    pub(crate) duplicate_download: bool,
     /// 引擎原始 status 为 5（准备中：探测 / 解析 / 分配），已占并发名额，智能排序归入活跃档。
     pub(crate) preparing: bool,
     /// 队列内插入序（`TaskDto::queue_order`，每队列 MAX+1）；打破同一秒批量添加的平局。
@@ -410,6 +413,9 @@ impl DownloadTaskView {
             task.status,
             &task.url,
         );
+        if task.status == 3 && task.is_directory {
+            view.kind = FileKind::Directory;
+        }
         if view.state == TaskState::Completed {
             // Match Web's positive safe-integer Unix seconds; no date fallback.
             view.completed_at_secs = task
@@ -420,6 +426,7 @@ impl DownloadTaskView {
                 .filter(|seconds| (1..=(1_i64 << 53) - 1).contains(seconds))
                 .unwrap_or(0);
         }
+        view.duplicate_download = task.duplicate_download;
         view.queue_order = task.queue_order;
         view.origin_url.clone_from(&task.origin_url);
         view.referrer.clone_from(&task.referrer);
@@ -528,6 +535,7 @@ impl DownloadTaskView {
             progress,
             progress_label: format!("{:.1}%", progress * 100.0),
             state: TaskState::from_status(status),
+            duplicate_download: false,
             preparing: status == 5,
             queue_order: 0,
             queue_key: None,
@@ -754,6 +762,34 @@ mod tests {
         assert!(probing.metadata_pending);
         assert!(probing.name.is_empty());
         assert_eq!(probing.protocol, TaskProtocol::Bt);
+    }
+
+    #[test]
+    fn directory_icon_requires_completed_host_confirmed_artifact() {
+        use fluxdown_ui_icon_pack::FileKind;
+
+        let mut task = serde_json::from_value::<fluxdown_protocol::TaskDto>(json!({
+            "taskId":"artifact","url":"torrent-file://artifact","fileName":"movie.mp4",
+            "saveDir":"/data","status":3,"downloadedBytes":12,"totalBytes":12,
+            "errorMessage":"","createdAt":"1","proxyUrl":"","queueId":"main","checksum":"",
+            "isDirectory":true
+        }))
+        .expect("directory artifact");
+        let directory = DownloadTaskView::local(&task, None, false);
+        assert_eq!(directory.kind, FileKind::Directory);
+        assert_eq!(directory.extension(), Some("mp4"));
+        task.status = 1;
+        assert_eq!(
+            DownloadTaskView::local(&task, None, false).kind,
+            FileKind::Video
+        );
+        task.status = 3;
+        task.is_directory = false;
+        task.file_name = "No extension".to_owned();
+        assert_eq!(
+            DownloadTaskView::local(&task, None, false).kind,
+            FileKind::of_name("No extension"),
+        );
     }
 
     #[test]

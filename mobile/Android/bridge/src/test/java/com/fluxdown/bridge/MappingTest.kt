@@ -112,6 +112,21 @@ class MappingTest {
     }
 
     @Test
+    fun taskDtoPreservesActualDirectoryFact() {
+        assertFalse(task(status = 3, seeding = 0).toCore().isDirectory)
+        val directory = task(status = 3, seeding = 0, isDirectory = true).toCore()
+        assertTrue(directory.isDirectory)
+    }
+
+    @Test
+    fun taskDtoKeepsDuplicateDownloadCompleted() {
+        val duplicate = task(status = 3, seeding = 0, duplicateDownload = true).toCore()
+        assertEquals(TaskStatus.Completed, duplicate.status)
+        assertTrue(duplicate.duplicateDownload)
+        assertFalse(task(status = 3, seeding = 0).toCore().duplicateDownload)
+    }
+
+    @Test
     fun unsignedFieldsConvertToLong() {
         val runtime = TaskRuntimeDto("t", ULong.MAX_VALUE.shr(1), 3u, null, 10, emptyList(), null).toCore()
         assertEquals(Long.MAX_VALUE, runtime.sampleSequence)
@@ -389,9 +404,9 @@ class MappingTest {
     )
 
     @Test
-    fun taskMappingPreservesDirectoryFlag() {
-        assertFalse(task(status = 3, seeding = 0).toCore().isDirectory)
-        assertTrue(task(status = 3, seeding = 0, isDirectory = true).toCore().isDirectory)
+    fun taskDtoPreservesCapturedRequestMethod() {
+        assertEquals("POST", task(status = 4, seeding = 0, requestMethod = "POST").toCore().requestMethod)
+        assertEquals("", task(status = 4, seeding = 0).toCore().requestMethod)
     }
 
     private fun task(
@@ -403,6 +418,8 @@ class MappingTest {
         seedUploadLimitBps: Long = 0,
         btSuperSeeding: Boolean = false,
         isDirectory: Boolean = false,
+        duplicateDownload: Boolean = false,
+        requestMethod: String = "",
     ) = TaskDto(
         taskId = "t1", url = "https://example.com/a.bin", originUrl = "", fileName = "a.bin", saveDir = "/data",
         status = status, downloadedBytes = 5, totalBytes = 10, errorMessage = "", createdAt = 1_700_000_000,
@@ -413,6 +430,7 @@ class MappingTest {
         seedingMessage = "", seedingTimeSecs = 0,
         btSequential = btSequential, btFirstLastPiecesFirst = btFirstLastPiecesFirst,
         btDownloadLimitBps = btDownloadLimitBps, seedUploadLimitBps = seedUploadLimitBps, btSuperSeeding = btSuperSeeding,
-        requestMethod = "",
+        duplicateDownload = duplicateDownload,
+        requestMethod = requestMethod,
     )
 }

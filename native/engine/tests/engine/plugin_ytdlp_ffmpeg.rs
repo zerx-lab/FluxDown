@@ -59,7 +59,7 @@ async fn make_sample_webm(bridge: &EngineBridge, jail: &Path, name: &str) {
     let out = bridge
         .run_ffmpeg(
             "test@ff",
-            jail.to_path_buf(),
+            jail.to_path_buf().into(),
             FfmpegSpec {
                 args: vec![
                     "-f",
@@ -122,7 +122,7 @@ async fn make_sample(
     let out = bridge
         .run_ffmpeg(
             "test@ff",
-            jail.to_path_buf(),
+            jail.to_path_buf().into(),
             FfmpegSpec {
                 args: args.into_iter().map(String::from).collect(),
                 subdir: None,
@@ -143,7 +143,7 @@ async fn probe_stream_codecs(
     let out = bridge
         .run_ffprobe(
             "test@ff",
-            jail.to_path_buf(),
+            jail.to_path_buf().into(),
             FfmpegSpec {
                 args: [
                     "-v",
@@ -229,7 +229,7 @@ async fn run_on_done(
     };
     let host = HostContext {
         ffmpeg_permitted: true,
-        ffmpeg_root: Some(jail.to_path_buf()),
+        ffmpeg_root: Some(jail.to_path_buf().into()),
         ..Default::default()
     };
     // invoke_hook 为 fire-and-forget（吞错仅记日志）：await 完成后由产物断言判定成败。

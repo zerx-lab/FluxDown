@@ -101,11 +101,15 @@ data class Task(
             status == TaskStatus.Preparing || isSeeding
 
     /** `blob:` / `data:` 链接只存在于发起它的浏览器标签页上下文，引擎无法恢复或重试。 */
-    val isBrowserOnlyUrl: Boolean
-        get() {
-            val trimmed = url.trimStart()
-            return trimmed.startsWith("blob:", ignoreCase = true) || trimmed.startsWith("data:", ignoreCase = true)
-        }
+    val isBrowserOnlyUrl: Boolean get() = isBrowserOnly(url)
+
+    /** 重新下载时主机同时校验当前链接和原始链接。 */
+    val hasBrowserOnlySource: Boolean get() = isBrowserOnlyUrl || isBrowserOnly(originUrl)
+
+    private fun isBrowserOnly(value: String): Boolean {
+        val trimmed = value.trimStart()
+        return trimmed.startsWith("blob:", ignoreCase = true) || trimmed.startsWith("data:", ignoreCase = true)
+    }
 
     /** 可恢复：已暂停 / 失败（排除浏览器本地链接），或可恢复做种的已完成任务。 */
     val canResume: Boolean

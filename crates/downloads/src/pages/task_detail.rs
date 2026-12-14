@@ -233,12 +233,16 @@ pub struct TaskDetailView {
     file_hash_noted: Option<String>,
     /// 非零 = 复制按钮显示「已复制」。
     file_hash_copied: u32,
-    /// 已为其排过「打开即计算」的任务 id：每次打开（含切换回来）只自动发起一次，失败后不反复重试。
-    file_hash_auto: Option<String>,
+    /// 每次打开（含切换回来）只自动发起一次；取消停留期不算发起，失败后不反复重试。
+    file_hash_auto_started: bool,
     /// 打开即计算正在停留期（尚未发起请求）：行内照样显示「计算中」。
     file_hash_pending: bool,
     /// 常规页「来源构成」的粒子进度环；独立小视图，动画帧只重建它自己。
     source_ring: Entity<ParticleRing>,
+    file_hash_expected: Entity<InputState>,
+    file_hash_completion: Option<i64>,
+    file_hash_generation: u64,
+    file_hash_verification: Option<hash::FileHashVerification>,
 }
 
 impl EventEmitter<TaskDetailEvent> for TaskDetailView {}
@@ -319,6 +323,7 @@ impl TaskDetailView {
             Self::seed_input(window, cx, |t| parse_seed_minutes(t).is_some(), "1440");
         let seed_upload_limit =
             Self::seed_input(window, cx, |t| parse_seed_upload_limit(t).is_some(), "0");
+        let file_hash_expected = Self::new_hash_expected_input(window, cx);
 
         cx.observe(&translator, |this, translator, cx| {
             this.strings = DownloadStrings::from_translator(translator.read(cx));
@@ -374,9 +379,13 @@ impl TaskDetailView {
             file_hash_task: None,
             file_hash_noted: None,
             file_hash_copied: 0,
-            file_hash_auto: None,
+            file_hash_auto_started: false,
             file_hash_pending: false,
             source_ring: cx.new(|_| ParticleRing::new()),
+            file_hash_expected,
+            file_hash_completion: None,
+            file_hash_generation: 0,
+            file_hash_verification: None,
         };
         this.sync_file_hash(cx);
         Self::spawn_speed_ticker(cx);
@@ -418,7 +427,7 @@ impl TaskDetailView {
     }
 
     /// 切换承载的任务（停靠面板双击另一行时调用）；随后宿主应立即调用 [`Self::sync`]。
-    pub fn set_task(&mut self, task_id: String, cx: &mut Context<Self>) {
+    pub fn set_task(&mut self, task_id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.task_id == task_id {
             return;
         }
@@ -447,8 +456,11 @@ impl TaskDetailView {
         self.file_hash_task = None;
         self.file_hash_noted = None;
         self.file_hash_copied = 0;
-        self.file_hash_auto = None;
+        self.file_hash_auto_started = false;
         self.file_hash_pending = false;
+        self.file_hash_completion = None;
+        self.invalidate_file_hash_verification();
+        self.file_hash_expected = Self::new_hash_expected_input(window, cx);
         self.seed_baseline = None;
         self.fetch_activity(cx);
         cx.notify();
@@ -1654,9 +1666,10 @@ impl TaskDetailView {
                     cx,
                 ))
             })
-            .when(row.state == TaskState::Completed, |this| {
-                this.child(self.render_file_hash_row(&row, cx))
-            })
+            .when(
+                row.state == TaskState::Completed && !self.file_hash_is_directory(),
+                |this| this.child(self.render_file_hash_row(&row, cx)),
+            )
             .child(detail_row(self.t(cx, "taskProxy"), proxy, cx));
         if let Some(route) = route {
             list = list.child(detail_row(self.t(cx, "taskRoute"), route, cx));

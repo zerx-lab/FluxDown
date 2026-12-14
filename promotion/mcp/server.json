@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.zerx-lab/fluxdown",
   "title": "FluxDown",
-  "description": "Manage FluxDown downloads, queues and RSS feeds with 14 tools. Choose media quality and torrent files or use autoSelect for unattended downloads.",
+  "description": "Manage FluxDown downloads, queues and RSS feeds with 15 tools. Choose media quality and torrent files or use autoSelect for unattended downloads.",
   "websiteUrl": "https://fluxdown.com",
   "repository": {
     "url": "https://github.com/zerx-lab/FluxDown",

@@ -6111,6 +6111,16 @@ async fn do_segment(
         });
     }
     spec.persist_confirmed_ua(&used, db, task_id).await;
+    if safe_for_reuse
+        && sys_lease
+        && scope.owns_task_total
+        && actual_start == 0
+        && (resp.status() == reqwest::StatusCode::OK
+            || crate::downloader::parse_content_range_start(resp.headers()) == Some(0))
+        && let Some(reuse) = &spec.reuse
+    {
+        reuse.check_response(db, task_id, cancel, &resp).await?;
+    }
     if reuse_redirect && direct.is_none() && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         request_path.learn_redirect(url, resp.url().as_str());
     }
@@ -6968,7 +6978,9 @@ impl Drop for ProvisionalSegmentProgress<'_> {
 /// Only local persistence failures can replace cancellation during shutdown.
 fn record_shutdown_worker_event(event: WorkerEvent, final_error: &mut Option<DownloadError>) {
     if let WorkerEvent::Failed { error, .. } = event {
-        if matches!(error, DownloadError::Io(_) | DownloadError::Db(_)) {
+        if matches!(error, DownloadError::ReusedFile { .. }) {
+            *final_error = Some(error);
+        } else if matches!(error, DownloadError::Io(_) | DownloadError::Db(_)) {
             if matches!(final_error, None | Some(DownloadError::Cancelled)) {
                 *final_error = Some(error);
             } else {
@@ -7040,6 +7052,36 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn committed_reuse_wins_over_sibling_failure_during_worker_drain() {
+        let mut outcome = Some(DownloadError::Other("sibling segment failed".into()));
+        super::record_shutdown_worker_event(
+            super::WorkerEvent::Failed {
+                worker_id: 0,
+                seg_index: 0,
+                error: DownloadError::ReusedFile {
+                    size: 8,
+                    name: "existing.bin".into(),
+                    save_dir: "existing-directory".into(),
+                    after_transfer: false,
+                },
+            },
+            &mut outcome,
+        );
+        super::record_shutdown_worker_event(
+            super::WorkerEvent::Failed {
+                worker_id: 2,
+                seg_index: 2,
+                error: DownloadError::Io(std::io::Error::other("sibling checkpoint failed")),
+            },
+            &mut outcome,
+        );
+        assert!(matches!(
+            outcome,
+            Some(DownloadError::ReusedFile { size: 8, name, .. }) if name == "existing.bin"
+        ));
+    }
 
     #[tokio::test]
     async fn preallocate_file_len_preserves_data_and_never_shrinks_existing_file() {

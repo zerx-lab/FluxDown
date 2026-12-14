@@ -65,7 +65,7 @@
 | **批量导出 TXT** | 在下载列表多选或全选，或在新建下载的链接批次与解析出的文件清单中，选择「导出任务信息（.txt）」。支持桌面、Web、Android 和 iOS；解析后的插件清单仅在桌面、Web 和 iOS 完整版提供。 |
 | **RSS 与自动化** | 订阅过滤、无人值守下载、JavaScript 插件、受管 FFmpeg/yt-dlp 组件与任务事件 Webhook |
 | **远程设备** | 可选的 FluxCloud 账户、设置同步与远程任务管理，以及局域网设备配对和直连 |
-| **API 与 CLI** | REST/OpenAPI、aria2 兼容 JSON-RPC、含 14 个工具的 MCP，以及用于脚本或独立下载的 CLI |
+| **API 与 CLI** | REST/OpenAPI、aria2 兼容 JSON-RPC、含 15 个工具的 MCP，以及用于脚本或独立下载的 CLI |
 
 下载列表可同时导出选中的当前主机任务与 FluxCloud 远程任务，也支持仅导出远程任务。
 FluxCloud 远程任务的来源设备开启「包含下载地址」后，导出文件才包含这些任务的链接。
@@ -169,7 +169,7 @@ FluxDown 内置 **MCP 服务器**，AI 智能体（Claude Desktop、Cursor、Cli
 - **鉴权**：Bearer token（`Authorization: Bearer <token>` 或 `X-FluxDown-Token`），与管理 API 共用
 - **开启方式**：设置 → API 服务 → 打开 *MCP 端点*（自动生成 token）；headless 服务器默认开启
 
-### 工具（14 个）
+### 工具（15 个）
 
 | 工具 | 说明 |
 |---|---|
@@ -181,6 +181,7 @@ FluxDown 内置 **MCP 服务器**，AI 智能体（Claude Desktop、Cursor、Cli
 | `download_pause` / `download_resume` | 暂停 / 恢复单个任务 |
 | `download_pause_all` / `download_resume_all` | 暂停 / 恢复全部任务 |
 | `download_remove` | 删除任务，可选同时删除磁盘文件 |
+| `download_verify` | 将已完成文件的哈希与预期值比较 |
 | `queue_list` | 列出命名队列及其配置 |
 | `rss_list` | 列出 RSS 订阅及其配置与运行态 |
 | `rss_add` | 新增 RSS 订阅并开始定期抓取 |
