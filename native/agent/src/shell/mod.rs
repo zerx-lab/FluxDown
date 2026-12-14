@@ -745,12 +745,17 @@ async fn handle_action(
         TrayAction::Quit | TrayAction::SessionEnd => lifecycle.request_quit(),
         TrayAction::Restart => restart_agent(lifecycle),
         TrayAction::OpenUrls(urls) => {
-            let (not_added, unknown) = submit_opened_urls(urls, |method, params| {
-                gateway.dispatch_local(method, params)
-            })
-            .await;
-            if has_desktop_session(state.availability) && (not_added != 0 || unknown) {
-                gateway.notify_system_open_batch_issues(not_added, unknown);
+            let (not_added, unknown, delivery_notice) =
+                submit_opened_urls(urls, |method, params| {
+                    gateway.dispatch_local(method, params)
+                })
+                .await;
+            if has_desktop_session(state.availability) {
+                if let Some(key) = delivery_notice {
+                    gateway.notify_system_open_issue(key);
+                } else if not_added != 0 || unknown {
+                    gateway.notify_system_open_batch_issues(not_added, unknown);
+                }
             }
             if state.needs_window_for_system_open() {
                 state.show_window();
@@ -781,48 +786,56 @@ fn restart_agent(lifecycle: &Arc<Lifecycle>) {
     lifecycle.request_restart();
 }
 
-/// 与桌面进程处理系统交来的链接一致：`.torrent` 文件与可捕获链接都静默建任务，并声明来源
-/// 关联（[`OpenAssociation`]），已被用户关闭的关联由网关拦截。
-///
-/// [`OpenAssociation`]: fluxdown_protocol::capture_link::OpenAssociation
-async fn submit_opened_urls(gateway: &crate::gateway::GatewayService, urls: Vec<String>) {
-    use fluxdown_protocol::capture_link::{
-        OpenAssociation, is_capture_url, system_link_capture_params, torrent_file_path,
+/// 与桌面进程一致，系统打开的 `.torrent` 文件与链接按来源关联提交，由网关拦截已关闭的关联。
+/// 批量打开汇总托盘尚未报告的结果；单个打开保留路由投递提示。
+async fn submit_opened_urls<F>(
+    urls: Vec<String>,
+    mut dispatch: impl FnMut(&'static str, Value) -> F,
+) -> (u64, bool, Option<&'static str>)
+where
+    F: Future<Output = Result<Value, fluxdown_protocol::RpcErrorData>>,
+{
+    use fluxdown_protocol::{
+        ErrorReason,
+        capture_link::{
+            system_open_batch_outcome_unknown, system_open_batch_unreported_not_added,
+            system_open_capture_calls, system_open_delivery_notice,
+        },
     };
-    for url in urls {
-        let result = if let Some(path) = torrent_file_path(&url) {
-            gateway
-                .dispatch_local(
-                    method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE,
-                    serde_json::json!({
-                        "path": path.display().to_string(),
-                        "silent": true,
-                        "association": OpenAssociation::Torrent,
-                    }),
-                )
-                .await
-        } else if is_capture_url(&url) {
-            gateway
-                .dispatch_local(
-                    method::AGENT_CAPTURE_SUBMIT,
-                    system_link_capture_params(&url),
-                )
-                .await
-        } else {
-            continue;
+
+    let (batch, calls) =
+        system_open_capture_calls(urls.into_iter().filter_map(opened_capture_item));
+    let (mut not_added, mut unknown, mut delivery_notice) = (0, false, None);
+    for capture in calls {
+        let (method_name, params, count) = match capture {
+            Ok(call) => call,
+            Err(count) => {
+                not_added += count as u64;
+                continue;
+            }
         };
-        match result {
-            Ok(receipt) => {
-                if let Some(key) =
-                    fluxdown_protocol::capture_link::system_open_delivery_notice(&receipt)
-                {
-                    gateway.notify_system_open_issue(key);
+        match dispatch(method_name, params).await {
+            Ok(receipt) if batch => {
+                not_added += system_open_batch_unreported_not_added(&receipt);
+                unknown |= system_open_batch_outcome_unknown(&receipt);
+            }
+            Ok(receipt) => delivery_notice = system_open_delivery_notice(&receipt),
+            Err(error) => {
+                tracing::warn!(code = ?error.code, "could not submit opened links");
+                if batch {
+                    if matches!(
+                        error.reason,
+                        Some(ErrorReason::RpcReplyLost | ErrorReason::DispatchDeliveryUncertain)
+                    ) {
+                        unknown = true;
+                    } else {
+                        not_added += count as u64;
+                    }
                 }
             }
-            Err(error) => tracing::warn!(code = ?error.code, "could not submit opened link"),
         }
     }
-    (not_added, unknown)
+    (not_added, unknown, delivery_notice)
 }
 
 fn opened_capture_item(url: String) -> Option<fluxdown_protocol::capture_link::SystemOpenTarget> {
@@ -910,18 +923,18 @@ mod tests {
         for (receipt, expected) in [
             (
                 json!({"rejected": 2, "unreportedRejected": 0, "quiet": true}),
-                (0, false),
+                (0, false, None),
             ),
             (
                 json!({
                     "rejected": 3, "unreportedRejected": 1, "unknown": 1,
                     "unattempted": 5, "unreportedUnattempted": 2,
                 }),
-                (3, true),
+                (3, true, None),
             ),
             (
                 json!({"rejected": 0, "unreportedRejected": 0, "unknown": 1}),
-                (0, true),
+                (0, true, None),
             ),
         ] {
             let urls = (0..1_001)
@@ -985,7 +998,22 @@ mod tests {
 
         assert_eq!(sizes, [1, 1]);
         assert_eq!(next_url, limit + 1);
-        assert_eq!(reported, (limit as u64, true));
+        assert_eq!(reported, (limit as u64, true, None));
+    }
+
+    #[tokio::test]
+    async fn single_open_retains_routing_delivery_notice() {
+        let reported = submit_opened_urls(vec!["https://example.test/a.zip".to_owned()], |_, _| {
+            std::future::ready(Ok(
+                serde_json::json!({"failedCount": 1, "uncertainCount": 1}),
+            ))
+        })
+        .await;
+
+        assert_eq!(
+            reported,
+            (0, false, Some("captureRoutingDeliveryUncertain"))
+        );
     }
 
     #[tokio::test]

@@ -276,6 +276,7 @@ fn confirm_capture(name: &str, route_target: Option<&str>) -> DownloadsCommand {
         Box::new(fluxdown_protocol::CaptureResolveParams {
             transaction_id: name.to_owned(),
             accepted: true,
+            file_name_explicit: false,
             failed: false,
             disable_category_route: true,
             route_target: route_target.map(str::to_owned),
@@ -291,6 +292,7 @@ fn capture_submission(name: &str) -> NewDownloadSubmission {
         items: Vec::new(),
         captures: vec![CapturedTask {
             transaction_id: name.to_owned(),
+            file_name_explicit: false,
             request: capture_request(name),
             disable_intake_category_route: false,
         }],
@@ -348,7 +350,12 @@ fn structured_uncertain_capture_receipt_pauses_only_local_creation() {
                 Ok(DownloadsResult::Value(_))
             ));
             assert_eq!(
-                client.submissions.interruption.borrow().as_deref(),
+                client
+                    .submissions
+                    .interruption
+                    .borrow()
+                    .as_ref()
+                    .and_then(|notice| notice.url.as_deref()),
                 Some("https://example.test/local")
             );
             let resume = tokio::spawn(port.execute(DownloadsCommand::ResumeAll));
@@ -1021,7 +1028,12 @@ fn mixed_capture_receipt_pauses_on_unknown_and_reports_unclaimed_not_added_urls(
             };
             let definite = submit("definite");
             let sent = request(&mut peer, method::AGENT_CAPTURE_SUBMIT).await;
-            reply(&mut peer, &sent, json!({"rejected": 2, "unknown": 0})).await;
+            reply(
+                &mut peer,
+                &sent,
+                json!({"rejected": 2, "failedCount": 2, "unknown": 0}),
+            )
+            .await;
             assert_eq!(
                 definite.await.expect("confirmed failure reported"),
                 Some(CaptureSubmissionFailure::BatchNotAdded(2))
@@ -1037,6 +1049,7 @@ fn mixed_capture_receipt_pauses_on_unknown_and_reports_unclaimed_not_added_urls(
                 json!({
                     "rejected": 1, "unreportedRejected": 1, "unknown": 1,
                     "unattempted": 5, "unreportedUnattempted": 2,
+                    "failedCount": 1, "uncertainCount": 1,
                 }),
             )
             .await;

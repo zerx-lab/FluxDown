@@ -64,6 +64,11 @@ pub(crate) enum CaptureSubmissionFailure {
     BatchUnknown {
         not_added: usize,
     },
+    Routed {
+        notice: &'static str,
+        not_added: usize,
+        unknown: bool,
+    },
 }
 
 pub(crate) type CaptureSubmission = oneshot::Receiver<Option<CaptureSubmissionFailure>>;
@@ -810,41 +815,10 @@ fn apply_activity_bar_preferences(values: &BTreeMap<String, serde_json::Value>, 
     }
 }
 
-/// 系统交来的外部链接 / `.torrent` 文件 → agent 捕获入口的 RPC 列表。声明来源关联
-/// （[`OpenAssociation`]）：用户已在设置中关闭的关联由 agent 拦截，不建任务。
-///
-/// [`OpenAssociation`]: fluxdown_protocol::capture_link::OpenAssociation
-fn capture_calls(
-    client: &Arc<AgentClient>,
-    urls: Vec<String>,
-    files: Vec<std::path::PathBuf>,
-) -> Vec<(
-    &'static str,
-    crate::agent_client::AgentFuture<serde_json::Value>,
-)> {
-    use fluxdown_protocol::capture_link::{OpenAssociation, system_link_capture_params};
-
-    let mut calls = Vec::with_capacity(urls.len() + files.len());
-    for url in urls {
-        let future = client.call::<serde_json::Value, serde_json::Value>(
-            fluxdown_protocol::method::AGENT_CAPTURE_SUBMIT,
-            Some(system_link_capture_params(&url)),
-        );
-        calls.push(("link", future));
-    }
-    for file in files {
-        let path = file.display().to_string();
-        let future = client.call::<serde_json::Value, serde_json::Value>(
-            fluxdown_protocol::method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE,
-            Some(serde_json::json!({
-                "path": path,
-                "silent": true,
-                "association": OpenAssociation::Torrent,
-            })),
-        );
-        calls.push(("torrent file", future));
-    }
-    calls
+pub(crate) struct CaptureCalls<I> {
+    batch: bool,
+    gated: bool,
+    calls: I,
 }
 
 fn take_message_captures(
@@ -890,27 +864,11 @@ pub(crate) fn submit_captures_detached(
     let (done, finished) = oneshot::channel();
     let worker = client.clone();
     client.spawn_background(async move {
-        let mut warned_uncertain = false;
-        for (kind, future) in calls {
-            let notice = match future.await {
-                Ok(receipt) => {
-                    fluxdown_protocol::capture_link::system_open_delivery_notice(&receipt)
-                }
-                Err(error) => {
-                    log::warn!("failed to submit captured {kind}: {:?}", error.code);
-                    Some("localServiceActionFailed")
-                }
-            };
-            // The startup watch retains one message. Never replace "check before retrying"
-            // with a later rejection that suggests an immediate retry.
-            if let Some(key) = notice
-                && !warned_uncertain
-            {
-                warned_uncertain = key == "captureRoutingDeliveryUncertain";
-                failures.submissions.capture_failure.send_replace(Some(key));
-            }
-        }
-        if done.send(()).is_err() {
+        let failure = submit_capture_calls(captures, |method, params, gated| {
+            worker.call_system_open(method, params, gated)
+        })
+        .await;
+        if done.send(failure).is_err() {
             log::trace!("capture submission completion receiver closed");
         }
     });
@@ -943,20 +901,29 @@ where
         ErrorReason, RpcErrorData,
         capture_link::{
             system_open_batch_outcome_unknown, system_open_batch_unreported_not_added,
-            system_open_link_count, system_open_single_capture_call,
+            system_open_delivery_notice, system_open_link_count, system_open_single_capture_call,
         },
     };
 
     let mut not_added = 0;
     let mut oversized = 0;
     let mut unknown = false;
+    let mut routing_notice = None;
     let mut record = |method, count, batch_receipt, result: Result<_, RpcErrorData>| match result {
-        Ok(response) if batch_receipt => {
-            not_added += usize::try_from(system_open_batch_unreported_not_added(&response))
-                .unwrap_or_default();
-            unknown |= system_open_batch_outcome_unknown(&response);
+        Ok(response) => {
+            if batch_receipt {
+                not_added += usize::try_from(system_open_batch_unreported_not_added(&response))
+                    .unwrap_or_default();
+                unknown |= system_open_batch_outcome_unknown(&response);
+            }
+            // Batch receipts alias failedCount/uncertainCount to rejected/unknown.
+            if (!batch_receipt || response.get("rejected").is_none())
+                && let Some(notice) = system_open_delivery_notice(&response)
+                && routing_notice != Some("captureRoutingDeliveryUncertain")
+            {
+                routing_notice = Some(notice);
+            }
         }
-        Ok(_) => {}
         Err(error) => {
             log::warn!("failed to submit capture via {method}: {:?}", error.code);
             if capture_rpc_outcome_unknown(&error, !batch_receipt && count > 1) {
@@ -977,7 +944,18 @@ where
         };
         let result = call(method, params, gated).await;
         if !batch {
-            let error = result.into_rpc_result().err()?;
+            let error = match result.into_rpc_result() {
+                Ok(receipt) => {
+                    return system_open_delivery_notice(&receipt).map(|notice| {
+                        CaptureSubmissionFailure::Routed {
+                            notice,
+                            not_added: 0,
+                            unknown: false,
+                        }
+                    });
+                }
+                Err(error) => error,
+            };
             log::warn!("failed to submit capture via {method}: {:?}", error.code);
             return if error.reason == Some(ErrorReason::RpcReplyLost) {
                 // The transport's interruption notice already covers a torrent
@@ -1006,7 +984,15 @@ where
             }
         }
     }
-    match (unknown, not_added + oversized) {
+    not_added += oversized;
+    if let Some(notice) = routing_notice {
+        return Some(CaptureSubmissionFailure::Routed {
+            notice,
+            not_added,
+            unknown: unknown && notice != "captureRoutingDeliveryUncertain",
+        });
+    }
+    match (unknown, not_added) {
         (true, not_added) => Some(CaptureSubmissionFailure::BatchUnknown { not_added }),
         (false, 0) => None,
         (false, not_added) => Some(CaptureSubmissionFailure::BatchNotAdded(not_added)),

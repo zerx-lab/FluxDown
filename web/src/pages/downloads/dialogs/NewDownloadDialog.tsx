@@ -28,7 +28,7 @@ import { ManifestSelectDialog } from './ManifestSelectDialog'
 import type { ManifestBaseOptions } from './ManifestSelectDialog'
 import { DEFAULT_HASH_ALGORITHM, HASH_ALGORITHMS, MAX_THREADS, PROXY_CHOICES, THREAD_PRESETS } from './model'
 import type { DraftOptions, ProxyChoice, ThreadChoice, UrlDraft, UrlEntry } from './model'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, checksumSpec, customSegments, downloadFileName, entryToText, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseManualInput, proxyWire, removeDraftUrls, threadChoiceFromSegments } from './model'
+import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, captureResolveParams, checksumSpec, customSegments, dispatchInput, downloadFileName, editUrlDraft, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseUrlDraft, proxyWire, removeDraftUrls, threadChoiceFromSegments } from './model'
 import { applyHints, emptyHints, emptyTracking, hintsEqual, planFieldFill } from './aria2c'
 import type { FillTracking, RequestHints } from './aria2c'
 import { IMPORT_CHUNK_SIZE, importNotice, runImport } from './importRunner'
@@ -167,7 +167,8 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const txtInput = useRef<HTMLInputElement>(null)
   const resolveToken = useRef(0)
 
-  const parsed = useMemo(() => parseManualInput(text, literalUrls), [text, literalUrls])
+  const { text } = urlDraft
+  const parsed = useMemo(() => parseUrlDraft(urlDraft, captures), [urlDraft, captures])
   const entries = useMemo(() => retiredUrls.size === 0 ? parsed.entries :
     parsed.entries.filter((entry) => !retiredUrls.has(entry.url)), [parsed.entries, retiredUrls])
 
@@ -637,7 +638,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setCancelling(false)
     setProgress({ total: entries.length, done: 0, failed: 0, retry: null })
     const summary = await dispatchSequentially(entries, async (entry) => {
-      const input = { url: entry.url, fileName: rename || entry.fileName }
+      const input = dispatchInput(entry, rename)
       const capture = capturesRef.current.find((item) => item.url === entry.url)
       if (capture && captureContextUnavailable(capture, rpcStore.peek().snapshot?.pendingCaptures ?? EMPTY_CAPTURES, captureDelivery)) {
         throw new RpcError({ code: INVALID_PARAMS_CODE, message: 'The original browser request is no longer available' })
@@ -803,12 +804,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       }
       request.saveDir = localCaptureSaveDir(capture, request.saveDir ?? '', followed !== null)
       try {
-        const receipt = await rpc.agent.capture.resolve({
-          transactionId: capture.transactionId,
-          accepted: true,
-          disableCategoryRoute: followed === null,
-          request,
-        })
+        const receipt = await rpc.agent.capture.resolve(captureResolveParams(
+          capture.transactionId, entries[index], request, rename, followed === null,
+        ))
         recordCaptureDelivery(capture.transactionId)
         consumed.add(capture.transactionId)
         if ('deliveryStatus' in receipt && receipt.deliveryStatus === 'uncertain') localDeliveryUncertain = true

@@ -107,7 +107,7 @@ impl CaptureService {
         &self,
         target: &str,
         request: &DownloadRequest,
-        file_name: &str,
+        (file_name, file_name_explicit): (&str, bool),
         save_dir: Option<&str>,
         may_have_sent: &mut bool,
     ) -> Result<bool, CaptureError> {
@@ -122,10 +122,14 @@ impl CaptureService {
         if !self.events.inspect(|snapshot| available(snapshot, target)) {
             return Err(unavailable());
         }
-        let name = if file_name.trim().is_empty() {
-            request.filename.trim()
+        let captured_name = request.filename.trim();
+        let file_name = file_name.trim();
+        let name_is_hint =
+            file_name.is_empty() || (!file_name_explicit && file_name == captured_name);
+        let name = if file_name.is_empty() {
+            captured_name
         } else {
-            file_name.trim()
+            file_name
         };
         let name = (!name.is_empty()).then_some(name);
         let delivered = if let Some(id) = target.strip_prefix("link:") {
@@ -136,6 +140,7 @@ impl CaptureService {
                     request.url.trim(),
                     name,
                     save_dir,
+                    name_is_hint,
                     Some(&mut *may_have_sent),
                 )
                 .await
@@ -158,6 +163,7 @@ impl CaptureService {
                         to_device: id.to_owned(),
                         url: request.url.trim().to_owned(),
                         file_name: name.map(str::to_owned),
+                        name_is_hint,
                         save_dir: save_dir.map(str::to_owned),
                     },
                     Some(&mut *may_have_sent),
@@ -192,9 +198,10 @@ impl CaptureService {
         transaction_id: &str,
         target: String,
         form: Option<CreateTaskRequest>,
+        file_name_explicit: bool,
     ) -> Result<Value, CaptureError> {
         match self
-            .resolve_route(transaction_id, target, form, None)
+            .resolve_route(transaction_id, target, form, file_name_explicit, None)
             .await?
         {
             RouteOutcome::Dispatched => Ok(json!({"accepted": true})),
@@ -208,6 +215,7 @@ impl CaptureService {
         transaction_id: &str,
         target: String,
         form: Option<CreateTaskRequest>,
+        file_name_explicit: bool,
         silent_deadline: Option<tokio::time::Instant>,
     ) -> Result<RouteOutcome, CaptureError> {
         // A silent route already owns its batch's guard. Only manual confirmation
@@ -286,7 +294,13 @@ impl CaptureService {
             } else {
                 match tokio::time::timeout_at(
                     deadline,
-                    service.dispatch_routed(&target, &request, name, dir, &mut may_have_sent),
+                    service.dispatch_routed(
+                        &target,
+                        &request,
+                        (name, file_name_explicit),
+                        dir,
+                        &mut may_have_sent,
+                    ),
                 )
                 .await
                 {

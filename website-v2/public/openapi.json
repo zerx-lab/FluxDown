@@ -3573,7 +3573,7 @@
           "takeover"
         ],
         "summary": "提交下载请求",
-        "description": "提交单个外部下载请求，进入下载确认或静默处理流程。\n仅带 `capture_rejected` 的 4xx 或带 `queue_full` / `capture_not_admitted` 的 503 证明未受理。回执不明请勿重发。\n支持未设置 `application/json` Content-Type 的脚本请求。",
+        "description": "提交单个外部下载请求，进入下载确认或静默处理流程。\n仅带 `capture_rejected` 的 4xx 或带 `queue_full` / `capture_not_admitted` 的 503 证明整批未受理。\n静默接管失败时，`data` 可包含部分回执。勿据此重试整批。\n支持未设置 `application/json` Content-Type 的脚本请求。",
         "operationId": "takeover_download",
         "requestBody": {
           "content": {
@@ -3587,7 +3587,7 @@
         },
         "responses": {
           "200": {
-            "description": "已受理；data 可含按输入顺序排列的 transactionIds 和 taskIds（null 表示该项无对应 ID），以及 dispatchedCount、failedCount、uncertainCount、pendingCount。不应重试整批。",
+            "description": "已受理。data 可含按输入顺序排列的 transactionIds 和 taskIds（null 表示该项无对应 ID），以及 dispatchedCount、failedCount、uncertainCount、pendingCount。静默回执还包含 accepted、createdCount、creationUnknown、rejected、unknown、unattempted，并可包含 outcomeUnknown、unsafeToReplay。",
             "content": {
               "application/json": {
                 "schema": {
@@ -3637,7 +3637,7 @@
             }
           },
           "503": {
-            "description": "仅 queue_full（确认队列已满）或 capture_not_admitted（接管服务停止或未能投递）证明未受理；无代码时结果不明",
+            "description": "仅 queue_full（确认队列已满）或 capture_not_admitted（接管服务停止或未能投递）证明整批未受理。静默接管失败时，可返回部分回执 data，无拒绝代码。",
             "content": {
               "application/json": {
                 "schema": {
@@ -3660,11 +3660,11 @@
           "takeover"
         ],
         "summary": "批量提交下载请求",
-        "description": "`{\"urls\":[...]}` 共用保存目录及请求上下文；`{\"items\":[{...}]}` 逐项保留文件名、目录和请求上下文。\n整批一次受理，按需要分组确认。鉴权方式与 `/download` 相同。\n仅带 `capture_rejected` 的 4xx 或带 `queue_full` / `capture_not_admitted` 的 503 证明未受理。回执不明请勿重发。",
+        "description": "`{\"urls\":[...]}` 共用保存目录及请求上下文；`{\"items\":[{...}]}` 逐项保留文件名、命名提示、浏览器来源、目录和请求上下文。\n整批一次受理，按需要分组确认。鉴权方式与 `/download` 相同。\n仅带 `capture_rejected` 的 4xx 或带 `queue_full` / `capture_not_admitted` 的 503 证明整批未受理。\n静默接管失败时，`data` 可包含部分回执。勿据此重试整批。",
         "operationId": "takeover_download_batch",
         "responses": {
           "200": {
-            "description": "已受理；data 可含按输入顺序排列的 transactionIds 和 taskIds（null 表示该项无对应 ID），以及 dispatchedCount、failedCount、uncertainCount、pendingCount。不应重试整批。",
+            "description": "已受理。data 可含按输入顺序排列的 transactionIds 和 taskIds（null 表示该项无对应 ID），以及 dispatchedCount、failedCount、uncertainCount、pendingCount。静默回执还包含 accepted、createdCount、creationUnknown、rejected、unknown、unattempted，并可包含 outcomeUnknown、unsafeToReplay。",
             "content": {
               "application/json": {
                 "schema": {
@@ -3714,7 +3714,7 @@
             }
           },
           "503": {
-            "description": "仅 queue_full（确认队列已满）或 capture_not_admitted（接管服务停止或未能投递）证明未受理；无代码时结果不明",
+            "description": "仅 queue_full（确认队列已满）或 capture_not_admitted（接管服务停止或未能投递）证明整批未受理。静默接管失败时，可返回部分回执 data，无拒绝代码。",
             "content": {
               "application/json": {
                 "schema": {
@@ -4422,9 +4422,13 @@
       },
       "CaptureReceipt": {
         "type": "object",
-        "description": "Confirmed and uncertain results of a silent external capture, including\nthe untouched tail when the daemon stopped accepting requests.",
+        "description": "Results of a silent external capture, including any pending confirmations\nand the untouched tail when the daemon stopped accepting requests.",
         "required": [
           "taskIds",
+          "dispatchedCount",
+          "failedCount",
+          "uncertainCount",
+          "pendingCount",
           "accepted",
           "createdCount",
           "creationUnknown",
@@ -4446,8 +4450,20 @@
             "description": "Accepted by an older daemon that did not report whether it inserted a task.",
             "minimum": 0
           },
+          "dispatchedCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failedCount": {
+            "type": "integer",
+            "minimum": 0
+          },
           "outcomeUnknown": {
             "type": "boolean"
+          },
+          "pendingCount": {
+            "type": "integer",
+            "minimum": 0
           },
           "rejected": {
             "type": "integer",
@@ -4456,10 +4472,31 @@
           "taskIds": {
             "type": "array",
             "items": {
-              "type": "string"
-            }
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": "One slot per input in input order. An item without a task ID has a null slot."
+          },
+          "transactionIds": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": "Pending confirmations in input order. An item without a transaction ID has a null slot."
           },
           "unattempted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "uncertainCount": {
             "type": "integer",
             "minimum": 0
           },
@@ -4516,6 +4553,18 @@
             "type": [
               "string",
               "null"
+            ],
+            "description": "`queue_full` or `capture_not_admitted` proves the whole submission was refused."
+          },
+          "data": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CaptureReceipt",
+                "description": "Partial or failed silent submission without a replay-authorizing code."
+              }
             ]
           },
           "message": {

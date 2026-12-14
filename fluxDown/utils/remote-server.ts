@@ -106,7 +106,7 @@ async function postJson(
   const receipt = isAdmission ? captureReceipt(reply?.data) : undefined;
   const uncertain = isAdmission && hasUnknownCaptureOutcome(reply?.data, receipt);
 
-  if (!resp.ok || reply?.success !== true || uncertain) {
+  if (!resp.ok || reply?.success !== true) {
     const authRefusal = resp.status === 401 || resp.status === 403;
     // A silent capture can fail with HTTP 503 after attempting part of a
     // submission. Only a receipt accounting for the entire request resolves it.
@@ -137,6 +137,7 @@ async function postJson(
   return {
     success: true,
     ...(receipt ? { captureReceipt: receipt } : {}),
+    ...(uncertain ? { deliveryUncertain: true } : {}),
     message: typeof reply.message === "string" ? reply.message : undefined,
     data: reply.data,
   };

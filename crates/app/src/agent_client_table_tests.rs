@@ -322,12 +322,11 @@ async fn reload_in_the_connection_loop_routes_command_replies_and_defers_later_f
     let (ack_one, mut ack_one_rx) = oneshot::channel();
     client
         .commands
-        .send(ClientCommand {
-            method: method::DAEMON_TASK_PAUSE.to_owned(),
-            params: Some(json!({"taskId": task_id(1)})),
-            ack: ack_one,
-            capture_boundary: None,
-        })
+        .send(ClientCommand::new(
+            method::DAEMON_TASK_PAUSE.to_owned(),
+            Some(json!({"taskId": task_id(1)})),
+            ack_one,
+        ))
         .await
         .expect("send first command");
     let command_one = next_request(&mut peer).await;
@@ -363,12 +362,11 @@ async fn reload_in_the_connection_loop_routes_command_replies_and_defers_later_f
     let (ack_two, ack_two_rx) = oneshot::channel();
     client
         .commands
-        .send(ClientCommand {
-            method: method::DAEMON_TASK_PAUSE.to_owned(),
-            params: Some(json!({"taskId": task_id(2)})),
-            ack: ack_two,
-            capture_boundary: None,
-        })
+        .send(ClientCommand::new(
+            method::DAEMON_TASK_PAUSE.to_owned(),
+            Some(json!({"taskId": task_id(2)})),
+            ack_two,
+        ))
         .await
         .expect("send second command");
     let command_two = next_request(&mut peer).await;

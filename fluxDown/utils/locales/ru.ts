@@ -173,6 +173,8 @@ const ru: Record<MessageKey, string> = {
   "notify.downloadSent": "Загрузка отправлена",
   "notify.sentToFluxDown": "Отправлено в FluxDown: {name}",
   "notify.batchSentDetail": "Задач отправлено в FluxDown: {count}",
+  "notify.batchNotSubmitted": "Загрузок не отправлено: {count}.",
+  "notify.batchSubmitFailed": "Не удалось отправить пакет загрузок: {message}",
   "notify.sendFailed": "Ошибка отправки",
   "notify.deliveryIssue": "Статус доставки загрузок",
   "notify.deliveryReport": "С ошибкой: {failed}, без подтверждения: {uncertain}. Перед повторной отправкой проверьте FluxDown или целевое устройство.",

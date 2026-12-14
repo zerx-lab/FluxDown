@@ -1463,6 +1463,10 @@ pub struct PendingCaptureDto {
     pub suggested_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_error: Option<String>,
+    /// The captured request is an unadorned GET. An older agent may omit this
+    /// summary; absent evidence does not establish equivalence to a link probe.
+    #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
+    pub plain_get: bool,
 }
 
 impl PendingCaptureDto {

@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test, vi, type Mo
 import { createStorageArea } from "@/utils/storage-mock.test-util";
 import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 import type { Browser } from "wxt/browser";
+import { remoteSendDownloadRequest } from "@/utils/remote-server";
+import { BrowserDownloadSourceCapture } from "./browser-download-source";
 import type { PersistedTab } from "./tab-restore";
 
 const local = createStorageArea();
@@ -12,6 +14,8 @@ const notification = mock((_options: { message: string }) => {});
 const remoteUrl = "https://handoff.example.com";
 const remoteToken = "connection-for-routing-test";
 const nativeDownloadUrls: string[] = [];
+const nmhFrames: Record<string, unknown>[] = [];
+let nativeBatchReply: Record<string, unknown> | undefined;
 const nativeTaskReplies: Record<string, unknown>[] = [];
 const nativeTaskPosts: { action: string; taskId?: string; op?: string; connection: object }[] = [];
 let nativeDownloadReply: Record<string, unknown> | undefined;
@@ -63,12 +67,14 @@ mock.module("wxt/browser", () => ({
           onMessage: { addListener: (listener: typeof onMessage) => { onMessage = listener; } },
           onDisconnect: { addListener: () => {} },
           disconnect: () => { connected = false; },
-          postMessage: ({ action, url, items, msg_id, taskId, op }: {
-            action: string; url?: string; items?: { url: string }[]; msg_id: number; taskId?: string; op?: string;
-          }) => {
+          postMessage: (frame: Record<string, unknown>) => {
+            nmhFrames.push(frame);
+            const { action, url, items, msg_id, taskId, op } = frame as {
+              action: string; url?: string; items?: { url: string }[]; msg_id: number; taskId?: string; op?: string;
+            };
             const firstUrl = action === "batch_download" ? items?.[0]?.url : action === "download" ? url : undefined;
             if (firstUrl) nativeDownloadUrls.push(firstUrl);
-            let reply = action === "download" ? nativeDownloadReply : undefined;
+            let reply = action === "download" ? nativeDownloadReply : action === "batch_download" ? nativeBatchReply : undefined;
             if (action === "task_op" || action === "open_file" || action === "reveal_file") {
               nativeTaskPosts.push({ action, taskId, op, connection });
               reply = nativeTaskReplies.shift();
@@ -250,6 +256,7 @@ beforeEach(async () => {
   dispatched.length = 0;
   nativeTaskPosts.length = 0;
   nativeTaskReplies.length = 0;
+  nmhFrames.length = 0;
   responseTime = Date.now();
   response = { success: true, channel: "local" };
   browserDownload.mockClear();
@@ -1500,7 +1507,7 @@ test("a manual multi-chunk selection reports all outcomes for 1002 links", async
     .mockResolvedValueOnce({ success: false, channel: "local", message: "queue_full" });
   try {
     expect(await downloadManualUrls(links, undefined, 11, "local")).toMatchObject({
-      success: false, message: "queue_full", deliveryUncertain: true,
+      success: false, message: expect.stringContaining("queue_full"), deliveryUncertain: true,
       failedCount: 3, uncertainCount: 1, pendingCount: 998,
       warning: `${t("notify.deliveryReport", { failed: "3", uncertain: "1" })} ${t("notify.deliveryPending", { count: "998" })}`,
     });
@@ -1775,11 +1782,12 @@ describe("browser download provenance transport", () => {
     });
 
     const browserSource = { pageUrl, firstUrl };
-    const expected = { url, referrer, browserSource, cookies: "" };
+    const nameHints = { linkText: "Reports" };
+    const expected = { url, referrer, browserSource, nameHints, cookies: "" };
     const cfg = { remoteUrl: "https://fluxdown.example.test", remoteToken: "test-token" };
     const fetchCall = spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ success: true }));
     try {
-      await sendToFluxDown({ url, referrer, browserSource: source, capturedRequest, origin: "intercept" });
+      await sendToFluxDown({ url, referrer, browserSource: source, nameHints, capturedRequest, origin: "intercept" });
       const request = dispatched[0];
 
       nativeDownloadReply = { success: true };
@@ -1800,7 +1808,7 @@ describe("browser download provenance transport", () => {
       expect(payload).not.toHaveProperty("headers.Authorization");
 
       expect(await nativeMessaging.nmhSendBatchDownloadRequest([request, { url: firstUrl }])).toMatchObject({ success: true });
-      expect(nmhFrames[1]).toMatchObject({ action: "batch_download", items: [{ url, browserSource }, { url: firstUrl }] });
+      expect(nmhFrames[1]).toMatchObject({ action: "batch_download", items: [{ url, browserSource, nameHints }, { url: firstUrl }] });
       expect((nmhFrames[1].items as object[])[1]).not.toHaveProperty("browserSource");
     } finally {
       fetchCall.mockRestore();

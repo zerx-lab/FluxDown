@@ -7,7 +7,7 @@ import type { DispatchTarget } from "@/utils/download-dispatch";
 import { extractCleanFilename } from "@/utils/filename";
 import { t } from "@/utils/i18n";
 import { candidateFilename, defaultCandidateVariant } from "@/utils/media-candidates";
-import { hasQuietCaptureReceipt } from "@/utils/capture-receipts";
+import { captureAcceptedCount, hasQuietCaptureReceipt } from "@/utils/capture-receipts";
 import type { BatchDownloadItem } from "@/utils/native-messaging";
 import { isAndroidPlatform } from "@/utils/platform";
 import { trackCaptureResponse } from "./capture-tracker";
@@ -42,9 +42,18 @@ import { buildTabView } from "./tab-view";
 import { allRows } from "./view-model";
 
 function manualSendResult({
-  success, message, channel, warning, deliveryUncertain, failedCount, uncertainCount, pendingCount,
+  success, message, channel, warning, deliveryUncertain, failedCount, uncertainCount, pendingCount, acceptedBatchItems,
 }: SendOutcome): SendResult {
-  return { success, message, channel, warning, deliveryUncertain, failedCount, uncertainCount, pendingCount };
+  return {
+    success, message, channel, warning, deliveryUncertain, failedCount, uncertainCount, pendingCount, acceptedBatchItems,
+  };
+}
+
+function batchProgress(accepted: number, skipped: number): string {
+  return [
+    accepted ? t("notify.batchSentDetail", { count: String(accepted) }) : undefined,
+    skipped ? t("notify.batchNotSubmitted", { count: String(skipped) }) : undefined,
+  ].filter(Boolean).join(" ");
 }
 
 /** 候选下载（可指定清晰度）。 */
@@ -196,7 +205,12 @@ async function sendBatch(
     else if (sent > 0 && (await shouldNotifyChannel("local"))) {
       notify(t("notify.downloadSent"), t("notify.batchSentDetail", { count: String(sent) }));
     }
-    return { success: sent > 0, channel: "local", failedCount, ...(warning ? { warning } : {}) };
+    if (sent === 0) {
+      const message = batchProgress(acceptedBefore, remaining) || undefined;
+      if (message) notify(t("notify.sendFailed"), message);
+      return { success: false, message, channel: "local", failedCount };
+    }
+    return { success: true, channel: "local", acceptedBatchItems: sent, failedCount, ...(warning ? { warning } : {}) };
   }
 
   if (useProtocol) warmupNativeHost();
@@ -205,24 +219,51 @@ async function sendBatch(
   const { success, channel: deliveredChannel, deliveryUncertain } = response;
   const { dispatchedCount, warning, ...counts } = captureOutcomeDetails(response);
   const { failedCount = 0, uncertainCount = 0 } = counts;
-  const notifyOk = await shouldNotifyChannel(deliveredChannel);
-  if (success && failedCount + uncertainCount < items.length) {
+  const accepted = captureAcceptedCount(response, items.length, { dispatchedCount, ...counts });
+  const receiptSkipped = response.captureReceipt?.unattempted ?? 0;
+  const skippedBatchItems = response.skippedBatchItems ?? receiptSkipped;
+  const skipped = skippedBatchItems + (success ? 0 : remaining);
+  const quietReceipt = hasQuietCaptureReceipt(response.data);
+  const notifyOk = !quietReceipt && await shouldNotifyChannel(deliveredChannel);
+  const details = batchProgress(acceptedBefore + accepted, skipped);
+  const uncertain = deliveryUncertain || (uncertainCount ? true : undefined);
+  let message = success ? undefined : response.message;
+  let feedback = success || accepted > 0 || counts.pendingCount || uncertain ? warning : undefined;
+
+  if (success && accepted > 0) {
     await incrementStat("sent");
     if (dispatchedCount || !warning) maybeArmTaskPollForChannel(deliveredChannel);
   } else {
     await incrementStat("failed");
   }
-  if (warning) {
-    if (notifyOk || deliveryUncertain || failedCount || uncertainCount) notify(t("notify.deliveryIssue"), warning);
+
+  if (deliveryUncertain) {
+    message = [details, t("notify.deliveryUncertainDetail")].filter(Boolean).join(" ");
+    feedback = warning && uncertainCount ? `${message} ${warning}` : message;
+    notify(t("notify.deliveryUncertain"), message);
+  } else if (!success && details) {
+    const reason = message ? t("notify.batchSubmitFailed", { message }) : t("notify.sendFailed");
+    message = `${details} ${reason}`;
+    if (feedback && skipped && !remaining) feedback = `${feedback} ${message}`;
+    if (quietReceipt) {
+      const unreportedSkipped = skipped - receiptSkipped;
+      if (unreportedSkipped > 0) notify(t("notify.sendFailed"), batchProgress(0, unreportedSkipped));
+    } else if (skipped || notifyOk) {
+      notify(t("notify.sendFailed"), message);
+    }
+  } else if (feedback) {
+    if (!quietReceipt && (notifyOk || failedCount || uncertainCount)) notify(t("notify.deliveryIssue"), feedback);
   } else if (notifyOk) {
-    if (success) notify(t("notify.downloadSent"), t("notify.batchSentDetail", { count: String(items.length) }));
+    if (success) notify(t("notify.downloadSent"), batchProgress(accepted, 0));
     else notify(t("notify.sendFailed"), describeSendError(response.message));
   }
   return {
-    success, channel: deliveredChannel, deliveryUncertain: deliveryUncertain || (uncertainCount ? true : undefined),
+    success, channel: deliveredChannel, deliveryUncertain: uncertain,
     ...counts,
-    ...(!success ? { message: response.message } : {}),
-    ...(warning ? { warning } : {}),
+    ...(message ? { message } : {}),
+    ...(feedback ? { warning: feedback } : {}),
+    acceptedBatchItems: accepted,
+    ...(skippedBatchItems ? { skippedBatchItems } : {}),
   };
 }
 
@@ -312,8 +353,13 @@ async function sendUrlChunk(
       storedCookies: resource?.cookies, storedHeaders: resource?.headers, contextUnknown: resource?.contextUnknown };
   };
   if (urls.length === 1) {
-    const result = await sendToFluxDown({ ...itemOf(urls[0]), pageReferrer: true, tabId, channel, pageHost, origin });
-    return manualSendResult(result);
+    const result = manualSendResult(await sendToFluxDown({
+      ...itemOf(urls[0]), pageReferrer: true, tabId, channel, pageHost, origin,
+    }));
+    if (!result.success && acceptedBefore) {
+      result.message = [batchProgress(acceptedBefore, 0), result.message].filter(Boolean).join(" ");
+    }
+    return result;
   }
 
   return sendBatch(

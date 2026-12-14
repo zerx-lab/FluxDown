@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { RpcError, transportError } from '../../../lib/rpc/error'
 import type { CloudDevice, LinkDeviceInfo, PendingCaptureDto } from '../../../lib/rpc'
-import { appendLiteralEntries, captureEntry, parseEntries, parseManualInput } from './model'
+import { appendLiteralEntries, captureEntry, dispatchInput, editUrlDraft, parseEntries, parseManualInput, parseUrlDraft } from './model'
 import {
   buildRemoteTargets,
   captureAllowsRemote,
@@ -24,7 +24,6 @@ import {
 } from './target'
 import type { CaptureDeliveryEvidence } from './target'
 import { mergeDevices } from '../model/devices'
-import { appendLiteralEntries, captureEntry, dispatchInput, editUrlDraft, parseUrlDraft } from './model'
 
 function link(over: Partial<LinkDeviceInfo>): LinkDeviceInfo {
   return { fingerprint: 'fp', name: 'Phone', online: true, pairedAt: 0, lastSeenAt: 0, revoked: false, ...over }
@@ -57,8 +56,12 @@ for (const nested of ['magnet:?xt=embedded', 'ed2k://|file|embedded|']) {
     const { entries } = parseManualInput(draft.text, draft.literalUrls)
     expect(inferredDestinationStillApplies('link:fp', [capture], entries, false)).toBe(true)
     expect(routedCaptureParams(capture, entries[0]!, '')).toEqual({
-      transactionId: 'tx', accepted: true, routeTarget: 'link:fp',
+      transactionId: 'tx', accepted: true, routeTarget: 'link:fp', fileNameExplicit: true,
       request: { url, fileName: 'report.pdf', saveDir: '' },
+    })
+    expect(routedCaptureParams(capture, { url, fileName: 'report.pdf', nameIsHint: true }, '')).toEqual({
+      transactionId: 'tx', accepted: true, routeTarget: 'link:fp', fileNameExplicit: false,
+      request: { url, fileName: '', saveDir: '' },
     })
     expect(parseEntries(`Link: ${nested}`, false).map((entry) => entry.url)).toEqual([nested])
   })

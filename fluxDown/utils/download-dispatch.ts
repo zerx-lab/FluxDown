@@ -38,7 +38,7 @@
  */
 
 import * as nmh from "./native-messaging";
-import { CaptureReceiptBatch } from "./capture-receipts";
+import { CaptureReceiptBatch, hasQuietCaptureReceipt } from "./capture-receipts";
 import {
   getCachedSettings,
   peekCachedSettings,
@@ -261,13 +261,15 @@ const TRACK_PAIR_FANOUT_CONCURRENCY = 6;
 
 /**
  * 服务端 /download/batch 把整批 URL 共用「首个非空」的 cookies/referrer/headers，
- * 且旧版不会保留逐条元数据（例如 saveDir、routingHints、method/body、audioUrl）。
+ * 且旧版不会保留逐条元数据（如 filename、fileSize、mimeType、nameHints、browserSource、
+ * saveDir、routingHints、method/body、audioUrl）。
  * 只有上下文完全相同且没有逐条元数据的条目才能合并；其余逐条 POST /download，
  * 避免 A 站的 Cookie/Authorization 被发往批内其他主机。
  */
 function batchContextKey(item: BatchDownloadItem): string | null {
   if (
     item.audioUrl ||
+    item.nameHints ||
     item.browserSource ||
     item.filename ||
     item.mimeType ||
@@ -324,31 +326,51 @@ async function remoteSendBatchPreservingAudio(
   // 整批只有一个请求时原样返回，保留 remote_auth_failed 等稳定 message 前缀。
   if (results.length === 1) return results[0];
 
-  let succeeded = 0;
-  let unattempted = 0;
+  let incomplete: ApiResponse | undefined;
+  let quiet = true;
   let deliveryUncertain: true | undefined;
   const receipts = new CaptureReceiptBatch(items.length);
   results.forEach((result, i) => {
     const { indexes } = units[i];
-    if (result.success) succeeded += indexes.length;
-    if (result.deliveryUncertain) deliveryUncertain = true;
-    receipts.add(result.data, indexes.length, (index) => indexes[index]);
-    if (!result.success) receipts.addCounts(result.deliveryUncertain
-      ? { uncertainCount: indexes.length }
-      : { failedCount: indexes.length });
+    deliveryUncertain ||= result.deliveryUncertain;
+    quiet &&= hasQuietCaptureReceipt(result.data);
+    receipts.add(result, indexes.length, (index) => indexes[index]);
+    // A failed batch endpoint or structured partial receipt stops subsequent manual chunks.
+    if (!result.success && (result.captureReceipt || (indexes.length > 1 && result.deliveryUncertain))) {
+      if (!incomplete || result.deliveryUncertain) incomplete = result;
+    }
   });
-  const data = receipts.data();
+  const { accepted: succeeded, skipped: unattempted } = receipts;
+  const data = receipts.data(quiet);
+  if (incomplete) {
+    return {
+      ...incomplete,
+      data,
+      deliveryUncertain,
+      unsafeToReplay: succeeded > 0 ? true : incomplete.unsafeToReplay,
+      acceptedBatchItems: succeeded || undefined,
+      skippedBatchItems: unattempted || undefined,
+    };
+  }
   const total = items.length;
   const failed = total - succeeded;
 
   if (succeeded === 0) {
     const firstFailureMessage =
       results.find((result) => !result.success)?.message ?? "All items failed";
-    return { success: false, message: `Batch failed: ${firstFailureMessage}`, data };
+    return {
+      success: false,
+      message: `Batch failed: ${firstFailureMessage}`,
+      deliveryUncertain,
+      skippedBatchItems: unattempted || undefined,
+      data,
+    };
   }
   return {
     success: true,
     acceptedBatchItems: succeeded,
+    skippedBatchItems: unattempted || undefined,
+    deliveryUncertain,
     data,
     message: failed > 0
       ? `${succeeded}/${total} items sent (${failed} failed)`

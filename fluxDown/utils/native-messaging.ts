@@ -21,7 +21,7 @@
  */
 
 import { browser } from "wxt/browser";
-import { CaptureReceiptBatch } from "./capture-receipts";
+import { CaptureReceiptBatch, hasQuietCaptureReceipt } from "./capture-receipts";
 import { recordConnectionDiagnostic } from "./connection-diagnostics";
 import type { DownloadNameHints } from "./download-name-hints";
 import type { NmhPortLike } from "./nmh-dedicated";
@@ -130,8 +130,8 @@ export interface ApiResponse {
 
 /**
  * 批量下载条目——nmhSendBatchDownloadRequest 的入参形状，沿用单条字段名，
- * 不承载单次浏览器点击的 nameHints；经 toBatchWireItem 精简后随 batch_download
- * action 一次性发出（含 method/body：与单条协议同构，App 侧按 URL 缓存恢复）。
+ * 经 toBatchWireItem 精简后随 batch_download action 一次性发出
+ *（含 method/body：与单条协议同构，App 侧按 URL 缓存恢复）。
  */
 export type BatchDownloadItem = DownloadRequest;
 
@@ -188,17 +188,18 @@ async function sendMessage(
   const receipt = captureReceipt(reply.data);
   const malformedDownload =
     (action === "download" || action === "batch_download") && typeof reply.success !== "boolean";
-  const uncertain = malformedDownload || hasUnknownCaptureOutcome(reply.data, receipt);
+  const uncertain = malformedDownload || reply.message === "native_delivery_uncertain" ||
+    hasUnknownCaptureOutcome(reply.data, receipt);
   return {
     success: reply.success === true,
-    unsafeToReplay: receipt?.unsafeToReplay,
+    unsafeToReplay: receipt && receipt.accepted > 0 && reply.success === false ? true : receipt?.unsafeToReplay,
     captureReceipt: receipt,
     message: typeof reply.message === "string" ? reply.message : undefined,
     taskId: typeof reply.taskId === "string" ? reply.taskId : undefined,
     tasks: Array.isArray(reply.tasks) ? (reply.tasks as TaskBrief[]) : undefined,
     data: reply.data,
-    ...(malformedDownload || uncertain || reply.message === "native_delivery_uncertain" ? { deliveryUncertain: true } as const : {}),
-    ...(reply.success === false && !uncertain && (reply.message === "app_not_reached" ||
+    ...(uncertain ? { deliveryUncertain: true } as const : {}),
+    ...(reply.success === false && !uncertain && !receipt && (reply.message === "app_not_reached" ||
       reply.message === "native_request_not_delivered" || reply.message === "native_messaging_unavailable" ||
       reply.message === "postMessage failed") ? { deliveryNotSent: true } as const : {}),
   };
@@ -210,7 +211,7 @@ async function sendTaskAction(
   payload: Record<string, unknown>,
 ): Promise<ApiResponse> {
   const result = await sendMessage(action, payload);
-  if (result.success || result.deliveryUncertain || !result.deliveryNotSent) return result;
+  if (result.success || result.deliveryUncertain || result.unsafeToReplay || !result.deliveryNotSent) return result;
   recordConnectionDiagnostic({ event: "native.retry", action, detail: result.message });
   disconnectPort();
   return sendMessage(action, payload);
@@ -224,7 +225,7 @@ async function sendDownloadAction(
   payload: Record<string, unknown>,
 ): Promise<ApiResponse> {
   let result = await sendMessage(action, payload, DOWNLOAD_RECEIPT_TIMEOUT_MS);
-  if (!result.success && !result.deliveryUncertain && result.message === "postMessage failed") {
+  if (!result.success && result.deliveryNotSent && result.message === "postMessage failed") {
     // The browser never wrote this message. Any failure after a successful write is
     // ambiguous: probe availability separately, never use it to infer admission.
     recordConnectionDiagnostic({ event: "native.retry", action, detail: result.message });
@@ -284,6 +285,7 @@ function toBatchWireItem(item: BatchDownloadItem): Record<string, any> {
   const wire: Record<string, any> = { url: item.url };
   if (item.audioUrl) wire.audioUrl = item.audioUrl;
   if (item.filename) wire.filename = item.filename;
+  if (item.nameHints) wire.nameHints = item.nameHints;
   if (item.browserSource) wire.browserSource = item.browserSource;
   const referrer = sanitizeReferrer(item.referrer);
   if (referrer) wire.referrer = referrer;
@@ -347,25 +349,21 @@ async function nmhSendBatchDownloadLegacy(
     items.map(nmhSendDownloadRequest),
   );
 
-  const succeeded = results.filter(
-    (r) => r.status === "fulfilled" && r.value.success,
-  ).length;
-  const failed = results.length - succeeded;
   const receipts = new CaptureReceiptBatch(items.length);
+  let quiet = true;
   let deliveryUncertain: true | undefined;
   let unsafeToReplay: true | undefined;
   results.forEach((result, itemIndex) => {
-    if (result.status !== "fulfilled") {
-      deliveryUncertain = true;
-      receipts.addCounts({ uncertainCount: 1 });
-      return;
-    }
-    const { data, success, deliveryUncertain: uncertain } = result.value;
-    if (uncertain) deliveryUncertain = true;
-    receipts.add(data, 1, () => itemIndex);
-    if (!success) receipts.addCounts(uncertain ? { uncertainCount: 1 } : { failedCount: 1 });
+    const response: ApiResponse = result.status === "fulfilled" ? result.value
+      : { success: false, deliveryUncertain: true };
+    deliveryUncertain ||= response.deliveryUncertain;
+    unsafeToReplay ||= response.unsafeToReplay;
+    quiet &&= hasQuietCaptureReceipt(response.data);
+    receipts.add(response, 1, () => itemIndex);
   });
-  const data = receipts.data();
+  const { accepted: succeeded, skipped: unattempted } = receipts;
+  const failed = results.length - succeeded;
+  const data = receipts.data(quiet);
 
   if (deliveryUncertain || unsafeToReplay || succeeded === 0) {
     const firstError = results.find(
@@ -390,6 +388,7 @@ async function nmhSendBatchDownloadLegacy(
   return {
     success: true,
     acceptedBatchItems: succeeded,
+    skippedBatchItems: unattempted || undefined,
     data,
     message:
       failed > 0

@@ -1858,6 +1858,17 @@ pub enum RequestBody {
     },
 }
 
+/// Browser-observed navigation, independent from the transmitted HTTP Referer.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", default)]
+pub struct BrowserSource {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_url: Option<String>,
+}
+
 /// Browser-supplied provenance, not headers captured from the original request.
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]

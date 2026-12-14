@@ -721,14 +721,16 @@ async fn receiver_uses_default_for_foreign_paths_but_never_replays_after_uncerta
         .reject_with_dir
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let dir = local_abs_dir("readonly");
+    let mut may_have_sent = false;
     let error = initiator
         .service
-        .dispatch(
+        .dispatch_with_delivery(
             &target,
             "https://example.com/b.bin",
             Some("browser.bin"),
             Some(&dir),
             true,
+            Some(&mut may_have_sent),
         )
         .await
         .unwrap_err();
@@ -736,6 +738,7 @@ async fn receiver_uses_default_for_foreign_paths_but_never_replays_after_uncerta
         rpc_error(&error, ErrorContext::Peer).reason,
         Some(ErrorReason::DispatchDeliveryUncertain),
     );
+    assert!(may_have_sent, "the receiver attempted task creation");
     let attempts = responder.attempts();
     assert_eq!(attempts.len(), 2, "exactly one call for each request");
     assert_eq!(attempts[1].save_dir, dir);
@@ -793,8 +796,9 @@ async fn paired_receiver_seals_a_disconnected_daemon_refusal() {
         .dispatch_with_delivery(
             &responder.fingerprint(),
             "https://example.com/a.bin",
+            Some("browser.bin"),
             None,
-            None,
+            true,
             Some(&mut may_have_sent),
         )
         .await

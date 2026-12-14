@@ -18,7 +18,10 @@ function setup(target: Target | null) {
   const chooseTarget = mock(async () => target);
   const sendCandidate = mock(async (_tab: number, _id: string, _variant: string | undefined, _target: Target) => sent);
   const sendResources = mock(async (_tab: number, _ids: string[], _target: Target) => sent);
-  const sendUrlChunk = mock(async (_urls: string[], _referrer: string | undefined, _tab: number | undefined, _target: Target) => sent);
+  const sendUrlChunk = mock(async (
+    _urls: string[], _referrer: string | undefined, _tab: number | undefined, _target: Target,
+    _remaining?: number, _acceptedBefore?: number,
+  ) => sent);
   return {
     actions: createManualBatches({
       chooseTarget, sendCandidate, sendResources, sendUrlChunk,
@@ -110,7 +113,7 @@ test("a later successful link chunk does not erase earlier delivery uncertainty"
   sendUrlChunk.mockResolvedValueOnce({ ...sent, deliveryUncertain: true });
 
   expect(await actions.downloadManualUrls(links, referrer, tabId))
-    .toMatchObject({ ...sent, uncertainCount: 1000, deliveryUncertain: true });
+    .toMatchObject({ ...sent, uncertainCount: 1000, deliveryUncertain: true, acceptedBatchItems: links.length });
   expect(sendUrlChunk).toHaveBeenCalledTimes(2);
 });
 

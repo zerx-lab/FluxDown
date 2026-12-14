@@ -241,12 +241,13 @@ export function routedCaptureParams(
     transactionId: capture.transactionId,
     accepted: true,
     routeTarget: selectedTarget ?? capture.suggestedTarget,
-    request: { url: input.url, fileName: input.fileName ?? '', saveDir },
+    fileNameExplicit: !!input.fileName && !input.nameIsHint,
+    request: { url: input.url, fileName: input.nameIsHint ? '' : input.fileName ?? '', saveDir },
   }
 }
 
-function optionalFields(input: DispatchInput, saveDir: string): { fileName?: string; saveDir?: string } {
-  const fields: { fileName?: string; saveDir?: string } = {}
+function optionalFields(input: DispatchInput, saveDir: string) {
+  const fields: Omit<RemoteDispatchParams, 'url' | 'toDevice'> = {}
   const name = input.fileName?.trim()
   if (name) {
     fields.fileName = name

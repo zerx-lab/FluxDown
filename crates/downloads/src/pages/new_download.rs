@@ -42,13 +42,14 @@ use crate::{
         devices::{DeviceEntry, DeviceKind, DispatchTarget, other_devices, resolve_target},
         dispatch::{RemoteDirCheck, check_remote_save_dir},
         new_download::{
-            BuiltRequests, DEFAULT_HASH_ALGORITHM, DraftOptions, MAX_THREADS, OfflineDraft,
-            ProxyChoice, SubfolderError, ThreadChoice, UA_PRESET_CUSTOM, UA_PRESET_DEFAULT,
-            UrlEntry, append_entries, build_offline_items, build_remote_items, build_requests,
-            capture_entry, capture_task_request, captured_referrer, check_subfolder, checksum_spec,
-            custom_segments, detect_ua_preset, manual_proxy_url, parse_entries, parse_manual_input,
-            remove_resolved_capture_lines, retain_literal_urls, suggested_subfolder,
-            ua_preset_value,
+            BuiltRequests, CaptureNameChoice, DEFAULT_HASH_ALGORITHM, DraftOptions, MAX_THREADS,
+            OfflineDraft, ProxyChoice, SubfolderError, ThreadChoice, UA_PRESET_CUSTOM,
+            UA_PRESET_DEFAULT, UrlEntry, append_entries, append_entries_tracking_prefills,
+            build_offline_items, build_remote_items, build_requests, capture_entry,
+            capture_task_request, captured_referrer, check_subfolder, checksum_spec,
+            custom_segments, detect_ua_preset, is_http_link, manual_proxy_url, parse_entries,
+            parse_manual_input, remove_resolved_capture_lines, retain_literal_urls,
+            suggested_subfolder, ua_preset_value,
         },
         save_dir_category::{
             CategoryMode, NewDownloadCategory, category_mode_preference, category_options,
@@ -1036,8 +1037,33 @@ impl NewDownloadView {
         self.refresh_entries(window, cx);
     }
 
+    /// 同步当前表单；同 URL 的新事务接续该行，其余新事务按原规则追加。
+    pub fn reconcile_captures(
+        &mut self,
+        pending: &[PendingCaptureDto],
+        mut fresh: Vec<PendingCaptureDto>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let replacements = fresh
+            .extract_if(.., |capture| {
+                self.captures.iter().any(|known| known.url == capture.url)
+                    && !self
+                        .captures
+                        .iter()
+                        .chain(&self.discarded_captures)
+                        .any(|known| known.transaction_id == capture.transaction_id)
+            })
+            .collect::<Vec<_>>();
+        self.captures.extend(replacements);
+        self.retain_captures(pending, window, cx);
+        if !fresh.is_empty() {
+            self.add_captures(fresh, window, cx);
+        }
+    }
+
     /// 同步表单内捕获的状态；已消失的捕获不再当普通链接提交（否则可能丢失原请求上下文或重复投递）。
-    pub fn retain_captures(
+    fn retain_captures(
         &mut self,
         pending: &[PendingCaptureDto],
         window: &mut Window,
@@ -1060,9 +1086,20 @@ impl NewDownloadView {
             }
             true
         });
+        self.discarded_captures.retain(|capture| {
+            pending
+                .iter()
+                .any(|row| row.transaction_id == capture.transaction_id)
+        });
+        self.capture_names
+            .retain(|id, _| pending.iter().any(|capture| &capture.transaction_id == id));
         if !removed.is_empty() {
+            // Another pending capture with the same URL still owns this row.
+            removed.retain(|url| !self.captures.iter().any(|capture| &capture.url == url));
             let current = self.urls.read(cx).value();
-            if let Some(text) = remove_resolved_capture_lines(&current, &removed) {
+            if let Some(text) =
+                remove_resolved_capture_lines(&current, &removed, &mut self.capture_name_prefills)
+            {
                 self.urls
                     .update(cx, |input, cx| input.set_value(text, window, cx));
             }
@@ -1127,7 +1164,7 @@ impl NewDownloadView {
     }
 
     /// 站点凭据回填目标：单条 http(s) 链接，且不沿用浏览器认证。
-    fn site_auth_target(&self) -> Option<String> {
+    fn site_auth_target(&self) -> Option<&str> {
         if self.inferred_capture_target.is_some()
             || (self.target != DispatchTarget::Local
                 && self.entries.iter().any(|entry| {
@@ -1751,27 +1788,70 @@ impl NewDownloadView {
             return;
         }
         let options = self.draft_options(later, queue_override, cx);
-        let built = build_requests(&self.entries, &options);
-        if let [item] = built.items.as_slice() {
-            let request = if let Some(capture) = self.capture_for(&item.url) {
-                capture_task_request(
-                    &built.common,
-                    item.clone(),
-                    capture,
-                    &self.context.save_dir,
-                    self.context.category_route.as_ref(),
-                    self.routes_by_category(cx),
+        let mut built = build_requests(&self.entries, &options);
+        if options.rename.is_empty() && !self.capture_names.is_empty() {
+            for item in &mut built.items {
+                if let Some(capture) = self.capture_for(&item.request.url)
+                    && let Some(name) = self.capture_names.get(&capture.transaction_id)
+                {
+                    item.capture_name = Some(CaptureNameChoice {
+                        transaction_id: capture.transaction_id.clone(),
+                        name: name.clone(),
+                    });
+                }
+            }
+        }
+        let subfolder = self
+            .use_subfolder
+            .then(|| self.subfolder_target(cx))
+            .flatten()
+            .map(|path| SubfolderDestination {
+                path,
+                category_mode: self.category_mode.clone(),
+            });
+        if built.items.len() == 1 {
+            let item = &mut built.items[0];
+            item.request.name_hint = self
+                .ordinary_name_hint(
+                    &item.request.url,
+                    &item.request.file_name,
+                    &options.queue_id,
+                    cx,
                 )
-                .0
-            } else {
-                built.request_for(item)
-            };
+                .map(str::to_owned);
+            let capture = self.capture_for(&item.request.url);
+            let request = self.preview_task_request(&built, capture, cx);
             if crate::model::preview::previewable(&request) {
                 self.start_preview(built, request, subfolder, window, cx);
                 return;
             }
         }
         self.submit_requests(built, CaptureLookup::ByUrl, subfolder, window, cx);
+    }
+
+    fn preview_task_request(
+        &self,
+        built: &BuiltRequests,
+        capture: Option<&PendingCaptureDto>,
+        cx: &App,
+    ) -> fluxdown_protocol::CreateTaskRequest {
+        let item = &built.items[0];
+        let Some(capture) = capture else {
+            return built.request_for(item);
+        };
+        let mut request_item = item.request.clone();
+        if let Some(choice) = &item.capture_name {
+            request_item.file_name = choice.name.to_string();
+        }
+        capture_task_request(
+            &built.common,
+            request_item,
+            capture,
+            &self.context.save_dir,
+            self.context.category_route.as_ref(),
+            self.routes_by_category(cx),
+        )
+        .0
     }
 
     fn submit_requests(
@@ -1872,6 +1952,14 @@ impl NewDownloadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let CaptureLookup::Preview(Some(id)) = &capture_lookup
+            && !self
+                .captures
+                .iter()
+                .any(|capture| &capture.transaction_id == id)
+        {
+            return;
+        }
         let BuiltRequests { common, items } = built;
         let follows_category = subfolder_base.is_none() && self.routes_by_category(cx);
         let mut tasks = Vec::with_capacity(items.len());
@@ -1891,10 +1979,22 @@ impl NewDownloadView {
             match self
                 .captures
                 .iter()
-                .position(|capture| capture.url == item.url)
-            {
+                .position(|capture| match &capture_lookup {
+                    CaptureLookup::ByUrl => capture.url == item.url,
+                    CaptureLookup::Preview(id) => id.as_ref() == Some(&capture.transaction_id),
+                }) {
                 Some(index) => {
                     let capture = self.captures.remove(index);
+                    if let Some(choice) =
+                        choice.filter(|choice| choice.transaction_id == capture.transaction_id)
+                    {
+                        item.file_name = choice.name.to_string();
+                        file_name_explicit = true;
+                    }
+                    // The confirmed capture supplies its own browser filename hint.
+                    if single && !file_name_explicit {
+                        item.file_name.clear();
+                    }
                     let (request, disable_intake_category_route) = capture_task_request(
                         &common,
                         item,
@@ -1905,6 +2005,7 @@ impl NewDownloadView {
                     );
                     captures.push(CapturedTask {
                         transaction_id: capture.transaction_id,
+                        file_name_explicit,
                         request,
                         disable_intake_category_route,
                     });
@@ -2063,8 +2164,9 @@ impl NewDownloadView {
         };
         let (items, captures) = build_remote_items(
             &self.entries,
-            &self.rename_value(cx),
+            &self.manual_rename(cx),
             &mut self.captures,
+            &self.capture_names,
             self.inferred_capture_target.is_some(),
             || entry.target().to_pref(),
         );
@@ -3218,9 +3320,10 @@ mod context_tests {
         let oversized = parse_manual_input(
             &format!("{url}\nhttps://host.test/[0-1000]"),
             &HashSet::new(),
+            |_| false,
         );
         assert!(oversized.ranges.limit_exceeded);
-        let corrected = parse_manual_input(url, &HashSet::new());
+        let corrected = parse_manual_input(url, &HashSet::new(), |_| false);
         for draft in [&oversized, &corrected] {
             assert_eq!(
                 restore_removed_capture_target(
@@ -3236,6 +3339,7 @@ mod context_tests {
             &corrected.entries,
             "",
             &mut captures,
+            &Default::default(),
             inferred.is_some(),
             || "cloud:remembered".into(),
         );

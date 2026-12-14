@@ -22,7 +22,7 @@ use crate::{
     capability_ports::{AgentAssistantPort, AgentOfflinePort, AgentRssPort},
     downloads_port::AgentDownloadsPort,
     session::{SessionSignal, attach},
-    windows::{RememberedWindow, WindowKey, WindowRegistry, confirm_active_tasks},
+    windows::{RememberedWindow, WindowKey, WindowRegistry, bring_to_front, confirm_active_tasks},
 };
 
 pub(super) const MAIN_WINDOW_SIZE: gpui::Size<gpui::Pixels> = size(px(1120.), px(760.));

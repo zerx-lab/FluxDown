@@ -1,4 +1,4 @@
-import { CaptureReceiptBatch, captureReceiptsOf } from "./capture-receipts";
+import { CaptureReceiptBatch, hasQuietCaptureReceipt } from "./capture-receipts";
 import type { ApiResponse } from "./native-messaging";
 
 export async function sendNmhBatch<T>(
@@ -9,58 +9,46 @@ export async function sendNmhBatch<T>(
   const total = chunks.reduce((count, chunk) => count + chunk.length, 0);
   const receipts = new CaptureReceiptBatch(total);
   let sentItems = 0;
-  let acceptedItems = 0;
   let quiet = true;
   let deliveryUncertain: true | undefined;
   for (let sentChunks = 0; sentChunks < chunks.length; sentChunks++) {
     const chunk = chunks[sentChunks];
     const result = await send(chunk);
     deliveryUncertain ||= result.deliveryUncertain;
-    receipts.add(result.data, chunk.length, (index) => sentItems + index);
+    receipts.add(result, chunk.length, (index) => sentItems + index);
+    const quietChunk = hasQuietCaptureReceipt(result.data);
     if (!result.success) {
-      // Once any part was admitted, falling back with the whole batch would replay it.
-      if (sentChunks > 0 || captureReceiptsOf(result.data).some(({ itemIndex }) => itemIndex < chunk.length)) {
-        receipts.addCounts({
-          failedCount: total - sentItems - (result.deliveryUncertain ? chunk.length : 0),
-          ...(result.deliveryUncertain ? { uncertainCount: chunk.length } : {}),
-        });
-        return {
-          ...result,
-          deliveryNotSent: undefined,
-          ...(deliveryUncertain ? { deliveryUncertain } : {}),
-          message: `partial batch: ${sentChunks}/${chunks.length} chunks sent, then: ${result.message}`,
-          data: receipts.data(),
-        };
-      }
-      if (!result.deliveryUncertain && !result.deliveryNotSent && (
+      const receipt = result.captureReceipt;
+      // A submitted prefix or evidence of admission rules out replaying the whole batch.
+      const partial = sentChunks > 0 || receipts.hasAdmissions || result.unsafeToReplay;
+      if (!partial && !deliveryUncertain && !result.deliveryNotSent && !receipt && (
         result.message === "unknown action" || result.message === "unknown action: batch_download"
       )) {
         return sendLegacy();
       }
-      let skipped = result.deliveryNotSent ? chunk.length : receipt?.unattempted ?? 0;
-      for (let i = sentChunks + 1; i < chunks.length; i++) skipped += chunks[i].length;
-      if (!partial && !skipped) return result;
+      receipts.addSkipped(total - sentItems - chunk.length);
       return {
         ...result,
         deliveryNotSent: partial ? undefined : result.deliveryNotSent,
-        ...(deliveryUncertain ? { deliveryUncertain } : {}),
-        ...(partial ? { unsafeToReplay: true } : {}),
-        acceptedBatchItems: accepted || undefined,
-        skippedBatchItems: skipped || undefined,
+        deliveryUncertain,
+        unsafeToReplay: partial ? true : undefined,
+        acceptedBatchItems: receipts.accepted || undefined,
+        skippedBatchItems: receipts.skipped || undefined,
         message: sentChunks > 0 && !receipt
           ? `partial batch: ${sentChunks}/${chunks.length} chunks sent, then: ${result.message}`
           : result.message,
-        data: captureReceiptData(receipts, hasQuietCaptureReceipt(result.data)) ?? result.data,
+        data: receipts.data(quietChunk),
       };
     }
     sentItems += chunk.length;
-    acceptedItems += result.captureReceipt?.accepted ?? chunk.length;
-    quiet &&= hasQuietCaptureReceipt(result.data);
+    quiet &&= quietChunk;
   }
   return {
     success: true,
     ...(deliveryUncertain ? { deliveryUncertain } : {}),
-    message: `${sentItems} items sent`,
-    data: receipts.data(),
+    acceptedBatchItems: receipts.accepted,
+    skippedBatchItems: receipts.skipped || undefined,
+    message: `${receipts.accepted} items sent`,
+    data: receipts.data(quiet),
   };
 }

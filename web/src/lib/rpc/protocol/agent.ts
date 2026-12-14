@@ -710,6 +710,7 @@ export interface PendingCaptureDto {
   /** 携带的请求头名（不含值）。 */
   headerNames: string[];
   suggestedTarget?: string;
+  plainGet?: boolean;
   routingError?: 'captureRoutingContextRequired' | 'captureRoutingTargetUnavailable' | 'captureRoutingDispatchFailed';
 }
 

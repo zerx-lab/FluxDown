@@ -43,7 +43,11 @@ impl SystemOpenTarget {
                     String::new()
                 };
                 // Keep the wrapper intact so the receiver admits its links together.
-                let mut item = json!({ "request": {}, "association": association });
+                let mut item = json!({
+                    "request": {},
+                    "association": association,
+                    "contextUnknown": decoded.is_some(),
+                });
                 let request = &mut item["request"];
                 request["url"] = Value::String(decoded.unwrap_or(raw));
                 request["filename"] = Value::String(filename);
@@ -439,6 +443,21 @@ mod tests {
         assert!(deep_link["association"].is_null());
         assert_eq!(deep_link["contextUnknown"], true);
         assert_eq!(deep_link["silent"], true);
+
+        let wrapped = || {
+            super::SystemOpenTarget::Link(
+                "fluxdown://download?url=magnet%3A%3Fxt%3Durn%3Abtih%3Aabc&filename=a.zip".into(),
+            )
+        };
+        let (_, mut calls) = super::system_open_capture_calls(std::iter::once(wrapped()));
+        let (_, single, _) = calls.next().unwrap().unwrap();
+        assert_eq!(single, deep_link);
+        let (_, mut calls) = super::system_open_capture_calls(
+            [wrapped(), super::SystemOpenTarget::Link(magnet.into())].into_iter(),
+        );
+        let (_, batch, _) = calls.next().unwrap().unwrap();
+        assert_eq!(batch["items"][0]["contextUnknown"], true);
+        assert_eq!(batch["items"][1]["contextUnknown"], false);
     }
 
     #[test]

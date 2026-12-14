@@ -12,7 +12,10 @@ interface BatchDispatch {
   chooseTarget(channel?: SendChannel): Promise<Target | null>;
   sendCandidate(tabId: number, candidateId: string, variantId: string | undefined, target: Target): Promise<SendResult>;
   sendResources(tabId: number, resourceIds: string[], target: Target): Promise<SendResult>;
-  sendUrlChunk(urls: string[], referrer: string | undefined, tabId: number | undefined, target: Target): Promise<SendResult>;
+  sendUrlChunk(
+    urls: string[], referrer: string | undefined, tabId: number | undefined, target: Target,
+    remaining?: number, acceptedBefore?: number,
+  ): Promise<SendResult>;
   formatWarning(counts: IssueCounts): string | undefined;
 }
 
@@ -35,12 +38,15 @@ function batchOutcome(formatWarning: BatchDispatch["formatWarning"]) {
       counts.failedCount += failed;
       acknowledged ||= result.success;
     },
-    finish(result: SendResult, unsent = 0): SendResult {
+    finish(result: SendResult, unsent = 0, showUnsentDetails = false): SendResult {
       // A stopped batch leaves its unattempted links undelivered too.
       counts.failedCount += unsent;
       const { failedCount, uncertainCount, pendingCount } = counts;
       if (!failedCount && !uncertainCount && !pendingCount) return result;
-      const warning = acknowledged || pendingCount || uncertainCount ? formatWarning(counts) : result.warning;
+      let warning = acknowledged || pendingCount || uncertainCount ? formatWarning(counts) : result.warning;
+      if (showUnsentDetails && warning && result.message && !warning.includes(result.message)) {
+        warning = `${warning} ${result.message}`;
+      }
       return {
         ...result,
         ...counts,
@@ -86,14 +92,30 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
 
       if (uniqueUrls.length <= BATCH_LIMIT) return sendUrlChunk(uniqueUrls, referrer, tabId, target);
       const outcome = batchOutcome(formatWarning);
+      let accepted = 0;
+      let skipped = 0;
       let result: SendResult = { success: true };
       for (let i = 0; i < uniqueUrls.length; i += BATCH_LIMIT) {
         const chunk = uniqueUrls.slice(i, i + BATCH_LIMIT);
-        result = await sendUrlChunk(chunk, referrer, tabId, target);
+        const remaining = uniqueUrls.length - i - chunk.length;
+        result = await sendUrlChunk(chunk, referrer, tabId, target, remaining, accepted);
         outcome.add(result, chunk.length);
-        if (!result.success) return outcome.finish(result, uniqueUrls.length - i - chunk.length);
+        accepted += result.acceptedBatchItems ?? (result.success ? chunk.length : 0);
+        skipped += result.skippedBatchItems ?? 0;
+        if (!result.success) {
+          skipped += remaining;
+          return outcome.finish({
+            ...result,
+            acceptedBatchItems: accepted || undefined,
+            skippedBatchItems: skipped || undefined,
+          }, remaining, skipped > 0);
+        }
       }
-      return outcome.finish(result);
+      return outcome.finish({
+        ...result,
+        acceptedBatchItems: accepted,
+        ...(skipped ? { skippedBatchItems: skipped } : {}),
+      });
     },
   };
 }

@@ -908,6 +908,47 @@ async fn takeover_503_only_marks_explicit_admission_refusals() {
 }
 
 #[tokio::test]
+async fn silent_batch_failure_returns_partial_receipt_without_authorizing_replay() {
+    let server = TestServer::start(MockHost::new(), |_| {}).await;
+    server.host.inner.lock().unwrap().submit_error = Some(ApiError::CaptureFailed {
+        message: "a creation reply was lost".to_owned(),
+        receipt: Box::new(CaptureReceipt {
+            task_ids: vec![Some("created".to_owned()), None, None],
+            accepted: 1,
+            created_count: 1,
+            unknown: 1,
+            unattempted: 1,
+            uncertain_count: 1,
+            outcome_unknown: true,
+            unsafe_to_replay: true,
+            ..Default::default()
+        }),
+    });
+    let resp = server
+        .send(&request(
+            "POST",
+            routes::DOWNLOAD_BATCH,
+            &[("X-FluxDown-Client", "extension")],
+            r#"{"items":[{"url":"https://a/first"},{"url":"https://a/second"},{"url":"https://a/third"}]}"#,
+        ))
+        .await;
+    assert_eq!(resp.status, 503);
+    let reply = resp.json();
+    assert!(reply.get("code").is_none());
+    assert_eq!(reply["success"], false);
+    assert_eq!(reply["message"], "a creation reply was lost");
+    assert_eq!(reply["data"]["taskIds"], json!(["created", null, null]));
+    assert_eq!(reply["data"]["accepted"], 1);
+    assert_eq!(reply["data"]["createdCount"], 1);
+    assert_eq!(reply["data"]["creationUnknown"], 0);
+    assert_eq!(reply["data"]["unknown"], 1);
+    assert_eq!(reply["data"]["unattempted"], 1);
+    assert_eq!(reply["data"]["uncertainCount"], 1);
+    assert_eq!(reply["data"]["outcomeUnknown"], true);
+    assert_eq!(reply["data"]["unsafeToReplay"], true);
+}
+
+#[tokio::test]
 async fn download_batch_joins_urls_and_acknowledges_terminal_failures_without_replay() {
     let host = MockHost::new();
     host.inner.lock().unwrap().external_receipt = Some(json!({

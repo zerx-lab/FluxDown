@@ -11,7 +11,7 @@ use base64::Engine;
 use fluxdown_api::service::CaptureReceipt;
 use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, ApplicationErrorCode, CategoryRouteDto, CreateGroupRequest,
-    CreateGroupResponse, CreateTaskRequest, DaemonCreateTaskParams, DownloadRequest,
+    CreateGroupResponse, CreateTaskRequest, DaemonCreateTaskParams, DownloadRequest, ErrorReason,
     PendingCaptureDto, ResolvePreviewRequest, ResolvePreviewResponse, RpcErrorData,
     capture_link::batch_urls,
 };
@@ -32,7 +32,7 @@ const CAPTURE_OUTCOME_CAPACITY: usize = 1024;
 // inside the extension's 35s receipt window even after ~10s of host startup.
 const CAPTURE_WORK_BUDGET: Duration = Duration::from_secs(24);
 
-fn capture_deadline() -> Instant {
+pub(crate) fn capture_deadline() -> Instant {
     Instant::now() + CAPTURE_WORK_BUDGET
 }
 
@@ -54,19 +54,6 @@ pub(crate) enum CaptureOutcome {
     Failed,
     /// The daemon or offline provider may already have created the task.
     Uncertain,
-}
-
-fn task_create_definitely_rejected(error: &CaptureError) -> bool {
-    matches!(
-        error,
-        CaptureError::Daemon(error)
-            if matches!(
-                error.code,
-                ApplicationErrorCode::InvalidArgument
-                    | ApplicationErrorCode::NotFound
-                    | ApplicationErrorCode::Unsupported
-            )
-    )
 }
 
 impl CaptureOutcome {
@@ -246,6 +233,26 @@ struct RouteSuggestion {
     error: Option<&'static str>,
 }
 
+pub(crate) enum CaptureSubmission {
+    Prompt(Result<Value, CaptureError>),
+    Quiet {
+        receipt: CaptureReceipt,
+        error: Option<CaptureError>,
+        quiet: bool,
+    },
+}
+
+pub(crate) enum SystemOpenBatchPolicy {
+    Confirm(Option<CategoryRouteDto>),
+    Quiet { skip_selection: bool },
+}
+
+impl CaptureOrigin {
+    fn is_system_open(self) -> bool {
+        matches!(self, Self::SystemOpen | Self::SystemOpenUnknownContext)
+    }
+}
+
 pub struct CaptureService {
     daemon: Arc<DaemonClient>,
     events: AgentEventHub,
@@ -356,21 +363,38 @@ impl CaptureService {
         requests: Vec<DownloadRequest>,
         origin: CaptureOrigin,
     ) -> Result<Value, CaptureError> {
-        let work = if matches!(
-            origin,
-            CaptureOrigin::SystemOpen | CaptureOrigin::SystemOpenUnknownContext
-        ) {
+        match self.submit_with_receipt(requests, origin).await {
+            CaptureSubmission::Prompt(result) => result,
+            CaptureSubmission::Quiet { receipt, error, .. } => match error {
+                Some(error) => Err(error),
+                None => Ok(json!(receipt)),
+            },
+        }
+    }
+
+    pub(crate) async fn submit_with_receipt(
+        self: &Arc<Self>,
+        requests: Vec<DownloadRequest>,
+        origin: CaptureOrigin,
+    ) -> CaptureSubmission {
+        let work = if origin.is_system_open() {
             self.events.wait_to_begin_capture().await
         } else {
             self.events.begin_capture()
-        }
-        .ok_or(CaptureError::Stopping)?;
+        };
+        let Some(work) = work else {
+            return CaptureSubmission::Prompt(Err(CaptureError::Stopping));
+        };
         let deadline = capture_deadline();
         let mut split = Vec::with_capacity(requests.len());
         for request in requests {
-            split_batch(request, &mut split)?;
+            if let Err(error) = split_batch(request, &mut split) {
+                return CaptureSubmission::Prompt(Err(error));
+            }
         }
-        let requests = split;
+        if split.is_empty() {
+            return CaptureSubmission::Prompt(Ok(json!({ "taskIds": [] })));
+        }
         let (policy, route) = self.events.inspect(|snapshot| {
             let preferences = &snapshot.preferences.values;
             (
@@ -378,106 +402,215 @@ impl CaptureService {
                 crate::category_dir::category_route(preferences),
             )
         });
-        if requests.is_empty() {
-            return CaptureSubmission::Prompt(Ok(json!({ "taskIds": [] })));
-        }
-        let rules = if origin == CaptureOrigin::Prompt {
-            None
-        } else {
-            self.events.inspect(|snapshot| {
-                snapshot
-                    .preferences
-                    .values
-                    .get(routing::RULES_PREF)
-                    .and_then(Value::as_str)
-                    .filter(|rules| !rules.trim().is_empty())
-                    .map(str::to_owned)
-            })
-        };
-        let suggestions = rules
-            .map(|rules| {
-                requests
-                    .iter()
-                    .map(|request| self.suggest_route(&rules, request, origin))
-                    .collect::<Vec<_>>()
-            })
-            .filter(|suggestions| {
-                suggestions
-                    .iter()
-                    .any(|suggestion| suggestion.target.is_some() || suggestion.error.is_some())
-            });
-        let silent = origin != CaptureOrigin::Prompt && policy.silent;
-        if !silent {
-            let ids = self
-                .enqueue_routed(requests, route.as_ref(), suggestions, false)
-                .await?;
-            return Ok(json!({ "transactionIds": ids }));
+        let suggestions = self.route_suggestions(&split, origin);
+        if origin == CaptureOrigin::Prompt || !policy.silent {
+            let result = self
+                .enqueue_routed(split, route.as_ref(), suggestions, false)
+                .await
+                .map(|ids| json!({ "transactionIds": ids }));
+            return CaptureSubmission::Prompt(result);
         }
 
         let service = Arc::clone(self);
-        tokio::spawn(async move {
+        match tokio::spawn(async move {
             // The receipt waiter can disconnect; the admitted work owns its guard.
             let _work = work;
-            let mut requests = requests;
-            if suggestions.is_none()
-                && requests.len() == 1
-                && let Some(request) = requests.pop()
-            {
-                let created = service
-                    .create_one(request, origin, &policy, route.as_ref(), deadline)
-                    .await?;
-                let task_id = created.get("taskId").cloned().unwrap_or(Value::Null);
-                if let Some(id) = task_id.as_str() {
-                    service.announce_page_started(&[id.to_owned()], &[]);
+            let batch = SilentCapture {
+                origin,
+                policy,
+                route,
+                deadline,
+                allow_windows: suggestions.is_none() && split.len() == 1,
+            };
+            let result = match suggestions {
+                Some(suggestions) => service
+                    .finish_silent_batch(split, suggestions, &batch)
+                    .await
+                    .map(|receipt| (receipt, None)),
+                None => Ok(service.create_all(split, &batch).await),
+            };
+            match result {
+                Ok((receipt, error)) => {
+                    let requested = receipt.accepted - receipt.creation_unknown
+                        + receipt.rejected
+                        + receipt.unattempted;
+                    let quiet = service
+                        .shell
+                        .record_quiet_batch(requested, receipt.created_count);
+                    CaptureSubmission::Quiet {
+                        receipt,
+                        error,
+                        quiet,
+                    }
                 }
-                return Ok(json!({ "taskIds": [task_id] }));
+                Err(error) => CaptureSubmission::Prompt(Err(error)),
             }
-            service
-                .finish_silent_batch(requests, origin, policy, route, suggestions, deadline)
-                .await
         })
         .await
-        .map_err(|_| {
-            CaptureError::Daemon(RpcErrorData::new(ApplicationErrorCode::Internal, false))
+        {
+            Ok(submission) => submission,
+            Err(error) => {
+                tracing::error!(%error, "capture intake worker failed");
+                CaptureSubmission::Prompt(Err(CaptureError::Daemon(RpcErrorData::new(
+                    ApplicationErrorCode::Internal,
+                    false,
+                ))))
+            }
+        }
+    }
+
+    fn route_suggestions(
+        &self,
+        requests: &[DownloadRequest],
+        origin: CaptureOrigin,
+    ) -> Option<Vec<RouteSuggestion>> {
+        if origin == CaptureOrigin::Prompt {
+            return None;
+        }
+        let rules = self.events.inspect(|snapshot| {
+            snapshot
+                .preferences
+                .values
+                .get(routing::RULES_PREF)
+                .and_then(Value::as_str)
+                .filter(|rules| !rules.trim().is_empty())
+                .map(str::to_owned)
+        })?;
+        let suggestions = requests
+            .iter()
+            .map(|request| self.suggest_route(&rules, request, origin))
+            .collect::<Vec<_>>();
+        suggestions
+            .iter()
+            .any(|suggestion| suggestion.target.is_some() || suggestion.error.is_some())
+            .then_some(suggestions)
+    }
+
+    pub(crate) fn system_open_batch_policy(&self) -> SystemOpenBatchPolicy {
+        self.events.inspect(|snapshot| {
+            let preferences = &snapshot.preferences.values;
+            let policy = ExternalPolicy::from_preferences(preferences);
+            if policy.silent {
+                SystemOpenBatchPolicy::Quiet {
+                    skip_selection: policy.skip_selection,
+                }
+            } else {
+                SystemOpenBatchPolicy::Confirm(crate::category_dir::category_route(preferences))
+            }
+        })
+    }
+
+    pub(crate) async fn submit_quiet_system_open_batch_link(
+        self: &Arc<Self>,
+        request: DownloadRequest,
+        origin: CaptureOrigin,
+        skip_selection: bool,
+        deadline: Instant,
+    ) -> Result<CaptureReceipt, CaptureError> {
+        let work = self
+            .events
+            .wait_to_begin_capture()
+            .await
+            .ok_or(CaptureError::Stopping)?;
+        let mut requests = Vec::new();
+        split_batch(request, &mut requests)?;
+        let suggestions = self.route_suggestions(&requests, origin);
+        let route = self
+            .events
+            .inspect(|snapshot| crate::category_dir::category_route(&snapshot.preferences.values));
+        let batch = SilentCapture {
+            origin,
+            policy: ExternalPolicy {
+                silent: true,
+                auto_category: false,
+                skip_selection,
+                remembered_save_dir: None,
+            },
+            route,
+            deadline,
+            allow_windows: false,
+        };
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let _work = work;
+            if let Some(suggestions) = suggestions {
+                return service
+                    .finish_silent_batch(requests, suggestions, &batch)
+                    .await;
+            }
+            let (receipt, error) = service.create_all(requests, &batch).await;
+            if let Some(error) = error {
+                tracing::debug!(%error, "system-open batch link stopped early");
+            }
+            Ok(receipt)
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "system-open capture worker failed");
+            CaptureError::Daemon(RpcErrorData::dispatch_delivery_uncertain())
         })?
+    }
+
+    async fn create_all(
+        &self,
+        requests: Vec<DownloadRequest>,
+        batch: &SilentCapture,
+    ) -> (CaptureReceipt, Option<CaptureError>) {
+        let requested = requests.len();
+        let mut receipt = CaptureReceipt {
+            task_ids: vec![None; requested],
+            transaction_ids: (requested > 1).then(|| vec![None; requested]),
+            ..Default::default()
+        };
+        let mut started = Vec::new();
+        let mut failure = None;
+        for (index, request) in requests.into_iter().enumerate() {
+            match self.create_one(request, batch).await {
+                Ok(result) => record_created(&mut receipt, index, result, &mut started),
+                Err(error) => {
+                    if error.outcome_unknown(true) {
+                        receipt.unknown += 1;
+                    } else {
+                        receipt.rejected += 1;
+                    }
+                    receipt.unattempted = requested - index - 1;
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        finalize_receipt(&mut receipt);
+        self.announce_capture_started(started, batch.allow_windows);
+        (receipt, failure)
     }
 
     async fn finish_silent_batch(
         self: &Arc<Self>,
         requests: Vec<DownloadRequest>,
-        origin: CaptureOrigin,
-        policy: ExternalPolicy,
-        route: Option<CategoryRouteDto>,
-        suggestions: Option<Vec<RouteSuggestion>>,
-        deadline: Instant,
-    ) -> Result<Value, CaptureError> {
-        let routed = suggestions.is_some();
-        let single = requests.len() == 1;
+        suggestions: Vec<RouteSuggestion>,
+        batch: &SilentCapture,
+    ) -> Result<CaptureReceipt, CaptureError> {
         // An offered row can be resolved before this batch returns. Its ID is
         // still needed so the browser can observe the recorded outcome.
-        let mut offered = suggestions.as_ref().map_or_else(
-            || vec![false; requests.len()],
-            |suggestions| {
-                suggestions
-                    .iter()
-                    .map(|suggestion| suggestion.error.is_some())
-                    .collect()
-            },
-        );
+        let mut offered = suggestions
+            .iter()
+            .map(|suggestion| suggestion.error.is_some())
+            .collect::<Vec<_>>();
         let ids = self
-            .enqueue_routed(requests, route.as_ref(), suggestions, true)
+            .enqueue_routed(requests, batch.route.as_ref(), Some(suggestions), true)
             .await?;
         let slots: HashMap<_, _> = ids
             .iter()
             .enumerate()
             .map(|(index, id)| (id.as_str(), index))
             .collect();
-        let mut task_ids = vec![Value::Null; ids.len()];
-        let mut dispatched = 0;
-        let mut failed = 0;
-        let mut uncertain = 0;
+        let mut receipt = CaptureReceipt {
+            task_ids: vec![None; ids.len()],
+            ..Default::default()
+        };
+        let mut started = Vec::new();
         for (index, id) in ids.iter().enumerate() {
-            if Instant::now() >= deadline {
+            if Instant::now() >= batch.deadline {
                 break;
             }
             let item = {
@@ -494,44 +627,62 @@ impl CaptureService {
                 None => continue,
                 Some(Ok(request)) => request,
                 Some(Err(target)) => {
-                    match self.resolve_route(id, target, None, Some(deadline)).await {
-                        Ok(routing::RouteOutcome::Dispatched) => dispatched += 1,
-                        Ok(routing::RouteOutcome::Uncertain) => uncertain += 1,
+                    match self
+                        .resolve_route(id, target, None, false, Some(batch.deadline))
+                        .await
+                    {
+                        Ok(routing::RouteOutcome::Dispatched) => receipt.dispatched_count += 1,
+                        Ok(routing::RouteOutcome::Uncertain) => {
+                            receipt.unknown += 1;
+                            break;
+                        }
                         Ok(routing::RouteOutcome::Offered(error)) => {
                             offered[index] = true;
-                            if matches!(error, CaptureError::NotDelivered) {
+                            if error.not_submitted() {
                                 break;
                             }
                         }
-                        Err(_) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "silent capture route did not settle");
+                            receipt.unknown += 1;
+                            // The route worker may already have sent the request.
+                            // Never expose a second confirmation for this row.
+                            self.pending
+                                .lock()
+                                .await
+                                .retain(|tx| tx.public.transaction_id != *id);
+                            break;
+                        }
                     }
                     continue;
                 }
             };
 
-            let created = self
-                .create_one(request, origin, &policy, route.as_ref(), deadline)
-                .await;
+            let created = self.create_one(request, batch).await;
             let mut pending = self.pending.lock().await;
-            match created {
+            let stop = match created {
                 Ok(result) => {
-                    task_ids[index] = result.get("taskId").cloned().unwrap_or(Value::Null);
-                }
-                Err(CaptureError::NotDelivered) if !routed && index == 0 => {
-                    // The whole plain batch is still private and untouched.
-                    pending.retain(|tx| !slots.contains_key(tx.public.transaction_id.as_str()));
-                    return Err(CaptureError::NotDelivered);
+                    record_created(&mut receipt, index, result, &mut started);
+                    false
                 }
                 // Retain unwritten requests after any earlier delivery or routing prompt.
-                Err(CaptureError::NotDelivered) => break,
-                Err(error) if task_create_definitely_rejected(&error) => failed += 1,
-                Err(_) => uncertain += 1,
-            }
-            // No transaction ID was issued for this private row. Do not let
-            // silent results displace outcomes that clients actually poll.
+                Err(error) if error.not_submitted() => break,
+                Err(error) if !error.outcome_unknown(true) => {
+                    receipt.rejected += 1;
+                    false
+                }
+                Err(_) => {
+                    receipt.unknown += 1;
+                    true
+                }
+            };
+            // No transaction ID was issued for this private row.
             pending.retain(|tx| tx.public.transaction_id != *id);
+            if stop {
+                break;
+            }
         }
-        let pending_count = {
+        receipt.pending_count = {
             let mut pending = self.pending.lock().await;
             let mut newly_visible = false;
             let mut count = 0;
@@ -548,52 +699,54 @@ impl CaptureService {
             }
             count
         };
-        if single || !routed {
-            let started = task_ids
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            if single {
-                self.announce_page_started(&started, &[]);
-            } else if started.len() > 1 {
-                self.events
-                    .publish(AgentEvent::CaptureTasksStarted(started));
-            }
+        receipt.transaction_ids = Some(
+            ids.into_iter()
+                .zip(offered)
+                .map(|(id, offered)| offered.then_some(id))
+                .collect(),
+        );
+        finalize_receipt(&mut receipt);
+        self.announce_capture_started(started, batch.allow_windows);
+        Ok(receipt)
+    }
+
+    fn announce_capture_started(&self, started: Vec<String>, allow_windows: bool) {
+        if started.is_empty() {
+            return;
         }
-        let transaction_ids: Vec<_> = ids
-            .into_iter()
-            .zip(offered)
-            .map(|(id, offered)| offered.then_some(id))
-            .collect();
-        Ok(json!({
-            "transactionIds": transaction_ids,
-            "taskIds": task_ids,
-            "dispatchedCount": dispatched,
-            "failedCount": failed,
-            "uncertainCount": uncertain,
-            "pendingCount": pending_count,
-        }))
+        if allow_windows && let [task_id] = started.as_slice() {
+            self.shell.launch_for_task_windows(task_id);
+        }
+        let event = if allow_windows || started.len() > 1 {
+            AgentEvent::CaptureTasksStarted(started)
+        } else {
+            AgentEvent::CaptureBatchTasksStarted(started)
+        };
+        self.events.publish(event);
     }
 
     async fn create_one(
         &self,
         request: DownloadRequest,
-        origin: CaptureOrigin,
-        policy: &ExternalPolicy,
-        route: Option<&CategoryRouteDto>,
-        deadline: Instant,
+        batch: &SilentCapture,
     ) -> Result<Value, CaptureError> {
-        let external = origin == CaptureOrigin::External;
+        let external = batch.origin == CaptureOrigin::External;
+        let policy = &batch.policy;
         let fallback = policy.remembered_save_dir.as_deref().filter(|_| external);
-        let plan = CategoryPlan::of(&request, route.filter(|_| external && policy.auto_category));
+        let plan = CategoryPlan::of(
+            &request,
+            batch
+                .route
+                .as_ref()
+                .filter(|_| external && policy.auto_category),
+        );
         let mut create = captured_create_request(request);
         if let Some(plan) = plan {
             plan.apply(&mut create, fallback);
         } else if let Some(dir) = fallback {
             fill_if_blank(&mut create.request.save_dir, dir.to_owned());
         }
-        self.create(create, None, policy.skip_selection, deadline)
+        self.create(create, None, policy.skip_selection, batch.deadline)
             .await
     }
 
@@ -636,65 +789,126 @@ impl CaptureService {
         suggestions: Option<Vec<RouteSuggestion>>,
         silent: bool,
     ) -> Result<Vec<String>, CaptureError> {
+        let mut pending = self.pending.lock().await;
+        let mut transaction_ids = Vec::with_capacity(requests.len());
+        if Self::enqueue_wrapper(
+            &mut pending,
+            requests,
+            route,
+            suggestions,
+            silent,
+            &mut transaction_ids,
+        )? {
+            self.publish_pending(&pending);
+        }
+        Ok(transaction_ids)
+    }
+
+    /// Each wrapper fits atomically. Publish the queue once for the whole system-open batch.
+    pub(crate) async fn enqueue_system_open_batch(
+        &self,
+        wrappers: Vec<(DownloadRequest, CaptureOrigin)>,
+        route: Option<&CategoryRouteDto>,
+    ) -> Result<(Vec<String>, usize), CaptureError> {
+        if wrappers.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let _work = self
+            .events
+            .wait_to_begin_capture()
+            .await
+            .ok_or(CaptureError::Stopping)?;
+        let mut pending = self.pending.lock().await;
+        let mut transaction_ids = Vec::new();
+        let mut rejected = 0;
+        for (wrapper, origin) in wrappers {
+            let count = fluxdown_protocol::capture_link::system_open_link_count(&wrapper.url);
+            let mut requests = Vec::with_capacity(count);
+            if split_batch(wrapper, &mut requests).is_err() {
+                rejected += count;
+                continue;
+            }
+            let suggestions = self.route_suggestions(&requests, origin);
+            if Self::enqueue_wrapper(
+                &mut pending,
+                requests,
+                route,
+                suggestions,
+                false,
+                &mut transaction_ids,
+            )
+            .is_err()
+            {
+                rejected += count;
+            }
+        }
+        if !transaction_ids.is_empty() {
+            self.publish_pending(&pending);
+        }
+        Ok((transaction_ids, rejected))
+    }
+
+    fn enqueue_wrapper(
+        pending: &mut VecDeque<CaptureTransaction>,
+        requests: Vec<DownloadRequest>,
+        route: Option<&CategoryRouteDto>,
+        suggestions: Option<Vec<RouteSuggestion>>,
+        silent: bool,
+        transaction_ids: &mut Vec<String>,
+    ) -> Result<bool, CaptureError> {
+        if pending.len() + requests.len() > CAPTURE_CAPACITY {
+            return Err(CaptureError::Full);
+        }
         let suggestions = suggestions
             .into_iter()
             .flatten()
             .chain(std::iter::repeat_with(RouteSuggestion::default));
-        let transaction_ids = {
-            let mut pending = self.pending.lock().await;
-            if pending.len() + requests.len() > CAPTURE_CAPACITY {
-                return Err(CaptureError::Full);
-            }
-            let mut transaction_ids = Vec::with_capacity(requests.len());
-            let mut visible = false;
-            for (request, suggestion) in requests.into_iter().zip(suggestions) {
-                let category = CategoryPlan::of(&request, route);
-                let mut public = pending_capture_dto(&request);
-                public.suggested_target = suggestion.target;
-                public.routing_error = suggestion.error.map(str::to_owned);
-                // The original request still carries these hints for a local confirmation.
-                if public.suggested_target.is_some()
-                    && let Some(hints) = request.routing_hints
-                {
-                    if hints.page_referrer {
-                        public.referrer.clear();
-                    }
-                    if hints.fallback_user_agent {
-                        public
-                            .header_names
-                            .retain(|name| !routing::is_fallback_ua(name));
-                    }
+        transaction_ids.reserve(requests.len());
+        let mut visible = false;
+        for (request, suggestion) in requests.into_iter().zip(suggestions) {
+            let category = CategoryPlan::of(&request, route);
+            let mut public = pending_capture_dto(&request);
+            public.suggested_target = suggestion.target;
+            public.routing_error = suggestion.error.map(str::to_owned);
+            // The original request still carries these hints for a local confirmation.
+            if public.suggested_target.is_some()
+                && let Some(hints) = request.routing_hints
+            {
+                if hints.page_referrer {
+                    public.referrer.clear();
                 }
-                if let Some(plan) = &category {
-                    public.save_dir.clone_from(&plan.prefill);
+                if hints.fallback_user_agent {
+                    public
+                        .header_names
+                        .retain(|name| !routing::is_fallback_ua(name));
                 }
-                transaction_ids.push(public.transaction_id.clone());
-                let settling_silently = silent && public.routing_error.is_none();
-                visible |= !settling_silently;
-                pending.push_back(CaptureTransaction {
-                    public,
-                    request,
-                    category,
-                    group_creation: None,
-                    settling_silently,
-                });
             }
-            if visible {
-                self.publish_pending(&pending);
+            if let Some(plan) = &category {
+                public.save_dir.clone_from(&plan.prefill);
             }
-            transaction_ids
-        };
-        Ok(transaction_ids)
+            transaction_ids.push(public.transaction_id.clone());
+            let settling_silently = silent && public.routing_error.is_none();
+            visible |= !settling_silently;
+            pending.push_back(CaptureTransaction {
+                public,
+                request,
+                category,
+                group_creation: None,
+                settling_silently,
+            });
+        }
+        Ok(visible)
     }
 
     /// 用户选定的本机 `.torrent`（已上传为 daemon blob）直接建任务；`options.unattended`
     /// 与免打扰、跳过二次选择偏好同时开启时不弹选择框，否则由 daemon 请求选择。保存目录取
     /// `request.save_dir`（空 = daemon 默认），队列与暂停取 `options`。
-    pub async fn create_torrent(
+    pub(crate) async fn create_torrent(
         &self,
         request: DownloadRequest,
         torrent_blob_id: String,
         options: TorrentCreateOptions,
+        deadline: Instant,
     ) -> Result<Value, CaptureError> {
         let mut spec = captured_create_request(request);
         if let Some(queue_id) = options.queue_id {
@@ -706,7 +920,7 @@ impl CaptureService {
                 let policy = ExternalPolicy::from_preferences(&snapshot.preferences.values);
                 policy.silent && policy.skip_selection
             });
-        self.create(spec, Some(torrent_blob_id), unattended, capture_deadline())
+        self.create(spec, Some(torrent_blob_id), unattended, deadline)
             .await
     }
 
@@ -819,19 +1033,14 @@ impl CaptureService {
         let transaction_id = transaction_id.to_owned();
         tokio::spawn(async move {
             let _claim = claim;
-            let mut queued = false;
             let created: Result<CreateGroupResponse, CaptureError> = service
                 .daemon
-                .call_with_delivery(
-                    fluxdown_protocol::method::DAEMON_GROUP_CREATE,
-                    Some(request),
-                    Some(&mut queued),
-                )
+                .call(fluxdown_protocol::method::DAEMON_GROUP_CREATE, Some(request))
                 .await
                 .map_err(CaptureError::Daemon);
             let outcome = match &created {
                 Ok(_) => CaptureOutcome::Accepted,
-                Err(error) if error.outcome_unknown(queued) => CaptureOutcome::Uncertain,
+                Err(error) if error.outcome_unknown(true) => CaptureOutcome::Uncertain,
                 Err(_) => return created,
             };
             {
@@ -936,15 +1145,9 @@ impl CaptureService {
             let created = service.create(spec, None, false, deadline).await;
             let outcome = match &created {
                 Ok(_) => CaptureOutcome::Accepted,
-                Err(error)
-                    if claim.is_some()
-                        && (matches!(error, CaptureError::NotDelivered)
-                            || task_create_definitely_rejected(error)) =>
-                {
-                    return created;
-                }
-                Err(CaptureError::NotDelivered) => CaptureOutcome::Failed,
-                Err(_) => CaptureOutcome::Uncertain,
+                Err(error) if error.outcome_unknown(true) => CaptureOutcome::Uncertain,
+                Err(_) if claim.is_some() => return created,
+                Err(_) => CaptureOutcome::Failed,
             };
             if let Some(_claim) = claim {
                 let mut pending = service.pending.lock().await;
@@ -1168,8 +1371,9 @@ fn pending_capture_dto(request: &DownloadRequest) -> PendingCaptureDto {
         referrer: request.referrer.clone(),
         save_dir: request.save_dir.clone(),
         save_dir_explicit: !request.save_dir.trim().is_empty(),
-        has_cookies: !request.cookies.trim().is_empty() || cookie_header,
+        has_cookies,
         header_names,
+        plain_get,
         suggested_target: None,
         routing_error: None,
     }
@@ -1195,10 +1399,11 @@ fn split_batch(
     if !request.allows_url_split() {
         return Err(CaptureError::InvalidBatchContext);
     }
-    let urls = url.lines().map(str::trim).filter(|url| !url.is_empty());
-    out.extend(urls.map(|url| DownloadRequest {
+    out.extend(batch_urls(url).map(|url| DownloadRequest {
         url: url.to_owned(),
         filename: String::new(),
+        name_hints: None,
+        browser_source: None,
         save_dir: request.save_dir.clone(),
         referrer: request.referrer.clone(),
         cookies: request.cookies.clone(),
@@ -1211,6 +1416,48 @@ fn split_batch(
         routing_hints: request.routing_hints,
     }));
     Ok(())
+}
+
+struct SilentCapture {
+    origin: CaptureOrigin,
+    policy: ExternalPolicy,
+    route: Option<CategoryRouteDto>,
+    deadline: Instant,
+    allow_windows: bool,
+}
+
+fn record_created(
+    receipt: &mut CaptureReceipt,
+    index: usize,
+    result: Value,
+    started: &mut Vec<String>,
+) {
+    receipt.accepted += 1;
+    let task_id = result["taskId"].as_str();
+    match result["created"].as_bool() {
+        Some(true) => {
+            receipt.created_count += 1;
+            if let Some(id) = task_id {
+                started.push(id.to_owned());
+            }
+        }
+        Some(false) => {}
+        None => receipt.creation_unknown += 1,
+    }
+    receipt.task_ids[index] = task_id.map(str::to_owned);
+}
+
+fn finalize_receipt(receipt: &mut CaptureReceipt) {
+    receipt.failed_count = receipt.rejected;
+    receipt.uncertain_count = receipt.unknown;
+    receipt.outcome_unknown = receipt.unknown != 0;
+    receipt.unsafe_to_replay = receipt.accepted != 0
+        || receipt.dispatched_count != 0
+        || receipt.outcome_unknown
+        || receipt
+            .transaction_ids
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(Option::is_some));
 }
 
 /// 建任务请求 + 不在 `CreateTaskRequest` 内的捕获附加信息（大小提示、参照文件名、分类路由）。
@@ -1466,15 +1713,19 @@ pub enum CaptureError {
 
 impl CaptureError {
     fn not_submitted(&self) -> bool {
-        matches!(self, Self::Daemon(error)
-            if error.reason == Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted))
+        matches!(self, Self::NotDelivered)
+            || matches!(self, Self::Daemon(error)
+                if error.reason == Some(ErrorReason::RpcRequestNotSubmitted))
     }
 
-    fn outcome_unknown(&self, queued: bool) -> bool {
+    pub(crate) fn outcome_unknown(&self, queued: bool) -> bool {
         !self.not_submitted()
             && matches!(self, Self::Daemon(error)
-                if error.reason == Some(fluxdown_protocol::ErrorReason::RpcReplyLost)
-                    || (queued && matches!(error.code, ApplicationErrorCode::Unavailable | ApplicationErrorCode::Timeout)))
+                if matches!(error.reason, Some(ErrorReason::RpcReplyLost | ErrorReason::DispatchDeliveryUncertain))
+                    || (!error.dispatch_not_delivered && queued
+                        && matches!(error.code, ApplicationErrorCode::Unavailable
+                            | ApplicationErrorCode::Timeout | ApplicationErrorCode::Internal
+                            | ApplicationErrorCode::Cancelled)))
     }
 }
 
@@ -1747,7 +1998,7 @@ pub(crate) mod tests {
             Err(CaptureError::LocalContextRequired)
         ));
         assert!(matches!(
-            capture.resolve_routed(id, "cloud:phone".to_owned(), None).await,
+            capture.resolve_routed(id, "cloud:phone".to_owned(), None, false).await,
             Err(CaptureError::Daemon(error))
                 if error.code == ApplicationErrorCode::InvalidArgument
         ));
@@ -1774,9 +2025,9 @@ pub(crate) mod tests {
                 let worker = {
                     let capture = capture.clone();
                     let id = id.to_owned();
-                    tokio::spawn(
-                        async move { capture.resolve(&id, true, false, false, None).await },
-                    )
+                    tokio::spawn(async move {
+                        capture.resolve(&id, true, false, false, false, None).await
+                    })
                 };
                 let (call, reply) = calls.recv().await.unwrap();
                 let request: fluxdown_protocol::DaemonCreateTaskParams =
@@ -1894,7 +2145,7 @@ pub(crate) mod tests {
         let later = calls.recv().await.expect("later silent item in flight");
         let id = capture.list().await.remove(0).transaction_id;
         capture
-            .resolve(&id, false, false, false, None)
+            .resolve(&id, false, false, false, false, None)
             .await
             .unwrap();
         later.send(Ok(json!({"taskId": "later"}))).unwrap();
@@ -2040,13 +2291,13 @@ pub(crate) mod tests {
         let install = capture.events.pause_captures().await.unwrap();
         assert!(matches!(
             capture
-                .resolve_routed(id, "link:missing".to_owned(), None)
+                .resolve_routed(id, "link:missing".to_owned(), None, false)
                 .await,
             Err(CaptureError::Stopping)
         ));
         drop(install);
         assert!(matches!(
-            capture.resolve_routed(id, "link:missing".to_owned(), None).await,
+            capture.resolve_routed(id, "link:missing".to_owned(), None, false).await,
             Err(CaptureError::Daemon(error)) if error.code == ApplicationErrorCode::Conflict
         ));
         assert_eq!(capture.statuses(&[id.to_owned()]).await[id], "pending");
@@ -2062,7 +2313,7 @@ pub(crate) mod tests {
         let waiter = {
             let capture = capture.clone();
             let id = id.clone();
-            tokio::spawn(async move { capture.resolve(&id, true, false, false, None).await })
+            tokio::spawn(async move { capture.resolve(&id, true, false, false, false, None).await })
         };
         let command = calls.recv().await.unwrap();
         assert!(capture.list().await.is_empty());
@@ -2259,20 +2510,29 @@ pub(crate) mod tests {
             ))
         });
         let after_queue = service_with_daemon(json!({}), unavailable);
-        for (capture, expected) in [(&disconnected, "failed"), (&after_queue, "uncertain")] {
+        let drained = service_with_daemon(
+            json!({}),
+            crate::daemon_client::DaemonClient::answering(|_| {
+                Err(RpcErrorObject::application(
+                    "daemon unavailable",
+                    RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                        .with_reason(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted),
+                ))
+            }),
+        );
+        for (capture, expected) in [
+            (&disconnected, "failed"),
+            (&drained, "failed"),
+            (&after_queue, "uncertain"),
+        ] {
             let mut request = captured();
             request.save_dir.clear();
             let id = queued_capture(capture, request).await;
-            let result = capture.resolve(&id, true, false, false, None).await;
-            if expected == "failed" {
-                assert!(matches!(result, Err(CaptureError::NotDelivered)));
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(CaptureError::Daemon(error))
-                        if error.code == ApplicationErrorCode::Unavailable
-                ));
-            }
+            let result = capture.resolve(&id, true, false, false, false, None).await;
+            assert!(matches!(
+                result,
+                Err(CaptureError::NotDelivered) | Err(CaptureError::Daemon(_))
+            ));
             assert_eq!(
                 capture.statuses(std::slice::from_ref(&id)).await[&id],
                 expected
@@ -2294,10 +2554,7 @@ pub(crate) mod tests {
                     RpcErrorData::new(ApplicationErrorCode::Unavailable, true).with_reason(reason),
                 ))
             });
-            let capture = service_with_daemon(
-                json!({ "download.silent_download": true }),
-                Arc::new(daemon),
-            );
+            let capture = service_with_daemon(json!({ "download.silent_download": true }), daemon);
             let submission = capture
                 .submit_with_receipt(vec![captured(), captured()], CaptureOrigin::External)
                 .await;
@@ -3168,7 +3425,7 @@ pub(crate) mod tests {
                     let capture = Arc::clone(&capture);
                     tokio::spawn(async move {
                         capture
-                            .submit_many(vec![get_capture(), get_capture()], origin)
+                            .submit_with_receipt(vec![get_capture(), get_capture()], origin)
                             .await
                     })
                 };
@@ -3192,21 +3449,29 @@ pub(crate) mod tests {
                             false,
                         )))
                         .expect("second rejected");
-                    let partial = batch.await.expect("batch caller").expect("partial receipt");
-                    assert_eq!(partial["taskIds"], json!(["first", null]));
-                    assert_eq!(partial["failedCount"], 1);
-                    assert!(
-                        matches!(
-                            events.try_recv(),
-                            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-                        ),
-                        "partial batch must not become a single-task window intent"
-                    );
+                    let super::CaptureSubmission::Quiet {
+                        receipt,
+                        error: Some(CaptureError::Daemon(_)),
+                        ..
+                    } = batch.await.expect("batch caller")
+                    else {
+                        panic!("expected a partial failure receipt");
+                    };
+                    assert_eq!(receipt.task_ids, [Some("first".to_owned()), None]);
+                    assert_eq!(receipt.failed_count, 1);
+                    assert!(matches!(
+                        &events.try_recv().expect("partial batch notification").event,
+                        ServiceEvent::Agent(AgentEvent::CaptureBatchTasksStarted(ids))
+                            if *ids == ["first"]
+                    ));
                 } else {
                     reply
                         .send(Ok(json!({ "taskId": "second", "created": true })))
                         .expect("second created");
-                    batch.await.expect("batch caller").expect("batch capture");
+                    assert!(matches!(
+                        batch.await.expect("batch caller"),
+                        super::CaptureSubmission::Quiet { error: None, .. }
+                    ));
                     assert!(matches!(
                         &events.try_recv().expect("batch notification").event,
                         ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids))
@@ -3319,6 +3584,7 @@ pub(crate) mod tests {
                                     queue_id: None,
                                     start_paused: false,
                                 },
+                                super::capture_deadline(),
                             )
                             .await
                     })
@@ -3348,6 +3614,7 @@ pub(crate) mod tests {
                                     queue_id: None,
                                     start_paused: false,
                                 },
+                                super::capture_deadline(),
                             )
                             .await
                     })

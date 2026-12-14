@@ -6,14 +6,13 @@ import type { Browser } from "wxt/browser";
 import { profileFor } from "@/utils/site-profiles";
 import { sendDownloadRequest, warmupNativeHost, isUnreachableFailure } from "@/utils/download-dispatch";
 import type { DispatchTarget } from "@/utils/download-dispatch";
-import { hasQuietCaptureReceipt } from "@/utils/capture-receipts";
+import { captureOutcomeCounts, hasQuietCaptureReceipt, type DeliveryCounts } from "@/utils/capture-receipts";
 import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 import { extractCleanFilename } from "@/utils/filename";
 import { t } from "@/utils/i18n";
 import { allowBypass, claimAppDownNotice, isAppKnownDown, markAppDown, markAppUp, probeAppReachable } from "./breaker";
 import { notify } from "./notify";
 import type { SendResult } from "./protocol";
-import { captureDeliveryCounts, captureReceiptsOf } from "@/utils/capture-receipts";
 import { extractCapturedAuth, SKIP_HEADERS, withBrowserUserAgent } from "./request-cache";
 import { isBodylessGet } from "./request-record";
 import type { CapturedGetRequest, RequestRecord } from "./request-record";
@@ -92,6 +91,7 @@ export function browserCookieContext(tabId?: number) {
 export function canUseLegacyProtocol(request: DownloadRequest): boolean {
   const hints = request.routingHints;
   if (hints?.contextUnknown || request.cookies || request.saveDir || request.method || request.body ||
+      request.nameHints || request.browserSource ||
       request.audioUrl || request.fileSize || request.mimeType || (request.referrer && !hints?.pageReferrer)) return false;
   const headers = Object.keys(request.headers ?? {});
   return headers.length === 0 || (hints?.fallbackUserAgent === true &&
@@ -100,7 +100,7 @@ export function canUseLegacyProtocol(request: DownloadRequest): boolean {
 
 export function captureDeliveryWarning({
   failedCount = 0, uncertainCount = 0, pendingCount,
-}: ReturnType<typeof captureDeliveryCounts>): string | undefined {
+}: DeliveryCounts): string | undefined {
   const issues = failedCount || uncertainCount
     ? t("notify.deliveryReport", { failed: String(failedCount), uncertain: String(uncertainCount) })
     : undefined;
@@ -110,11 +110,11 @@ export function captureDeliveryWarning({
 }
 
 /** Main/legacy hosts can report pending confirmations through IDs alone. */
-export function captureOutcomeDetails({ data, deliveryUncertain }: ApiResponse) {
-  const counts = captureDeliveryCounts(data);
-  const pendingCount = counts.pendingCount ?? captureReceiptsOf(data).length;
+export function captureOutcomeDetails(response: ApiResponse) {
+  const counts = captureOutcomeCounts(response);
+  const pendingCount = counts.pendingCount ?? 0;
   let warning = captureDeliveryWarning({ ...counts, pendingCount });
-  if (deliveryUncertain && !counts.uncertainCount) {
+  if (response.deliveryUncertain && !counts.uncertainCount) {
     const uncertain = t("notify.deliveryUncertainDetail");
     warning = warning ? `${warning} ${uncertain}` : uncertain;
   }
@@ -362,6 +362,8 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   const request: DownloadRequest = {
     url,
     filename: filename || "",
+    ...(browserCapture && input.nameHints ? { nameHints: input.nameHints } : {}),
+    ...(browserCapture && input.browserSource ? { browserSource: input.browserSource } : {}),
     cookies,
     ...(browserCapture ? {
       referrer: captured?.referrer ?? "",
@@ -405,7 +407,9 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     ...(uncertainCount !== undefined ? { uncertainCount } : {}),
     ...(pendingCount ? { pendingCount } : {}),
     ...(warning ? { warning } : {}),
-    ...(response.message && !response.success ? { message: response.message } : {}),
+    ...(response.deliveryUncertain ? { message: t("notify.deliveryUncertainDetail") }
+      : response.message && !response.success ? { message: response.message } : {}),
+    ...(response.captureReceipt ? { acceptedBatchItems: response.captureReceipt.accepted } : {}),
     ...(response.deliveryUncertain || uncertainCount ? { deliveryUncertain: true } : {}),
     ...(response.deliveryNotSent ? { deliveryNotSent: response.deliveryNotSent } : {}),
   };
@@ -420,7 +424,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     for (const observer of sendObservers) observer(input, outcome, requiresReplay);
   }
   if (response.deliveryUncertain || (!response.success && outcome.deliveryUncertain)) {
-    notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
+    notify(t("notify.deliveryUncertain"), warning ?? t("notify.deliveryUncertainDetail"));
     await incrementStat("failed");
     // 探测自动路由只影响后续拦截，不能作为重发这次请求的依据。
     if (automatic) await refreshAutomaticRoute();
@@ -436,7 +440,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     else await incrementStat("sent");
     if (!failedCount && !uncertainCount && !pendingCount) maybeArmTaskPollForChannel(response.channel);
     // Acknowledgment, confirmation and actual device dispatch are distinct.
-    if (warning && (notifyOk || failedCount || uncertainCount)) {
+    if (!quietReceipt && warning && (notifyOk || failedCount || uncertainCount)) {
       notify(t("notify.deliveryIssue"), warning);
     } else if (!warning && notifyOk) {
       const shownName = filename || extractCleanFilename(undefined, url) || url;

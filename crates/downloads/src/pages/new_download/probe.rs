@@ -397,7 +397,12 @@ impl NewDownloadView {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, future::ready, rc::Rc, sync::Arc};
+    use std::{
+        cell::{Cell, RefCell},
+        future::ready,
+        rc::Rc,
+        sync::Arc,
+    };
 
     use fluxdown_protocol::{
         ApplicationErrorCode, CaptureResolveParams, CategoryRouteDto, CategoryRuleDto,
@@ -438,6 +443,7 @@ mod tests {
             header_names: Vec::new(),
             suggested_target: None,
             routing_error: None,
+            plain_get: false,
         }
     }
 
@@ -517,7 +523,7 @@ mod tests {
 
     #[test]
     fn inferred_capture_target_does_not_leak_to_replacement_links() {
-        with_download_view(|win| {
+        with_download_view(|win, _| {
             win.update(|view, window, cx| {
                 let target = super::super::DeviceEntry {
                     id: "phone".to_owned(),
@@ -895,7 +901,7 @@ mod tests {
                 let report = run_submission(
                     submission,
                     |command| {
-                        if let DownloadsCommand::CaptureResolve(params) = command {
+                        if let DownloadsCommand::CaptureResolve(params, _) = command {
                             sent.borrow_mut().push(*params);
                         }
                         Box::pin(ready(Ok(DownloadsResult::Unit)))
@@ -911,15 +917,11 @@ mod tests {
     }
 
     #[test]
-    fn preview_fallback_preserves_name_intent_when_its_capture_disappears() {
+    fn preview_does_not_resubmit_a_resolved_capture_regardless_of_name_intent() {
         const NAME: &str = "Invoice.pdf";
-        for (explicit_out, chosen_name, expected_hint) in [
-            (false, false, true),
-            (false, true, true),
-            (true, false, false),
-        ] {
+        for (explicit_out, chosen_name) in [(false, false), (false, true), (true, false)] {
             with_download_view(|win, app| {
-                let submitted = Rc::new(RefCell::new(None));
+                let submitted = Rc::new(Cell::new(false));
                 win.update(|view, window, cx| {
                     if explicit_out {
                         view.urls.update(cx, |input, cx| {
@@ -933,24 +935,12 @@ mod tests {
                     view.save_dir
                         .update(cx, |input, cx| input.set_value("/downloads", window, cx));
                     let submitted = submitted.clone();
-                    view.on_submit = Rc::new(move |submission, _, _| {
-                        let NewDownloadSubmission::Tasks {
-                            mut items,
-                            captures,
-                            ..
-                        } = submission
-                        else {
-                            panic!("expected a task");
-                        };
-                        assert!(captures.is_empty());
-                        let item = items.pop().expect("fallback task");
-                        *submitted.borrow_mut() = Some((item.file_name, item.name_is_hint));
-                    });
+                    view.on_submit = Rc::new(move |_, _, _| submitted.set(true));
                     view.submit(false, None, window, cx);
                     view.retain_captures(&[], window, cx);
                 });
                 app.run_until_parked();
-                assert_eq!(submitted.take(), Some((NAME.to_owned(), expected_hint)));
+                assert!(!submitted.get());
             });
         }
     }
@@ -1161,10 +1151,9 @@ mod tests {
                     }
                     view.add_captures(vec![capture(URL, BROWSER, 0)], window, cx);
                     if replaced {
-                        view.retain_captures(&[], window, cx);
                         let mut next = capture(URL, "Replacement.pdf", 0);
                         next.transaction_id = "next".to_owned();
-                        view.add_captures(vec![next], window, cx);
+                        view.reconcile_captures(&[next.clone()], vec![next], window, cx);
                     }
                     if chosen_name {
                         view.choose_capture_name("t".into(), EXPLICIT.into(), window, cx);
@@ -1241,10 +1230,14 @@ mod tests {
                     });
                     let dispatched = Rc::new(RefCell::new(Vec::new()));
                     win.update(|view, window, cx| {
-                        view.retain_captures(&[], window, cx);
                         let mut replacement = capture(URL, NEXT, 0);
                         replacement.transaction_id = "replacement".to_owned();
-                        view.add_captures(vec![replacement], window, cx);
+                        view.reconcile_captures(
+                            &[replacement.clone()],
+                            vec![replacement],
+                            window,
+                            cx,
+                        );
                         let dispatched = dispatched.clone();
                         view.on_submit = Rc::new(move |submission, _, cx| {
                             let dispatched = dispatched.clone();

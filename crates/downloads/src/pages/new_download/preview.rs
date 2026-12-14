@@ -110,14 +110,13 @@ impl NewDownloadView {
         else {
             return;
         };
-        if transaction_id.as_ref().is_some_and(|id| {
-            !self
-                .captures
+        let capture = source.transaction_id.as_ref().and_then(|id| {
+            self.captures
                 .iter()
-                .any(|capture| &capture.transaction_id == id)
-        }) {
-            // The capture was resolved during preview. Do not fall back to an
-            // ordinary download of the same URL without its original context.
+                .find(|capture| &capture.transaction_id == id)
+        });
+        if source.transaction_id.is_some() && capture.is_none() {
+            // The capture was resolved during preview. Its context no longer exists.
             cx.notify();
             return;
         }
@@ -149,7 +148,7 @@ impl NewDownloadView {
         match manifest {
             Some(manifest) => self.show_manifest(
                 manifest,
-                built.request_for(&built.items[0]),
+                self.preview_task_request(&built, capture, cx),
                 source,
                 window,
                 cx,
@@ -230,7 +229,7 @@ impl NewDownloadView {
         if self.manifest.is_none() {
             return;
         }
-        if transaction_id.as_ref().is_some_and(|id| {
+        if source.transaction_id.as_ref().is_some_and(|id| {
             !self
                 .captures
                 .iter()
@@ -436,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_fallback_keeps_the_original_capture_or_creates_an_ordinary_task() {
+    fn preview_fallback_keeps_its_original_capture_binding() {
         const URL: &str = "https://example.test/resource";
         let capture = |id: &str, name: &str| PendingCaptureDto {
             transaction_id: id.into(),
@@ -447,8 +446,11 @@ mod tests {
             file_size: 0,
             referrer: String::new(),
             save_dir: String::new(),
+            save_dir_explicit: false,
             has_cookies: false,
             header_names: Vec::new(),
+            suggested_target: None,
+            routing_error: None,
             plain_get: false,
         };
 
@@ -495,9 +497,17 @@ mod tests {
                     view.captures.push(capture("A", "browser.zip"));
                 }
             });
+            let submission = submitted.borrow_mut().take();
+            if initial.is_some() && !original_survives {
+                assert!(
+                    submission.is_none(),
+                    "a resolved capture must not be resubmitted"
+                );
+                continue;
+            }
             let Some(NewDownloadSubmission::Tasks {
                 items, captures, ..
-            }) = submitted.borrow_mut().take()
+            }) = submission
             else {
                 panic!("empty preview must submit its draft");
             };

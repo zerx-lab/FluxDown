@@ -163,12 +163,7 @@ function parseLines(text: string, loose: boolean, manualEntries?: Set<UrlEntry>,
     }
     // A nested scheme in the query of a complete URL is not a separate link.
     const leading = loose ? undefined : LEADING_URL.exec(trimmed)?.[0]
-    if (leading === trimmed) {
-      current = entry(leading)
-      manualEntries?.add(current)
-      continue
-    }
-    const lower = asciiLower(trimmed)
+    const lower = leading === trimmed ? '' : asciiLower(trimmed)
     const magnet = lower.indexOf('magnet:?')
     const ed2k = lower.indexOf('ed2k://')
     if (magnet >= 0) {
@@ -322,22 +317,31 @@ export function editUrlDraft(draft: UrlDraft, text: string, caret: number, inser
 export function removeDraftUrls(draft: UrlDraft, urls: ReadonlySet<string>): UrlDraft {
   let removed = false
   let droppingOptions = false
-  const kept = joinContinuations(draft.text).split('\n').filter((line) => {
+  const prefills = draft.prefills?.size ? new Map<number, CapturePrefill>() : undefined
+  let keptRows = 0
+  const kept = joinContinuations(draft.text, !!prefills).split('\n').filter((line, row) => {
     const clean = line.replace(INVISIBLE, '')
     const trimmed = clean.trim()
-    if (trimmed === '' || trimmed.startsWith('#')) return true
-    if (/^[ \t]/.test(clean) && !startsWithLink(rustTrim(clean))) return !droppingOptions
-    const url = LEADING_URL.exec(trimmed)?.[0]
-    const command = url ? null : parseCommand(rustTrim(clean))
-    droppingOptions = url ? urls.has(url) : Boolean(command?.entries.length &&
-      command.entries.every((entry) => urls.has(entry.url)))
-    removed ||= droppingOptions
-    return !droppingOptions
+    if (trimmed !== '' && !trimmed.startsWith('#')) {
+      if (!/^[ \t]/.test(clean) || startsWithLink(rustTrim(clean))) {
+        const url = LEADING_URL.exec(trimmed)?.[0]
+        const command = url ? null : parseCommand(rustTrim(clean))
+        droppingOptions = url ? urls.has(url) : Boolean(command?.entries.length &&
+          command.entries.every((entry) => urls.has(entry.url)))
+        removed ||= droppingOptions
+      }
+      if (droppingOptions) return false
+    }
+    const prefill = draft.prefills?.get(row)
+    if (prefill) prefills?.set(keptRows, prefill)
+    keptRows++
+    return true
   })
   if (!removed) return draft
   return {
     text: kept.join('\n'),
     literalUrls: new Set([...draft.literalUrls].filter((url) => !urls.has(url))),
+    prefills,
   }
 }
 

@@ -199,34 +199,48 @@ pub fn open(cx: &mut App, context: NewDownloadContext) {
     open_with(cx, context, Vec::new(), 0);
 }
 
-/// 系统打开请求被拒绝或未确认送达时在主窗口提示，包括启动期间已收到的回执。
-fn install_capture_failure_notices(cx: &mut App) {
-    let mut failures = Desktop::global(cx)
-        .client
-        .submissions
-        .capture_failure
-        .subscribe();
-    cx.spawn(async move |cx| {
-        loop {
-            let pending = *failures.borrow_and_update();
-            if let Some(key) = pending {
-                cx.update(|cx| {
-                    crate::windows::main::reveal(cx);
-                    let Some(main) = WindowRegistry::handle(cx, &WindowKey::Main) else {
-                        return;
-                    };
-                    let message = Desktop::global(cx).translator.read(cx).text(key).to_owned();
-                    if let Err(error) = main.update(cx, |_, window, cx| {
-                        window.push_notification(toast::error(message), cx);
-                    }) {
-                        log::error!("could not display capture failure: {error:#}");
-                    }
-                });
+/// Show only failures the agent did not report, or results we could not confirm.
+pub(crate) fn show_capture_failure(failure: CaptureSubmissionFailure, cx: &mut App) {
+    let target = match failure {
+        CaptureSubmissionFailure::Single | CaptureSubmissionFailure::SingleUnknown => None,
+        _ => WindowRegistry::handle(cx, &WindowKey::NewDownload),
+    }
+    .or_else(|| WindowRegistry::handle(cx, &WindowKey::Main))
+    .or_else(|| {
+        crate::windows::main::open(cx);
+        WindowRegistry::handle(cx, &WindowKey::Main)
+    });
+    if let Some(target) = target {
+        let message = capture_failure_message(failure, Desktop::global(cx).translator.read(cx));
+        post_capture_failure_toast(target, message, cx);
+    }
+}
+
+fn capture_failure_message(failure: CaptureSubmissionFailure, translator: &Translator) -> String {
+    let not_added =
+        |count: usize| translator.text_with("quietBatchNotAdded", &[("count", &count.to_string())]);
+    match failure {
+        CaptureSubmissionFailure::Single => translator.text("localServiceActionFailed").to_owned(),
+        CaptureSubmissionFailure::BatchNotAdded(count) => not_added(count),
+        CaptureSubmissionFailure::SingleUnknown
+        | CaptureSubmissionFailure::BatchUnknown { not_added: 0 } => {
+            translator.text("captureBatchResultUnknown").to_owned()
+        }
+        CaptureSubmissionFailure::Routed {
+            notice,
+            not_added: count,
+            unknown,
+        } => {
+            let mut message = translator.text(notice).to_owned();
+            if count != 0 {
+                message.push('\n');
+                message.push_str(&not_added(count));
             }
-            if failures.changed().await.is_err() {
-                log::debug!("capture failure notification channel closed");
-                break;
+            if unknown {
+                message.push('\n');
+                message.push_str(translator.text("captureBatchResultUnknown"));
             }
+            message
         }
         CaptureSubmissionFailure::BatchUnknown { not_added: count } => {
             let unknown = translator.text("captureBatchResultUnknown");
@@ -587,11 +601,8 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
             let fresh = fresh.take().unwrap_or_default();
             let arrived = !fresh.is_empty();
             form.update(cx, |form, cx| {
-                form.retain_captures(pending, window, cx);
+                form.reconcile_captures(pending, fresh, window, cx);
                 form.set_capture_groups_remaining(remaining, cx);
-                if arrived {
-                    form.add_captures(fresh, window, cx);
-                }
             });
             if arrived {
                 crate::windows::bring_to_front(window, cx);
@@ -755,6 +766,7 @@ fn ignore_transactions(
             Box::new(CaptureResolveParams {
                 transaction_id,
                 accepted: false,
+                file_name_explicit: false,
                 failed,
                 disable_category_route: true,
                 route_target: None,
@@ -919,8 +931,29 @@ mod presence_tests {
     use fluxdown_protocol::{AgentSnapshot, PendingCaptureDto};
 
     use super::{
-        CaptureDispatch, CaptureGroup, capture_groups_remaining, duplicate_scope_from_snapshot,
+        CaptureDispatch, CaptureGroup, CaptureSubmissionFailure, capture_failure_message,
+        capture_groups_remaining, duplicate_scope_from_snapshot,
     };
+
+    #[test]
+    fn receipt_text_distinguishes_not_added_from_an_unknown_outcome() {
+        let catalog = fluxdown_ui_i18n::I18nCatalog::load_embedded().unwrap();
+        let translator = catalog.translator("en");
+        let text = |failure| capture_failure_message(failure, &translator);
+        let unknown = "Could not confirm which downloads were added. Check the download list before sending again.";
+        assert_eq!(
+            text(CaptureSubmissionFailure::BatchNotAdded(2)),
+            "Not added: 2"
+        );
+        assert_eq!(
+            text(CaptureSubmissionFailure::BatchUnknown { not_added: 0 }),
+            unknown
+        );
+        assert_eq!(
+            text(CaptureSubmissionFailure::BatchUnknown { not_added: 2 }),
+            format!("Not added: 2\n{unknown}"),
+        );
+    }
 
     fn capture(id: &str, save_dir: &str, explicit: bool) -> PendingCaptureDto {
         serde_json::from_value(serde_json::json!({

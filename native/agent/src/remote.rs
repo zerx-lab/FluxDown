@@ -2134,16 +2134,7 @@ impl RemoteTaskService {
         let value = self
             .cloud
             .at_epoch(epoch)
-            .dispatch_remote(
-                json!({
-                    "deviceId": local_device,
-                    "toDevice": params.to_device,
-                    "url": params.url,
-                    "fileName": file_name,
-                    "saveDir": save_dir,
-                }),
-                may_have_sent,
-            )
+            .dispatch_remote(body, may_have_sent)
             .await
             .map_err(|failure| match failure {
                 CloudRequestFailure::NotDelivered(error) => RemoteError::Cloud(error),
@@ -3640,7 +3631,7 @@ mod tests {
         // Neither route has crossed the task POST boundary when the budget expires.
         let id = &pending[1].transaction_id;
         let receipt = {
-            let manual = capture.resolve_routed(id, "cloud:phone".to_owned(), None);
+            let manual = capture.resolve_routed(id, "cloud:phone".to_owned(), None, false);
             tokio::pin!(manual);
             assert!(futures_util::poll!(&mut manual).is_pending());
             tokio::time::pause();
@@ -6162,17 +6153,22 @@ mod tests {
             ("legacy", "browser.zip", true),
             ("legacy", "chosen.zip", false),
         ] {
+            let mut may_have_sent = false;
             let dispatched = harness
                 .service
-                .dispatch(RemoteDispatchParams {
-                    to_device: device.to_owned(),
-                    url: "https://example.com/link".to_owned(),
-                    file_name: Some(name.to_owned()),
-                    name_is_hint: is_hint,
-                    save_dir: None,
-                })
+                .dispatch_with_delivery(
+                    RemoteDispatchParams {
+                        to_device: device.to_owned(),
+                        url: "https://example.com/link".to_owned(),
+                        file_name: Some(name.to_owned()),
+                        name_is_hint: is_hint,
+                        save_dir: None,
+                    },
+                    Some(&mut may_have_sent),
+                )
                 .await
                 .expect("dispatch download");
+            assert!(may_have_sent, "{device}: the cloud received the task POST");
             // The recording daemon replies without a task ID after capturing create parameters.
             assert!(matches!(
                 harness
@@ -6330,6 +6326,7 @@ mod tests {
                         to_device: target.to_owned(),
                         url: "https://example.test/file".to_owned(),
                         file_name: None,
+                        name_is_hint: false,
                         save_dir: None,
                     },
                     Some(&mut may_have_sent),

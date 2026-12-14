@@ -37,6 +37,8 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<Vec<DownloadRequest>, String> {
             );
         }
         request.filename.clear();
+        request.name_hints = None;
+        request.browser_source = None;
         request.mime_type = None;
         request.routing_hints = request
             .routing_hints
@@ -79,7 +81,12 @@ mod tests {
 
     #[test]
     fn parse_batch_urls_form_joins_and_carries_shared_fields() {
-        let body = br#"{"urls":["https://a.com/1.zip","https://b.com/2.zip"],"saveDir":"D:/dl","referrer":"https://p.com/","cookies":"s=1"}"#;
+        let body = br#"{
+            "urls":["https://a.com/1.zip","https://b.com/2.zip"],
+            "saveDir":"D:/dl","referrer":"https://p.com/","cookies":"s=1",
+            "nameHints":{"pageTitle":"First report"},
+            "browserSource":{"pageUrl":"https://p.com/report","firstUrl":"https://p.com/start"}
+        }"#;
         let parsed = parse_batch(body).unwrap();
         let [dl] = parsed.as_slice() else {
             panic!("expected one legacy request")
@@ -88,6 +95,8 @@ mod tests {
         assert_eq!(dl.save_dir, "D:/dl");
         assert_eq!(dl.referrer, "https://p.com/");
         assert_eq!(dl.cookies, "s=1");
+        assert!(dl.name_hints.is_none());
+        assert!(dl.browser_source.is_none());
     }
 
     #[test]

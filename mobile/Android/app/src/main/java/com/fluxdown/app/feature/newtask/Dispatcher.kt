@@ -86,7 +86,7 @@ internal object Dispatcher {
         if (fingerprint != null) {
             session.callUnit(HostMethod.agentLinkDispatch, LinkDispatchParams(fingerprint, url, item.fileName, saveDir, item.nameIsHint).toJson())
         } else {
-            val params = RemoteDispatchParams(target.deviceId, url, item.fileName, saveDir)
+            val params = RemoteDispatchParams(target.deviceId, url, item.fileName, saveDir, item.nameIsHint)
             session.callUnit(HostMethod.agentRemoteDispatch, params.toJson())
         }
     }

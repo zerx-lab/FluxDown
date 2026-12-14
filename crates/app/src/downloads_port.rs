@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use fluxdown_protocol::{CreateTaskRequest, DaemonCreateTaskParams, daemon::BrowserSource, method};
-use fluxdown_ui_downloads::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture};
+use fluxdown_ui_downloads::{
+    BrowserRecoverySource, DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture,
+};
 use serde_json::{Value, json};
 
 use crate::agent_client::AgentClient;
@@ -59,9 +61,12 @@ pub(crate) struct SubmissionGate {
     state: tokio::sync::watch::Sender<SubmissionState>,
     boundary: Arc<tokio::sync::Mutex<()>>,
     controls: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-    pub(crate) interruption: tokio::sync::watch::Sender<Option<String>>,
-    /// 系统打开链接或种子文件时的错误提示键，保留启动期间的下发结果供主窗口展示。
-    pub(crate) capture_failure: tokio::sync::watch::Sender<Option<&'static str>>,
+    pub(crate) interruption: tokio::sync::watch::Sender<Option<SubmissionInterruption>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubmissionInterruption {
+    pub(crate) url: Option<String>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -150,9 +155,10 @@ impl SubmissionGate {
         revision
     }
 
-    pub(crate) fn suspend_uncertain(&self, source: Option<String>) {
+    pub(crate) fn interrupt(&self, url: Option<String>) {
         self.pause();
-        self.interruption.send_replace(source);
+        self.interruption
+            .send_replace(Some(SubmissionInterruption { url }));
         log::warn!(
             "download import suspended after an uncertain result; the command will not be retried"
         );
@@ -230,6 +236,7 @@ fn queue_fields(fields: &fluxdown_ui_downloads::QueueFields) -> Value {
 impl DownloadsPort for AgentDownloadsPort {
     fn execute(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
         let submission = is_non_idempotent_local_submission(&command);
+        let torrent = matches!(&command, DownloadsCommand::SubmitTorrentFile { .. });
         let source = if submission {
             match &command {
                 DownloadsCommand::Create(params) => Some(params.request.url.clone()),
@@ -280,6 +287,8 @@ impl DownloadsPort for AgentDownloadsPort {
             if submission
                 && result.as_ref().is_err_and(|error| {
                     error.reason != Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted)
+                        // The transport interrupts for a lost torrent reply before releasing admission.
+                        && !(torrent && error.reason == Some(fluxdown_protocol::ErrorReason::RpcReplyLost))
                         && matches!(
                             error.code,
                             fluxdown_protocol::ApplicationErrorCode::Unavailable
@@ -289,7 +298,7 @@ impl DownloadsPort for AgentDownloadsPort {
             {
                 // The server may have committed this command. Never retry it;
                 // retain the remaining list until explicit ResumeAll after reconnect.
-                client.submissions.suspend_uncertain(source);
+                client.submissions.interrupt(source);
             }
             if let Some(done) = done
                 && done.send(()).is_err()

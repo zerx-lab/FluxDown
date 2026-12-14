@@ -262,8 +262,10 @@ export interface SendResult {
   warning?: string;
   message?: string;
   channel?: SendChannel;
-  /** Confirmed acceptance across a successful batch submission. */
+  /** Confirmed acceptance, including partial batch submissions. */
   acceptedBatchItems?: number;
+  /** Links left unsubmitted when batch delivery stopped. */
+  skippedBatchItems?: number;
   /** 桌面端直接建好的任务 ID；交给桌面确认框（尚未建任务）或批量发送时为空。 */
   taskId?: string;
 }

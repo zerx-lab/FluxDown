@@ -919,7 +919,8 @@ async fn unverifiable_dispatch_receipts_are_uncertain_and_never_promote_the_hint
                 &fp,
                 "https://example.com/f.bin",
                 None,
-                None,
+                Some("browser.bin"),
+                true,
                 Some(&mut may_have_sent),
             )
             .await
@@ -1032,6 +1033,7 @@ async fn peers_with_an_older_data_plane_are_refused_before_any_request() {
                 "https://example.com/f",
                 None,
                 None,
+                false,
                 Some(&mut may_have_sent),
             )
             .await,

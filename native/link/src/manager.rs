@@ -1416,7 +1416,7 @@ impl LinkManager {
         file_name: Option<&str>,
         name_is_hint: bool,
     ) -> LinkResult<String> {
-        self.dispatch_with_delivery(fingerprint, url, save_dir, file_name, None)
+        self.dispatch_with_delivery(fingerprint, url, save_dir, file_name, name_is_hint, None)
             .await
     }
 
@@ -1428,6 +1428,7 @@ impl LinkManager {
         url: &str,
         save_dir: Option<&str>,
         file_name: Option<&str>,
+        name_is_hint: bool,
         mut may_have_sent: Option<&mut bool>,
     ) -> LinkResult<String> {
         let record = self.active_record(fingerprint).await?;

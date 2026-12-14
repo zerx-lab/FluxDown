@@ -1410,7 +1410,7 @@ impl LinkService {
         save_dir: Option<&str>,
         name_is_hint: bool,
     ) -> Result<String, LinkOpError> {
-        self.dispatch_with_delivery(fingerprint, url, file_name, save_dir, None)
+        self.dispatch_with_delivery(fingerprint, url, file_name, save_dir, name_is_hint, None)
             .await
     }
 
@@ -1420,6 +1420,7 @@ impl LinkService {
         url: &str,
         file_name: Option<&str>,
         save_dir: Option<&str>,
+        name_is_hint: bool,
         may_have_sent: Option<&mut bool>,
     ) -> Result<String, LinkOpError> {
         let url = url.trim();
@@ -1464,7 +1465,14 @@ impl LinkService {
             }
         }
         Ok(manager
-            .dispatch_with_delivery(fingerprint, url, save_dir, file_name, may_have_sent)
+            .dispatch_with_delivery(
+                fingerprint,
+                url,
+                save_dir,
+                file_name,
+                name_is_hint,
+                may_have_sent,
+            )
             .await?)
     }
 

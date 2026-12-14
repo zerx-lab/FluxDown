@@ -31,7 +31,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 
-use crate::capture::{BlobError, BlobKind, CaptureError, CaptureService, DaemonBlobClient};
+use crate::capture::{
+    BlobError, BlobKind, CaptureError, CaptureService, CaptureSubmission, DaemonBlobClient,
+};
 use crate::daemon_client::DaemonClient;
 use crate::event_hub::AgentEventHub;
 use crate::link::LinkService;
@@ -245,26 +247,11 @@ impl ApiHost for AgentApiHost {
     }
 
     async fn submit_external(&self, requests: Vec<DownloadRequest>) -> Result<Value, ApiError> {
-        use crate::capture::{CaptureOrigin, CaptureSubmission};
-
-        match self
+        let submission = self
             .capture
-            .submit_with_receipt(requests, CaptureOrigin::External)
-            .await
-        {
-            CaptureSubmission::Prompt(result) => result.map_err(capture_error),
-            CaptureSubmission::Quiet { receipt, error, .. } => match error {
-                None => Ok(json!(receipt)),
-                Some(error) => {
-                    let message = if receipt.outcome_unknown {
-                        crate::notification::english_text("captureBatchResultUnknown", None)
-                    } else {
-                        error.to_string()
-                    };
-                    Err(ApiError::CaptureFailed { message, receipt })
-                }
-            },
-        }
+            .submit_with_receipt(requests, crate::capture::CaptureOrigin::External)
+            .await;
+        capture_reply(submission)
     }
 
     async fn capture_statuses(&self, ids: &[String]) -> Result<Map<String, Value>, ApiError> {
@@ -770,8 +757,38 @@ fn engine_code_error(error: RpcErrorObject, codes: RenameCodes) -> ApiError {
     }
 }
 
+fn capture_reply(submission: CaptureSubmission) -> Result<Value, ApiError> {
+    match submission {
+        CaptureSubmission::Prompt(result) => result.map_err(capture_error),
+        CaptureSubmission::Quiet {
+            receipt,
+            error: None,
+            ..
+        } => Ok(json!(receipt)),
+        CaptureSubmission::Quiet {
+            receipt,
+            error: Some(error),
+            ..
+        } => {
+            if matches!(error, CaptureError::NotDelivered) && !receipt.unsafe_to_replay {
+                return Err(ApiError::CaptureNotAdmitted);
+            }
+            let message = if receipt.outcome_unknown {
+                crate::notification::english_text("captureBatchResultUnknown", None)
+            } else {
+                error.to_string()
+            };
+            Err(ApiError::CaptureFailed {
+                message,
+                receipt: Box::new(receipt),
+            })
+        }
+    }
+}
+
 fn capture_error(error: CaptureError) -> ApiError {
     match error {
+        CaptureError::Daemon(_) => ApiError::Internal("download admission uncertain".to_owned()),
         CaptureError::Full => ApiError::CaptureQueueFull,
         CaptureError::Stopping | CaptureError::NotDelivered => ApiError::CaptureNotAdmitted,
         CaptureError::InvalidBatchContext => ApiError::CaptureRejected(error.to_string()),
@@ -790,11 +807,14 @@ fn blob_error(error: BlobError) -> ApiError {
 
 #[cfg(test)]
 mod tests {
-    use fluxdown_api::service::ApiError;
+    use fluxdown_api::service::{ApiError, CaptureReceipt};
     use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, RpcErrorObject};
 
-    use super::{RenameCodes, blob_error, conflict_revision, engine_code_error, object_error};
-    use crate::capture::BlobError;
+    use super::{
+        RenameCodes, blob_error, capture_error, capture_reply, conflict_revision,
+        engine_code_error, object_error,
+    };
+    use crate::capture::{BlobError, CaptureError, CaptureSubmission};
 
     fn internal(message: &str) -> RpcErrorObject {
         RpcErrorObject::application(
@@ -822,6 +842,40 @@ mod tests {
         for error in [CaptureError::Stopping, CaptureError::NotDelivered] {
             assert!(matches!(capture_error(error), ApiError::CaptureNotAdmitted));
         }
+    }
+
+    #[test]
+    fn quiet_not_delivered_only_authorizes_replay_for_wholly_unwritten_batch() {
+        let reply = |receipt| {
+            capture_reply(CaptureSubmission::Quiet {
+                receipt,
+                error: Some(CaptureError::NotDelivered),
+                quiet: false,
+            })
+        };
+
+        assert!(matches!(
+            reply(CaptureReceipt {
+                task_ids: vec![None, None],
+                rejected: 1,
+                unattempted: 1,
+                ..Default::default()
+            }),
+            Err(ApiError::CaptureNotAdmitted)
+        ));
+
+        assert!(matches!(
+            reply(CaptureReceipt {
+                task_ids: vec![Some("first".to_owned()), None],
+                accepted: 1,
+                created_count: 1,
+                rejected: 1,
+                unsafe_to_replay: true,
+                ..Default::default()
+            }),
+            Err(ApiError::CaptureFailed { receipt, .. })
+                if receipt.task_ids == [Some("first".to_owned()), None] && receipt.unsafe_to_replay
+        ));
     }
 
     #[test]

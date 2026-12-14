@@ -22,7 +22,7 @@ use std::{
 use fluxdown_protocol::{
     ApplicationErrorCode, CaptureResolveParams, CategoryRouteDto, CreateTaskItem,
     CreateTaskOutcome, CreateTaskRequest, DaemonCreateTasksParams, DaemonCreateTasksResult,
-    LinkDispatchParams, RemoteDispatchParams, RpcErrorData,
+    ErrorReason, LinkDispatchParams, RemoteDispatchParams, RpcErrorData,
 };
 use fluxdown_ui_i18n::Translator;
 
@@ -73,6 +73,8 @@ pub struct RemoteItem {
     pub url: String,
     /// 空 / `None` = 由目标设备按 URL 推断。
     pub file_name: Option<String>,
+    /// The name is a browser prefill, not an explicit override.
+    pub name_is_hint: bool,
     pub capture_route: Option<(String, String)>,
 }
 
@@ -306,6 +308,7 @@ impl NewDownloadSubmission {
                                 Box::new(CaptureResolveParams {
                                     transaction_id: capture.transaction_id,
                                     accepted: true,
+                                    file_name_explicit: capture.file_name_explicit,
                                     failed: false,
                                     disable_category_route: disable_category_route
                                         || capture.disable_intake_category_route,
@@ -376,12 +379,17 @@ impl NewDownloadSubmission {
                                 Box::new(CaptureResolveParams {
                                     transaction_id,
                                     accepted: true,
+                                    file_name_explicit: item.file_name.is_some()
+                                        && !item.name_is_hint,
                                     failed: false,
                                     disable_category_route: true,
                                     route_target: Some(route_target),
                                     request: Some(CreateTaskRequest {
                                         url: item.url,
-                                        file_name: item.file_name.unwrap_or_default(),
+                                        file_name: item
+                                            .file_name
+                                            .filter(|_| !item.name_is_hint)
+                                            .unwrap_or_default(),
                                         save_dir: save_dir.clone().unwrap_or_default(),
                                         ..Default::default()
                                     }),
@@ -395,6 +403,7 @@ impl NewDownloadSubmission {
                                     to_device: device_id.clone(),
                                     url: item.url,
                                     file_name: item.file_name,
+                                    name_is_hint: item.name_is_hint,
                                     save_dir: save_dir.clone(),
                                 }))
                             }
@@ -403,6 +412,7 @@ impl NewDownloadSubmission {
                                     fingerprint: fingerprint.clone(),
                                     url: item.url,
                                     file_name: item.file_name,
+                                    name_is_hint: item.name_is_hint,
                                     save_dir: save_dir.clone(),
                                 }))
                             }
@@ -657,6 +667,15 @@ impl SubmissionReport {
         self.delivery_uncertain || self.summary.has_failure()
     }
 
+    pub(crate) fn outcome_unknown(&self) -> bool {
+        self.delivery_uncertain
+            || self
+                .summary
+                .first_error
+                .as_ref()
+                .is_some_and(|error| error.reason == Some(ErrorReason::RpcReplyLost))
+    }
+
     /// Routed captures rejected before dispatch; the host may re-present them if still pending.
     #[must_use]
     pub fn retryable_captures(&self) -> &[String] {
@@ -803,7 +822,11 @@ impl Run {
                     }
                     self.retryable_captures.push(transaction_id);
                 }
-                Err(error) if is_uncertain(error) && !error.dispatch_not_delivered => {
+                Err(error)
+                    if is_uncertain(error)
+                        && !error.dispatch_not_delivered
+                        && error.reason != Some(ErrorReason::RpcRequestNotSubmitted) =>
+                {
                     self.delivery_uncertain = true;
                     return;
                 }
@@ -857,6 +880,7 @@ fn dismiss_capture(transaction_id: String) -> DownloadsCommand {
         Box::new(CaptureResolveParams {
             transaction_id,
             accepted: false,
+            file_name_explicit: false,
             failed: false,
             disable_category_route: true,
             route_target: None,
@@ -1178,6 +1202,7 @@ mod tests {
                 .map(|url| RemoteItem {
                     url: (*url).to_owned(),
                     file_name: None,
+                    name_is_hint: false,
                     capture_route: None,
                 })
                 .collect(),
@@ -1213,7 +1238,8 @@ mod tests {
         )));
         assert!(plan.best_effort.iter().any(|command| matches!(
             command,
-            DownloadsCommand::CaptureResolve(params, _) if !params.accepted && params.transaction_id == "cap-1"
+            DownloadsCommand::CaptureResolve(params, _)
+                if !params.accepted && !params.file_name_explicit && params.transaction_id == "cap-1"
         )));
         assert!(plan.best_effort.iter().any(|command| matches!(
             command,
@@ -1281,13 +1307,17 @@ mod tests {
                 .unwrap(),
             ];
             let draft = format!("{url}\n  out=report.pdf");
-            let parsed = parse_manual_input(&draft, &Default::default());
+            let parsed = parse_manual_input(&draft, &Default::default(), |_| false);
             let mut submission = remote(DispatchTarget::Paired("fp".into()), &[], None);
             submission.remember_target = None;
-            (submission.items, submission.captures) =
-                build_remote_items(&parsed.entries, "", &mut pending, true, || {
-                    "cloud:alias".to_owned()
-                });
+            (submission.items, submission.captures) = build_remote_items(
+                &parsed.entries,
+                "",
+                &mut pending,
+                &Default::default(),
+                true,
+                || "cloud:alias".to_owned(),
+            );
             let plan = NewDownloadSubmission::Remote(submission).plan();
             let [DownloadsCommand::CaptureResolve(params, _)] = plan.commands.as_slice() else {
                 panic!("expected a single routed capture confirmation");
@@ -1295,6 +1325,7 @@ mod tests {
             assert!(params.accepted);
             assert_eq!(params.transaction_id, "tx");
             assert_eq!(params.route_target.as_deref(), Some("link:fp"));
+            assert!(params.file_name_explicit);
             let request = params.request.as_ref().unwrap();
             assert_eq!(request.url, url);
             assert_eq!(request.file_name, "report.pdf");
@@ -2021,7 +2052,11 @@ mod tests {
             items: Vec::new(),
             captures: vec![CapturedTask {
                 transaction_id: "cap-1".to_owned(),
-                request: blank_request(""),
+                file_name_explicit: true,
+                request: CreateTaskRequest {
+                    file_name: "selected.zip".to_owned(),
+                    ..blank_request("")
+                },
                 disable_intake_category_route: false,
             }],
             category_route: None,
@@ -2035,9 +2070,11 @@ mod tests {
             submission,
             |command| {
                 if let DownloadsCommand::CaptureResolve(params, _) = &command {
-                    resolved
-                        .borrow_mut()
-                        .push((params.transaction_id.clone(), params.accepted));
+                    resolved.borrow_mut().push((
+                        params.transaction_id.clone(),
+                        params.accepted,
+                        params.file_name_explicit,
+                    ));
                 }
                 if let DownloadsCommand::SetLocalPreference { key, value } = &command
                     && *key == LAST_CATEGORY_MODE_PREF
@@ -2214,18 +2251,23 @@ mod tests {
     }
 
     #[test]
-    fn capture_confirmation_disables_category_route_after_manual_directory_choice() {
-        fn disable_flag(
+    fn capture_confirmation_preserves_filename_and_category_intent() {
+        fn confirmation(
             route: Option<CategoryRouteDto>,
             save_dir: &str,
+            file_name_explicit: bool,
             disable_intake_category_route: bool,
-        ) -> bool {
-            let plan = NewDownloadSubmission::Tasks {
+        ) -> Box<CaptureResolveParams> {
+            let mut plan = NewDownloadSubmission::Tasks {
                 common: Box::new(blank_request(save_dir)),
                 items: Vec::new(),
                 captures: vec![CapturedTask {
                     transaction_id: "capture".to_owned(),
-                    request: blank_request(save_dir),
+                    file_name_explicit,
+                    request: CreateTaskRequest {
+                        file_name: "browser.zip".to_owned(),
+                        ..blank_request(save_dir)
+                    },
                     disable_intake_category_route,
                 }],
                 category_route: route,
@@ -2234,15 +2276,27 @@ mod tests {
                 subfolder_base: None,
             }
             .plan();
-            let Some(DownloadsCommand::CaptureResolve(params, _)) = plan.commands.first() else {
+            let Some(DownloadsCommand::CaptureResolve(params, _)) = plan.commands.pop() else {
                 panic!("capture confirmation command");
             };
             params
         }
 
-        assert!(!disable_flag(Some(route()), "/downloads", false));
-        assert!(disable_flag(None, "/data/video", false));
-        assert!(disable_flag(Some(route()), "/data/video", true));
+        let automatic = confirmation(Some(route()), "/downloads", false, false);
+        assert!(!automatic.disable_category_route);
+        assert!(!automatic.file_name_explicit);
+
+        let selected = confirmation(None, "/data/video", true, false);
+        assert!(selected.disable_category_route);
+        assert!(selected.file_name_explicit);
+        assert_eq!(
+            selected
+                .request
+                .expect("confirmed download request")
+                .file_name,
+            "browser.zip"
+        );
+        assert!(confirmation(Some(route()), "/data/video", false, true).disable_category_route);
     }
 
     #[test]

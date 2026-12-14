@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, downloadFileName, entryToText, parseEntries, parseManualInput, removeDraftUrls } from './model'
+import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, captureResolveParams, downloadFileName, editUrlDraft, entryToText, parseEntries, parseManualInput, parseUrlDraft, removeDraftUrls } from './model'
 import type { DraftOptions } from './model'
 
 describe('captureEntry', () => {
@@ -80,6 +80,18 @@ describe('buildRequests', () => {
         fileNameExplicit: explicit, request: { url, fileName: explicit ? fileName : '' },
       })
     }
+  })
+
+  test('retiring an earlier capture keeps the next name bound to its transaction', () => {
+    const first = 'https://example.test/done'
+    const draft = appendLiteralEntries({ text: '', literalUrls: new Set() }, [
+      captureEntry(first, 'done.zip', 'done'),
+      captureEntry(url, fileName, 'original'),
+    ])
+    const retained = removeDraftUrls(draft, new Set([first]))
+    expect(parseUrlDraft(retained, [capture]).entries).toMatchObject([
+      { url, fileName, hintTransactionId: capture.transactionId },
+    ])
   })
 
   test('unrelated edits, command continuations and retries preserve only untouched browser hints', () => {

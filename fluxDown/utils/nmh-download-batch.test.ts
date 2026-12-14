@@ -21,7 +21,7 @@ test("a lost later NMH reply retains earlier receipts and their original URL pos
   );
   expect(sent).toEqual(items.slice(0, 4));
   expect(response.success).toBe(false);
-  expect(response.deliveryUncertain).toBe(true);
+  expect(response).toMatchObject({ deliveryUncertain: true, acceptedBatchItems: 3, skippedBatchItems: 1 });
   expect(response.data).toMatchObject({
     transactionIds: [null, "a", "b", null, null],
     taskIds: ["direct", null, null, null, null],
