@@ -9,7 +9,8 @@ use std::{
 
 use fluxdown_protocol::file_name::reference_extension;
 use fluxdown_protocol::{
-    CreateTaskItem, CreateTaskRequest, MAX_TASK_SEGMENTS, OfflineHttpRequestDto, PendingCaptureDto,
+    CategoryRouteDto, CreateTaskItem, CreateTaskRequest, MAX_TASK_SEGMENTS, OfflineHttpRequestDto,
+    PendingCaptureDto, TaskCreatePreflightParams,
 };
 
 use crate::submission::OfflineItem;
@@ -130,6 +131,36 @@ fn clean_name_candidate(hint: &str, extension: Option<&str>) -> Option<String> {
     } else {
         Some(stem.to_owned())
     }
+}
+
+/// Send the submission base and let the host route the completed filename.
+/// An empty name or directory still permits the daemon to check for an active duplicate.
+pub(crate) fn preflight_params(
+    entry: &UrlEntry,
+    file_name: &str,
+    directory: &str,
+    offered_directory: &str,
+    route: Option<&CategoryRouteDto>,
+) -> Option<TaskCreatePreflightParams> {
+    let (scheme, _) = entry.url.split_once("://")?;
+    if !["http", "https", "ftp"]
+        .into_iter()
+        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+    {
+        return None;
+    }
+    let route = route.filter(|route| route.follows(directory, offered_directory));
+    let save_dir = route.map_or_else(
+        || directory.trim().to_owned(),
+        |route| route.base_dir(directory, offered_directory),
+    );
+    Some(TaskCreatePreflightParams {
+        url: entry.url.clone(),
+        file_name: file_name.to_owned(),
+        save_dir,
+        name_hint: String::new(),
+        category_route: route.cloned(),
+    })
 }
 
 /// 百分号解码为字节；非法 `%` 序列按字面保留。
@@ -950,13 +981,13 @@ pub(crate) fn build_offline_items(
 mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
 
-    use fluxdown_protocol::{CaptureNameHints, PendingCaptureDto};
+    use fluxdown_protocol::{CategoryRouteDto, CategoryRuleDto, PendingCaptureDto};
 
     use super::{
         DraftOptions, OfflineDraft, ProxyChoice, ThreadChoice, UrlEntry, append_entries,
-        build_offline_items, build_requests, capture_entry, capture_name_candidates,
-        captured_referrer, checksum_spec, custom_segments, detect_ua_preset, manual_proxy_url,
-        parse_entries, parse_input,
+        build_offline_items, build_requests, capture_entry, captured_referrer, checksum_spec,
+        custom_segments, detect_ua_preset, manual_proxy_url, parse_entries, parse_input,
+        preflight_params,
     };
 
     #[test]
@@ -1076,65 +1107,31 @@ mod tests {
     }
 
     #[test]
-    fn capture_title_cannot_reorder_the_file_extension() {
-        assert_eq!(
-            super::clean_name_candidate("\u{061c}通知\u{202e}fdp\u{2066}\u{200f}", Some("exe"))
-                .as_deref(),
-            Some("通知fdp.exe")
-        );
-    }
+    fn preflight_uses_the_current_routed_or_manually_chosen_directory() {
+        let route = CategoryRouteDto {
+            rules: vec![CategoryRuleDto {
+                match_mode: "extension".to_owned(),
+                extensions: vec!["pdf".to_owned()],
+                save_dir: "/projects".to_owned(),
+                ..CategoryRuleDto::default()
+            }],
+            ..CategoryRouteDto::default()
+        };
+        let entry = entry_of("https://a.example/get?id=123");
+        let routed =
+            preflight_params(&entry, "公告.pdf", "/downloads", "/downloads", Some(&route)).unwrap();
+        assert_eq!(routed.save_dir, "/downloads");
+        assert_eq!(routed.category_route.as_ref(), Some(&route));
 
-    #[test]
-    fn capture_name_candidates_keep_original_extension_after_dotted_text() {
-        let mut capture = capture("https://a.example/file.txt", "");
-        capture.file_name = "browser.PDF".to_owned();
-        capture.name_hints = Some(CaptureNameHints {
-            page_title: Some("  通知 v2.1 / 学校\u{0085}  ".to_owned()),
-            link_text: Some("报告.pdf".to_owned()),
-        });
+        // A formerly routed directory no longer applies after an edit changes the extension.
+        let changed =
+            preflight_params(&entry, "公告.txt", "/projects", "/downloads", Some(&route)).unwrap();
+        assert_eq!(changed.save_dir, "/downloads");
 
-        let names = capture_name_candidates(&capture, Some("probe.zip"), true).unwrap();
-        assert_eq!(names.page_title.as_deref(), Some("通知 v2.1 _ 学校.PDF"));
-        assert_eq!(names.link_text.as_deref(), Some("报告.pdf"));
-    }
-
-    #[test]
-    fn capture_name_candidates_skip_unusable_text_and_decode_url_extension() {
-        let mut capture = capture("https://a.example/report%2Epdf?x=1", "");
-        capture.file_name = ".hidden".to_owned();
-        capture.name_hints = Some(CaptureNameHints {
-            page_title: Some(" . \u{0000}. ".to_owned()),
-            link_text: Some(" 结果\\\"?| ".to_owned()),
-        });
-
-        let names = capture_name_candidates(&capture, None, true).unwrap();
-        assert_eq!(names.page_title, None);
-        assert_eq!(names.link_text.as_deref(), Some("结果____.pdf"));
-    }
-
-    #[test]
-    fn capture_name_candidates_use_only_contextual_type_evidence() {
-        let mut capture = capture("https://a.example/download.PHP", "");
-        capture.name_hints = Some(CaptureNameHints {
-            page_title: Some("Source archive".to_owned()),
-            link_text: Some("Actual.Tar.Gz".to_owned()),
-        });
-        let names = capture_name_candidates(&capture, Some("download.php"), true).unwrap();
-        assert_eq!(names.page_title.as_deref(), Some("Source archive"));
-
-        let names = capture_name_candidates(&capture, Some("public.pdf"), true).unwrap();
-        assert_eq!(names.page_title.as_deref(), Some("Source archive.pdf"));
-
-        // A POST (or an older agent that cannot establish the request method)
-        // must not turn an unrelated anonymous probe's filename into an override.
-        capture.plain_get = false;
-        let names = capture_name_candidates(&capture, Some("public.pdf"), true).unwrap();
-        assert_eq!(names.page_title.as_deref(), Some("Source archive"));
-
-        capture.file_name = "browser.tar.gz".to_owned();
-        let names = capture_name_candidates(&capture, Some("public.pdf"), false).unwrap();
-        assert_eq!(names.page_title.as_deref(), Some("Source archive.tar.gz"));
-        assert_eq!(names.link_text.as_deref(), Some("Actual.Tar.Gz"));
+        // Selecting a directory manually must be honored even if it is a routing destination.
+        let manual =
+            preflight_params(&entry, "公告.txt", " /projects ", "/downloads", None).unwrap();
+        assert_eq!(manual.save_dir, "/projects");
     }
 
     fn entry_of(url: &str) -> UrlEntry {

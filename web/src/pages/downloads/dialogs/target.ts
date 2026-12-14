@@ -86,7 +86,7 @@ export function pathExample(style: PathStyle | null): string {
 type DispatchInput = Pick<RemoteDispatchParams, 'url' | 'fileName' | 'nameIsHint'>
 
 function optionalFields(input: DispatchInput, saveDir: string) {
-  const fields: Omit<RemoteDispatchParams, 'url' | 'toDevice'> = {}
+  const fields: Pick<RemoteDispatchParams, 'fileName' | 'nameIsHint' | 'saveDir'> = {}
   const name = input.fileName?.trim()
   if (name) {
     fields.fileName = name
