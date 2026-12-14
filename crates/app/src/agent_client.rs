@@ -433,6 +433,8 @@ impl AgentClient {
                 let error = internal_error().with_reason(ErrorReason::RpcRequestNotSubmitted);
                 if receipt.is_some() {
                     error.confirm_dispatch_rejection()
+                } else if error.code == ApplicationErrorCode::Unavailable {
+                    RpcErrorData::not_dispatched()
                 } else {
                     error
                 }

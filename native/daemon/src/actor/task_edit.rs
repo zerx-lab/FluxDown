@@ -18,6 +18,11 @@ pub(super) fn edit_error(error: String) -> ActorError {
     match error.as_str() {
         "not-found" => ActorError::NotFound,
         "edit-conflict" | "edit-busy" | "target-exists" => ActorError::Conflict(error),
+        value if value == "missing-source-file" || value.starts_with("missing-source-file; ") => {
+            ActorError::TaskStateConflict(
+                "The source file is missing. Restore it to its original location or download it again before moving it.".into(),
+            )
+        }
         "file-clear-pending" => ActorError::TaskFileClearPending,
         value
             if value.starts_with("db:")
