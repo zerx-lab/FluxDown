@@ -91,6 +91,8 @@ data class HostState(
     val tasksLoading: Boolean = false,
     /** 主机上的任务总数（仅 [tasksLoading] 时有意义）。 */
     val taskTotal: Long = 0,
+    /** Advances on each host snapshot, even when a fast reconnect never turns the UI stale. */
+    val snapshotGeneration: Long = 0,
 ) {
     val isReadOnly: Boolean get() = connection != Connection.Live
 
@@ -143,8 +145,8 @@ class HostStore(
     /** 绑定一个主机会话（切换主机时先 [detach] 再绑定新会话）。 */
     fun attach(session: HostSession) {
         detach()
-        w = Working()
-        _state.value = HostState()
+        w = Working(w.snapshotGeneration)
+        _state.value = HostState(snapshotGeneration = w.snapshotGeneration)
         sessionJob = scope.launch {
             var fatalSeen = false
             try {
@@ -364,7 +366,7 @@ class HostStore(
     }
 
     /** 可变工作副本：仅在 store 协程内访问。 */
-    private class Working {
+    private class Working(val snapshotGeneration: Long = 0L) {
         var connection: Connection = Connection.Connecting
         var info: HostInfo? = null
         val tasks = LinkedHashMap<String, Task>()
@@ -420,11 +422,12 @@ class HostStore(
             sections = sections,
             tasksLoading = tasksLoading,
             taskTotal = taskTotal,
+            snapshotGeneration = snapshotGeneration,
         )
 
         companion object {
             /** 快照替换投影；速度清空（只来自事件），速度历史保留（同一主机重同步不应抹平曲线）。 */
-            fun from(s: HostSnapshot, prev: Working): Working = Working().apply {
+            fun from(s: HostSnapshot, prev: Working): Working = Working(prev.snapshotGeneration + 1).apply {
                 info = s.info
                 s.tasks.forEach { tasks[it.taskId] = it }
                 runtime.putAll(s.runtime.filter { (id, _) -> tasks[id]?.status?.retainsRuntime == true })

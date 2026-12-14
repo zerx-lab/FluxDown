@@ -139,6 +139,7 @@ pub struct ProgressWindowTracker {
     user_started: HashMap<String, Intent>,
     consumed: HashSet<String>,
     consumed_order: VecDeque<String>,
+    completed_resume_runs: VecDeque<String>,
 }
 
 impl ProgressWindowTracker {
@@ -151,6 +152,20 @@ impl ProgressWindowTracker {
                 opens_progress: true,
             },
         )
+    }
+
+    /// A proven completed external run may re-arm the same task, once per run.
+    pub fn arm_completed_resume(&mut self, task_id: &str, run_id: String) -> bool {
+        if self.completed_resume_runs.contains(&run_id)
+            || !self.arm_restart(task_id, StartOrigin::External)
+        {
+            return false;
+        }
+        if self.completed_resume_runs.len() == MAX_TRACKED_WINDOW_TASKS {
+            drop(self.completed_resume_runs.pop_front());
+        }
+        self.completed_resume_runs.push_back(run_id);
+        true
     }
 
     /// 真正的再次开始不受新建事件去重约束；宿主只可用命令后的新状态补判。应用内的继续 /
@@ -423,6 +438,24 @@ mod tests {
         tracker.arm_created("u", APP);
         tracker.observe("u", 1, NONE, completion_off);
         assert_eq!(tracker.observe("u", 3, NONE, completion_off), None);
+    }
+
+    #[test]
+    fn proven_completed_resume_can_notify_again_once_for_the_new_run() {
+        let mut tracker = ProgressWindowTracker::default();
+        assert!(tracker.arm_created("same", EXTERNAL));
+        assert_eq!(
+            tracker.observe("same", STATUS_COMPLETED, NONE, ON),
+            Some(ProgressWindowEffect::OpenCompletion),
+        );
+        assert!(!tracker.arm_created("same", EXTERNAL));
+        assert!(tracker.arm_completed_resume("same", "agent:7".to_owned()));
+        assert_eq!(
+            tracker.observe("same", STATUS_COMPLETED, NONE, ON),
+            Some(ProgressWindowEffect::OpenCompletion),
+        );
+        assert!(!tracker.arm_completed_resume("same", "agent:7".to_owned()));
+        assert_eq!(tracker.observe("same", STATUS_COMPLETED, NONE, ON), None);
     }
 
     #[test]

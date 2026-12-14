@@ -65,8 +65,8 @@ private struct SelectionHost: View {
         let task = container.store.state.task(request.taskId)
         switch request.kind {
         #if FULL_FLAVOR
-        case let .bt(files, _):
-            BtSelectionView(request: request, files: files, task: task, categories: container.store.state.categories, resolver: resolver, close: { dismiss() })
+        case let .bt(files, saveDir):
+            BtSelectionView(request: request, files: files, saveDir: saveDir, task: task, categories: container.store.state.categories, resolver: resolver, close: { dismiss() })
                 .id(request.requestId)
         case let .variant(options):
             VariantSelectionView(request: request, options: options, task: task, resolver: resolver, close: { dismiss() })
@@ -116,6 +116,14 @@ private func btMinimumSizeLabel(_ size: Int64, units: FileSizeUnits) -> String {
     }
 }
 
+func btSelectionDestination(initial: String, input: String, isLocalHost: Bool) -> (isValid: Bool, saveDirOverride: String?) {
+    // The embedded engine already has the destination chosen at task creation.
+    guard !isLocalHost else { return (true, nil) }
+    let path = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !path.isEmpty, path != initial.trimmingCharacters(in: .whitespacesAndNewlines) else { return (true, nil) }
+    return isValidSaveDir(path) ? (true, path) : (false, nil)
+}
+
 private struct BtSelectionView: View {
     let request: SelectionRequest
     let files: [BtFile]
@@ -125,22 +133,24 @@ private struct BtSelectionView: View {
     private let categoryRules: [TaskCategory]
     private let categoryByIndex: [Int32: String]
     private let categoryCounts: [String: Int]
+    private let extensions: [String]
 
     @Environment(AppContainer.self) private var container
     @State private var timing: SelectionTiming
     @State private var tree: BtFolderNode
-    @State private var sizes: [Int32: Int64]
     @State private var selected: Set<Int32>
     @State private var collapsed: Set<String>
     @State private var filtersExpanded = false
-    @State private var filterQuery = ""
-    @State private var filterCategories: Set<String> = []
-    @State private var minimumSize: Int64 = 0
+    @State private var filter = BtSelectionFilter()
+    @State private var sort = BtSelectionSort()
     /// 「名称」预填值（任务当前显示名）与输入；确认时经 `btNameOutcome` 只在改过时提交 `customName`。
     @State private var initialName: String
     @State private var name: String
 
-    init(request: SelectionRequest, files: [BtFile], task: DownloadTask?, categories: [TaskCategory], resolver: SelectionResolver, close: @escaping SelectionClose) {
+    private let initialSaveDir: String
+    @State private var saveDir: String
+
+    init(request: SelectionRequest, files: [BtFile], saveDir: String, task: DownloadTask?, categories: [TaskCategory], resolver: SelectionResolver, close: @escaping SelectionClose) {
         self.request = request
         self.files = files
         self.task = task
@@ -154,43 +164,38 @@ private struct BtSelectionView: View {
         categoryRules = (other == nil ? rules + fallback : rules).filter { seen.insert($0.id).inserted }
         let otherID = other?.id ?? fallback.first?.id ?? "builtin_other"
         let classified: [(Int32, String)] = files.count > 1 ? files.map { file in
-            let path = file.path
-            let separator = path.lastIndex(where: { $0 == "/" || $0 == "\\" })
-            let start = separator.map { path.index(after: $0) } ?? path.startIndex
-            return (file.index, index.categoryOfFileName(String(path[start...]))?.id ?? otherID)
+            (file.index, index.categoryOfFileName(String(btFileName(file.path)))?.id ?? otherID)
         } : []
         categoryByIndex = Dictionary(classified, uniquingKeysWith: { first, _ in first })
         categoryCounts = classified.reduce(into: [:]) { $0[$1.1, default: 0] += 1 }
+        extensions = Set(files.map { btFileExtension($0.path) }.filter { !$0.isEmpty }).sorted()
         let root = buildBtTree(files)
         var defaults: [Int32] = []
         if case let .bt(indices, _, _) = request.defaultChoice { defaults = indices }
         let start = initialBtSelection(files: files, defaultIndices: defaults)
         _timing = State(initialValue: SelectionTiming(request))
         _tree = State(initialValue: root)
-        _sizes = State(initialValue: Dictionary(files.map { ($0.index, $0.size) }, uniquingKeysWith: { first, _ in first }))
         _selected = State(initialValue: start)
         _collapsed = State(initialValue: defaultCollapsedFolders(root, fileCount: files.count))
         let displayName = task?.fileName ?? ""
         _initialName = State(initialValue: displayName)
         _name = State(initialValue: displayName)
+        initialSaveDir = saveDir
+        _saveDir = State(initialValue: saveDir)
     }
 
-    private var selectedBytes: Int64 { selected.reduce(0) { $0 + (sizes[$1] ?? 0) } }
     /// 只有清单里有目录时文件行才需要让出折叠箭头的位置（箭头 32 + 间距 8）；纯文件清单左对齐。
     private var chevronGutter: CGFloat {
         tree.children.contains { if case .folder = $0 { true } else { false } } ? 40 : 0
     }
 
     var body: some View {
-        let query = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtering = filtersExpanded && (!query.isEmpty || !filterCategories.isEmpty || minimumSize > 0)
-        let visibleFiles = filtering ? files.filter { file in
-            (minimumSize == 0 || file.size >= minimumSize)
-                && (filterCategories.isEmpty || categoryByIndex[file.index].map { filterCategories.contains($0) } == true)
-                && (query.isEmpty || file.path.lowercased().contains(query))
-        } : files
-        let rows = flattenBtTree(filtering ? buildBtTree(visibleFiles) : tree, collapsed: filtering ? [] : collapsed)
-        let sizeText = Format.bytes(selectedBytes).description
+        let filtering = filtersExpanded && filter.isActive
+        let destination = btSelectionDestination(initial: initialSaveDir, input: saveDir, isLocalHost: container.isLocalHost)
+        let visibleTree = filtering ? buildBtTree(filter.matchingFiles(files, categoryByIndex: categoryByIndex)) : tree
+        let rows = flattenBtTree(visibleTree, collapsed: filtering ? [] : collapsed, sort: sort)
+        let summary = btSelectionSummary(files: files, selected: selected)
+        let sizeText = Format.bytes(summary.size).description
         NavigationStack {
             List {
                 Section {
@@ -208,6 +213,27 @@ private struct BtSelectionView: View {
                     Text(L("btFileColumnName"))
                         .textCase(nil)
                 }
+                Section {
+                    if container.isLocalHost {
+                        Text(saveDir.isEmpty ? LocalPaths.documents.path : saveDir)
+                            .font(.footnote.monospaced())
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    } else {
+                        TextField(L("saveDir"), text: $saveDir)
+                            .font(.callout.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        if !destination.isValid {
+                            Label(L("mobileSaveDirInvalid"), systemImage: FluxSymbol.failure)
+                                .font(.footnote)
+                                .foregroundStyle(Color.fdStatusFailedText)
+                        }
+                    }
+                } header: {
+                    Text(L("saveDir")).textCase(nil)
+                }
                 if files.count > 1 {
                     Section {
                         DisclosureGroup(isExpanded: $filtersExpanded) {
@@ -215,6 +241,14 @@ private struct BtSelectionView: View {
                         } label: {
                             Text(L(filtersExpanded ? "btFilterHide" : "btFilterShow"))
                         }
+                    }
+                    Section {
+                        HStack {
+                            sortButton(.name, key: "btFileColumnName")
+                            Spacer()
+                            sortButton(.size, key: "btFileColumnSize")
+                        }
+                        .buttonStyle(.borderless)
                     }
                 }
                 Section {
@@ -225,7 +259,7 @@ private struct BtSelectionView: View {
                         row(node, filtering: filtering)
                     }
                 } header: {
-                    toolbarRow(sizeText, visibleFiles: visibleFiles, filtering: filtering)
+                    toolbarRow(sizeText, indices: visibleTree.indices, filtering: filtering, count: summary.count)
                 }
             }
             .listStyle(.insetGrouped)
@@ -242,18 +276,22 @@ private struct BtSelectionView: View {
                     Button {
                         resolver.resolve(
                             request,
-                            .bt(indices: selected.sorted(), saveDir: nil, customName: btNameOutcome(initial: initialName, input: name)),
+                            .bt(
+                                indices: selected.sorted(),
+                                saveDir: destination.saveDirOverride,
+                                customName: btNameOutcome(initial: initialName, input: name)
+                            ),
                             successToast: L("mobileDownloadStarted"),
                             userInitiated: true,
                             onSuccess: close
                         )
                     } label: {
-                        Text(L("btFileSelectConfirm", ["count": selected.count, "size": sizeText]))
+                        Text(L("btFileSelectConfirm", ["count": summary.count, "size": sizeText]))
                             .monospacedDigit()
                             .lineLimit(1)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(selected.isEmpty)
+                    .disabled(selected.isEmpty || !destination.isValid)
                 }
             }
         }
@@ -263,7 +301,7 @@ private struct BtSelectionView: View {
 
     private var filterControls: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField(L("webSelectionFilterPlaceholder"), text: $filterQuery)
+            TextField(L("webSelectionFilterPlaceholder"), text: $filter.query)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             ScrollView(.horizontal) {
@@ -271,9 +309,9 @@ private struct BtSelectionView: View {
                     ForEach(categoryRules, id: \.id) { category in
                         if let count = categoryCounts[category.id] {
                             let kind = category.id
-                            let active = filterCategories.contains(kind)
+                            let active = filter.categoryIDs.contains(kind)
                             Button {
-                                if active { filterCategories.remove(kind) } else { filterCategories.insert(kind) }
+                                if active { filter.categoryIDs.remove(kind) } else { filter.categoryIDs.insert(kind) }
                             } label: {
                                 Text("\(category.displayName) \(count)")
                                     .padding(.horizontal, 10)
@@ -287,32 +325,52 @@ private struct BtSelectionView: View {
                     }
                 }
             }
-            Picker(L("btFilterMinSize"), selection: $minimumSize) {
+            Picker(L("btFilterMinSize"), selection: $filter.minimumSize) {
                 ForEach(btMinimumSizes, id: \.self) { size in
                     Text(btMinimumSizeLabel(size, units: container.appearance.fileSizeUnits)).tag(size)
+                }
+            }
+            .pickerStyle(.menu)
+            Picker(L("btFileExtensionAll"), selection: $filter.fileExtension) {
+                Text(L("btFileExtensionAll")).tag("")
+                ForEach(extensions, id: \.self) { ext in
+                    Text("." + ext).tag(ext)
                 }
             }
             .pickerStyle(.menu)
         }
     }
 
-    private func toolbarRow(_ sizeText: String, visibleFiles: [BtFile], filtering: Bool) -> some View {
-        HStack {
-            Button(L(filtering ? "btFilterSelectVisible" : "btFileSelectAll")) {
-                selected.formUnion(visibleFiles.lazy.map(\.index))
-                FluxHaptic.selection.play()
+    private func sortButton(_ column: BtSelectionSortColumn, key: String) -> some View {
+        let direction = sort.column == column ? sort.direction : .original
+        let symbol = switch direction {
+        case .original: "arrow.up.arrow.down"
+        case .ascending: "arrow.up"
+        case .descending: "arrow.down"
+        }
+        return Button { sort.toggle(column) } label: {
+            Label(L(key), systemImage: symbol)
+        }
+        .accessibilityValue(L(direction.labelKey))
+    }
+
+    private func toolbarRow(_ sizeText: String, indices: [Int32], filtering: Bool, count: Int) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button(L(filtering ? "btFilterSelectVisible" : "btFileSelectAll")) {
+                    selected.formUnion(indices)
+                    FluxHaptic.selection.play()
+                }
+                Button(L(filtering ? "btFilterClearVisible" : "deselectAll")) {
+                    if filtering { selected.subtract(indices) } else { selected.removeAll() }
+                    FluxHaptic.selection.play()
+                }
             }
-            .disabled(visibleFiles.isEmpty)
-            Button(L(filtering ? "btFilterClearVisible" : "deselectAll")) {
-                if filtering { selected.subtract(visibleFiles.lazy.map(\.index)) } else { selected.removeAll() }
-                FluxHaptic.selection.play()
-            }
-            .disabled(visibleFiles.isEmpty)
-            Spacer()
-            Text(L("selectedCount", ["n": selected.count]) + " · " + sizeText)
+            .disabled(indices.isEmpty)
+            Text(L("selectedCount", ["n": count]) + " · " + sizeText)
                 .font(.footnote.monospacedDigit())
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .buttonStyle(.borderless)
         .font(.subheadline)
@@ -355,7 +413,6 @@ private struct BtSelectionView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityElement(children: .ignore)
                 .accessibilityLabel(folder.name)
                 .accessibilityValue(Format.bytes(folder.size).description)
                 .accessibilityAddTraits(state == .on ? [.isSelected] : [])
@@ -381,7 +438,6 @@ private struct BtSelectionView: View {
             }
             .buttonStyle(.plain)
             .padding(.leading, indent + chevronGutter)
-            .accessibilityElement(children: .ignore)
             .accessibilityLabel(name)
             .accessibilityValue(Format.bytes(file.size).description)
             .accessibilityAddTraits(on ? [.isSelected] : [])

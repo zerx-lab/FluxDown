@@ -53,7 +53,7 @@ pub struct ActivateMessage {
     /// 在已有主实例打开下载页的「失败」过滤器。
     #[serde(default)]
     pub failed_downloads: bool,
-    /// agent 为静默建成的任务拉起界面时携带（`--progress-task`）：主实例按用户开始处理该任务。
+    /// Task-window launch hint; only a legacy agent needs the CLI ID to arm the task.
     #[serde(default)]
     pub progress_task: Option<String>,
 }

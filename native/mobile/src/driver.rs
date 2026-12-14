@@ -127,6 +127,7 @@ impl Stop {
 enum SessionEnd {
     Stop(Stop),
     Reconnect { immediate: bool, reason: String },
+    CapabilitiesChanged,
 }
 
 enum SyncOutcome {
@@ -226,25 +227,29 @@ impl Driver {
             let started = Instant::now();
             let end = self.session(state, established).await;
             let alive = started.elapsed();
-            match end {
+            let (immediate, reason, refreshing_hello) = match end {
                 SessionEnd::Stop(stop) => return stop,
-                SessionEnd::Reconnect { immediate, reason } => {
-                    tracing::info!(%reason, immediate, "host session ended; reconnecting");
-                    self.link.send_replace(LinkState::Connecting);
-                    if self.first.is_some() {
-                        return Stop::FirstFailed(reason);
-                    }
-                    self.mark_disconnected(state);
-                    if alive >= self.timing.healthy_after {
-                        state.backoff.reset();
-                        state.fast_reconnects = 0;
-                    }
-                    if immediate && state.fast_reconnects < self.timing.max_fast_reconnects {
-                        state.fast_reconnects += 1;
-                    } else if let Err(stop) = self.backoff_sleep(state).await {
-                        return stop;
-                    }
+                SessionEnd::Reconnect { immediate, reason } => (immediate, reason, false),
+                SessionEnd::CapabilitiesChanged => {
+                    (true, "host capabilities changed".to_owned(), true)
                 }
+            };
+            tracing::info!(%reason, immediate, "host session ended; reconnecting");
+            self.link.send_replace(LinkState::Connecting);
+            if self.first.is_some()
+                && (!refreshing_hello || state.fast_reconnects >= self.timing.max_fast_reconnects)
+            {
+                return Stop::FirstFailed(reason);
+            }
+            self.mark_disconnected(state);
+            if alive >= self.timing.healthy_after {
+                state.backoff.reset();
+                state.fast_reconnects = 0;
+            }
+            if immediate && state.fast_reconnects < self.timing.max_fast_reconnects {
+                state.fast_reconnects += 1;
+            } else if let Err(stop) = self.backoff_sleep(state).await {
+                return stop;
             }
         }
     }
@@ -429,6 +434,9 @@ impl Driver {
                 return SyncOutcome::End(SessionEnd::Stop(Stop::fatal(error.into())));
             }
             Ok(Err(error)) => {
+                if let Some(end) = end_for_rpc_error(&error, events) {
+                    return SyncOutcome::End(end);
+                }
                 return SyncOutcome::End(SessionEnd::Reconnect {
                     immediate: false,
                     reason: format!("system.snapshot failed: {error}"),
@@ -642,6 +650,9 @@ impl Driver {
                     return Err(LiveEnd::End(SessionEnd::Stop(Stop::fatal(error.into()))));
                 }
                 Ok(Err(error)) => {
+                    if let Some(end) = end_for_rpc_error(&error, events) {
+                        return Err(LiveEnd::End(end));
+                    }
                     return Err(reconnect_end(
                         false,
                         format!("system.taskPage failed: {error}"),
@@ -683,12 +694,21 @@ fn resync_loop() -> SessionEnd {
     }
 }
 
+fn end_for_rpc_error(error: &FluxError, events: &mut dyn EventSource) -> Option<SessionEnd> {
+    if matches!(error, FluxError::Rpc { reason: Some(reason), .. } if reason == "rpcCapabilitiesRefreshing")
+    {
+        return Some(SessionEnd::CapabilitiesChanged);
+    }
+    events.take_close().map(end_for_close)
+}
+
 fn end_for_close(info: CloseInfo) -> SessionEnd {
     match info {
         CloseInfo::EventGap => SessionEnd::Reconnect {
             immediate: true,
             reason: "event gap".to_owned(),
         },
+        CloseInfo::CapabilitiesChanged => SessionEnd::CapabilitiesChanged,
         CloseInfo::ServiceQuit => SessionEnd::Stop(Stop::fatal(HostErrorDto::new(
             ErrorCodeDto::Unavailable,
             "host stopped (service-quit)",

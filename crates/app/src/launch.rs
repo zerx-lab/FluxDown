@@ -29,7 +29,7 @@ pub struct LaunchOptions {
     pub activate_existing: bool,
     /// 需要按原顺序交给 agent 的外部链接和本机 `.torrent` 文件。
     pub targets: Vec<SystemOpenTarget>,
-    /// agent 静默建成单个任务后拉起界面时携带：该任务按用户开始处理（弹进度窗口）。
+    /// Agent task-window launch; the ID is a fallback for agents without a readiness claim.
     pub progress_task: Option<String>,
     /// 应用内更新完成后由 agent / 安装器拉起：旧桌面进程仍在退出，需等其释放单实例锁，
     /// 且就绪后提示已更新（不影响「普通启动」判定）。

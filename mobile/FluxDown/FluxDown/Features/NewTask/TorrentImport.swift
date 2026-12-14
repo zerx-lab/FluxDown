@@ -45,6 +45,7 @@ enum TorrentImport {
         container.supersedeHostRestore()
         let session = container.session
         let dir = saveDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        var unconfirmed = false
 
         for url in urls {
             let name = url.lastPathComponent
@@ -68,17 +69,25 @@ enum TorrentImport {
                 continue
             }
             do throws(HostError) {
-                let _: CreatedTask = try await session.call(
-                    HostMethod.daemonTaskCreate,
-                    params: TorrentFile.createParams(data: data, saveDir: dir, queueId: queueId, startPaused: startPaused)
-                )
-                outcome.created += 1
+                let confirmed = try await createOnce { () async throws(HostError) in
+                    let _: CreatedTask = try await session.call(
+                        HostMethod.daemonTaskCreate,
+                        params: TorrentFile.createParams(data: data, saveDir: dir, queueId: queueId, startPaused: startPaused)
+                    )
+                }
+                if confirmed {
+                    outcome.created += 1
+                } else {
+                    unconfirmed = true
+                }
             } catch {
                 reject(&outcome, name, L("torrentImportFailed", ["name": name, "error": ErrorText.describe(error)]), tone: .error, toasts: toasts)
             }
         }
 
-        if outcome.created > 0 {
+        if unconfirmed {
+            warnUnconfirmed(toasts)
+        } else if outcome.created > 0 {
             FluxHaptic.success.play()
             let text = outcome.created == 1 ? L("torrentFileSelected") : L("torrentFileCount", ["count": outcome.created])
             toasts.show(text: text, tone: .success, systemImage: "document.badge.plus")
@@ -86,6 +95,22 @@ enum TorrentImport {
             FluxHaptic.error.play()
         }
         return outcome
+    }
+
+    /// A lost reply is not a rejection. Never repeat this non-idempotent create.
+    static func createOnce(_ create: () async throws(HostError) -> Void) async throws(HostError) -> Bool {
+        do {
+            try await create()
+            return true
+        } catch {
+            guard error.reason == "rpcReplyLost" else { throw error }
+            return false
+        }
+    }
+
+    static func warnUnconfirmed(_ toasts: ToastCenter) {
+        FluxHaptic.warning.play()
+        toasts.show(text: L("torrentImportUnconfirmed"), tone: .warning)
     }
 
     /// 「文件」App「用 FluxDown 打开」的单个 `.torrent`：默认目录与默认队列（空串由主机取默认）立即提交。

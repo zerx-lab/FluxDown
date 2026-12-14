@@ -1,6 +1,9 @@
 //! 本机服务 JSON-RPC 方法名与能力标识。
 
 pub const SYSTEM_HELLO: &str = "system.hello";
+/// Negotiated desktop UIs can acknowledge completed bootstrap with `{ "uiReady": true }`;
+/// the reply includes `taskWindowIds` and, for typed starts/resumes, `taskWindowLaunches`.
+/// See [`CAPABILITY_CLIENT_UI_READY`].
 pub const SYSTEM_PING: &str = "system.ping";
 pub const SYSTEM_SNAPSHOT: &str = "system.snapshot";
 /// 分页拉取 `system.snapshot` / 重载事件宣告「待载入」的任务表与队列位置表
@@ -29,6 +32,8 @@ pub const DAEMON_TASK_CREATE: &str = "daemon.task.create";
 pub const DAEMON_TASK_PREFLIGHT_CREATE: &str = "daemon.task.preflightCreate";
 /// Replay a failed HTML response as a new task (`{taskId}` → `CreatedTask`).
 pub const DAEMON_TASK_SAVE_HTML: &str = "daemon.task.saveHtml";
+/// Create an interactive BT task from a completed `.torrent` task (`{taskId}` → `{taskId}`).
+pub const DAEMON_TASK_CREATE_FROM_TORRENT: &str = "daemon.task.createFromTorrent";
 /// 浏览器代管下载（POST / `blob:` / `data:`）生命周期：建任务 / 镜像进度 / 落盘归档 / 中断失败。
 pub const DAEMON_TASK_BROWSER_START: &str = "daemon.task.browserStart";
 pub const DAEMON_TASK_BROWSER_PROGRESS: &str = "daemon.task.browserProgress";
@@ -588,6 +593,8 @@ pub const CAPABILITY_DAEMON_COMPONENTS: &str = "daemon.components";
 pub const CAPABILITY_DAEMON_WEBHOOKS: &str = "daemon.webhooks";
 pub const CAPABILITY_DAEMON_SELECTIONS: &str = "daemon.selections";
 pub const CAPABILITY_DAEMON_FILES: &str = "daemon.files";
+/// The host exposes `daemon.task.createFromTorrent`, directly or through the agent gateway.
+pub const CAPABILITY_DAEMON_CREATE_FROM_TORRENT: &str = "daemon.createFromTorrent";
 pub const CAPABILITY_AGENT_GATEWAY: &str = "agent.gateway";
 pub const CAPABILITY_AGENT_AUTH: &str = "agent.auth";
 pub const CAPABILITY_AGENT_SYNC: &str = "agent.sync";
@@ -613,6 +620,9 @@ pub const CAPABILITY_AGENT_COPY_TASK_FILES: &str = "agent.copyTaskFiles";
 /// 宿主支持 FluxCloud 离线下载（`agent.offline.*`）；旧宿主没有，客户端据此隐藏入口。
 pub const CAPABILITY_AGENT_OFFLINE: &str = "agent.offline";
 pub const CAPABILITY_CLIENT_SELECTIONS: &str = "client.selections";
+/// Desktop acknowledges completed bootstrap paging with [`SYSTEM_PING`].
+/// The gateway echoes this capability only when it negotiated the acknowledgement.
+pub const CAPABILITY_CLIENT_UI_READY: &str = "client.uiReady";
 /// Client understands the notice-only event for a batch with one confirmed creation.
 pub const CAPABILITY_CLIENT_CAPTURE_BATCH_NOTICES: &str = "client.captureBatchNotices";
 
@@ -628,6 +638,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_TASK_ACTIVITY,
     DAEMON_TASK_SPEED_HISTORY,
     DAEMON_TASK_CREATE,
+    DAEMON_TASK_CREATE_FROM_TORRENT,
     DAEMON_TASK_PREFLIGHT_CREATE,
     DAEMON_TASK_CREATE_MANY,
     DAEMON_TASK_SAVE_HTML,
@@ -986,6 +997,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_TASK_CLEAR_FILE,
     DAEMON_TASK_RESTART_FILE,
     DAEMON_TASK_EDIT,
+    DAEMON_TASK_CREATE_FROM_TORRENT,
     DAEMON_TASK_PREFLIGHT_CREATE,
     DAEMON_EGRESS_PLAN,
     DAEMON_NET_INTERFACES,
@@ -1025,6 +1037,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_DAEMON_WEBHOOKS,
     CAPABILITY_DAEMON_SELECTIONS,
     CAPABILITY_DAEMON_FILES,
+    CAPABILITY_DAEMON_CREATE_FROM_TORRENT,
 ];
 
 /// 规范 `AGENT_CAPABILITIES`。
@@ -1050,6 +1063,7 @@ pub const AGENT_CAPABILITIES: &[&str] = &[
 /// 规范CLIENT_CAPABILITIES。
 pub const CLIENT_CAPABILITIES: &[&str] = &[
     CAPABILITY_CLIENT_SELECTIONS,
+    CAPABILITY_CLIENT_UI_READY,
     CAPABILITY_CLIENT_CAPTURE_BATCH_NOTICES,
 ];
 

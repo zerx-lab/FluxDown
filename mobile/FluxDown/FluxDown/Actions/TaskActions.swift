@@ -3,6 +3,16 @@ import FluxUI
 import SwiftUI
 import UIKit
 
+#if FULL_FLAVOR
+extension HostState {
+    func canCreateFromTorrent(_ task: DownloadTask) -> Bool {
+        has(HostCapability.daemonCreateFromTorrent) &&
+            config["bt_enabled"] != "false" &&
+            task.canCreateFromTorrent
+    }
+}
+#endif
+
 nonisolated extension DownloadTask {
     /// 浏览器专用链接和 torrent 文件哨兵不可重放；store 构建也不重新下载 P2P。
     var canRedownload: Bool {
@@ -164,6 +174,25 @@ final class TaskActions {
             }
         }
     }
+
+    #if FULL_FLAVOR
+    func canCreateFromTorrent(_ task: DownloadTask) -> Bool {
+        store.state.canCreateFromTorrent(task)
+    }
+
+    func createFromTorrent(_ task: DownloadTask) {
+        guard canCreateFromTorrent(task) else { return }
+        run { [toasts] session throws(HostError) in
+            let confirmed = try await TorrentImport.createOnce { () async throws(HostError) in
+                let _: CreatedTask = try await session.call(
+                    HostMethod.daemonTaskCreateFromTorrent,
+                    params: TaskIdParams(taskId: task.taskId)
+                )
+            }
+            if !confirmed { TorrentImport.warnUnconfirmed(toasts) }
+        }
+    }
+    #endif
 
     func confirmRedownload(_ task: DownloadTask) {
         guard guardWritable() else { return }

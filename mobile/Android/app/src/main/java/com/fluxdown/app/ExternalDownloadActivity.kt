@@ -107,21 +107,30 @@ internal suspend fun <S : Any> awaitExternalSnapshot(
     origin: S?,
     selectedOrigin: StateFlow<S?>,
     states: StateFlow<HostState>,
+    afterSnapshot: Long? = null,
+    timeoutMs: Long? = EXTERNAL_SNAPSHOT_TIMEOUT_MS,
     matchesHost: (S) -> Boolean = { true },
-): ExternalSnapshot<S> = withTimeoutOrNull(EXTERNAL_SNAPSHOT_TIMEOUT_MS) {
-    val requested = origin ?: selectedOrigin.filterNotNull().first()
-    if (!matchesHost(requested)) return@withTimeoutOrNull ExternalSnapshot.HostChanged
-    while (selectedOrigin.value === requested) {
-        val latest = states.value
-        if (!latest.isReadOnly || latest.connection is Connection.Failed) {
-            return@withTimeoutOrNull ExternalSnapshot.Available(requested, latest)
+): ExternalSnapshot<S> {
+    fun HostState.resolvesWait(): Boolean =
+        connection is Connection.Failed || (!isReadOnly && snapshotGeneration != afterSnapshot)
+
+    suspend fun awaitSnapshot(): ExternalSnapshot<S> {
+        val requested = origin ?: selectedOrigin.filterNotNull().first()
+        if (!matchesHost(requested)) return ExternalSnapshot.HostChanged
+        while (selectedOrigin.value === requested) {
+            // Re-read after resuming: a writable emission can already be stale when the waiter runs.
+            val latest = states.value
+            if (latest.resolvesWait()) return ExternalSnapshot.Available(requested, latest)
+            combine(selectedOrigin, states) { selected, state ->
+                selected !== requested || state.resolvesWait()
+            }.first { it }
         }
-        combine(selectedOrigin, states) { selected, state ->
-            selected !== requested || !state.isReadOnly || state.connection is Connection.Failed
-        }.first { it }
+        return ExternalSnapshot.HostChanged
     }
-    ExternalSnapshot.HostChanged
-} ?: ExternalSnapshot.TimedOut
+
+    return if (timeoutMs == null) awaitSnapshot()
+    else withTimeoutOrNull(timeoutMs) { awaitSnapshot() } ?: ExternalSnapshot.TimedOut
+}
 
 /** Sheet 退场动画（`FluxMotion.snap` 弹簧）走完再结束任务，避免弹窗被直接截断。 */
 private const val SHEET_EXIT_MS = 250L
@@ -423,8 +432,14 @@ class ExternalDownloadActivity : ComponentActivity() {
 }
 
 private class ExternalSource(val host: HostRef, private val origin: SheetRoute.DownloadOrigin?) {
-    suspend fun awaitSnapshot(container: AppContainer): ExternalSnapshot<SheetRoute.DownloadOrigin> =
-        awaitExternalSnapshot(origin, container.downloadOrigin, container.store.state) { it.host == host }
+    suspend fun awaitSnapshot(
+        container: AppContainer,
+        boundOrigin: SheetRoute.DownloadOrigin? = origin,
+        afterSnapshot: Long? = null,
+        timeoutMs: Long? = EXTERNAL_SNAPSHOT_TIMEOUT_MS,
+    ): ExternalSnapshot<SheetRoute.DownloadOrigin> = awaitExternalSnapshot(
+        boundOrigin, container.downloadOrigin, container.store.state, afterSnapshot, timeoutMs,
+    ) { it.host == host }
 }
 
 /** 待导入的种子；按引用区分（同一 URI 连续唤起两次也各处理一次）。 */
@@ -560,8 +575,8 @@ internal class ExternalTorrentQueue<T : Any>(
         return true
     }
 
-    fun cancelWaiting(head: T, state: HostState) {
-        if (!state.isReadOnly || state.connection is Connection.Failed) return
+    fun cancelWaiting(head: T, state: HostState, waitingForReconnect: Boolean = false) {
+        if (state.connection is Connection.Failed || (!waitingForReconnect && !state.isReadOnly)) return
         if (!removeHead(head)) return
         cancelClose()
         closeIfIdle()
@@ -652,19 +667,21 @@ private fun ExternalTorrentGuideSheet(
     guide: ExternalTorrentGuide?,
     state: HostState,
     host: HostRef,
+    waitingForReconnect: Boolean,
     onSkip: () -> Unit,
     onCancel: () -> Unit,
 ) {
     val resolved = guide?.resolved != false
+    val waitingForHost = waitingForReconnect || state.isReadOnly
     FluxSheet(
-        visible = !resolved || state.isReadOnly,
+        visible = !resolved || waitingForHost,
         onDismissRequest = if (resolved) onCancel else onSkip,
         dismissible = guide?.saving != true,
         title = str(if (resolved) R.string.mobileTorrentImportPending else R.string.defaultSaveDir),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (resolved) {
-                if (state.isReadOnly) {
+                if (waitingForHost) {
                     FluxBanner(str(R.string.mobileTorrentImportWaitingForHost), kind = FluxBannerKind.Warn)
                     FluxButton(str(R.string.cancel), onClick = onCancel, enabled = guide?.saving != true)
                 }
@@ -718,6 +735,7 @@ private fun ExternalDownloadStage(
     val appDir = remember(context) { defaultLocalSaveDir(context).path }
     var guide by remember(head) { mutableStateOf<ExternalTorrentGuide?>(null) }
     var creating by remember(head) { mutableStateOf(false) }
+    var waitingForReconnect by remember(head) { mutableStateOf(false) }
     CompositionLocalProvider(
         LocalFluxOverlays provides overlays,
         LocalTaskActions provides actions,
@@ -740,6 +758,7 @@ private fun ExternalDownloadStage(
                     guide = activeGuide,
                     state = state.value,
                     host = head.source.host,
+                    waitingForReconnect = waitingForReconnect,
                     onSkip = {
                         if (activeGuide != null && guide === activeGuide && activeGuide.isCurrent()) {
                             activeGuide.dismiss(container.store.state.value, head.source.host)
@@ -747,7 +766,7 @@ private fun ExternalDownloadStage(
                     },
                     onCancel = {
                         if (!creating && guide === activeGuide && activeGuide?.saving != true) {
-                            torrents.cancelWaiting(head, container.store.state.value)
+                            torrents.cancelWaiting(head, container.store.state.value, waitingForReconnect)
                         }
                     },
                 )
@@ -780,10 +799,14 @@ private fun ExternalDownloadStage(
                 overlays.toast(message, FluxToastKind.Error)
             }
         }
-        suspend fun awaitWritable(origin: SheetRoute.DownloadOrigin? = null): ExternalSnapshot.Available<SheetRoute.DownloadOrigin>? {
+        suspend fun awaitWritable(
+            origin: SheetRoute.DownloadOrigin? = null,
+            afterSnapshot: Long? = null,
+        ): ExternalSnapshot.Available<SheetRoute.DownloadOrigin>? {
             if (torrents.pending.firstOrNull() !== head) return null
-            val latest = if (origin == null) head.source.awaitSnapshot(container)
-                else awaitExternalSnapshot(origin, container.downloadOrigin, container.store.state)
+            // The torrent waiting sheet stays cancellable during a reconnect.
+            val latest = if (origin == null) head.source.awaitSnapshot(container, timeoutMs = null)
+                else head.source.awaitSnapshot(container, origin, afterSnapshot, timeoutMs = null)
             if (torrents.pending.firstOrNull() !== head) return null
             when (latest) {
                 is ExternalSnapshot.Available -> {
@@ -809,12 +832,15 @@ private fun ExternalDownloadStage(
                 queueId = "",
                 startPaused = false,
                 session = origin.session,
-                beforeCreate = {
-                    if (awaitWritable(origin) == null) false
-                    else {
-                        creating = true
-                        true
+                beforeCreate = { afterSnapshot ->
+                    if (afterSnapshot != null) {
+                        creating = false
+                        waitingForReconnect = true
                     }
+                    awaitWritable(origin, afterSnapshot)?.state?.also {
+                        waitingForReconnect = false
+                        creating = true
+                    }?.snapshotGeneration
                 },
             ).let { if (it > 0) onSubmitted(origin.host) }
             torrents.complete(head)

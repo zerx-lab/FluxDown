@@ -121,6 +121,9 @@ impl FileHashOutcome {
             () = token.cancelled() => return Err(FileHashError::Cancelled),
             guard = db.lock_reuse_publication() => guard,
         };
+        if db.is_bt_move_path(&path).await {
+            return Err(FileHashError::Stale);
+        }
         // Keep the original file handle alive through the conditional update.
         let _verified = tokio::task::spawn_blocking(move || {
             verified.recheck(&path)?;
@@ -198,6 +201,11 @@ pub(crate) fn hash_verified_file(
 }
 
 impl VerifiedFile {
+    #[cfg(feature = "bt")]
+    pub(crate) fn handle(&self) -> &std::fs::File {
+        &self.file
+    }
+
     pub(crate) fn len(&self) -> u64 {
         self.version.len()
     }
@@ -453,7 +461,7 @@ impl PersistentFileVersion {
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
         };
-        let identity = handle_file_identity(file)?;
+        let identity = windows_file_info(file)?;
         let mut info = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
         // SAFETY: the file handle is live and the buffer is sized for FileBasicInfo.
         if unsafe {
@@ -470,7 +478,11 @@ impl PersistentFileVersion {
         // SAFETY: the successful query initialized the complete buffer.
         let info = unsafe { info.assume_init() };
         Ok(Self::Windows {
-            identity,
+            identity: (
+                identity.dwVolumeSerialNumber,
+                identity.nFileIndexHigh,
+                identity.nFileIndexLow,
+            ),
             len,
             modified: info.LastWriteTime,
             changed: info.ChangeTime,
@@ -508,12 +520,10 @@ pub(crate) fn file_identity(
         use std::os::windows::fs::OpenOptionsExt as _;
         let file = std::fs::OpenOptions::new().access_mode(0).open(path)?;
         let info = windows_file_info(&file)?;
-        Ok((!require_hardlinks || info.nNumberOfLinks > 1).then(|| {
-            (
-                u64::from(info.dwVolumeSerialNumber),
-                u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
-            )
-        }))
+        Ok(
+            (!require_hardlinks || info.nNumberOfLinks > 1)
+                .then(|| windows_storage_identity(&info)),
+        )
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -523,13 +533,13 @@ pub(crate) fn file_identity(
 }
 
 #[cfg(windows)]
-fn handle_file_identity(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
-    let info = windows_file_info(file)?;
-    Ok((
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    ))
+fn windows_storage_identity(
+    info: &windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+) -> (u64, u64) {
+    (
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    )
 }
 
 #[cfg(windows)]
@@ -550,13 +560,7 @@ fn windows_file_info(
 }
 
 pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result<bool> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let (a, b) = (a.metadata()?, b.metadata()?);
-        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
-    }
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     {
         Ok(handle_file_identity(a)? == handle_file_identity(b)?)
     }
@@ -564,6 +568,25 @@ pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result
     {
         let _ = (a, b);
         Ok(false)
+    }
+}
+
+#[cfg(any(unix, windows, feature = "bt"))]
+pub(crate) fn handle_file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        Ok(windows_storage_identity(&windows_file_info(file)?))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 

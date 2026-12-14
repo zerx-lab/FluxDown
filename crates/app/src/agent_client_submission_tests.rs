@@ -231,7 +231,7 @@ fn rpc_import_pause_failure_disconnect_and_resume_preserve_unsent_order() {
     });
 }
 
-fn test_client(
+pub(super) fn test_client(
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> (Arc<AgentClient>, mpsc::Receiver<ClientCommand>) {
     let (commands, receiver) = mpsc::channel(64);
@@ -579,7 +579,10 @@ fn cancel_dismisses_only_captures_that_have_not_crossed_the_send_boundary() {
 }
 
 #[test]
-fn routed_capture_receipt_loss_is_reconciled_without_pausing_local_creates() {
+fn reconnect_reoffers_pending_captures_after_routed_reply_loss_and_local_refresh_rejection() {
+    use fluxdown_protocol::{CLOSE_REASON_CAPABILITIES_CHANGED, ErrorReason};
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -634,8 +637,35 @@ fn routed_capture_receipt_loss_is_reconciled_without_pausing_local_creates() {
                 ["local"]
             );
 
-            // Lose both receipts without assuming whether either capture committed.
-            drop(peer);
+            let rejected = tokio::spawn(port.execute(confirm_capture("refresh", None)));
+            let sent = request(&mut peer, method::AGENT_CAPTURE_RESOLVE).await;
+            assert_eq!(sent["params"]["transactionId"], "refresh");
+            let refresh = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(ErrorReason::RpcCapabilitiesRefreshing)
+                .confirm_dispatch_rejection();
+            peer.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0", "id": sent["id"],
+                    "error": {"code": -32000, "message": "refresh", "data": refresh},
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("refresh rejection");
+            let Err(error) = rejected.await.expect("confirmation response") else {
+                panic!("refresh rejected the local confirmation");
+            };
+            assert_eq!(error, refresh);
+            assert!(!client.submissions.subscribe().borrow().suspended());
+
+            // Lose both routed receipts without assuming whether either capture committed.
+            peer.close(Some(CloseFrame {
+                code: CloseCode::Away,
+                reason: CLOSE_REASON_CAPABILITIES_CHANGED.into(),
+            }))
+            .await
+            .expect("close for refresh");
             for confirmation in lost {
                 let Err(error) = confirmation.await else {
                     panic!("a lost receipt cannot acknowledge delivery");
@@ -657,6 +687,11 @@ fn routed_capture_receipt_loss_is_reconciled_without_pausing_local_creates() {
                         "createdAtUnixMs": 0,
                     },
                     {
+                        "transactionId": "refresh",
+                        "url": "https://example.test/refresh",
+                        "createdAtUnixMs": 0,
+                    },
+                    {
                         "transactionId": "other",
                         "url": "https://example.test/other",
                         "createdAtUnixMs": 0,
@@ -665,10 +700,9 @@ fn routed_capture_receipt_loss_is_reconciled_without_pausing_local_creates() {
                 .expect("reconnect snapshot captures"),
                 ..Default::default()
             };
-            assert_eq!(
-                transport.reconcile_capture_receipts(&snapshot),
-                ["retained"]
-            );
+            let mut reoffers = transport.reconcile_capture_receipts(&snapshot);
+            reoffers.sort_unstable();
+            assert_eq!(reoffers, ["refresh", "retained"]);
 
             let (socket, mut peer) = connected_pair().await;
             let reconnect = tokio::spawn(async move {
@@ -682,7 +716,7 @@ fn routed_capture_receipt_loss_is_reconciled_without_pausing_local_creates() {
                 )
                 .await
             });
-            // Neither routed RPC is replayed. No additional resume is needed for local work.
+            // No confirmation is replayed, and local work needs no additional resume.
             let next = tokio::spawn(port.execute(create_command("local-after-reconnect")));
             let sent = request(&mut peer, method::DAEMON_TASK_CREATE).await;
             assert_eq!(
@@ -716,6 +750,394 @@ async fn reject(peer: &mut Peer, request: &Value) {
     ))
     .await
     .expect("failure reply");
+}
+
+#[test]
+fn definite_non_dispatch_does_not_suspend_downloads_after_reconnect() {
+    use fluxdown_protocol::{
+        ApplicationErrorCode, ErrorReason, RpcErrorData, RpcErrorObject, RpcResponse,
+    };
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (client, mut commands) = test_client(&runtime);
+            let port = AgentDownloadsPort::new(client.clone());
+            let (events, _event_rx) = mpsc::channel(8);
+            let mut transport = SubmissionTransport::new(client.submissions.clone());
+            client.submissions.set_ready(true);
+
+            let (socket, mut peer) = connected_pair().await;
+            let first = tokio::spawn(port.execute(create_command("not-submitted")));
+            let rejection = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(ErrorReason::RpcCapabilitiesRefreshing);
+            let (_, session) = tokio::join!(
+                async {
+                    let first = request(&mut peer, method::DAEMON_TASK_CREATE).await;
+                    let response = RpcResponse::failure(
+                        serde_json::from_value(first["id"].clone()).expect("request ID"),
+                        RpcErrorObject::application("not dispatched", rejection.clone()),
+                    );
+                    peer.send(Message::Text(
+                        serde_json::to_string(&response)
+                            .expect("rejection JSON")
+                            .into(),
+                    ))
+                    .await
+                    .expect("rejection reply");
+                    peer.close(None).await.expect("refresh close");
+                },
+                run_connected(
+                    socket,
+                    &mut commands,
+                    &events,
+                    Bootstrap::at("old", 0),
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                ),
+            );
+            assert!(session.is_err(), "peer closed for refresh");
+            assert!(matches!(first.await.expect("first create"), Err(error) if error == rejection));
+            assert!(client.submissions.interruption.borrow().is_none());
+
+            let (socket, mut peer) = connected_pair().await;
+            let next = tokio::spawn(port.execute(create_command("next")));
+            let (_, _) = tokio::join!(
+                async {
+                    let sent = request(&mut peer, method::DAEMON_TASK_CREATE).await;
+                    assert_eq!(
+                        sent["params"]["request"]["url"],
+                        "https://example.test/next"
+                    );
+                    reply(&mut peer, &sent, json!({"taskId": "next"})).await;
+                    let result = next.await.expect("next create").expect("create succeeded");
+                    assert_eq!(result.created_task_ids(), ["next"]);
+                    peer.close(None).await.expect("close reconnected socket");
+                },
+                run_connected(
+                    socket,
+                    &mut commands,
+                    &events,
+                    Bootstrap::at("new", 0),
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                ),
+            );
+        })
+        .await
+        .expect("a fresh create should run without ResumeAll");
+    });
+}
+
+#[test]
+fn dispatch_distinguishes_refresh_rejection_from_uncorrelated_receipt() {
+    use fluxdown_protocol::{
+        ApplicationErrorCode, ErrorReason, RpcErrorData, RpcErrorObject, RpcResponse,
+    };
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for confirmed in [true, false] {
+                let (client, mut commands) = test_client(&runtime);
+                let (events, _event_rx) = mpsc::channel(8);
+                let mut transport = SubmissionTransport::new(client.submissions.clone());
+                let (socket, mut peer) = connected_pair().await;
+                let dispatch =
+                    tokio::spawn(client.call::<Value, Value>(method::AGENT_LINK_DISPATCH, None));
+                let rejection = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                    .with_reason(ErrorReason::RpcCapabilitiesRefreshing)
+                    .confirm_dispatch_rejection();
+                let (_, session) = tokio::join!(
+                    async {
+                        let sent = request(&mut peer, method::AGENT_LINK_DISPATCH).await;
+                        let text = if confirmed {
+                            let response = RpcResponse::failure(
+                                serde_json::from_value(sent["id"].clone()).expect("request ID"),
+                                RpcErrorObject::application("not submitted", rejection.clone()),
+                            );
+                            serde_json::to_string(&response).expect("refresh rejection JSON")
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0", "id": null,
+                                "error": {"code": -32602, "message": "invalid params"},
+                            })
+                            .to_string()
+                        };
+                        peer.send(Message::Text(text.into())).await.expect("reply");
+                        if confirmed {
+                            peer.close(None).await.expect("refresh close");
+                        }
+                    },
+                    run_connected(
+                        socket,
+                        &mut commands,
+                        &events,
+                        Bootstrap::at("test", 0),
+                        PreferenceWrites::new(0),
+                        &mut transport,
+                    ),
+                );
+                assert!(session.is_err(), "connection refreshes");
+                let error = dispatch
+                    .await
+                    .expect("dispatch response")
+                    .expect_err("dispatch should fail");
+                if confirmed {
+                    assert_eq!(error, rejection);
+                } else {
+                    assert_eq!(error, RpcErrorData::dispatch_delivery_uncertain());
+                }
+            }
+        })
+        .await
+        .expect("the connection must settle both dispatches");
+    });
+}
+
+#[test]
+fn torrent_import_resync_reports_lost_reply_for_event_gaps_and_bad_responses() {
+    use fluxdown_protocol::{AgentEvent, ErrorReason, EventFrame, ServiceEvent};
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let gap = EventFrame {
+                epoch: "test".to_owned(),
+                sequence: 3,
+                previous: None,
+                event: ServiceEvent::Agent(AgentEvent::DaemonConnectionChanged(true)),
+            };
+            let gap = json!({
+                "jsonrpc": "2.0", "method": method::SERVICE_EVENT, "params": gap,
+            })
+            .to_string();
+            for invalid in [gap, r#"{"jsonrpc":"2.0","id":10}"#.to_owned()] {
+                let (client, mut commands) = test_client(&runtime);
+                let port = AgentDownloadsPort::new(client.clone());
+                let (events, _event_rx) = mpsc::channel(8);
+                let mut transport = SubmissionTransport::new(client.submissions.clone());
+                client.submissions.set_ready(true);
+                let (socket, mut peer) = connected_pair().await;
+                let import = tokio::spawn(port.execute(DownloadsCommand::CreateFromTorrent {
+                    task_id: "completed-torrent".to_owned(),
+                }));
+                let (_, session) = tokio::join!(
+                    async {
+                        let sent =
+                            request(&mut peer, method::DAEMON_TASK_CREATE_FROM_TORRENT).await;
+                        assert_eq!(sent["params"]["taskId"], "completed-torrent");
+                        peer.send(Message::Text(invalid.into()))
+                            .await
+                            .expect("resync frame");
+                    },
+                    run_connected(
+                        socket,
+                        &mut commands,
+                        &events,
+                        Bootstrap {
+                            create_from_torrent: true,
+                            ..Bootstrap::at("test", 0)
+                        },
+                        PreferenceWrites::new(0),
+                        &mut transport,
+                    ),
+                );
+                assert!(session.is_err(), "bad frame must resync");
+                let Err(error) = import.await.expect("import response") else {
+                    panic!("torrent import did not receive a success reply");
+                };
+                assert_eq!(error.reason, Some(ErrorReason::RpcReplyLost));
+                assert!(!error.retryable);
+            }
+        })
+        .await
+        .expect("both resyncs settle pending requests");
+    });
+}
+
+#[tokio::test]
+async fn torrent_import_admitted_before_page_refresh_receives_its_reply() {
+    use fluxdown_protocol::{
+        AgentEvent, ApplicationErrorCode, CLOSE_REASON_CAPABILITIES_CHANGED, DaemonEvent,
+        ErrorReason, EventFrame, RequestId, RpcErrorData, RpcErrorObject, RpcResponse,
+        ServiceEvent,
+    };
+    use tokio::sync::oneshot;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (socket, mut peer) = connected_pair().await;
+        let (commands, mut command_rx) = mpsc::channel(8);
+        let (events, mut event_rx) = mpsc::channel(8);
+        let gate = Arc::new(crate::downloads_port::SubmissionGate::default());
+        gate.set_ready(true);
+        let mut transport = SubmissionTransport::new(gate);
+        let (unsent_ack, mut unsent_response) = oneshot::channel();
+        let (next_import_ack, mut next_import_response) = oneshot::channel();
+        let (session, ()) =
+            tokio::join!(
+                run_connected(
+                    socket,
+                    &mut command_rx,
+                    &events,
+                    Bootstrap {
+                        create_from_torrent: true,
+                        acknowledge_ui_ready: true,
+                        ..Bootstrap::at("test", 0)
+                    },
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                ),
+                async {
+                    let ready = request(&mut peer, method::SYSTEM_PING).await;
+                    assert_eq!(ready["params"], json!({"uiReady": true}));
+                    reply(&mut peer, &ready, json!({"ok": true, "taskWindowIds": []})).await;
+
+                    let (ack, response) = oneshot::channel();
+                    commands
+                        .send(ClientCommand::new(
+                            method::DAEMON_TASK_CREATE_FROM_TORRENT.to_owned(),
+                            Some(json!({"taskId": "completed-torrent"})),
+                            ack,
+                        ))
+                        .await
+                        .expect("submit torrent import");
+                    let import = request(&mut peer, method::DAEMON_TASK_CREATE_FROM_TORRENT).await;
+
+                    let notification =
+                        |sequence, event| {
+                            let frame = EventFrame {
+                                epoch: "test".to_owned(),
+                                sequence,
+                                previous: None,
+                                event: ServiceEvent::Agent(event),
+                            };
+                            Message::Text(json!({
+                        "jsonrpc": "2.0", "method": method::SERVICE_EVENT, "params": frame,
+                    }).to_string().into())
+                        };
+                    peer.send(notification(
+                        1,
+                        AgentEvent::Daemon(DaemonEvent::TablesReloading {
+                            tasks: Some(1),
+                            queue: None,
+                        }),
+                    ))
+                    .await
+                    .expect("start paging during the admitted import");
+                    let page = request(&mut peer, method::SYSTEM_TASK_PAGE).await;
+                    let rejection = RpcResponse::failure(
+                        RequestId::Integer(page["id"].as_i64().expect("page request id")),
+                        RpcErrorObject::application(
+                            "refresh",
+                            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                                .with_reason(ErrorReason::RpcCapabilitiesRefreshing),
+                        ),
+                    );
+                    peer.send(Message::Text(
+                        serde_json::to_string(&rejection)
+                            .expect("page rejection")
+                            .into(),
+                    ))
+                    .await
+                    .expect("reject paging while import is still admitted");
+                    peer.send(notification(
+                        2,
+                        AgentEvent::CaptureTasksStarted(vec!["launch".to_owned()]),
+                    ))
+                    .await
+                    .expect("establish that the client has read past the rejection");
+                    assert!(matches!(
+                        event_rx.recv().await,
+                        Some(super::AgentClientEvent::UiReady(launches)) if launches.is_empty()
+                    ));
+                    assert!(matches!(
+                        event_rx.recv().await,
+                        Some(super::AgentClientEvent::Event(_))
+                    ));
+                    assert!(matches!(event_rx.recv().await,
+                        Some(super::AgentClientEvent::CaptureLaunches(launches))
+                            if matches!(launches.as_slice(), [fluxdown_protocol::TaskWindowLaunch::Started(id)] if id == "launch")
+                    ));
+
+                    commands
+                        .send(ClientCommand::new(
+                            method::DAEMON_TASK_CREATE_FROM_TORRENT.to_owned(),
+                            Some(json!({"taskId": "another-completed-torrent"})),
+                            next_import_ack,
+                        ))
+                        .await
+                        .expect("queue another torrent import during refresh");
+                    commands
+                        .send(ClientCommand::new(
+                            method::SYSTEM_PING.to_owned(),
+                            None,
+                            unsent_ack,
+                        ))
+                        .await
+                        .expect("queue work during refresh");
+                    reply(&mut peer, &import, json!({"taskId": "imported"})).await;
+                    assert_eq!(
+                        response
+                            .await
+                            .expect("response channel")
+                            .into_rpc_result()
+                            .expect("admitted import succeeded"),
+                        json!({"taskId": "imported"}),
+                    );
+                    peer.close(Some(CloseFrame {
+                        code: CloseCode::Away,
+                        reason: CLOSE_REASON_CAPABILITIES_CHANGED.into(),
+                    }))
+                    .await
+                    .expect("finish capability drain");
+                },
+            );
+        assert!(session.is_err(), "the close still requires a reconnect");
+        assert!(matches!(
+            unsent_response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            next_import_response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        let (socket, mut peer) = connected_pair().await;
+        let (session, ()) = tokio::join!(
+            run_connected(
+                socket,
+                &mut command_rx,
+                &events,
+                Bootstrap::at("without-torrent-import", 0),
+                PreferenceWrites::new(0),
+                &mut transport,
+            ),
+            async {
+                let ping = request(&mut peer, method::SYSTEM_PING).await;
+                reply(&mut peer, &ping, json!({"ok": true})).await;
+                let error = next_import_response
+                    .await
+                    .expect("queued import response")
+                    .into_rpc_result()
+                    .expect_err("new connection does not support artifact import");
+                assert_eq!(error.code, ApplicationErrorCode::Unsupported);
+                assert_eq!(
+                    unsent_response
+                        .await
+                        .expect("queued ping response")
+                        .into_rpc_result()
+                        .expect("ping succeeded after reconnect"),
+                    json!({"ok": true}),
+                );
+                peer.close(None).await.expect("close second connection");
+            },
+        );
+        assert!(session.is_err());
+    })
+    .await
+    .expect("drain delivered the admitted import reply");
 }
 
 #[test]
@@ -1310,6 +1732,104 @@ fn legacy_system_open_sends_single_items_and_never_replays_an_unknown_torrent() 
         })
         .await
         .expect("legacy system-open test deadline");
+    });
+}
+
+#[test]
+fn legacy_wrapper_refresh_rejection_keeps_unsent_torrent_open_runnable() {
+    use crate::app::{CaptureSubmissionFailure, capture_calls, submit_captures_detached};
+    use fluxdown_protocol::{CLOSE_REASON_CAPABILITIES_CHANGED, ErrorReason};
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (client, mut commands) = test_client(&runtime);
+            let (events, _event_rx) = mpsc::channel(8);
+            let mut transport = SubmissionTransport::new(client.submissions.clone());
+            client.submissions.set_ready(true);
+            let finished = submit_captures_detached(
+                &client,
+                capture_calls(
+                    [
+                        SystemOpenTarget::Link(
+                            "fluxdown://download?url=https://example.test/one%0Ahttps://example.test/two"
+                                .into(),
+                        ),
+                        SystemOpenTarget::Torrent("/tmp/remaining.torrent".into()),
+                    ],
+                    true,
+                )
+                .expect("mixed capture"),
+            );
+            let (socket, mut peer) = connected_pair().await;
+            let (session, ()) = tokio::join!(
+                run_connected(
+                    socket,
+                    &mut commands,
+                    &events,
+                    Bootstrap::at("legacy", 0),
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                ),
+                async {
+                    let wrapper = request(&mut peer, method::AGENT_CAPTURE_SUBMIT).await;
+                    assert_eq!(
+                        wrapper["params"]["request"]["url"],
+                        "https://example.test/one\nhttps://example.test/two",
+                    );
+                    let error = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                        .with_reason(ErrorReason::RpcCapabilitiesRefreshing);
+                    peer.send(Message::Text(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": wrapper["id"],
+                            "error": {"code": -32000, "message": "refresh", "data": error},
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .expect("confirmed rejection");
+                    peer.close(Some(CloseFrame {
+                        code: CloseCode::Away,
+                        reason: CLOSE_REASON_CAPABILITIES_CHANGED.into(),
+                    }))
+                    .await
+                    .expect("close after rejecting the wrapper");
+                },
+            );
+            assert!(session.is_err());
+            assert!(client.submissions.interruption.borrow().is_none());
+
+            let (socket, mut peer) = connected_pair().await;
+            let (session, ()) = tokio::join!(
+                run_connected(
+                    socket,
+                    &mut commands,
+                    &events,
+                    Bootstrap {
+                        capture_batch: true,
+                        ..Bootstrap::at("modern", 0)
+                    },
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                ),
+                async {
+                    let torrent = request(&mut peer, method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE).await;
+                    assert_eq!(torrent["params"]["path"], "/tmp/remaining.torrent");
+                    reply(&mut peer, &torrent, json!({"taskId": "created"})).await;
+                    assert_eq!(
+                        finished.await.expect("mixed capture receipt"),
+                        Some(CaptureSubmissionFailure::BatchNotAdded(2))
+                    );
+                    peer.close(None).await.expect("close second connection");
+                },
+            );
+            assert!(session.is_err());
+        })
+        .await
+        .expect("an unsent torrent open does not require ResumeAll after a confirmed rejection");
     });
 }
 

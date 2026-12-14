@@ -612,6 +612,7 @@ async fn an_interrupted_move_is_finished_on_the_next_start() {
         to: to.to_string_lossy().into_owned(),
         names: vec![stage_name.clone()],
         reseed: false,
+        track_flat: None,
     };
     leech
         .engine

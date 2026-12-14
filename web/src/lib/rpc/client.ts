@@ -574,6 +574,7 @@ class RpcConnection {
     this.buffered = []
     this.discardPending()
     this.rejectRequestsOnClose()
+    this.clearHello()
     if (!this.wanted) return
 
     if (event.reason === CLOSE_REASON_SERVICE_RESTART) {
@@ -647,6 +648,11 @@ class RpcConnection {
     this.buffered = []
     this.discardPending()
     this.rejectRequestsOnClose()
+    this.clearHello()
+  }
+
+  private clearHello(): void {
+    rpcStore.update((state) => state.hello === null ? state : { ...state, hello: null }, true)
   }
 
   // ---- keepalive ---------------------------------------------------------

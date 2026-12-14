@@ -133,6 +133,7 @@ export type ErrorReason =
   | 'syncFeatureMissing'
   | 'rpcReplyLost'
   | 'rpcRequestNotSubmitted'
+  | 'rpcCapabilitiesRefreshing'
   | 'storageUnavailable'
   | 'rpcReplyLost'
   | 'unknown';

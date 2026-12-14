@@ -184,6 +184,7 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::OfflineTargetChanged
         | ErrorReason::RpcReplyLost
         | ErrorReason::RpcRequestNotSubmitted
+        | ErrorReason::RpcCapabilitiesRefreshing
         | ErrorReason::Unknown => return None,
     })
 }
