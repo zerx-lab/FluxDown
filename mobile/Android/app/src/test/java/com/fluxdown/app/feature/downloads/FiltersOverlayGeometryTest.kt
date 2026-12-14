@@ -2,155 +2,65 @@ package com.fluxdown.app.feature.downloads
 
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import com.fluxdown.fluxui.chrome.FluxTopStripHeight
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FiltersOverlayGeometryTest {
     @Test
-    fun pinnedAndCollapsedCoversFromTopOfScreenAcrossStatusBarHeightsAndDensities() {
-        val statusBarsDp = listOf(0, 24, 36, 48, 49, 54, 60)
-        val densities = listOf(1.25f, 2.625f, 3.0f, 3.5f)
-
-        for (density in densities) {
-            with(Density(density)) {
-                val insetPx = 54.dp.toPx()
-                val fadePx = 8.dp.toPx()
-                val contentHeight = 96.dp.toPx()
-                for (statusBarDp in statusBarsDp) {
-                    val topPx = statusBarDp.dp.toPx()
-                    val expectedPin = topPx + insetPx
-                    val geometry = filtersOverlayGeometry(
-                        topPx = topPx,
-                        insetPx = insetPx,
-                        collapse = 1f,
-                        slotY = expectedPin - fadePx - 40f,
-                        fadePx = fadePx,
-                        contentHeight = contentHeight,
-                    )
-                    assertEquals(expectedPin, geometry.pin, 1e-4f)
-                    assertEquals(expectedPin, geometry.translationY, 1e-4f)
-                    assertEquals(1f, geometry.stuckAlpha, 1e-6f)
-
-                    val screenBackdropTop = geometry.translationY + geometry.backdropTop
-                    val screenBackdropBottom = screenBackdropTop + geometry.backdropHeight
-                    assertEquals(0f, screenBackdropTop, 1e-4f)
-                    assertTrue(
-                        "statusBarDp=$statusBarDp density=$density backdropTop=$screenBackdropTop topPx=$topPx",
-                        screenBackdropTop <= topPx,
-                    )
-                    assertEquals(geometry.translationY + contentHeight, screenBackdropBottom, 1e-3f)
-                }
-            }
-        }
+    fun fullyCollapsedFiltersPinFiveDpBelowTheToolbarAt49DpStatusInset() {
+        assertCollapsedBounds(density = 1f, inset = 49, toolbarTop = 45, filterTop = 98)
+        assertCollapsedBounds(density = 1.25f, inset = 61, toolbarTop = 56, filterTop = 122)
+        assertCollapsedBounds(density = 2.625f, inset = 129, toolbarTop = 119, filterTop = 258)
+        assertCollapsedBounds(density = 3.5f, inset = 172, toolbarTop = 158, filterTop = 344)
     }
 
     @Test
-    fun fadeInTransitionAndPartialCollapseKeepBackdropAnchoredAtTopOfScreen() {
-        with(Density(3.0f)) {
-            val topPx = 48.dp.toPx()
-            val insetPx = 54.dp.toPx()
-            val fadePx = 8.dp.toPx()
-            val contentHeight = 84.dp.toPx()
-            val collapse = 0.5f
-            val expectedPin = topPx + insetPx * collapse
-            val slotY = expectedPin - fadePx * 0.4f
-
-            val geometry = filtersOverlayGeometry(
-                topPx = topPx,
-                insetPx = insetPx,
-                collapse = collapse,
-                slotY = slotY,
-                fadePx = fadePx,
-                contentHeight = contentHeight,
-            )
-
-            assertEquals(expectedPin, geometry.pin, 1e-4f)
-            assertEquals(expectedPin, geometry.translationY, 1e-4f)
-            assertTrue(geometry.stuckAlpha > 0f && geometry.stuckAlpha < 1f)
-            assertEquals(0.4f, geometry.stuckAlpha, 1e-4f)
-            assertEquals(0f, geometry.translationY + geometry.backdropTop, 1e-4f)
-            assertEquals(
-                geometry.translationY + contentHeight,
-                geometry.translationY + geometry.backdropTop + geometry.backdropHeight,
-                1e-3f,
-            )
-        }
+    fun statusInsetShorterThanToolbarOverlapClampsToolbarToViewportTop() {
+        assertCollapsedBounds(density = 3.5f, inset = 0, toolbarTop = 0, filterTop = 186)
+        assertCollapsedBounds(density = 3.5f, inset = 7, toolbarTop = 0, filterTop = 186)
     }
 
     @Test
-    fun atRestAndUnpinnedFollowsSlotWithZeroAlpha() {
-        with(Density(2.625f)) {
-            val topPx = 49.dp.toPx()
-            val insetPx = 54.dp.toPx()
-            val fadePx = 8.dp.toPx()
-            val contentHeight = 96.dp.toPx()
-            val slotY = topPx + insetPx + 180.dp.toPx()
+    fun partialCollapseKeepsSlotUntilItCrossesTheInterpolatedPin() {
+        val geometry = CompactHeaderGeometry(Density(2.625f), statusBarPx = 129)
+        val collapse = 0.5f
+        val abovePin = 188.25f
+        val pin = 193.5f
+        val belowPin = 198.75f
 
-            val geometry = filtersOverlayGeometry(
-                topPx = topPx,
-                insetPx = insetPx,
-                collapse = 0f,
-                slotY = slotY,
-                fadePx = fadePx,
-                contentHeight = contentHeight,
-            )
-
-            assertEquals(topPx, geometry.pin, 1e-4f)
-            assertEquals(slotY, geometry.translationY, 1e-4f)
-            assertEquals(0f, geometry.stuckAlpha, 1e-6f)
-        }
+        assertEquals(129f, geometry.pinY(0f), 0f)
+        assertEquals(pin, geometry.pinY(collapse), 0f)
+        assertEquals(belowPin, geometry.filtersTopY(collapse, belowPin), 0f)
+        assertEquals(pin, geometry.filtersTopY(collapse, pin), 0f)
+        assertEquals(pin, geometry.filtersTopY(collapse, abovePin), 0f)
+        assertEquals(0f, geometry.backdropAlpha(pin, belowPin), 0f)
+        assertEquals(0f, geometry.backdropAlpha(pin, pin), 0f)
+        assertEquals(0.25f, geometry.backdropAlpha(pin, abovePin), 0f)
     }
 
     @Test
-    fun emptyFilterBlockStillSpansTopOfScreenToPinLineWhenPinned() {
-        with(Density(3.5f)) {
-            val topPx = 48.dp.toPx()
-            val insetPx = 54.dp.toPx()
-            val fadePx = 8.dp.toPx()
-            val expectedPin = topPx + insetPx
+    fun unpinnedFiltersFollowSlotEvenAfterToolbarFullyAppears() {
+        val geometry = CompactHeaderGeometry(Density(2.625f), statusBarPx = 129)
+        val slotY = 427f
 
-            val geometry = filtersOverlayGeometry(
-                topPx = topPx,
-                insetPx = insetPx,
-                collapse = 1f,
-                slotY = -1e6f,
-                fadePx = fadePx,
-                contentHeight = 0f,
-            )
-
-            assertEquals(expectedPin, geometry.translationY, 1e-4f)
-            assertEquals(1f, geometry.stuckAlpha, 1e-6f)
-            assertEquals(-expectedPin, geometry.backdropTop, 1e-4f)
-            assertEquals(expectedPin, geometry.backdropHeight, 1e-4f)
-            val screenBackdropTop = geometry.translationY + geometry.backdropTop
-            val screenBackdropBottom = screenBackdropTop + geometry.backdropHeight
-            assertEquals(0f, screenBackdropTop, 1e-4f)
-            assertEquals(expectedPin, screenBackdropBottom, 1e-4f)
-        }
+        assertEquals(slotY, geometry.filtersTopY(0f, slotY), 0f)
+        assertEquals(slotY, geometry.filtersTopY(1f, slotY), 0f)
+        assertEquals(0f, geometry.backdropAlpha(geometry.pinY(1f), slotY), 0f)
     }
 
-    @Test
-    fun zeroFadeThresholdSwitchesImmediatelyAtPinLine() {
-        val pinned = filtersOverlayGeometry(
-            topPx = 100f,
-            insetPx = 150f,
-            collapse = 1f,
-            slotY = 249f,
-            fadePx = 0f,
-            contentHeight = 200f,
-        )
-        assertEquals(1f, pinned.stuckAlpha, 1e-6f)
-        assertEquals(0f, pinned.translationY + pinned.backdropTop, 1e-4f)
+    private fun assertCollapsedBounds(density: Float, inset: Int, toolbarTop: Int, filterTop: Int) {
+        with(Density(density)) {
+            val geometry = CompactHeaderGeometry(this, inset)
+            val actualToolbarTop = geometry.toolbarTopPadding.roundToPx()
+            val toolbarBottom = actualToolbarTop + FluxTopStripHeight.roundToPx()
+            val slotY = (toolbarBottom - 40.dp.roundToPx()).toFloat()
+            val actualFilterTop = geometry.filtersTopY(1f, slotY)
 
-        val unpinned = filtersOverlayGeometry(
-            topPx = 100f,
-            insetPx = 150f,
-            collapse = 1f,
-            slotY = 250f,
-            fadePx = 0f,
-            contentHeight = 200f,
-        )
-        assertEquals(0f, unpinned.stuckAlpha, 1e-6f)
+            assertEquals(toolbarTop, actualToolbarTop)
+            assertEquals(filterTop.toFloat(), actualFilterTop, 0f)
+            assertEquals(5.dp.roundToPx().toFloat(), actualFilterTop - toolbarBottom, 0f)
+            assertEquals(1f, geometry.backdropAlpha(geometry.pinY(1f), slotY), 0f)
+        }
     }
 }
