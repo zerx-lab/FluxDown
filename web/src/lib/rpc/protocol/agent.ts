@@ -699,6 +699,8 @@ export interface PendingCaptureDto {
   url: string;
   fileName: string;
   nameHints?: CaptureNameHints | null;
+  /** 缺省时无法断定原请求等同于普通 GET。 */
+  plainGet?: boolean;
   createdAtUnixMs: number;
   /** 捕获方声明的文件大小（字节，0 = 未知）。 */
   fileSize: number;

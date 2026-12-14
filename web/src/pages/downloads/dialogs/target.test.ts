@@ -249,6 +249,21 @@ describe('下发参数', () => {
     }
   })
 
+  test('cloud and paired dispatch treat aria2c -o as explicit even when it matches a replaced prefill', () => {
+    const url = 'https://example.test/file'
+    const fileName = 'browser.zip'
+    const empty = { text: '', literalUrls: new Set<string>() }
+    const generated = appendLiteralEntries(empty, [captureEntry(url, fileName, 'original')])
+    const command = `aria2c -o ${fileName} ${url}`
+    const edited = editUrlDraft(generated, command, command.length, command)
+    const replacement = { transactionId: 'replacement', url, fileName: 'new.pdf' }
+    const draft = appendLiteralEntries(edited, [captureEntry(url, replacement.fileName, replacement.transactionId)])
+    const [entry] = parseUrlDraft(draft, [replacement]).entries
+    const input = dispatchInput(entry, '')
+    expect(remoteDispatchParams('device', input, '')).toEqual({ toDevice: 'device', url, fileName })
+    expect(linkDispatchParams('fp', input, '')).toEqual({ fingerprint: 'fp', url, fileName })
+  })
+
   for (const fileName of ['', 'report.zip']) test(`same-URL replacement dispatches its hint for an untouched URL with initial name "${fileName}"`, () => {
     const url = 'https://example.test/report.zip'
     const original = captureEntry(url, fileName, 'original')

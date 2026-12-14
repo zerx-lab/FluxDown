@@ -3,8 +3,10 @@
 
 import { emptyHints, joinContinuations, parseCommand, rustTrim, startsWithLink } from './aria2c'
 import type { ParsedInput, RequestHints } from './aria2c'
-import type { CaptureResolveParams, CreateTaskItem, CreateTaskRequest, PendingCaptureDto } from '../../../lib/rpc'
+import type { CaptureResolveParams, CategoryRouteDto, CreateTaskItem, CreateTaskRequest, DaemonPreflightCreateParams, DaemonPreflightCreateResult, PendingCaptureDto } from '../../../lib/rpc'
 import { MAX_TASK_SEGMENTS } from '../../../lib/threadsRisk'
+import { routeBaseDir } from '../../../lib/categoryRoute'
+import { LOCAL_TARGET } from './target'
 
 /** 一条解析出的下载条目（aria2 风格：URL + 可选 `out=` / `checksum=` 选项行）。 */
 export interface UrlEntry {
@@ -97,6 +99,100 @@ export function downloadFileName(
   const entry = entries[0]
   const suggestion = entry.fileName || captureName || (probe?.url === entry.url ? probe.fileName : '') || linkEntryName(entry.url)
   return { value: suggestion, override: '' }
+}
+
+/** A browser suggestion belongs to one transaction, unlike a manually entered rename. */
+export type RenameDraft = string | { transactionId: string; fileName: string } | null
+
+export function activeRename(draft: RenameDraft, capture?: Pick<PendingCaptureDto, 'transactionId'>): string | null {
+  if (draft === null || typeof draft === 'string') return draft
+  return draft.transactionId === capture?.transactionId ? draft.fileName : null
+}
+
+// Script endpoints and numeric version fragments are not evidence of the downloaded type.
+function referenceExtension(name: string): string {
+  const base = rustTrim(name).split(/[/\\]/).pop() ?? ''
+  const suffix = /\.[a-zA-Z0-9]{1,10}$/.exec(base)
+  if (!suffix || !suffix.index || !/[a-zA-Z]/.test(suffix[0])) return ''
+  if (/^\.(?:php|asp|aspx|jsp|jspx|cgi|pl|do|action|html|htm|shtml)$/i.test(suffix[0])) return ''
+  const start = suffix.index
+  return start > 4 && asciiLower(base.slice(start - 4, start)) === '.tar' ? base.slice(start - 4) : suffix[0]
+}
+
+type NameSuggestion = { label: 'downloadNameFromLinkText' | 'downloadNameFromPageTitle'; fileName: string; extension: string }
+
+export function captureNameSuggestions(
+  capture: Pick<PendingCaptureDto, 'fileName' | 'url' | 'nameHints' | 'plainGet'> | undefined,
+  anonymousProbe?: string,
+): NameSuggestion[] {
+  if (!capture?.nameHints) return []
+  let extension = referenceExtension(capture.fileName)
+  // Without positive evidence of equivalent requests, an anonymous URL can refer to a different file.
+  if (!extension && capture.plainGet && anonymousProbe !== undefined) {
+    extension = referenceExtension(anonymousProbe) || referenceExtension(safeDecode(urlFileSegment(capture.url) ?? '') ?? '')
+  }
+  const suggestions: NameSuggestion[] = []
+  const candidates = [
+    ['downloadNameFromLinkText', capture.nameHints.linkText],
+    ['downloadNameFromPageTitle', capture.nameHints.pageTitle],
+  ] as const
+  for (const [label, candidate] of candidates) {
+    if (!candidate) continue
+    const stem = rustTrim(candidate.replace(/[\p{Cc}\p{Bidi_Control}]/gu, '')).replace(/[/\\:*?"<>|]/g, '_')
+    if (/^[.\p{White_Space}]*$/u.test(stem)) continue
+    const fileName = extension && asciiLower(stem.slice(-extension.length)) !== asciiLower(extension) ? stem + extension : stem
+    if (suggestions.some((item) => item.fileName === fileName)) continue
+    suggestions.push({ label, fileName, extension: extension ? fileName.slice(-extension.length) : referenceExtension(fileName) })
+  }
+  return suggestions
+}
+
+/** Match capture.resolve name precedence. An anonymous probe does not identify a captured response. */
+export function preflightFileName(
+  entry: UrlEntry | undefined, rename: string, capturedName: string | undefined, probeName: string,
+): Pick<DaemonPreflightCreateParams, 'fileName' | 'nameHint'> {
+  if (!entry) return { fileName: '' }
+  const fileName = rename || entry.fileName
+  if (capturedName === undefined) return { fileName: fileName || probeName }
+  return explicitCaptureName(entry, fileName, rename)
+    ? { fileName, nameHint: capturedName }
+    : { fileName: capturedName }
+}
+
+/** Advisory lookups are only available on the server the web UI controls. */
+export function draftPreflight({
+  visible, target, url, fileName, saveDir, offeredDir, route, nameHint, captured = false,
+}: {
+  visible: boolean
+  target: string
+  url: string
+  fileName: string
+  saveDir: string
+  offeredDir: string
+  route: CategoryRouteDto | null
+  nameHint?: string
+  captured?: boolean
+}): DaemonPreflightCreateParams | null {
+  if (!visible || target !== LOCAL_TARGET || !(isHttpUrl(url) || asciiLower(url.slice(0, 6)) === 'ftp://')) return null
+  // The agent owns the route snapshot for each capture. Auto can change its destination.
+  if (captured && route) return { url, fileName: '', saveDir: '' }
+  const base = route ? routeBaseDir(route, saveDir, offeredDir) : saveDir.trim()
+  return {
+    url, fileName: base ? fileName : '', saveDir: base,
+    ...(base && fileName && nameHint && { nameHint }),
+    ...(route && { categoryRoute: route }),
+  }
+}
+
+export async function checkDraftPreflight(
+  params: DaemonPreflightCreateParams,
+  check: (params: DaemonPreflightCreateParams) => Promise<DaemonPreflightCreateResult>,
+  signal: AbortSignal,
+  publish: (result: DaemonPreflightCreateResult) => void,
+): Promise<void> {
+  // An older host may not implement the advisory RPC.
+  const result = await check(params).catch(() => null)
+  if (result && !signal.aborted) publish(result)
 }
 
 const LEADING_URL = /^(?:https?|ftp):\/\/\S+/i
@@ -570,10 +666,14 @@ export function dispatchInput(entry: UrlEntry, rename: string) {
     : { url: entry.url, fileName, nameIsHint: true }
 }
 
+function explicitCaptureName(entry: UrlEntry, fileName: string, rename: string): boolean {
+  return !!rustTrim(fileName) && (!!rename || !entry.hintTransactionId)
+}
+
 export function captureResolveParams(
   transactionId: string, entry: UrlEntry, request: CreateTaskRequest, rename: string, disableCategoryRoute: boolean,
 ): CaptureResolveParams {
-  const fileNameExplicit = !!request.fileName && (!!rename || !entry.hintTransactionId)
+  const fileNameExplicit = explicitCaptureName(entry, request.fileName ?? '', rename)
   return {
     transactionId, accepted: true, disableCategoryRoute, fileNameExplicit,
     // The agent supplies the original name for this transaction, never a stale prefill.
