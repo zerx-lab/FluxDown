@@ -3185,6 +3185,8 @@ fn rejected_request(request: RpcRequest) -> RpcResponse {
     let mut data = RpcErrorData::new(ApplicationErrorCode::Unavailable, true);
     if method::dispatch_task_id_pointer(&request.method).is_some() {
         data = data.confirm_dispatch_rejection();
+    } else {
+        data = RpcErrorData::not_dispatched();
     }
     RpcResponse::failure(
         request.id,

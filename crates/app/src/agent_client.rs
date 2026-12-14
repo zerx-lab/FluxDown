@@ -248,6 +248,8 @@ impl AgentClient {
             let not_sent = |error: RpcErrorData| {
                 if receipt.is_some() {
                     error.confirm_dispatch_rejection()
+                } else if error.code == ApplicationErrorCode::Unavailable {
+                    RpcErrorData::not_dispatched()
                 } else {
                     error
                 }

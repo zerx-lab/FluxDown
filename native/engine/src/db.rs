@@ -3284,6 +3284,19 @@ impl Db {
         Ok(())
     }
 
+    pub(crate) async fn quarantine_failed_rename(&self, id: &str) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE tasks SET file_missing = CASE WHEN status = 3 THEN 2 ELSE 4 END,
+            exists_decision = '', http_partial_name = '', audio_partial_name = '', audio_output_name = ''
+            WHERE id = $1").bind(id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM task_artifacts WHERE task_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub(crate) async fn rename_task_outputs(
         &self,
         task: &str,

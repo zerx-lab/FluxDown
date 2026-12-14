@@ -295,7 +295,18 @@ impl DownloadManager {
         let new_dir = PathBuf::from(&new.save_dir);
         let old_path = old_dir.join(&old.file_name);
         let new_path = new_dir.join(&new.file_name);
-        let require_primary = old.status == 3;
+        // A registered audio track starts after the primary video was published.
+        // Its segment progress never establishes ownership of a video partial.
+        let require_primary = old.status == 3
+            || (!super::is_bt_url(&old.url)
+                && self
+                    .db
+                    .load_cleanup_task(&old.task_id)
+                    .await
+                    .map_err(|e| format!("db: {e:#}"))?
+                    .is_some_and(|task| {
+                        !task.audio_partial_name.is_empty() || !task.audio_output_name.is_empty()
+                    }));
         if require_primary && old.file_name.is_empty() {
             return Err("missing-source-file".into());
         }

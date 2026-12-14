@@ -18806,10 +18806,13 @@ impl DownloadManager {
     async fn rename_task_files(&self, t: &TaskInfo, new_name: &str) -> Result<(), String> {
         let task_id = &t.task_id;
         async fn rollback_rename(
+            db: &Db,
+            task_id: &str,
             paths: &[Option<(&Path, &Path)>; 4],
             moved: &[Option<rename::Source>; 4],
             mut primary: String,
         ) -> String {
+            let mut incomplete = false;
             for (index, pair) in paths.iter().enumerate().rev() {
                 if let Some(source) = &moved[index]
                     && let Some((old, new)) = pair
@@ -18820,12 +18823,16 @@ impl DownloadManager {
                         "roll back task rename",
                         &error,
                     );
+                    incomplete = true;
                     primary.push_str(&format!(
                         "; rollback {} -> {}: {error}",
                         new.display(),
                         old.display()
                     ));
                 }
+            }
+            if incomplete && let Err(error) = db.quarantine_failed_rename(task_id).await {
+                primary.push_str(&format!("; quarantine: {error:#}"));
             }
             primary
         }
@@ -18903,7 +18910,7 @@ impl DownloadManager {
                     } else {
                         format!("rename: {error}")
                     };
-                    return Err(rollback_rename(&paths, &moved, message).await);
+                    return Err(rollback_rename(&self.db, task_id, &paths, &moved, message).await);
                 }
                 moved[index] = Some(source);
             }
@@ -18914,7 +18921,9 @@ impl DownloadManager {
             .rename_task_outputs(task_id, new_name, &renamed)
             .await
         {
-            return Err(rollback_rename(&paths, &moved, format!("db: {error}")).await);
+            return Err(
+                rollback_rename(&self.db, task_id, &paths, &moved, format!("db: {error}")).await,
+            );
         }
         Ok(())
     }
@@ -29879,6 +29888,58 @@ mod tests {
         assert_eq!(task.save_dir, save_dir);
         assert_eq!(std::fs::read(&unrelated).unwrap(), b"unrelated");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_rename_quarantine_survives_restart_and_delete() {
+        let dir = FiletrackTestDir::new("failed_rollback");
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        insert_task_at_status(&db, "done", dir.0.to_str().unwrap(), "old.bin", 3).await;
+        let old = dir.0.join("old.bin");
+        let new = dir.0.join("new.bin");
+        std::fs::write(&old, b"original").unwrap();
+        let source = rename::Source::open(&old, false).await.unwrap();
+        source.publish(&old, &new).await.unwrap();
+        std::fs::write(&old, b"foreign").unwrap();
+        assert!(source.publish(&new, &old).await.is_err());
+        db.quarantine_failed_rename("done").await.unwrap();
+        recover_pending_file_clears(&db).await.unwrap();
+        sched_manager(&db, 1)
+            .delete_task("done", true)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(old).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(new).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn moving_paused_dash_audio_preserves_final_video_and_checkpoint() {
+        let dir = FiletrackTestDir::new("paused_dash_move");
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let mut manager = sched_manager(&db, 1);
+        insert_task_at_status(&db, "pair", dir.0.to_str().unwrap(), "movie.mp4", 2).await;
+        let audio = "movie.audio.m4a.fdownloading";
+        db.record_audio_partial("pair", audio).await.unwrap();
+        db.update_task_progress("pair", 7).await.unwrap();
+        db.insert_segments("pair", &[(0, 0, 9)]).await.unwrap();
+        db.update_segment_progress("pair", 0, 2).await.unwrap();
+        std::fs::write(dir.0.join("movie.mp4"), b"video").unwrap();
+        std::fs::write(dir.0.join(audio), b"au").unwrap();
+        let to = dir.0.join("moved");
+        let patch = crate::task_edit::storage_move(&db, "pair", to.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let TaskEditStep::Started(job) = manager.begin_task_edit(patch).await.unwrap() else {
+            panic!("paused track pair must relocate");
+        };
+        manager.finish_task_edit(job.await).await.unwrap();
+        assert_eq!(std::fs::read(to.join("movie.mp4")).unwrap(), b"video");
+        assert_eq!(std::fs::read(to.join(audio)).unwrap(), b"au");
+        assert_eq!(
+            db.load_segments("pair").await.unwrap()[0].downloaded_bytes,
+            2
+        );
     }
 
     #[tokio::test]
