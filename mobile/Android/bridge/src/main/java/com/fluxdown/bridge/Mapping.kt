@@ -186,6 +186,7 @@ internal fun TaskDto.toCore() = Task(
     seedUploadLimitBps = seedUploadLimitBps,
     btSuperSeeding = btSuperSeeding,
     duplicateDownload = duplicateDownload,
+    requestMethod = requestMethod,
 )
 
 internal fun SegmentDto.toCore() = Segment(

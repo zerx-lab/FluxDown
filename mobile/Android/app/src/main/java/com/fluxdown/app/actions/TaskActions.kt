@@ -28,7 +28,6 @@ import com.fluxdown.core.host.CreateTaskRequest
 import com.fluxdown.core.host.HostErrorCode
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.host.HostSession
-import com.fluxdown.core.host.redownloadTask
 import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskProtocol
 import com.fluxdown.core.model.TaskStatus
@@ -61,7 +60,7 @@ import java.io.File
 /** Re-download uses the connected host. Browser-only and torrent-file URLs cannot be replayed. */
 internal val Task.canRedownload: Boolean
     get() = (status == TaskStatus.Completed || status == TaskStatus.Failed) &&
-        !isBrowserOnlyUrl && !url.startsWith("torrent-file://")
+        requestMethod.isEmpty() && !hasBrowserOnlySource && !url.startsWith("torrent-file://")
 
 /** Recreate from the current source, not the original link retained for sharing. */
 internal fun Task.redownloadRequest(): CreateTaskRequest = CreateTaskRequest(
@@ -285,11 +284,7 @@ class TaskActions(
         onDone()
     }) { if (ids.size == 1) delete(ids[0], withFiles) else deleteMany(ids, withFiles) }
 
-    /** 可重新下载：本地任务且 url 不是 `torrent-file://` 哨兵（与 GPUI `redownload_commands` 同规则）。 */
-    fun canRedownload(task: Task): Boolean =
-        (task.status == TaskStatus.Completed || task.status == TaskStatus.Failed) && !task.url.startsWith("torrent-file://")
-
-    /** 重新下载需确认；由主机判断是原地重启还是重建。 */
+    /** 重新下载需确认；由任务所在主机判断是原地重启还是重建。 */
     fun confirmRedownload(task: Task) {
         if (!guard()) return
         if (!task.canRedownload) {
@@ -311,10 +306,13 @@ class TaskActions(
         )
     }
 
-    private fun redownload(task: Task) = run({
-        overlays.toast(s(R.string.mobileDownloadStarted), FluxToastKind.Accent, FluxIcons.RotateCw)
-    }) {
-        redownloadTask(task)
+    private fun redownload(task: Task, owner: HostSession) {
+        if (session() !== owner) return
+        run({
+            overlays.toast(s(R.string.mobileDownloadStarted), FluxToastKind.Accent, FluxIcons.RotateCw)
+        }) {
+            owner.redownloadTask(task.taskId, task.redownloadRequest())
+        }
     }
 
     fun rename(task: Task) {

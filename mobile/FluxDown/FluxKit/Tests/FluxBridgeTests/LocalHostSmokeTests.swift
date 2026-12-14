@@ -66,9 +66,9 @@ struct LocalHostSmokeTests {
         #expect(await awaitCompletion(duplicate))
         #expect(!FileManager.default.fileExists(atPath: file.deletingLastPathComponent().appendingPathComponent("duplicate.bin").path))
         // The snapshot can predate the duplicate flag. Only the daemon can authorize recreation.
-        let restarted = try await host.redownloadTask(DownloadTask(
-            taskId: duplicate, url: url, fileName: file.lastPathComponent, saveDir: saveDir, status: .completed
-        ))
+        let restarted = try await host.redownloadTask(
+            duplicate, request: CreateTaskRequest(url: url, fileName: file.lastPathComponent, saveDir: saveDir)
+        )
         #expect(restarted == duplicate)
         #expect(await awaitCompletion(restarted))
         #expect(try Data(contentsOf: file) == Self.payload)

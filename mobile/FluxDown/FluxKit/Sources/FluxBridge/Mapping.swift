@@ -90,7 +90,8 @@ extension TaskDto {
             btDownloadLimitBps: btDownloadLimitBps,
             seedUploadLimitBps: seedUploadLimitBps,
             btSuperSeeding: btSuperSeeding,
-            duplicateDownload: duplicateDownload
+            duplicateDownload: duplicateDownload,
+            requestMethod: requestMethod
         )
     }
 }

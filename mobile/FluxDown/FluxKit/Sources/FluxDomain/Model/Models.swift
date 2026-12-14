@@ -99,6 +99,8 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
     public var btSuperSeeding: Bool
     /// 自动按内容去重复用现有文件；任务仍为已完成。
     public var duplicateDownload: Bool
+    /// 捕获的非 GET 请求方法；空串表示重新下载无需原请求体。
+    public var requestMethod: String
 
     public init(
         taskId: String,
@@ -128,7 +130,8 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
         btDownloadLimitBps: Int64 = 0,
         seedUploadLimitBps: Int64 = 0,
         btSuperSeeding: Bool = false,
-        duplicateDownload: Bool = false
+        duplicateDownload: Bool = false,
+        requestMethod: String = ""
     ) {
         self.taskId = taskId
         self.url = url
@@ -158,6 +161,7 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
         self.seedUploadLimitBps = seedUploadLimitBps
         self.btSuperSeeding = btSuperSeeding
         self.duplicateDownload = duplicateDownload
+        self.requestMethod = requestMethod
     }
 
     public var id: String { taskId }
@@ -200,7 +204,12 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
     }
 
     /// `blob:` / `data:` 链接只存在于发起它的浏览器标签页上下文，引擎无法恢复或重试。
-    public var isBrowserOnlyUrl: Bool {
+    public var isBrowserOnlyUrl: Bool { Self.isBrowserOnly(url) }
+
+    /// 重新下载时主机同时校验当前链接和原始链接。
+    public var hasBrowserOnlySource: Bool { isBrowserOnlyUrl || Self.isBrowserOnly(originUrl) }
+
+    private static func isBrowserOnly(_ url: String) -> Bool {
         let trimmed = url.drop(while: \.isWhitespace)
         let head = trimmed.prefix(5).lowercased()
         return head == "blob:" || head == "data:"

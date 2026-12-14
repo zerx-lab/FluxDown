@@ -83,7 +83,6 @@ struct SnapshotMappingTests {
         let plain = unlimited.domain
         #expect(!plain.isDirectory)
         #expect(plain.btDownloadLimitBps == 0 && plain.seedUploadLimitBps == 0 && !plain.btSuperSeeding)
-        #expect(!plain.isDirectory)
     }
 
     @Test func taskDtoKeepsDuplicateDownloadCompleted() {
@@ -98,8 +97,11 @@ struct SnapshotMappingTests {
         )
         #expect(dto.domain.status == .completed)
         #expect(dto.domain.duplicateDownload)
+        #expect(dto.domain.requestMethod.isEmpty)
         dto.duplicateDownload = false
+        dto.requestMethod = "POST"
         #expect(!dto.domain.duplicateDownload)
+        #expect(dto.domain.requestMethod == "POST")
     }
 
     @MainActor

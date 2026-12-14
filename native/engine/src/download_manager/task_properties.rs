@@ -286,13 +286,24 @@ impl DownloadManager {
         let new_dir = PathBuf::from(&new.save_dir);
         let old_path = old_dir.join(&old.file_name);
         let new_path = new_dir.join(&new.file_name);
-        let require_primary = old.status == 3;
+        // A registered audio track starts after the primary video was published.
+        // Its segment progress never establishes ownership of a video partial.
+        let require_primary = old.status == 3
+            || (!super::is_bt_url(&old.url)
+                && self
+                    .db
+                    .load_cleanup_task(&old.task_id)
+                    .await
+                    .map_err(|e| format!("db: {e:#}"))?
+                    .is_some_and(|task| {
+                        !task.audio_partial_name.is_empty() || !task.audio_output_name.is_empty()
+                    }));
         if require_primary && old.file_name.is_empty() {
             return Err("missing-source-file".into());
         }
         let mut candidates = Vec::new();
         if !old.file_name.is_empty() && (require_primary || !super::is_bt_url(&old.url)) {
-            candidates.push((old_path.clone(), new_path.clone()));
+            candidates.push((old_path, new_path.clone(), require_primary));
         }
         #[cfg(feature = "bt")]
         if super::is_bt_url(&old.url) {
@@ -302,28 +313,16 @@ impl DownloadManager {
                 .map_err(|e| format!("move: {e:#}"))?
             {
                 if !require_primary || name != old.file_name {
-                    candidates.push((old_dir.join(&name), new_dir.join(name)));
+                    candidates.push((old_dir.join(&name), new_dir.join(name), false));
                 }
             }
         }
-        if !super::is_bt_url(&old.url) && require_primary {
-            // On completion, the old video/HTTP checkpoint and basename no
-            // longer claim a partial. Audio companions have explicit paths.
-            let owned = self
-                .db
-                .load_cleanup_task(&old.task_id)
-                .await
-                .map_err(|e| format!("db: {e:#}"))?
-                .ok_or("not-found")?;
-            for name in [owned.audio_output_name, owned.audio_partial_name] {
-                if is_safe_file_name(&name) {
-                    candidates.push((old_dir.join(&name), new_dir.join(name)));
-                }
-            }
-        } else if !super::is_bt_url(&old.url) && !old.file_name.is_empty() {
+        // A completed task no longer owns an inferred video partial.
+        if !super::is_bt_url(&old.url) && !require_primary && !old.file_name.is_empty() {
             candidates.push((
                 super::download_temp_path(&old.save_dir, &old.file_name),
                 super::download_temp_path(&new.save_dir, &new.file_name),
+                false,
             ));
         }
         // Registrations are relative to save_dir. Skipping a missing source would
@@ -417,8 +416,20 @@ impl DownloadManager {
                     pairs.push((source, target));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if require_primary && source == old_path {
+                    if required {
                         return Err("missing-source-file".into());
+                    }
+                    // A paused task can own the video partial even before its first byte.
+                    if !super::is_bt_url(&old.url) && target != new_path {
+                        let owned = self
+                            .db
+                            .load_cleanup_task(&old.task_id)
+                            .await
+                            .map_err(|e| format!("db: {e:#}"))?
+                            .ok_or("not-found")?;
+                        if super::owns_main_partial(&owned, None) {
+                            return Err("missing-source-file".into());
+                        }
                     }
                 }
                 Err(e) => return Err(format!("move: {e}")),

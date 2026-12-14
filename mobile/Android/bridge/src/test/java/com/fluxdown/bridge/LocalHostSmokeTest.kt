@@ -6,8 +6,6 @@ import com.fluxdown.core.host.HostEvent
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.host.HostSession as HostPort
 import com.fluxdown.core.host.HostSignal
-import com.fluxdown.core.host.redownloadTask
-import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskStatus
 import com.fluxdown.core.protocol.AgentPreferences
 import com.fluxdown.core.protocol.HostSection
@@ -148,10 +146,9 @@ class LocalHostSmokeTest {
             // A stale snapshot may not include duplicateDownload. Only the
             // daemon can decide whether it is safe to recreate the task.
             val restarted = host.redownloadTask(
-                Task(
-                    taskId = duplicate, url = url(), originUrl = "", fileName = downloaded.name,
-                    saveDir = downloaded.parentFile!!.absolutePath, status = TaskStatus.Completed,
-                    downloadedBytes = downloaded.length(), totalBytes = downloaded.length(),
+                duplicate,
+                CreateTaskRequest(
+                    url = url(), fileName = downloaded.name, saveDir = downloaded.parentFile!!.absolutePath,
                 ),
             )
             assertEquals(duplicate, restarted)

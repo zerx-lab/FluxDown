@@ -819,12 +819,13 @@ mod tests {
             DAEMON_TASK_CREATE, DAEMON_TASK_EDIT_INFO, DAEMON_TASK_RESTART_FILE,
         };
 
-        for (reply, recreate, explicit) in [
-            (json!({"ok": true}), false, None),
-            (json!(false), false, Some(false)),
-            (json!(true), true, Some(false)),
-            (json!(true), true, Some(true)),
-            (json!(true), true, None),
+        for (reply, expected_id, explicit) in [
+            (json!({"ok": true}), Some("finished"), None),
+            (json!(false), Some("finished"), Some(false)),
+            (json!({"ok": false}), None, Some(false)),
+            (json!(true), Some("replacement"), Some(false)),
+            (json!(true), Some("replacement"), Some(true)),
+            (json!(true), Some("replacement"), None),
         ] {
             let (session, recorder, _link) = ready().await;
             let browser_source = json!({
@@ -843,9 +844,11 @@ mod tests {
             original.save_dir = "/archive".to_owned();
             let actual = session
                 .redownload_task("finished".to_owned(), original)
-                .await
-                .expect("redownload");
-            assert_eq!(actual, if recreate { "replacement" } else { "finished" });
+                .await;
+            match expected_id {
+                Some(id) => assert_eq!(actual.expect("redownload"), id),
+                None => assert!(actual.is_err(), "refused restart reported success"),
+            }
             let calls = recorder.calls();
             assert_eq!(
                 calls[..2],
@@ -860,6 +863,7 @@ mod tests {
                     ),
                 ],
             );
+            let recreate = expected_id == Some("replacement");
             if recreate {
                 let (method, params) = &calls[2];
                 assert_eq!(method, DAEMON_TASK_CREATE);

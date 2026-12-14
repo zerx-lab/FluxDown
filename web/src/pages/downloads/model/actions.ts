@@ -247,14 +247,17 @@ export function canRedownload(view: DownloadTaskView): boolean {
   )
 }
 
-/** 按原参数重建并重新传输，不复用磁盘上的相同内容。 */
+/** Let the host restart in place or authorize recreating the task. */
 export function redownloadViews(views: readonly DownloadTaskView[]): Promise<boolean> {
   return guardedAll(
     views.filter(canRedownload).map((view) => async () => {
       const dto = view.dto
       if (!dto) return
-      const recreate = await rpc.daemon.task.restartFile({ taskId: dto.taskId, recreateIfPresent: true })
-      if (recreate !== true) return
+      // Read the metadata before restartFile can delete the original record.
+      const metadata = await rpc.daemon.task.redownloadInfo({ taskId: dto.taskId })
+      const receipt = await rpc.daemon.task.restartFile({ taskId: dto.taskId, recreateIfPresent: true })
+      if (receipt === false || (typeof receipt === 'object' && receipt?.ok === true)) return
+      if (receipt !== true) throw new Error('Restart was not acknowledged')
       const request: CreateTaskRequest = {
         url: dto.originUrl === '' ? dto.url : dto.originUrl,
         fileName: dto.fileName,
@@ -269,7 +272,12 @@ export function redownloadViews(views: readonly DownloadTaskView[]): Promise<boo
         ignoreTlsErrors: dto.ignoreTlsErrors,
         startPaused: false,
       }
-      await rpc.daemon.task.create({ request, freshDownload: true })
+      await rpc.daemon.task.create({
+        request,
+        freshDownload: true,
+        ...(metadata.nameExplicit === false && { nameIsHint: true }),
+        ...(metadata.browserSource && { browserSource: metadata.browserSource }),
+      })
     }),
   )
 }

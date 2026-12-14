@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from 'bun:test'
-import { canCopyTaskFiles, canOpenTaskFile, canRevealTaskFile, isDownloadable, redownloadViews } from './actions'
+import { canCopyTaskFiles, canOpenTaskFile, canRedownload, canRevealTaskFile, isDownloadable, redownloadViews } from './actions'
 import type { DownloadTaskView } from './task'
 import { CAPABILITY_AGENT_COPY_TASK_FILES, CAPABILITY_AGENT_OPEN_TASK_FILES, rpc, rpcStore } from '../../../lib/rpc'
 import type { ServiceHello } from '../../../lib/rpc'
@@ -125,44 +125,85 @@ describe('Re-download', () => {
     jest.restoreAllMocks()
   })
 
-  test('leaves a shared output alone when the daemon restarted the task or refused the restart', async () => {
-    const calls: unknown[] = []
-    spyOn(rpc.daemon.task, 'delete').mockImplementation(async () => {
-      calls.push('delete')
-      return { ok: true }
-    })
-    spyOn(rpc.daemon.task, 'create').mockImplementation(async () => {
-      calls.push('create')
-      return { taskId: 'new' }
-    })
-    spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async (params) => {
-      calls.push(params)
-      if (calls.length > 1) throw new Error('restart refused')
-      return false
-    })
+  for (const { receipt, success } of [
+    { receipt: false, success: true },
+    { receipt: { ok: true }, success: true },
+    { receipt: { ok: false }, success: false },
+    { receipt: new Error('restart refused'), success: false },
+  ]) {
+    const label = receipt instanceof Error ? receipt.message : JSON.stringify(receipt)
+    test(`does not recreate after ${label}`, async () => {
+      const calls: unknown[] = []
+      spyOn(rpc.daemon.task, 'redownloadInfo').mockImplementation(async (params) => {
+        calls.push(['info', params])
+        return {}
+      })
+      spyOn(rpc.daemon.task, 'delete').mockImplementation(async () => {
+        calls.push('delete')
+        return { ok: true }
+      })
+      spyOn(rpc.daemon.task, 'create').mockImplementation(async () => {
+        calls.push('create')
+        return { taskId: 'new' }
+      })
+      spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async (params) => {
+        calls.push(['restart', params])
+        if (receipt instanceof Error) throw receipt
+        return receipt
+      })
 
-    expect(await redownloadViews([finished])).toBe(true)
-    expect(await redownloadViews([finished])).toBe(false)
-    const restart = { taskId: dto.taskId, recreateIfPresent: true }
-    expect(calls).toEqual([restart, restart])
-  })
-
-  test('requests a fresh transfer only when the daemon authorized recreation', async () => {
-    spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async () => true)
-    const creates: Parameters<typeof rpc.daemon.task.create>[0][] = []
-    spyOn(rpc.daemon.task, 'create').mockImplementation(async (params) => {
-      creates.push(params)
-      return { taskId: 'new' }
+      expect(await redownloadViews([finished])).toBe(success)
+      expect(calls).toEqual([
+        ['info', { taskId: dto.taskId }],
+        ['restart', { taskId: dto.taskId, recreateIfPresent: true }],
+      ])
     })
+  }
 
-    expect(await redownloadViews([finished])).toBe(true)
-    expect(creates).toEqual([{
-      freshDownload: true,
-      request: {
-        url: dto.originUrl, fileName: dto.fileName, saveDir: dto.saveDir, queueId: dto.queueId,
-        checksum: dto.checksum, referrer: dto.referrer, proxyUrl: dto.proxyUrl,
-        ignoreTlsErrors: true, segments: 0, cookies: '', userAgent: '', startPaused: false,
-      },
-    }])
+  for (const nameExplicit of [false, true, undefined]) {
+    test(`requests a fresh transfer with the original metadata (explicit: ${nameExplicit})`, async () => {
+      const calls: unknown[] = []
+      const browserSource = { pageUrl: 'https://example.test/page', firstUrl: 'https://example.test/redirect' }
+      spyOn(rpc.daemon.task, 'redownloadInfo').mockImplementation(async (params) => {
+        calls.push(['info', params])
+        return { browserSource, nameExplicit }
+      })
+      spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async (params) => {
+        calls.push(['restart', params])
+        return true
+      })
+      spyOn(rpc.daemon.task, 'create').mockImplementation(async (params) => {
+        calls.push(['create', params])
+        return { taskId: 'new' }
+      })
+
+      expect(await redownloadViews([finished])).toBe(true)
+      expect(calls).toEqual([
+        ['info', { taskId: dto.taskId }],
+        ['restart', { taskId: dto.taskId, recreateIfPresent: true }],
+        ['create', {
+          freshDownload: true,
+          browserSource,
+          ...(nameExplicit === false && { nameIsHint: true }),
+          request: {
+            url: dto.originUrl, fileName: dto.fileName, saveDir: dto.saveDir, queueId: dto.queueId,
+            checksum: dto.checksum, referrer: dto.referrer, proxyUrl: dto.proxyUrl,
+            ignoreTlsErrors: true, segments: 0, cookies: '', userAgent: '', startPaused: false,
+          },
+        }],
+      ])
+    })
+  }
+
+  test('rejects browser-only URLs and requests that require the captured body', () => {
+    expect(canRedownload(view({ url: 'blob:https://example.test/id' }))).toBe(false)
+    const url = 'https://example.test/report.pdf'
+    expect(canRedownload(view({ url, originUrl: 'data:text/plain,hi' }))).toBe(false)
+    for (const state of ['completed', 'failed'] as const) {
+      for (const fileMissing of [false, true]) {
+        expect(canRedownload(view({ url, state, fileMissing }))).toBe(true)
+        expect(canRedownload(view({ url, state, fileMissing, requestMethod: 'POST' }))).toBe(false)
+      }
+    }
   })
 })

@@ -1042,7 +1042,6 @@ pub struct NewTaskRow<'a> {
     pub bt_sequential: bool,
     pub bt_first_last_pieces_first: bool,
     pub(crate) html_only: bool,
-    pub(crate) fresh_download: bool,
     pub(crate) edit_properties: Option<&'a str>,
     pub(crate) inline_credentials: Option<&'a crate::auth::AuthProfile>,
 }
@@ -2136,16 +2135,21 @@ impl Db {
                 }
             };
             let task_properties;
-            let edit_properties = if let Some(properties) = row.edit_properties {
-                properties
-            } else if row.fresh_download || row.browser_source.is_some() {
-                task_properties = serde_json::to_string(&crate::task_edit::TaskProperties {
-                    fresh_download: row.fresh_download,
-                    name_explicit: row.name_explicit,
-                    browser_source: row.browser_source.cloned(),
-                    ..Default::default()
-                })
-                .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
+            let edit_properties = if row.fresh_download || row.browser_source.is_some() {
+                let mut properties: crate::task_edit::TaskProperties = match row.edit_properties {
+                    Some(value) => serde_json::from_str(value).map_err(|error| {
+                        DbError::InvalidConfig(format!("decode task properties: {error}"))
+                    })?,
+                    None => Default::default(),
+                };
+                properties.name_explicit |= row.name_explicit;
+                properties.fresh_download |= row.fresh_download;
+                if let Some(source) = row.browser_source {
+                    properties.browser_source = Some(source.clone());
+                }
+                task_properties = serde_json::to_string(&properties).map_err(|_| {
+                    DbError::InvalidConfig("task properties encoding failed".into())
+                })?;
                 task_properties.as_str()
             } else if let Some(properties) = row.edit_properties {
                 properties
@@ -3861,6 +3865,21 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.is_some())
+    }
+
+    pub(crate) async fn has_task_artifact(
+        &self,
+        task_id: &str,
+        name: &str,
+    ) -> Result<bool, DbError> {
+        Ok(
+            sqlx::query("SELECT 1 FROM task_artifacts WHERE task_id = $1 AND file_name = $2")
+                .bind(task_id)
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await?
+                .is_some(),
+        )
     }
 
     pub(crate) async fn record_http_partial(&self, task: &str, name: &str) -> Result<(), DbError> {

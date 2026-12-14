@@ -485,6 +485,7 @@ pub(crate) struct TaskMenuFacts {
     pub(crate) url_replaceable: bool,
     /// `url` 是 `blob:` / `data:` 浏览器本地链接（引擎无法恢复或重试）。
     pub(crate) is_browser_only: bool,
+    replayable_request: bool,
     /// 失败态、错误消息带插件重试前缀且非任务组成员（组成员的原始链接是分享页，daemon 拒绝忽略重试）。
     pub(crate) is_plugin_retry_error: bool,
     /// 已完成但产物已不在下载目录（文件跟踪扫描结果）。
@@ -574,6 +575,14 @@ impl TaskMenuFacts {
         self.is_local && self.is_bt && self.state == TaskState::Completed && !self.file_missing
     }
 
+    pub(crate) fn can_redownload(&self) -> bool {
+        self.is_local
+            && matches!(self.state, TaskState::Completed | TaskState::Failed)
+            && !self.is_torrent_sentinel
+            && !self.is_browser_only
+            && self.replayable_request
+    }
+
     /// 「复制磁力链接 / 导出 .torrent」可用：本机 BT 任务（任意状态）。
     pub(crate) fn can_share_torrent(&self) -> bool {
         self.is_local && self.is_bt
@@ -623,6 +632,7 @@ pub(crate) fn task_menu_facts_for(store: &TaskStore, key: &RowKey) -> Option<Tas
         is_bt: is_bt_url(&row.url),
         url_replaceable: is_replaceable_url(&row.url),
         is_browser_only: is_browser_only_url(&row.url),
+        replayable_request: row.request_method.is_empty() && !is_browser_only_url(&row.origin_url),
         is_plugin_retry_error: row.state == TaskState::Failed
             && row.group_id.is_empty()
             && row.error_message.starts_with(PLUGIN_ERROR_PREFIX),
@@ -700,12 +710,7 @@ pub(crate) fn context_menu_items(selection: &[TaskMenuFacts]) -> Vec<MenuEntry> 
     {
         items.push(MenuEntry::EditTask);
     }
-    if selection.iter().all(|task| {
-        task.is_local
-            && matches!(task.state, TaskState::Completed | TaskState::Failed)
-            && !task.is_torrent_sentinel
-            && !task.is_browser_only
-    }) {
+    if selection.iter().all(TaskMenuFacts::can_redownload) {
         items.push(MenuEntry::Redownload);
     }
     if copy_url_visible(selection) {
@@ -8478,6 +8483,7 @@ mod context_menu_tests {
             bt_super_seeding: false,
             url_replaceable: true,
             is_browser_only: false,
+            replayable_request: true,
             is_plugin_retry_error: false,
             file_missing: false,
             is_seeding: false,
@@ -8710,7 +8716,7 @@ mod context_menu_tests {
     }
 
     #[test]
-    fn torrent_sentinel_and_remote_tasks_cannot_redownload() {
+    fn only_local_replayable_tasks_can_redownload() {
         let mut sentinel = task(true, TaskState::Completed);
         sentinel.is_torrent_sentinel = true;
         assert!(!context_menu_items(&[sentinel]).contains(&MenuEntry::Redownload));
@@ -8721,6 +8727,15 @@ mod context_menu_tests {
         let mut browser_only = task(true, TaskState::Completed);
         browser_only.is_browser_only = true;
         assert!(!context_menu_items(&[browser_only]).contains(&MenuEntry::Redownload));
+
+        for state in [TaskState::Completed, TaskState::Failed] {
+            let mut task = task(true, state);
+            assert!(context_menu_items(&[task]).contains(&MenuEntry::Redownload));
+            task.replayable_request = false;
+            assert!(!context_menu_items(&[task]).contains(&MenuEntry::Redownload));
+            task.file_missing = true;
+            assert!(!context_menu_items(&[task]).contains(&MenuEntry::Redownload));
+        }
     }
 
     #[test]

@@ -4158,7 +4158,6 @@ impl PreparedTask {
             torrent_file_bytes: &self.torrent_file_bytes,
             bt_sequential: self.bt_sequential,
             bt_first_last_pieces_first: self.bt_first_last_pieces_first,
-            fresh_download: self.fresh_download,
             ..Default::default()
         }
     }
@@ -12557,7 +12556,6 @@ impl DownloadManager {
             bt_first_last_pieces_first: is_bt && self.bt_config.first_last_pieces_first,
             category_route,
             request_method,
-            fresh_download,
         }))
     }
 
@@ -14868,6 +14866,10 @@ impl DownloadManager {
             && !preserve_shared_file
             && (task.status != 3 || !task.file_missing || is_bt_url(&task.url))
         {
+            // A replacement create cannot replay the captured request body.
+            if !task.request_method.is_empty() {
+                return Err(downloader::DownloadError::BrowserRequestRequired);
+            }
             return Ok(false);
         }
         if pending {
@@ -19802,71 +19804,19 @@ impl DownloadManager {
     }
 
     async fn rename_task_files(&self, t: &TaskInfo, new_name: &str) -> Result<(), String> {
-        let _publication = self.db.try_lock_reuse_publication().ok_or("edit-busy")?;
         let task_id = &t.task_id;
-        async fn rename_entry(old: &Path, new: &Path, same_entry: bool) -> std::io::Result<()> {
-            if same_entry {
-                tokio::fs::rename(old, new).await
-            } else {
-                downloader::claim_rename(old, new).await
-            }
-        }
-
-        async fn same_case_entry(old: &Path, new: &Path) -> std::io::Result<bool> {
-            let (old, new) = (old.to_owned(), new.to_owned());
-            tokio::task::spawn_blocking(move || {
-                use std::fs;
-
-                let source = fs::symlink_metadata(&old)?;
-                if !source.is_file() || !fs::symlink_metadata(&new)?.is_file() {
-                    return Ok(false);
-                }
-                if !crate::file_hash::same_file(&fs::File::open(&old)?, &fs::File::open(&new)?)? {
-                    return Ok(false);
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt as _;
-
-                    if source.nlink() == 1 {
-                        return Ok(true);
-                    }
-                }
-                // A shared inode is not sufficient: two hard links are distinct directory entries.
-                let (Some(parent), Some(old_name), Some(new_name)) =
-                    (old.parent(), old.file_name(), new.file_name())
-                else {
-                    return Ok(false);
-                };
-                let mut seen_old = false;
-                let mut seen_new = false;
-                for entry in fs::read_dir(parent)? {
-                    let name = entry?.file_name();
-                    seen_old |= name == old_name;
-                    seen_new |= name == new_name;
-                    if seen_old && seen_new {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            })
-            .await
-            .map_err(std::io::Error::other)?
-        }
-
         async fn rollback_rename(
             db: &Db,
             task_id: &str,
             paths: &[Option<(&Path, &Path)>; 4],
-            moved: &[bool; 4],
-            same_entry: &[bool; 4],
+            moved: &[Option<rename::Source>; 4],
             mut primary: String,
         ) -> String {
             let mut incomplete = false;
             for (index, pair) in paths.iter().enumerate().rev() {
                 if let Some(source) = &moved[index]
                     && let Some((old, new)) = pair
-                    && let Err(error) = rename_entry(new, old, same_entry[index]).await
+                    && let Err(error) = source.publish(new, old).await
                 {
                     crate::logger::report_error(
                         "download-manager",
@@ -19890,35 +19840,14 @@ impl DownloadManager {
         let dir = PathBuf::from(&t.save_dir);
         let old_path = dir.join(&t.file_name);
         let new_path = dir.join(new_name);
-        let old_temp = PathBuf::from(format!("{}{}", old_path.display(), downloader::TEMP_EXT));
-        let new_temp = PathBuf::from(format!("{}{}", new_path.display(), downloader::TEMP_EXT));
-        let case_only = t.file_name.to_lowercase() == new_name.to_lowercase();
-        let has_audio_sidecar = dash_downloader::is_dash_url(&t.url)
-            || !self
-                .db
-                .audio_output_name(task_id)
-                .await
-                .map_err(|error| format!("db: {error}"))?
-                .is_empty()
-            || !self
-                .db
-                .audio_partial_name(task_id)
-                .await
-                .map_err(|error| format!("db: {error}"))?
-                .is_empty()
-            || self
-                .db
-                .load_audio_url(task_id)
-                .await
-                .map_err(|error| format!("db: {error}"))?
-                .is_some();
-        let audio_paths = has_audio_sidecar.then(|| {
-            let old = dash_downloader::build_audio_path(&old_path);
-            let new = dash_downloader::build_audio_path(&new_path);
-            let old_temp = PathBuf::from(format!("{}{}", old.display(), downloader::TEMP_EXT));
-            let new_temp = PathBuf::from(format!("{}{}", new.display(), downloader::TEMP_EXT));
-            (old, new, old_temp, new_temp)
-        });
+        let old_temp = download_temp_path(&t.save_dir, &t.file_name);
+        let reservation = ReservedTempPath::try_new(
+            &self.reserved_temp_paths,
+            download_temp_path(&t.save_dir, new_name),
+        )
+        .ok_or("target-exists")?;
+        let safe_source = is_safe_file_name(&t.file_name);
+        let [audio, audio_partial] = self.registered_audio_moves(t, &dir, new_name).await?;
         let paths: [Option<(&Path, &Path)>; 4] = [
             Some((&old_path, &new_path)),
             Some((&old_temp, &reservation.path)),
@@ -19929,68 +19858,51 @@ impl DownloadManager {
                 .as_ref()
                 .map(|(old, new)| (old.as_path(), new.as_path())),
         ];
-        let mut present = [false; 4];
-        let mut same_entry = [false; 4];
-        let mut moved = [false; 4];
-        let safe_source = is_safe_file_name(&t.file_name);
-        // Check every source and destination before moving any of them.
+        let mut planned: [Option<rename::Source>; 4] = std::array::from_fn(|_| None);
+        let mut moved = std::array::from_fn(|_| None);
+        // Validate every destination before moving any source.
         for (index, pair) in paths.iter().enumerate() {
-            let Some((old, new)) = pair.filter(|(old, new)| old != new) else {
-                continue;
-            };
-            if self.db.is_bt_move_path(new).await
-                || (safe_source && self.db.is_bt_move_path(old).await)
+            if let Some((old, new)) = pair
+                && old != new
             {
-                return Err("edit-busy".into());
-            }
-            present[index] = safe_source
-                && tokio::fs::try_exists(old)
-                    .await
-                    .map_err(|error| format!("rename: {error}"))?;
-            if present[index] {
-                let name =
-                    crate::output::file_name(old).map_err(|error| format!("rename: {error}"))?;
-                if file_name_claimed_by_others(
-                    &self.db,
-                    &t.save_dir,
-                    name,
-                    std::slice::from_ref(task_id),
-                )
-                .await
+                if self.db.is_bt_move_path(new).await
+                    || (safe_source && self.db.is_bt_move_path(old).await)
                 {
-                    return Err("shared-source-file".into());
+                    return Err("edit-busy".into());
                 }
-            } else if index >= 2 {
-                continue;
-            }
-            match tokio::fs::symlink_metadata(new).await {
-                Ok(_) => {
-                    same_entry[index] = case_only
-                        && present[index]
-                        && same_case_entry(old, new)
-                            .await
-                            .map_err(|error| format!("rename: {error}"))?;
-                    if !same_entry[index] {
+                // A finished task no longer owns the old partial, but another
+                // worker's destination partial must still block the rename.
+                let present = safe_source
+                    && (index != 1 || t.status != 3)
+                    && tokio::fs::try_exists(old)
+                        .await
+                        .map_err(|error| format!("rename: {error}"))?;
+                // Primary names must also be unoccupied for a DB-only rename.
+                if index >= 2 || present {
+                    if !present {
+                        continue;
+                    }
+                    let excluded = std::slice::from_ref(task_id);
+                    let old_name =
+                        crate::output::file_name(old).map_err(|_| "invalid-original-name")?;
+                    let new_name = crate::output::file_name(new).map_err(|_| "invalid-name")?;
+                    if file_name_claimed_by_others(&self.db, &t.save_dir, old_name, excluded).await
+                    {
+                        return Err("shared-source-file".into());
+                    }
+                    if file_name_claimed_by_others(&self.db, &t.save_dir, new_name, excluded).await
+                    {
                         return Err("target-exists".into());
                     }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("rename: {error}")),
-            }
-        }
-        for (index, pair) in paths.iter().enumerate() {
-            if present[index]
-                && let Some((old, new)) = pair
-            {
-                if let Err(error) = rename_entry(old, new, same_entry[index]).await {
-                    let reason = if error.kind() == std::io::ErrorKind::AlreadyExists {
-                        "target-exists".into()
-                    } else {
-                        format!("rename: {error}")
-                    };
-                    return Err(rollback_rename(&paths, &moved, &same_entry, reason).await);
+                let alias = Self::check_rename_destination(old, new, present).await?;
+                if present {
+                    planned[index] = Some(
+                        rename::Source::open(old, alias)
+                            .await
+                            .map_err(|e| format!("rename: {e}"))?,
+                    );
                 }
-                moved[index] = true;
             }
         }
         for (index, pair) in paths.iter().enumerate() {
@@ -20007,18 +19919,12 @@ impl DownloadManager {
                 }
                 moved[index] = Some(source);
             }
-            let (old, new) = paths[index]?;
-            Some((
-                crate::output::file_name(old).ok()?,
-                crate::output::file_name(new).ok()?,
-            ))
-        };
-        if let Err(error) = self
-            .db
-            .rename_task_outputs(t, new_name, renamed(1), renamed(2), renamed(3))
-            .await
-        {
-            return Err(rollback_rename(&paths, &moved, &same_entry, format!("db: {error}")).await);
+        }
+        let renamed: [_; 4] = std::array::from_fn(|i| moved[i].as_ref().and(paths[i]));
+        if let Err(error) = self.db.rename_task_outputs(t, new_name, &renamed).await {
+            return Err(
+                rollback_rename(&self.db, task_id, &paths, &moved, format!("db: {error}")).await,
+            );
         }
         Ok(())
     }
@@ -31588,6 +31494,279 @@ mod tests {
         assert_eq!(cleared.status, 3);
         assert_eq!(cleared.file_clear_state, FileClearState::Cleared);
         assert_eq!(cleared.file_name, "renamed.bin");
+    }
+
+    #[tokio::test]
+    async fn failed_rename_quarantine_survives_restart_and_delete() {
+        let dir = FiletrackTestDir::new("failed_rollback");
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        insert_task_at_status(&db, "done", dir.0.to_str().unwrap(), "old.bin", 3).await;
+        let old = dir.0.join("old.bin");
+        let new = dir.0.join("new.bin");
+        std::fs::write(&old, b"original").unwrap();
+        let source = rename::Source::open(&old, false).await.unwrap();
+        source.publish(&old, &new).await.unwrap();
+        std::fs::write(&old, b"foreign").unwrap();
+        assert!(source.publish(&new, &old).await.is_err());
+        db.quarantine_failed_rename("done").await.unwrap();
+        recover_pending_file_clears(&db).await.unwrap();
+        sched_manager(&db, 1)
+            .delete_task("done", true)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(old).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(new).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn moving_paused_dash_audio_preserves_final_video_and_checkpoint() {
+        let dir = FiletrackTestDir::new("paused_dash_move");
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let mut manager = sched_manager(&db, 1);
+        insert_task_at_status(&db, "pair", dir.0.to_str().unwrap(), "movie.mp4", 2).await;
+        let audio = "movie.audio.m4a.fdownloading";
+        db.record_audio_partial("pair", audio).await.unwrap();
+        db.update_task_progress("pair", 7).await.unwrap();
+        db.insert_segments("pair", &[(0, 0, 9)]).await.unwrap();
+        db.update_segment_progress("pair", 0, 2).await.unwrap();
+        std::fs::write(dir.0.join("movie.mp4"), b"video").unwrap();
+        std::fs::write(dir.0.join(audio), b"au").unwrap();
+        let to = dir.0.join("moved");
+        let patch = crate::task_edit::storage_move(&db, "pair", to.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let TaskEditStep::Started(job) = manager.begin_task_edit(patch).await.unwrap() else {
+            panic!("paused track pair must relocate");
+        };
+        manager.finish_task_edit(job.await).await.unwrap();
+        assert_eq!(std::fs::read(to.join("movie.mp4")).unwrap(), b"video");
+        assert_eq!(std::fs::read(to.join(audio)).unwrap(), b"au");
+        assert_eq!(
+            db.load_segments("pair").await.unwrap()[0].downloaded_bytes,
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn moving_completed_task_reports_source_removed_after_planning() {
+        let dir = FiletrackTestDir::new("move_completed_vanished_after_plan");
+        let save_dir = dir.0.to_str().unwrap();
+        let source = dir.0.join("done.bin");
+        let destination = dir.0.join("destination");
+        std::fs::write(&source, b"completed").unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        insert_task_at_status(&db, "done", save_dir, "done.bin", 3).await;
+        let mut manager = sched_manager(&db, 1);
+        let patch = crate::task_edit::storage_move(&db, "done", destination.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let TaskEditStep::Started(relocate) = manager.begin_task_edit(patch).await.unwrap() else {
+            panic!("moving a completed task must relocate its files");
+        };
+        std::fs::remove_file(source).unwrap();
+
+        assert_eq!(
+            manager.finish_task_edit(relocate.await).await,
+            Err("missing-source-file".into())
+        );
+        assert!(!destination.join("done.bin").exists());
+        let task = db.load_task_by_id("done").await.unwrap().unwrap();
+        assert_eq!(task.save_dir, save_dir);
+        assert_eq!(task.file_name, "done.bin");
+    }
+
+    #[tokio::test]
+    async fn editing_completed_video_renames_registered_audio_only() {
+        use crate::task_edit::{EditTask, snapshot};
+
+        let dir = FiletrackTestDir::new("edit_completed_video_audio");
+        let save_dir = dir.0.to_str().unwrap();
+        let destination = dir.0.join("destination");
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let id = "done";
+        insert_task_at_status(&db, id, save_dir, "movie.mp4", 3).await;
+        db.record_audio_output(id, "registered-audio.m4a")
+            .await
+            .unwrap();
+        db.record_audio_partial(id, "registered-partial.m4a.fdownloading")
+            .await
+            .unwrap();
+        db.add_task_artifact(id, "registered-audio.m4a")
+            .await
+            .unwrap();
+        db.add_task_artifact(id, "registered-partial.m4a.fdownloading")
+            .await
+            .unwrap();
+        let companions = [
+            (
+                "registered-audio.m4a",
+                "clip.audio.m4a",
+                b"audio".as_slice(),
+            ),
+            (
+                "registered-partial.m4a.fdownloading",
+                "clip.audio.m4a.fdownloading",
+                b"audio partial".as_slice(),
+            ),
+        ];
+        for (old, _, bytes) in companions {
+            std::fs::write(dir.0.join(old), bytes).unwrap();
+        }
+        std::fs::write(dir.0.join("movie.mp4"), b"video").unwrap();
+        let unrelated = dir.0.join("movie.audio.m4a");
+        std::fs::write(&unrelated, b"unrelated").unwrap();
+        let patch = EditTask {
+            task_id: id.to_owned(),
+            expected_revision: snapshot(&db, id).await.unwrap().revision,
+            file_name: Some("clip.mp4".to_owned()),
+            save_dir: Some(destination.to_str().unwrap().to_owned()),
+            ..Default::default()
+        };
+        let mut manager = sched_manager(&db, 1);
+        let TaskEditStep::Started(relocate) = manager.begin_task_edit(patch).await.unwrap() else {
+            panic!("renaming a completed task must relocate its files");
+        };
+        manager.finish_task_edit(relocate.await).await.unwrap();
+
+        assert!(!dir.0.join("movie.mp4").exists());
+        assert_eq!(
+            std::fs::read(destination.join("clip.mp4")).unwrap(),
+            b"video"
+        );
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"unrelated");
+        for (old, new, bytes) in companions {
+            assert!(!dir.0.join(old).exists());
+            assert_eq!(std::fs::read(destination.join(new)).unwrap(), bytes);
+        }
+        let owned = db.load_cleanup_task(id).await.unwrap().unwrap();
+        assert_eq!(Path::new(&owned.save_dir), destination);
+        assert_eq!(owned.file_name, "clip.mp4");
+        assert_eq!(owned.audio_output_name, "clip.audio.m4a");
+        assert_eq!(owned.audio_partial_name, "clip.audio.m4a.fdownloading");
+        let mut artifacts = db.load_task_artifacts(id).await.unwrap();
+        artifacts.sort_unstable();
+        assert_eq!(artifacts, ["clip.audio.m4a", "clip.audio.m4a.fdownloading"]);
+    }
+
+    #[tokio::test]
+    async fn editing_completed_video_rolls_back_audio_when_artifact_write_fails() {
+        use crate::task_edit::{EditTask, snapshot};
+
+        let dir = FiletrackTestDir::new("edit_completed_audio_rollback");
+        let save_dir = dir.0.to_str().unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let id = "done";
+        insert_task_at_status(&db, id, save_dir, "movie.mp4", 3).await;
+        db.record_audio_output(id, "registered.m4a").await.unwrap();
+        db.add_task_artifact(id, "registered.m4a").await.unwrap();
+        let video = dir.0.join("movie.mp4");
+        let audio = dir.0.join("registered.m4a");
+        let new_video = dir.0.join("clip.mp4");
+        let new_audio = dir.0.join("clip.audio.m4a");
+        std::fs::write(&video, b"video").unwrap();
+        std::fs::write(&audio, b"audio").unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_artifact_rename BEFORE UPDATE OF file_name ON task_artifacts \
+                     BEGIN SELECT RAISE(FAIL, 'artifact rename rejected'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let patch = EditTask {
+            task_id: id.to_owned(),
+            expected_revision: snapshot(&db, id).await.unwrap().revision,
+            file_name: Some("clip.mp4".to_owned()),
+            ..Default::default()
+        };
+        let mut manager = sched_manager(&db, 1);
+        let TaskEditStep::Started(relocate) = manager.begin_task_edit(patch).await.unwrap() else {
+            panic!("renaming a completed task must relocate its files");
+        };
+        let outcome = relocate.await;
+        assert_eq!(std::fs::read(&new_audio).unwrap(), b"audio");
+        let error = manager.finish_task_edit(outcome).await.unwrap_err();
+        assert!(error.contains("artifact rename rejected"), "{error}");
+
+        assert_eq!(std::fs::read(video).unwrap(), b"video");
+        assert_eq!(std::fs::read(audio).unwrap(), b"audio");
+        assert!(!new_video.exists());
+        assert!(!new_audio.exists());
+        let owned = db.load_cleanup_task(id).await.unwrap().unwrap();
+        assert_eq!(owned.file_name, "movie.mp4");
+        assert_eq!(owned.audio_output_name, "registered.m4a");
+        assert_eq!(
+            db.load_task_artifacts(id).await.unwrap(),
+            ["registered.m4a"]
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_completed_rename_requires_audio_registration() {
+        let dir = FiletrackTestDir::new("ordinary_completed_rename_audio");
+        let save_dir = dir.0.to_str().unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let mut manager = sched_manager(&db, 1);
+        for (id, registered) in [("legacy", true), ("unrelated", false)] {
+            let old_video = format!("{id}.mp4");
+            let old_audio = format!("{id}.audio.m4a");
+            let new_video = format!("{id}-clip.mp4");
+            let new_audio = format!("{id}-clip.audio.m4a");
+            insert_task_at_status(&db, id, save_dir, &old_video, 3).await;
+            db.save_audio_url(id, "https://example.com/audio.m4a")
+                .await
+                .unwrap();
+            if registered {
+                db.add_task_artifact(id, &old_audio).await.unwrap();
+            }
+            std::fs::write(dir.0.join(&old_video), b"video").unwrap();
+            std::fs::write(dir.0.join(&old_audio), b"audio").unwrap();
+
+            manager.rename_task(id, &new_video).await.unwrap();
+
+            assert_eq!(std::fs::read(dir.0.join(new_video)).unwrap(), b"video");
+            let (kept, absent) = if registered {
+                assert_eq!(
+                    db.load_task_artifacts(id).await.unwrap(),
+                    [new_audio.as_str()]
+                );
+                (new_audio, old_audio)
+            } else {
+                (old_audio, new_audio)
+            };
+            assert_eq!(std::fs::read(dir.0.join(kept)).unwrap(), b"audio");
+            assert!(!dir.0.join(absent).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_only_redownload_never_authorizes_recreation() {
+        let dir = FiletrackTestDir::new("browser_only_redownload");
+        let output = dir.0.join("done.bin");
+        std::fs::write(&output, b"original").unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.insert_task(
+            "done",
+            "blob:https://example.com/artifact",
+            "done.bin",
+            dir.0.to_str().unwrap(),
+            1,
+            8,
+            "",
+            MAIN_QUEUE_ID,
+            "",
+            3,
+        )
+        .await
+        .unwrap();
+        let mut manager = sched_manager(&db, 1);
+        assert!(matches!(
+            manager.try_restart_missing_task_file("done").await,
+            Err(downloader::DownloadError::BrowserRequestRequired)
+        ));
+        assert_eq!(db.load_task_by_id("done").await.unwrap().unwrap().status, 3);
+        assert_eq!(std::fs::read(output).unwrap(), b"original");
     }
 
     #[tokio::test]

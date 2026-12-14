@@ -3689,7 +3689,7 @@
   "mobileMovedToQueueNamed": "已移动到队列 · {name}",
   "mobileDeleteNTitle": "删除 {n} 个任务？",
   "mobileDeleteNMessage": "可选择是否同时删除已下载的文件，此操作不可撤销。",
-  "mobileRedownloadMessage": "要从原链接重新下载「{fileName}」吗？原文件将被删除，其他任务也在使用的文件会保留。",
+  "mobileRedownloadMessage": "要重新下载「{fileName}」吗？FluxDown 可能会替换原任务并删除原文件。其他任务也在使用的文件会保留。",
   "mobileChangeUrl": "更换下载源",
   "mobileChangeUrlDone": "已更换下载源",
   "mobileShareLink": "分享链接",

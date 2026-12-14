@@ -402,9 +402,9 @@ class MappingTest {
     )
 
     @Test
-    fun taskMappingPreservesDirectoryFlag() {
-        assertFalse(task(status = 3, seeding = 0).toCore().isDirectory)
-        assertTrue(task(status = 3, seeding = 0, isDirectory = true).toCore().isDirectory)
+    fun taskDtoPreservesCapturedRequestMethod() {
+        assertEquals("POST", task(status = 4, seeding = 0, requestMethod = "POST").toCore().requestMethod)
+        assertEquals("", task(status = 4, seeding = 0).toCore().requestMethod)
     }
 
     private fun task(
@@ -417,6 +417,7 @@ class MappingTest {
         btSuperSeeding: Boolean = false,
         isDirectory: Boolean = false,
         duplicateDownload: Boolean = false,
+        requestMethod: String = "",
     ) = TaskDto(
         taskId = "t1", url = "https://example.com/a.bin", originUrl = "", fileName = "a.bin", saveDir = "/data",
         status = status, downloadedBytes = 5, totalBytes = 10, errorMessage = "", createdAt = 1_700_000_000,
@@ -427,6 +428,6 @@ class MappingTest {
         btSequential = btSequential, btFirstLastPiecesFirst = btFirstLastPiecesFirst,
         btDownloadLimitBps = btDownloadLimitBps, seedUploadLimitBps = seedUploadLimitBps, btSuperSeeding = btSuperSeeding,
         duplicateDownload = duplicateDownload,
-        requestMethod = "",
+        requestMethod = requestMethod,
     )
 }
