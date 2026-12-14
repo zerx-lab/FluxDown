@@ -1,0 +1,28 @@
+Subject: Permit Charon tool registration only under cfg(hax)
+
+diff --git a/build.rs b/build.rs
+index eb279438f5ae02b94f3da3bb44e11e51d6550ee4..5141d0e0a6408a88961c7c7d78707f357ae653fe 100644
+--- a/build.rs
++++ b/build.rs
+@@ -29,6 +29,7 @@ fn main() {
+ 
+     // Below are custom cfg values set during some CI steps.
+     println!("cargo:rustc-check-cfg=cfg(fbsd14)");
++    println!("cargo:rustc-check-cfg=cfg(hax)");
+     println!("cargo:rustc-check-cfg=cfg(qemu)");
+     // Cygwin target, added in 1.86
+     println!("cargo:rustc-check-cfg=cfg(target_os, values(\"cygwin\"))");
+diff --git a/src/lib.rs b/src/lib.rs
+index ec1d260059ce7d4188ffbb441d190d27b984a4f7..af0b9dc2765932712eeffc85abcfe445aa35bd58 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -90,7 +90,8 @@
+     )),
+     allow(unused_imports)
+ )]
+-#![deny(unstable_features)]
++// Charon injects feature(register_tool) into every target crate during extraction.
++#![cfg_attr(not(hax), deny(unstable_features))]
+ #![deny(missing_copy_implementations)]
+ #![deny(missing_debug_implementations)]
+ #![warn(missing_docs)]

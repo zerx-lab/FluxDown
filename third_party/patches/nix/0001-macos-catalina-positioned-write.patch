@@ -1,0 +1,108 @@
+Subject: Use a single positioned write for Intel macOS including Catalina
+
+diff --git a/src/sys/pwritev_compat.rs b/src/sys/pwritev_compat.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..560e55dbec391c2145de35764431406029f71246
+--- /dev/null
++++ b/src/sys/pwritev_compat.rs
+@@ -0,0 +1,33 @@
++// Catalina lacks pwritev. Use one positional write so a short write or an error is
++// visible to the caller and concurrent writers cannot interleave the buffers.
++use std::io::IoSlice;
++
++pub(super) fn contiguous<'a>(
++    iov: &'a [IoSlice<'_>],
++) -> std::io::Result<std::borrow::Cow<'a, [u8]>> {
++    use std::borrow::Cow;
++    use std::io::{Error, ErrorKind};
++
++    let mut nonempty = iov.iter().filter(|buf| !buf.is_empty());
++    let Some(first) = nonempty.next() else {
++        return Ok(Cow::Borrowed(&[]));
++    };
++    if nonempty.next().is_none() {
++        return Ok(Cow::Borrowed(first));
++    }
++    let size = iov
++        .iter()
++        .try_fold(0usize, |sum, buf| {
++            sum.checked_add(buf.len())
++                .filter(|&n| n <= isize::MAX as usize)
++        })
++        .ok_or(ErrorKind::InvalidInput)?;
++    let mut joined = Vec::new();
++    joined
++        .try_reserve_exact(size)
++        .map_err(|_| Error::from(ErrorKind::OutOfMemory))?;
++    for buf in iov {
++        joined.extend_from_slice(buf);
++    }
++    Ok(Cow::Owned(joined))
++}
+diff --git a/src/sys/uio.rs b/src/sys/uio.rs
+index f47083cba413fe0c1657d8f7f6df4e2cf6a33729..198faf11582bbb2181aa53c6903fb393b7ae154d 100644
+--- a/src/sys/uio.rs
++++ b/src/sys/uio.rs
+@@ -47,6 +47,10 @@ pub fn readv<Fd: AsFd>(fd: Fd, iov: &mut [IoSliceMut<'_>]) -> Result<usize> {
+     Errno::result(res).map(|r| r as usize)
+ }
+ 
++#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
++#[path = "pwritev_compat.rs"]
++mod pwritev_compat;
++
+ /// Write to `fd` at `offset` from buffers in `iov`.
+ ///
+ /// Buffers in `iov` will be written in order until all buffers have been written
+@@ -59,20 +63,37 @@ pub fn pwritev<Fd: AsFd>(
+     iov: &[IoSlice<'_>],
+     offset: off_t,
+ ) -> Result<usize> {
+-    #[cfg(target_env = "uclibc")]
+-    let offset = offset as libc::off64_t; // uclibc doesn't use off_t
+-
+-    // SAFETY: same as in writev()
+-    let res = unsafe {
+-        libc::pwritev(
+-            fd.as_fd().as_raw_fd(),
+-            iov.as_ptr().cast(),
+-            iov.len() as c_int,
+-            offset,
+-        )
+-    };
+-
+-    Errno::result(res).map(|r| r as usize)
++    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
++    {
++        if iov.len() > libc::IOV_MAX as usize {
++            return Err(Errno::EINVAL);
++        }
++        let bytes = pwritev_compat::contiguous(iov).map_err(|error| {
++            if error.kind() == std::io::ErrorKind::OutOfMemory {
++                Errno::ENOMEM
++            } else {
++                Errno::EINVAL
++            }
++        })?;
++        pwrite(fd, &bytes, offset)
++    }
++    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
++    {
++        #[cfg(target_env = "uclibc")]
++        let offset = offset as libc::off64_t; // uclibc doesn't use off_t
++
++        // SAFETY: same as in writev()
++        let res = unsafe {
++            libc::pwritev(
++                fd.as_fd().as_raw_fd(),
++                iov.as_ptr().cast(),
++                iov.len() as c_int,
++                offset,
++            )
++        };
++
++        Errno::result(res).map(|r| r as usize)
++    }
+ }
+ 
+ /// Read from `fd` at `offset` filling buffers in `iov`.

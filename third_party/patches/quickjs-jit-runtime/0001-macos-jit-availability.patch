@@ -1,0 +1,137 @@
+Subject: Guard pthread JIT operations at their SDK availability boundaries
+
+diff --git a/build.rs b/build.rs
+index 006bcbfac319fc15433ad16e698c04e71eacdd9c..4861db7d740fd6fd6514881a89828717c813885a 100644
+--- a/build.rs
++++ b/build.rs
+@@ -1,6 +1,41 @@
+ use std::{env, fs, path::PathBuf};
+ 
++fn macos_availability() {
++    use std::process::Command;
++    let source = "src/platform/macos_availability.c";
++    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
++    let object = out.join("macos_availability.o");
++    let archive = out.join("libqjs_macos.a");
++    let (arch, floor) = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
++        Ok("x86_64") => ("x86_64", "10.15"),
++        Ok("aarch64") => ("arm64", "11.0"),
++        _ => return,
++    };
++    println!("cargo:rerun-if-changed={source}");
++    // Always retain availability checks, including in builds on newer Mac hosts.
++    let compiled = Command::new("xcrun")
++        .args(["--sdk", "macosx", "clang", "-arch", arch])
++        .arg(format!("-mmacosx-version-min={floor}"))
++        .args(["-Werror=unguarded-availability-new", "-O2", "-c", source, "-o"])
++        .arg(&object)
++        .status()
++        .expect("run macOS clang");
++    assert!(compiled.success(), "compiling JIT availability checks failed");
++    let archived = Command::new("xcrun")
++        .args(["ar", "rcs"])
++        .arg(archive)
++        .arg(object)
++        .status()
++        .expect("run macOS ar");
++    assert!(archived.success(), "archiving JIT availability checks failed");
++    println!("cargo:rustc-link-search=native={}", out.display());
++    println!("cargo:rustc-link-lib=static=qjs_macos");
++}
++
+ fn main() {
++    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
++        macos_availability();
++    }
+     println!("cargo:rustc-check-cfg=cfg(rquickjs_memory_sanitizer)");
+     println!("cargo:rustc-check-cfg=cfg(rquickjs_sanitizer)");
+     println!("cargo:rerun-if-env-changed=CARGO_CFG_SANITIZE");
+diff --git a/src/platform/macos.rs b/src/platform/macos.rs
+index b365b3383e373a15da6715a03efd5f16330b8bc4..1affa50d2f93a7e3c3547c1d5994c541da168228 100644
+--- a/src/platform/macos.rs
++++ b/src/platform/macos.rs
+@@ -99,7 +99,7 @@ impl Mapping {
+                     len: bytes.len(),
+                 };
+                 let status = unsafe {
+-                    pthread_jit_write_with_callback_np(
++                    qjs_macos_write_callback(
+                         Some(callback),
+                         (&mut context as *mut MacJitWriteContext).cast(),
+                     )
+@@ -146,7 +146,7 @@ struct ThreadWriteScope;
+ impl ThreadWriteScope {
+     unsafe fn enter() -> Self {
+         unsafe {
+-            libc::pthread_jit_write_protect_np(0);
++            qjs_macos_write_protect(0);
+         }
+         Self
+     }
+@@ -155,7 +155,7 @@ impl ThreadWriteScope {
+ impl Drop for ThreadWriteScope {
+     fn drop(&mut self) {
+         unsafe {
+-            libc::pthread_jit_write_protect_np(1);
++            qjs_macos_write_protect(1);
+         }
+     }
+ }
+@@ -296,7 +296,8 @@ fn process_policy() -> &'static MacJitPolicySlot {
+ }
+ 
+ fn require_write_protection_support() -> Result<(), CodeMemoryError> {
+-    if unsafe { libc::pthread_jit_write_protect_supported_np() } == 0 {
++    // SAFETY: the availability wrapper takes no pointers and reports unsupported on older hosts.
++    if unsafe { qjs_macos_write_supported() } == 0 {
+         return Err(CodeMemoryError::UnsupportedWriteProtection {
+             operation: "pthread_jit_write_protect_supported_np",
+             raw_code: 0,
+@@ -324,8 +325,12 @@ unsafe fn unmap(address: *mut c_void, len: usize) {
+     let _ = unsafe { libc::munmap(address, len) };
+ }
+ 
++// SAFETY: macos_availability.c uses the C ABI and Apple pthread_jit_write_callback_t.
++// ThreadWriteScope runs only after the allocator verifies write protection support.
+ unsafe extern "C" {
+-    fn pthread_jit_write_with_callback_np(
++    fn qjs_macos_write_supported() -> i32;
++    fn qjs_macos_write_protect(enabled: i32);
++    fn qjs_macos_write_callback(
+         callback: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+         context: *mut c_void,
+     ) -> i32;
+diff --git a/src/platform/macos_availability.c b/src/platform/macos_availability.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9b15705c3598db9f7902a93e35522018ff14cd2
+--- /dev/null
++++ b/src/platform/macos_availability.c
+@@ -0,0 +1,28 @@
++// Keep Apple availability attributes at the C boundary: Rust extern declarations
++// alone create strong imports, including for policies the host never selects.
++#include <errno.h>
++#include <pthread.h>
++#include <stdlib.h>
++
++int qjs_macos_write_supported(void) {
++    if (__builtin_available(macOS 11.0, *)) {
++        return pthread_jit_write_protect_supported_np();
++    }
++    return 0;
++}
++
++void qjs_macos_write_protect(int enabled) {
++    if (__builtin_available(macOS 11.0, *)) {
++        pthread_jit_write_protect_np(enabled);
++        return;
++    }
++    // The allocator must reject unsupported write protection before publishing.
++    abort();
++}
++
++int qjs_macos_write_callback(pthread_jit_write_callback_t callback, void *context) {
++    if (__builtin_available(macOS 11.4, *)) {
++        return pthread_jit_write_with_callback_np(callback, context);
++    }
++    return ENOTSUP;
++}

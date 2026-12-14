@@ -76,6 +76,9 @@ gpui-fast = { path = "third_party/gpui-fast" }
 gpui-base = { path = "third_party/gpui-base" }
 gpui-component = { path = "third_party/gpui-component" }
 gpui-shell = { path = "third_party/gpui-shell" }
+gpui-fps = { path = "third_party/gpui-fps" }
+quickjs-jit-runtime = { path = "third_party/quickjs-jit-runtime" }
+nix = { path = "third_party/nix" }
 gpui-fast-windows = { path = "third_party/gpui-fast-windows" }
 gpui-fast-macos = { path = "third_party/gpui-fast-macos" }
 

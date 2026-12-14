@@ -1,0 +1,26 @@
+Subject: Use the null IOKit default port on macOS before Monterey
+
+diff --git a/src/gpu/macos.rs b/src/gpu/macos.rs
+index ac6591f8047ef8424d0f7d55c4becfed4b9301d0..1189928c77818e537c5b9b1ef903534ab30bc9bd 100644
+--- a/src/gpu/macos.rs
++++ b/src/gpu/macos.rs
+@@ -15,7 +15,7 @@ use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFNumberType, CFRet
+ use objc2_io_kit::{
+     IOIteratorNext, IOObjectRelease, IORegistryEntryCreateCFProperties,
+     IORegistryEntryGetChildIterator, IOServiceGetMatchingServices, IOServiceMatching,
+-    io_iterator_t, io_registry_entry_t, kIOMainPortDefault, kIOReturnSuccess,
++    io_iterator_t, io_registry_entry_t, kIOReturnSuccess,
+ };
+ use web_time::Instant;
+ 
+@@ -154,7 +154,9 @@ fn accelerators() -> Vec<io_registry_entry_t> {
+     // mutable type, and the iterator is a live out parameter.
+     let result = unsafe {
+         IOServiceGetMatchingServices(
+-            kIOMainPortDefault,
++            // IOKitLib.h defines the default port as NULL. Importing its
++            // named global instead would require macOS 12 at load time.
++            0,
+             Some(CFRetained::cast_unchecked::<CFDictionary>(matching)),
+             &mut iterator,
+         )
