@@ -333,32 +333,26 @@ impl DownloadManager {
                 super::download_temp_path(&new.save_dir, &new.file_name),
                 false,
             ));
-            let owned = self
-                .db
-                .load_cleanup_task(&old.task_id)
-                .await
-                .map_err(|e| format!("db: {e:#}"))?
-                .ok_or("not-found")?;
-            for (name, partial) in [
-                (owned.audio_output_name, false),
-                (owned.audio_partial_name, true),
-            ] {
-                if name.is_empty() {
-                    continue;
-                }
-                if !is_safe_file_name(&name) {
-                    return Err("invalid-artifact-name".into());
-                }
-                let target = if old.file_name == new.file_name {
-                    new_dir.join(&name)
-                } else {
-                    let mut target = crate::dash_downloader::build_audio_path(&new_path);
-                    if partial {
-                        target.as_mut_os_string().push(crate::downloader::TEMP_EXT);
-                    }
-                    target
-                };
-                candidates.push((old_dir.join(name), target));
+        }
+        // Registrations are relative to save_dir. Skipping a missing source would
+        // transfer ownership to an unrelated file in the destination directory.
+        let mut register = |(source, target)| {
+            if let Some((_, _, required)) =
+                candidates.iter_mut().find(|(path, _, _)| *path == source)
+            {
+                *required = true;
+            } else {
+                candidates.push((source, target, true));
+            }
+        };
+        if !super::is_bt_url(&old.url) {
+            for pair in self
+                .registered_audio_moves(old, &new_dir, &new.file_name)
+                .await?
+                .into_iter()
+                .flatten()
+            {
+                register(pair);
             }
         }
         for name in self

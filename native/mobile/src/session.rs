@@ -257,6 +257,8 @@ fn prepare_call(method: &str, params_json: Option<&str>) -> Result<Option<Value>
 struct RedownloadProjection {
     name_explicit: Option<bool>,
     browser_source: Option<BrowserSource>,
+    #[serde(default)]
+    hls_hint: bool,
 }
 
 /// 把表单请求映射为 `daemon.task.create` 参数：`offered_save_dir` 为 `Some` 且 `route`
@@ -387,7 +389,7 @@ impl HostSession {
         task_id: String,
         request: CreateTaskRequestDto,
     ) -> Result<String, FluxError> {
-        // Read naming intent and provenance before restartFile can delete the original.
+        // Read recreation metadata before restartFile can delete the original.
         let caller = self.ready_caller().await?;
         let projection: RedownloadProjection = decode(
             caller
@@ -412,6 +414,7 @@ impl HostSession {
 
         let mut params = routed_create_params(request, None);
         params.fresh_download = true;
+        params.hls_hint = projection.hls_hint;
         if let Some(name_explicit) = projection.name_explicit {
             params.name_is_hint = !name_explicit;
         }
@@ -812,12 +815,12 @@ mod tests {
             DAEMON_TASK_CREATE, DAEMON_TASK_EDIT_INFO, DAEMON_TASK_RESTART_FILE,
         };
 
-        for (reply, recreate, explicit) in [
-            (json!({"ok": true}), false, None),
-            (json!(false), false, Some(false)),
-            (json!(true), true, Some(false)),
-            (json!(true), true, Some(true)),
-            (json!(true), true, None),
+        for (reply, recreate, explicit, hls_hint) in [
+            (json!({"ok": true}), false, None, None),
+            (json!(false), false, Some(false), Some(true)),
+            (json!(true), true, Some(false), Some(true)),
+            (json!(true), true, Some(true), Some(false)),
+            (json!(true), true, None, None),
         ] {
             let (session, recorder, _link) = ready().await;
             let browser_source = json!({
@@ -828,11 +831,15 @@ mod tests {
             if let Some(explicit) = explicit {
                 projection["nameExplicit"] = json!(explicit);
             }
+            if let Some(hls_hint) = hls_hint {
+                projection["hlsHint"] = json!(hls_hint);
+            }
             recorder.reply(DAEMON_TASK_EDIT_INFO, Ok(projection));
             recorder.reply(DAEMON_TASK_RESTART_FILE, Ok(reply));
             recorder.reply(DAEMON_TASK_CREATE, Ok(json!({ "taskId": "replacement" })));
-            let mut original = request("https://example.com/saved.zip");
-            original.file_name = "archive.zip".to_owned();
+            let url = "https://example.com/play?signature=a%2Fb";
+            let mut original = request(url);
+            original.file_name = "archive.mp4".to_owned();
             original.save_dir = "/archive".to_owned();
             let actual = session
                 .redownload_task("finished".to_owned(), original)
@@ -857,7 +864,9 @@ mod tests {
                 let (method, params) = &calls[2];
                 assert_eq!(method, DAEMON_TASK_CREATE);
                 assert_eq!(params["freshDownload"], true);
-                assert_eq!(params["request"]["fileName"], "archive.zip");
+                assert_eq!(params["request"]["url"], url);
+                assert_eq!(params["hlsHint"].as_bool(), hls_hint.filter(|hint| *hint));
+                assert_eq!(params["request"]["fileName"], "archive.mp4");
                 assert_eq!(params["request"]["saveDir"], "/archive");
                 assert_eq!(params["browserSource"], browser_source);
                 assert_eq!(

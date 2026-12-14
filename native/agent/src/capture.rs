@@ -824,6 +824,7 @@ impl CaptureService {
                     request: spec.request,
                     torrent_blob_id,
                     unattended,
+                    fresh_download: false,
                     hint_file_size: spec.hints.file_size,
                     hls_hint: spec.hints.hls,
                     name_hint: spec.name_hint,

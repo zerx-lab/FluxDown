@@ -24,6 +24,7 @@ export interface TaskEditCapabilities {
 export interface TaskRedownloadInfo {
   browserSource?: BrowserSource | null;
   nameExplicit?: boolean | null;
+  hlsHint?: boolean;
 }
 
 /** Edit snapshot never returns cookie values; secret headers are represented by ********. */

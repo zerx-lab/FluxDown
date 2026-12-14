@@ -1062,6 +1062,7 @@ pub struct NewTaskRow<'a> {
     pub bt_first_last_pieces_first: bool,
     pub(crate) html_only: bool,
     pub(crate) hls_hint: bool,
+    pub(crate) fresh_download: bool,
     pub(crate) edit_properties: Option<&'a str>,
     pub(crate) inline_credentials: Option<&'a crate::auth::AuthProfile>,
 }

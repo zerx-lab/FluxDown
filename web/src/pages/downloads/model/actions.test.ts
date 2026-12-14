@@ -110,13 +110,13 @@ describe('actions task file permissions', () => {
   })
 })
 
-for (const { receipt, nameExplicit, success } of [
-  { receipt: { ok: true }, nameExplicit: undefined, success: true },
-  { receipt: { ok: false }, nameExplicit: undefined, success: false },
-  { receipt: false, nameExplicit: false, success: true },
-  { receipt: true, nameExplicit: false, success: true },
-  { receipt: true, nameExplicit: true, success: true },
-  { receipt: true, nameExplicit: undefined, success: true },
+for (const { receipt, nameExplicit, hlsHint, success } of [
+  { receipt: { ok: true }, nameExplicit: undefined, hlsHint: undefined, success: true },
+  { receipt: { ok: false }, nameExplicit: undefined, hlsHint: undefined, success: false },
+  { receipt: false, nameExplicit: false, hlsHint: true, success: true },
+  { receipt: true, nameExplicit: false, hlsHint: true, success: true },
+  { receipt: true, nameExplicit: true, hlsHint: false, success: true },
+  { receipt: true, nameExplicit: undefined, hlsHint: undefined, success: true },
 ]) test(`re-download reads metadata before restart (${JSON.stringify(receipt)}, explicit name: ${nameExplicit})`, async () => {
   const calls: string[] = []
   const browserSource = { pageUrl: 'https://example.test/page', firstUrl: 'https://example.test/redirect' }
@@ -124,7 +124,7 @@ for (const { receipt, nameExplicit, success } of [
   spyOn(rpc.daemon.task, 'redownloadInfo').mockImplementation(async (params) => {
     calls.push('info')
     expect(params).toEqual({ taskId: 't1' })
-    return { browserSource, nameExplicit }
+    return { browserSource, nameExplicit, ...(hlsHint !== undefined && { hlsHint }) }
   })
   spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async (params) => {
     calls.push('restart')
@@ -137,8 +137,9 @@ for (const { receipt, nameExplicit, success } of [
     return { taskId: 'replacement' }
   })
   try {
-    const url = 'https://example.test/report.pdf'
-    const dto = { taskId: 't1', url, originUrl: '', fileName: 'report.pdf', saveDir: '/reports' } as NonNullable<DownloadTaskView['dto']>
+    const url = 'https://example.test/play?signature=a%2Fb'
+    const originUrl = hlsHint === false ? 'https://example.test/original' : ''
+    const dto = { taskId: 't1', url, originUrl, fileName: 'archive.mp4', saveDir: '/reports' } as NonNullable<DownloadTaskView['dto']>
     expect(await redownloadViews([view({ url, dto })])).toBe(success)
     if (receipt !== true) {
       expect(calls).toEqual(['info', 'restart'])
@@ -147,11 +148,12 @@ for (const { receipt, nameExplicit, success } of [
     expect(calls).toEqual(['info', 'restart', 'create'])
     const [params] = created
     expect(params).toMatchObject({
-      request: { url, fileName: 'report.pdf', saveDir: '/reports' },
+      request: { url: originUrl || url, fileName: 'archive.mp4', saveDir: '/reports' },
       freshDownload: true,
       browserSource,
     })
     expect(params.categoryRoute).toBeUndefined()
+    expect(params.hlsHint).toBe(hlsHint === true ? true : undefined)
     expect(params.nameIsHint).toBe(nameExplicit === false ? true : undefined)
   } finally {
     jest.restoreAllMocks()

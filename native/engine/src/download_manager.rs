@@ -2094,6 +2094,7 @@ struct PreludeCtx {
     protocol: DownloadProtocol,
     html_only: bool,
     origin: StartOrigin,
+    fresh_download: bool,
 }
 
 /// 协议对「文件已存在」询问/跳过的支持程度。
@@ -2489,8 +2490,7 @@ async fn finalize_start_file_name(
             }
         };
         use crate::file_exists::{AskSupport, ExistsDecision};
-        let requires_checksum =
-            ctx.origin != StartOrigin::RestartMissing && !params.checksum.is_empty();
+        let requires_checksum = !ctx.fresh_download && !params.checksum.is_empty();
         let mut decision = if existing.is_some() || requires_checksum {
             match params.db.get_exists_decision(&params.task_id).await {
                 Ok(value) => ExistsDecision::from_db(&value),
@@ -2600,7 +2600,7 @@ async fn finalize_start_file_name(
                 unattended: params.unattended,
                 can_prompt: params.selector.can_prompt(),
             };
-            if ctx.origin == StartOrigin::RestartMissing {
+            if ctx.fresh_download {
                 // Explicit redownload cannot adopt an unrelated file as its result.
                 // An explicit Overwrite still follows the normal new-download policy.
                 if facts.decision == crate::file_exists::ExistsDecision::Skip {
@@ -13828,6 +13828,7 @@ impl DownloadManager {
                         protocol,
                         html_only: false,
                         origin: StartOrigin::New,
+                        fresh_download: task_properties.fresh_download,
                     }),
                     reserved_set,
                     checksum_prelude,
@@ -15806,6 +15807,7 @@ impl DownloadManager {
                         } else {
                             StartOrigin::Restored
                         },
+                        fresh_download: restart_missing || task.properties.fresh_download,
                     }),
                     reserved_set,
                     checksum_prelude,
