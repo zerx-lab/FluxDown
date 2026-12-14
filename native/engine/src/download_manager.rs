@@ -2424,7 +2424,6 @@ struct PreludeCtx {
     support: crate::file_exists::AskSupport,
     html_only: bool,
     restart_missing: bool,
-    fresh_download: bool,
 }
 
 /// 协议对「文件已存在」询问/跳过的支持程度。
@@ -14256,7 +14255,6 @@ impl DownloadManager {
                         support,
                         html_only: false,
                         restart_missing: false,
-                        fresh_download: task_properties.fresh_download,
                     }),
                     reserved_set,
                     checksum_prelude,
@@ -16298,7 +16296,6 @@ impl DownloadManager {
                         support,
                         html_only,
                         restart_missing,
-                        fresh_download: restart_missing || task.properties.fresh_download,
                     }),
                     reserved_set,
                     checksum_prelude,
