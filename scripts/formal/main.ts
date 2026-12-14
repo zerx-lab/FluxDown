@@ -4,23 +4,66 @@ import { memory, proofPlan, type Scenario } from "../../.github/scripts/check_me
 import { mutations } from "./mutations";
 import { auditExternals } from "./externals";
 import { coverage, developmentCoverage, sourceRanges } from "./coverage";
+import { accepts } from "../macos-compat/policy";
 
 const foundation = "proofs/foundation";
 const haxVersion = "0.5.0";
+const leanArgs = ["-DwarningAsError=true", "--stdin"];
 const read = (file: string) => readFileSync(file, "utf8");
 const audit = () => read("proofs/Audit.lean");
 function run(cmd: string[], cwd = ".", input?: string) {
   execFileSync(cmd[0], cmd.slice(1), { cwd, input, stdio: [input === undefined ? "ignore" : "pipe", "inherit", "inherit"] });
 }
 function lean(dir: string, contents: string[], lake = false) {
-  run([...(lake ? ["lake", "env"] : []), "lean", "-DwarningAsError=true", "--stdin"], dir, contents.join("\n") + "\n");
+  run([...(lake ? ["lake", "env"] : []), "lean", ...leanArgs], dir, contents.join("\n") + "\n");
 }
+
+type MacOSDecisionCase = {
+  minOS: number;
+  floor: number;
+  needs: Parameters<typeof accepts>[2];
+  accepted: boolean;
+};
+
 function verifyMemory() {
   const { lean: pairs } = memory();
   const checks = ["revise_spec", "answer", "Policy.credential_scope", "Policy.opt_out", "Policy.sample_requires_trust",
-    "Policy.upload_gate", "Policy.silent_gate", "Policy.quota_only"];
-  lean(foundation, [read("proofs/Memory.lean"), pairs, read("proofs/Policy.lean"), audit(),
-    ...checks.map(name => `run_cmd auditTheorem \`${name}`)]);
+    "Policy.upload_gate", "Policy.silent_gate", "Policy.quota_only",
+    "MacOS.unsigned_version_order", "MacOS.accepts_iff", "MacOS.missing_strong_rejected", "MacOS.weak_imports_ignored",
+    "MacOS.main_port_symbol_rejected", "MacOS.required_cell_iff", "MacOS.acceptsCell_iff",
+    "MacOS.acceptsRelease_iff", "MacOS.malformed_matrix_rejected", "MacOS.missing_required_cell_rejected",
+    "MacOS.missing_input_rejected", "MacOS.default_port_equivalent",
+    "MacOS.publish_iff", "MacOS.missing_callback_never_downgrades", "MacOS.version_pack_order",
+    "MacOS.gather_order", "MacOS.short_write_prefix"];
+  const prefix = "MACOS_DECISION_TABLE:";
+  const input = [read("proofs/Memory.lean"), pairs, read("proofs/Policy.lean"), read("proofs/MacOS.lean"), audit(),
+    ...checks.map(name => `run_cmd auditTheorem \`${name}`),
+    `#eval IO.println ("${prefix}" ++ (Lean.toJson MacOS.decisionCases).compress)`].join("\n") + "\n";
+  const result = Bun.spawnSync(["lean", ...leanArgs, "--json"], {
+    cwd: foundation, stdin: Buffer.from(input), stdout: "pipe", stderr: "inherit",
+  });
+  let table: MacOSDecisionCase[] | undefined;
+  for (const line of result.stdout.toString().trimEnd().split("\n")) {
+    if (!line) continue;
+    const { data, fileName, pos, severity } = JSON.parse(line) as {
+      data: string; fileName: string; pos: { line: number; column: number }; severity: string;
+    };
+    if (!data.startsWith(prefix)) {
+      console.log(`${fileName}:${pos.line}:${pos.column}: ${severity}: ${data.trimEnd()}`);
+    } else if (result.success) {
+      if (table !== undefined) throw Error("Lean 输出了多个 macOS 决策表");
+      table = JSON.parse(data.slice(prefix.length)) as MacOSDecisionCase[];
+    }
+  }
+  if (!result.success) throw Error(`Lean 验证失败 (${result.exitCode})`);
+  // 10 × 10 version pairs, each with 1 + 4 + 16 possible import lists.
+  if (table?.length !== 2100) throw Error("Lean macOS 决策表缺失或不完整");
+  for (const row of table) {
+    if (accepts(row.minOS, row.floor, row.needs) !== row.accepted) {
+      throw Error(`macOS 运行时判定与 Lean 不一致: ${JSON.stringify(row)}`);
+    }
+  }
+  console.log(`macOS 判定通过 ${table.length} 个 Lean 生成的用例`);
 }
 function verify({ name, dir, mod, targets, specs }: Scenario, requested: string, mutate: boolean) {
   run(["cargo", "hax", "extract", "--locked", name]);
