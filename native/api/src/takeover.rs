@@ -42,6 +42,8 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<Vec<DownloadRequest>, String> {
         return Ok(vec![DownloadRequest {
             url: joined,
             filename: String::new(),
+            name_hints: None,
+            browser_source: None,
             save_dir: str_field(&v, "saveDir"),
             referrer: str_field(&v, "referrer"),
             cookies: str_field(&v, "cookies"),

@@ -129,6 +129,9 @@ pub enum DownloadsCommand {
     TaskEditInfo {
         task_id: String,
     },
+    TaskRecoverySource {
+        task_id: String,
+    },
     /// Save changed properties in one optimistic transaction.
     EditTask(Box<fluxdown_protocol::EditTaskParams>),
     Create(Box<fluxdown_protocol::DaemonCreateTaskParams>),
@@ -328,6 +331,8 @@ pub enum DownloadsCommand {
     DefaultFileExists {
         file_name: String,
     },
+    /// Advisory duplicate URL and destination checks for the single-link download draft.
+    PreflightCreate(fluxdown_protocol::TaskCreatePreflightParams),
     /// 经 FluxCloud 把链接下发到账号内另一台设备（`agent.remote.dispatch`）。
     RemoteDispatch(RemoteDispatchParams),
     /// 下发到局域网已配对设备（`agent.link.dispatch`）。
@@ -396,12 +401,21 @@ impl DownloadsCommand {
     }
 }
 
+/// Only `origin` is safe for display; `url` is for explicit open/copy actions.
+pub struct BrowserRecoverySource {
+    pub task_url: String,
+    pub url: String,
+    pub origin: String,
+    pub first_request: bool,
+}
+
 pub enum DownloadsResult {
     Unit,
     /// 实际移除的未完成任务数，不含跳过项。
     CleanedUnfinished(usize),
     Value(serde_json::Value),
     TaskEditInfo(Box<fluxdown_protocol::TaskEditSnapshot>),
+    TaskRecoverySource(Option<BrowserRecoverySource>),
     TaskActivity(TaskActivityPage),
     /// 无记录（从未下载或已重新下载重置）时为 `None`。
     TaskSpeedHistory(Option<fluxdown_protocol::TaskSpeedHistoryDto>),
@@ -417,6 +431,8 @@ pub enum DownloadsResult {
     BtGuardEvidence(BtGuardEvidence),
     /// Rare, metadata-heavy payload stays boxed so every command result remains small.
     Preview(Box<fluxdown_protocol::ResolvePreviewResponse>),
+    /// Read-only advisory result for [`DownloadsCommand::PreflightCreate`].
+    CreatePreflight(fluxdown_protocol::TaskCreatePreflightResult),
     /// `FileIcon` 的 PNG 字节。
     FileIcon(Vec<u8>),
     /// `CreateMany` 的逐条结果（与请求条目同序）。

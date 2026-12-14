@@ -20,6 +20,7 @@ import { installBrowserDownloadNotices } from "./browser-downloads";
 import { installCaptureTracker } from "./capture-tracker";
 import {
   installIntercept,
+  isInterceptActive,
   setInterceptListenersActive,
   syncDownloadShelfState,
 } from "./intercept";
@@ -81,7 +82,7 @@ export function startBackground(): void {
   console.log("[FluxDown] Background service worker started");
 
   installSettingsCacheListener();
-  installRequestCache();
+  installRequestCache(isInterceptActive);
   installBypassKey();
   installTabState();
   installProbe({ siteWantsHooks });

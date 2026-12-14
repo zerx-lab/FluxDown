@@ -429,7 +429,8 @@ extension CreateTaskRequest {
             httpPassword: httpPassword,
             saveSiteAuth: saveSiteAuth,
             unattended: false,
-            offeredSaveDir: offeredSaveDir
+            offeredSaveDir: offeredSaveDir,
+            nameIsHint: false
         )
     }
 }

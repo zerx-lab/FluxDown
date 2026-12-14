@@ -8,7 +8,10 @@ use fluxdown_protocol::{AgentSnapshot, PowerAction, PowerStatusDto};
 use fluxdown_ui_i18n::{I18nCatalog, Translator};
 use serde_json::Value;
 
-use super::{TrayIconSource, TrayModel, TrayPort};
+use super::{
+    TrayIconSource, TrayModel, TrayPort,
+    quiet_batches::{QuietBatch, QuietBatches},
+};
 use crate::app_icon::IconStore;
 use crate::event_hub::AgentEventHub;
 
@@ -21,10 +24,13 @@ struct Inputs {
     power: PowerStatusDto,
     game_mode_active: bool,
     icon: AppIconChoice,
+    downloads: Option<(u32, u64)>,
+    quiet_batch: Option<QuietBatch>,
 }
 
 impl Inputs {
-    fn read(snapshot: &AgentSnapshot) -> Self {
+    fn read(snapshot: &AgentSnapshot, quiet_batch: Option<QuietBatch>) -> Self {
+        let stats = &snapshot.daemon.runtime_stats;
         Self {
             visible: snapshot.shell.tray_available && snapshot.shell.resident,
             locale: snapshot
@@ -37,6 +43,13 @@ impl Inputs {
             power: snapshot.power,
             game_mode_active: snapshot.game_mode.active,
             icon: crate::app_icon::choice_of(&snapshot.preferences),
+            downloads: snapshot.daemon_connected.then(|| {
+                (
+                    stats.active_tasks,
+                    u64::from(stats.pending_tasks) + u64::from(stats.retry_pending_tasks),
+                )
+            }),
+            quiet_batch,
         }
     }
 }
@@ -74,7 +87,7 @@ impl TrayPresenter {
         }
     }
 
-    pub(super) fn update(&mut self, events: &AgentEventHub) {
+    pub(super) fn update(&mut self, events: &AgentEventHub, quiet_batches: Option<&QuietBatches>) {
         let Self {
             port,
             translator,
@@ -87,7 +100,8 @@ impl TrayPresenter {
         let (Some(port), Some(translator)) = (port.as_ref(), translator.as_mut()) else {
             return;
         };
-        let inputs = events.inspect(Inputs::read);
+        let quiet_batch = quiet_batches.and_then(QuietBatches::latest);
+        let inputs = events.inspect(|snapshot| Inputs::read(snapshot, quiet_batch));
         #[cfg(windows)]
         let download_dot = events.tray_download_dot();
         let unchanged = last.as_ref() == Some(&inputs);
@@ -161,9 +175,30 @@ fn build(translator: &Translator, inputs: &Inputs, countdown_in_menu: bool) -> T
             _ => label.to_owned(),
         }
     });
+    let mut downloads_status = inputs.downloads.map_or_else(
+        || translator.text("trayDownloadsUnavailable").to_owned(),
+        |(active, waiting)| {
+            translator.text_with(
+                "trayDownloadsStatus",
+                &[
+                    ("active", &active.to_string()),
+                    ("waiting", &waiting.to_string()),
+                ],
+            )
+        },
+    );
+    if let Some(batch) = inputs.quiet_batch {
+        let summary =
+            batch.label(|key, count| translator.text_with(key, &[("count", &count.to_string())]));
+        downloads_status.push_str(" · ");
+        downloads_status
+            .push_str(&translator.text_with("quietBatchLatest", &[("summary", &summary)]));
+    }
     TrayModel {
         visible: inputs.visible,
         show_window: translator.text("trayShowWindow").to_owned(),
+        downloads_status,
+        failed_downloads: translator.text("trayFailedDownloads").to_owned(),
         settings: translator.text("settings").to_owned(),
         pause_all: translator.text("pauseAll").to_owned(),
         resume_all: translator.text("resumeAll").to_owned(),
@@ -208,6 +243,8 @@ mod tests {
             },
             game_mode_active: false,
             icon: AppIconChoice::Default,
+            downloads: None,
+            quiet_batch: None,
         };
         let model = build(&translator("zh"), &inputs, false);
         assert!(model.tooltip.contains("01:05"), "{}", model.tooltip);
@@ -250,6 +287,8 @@ mod tests {
                 },
                 game_mode_active: false,
                 icon: AppIconChoice::Default,
+                downloads: Some((0, 0)),
+                quiet_batch: None,
             };
             for locale in ["en", "zh"] {
                 let model = build(&translator(locale), &inputs, false);
@@ -270,6 +309,45 @@ mod tests {
                 assert!(!model.tooltip.contains(countdown_key), "{locale}");
             }
         }
+    }
+
+    #[test]
+    fn tray_summary_separates_active_work_from_disconnected_state() {
+        let mut snapshot = AgentSnapshot::default();
+        snapshot.daemon.runtime_stats.active_tasks = 2;
+        snapshot.daemon.runtime_stats.pending_tasks = 3;
+        snapshot.daemon.runtime_stats.retry_pending_tasks = 4;
+        let english = translator("en");
+        let disconnected = build(&english, &Inputs::read(&snapshot, None), true);
+        assert_eq!(disconnected.downloads_status, "Download status unavailable");
+
+        snapshot.daemon_connected = true;
+        let connected = build(&english, &Inputs::read(&snapshot, None), true);
+        assert_eq!(connected.downloads_status, "Active: 2 · Waiting: 7");
+        assert_eq!(connected.failed_downloads, "Failed Downloads");
+    }
+
+    #[tokio::test]
+    async fn tray_summary_retains_a_mixed_receipt_when_notifications_are_off() {
+        let receipts = QuietBatches::default();
+        receipts.record(1, 1);
+        receipts.record(2, 1);
+        let mixed = tokio::time::timeout(std::time::Duration::from_secs(3), receipts.next())
+            .await
+            .expect("receipt should settle after the quiet window");
+        assert_eq!(mixed.for_notification(false, false), None);
+        let model = build(
+            &translator("en"),
+            &Inputs::read(&AgentSnapshot::default(), receipts.latest()),
+            true,
+        );
+        assert!(
+            model
+                .downloads_status
+                .ends_with("Last silent intake: Added: 2 · Not added: 1"),
+            "{}",
+            model.downloads_status
+        );
     }
 
     #[test]

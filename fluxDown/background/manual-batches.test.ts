@@ -60,11 +60,11 @@ test("cancelling a mixed resource selection sends neither candidates nor files",
 test("a link selection over the per-request cap keeps one destination and sends all links in order", async () => {
   const { actions, chooseTarget, sendUrlChunk } = setup(remote);
 
-  expect(await actions.downloadManualUrls(links, referrer, tabId)).toEqual(sent);
+  expect(await actions.downloadManualUrls(links, referrer, tabId)).toEqual({ ...sent, acceptedBatchItems: links.length });
   expect(chooseTarget).toHaveBeenCalledTimes(1);
   expect(sendUrlChunk.mock.calls).toEqual([
-    [links.slice(0, 1000), referrer, tabId, remote],
-    [links.slice(1000), referrer, tabId, remote],
+    [links.slice(0, 1000), referrer, tabId, remote, 1, 0],
+    [links.slice(1000), referrer, tabId, remote, 0, 1_000],
   ]);
 });
 
@@ -73,7 +73,7 @@ test("a later successful link chunk does not erase earlier delivery uncertainty"
   sendUrlChunk.mockResolvedValueOnce({ ...sent, deliveryUncertain: true });
 
   expect(await actions.downloadManualUrls(links, referrer, tabId))
-    .toEqual({ ...sent, deliveryUncertain: true });
+    .toEqual({ ...sent, deliveryUncertain: true, acceptedBatchItems: links.length });
   expect(sendUrlChunk).toHaveBeenCalledTimes(2);
 });
 
@@ -91,5 +91,5 @@ test("a rejected link chunk stops the batch without choosing another destination
 
   expect(await actions.downloadManualUrls(links, referrer, tabId)).toEqual(rejected);
   expect(chooseTarget).toHaveBeenCalledTimes(1);
-  expect(sendUrlChunk.mock.calls).toEqual([[links.slice(0, 1000), referrer, tabId, remote]]);
+  expect(sendUrlChunk.mock.calls).toEqual([[links.slice(0, 1000), referrer, tabId, remote, 1, 0]]);
 });

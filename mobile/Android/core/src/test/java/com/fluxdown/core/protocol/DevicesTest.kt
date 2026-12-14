@@ -207,4 +207,16 @@ class DevicesTest {
         )
         assertEquals("""{"fingerprint":"fp","url":"u"}""", LinkDispatchParams("fp", "u").toJson().toJson())
     }
+
+    @Test
+    fun dispatchPreservesProvisionalBrowserNames() {
+        assertEquals(
+            """{"toDevice":"d","url":"u","fileName":"browser.zip","nameIsHint":true}""",
+            RemoteDispatchParams("d", "u", "browser.zip", nameIsHint = true).toJson().toJson(),
+        )
+        assertEquals(
+            """{"fingerprint":"fp","url":"u","fileName":"browser.zip","nameIsHint":true}""",
+            LinkDispatchParams("fp", "u", "browser.zip", nameIsHint = true).toJson().toJson(),
+        )
+    }
 }

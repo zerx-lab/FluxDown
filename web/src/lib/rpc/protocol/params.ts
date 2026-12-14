@@ -1,7 +1,7 @@
 // 各方法的 params / 非 DTO 结果类型（按 wire 名归类）。
 // daemon 端的 id 参数在服务端带别名（`id` / `taskId` / `queueId` / `groupId` 等价），这里统一用语义名。
 
-import type { PowerAction, PowerLowSpeedCondition, RemoteTaskDto, SyncAcceptAction, SyncCollectionPolicyDto } from './agent';
+import type { CategoryRouteDto, PowerAction, PowerLowSpeedCondition, RemoteTaskDto, SyncAcceptAction, SyncCollectionPolicyDto } from './agent';
 import type { JsonValue } from './common';
 import type { RpcErrorData } from './error';
 import type { ComponentKind, ComponentStatusDto } from './plugin';
@@ -515,6 +515,7 @@ export interface RemoteDispatchParams {
   toDevice: string;
   url: string;
   fileName?: string;
+  nameIsHint?: boolean;
   /** 省略 = 目标设备默认目录；给出时须为目标路径风格的绝对路径。 */
   saveDir?: string;
 }
@@ -641,6 +642,7 @@ export interface LinkDispatchParams {
   fingerprint: string;
   url: string;
   fileName?: string;
+  nameIsHint?: boolean;
   /** 省略 = 目标设备默认目录。 */
   saveDir?: string;
 }
@@ -713,6 +715,8 @@ export type CaptureSubmitResult =
 export interface CaptureResolveParams {
   transactionId: string;
   accepted: boolean;
+  /** 用户明确指定的文件名，即使与捕获预填值相同。 */
+  fileNameExplicit?: boolean;
   /** 不确认时 `true` = 没能接管（记 `failed`，扩展按失败回退），缺省 = 用户拒绝。 */
   failed?: boolean;
   /** 显式指定时，即使目录等于捕获表单的预填分类目录也禁止分类路由。 */

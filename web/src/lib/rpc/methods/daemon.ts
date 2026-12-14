@@ -35,6 +35,8 @@ import type {
   DaemonCreateTaskParams,
   DaemonCreateFromTorrentParams,
   DaemonDiagnosticsDescribe,
+  DaemonPreflightCreateParams,
+  DaemonPreflightCreateResult,
   DaemonRuntimeStatsDto,
   Ed2kServerSubRefreshResponse,
   FsDefaultFileExistsParams,
