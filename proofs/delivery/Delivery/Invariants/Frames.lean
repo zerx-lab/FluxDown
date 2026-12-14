@@ -35,12 +35,13 @@ noncomputable def replayFrames (cursor : U64) (spans : List (U64 × U64)) :
     List ReplayFrame → RustM ReplayResult
   | [] => .ok ⟨cursor, spans, []⟩
   | frame :: rest => do
-      let left ← coverage_start frame.sequence frame.previous
-      let verdict ← classify_frame frame.sameEpoch cursor frame.sequence left
+      let (verdict, next) ← frame_step frame.sameEpoch cursor frame.sequence frame.previous
       match verdict with
-      | .Skip => replayFrames cursor spans rest
-      | .Accept => replayFrames frame.sequence ((left, frame.sequence) :: spans) rest
-      | .Resync => .ok ⟨cursor, spans, frame :: rest⟩
+      | .Skip => replayFrames next spans rest
+      | .Accept =>
+        let left ← coverage_start frame.sequence frame.previous
+        replayFrames next ((left, next) :: spans) rest
+      | .Resync => .ok ⟨next, spans, frame :: rest⟩
 
 -- Independent numeric rules for the prefix processed before resync or end of input.
 inductive ReplayPrefix : U64 → List (U64 × U64) → List ReplayFrame →

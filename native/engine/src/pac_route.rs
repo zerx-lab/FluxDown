@@ -129,12 +129,7 @@ async fn apply_system(params: &mut DownloadParams, pac_url: &str) -> Option<Prox
 /// 出口改走代理后，多 CDN 钉定节点（直连 IP）与多网卡聚合（绑定本机网卡直连）
 /// 都会旁路代理，必须关闭。
 pub(crate) fn route_through_proxy(params: &mut DownloadParams) {
-    params.cdn.enabled = false;
-    if let Some(input) = params.multi_nic.as_ref().filter(|i| !i.blocked_by_proxy) {
-        let mut blocked = (**input).clone();
-        blocked.blocked_by_proxy = true;
-        params.multi_nic = Some(Arc::new(blocked));
-    }
+    restrict_direct_routes(params, false, false);
 }
 
 /// System 模式任务结束：以传输层失败告终时把经 PAC 选中的代理标坏 5 分钟。
@@ -378,10 +373,13 @@ async fn refine_auto(params: &mut DownloadParams, pac_url: &str) {
 /// Auto 起飞走代理时关多 CDN；存在备选路径（多路径）时多网卡聚合同样让位——
 /// 与 manager 对 Auto 多路径任务的折算一致。
 fn route_through_proxy_if_needed(params: &mut DownloadParams, start: RoutePath, multipath: bool) {
-    if start != RoutePath::Direct {
-        params.cdn.enabled = false;
-    }
-    if (start != RoutePath::Direct || multipath)
+    restrict_direct_routes(params, start == RoutePath::Direct, multipath);
+}
+
+fn restrict_direct_routes(params: &mut DownloadParams, direct: bool, multipath: bool) {
+    let cdn = &mut params.cdn;
+    (cdn.enabled, cdn.crowd) = crate::cdn::task_routes(cdn.enabled, cdn.crowd, direct, false);
+    if (!direct || multipath)
         && let Some(input) = params.multi_nic.as_ref().filter(|i| !i.blocked_by_proxy)
     {
         let mut blocked = (**input).clone();
@@ -545,10 +543,12 @@ mod tests {
 
         let mut blocked = params_for("http://dl.blocked.test/f.bin").await?;
         blocked.cdn.enabled = true;
+        blocked.cdn.crowd = true;
         let used = apply_with_pac_url(&mut blocked, PacRouting::System, &pac).await;
         assert_eq!(used.as_ref().map(|c| c.port), Some(18080));
         assert_eq!(blocked.proxy_config.port, 18080, "出口改走 PAC 代理");
         assert!(!blocked.cdn.enabled, "走代理后不得再用直连 IP 的多 CDN");
+        assert!(!blocked.cdn.crowd, "走代理后不得查询推荐或采样");
 
         let mut domestic = params_for("http://cdn.example.cn/f.bin").await?;
         assert!(
@@ -609,6 +609,7 @@ mod tests {
         };
 
         let mut domestic = params_for("https://cdn.example.cn/f.bin").await?;
+        domestic.cdn.crowd = true;
         domestic.auto_proxy = Some(ctx("cdn.example.cn"));
         apply_with_pac_url(&mut domestic, PacRouting::Auto, &pac).await;
         assert!(
@@ -616,6 +617,9 @@ mod tests {
             "系统代理路径与直连重合，不再竞速"
         );
         assert_eq!(domestic.proxy_config.mode, ProxyMode::None);
+        assert!(domestic.cdn.crowd);
+        route_through_proxy_if_needed(&mut domestic, SYSTEM_ROUTE, true);
+        assert!(!domestic.cdn.crowd);
 
         let mut blocked = params_for("https://dl.blocked.test/f.bin").await?;
         blocked.auto_proxy = Some(ctx("dl.blocked.test"));

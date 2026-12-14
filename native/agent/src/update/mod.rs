@@ -52,6 +52,10 @@ pub use self::release::{UpdateError, is_newer};
 use crate::egress::{Egress, EgressClient};
 use crate::event_hub::AgentEventHub;
 
+fn attach_member_token(plugin: bool, custom_headers: bool) -> bool {
+    !plugin && !custom_headers
+}
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(30);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -831,7 +835,12 @@ impl UpdateService {
                 discard_partial(&dir, &candidate.asset_name).await?;
             }
             let headers = match &authorization {
-                Some(header) if attempt.plugin.is_none() && attempt.headers.is_empty() => {
+                Some(header)
+                    if attach_member_token(
+                        attempt.plugin.is_some(),
+                        !attempt.headers.is_empty(),
+                    ) =>
+                {
                     std::slice::from_ref(header)
                 }
                 _ => attempt.headers.as_slice(),

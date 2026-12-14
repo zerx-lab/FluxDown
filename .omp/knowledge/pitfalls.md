@@ -356,6 +356,8 @@
 
 ## 构建与发布
 
+- **hax 提取同名库和二进制时，后写入的 LLBC 会覆盖库**。`native/agent/Cargo.toml` 用默认特性 `agent-bin` 控制二进制，`hax.toml` 的 `host` 仅提取库。空模块也能构建，验收须核对提取定义与源码坐标（`scripts/formal/main.ts`）。
+
 另见 AGENTS.md §4：`profile.release` 不设 `panic="abort"`、headless Web UI 编译期内嵌、iOS 依赖 dualstack-sockets 补丁。
 
 - **macOS 签名 / 公证 / 装订、TestFlight 上传对 Apple 侧瞬时错误必须退避重试，且公证拆为提交 / 等待 / 查询**：断网后只续等同一次公证提交，结论以 `notarytool info` 状态为准；TestFlight 只对瞬时错误（如 -19241 "A server error occurred"）重试，其余立即失败，避免掩盖真实签名错误 → `scripts/package_gpui_macos.sh::retry` / `stapler_retry`、`mobile/FluxDown/scripts/testflight.sh`（瞬时错误重试段）。

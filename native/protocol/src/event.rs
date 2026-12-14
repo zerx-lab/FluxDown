@@ -768,6 +768,12 @@ impl EventFrame {
     pub fn covers_from(&self) -> u64 {
         coverage_start(self.sequence, self.previous)
     }
+
+    /// 返回判定和处理后的游标。仅接受帧时推进，跳过或重同步时保持原位。
+    #[must_use]
+    pub fn transition(&self, epoch: &str, cursor: u64) -> (FrameVerdict, u64) {
+        frame_step(self.epoch == epoch, cursor, self.sequence, self.previous)
+    }
 }
 
 fn coverage_start(sequence: u64, previous: Option<u64>) -> u64 {
@@ -795,12 +801,22 @@ pub enum FrameVerdict {
 /// 前帧」的事件之间，重放一遍结果不变。
 #[must_use]
 pub fn judge_frame(epoch: &str, cursor: u64, frame: &EventFrame) -> FrameVerdict {
-    classify_frame(
-        frame.epoch == epoch,
-        cursor,
-        frame.sequence,
-        frame.covers_from(),
-    )
+    frame.transition(epoch, cursor).0
+}
+
+fn frame_step(
+    same_epoch: bool,
+    cursor: u64,
+    sequence: u64,
+    previous: Option<u64>,
+) -> (FrameVerdict, u64) {
+    let left = coverage_start(sequence, previous);
+    let verdict = classify_frame(same_epoch, cursor, sequence, left);
+    let next = match verdict {
+        FrameVerdict::Accept => sequence,
+        FrameVerdict::Skip | FrameVerdict::Resync => cursor,
+    };
+    (verdict, next)
 }
 
 fn classify_frame(same_epoch: bool, cursor: u64, sequence: u64, previous: u64) -> FrameVerdict {

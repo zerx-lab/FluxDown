@@ -6139,9 +6139,8 @@ async fn do_segment(
     }
     spec.confirm(&used);
     // 记录 SYS 租约实际连接的 HTTPS 对端（域名取跟随重定向后的最终 URL）。
-    if sys_lease
+    if crate::cdn::sys_peer_allowed(sys_lease, resp.url().scheme() == "https")
         && let Some(cell) = sys_peer
-        && resp.url().scheme() == "https"
         && let (Some(host), Some(addr)) = (resp.url().domain(), resp.remote_addr())
         && let Ok(mut slot) = cell.lock()
     {

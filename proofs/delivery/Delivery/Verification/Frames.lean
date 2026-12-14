@@ -17,6 +17,24 @@ theorem frame_spec (same : Bool) (cursor seq prev : U64) :
   cases same <;> simp [classify_frame]
   split_ifs <;> simp <;> scalar_tac
 
+theorem frame_step_spec : Spec.frame_step_spec := by
+  intro same cursor seq prev
+  obtain ⟨left, normalized, left_val⟩ := normalization_spec seq prev
+  have rules := frame_spec same cursor seq left
+  cases same with
+  | false =>
+    have verdict := rules.2.2.mpr (Or.inl rfl)
+    simp [frame_step, normalized, verdict]
+  | true =>
+    by_cases old : seq.val ≤ cursor.val
+    · have verdict := rules.2.1.mpr ⟨rfl, old⟩
+      simp [frame_step, normalized, verdict, old]
+    · by_cases covers : coverageStartValue seq prev ≤ cursor.val
+      · have verdict := rules.1.mpr ⟨rfl, by omega, by omega⟩
+        simp [frame_step, normalized, verdict, old, covers]
+      · have verdict := rules.2.2.mpr (Or.inr ⟨by omega, by omega⟩)
+        simp [frame_step, normalized, verdict, old, covers]
+
 theorem replay_spec (cursor seq prev older left : U64)
     (ha : classify_frame true cursor seq prev = .ok .Accept) (h : older.val ≤ seq.val) :
     cursor.val < seq.val ∧ classify_frame true seq older left = .ok .Skip := by

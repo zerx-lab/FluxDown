@@ -68,6 +68,11 @@ use super::text::{
 };
 use super::types::{MAX_DIRECT_CANDIDATES, PeerCandidate, PeerRecord, TransportKind};
 
+// 拒绝配对和批准普通配对不同：前者不入册，后者入册但不授予控制权。
+fn pairing_grant(approved: bool, requested: bool) -> Option<bool> {
+    if approved { Some(requested) } else { None }
+}
+
 /// 配对协议版本。`hello` 与其回复都携带它，两端必须逐字相等，否则一律
 /// [`LinkError::UnsupportedVersion`]——不提供向下兼容的握手形态。
 pub const PAIRING_PROTOCOL_VERSION: u32 = 2;
@@ -921,9 +926,8 @@ impl PairingResponder {
         else {
             return Err(LinkError::SessionExpired);
         };
-        if !decision {
-            return Err(LinkError::RejectedByPeer);
-        }
+        let grants_control =
+            pairing_grant(decision, request_control).ok_or(LinkError::RejectedByPeer)?;
 
         let now = now_unix();
         // 入册前再截断一次：地址已在 hello 里校验过，这里只是确保候选表有界。
@@ -945,7 +949,7 @@ impl PairingResponder {
             paired_at: now,
             last_seen_at: now,
             app_version,
-            grants_control: request_control,
+            grants_control,
             ..PeerRecord::default()
         }))
     }

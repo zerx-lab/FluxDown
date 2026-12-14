@@ -5,6 +5,10 @@ defaultTargets = ["Foundation"]
 [[lean_lib]]
 name = "Foundation"
 
+[[lean_lib]]
+name = "Policy"
+srcDir = ".."
+
 [[require]]
 name = "aeneas"
 git = "https://github.com/pereq-dev/aeneas"

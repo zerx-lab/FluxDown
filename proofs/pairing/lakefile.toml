@@ -1,0 +1,11 @@
+name = "Pairing"
+version = "0.1.0"
+defaultTargets = ["Pairing"]
+packagesDir = "../foundation/.lake/packages"
+
+[[lean_lib]]
+name = "Pairing"
+
+[[require]]
+name = "Foundation"
+path = "../foundation"

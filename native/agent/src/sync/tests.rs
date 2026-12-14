@@ -2740,6 +2740,21 @@ mod collection_sync {
             harness.state.lock().await.collection_policies[RSS_SOURCES_SCOPE],
             policy
         );
+        let requested = SyncCollectionPolicyDto {
+            sync_credentials: true,
+            ..policy
+        };
+        assert!(
+            harness
+                .service
+                .set_collection_policy(PLUGINS_SCOPE, requested)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            harness.state.lock().await.collection_policies[PLUGINS_SCOPE],
+            policy
+        );
         harness.finish().await;
     }
 

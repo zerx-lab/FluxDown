@@ -5,6 +5,7 @@ backend = "lean"
 package = "fluxdown_protocol"
 include = [
     "fluxdown_protocol::event::classify_frame",
+    "fluxdown_protocol::event::frame_step",
     "fluxdown_protocol::event::coverage_start",
     "fluxdown_protocol::event::sample_is_stale",
     "fluxdown_protocol::event::runtime_retained",
@@ -33,9 +34,43 @@ include = [
     "fluxdown_engine::ed2k::hash::part_span",
     "fluxdown_engine::ed2k::hash::is_single_block",
     "fluxdown_engine::cdn::auto_max_nodes",
+    "fluxdown_engine::cdn::discard_on_change",
+    "fluxdown_engine::cdn::task_routes",
+    "fluxdown_engine::cdn::aggregation_requested",
+    "fluxdown_engine::cdn::sys_peer_allowed",
+    "fluxdown_engine::cdn::node_pool::sys_sample_allowed",
     "fluxdown_engine::bt_guard::events::evidence_allowed",
+    "fluxdown_engine::rss::schedule::cooldown_seconds",
+    "fluxdown_engine::rss::schedule::site_admission",
+    "fluxdown_engine::rss::schedule::due_deadline",
 ]
 output-dir = "../../proofs/engine"
+
+[scenario.host]
+backend = "lean"
+package = "fluxdown_agent"
+no-default-features = true
+include = [
+    "fluxdown_agent::sync::scope::credential_allowed",
+    "fluxdown_agent::sync::scope::credential_step",
+    "fluxdown_agent::cloud::upload_allowed",
+    "fluxdown_agent::cloud::client::member_eligible",
+    "fluxdown_agent::update::attach_member_token",
+    "fluxdown_agent::update::automatic::idle_step",
+    "fluxdown_agent::update::automatic::silent_candidate",
+    "fluxdown_agent::update::automatic::silent_preferences",
+    "fluxdown_agent::update::automatic::task_idle",
+]
+output-dir = "../../proofs/host"
+
+[scenario.pairing]
+backend = "lean"
+package = "fluxdown_link"
+include = [
+    "fluxdown_link::manager::control_allowed",
+    "fluxdown_link::pairing::pairing_grant",
+]
+output-dir = "../../proofs/pairing"
 
 [tools]
 aeneas = "build-2b9e3ea"

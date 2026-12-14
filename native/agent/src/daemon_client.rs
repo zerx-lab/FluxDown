@@ -21,7 +21,7 @@ use fluxdown_protocol::{
     ApplicationErrorCode, CancelRequestParams, DaemonEvent, DaemonSnapshot, ErrorReason,
     EventFrame, FrameVerdict, METHOD_NOT_FOUND_CODE, RequestId, RpcErrorData, RpcErrorObject,
     RpcNotification, RpcRequest, RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot,
-    SnapshotBody, TablePage, TableSync, WsServerMsg, judge_frame,
+    SnapshotBody, TablePage, TableSync, WsServerMsg,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -1644,10 +1644,12 @@ const TABLE_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const TABLE_PAGE_REQUEST_ID: i64 = 5;
 
 /// 快照以前的通知可跳过；快照以后的缺口或 epoch 更换必须重新握手。判定见
-/// [`judge_frame`]：转发者合并过的帧覆盖区间可以越过游标，不再要求恰好 `cursor + 1`。
+/// [`EventFrame::transition`]：转发者合并过的帧覆盖区间可以越过游标，不再要求恰好 `cursor + 1`。
 /// `Ok(None)` = 已被覆盖、丢弃；`Ok(Some)` = 接受并已推进游标。
 fn admit_frame(cursor: &mut (String, u64), frame: EventFrame) -> Result<Option<EventFrame>, ()> {
-    match judge_frame(&cursor.0, cursor.1, &frame) {
+    let (verdict, next) = frame.transition(&cursor.0, cursor.1);
+    cursor.1 = next;
+    match verdict {
         FrameVerdict::Skip => return Ok(None),
         FrameVerdict::Resync => {
             if frame.epoch == cursor.0 {
@@ -1664,7 +1666,6 @@ fn admit_frame(cursor: &mut (String, u64), frame: EventFrame) -> Result<Option<E
         }
         FrameVerdict::Accept => {}
     }
-    cursor.1 = frame.sequence;
     Ok(Some(frame))
 }
 

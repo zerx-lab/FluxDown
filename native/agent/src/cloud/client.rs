@@ -43,6 +43,10 @@ const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 pub(super) const DISPATCH_PATH: &str = "/api/v1/tasks/dispatch";
 pub(crate) const OFFLINE_TASKS_PATH: &str = "/api/v1/offline/tasks";
 
+fn member_eligible(legacy_issuer: bool, official_issuer: bool, unlimited: bool) -> bool {
+    (legacy_issuer || official_issuer) && unlimited
+}
+
 fn requires_create_receipt(method: &Method, path: &str) -> bool {
     *method == Method::POST && matches!(path, DISPATCH_PATH | OFFLINE_TASKS_PATH)
 }
@@ -987,16 +991,24 @@ impl CloudClient {
             .await
             .credentials
             .as_ref()
-            .filter(|credentials| credentials.issuer.is_empty() || credentials.issuer == official)
-            .and_then(|credentials| credentials.session.as_ref())
-            .and_then(|session| {
-                session
-                    .entitlements
-                    .0
-                    .get(crate::update::DOWNLOAD_UNLIMITED)
-            })
-            .and_then(serde_json::Value::as_bool)
-            == Some(true);
+            .is_some_and(|credentials| {
+                let unlimited = credentials
+                    .session
+                    .as_ref()
+                    .and_then(|session| {
+                        session
+                            .entitlements
+                            .0
+                            .get(crate::update::DOWNLOAD_UNLIMITED)
+                    })
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+                member_eligible(
+                    credentials.issuer.is_empty(),
+                    credentials.issuer == official,
+                    unlimited,
+                )
+            });
         if !member {
             return None;
         }

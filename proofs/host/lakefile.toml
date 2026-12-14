@@ -1,0 +1,11 @@
+name = "Host"
+version = "0.1.0"
+defaultTargets = ["Host"]
+packagesDir = "../foundation/.lake/packages"
+
+[[lean_lib]]
+name = "Host"
+
+[[require]]
+name = "Foundation"
+path = "../foundation"

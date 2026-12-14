@@ -15,3 +15,23 @@ pub(crate) use avatar::{
 };
 pub use client::{CloudClient, CloudError};
 pub(crate) use client::{CloudRequestFailure, CloudSocket, OFFLINE_TASKS_PATH, RequestEpoch};
+
+pub(crate) fn daemon_flag(events: &crate::event_hub::AgentEventHub, key: &str) -> bool {
+    events.inspect(|snapshot| {
+        match snapshot
+            .daemon
+            .config
+            .values
+            .get(key)
+            .map(|value| value.trim())
+        {
+            Some("true" | "1") => true,
+            Some("false" | "0") => false,
+            _ => fluxdown_protocol::daemon_config_default(key) == "true",
+        }
+    })
+}
+
+pub(crate) fn upload_allowed(enabled: bool, authenticated: bool) -> bool {
+    enabled && authenticated
+}

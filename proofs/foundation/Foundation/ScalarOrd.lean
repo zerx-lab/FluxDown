@@ -67,4 +67,39 @@ namespace CoreModels.core
   · simp [h]
   · simp [compare_gt_iff_gt.mpr h, not_le.mpr h]
 
+-- Rust 要求反向区间 panic，合法区间返回闭区间内的截断值。
+theorem scalar_clamp {ty} (x lo hi : UScalar ty) :
+    mkUOrd.clamp x lo hi =
+      if hi.val < lo.val then .fail .panic
+      else .ok (if x.val ≤ lo.val then lo else if x.val ≤ hi.val then x else hi) := by
+  unfold cmp.Ord.clamp
+  rcases lt_trichotomy lo.val hi.val with h | h | h
+  · have c : mkUOrd.cmp lo hi = .ok .Less := by simp [mkUOrd, compare_lt_iff_lt.mpr h]
+    simp [c, not_lt.mpr h.le]
+    split_ifs <;> simp_all
+    omega
+  · have c : mkUOrd.cmp lo hi = .ok .Equal := by simp [mkUOrd, h]
+    rw [c]
+    simp [UScalar.eq_of_val_eq h]
+    split_ifs <;> simp_all
+  · have c : mkUOrd.cmp lo hi = .ok .Greater := by simp [mkUOrd, compare_gt_iff_gt.mpr h]
+    simp [c, h]
+
+theorem signed_clamp {ty} (x lo hi : IScalar ty) :
+    mkIOrd.clamp x lo hi =
+      if hi.val < lo.val then .fail .panic
+      else .ok (if x.val ≤ lo.val then lo else if x.val ≤ hi.val then x else hi) := by
+  unfold cmp.Ord.clamp
+  rcases lt_trichotomy lo.val hi.val with h | h | h
+  · have c : mkIOrd.cmp lo hi = .ok .Less := by simp [mkIOrd, compare_lt_iff_lt.mpr h]
+    simp [c, not_lt.mpr h.le]
+    split_ifs <;> simp_all
+    omega
+  · have c : mkIOrd.cmp lo hi = .ok .Equal := by simp [mkIOrd, h]
+    rw [c]
+    simp [IScalar.eq_of_val_eq h]
+    split_ifs <;> simp_all
+  · have c : mkIOrd.cmp lo hi = .ok .Greater := by simp [mkIOrd, compare_gt_iff_gt.mpr h]
+    simp [c, h]
+
 end CoreModels.core

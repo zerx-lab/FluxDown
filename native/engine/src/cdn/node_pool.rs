@@ -61,6 +61,10 @@ const EWMA_ALPHA: f64 = 0.3;
 /// 64KB，其吞吐主要反映请求开销而非链路容量）。
 const MIN_SAMPLE_BYTES: u64 = 256 * 1024;
 
+fn sys_sample_allowed(node: usize, direct: bool, link: bool, bytes: u64, timed: bool) -> bool {
+    node == 0 && direct && !link && bytes >= MIN_SAMPLE_BYTES && timed
+}
+
 /// 冷路径通过完成段直接初始化速率时的最小字节与最小时长：避免 256 KiB 小段把
 /// TCP/TLS/TTFB 建连耗时算进链路稳态带宽。
 const MIN_COLD_REPORT_BYTES: u64 = crate::path_scheduler::EXPLORE_MIN_PIECE as u64;
@@ -417,12 +421,13 @@ impl NodePool {
         let (Some(db), Some(peer)) = (self.sys_sample_db.get(), peer) else {
             return;
         };
-        if lease.node_id != 0
-            || lease.route != RoutePath::Direct
-            || lease.link.is_some()
-            || bytes < MIN_SAMPLE_BYTES
-            || elapsed.is_zero()
-        {
+        if !sys_sample_allowed(
+            lease.node_id,
+            lease.route == RoutePath::Direct,
+            lease.link.is_some(),
+            bytes,
+            !elapsed.is_zero(),
+        ) {
             return;
         }
         let rate = bytes as f64 / elapsed.as_secs_f64();

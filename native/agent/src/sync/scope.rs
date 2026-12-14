@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use fluxdown_protocol::sync_collections::collection_scope_of;
+use fluxdown_protocol::sync_collections::{
+    PLUGIN_SETTINGS_SCOPE, RSS_SOURCES_SCOPE, WEBHOOK_ENDPOINTS_SCOPE, collection_scope_of,
+};
 use fluxdown_protocol::{
     AgentEvent, CUSTOM_THEMES_KEY, SYNC_SETTING_SPECS, SettingOwner, SettingSpec,
     SyncCollectionPolicyDto, SyncGroup, SyncScopeDto, SyncScopeGroupDto, SyncScopeItemDto,
@@ -15,6 +17,45 @@ use super::catalog::entry_too_large;
 use super::collections::{is_collection_scope, purge_credentials};
 use super::{SyncError, SyncService};
 use crate::state::{AgentState, PersistedSyncEntry};
+
+// 端上确认后才提交本机开关。未列入的集合（包括插件安装和未来新增集合）默认拒绝。
+enum CredentialScope {
+    Rss,
+    Webhook,
+    PluginSettings,
+    Other,
+}
+
+fn credential_scope(key: &str) -> CredentialScope {
+    match key {
+        RSS_SOURCES_SCOPE => CredentialScope::Rss,
+        WEBHOOK_ENDPOINTS_SCOPE => CredentialScope::Webhook,
+        PLUGIN_SETTINGS_SCOPE => CredentialScope::PluginSettings,
+        _ => CredentialScope::Other,
+    }
+}
+
+fn credential_allowed(scope: CredentialScope, opted_in: bool) -> bool {
+    match scope {
+        CredentialScope::Rss | CredentialScope::Webhook | CredentialScope::PluginSettings => {
+            opted_in
+        }
+        CredentialScope::Other => false,
+    }
+}
+
+fn credential_step(scope: CredentialScope, previous: bool, requested: bool) -> (bool, bool) {
+    let share = credential_allowed(scope, requested);
+    (share, previous && !share)
+}
+
+pub(super) fn effective_policy(
+    key: &str,
+    mut policy: SyncCollectionPolicyDto,
+) -> SyncCollectionPolicyDto {
+    policy.sync_credentials = credential_allowed(credential_scope(key), policy.sync_credentials);
+    policy
+}
 
 impl SyncService {
     /// 同步范围树。
@@ -36,11 +77,20 @@ impl SyncService {
         let edited_at = self.cloud.server_now_ms();
         let status = {
             let mut state = self.cloud.lock_epoch(epoch).await?;
-            let previous = state
+            let current = state
                 .collection_policies
-                .insert(collection.to_owned(), policy)
-                .unwrap_or_default();
-            if previous.sync_credentials && !policy.sync_credentials {
+                .entry(collection.to_owned())
+                .or_default();
+            let (sync_credentials, purge) = credential_step(
+                credential_scope(collection),
+                current.sync_credentials,
+                policy.sync_credentials,
+            );
+            *current = SyncCollectionPolicyDto {
+                sync_credentials,
+                ..policy
+            };
+            if purge {
                 purge_credentials(&mut state, collection, edited_at);
             }
             state.refresh_sync_projection();

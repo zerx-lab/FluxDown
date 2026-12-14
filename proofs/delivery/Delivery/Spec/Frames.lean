@@ -16,6 +16,16 @@ def frame_spec : Prop :=
     (classify_frame same cursor seq prev = .ok .Resync ↔
       same = false ∨ (cursor.val < seq.val ∧ cursor.val < prev.val))
 
+-- 实际消费端的一步，包括缺省端点、换代优先级和游标的提交。
+def frame_step_spec : Prop :=
+  ∀ (same : Bool) (cursor seq : U64) (prev : core.option.Option U64),
+    frame_step same cursor seq prev = .ok
+      (if same then
+        if seq.val ≤ cursor.val then (.Skip, cursor)
+        else if coverageStartValue seq prev ≤ cursor.val then (.Accept, seq)
+        else (.Resync, cursor)
+      else (.Resync, cursor))
+
 -- 合并帧可跨越快照。游标推进后，同一帧及更早的帧都不会被二次应用。
 def replay_spec : Prop :=
   ∀ (cursor seq prev older left : U64),

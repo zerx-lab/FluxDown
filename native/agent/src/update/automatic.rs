@@ -49,7 +49,9 @@ impl UpdateService {
             let ready = self.lock().status.phase == UpdatePhase::Ready;
             let eligible =
                 ready && self.silent_update_allowed(&shell) && !self.recovery_required().await;
-            if eligible && idle {
+            let (install, next_idle) = idle_step(idle, eligible);
+            idle = next_idle;
+            if install {
                 // Resolve the original executable BEFORE replacing it (Linux /proc/self/exe
                 // otherwise points at the renamed old binary).
                 match restart::background_agent() {
@@ -71,9 +73,6 @@ impl UpdateService {
                     }
                     Err(error) => tracing::warn!(%error, "cannot plan background update restart"),
                 }
-                idle = false;
-            } else {
-                idle = eligible;
             }
         }
     }
@@ -88,34 +87,28 @@ impl UpdateService {
     pub(super) fn silent_update_ready(&self, shell: &ShellState, events: &AgentEventHub) -> bool {
         let core = self.lock();
         let status = &core.status;
-        if !matches!(status.phase, UpdatePhase::Ready | UpdatePhase::Installing)
-            || status.manual_reason.is_some()
-            || !silent_install_kind(status.install_kind)
-            || core.declined_auto.as_deref() == Some(status.latest_version.as_str())
-        {
-            return false;
-        }
-        shell.ui_clients() == 0
-            && events.inspect(|snapshot| {
-                snapshot.preferences.values.get(PREF_SILENT_UPDATE)
-                    == Some(&serde_json::Value::Bool(true))
-                    && snapshot.preferences.values.get(PREF_AUTO_CHECK)
-                        != Some(&serde_json::Value::Bool(false))
-                    && snapshot
-                        .preferences
-                        .values
-                        .get(super::PREF_CHANNEL)
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("stable")
-                        == status.channel
-                    && snapshot
-                        .preferences
-                        .values
-                        .get(fluxdown_protocol::update_prompt::SKIPPED_VERSION_KEY)
-                        .and_then(serde_json::Value::as_str)
-                        != Some(status.latest_version.as_str())
-                    && engine_idle(snapshot)
-            })
+        silent_candidate(
+            matches!(status.phase, UpdatePhase::Ready | UpdatePhase::Installing),
+            status.manual_reason.is_some(),
+            silent_install_kind(status.install_kind),
+            core.declined_auto.as_deref() == Some(status.latest_version.as_str()),
+            shell.ui_clients() != 0,
+        ) && events.inspect(|snapshot| {
+            let prefs = &snapshot.preferences.values;
+            silent_preferences(
+                prefs.get(PREF_SILENT_UPDATE) == Some(&serde_json::Value::Bool(true)),
+                prefs.get(PREF_AUTO_CHECK) != Some(&serde_json::Value::Bool(false)),
+                prefs
+                    .get(super::PREF_CHANNEL)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("stable")
+                    == status.channel,
+                prefs
+                    .get(fluxdown_protocol::update_prompt::SKIPPED_VERSION_KEY)
+                    .and_then(serde_json::Value::as_str)
+                    == Some(status.latest_version.as_str()),
+            ) && engine_idle(snapshot)
+        })
     }
 
     pub(super) fn background_idle(&self, shell: &ShellState) -> bool {
@@ -124,6 +117,29 @@ impl UpdateService {
         };
         shell.ui_clients() == 0 && events.captures_idle() && events.inspect(engine_idle)
     }
+}
+
+// 连续两次满足条件才安装；尝试后重新累计，避免失败时每个 tick 重试。
+fn idle_step(idle: bool, eligible: bool) -> (bool, bool) {
+    (idle && eligible, !idle && eligible)
+}
+
+fn silent_candidate(
+    ready: bool,
+    manual: bool,
+    desktop: bool,
+    declined: bool,
+    windows: bool,
+) -> bool {
+    ready && !manual && desktop && !declined && !windows
+}
+
+fn silent_preferences(opt_in: bool, auto_check: bool, same_channel: bool, skipped: bool) -> bool {
+    opt_in && auto_check && same_channel && !skipped
+}
+
+fn task_idle(status: i32, seeding: i32) -> bool {
+    matches!(status, 2..=4) && !matches!(seeding, 1 | 8)
 }
 
 fn silent_install_kind(kind: UpdateInstallKind) -> bool {
@@ -148,10 +164,10 @@ fn engine_idle(snapshot: &AgentSnapshot) -> bool {
         && stats.active_tasks == 0
         && stats.pending_tasks == 0
         && stats.retry_pending_tasks == 0
-        && !daemon
+        && daemon
             .tasks
             .iter()
-            .any(|task| !matches!(task.status, 2..=4) || matches!(task.seeding_status, 1 | 8))
+            .all(|task| task_idle(task.status, task.seeding_status))
 }
 
 impl AutomaticInstall {

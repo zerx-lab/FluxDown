@@ -24,11 +24,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use fluxdown_protocol::{AgentEvent, DaemonEvent, EventFrame, ServiceEvent, daemon_config_default};
+use fluxdown_protocol::{AgentEvent, DaemonEvent, EventFrame, ServiceEvent};
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use crate::cloud::CloudApi;
+use crate::cloud::{CloudApi, daemon_flag, upload_allowed};
 use crate::daemon_client::DaemonClient;
 use crate::egress::Egress;
 use crate::event_hub::AgentEventHub;
@@ -199,16 +199,6 @@ async fn dispatch(
     }
 }
 
-/// 布尔设置键的当前值；daemon 快照里没有（尚未载入）时取协议默认值。
-fn flag(events: &AgentEventHub, key: &str) -> bool {
-    let value = events.inspect(|snapshot| snapshot.daemon.config.values.get(key).cloned());
-    match value.as_deref().map(str::trim) {
-        Some("true" | "1") => true,
-        Some("false" | "0") => false,
-        _ => daemon_config_default(key) == "true",
-    }
-}
-
 async fn sleep_until(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
@@ -240,7 +230,7 @@ async fn cloud_loop(
             retry_at = None;
         }
         let request = signals.take_cloud();
-        if !flag(events, KEY_CLOUD_ENABLED) {
+        if !daemon_flag(events, KEY_CLOUD_ENABLED) {
             retry_at = None;
             continue;
         }
@@ -294,7 +284,8 @@ async fn evidence_loop(
                 continue;
             }
         }
-        if !flag(events, KEY_REPORT_ENABLED) || !cloud.is_authenticated().await {
+        let logged_in = cloud.is_authenticated().await;
+        if !upload_allowed(daemon_flag(events, KEY_REPORT_ENABLED), logged_in) {
             // 未开启上报或未登录：不弹出（daemon 侧上限自然丢旧），已保留的也不再发送。
             uploader.clear();
             continue;

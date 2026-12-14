@@ -61,9 +61,31 @@ pub fn crowd_enabled() -> bool {
 /// 撤回尚未上报的数据）。
 pub fn set_crowd_enabled(enabled: bool, db: &Db) {
     let was = CROWD_ENABLED.swap(enabled, Ordering::Relaxed);
-    if was && !enabled {
+    if discard_on_change(was, enabled) {
         telemetry::discard(db);
     }
+}
+
+fn discard_on_change(was: bool, enabled: bool) -> bool {
+    was && !enabled
+}
+
+pub(crate) fn task_routes(
+    multi: bool,
+    crowd: bool,
+    direct: bool,
+    ignore_tls: bool,
+) -> (bool, bool) {
+    let trusted = direct && !ignore_tls;
+    (multi && trusted, crowd && trusted)
+}
+
+fn aggregation_requested(multi: bool, crowd: bool, ranged: bool) -> bool {
+    (multi || crowd) && ranged
+}
+
+pub(crate) fn sys_peer_allowed(sys_lease: bool, https: bool) -> bool {
+    sys_lease && https
 }
 
 /// 任务级聚合输入——manager 在任务起飞时按全局设置与任务上下文折算。
@@ -148,7 +170,7 @@ fn aggregation_gates_open(
     input: &CdnTaskInput,
     range_verified: bool,
 ) -> Option<(String, u16)> {
-    if !(input.enabled || input.crowd) || !range_verified {
+    if !aggregation_requested(input.enabled, input.crowd, range_verified) {
         return None;
     }
     let parsed = reqwest::Url::parse(url).ok()?;

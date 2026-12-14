@@ -12,7 +12,7 @@ use fluxdown_protocol::{
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::cloud::{CloudApi, CloudError};
+use crate::cloud::{CloudApi, CloudError, daemon_flag, upload_allowed};
 use crate::daemon_client::DaemonClient;
 use crate::event_hub::AgentEventHub;
 
@@ -136,9 +136,17 @@ impl CdnWorker {
         Ok(())
     }
 
+    async fn can_upload(&self) -> bool {
+        let authenticated = self.cloud.is_authenticated().await;
+        upload_allowed(
+            daemon_flag(&self.events, "cdn_crowd_enabled"),
+            authenticated,
+        )
+    }
+
     async fn upload_reports(&self) -> Result<(), WorkerError> {
         // 云端上报接口需要登录；未登录时不触达 daemon（避免空闲周期性读库）。
-        if !self.cloud.is_authenticated().await {
+        if !self.can_upload().await {
             return Ok(());
         }
         let lease: Option<CdnReportLeaseDto> = self
@@ -155,6 +163,10 @@ impl CdnWorker {
         for (index, batch) in lease.samples.chunks(REPORT_BATCH_SIZE).enumerate() {
             if index > 0 {
                 tokio::time::sleep(REPORT_BATCH_GAP).await;
+            }
+            // 领取租约或批间等待期间可能已撤销授权。
+            if !self.can_upload().await {
+                return Ok(());
             }
             self.cloud.cdn_report(&json!({ "samples": batch })).await?;
         }

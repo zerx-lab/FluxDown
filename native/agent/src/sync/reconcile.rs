@@ -84,11 +84,14 @@ impl SyncService {
             return Err(SyncError::AccountChanged);
         }
         Ok((
-            state
-                .collection_policies
-                .get(scope)
-                .copied()
-                .unwrap_or_default(),
+            super::scope::effective_policy(
+                scope,
+                state
+                    .collection_policies
+                    .get(scope)
+                    .copied()
+                    .unwrap_or_default(),
+            ),
             state.sync_url_safe.clone(),
         ))
     }

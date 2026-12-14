@@ -13169,10 +13169,15 @@ impl DownloadManager {
         user_agent: &str,
     ) -> crate::cdn::CdnTaskInput {
         use crate::proxy_config::ProxyMode;
-        let unproxied_tls = !ignore_tls_errors && task_proxy.mode == ProxyMode::None;
+        let (enabled, crowd) = crate::cdn::task_routes(
+            self.cdn_multi_enabled,
+            self.cdn_crowd_enabled,
+            task_proxy.mode == ProxyMode::None,
+            ignore_tls_errors,
+        );
         crate::cdn::CdnTaskInput {
-            enabled: self.cdn_multi_enabled && unproxied_tls,
-            crowd: self.cdn_crowd_enabled && unproxied_tls,
+            enabled,
+            crowd,
             max_nodes: self
                 .cdn_max_nodes
                 .clamp(0, crate::cdn::MAX_NODES_LIMIT as i32) as usize,

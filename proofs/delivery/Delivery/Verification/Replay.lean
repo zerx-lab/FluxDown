@@ -25,17 +25,18 @@ theorem coverage_spec {start finish : U64} {frames : List (U64 × U64)}
 
 theorem replay_trace_spec : Spec.replay_trace_spec := by
   intro frames start cursor spans history
+  have step := frame_step_spec
+  unfold Spec.frame_step_spec at step
   induction frames generalizing cursor spans with
   | nil => exact ⟨⟨cursor, spans, []⟩, rfl, ⟨[], rfl, .empty⟩, history, trivial⟩
   | cons frame pending ih =>
     obtain ⟨left, normalized, left_val⟩ := normalization_spec frame.sequence frame.previous
     have verdicts := frame_spec frame.sameEpoch cursor frame.sequence left
     by_cases skips : frame.sameEpoch = true ∧ frame.sequence.val ≤ cursor.val
-    · have verdict := verdicts.2.1.mpr skips
-      obtain ⟨result, done, ⟨processed, input_eq, trace⟩, kept, stop⟩ :=
+    · obtain ⟨result, done, ⟨processed, input_eq, trace⟩, kept, stop⟩ :=
         @ih cursor spans history
       refine ⟨result, ?_, ⟨frame :: processed, ?_, .skipped skips.1 skips.2 trace⟩, kept, stop⟩
-      · simpa [replayFrames, normalized, verdict] using done
+      · simpa [replayFrames, step, skips.1, skips.2] using done
       · exact congrArg (List.cons frame) input_eq
     · by_cases accept : frame.sameEpoch = true ∧
         coverageStartValue frame.sequence frame.previous ≤ cursor.val ∧
@@ -46,7 +47,8 @@ theorem replay_trace_spec : Spec.replay_trace_spec := by
           @ih frame.sequence ((left, frame.sequence) :: spans)
             (.step history (by simpa only [accept.1] using verdict))
         refine ⟨result, ?_, ⟨frame :: processed, ?_, ?_⟩, kept, stop⟩
-        · simpa [replayFrames, normalized, verdict] using done
+        · simpa [replayFrames, step, accept.1, not_le.mpr accept.2.2,
+            accept.2.1, normalized] using done
         · exact congrArg (List.cons frame) input_eq
         · exact .accepted accept.1 left_val covers accept.2.2 trace
       · have reason : frame.sameEpoch = false ∨
@@ -59,7 +61,10 @@ theorem replay_trace_spec : Spec.replay_trace_spec := by
             cases h : frame.sameEpoch <;> simp_all
         have verdict := verdicts.2.2.mpr (by simpa [left_val] using reason)
         refine ⟨⟨cursor, spans, frame :: pending⟩, ?_, ⟨[], rfl, .empty⟩, history, ?_⟩
-        · simp [replayFrames, normalized, verdict]
+        · rcases reason with changed | ⟨advances, gap⟩
+          · simp [replayFrames, step, changed]
+          · cases same : frame.sameEpoch <;>
+              simp [replayFrames, step, same, not_le.mpr advances, not_le.mpr gap]
         · exact ⟨reason, left, normalized, verdict⟩
 
 end Delivery

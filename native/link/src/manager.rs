@@ -15,6 +15,10 @@
 //! - **连通性维护**：名册非空且本机可被局域网访问时常驻 mDNS 存在性广播；宿主发现设备长时间
 //!   离线时可调用 [`LinkManager::browse_for`] 短时浏览，线索用于下一轮拨号。
 
+fn control_allowed(granted: bool, revoked: bool) -> bool {
+    granted && !revoked
+}
+
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicUsize, Ordering};
@@ -1801,7 +1805,7 @@ impl LinkManager {
             .store
             .get(fingerprint)
             .await?
-            .filter(|record| record.controllable && !record.revoked)
+            .filter(|record| control_allowed(record.controllable, record.revoked))
             .ok_or(LinkError::NotPaired)?;
         super::crypto::control_credential(
             &record.link_secret,
@@ -1823,8 +1827,7 @@ impl LinkManager {
                 return None;
             }
         };
-        (record.grants_control
-            && !record.revoked
+        (control_allowed(record.grants_control, record.revoked)
             && super::crypto::verify_control_credential(
                 &record.link_secret,
                 &record.fingerprint,
