@@ -215,7 +215,13 @@ impl UrlForm {
     ) -> Self {
         let http = url_kind(&current_url) == Some(UrlKind::Http);
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(strings.change_url_placeholder.clone())
+            let input = InputState::new(window, cx)
+                .placeholder(target.strings.change_url_placeholder.clone());
+            if http {
+                input
+            } else {
+                input.default_value(current_url.clone())
+            }
         });
         let watch = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -273,14 +279,13 @@ impl UrlForm {
 
 impl Render for UrlForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.translator.read(cx);
-        let progress_hint = if url_has_prefix(&self.current_url, &["ftp://"]) {
-            "webChangeUrlRestartHint"
-        } else {
+        let t = self.target.translator.read(cx);
+        let http = !matches!(self.source, SourceLookup::NotApplicable);
+        let progress_hint = if http {
             "webChangeUrlProgressHint"
+        } else {
+            "webChangeUrlRestartHint"
         };
-        let paste_hint: SharedString = t.text("webChangeUrlPasteHint").into();
-        let progress_hint: SharedString = t.text(progress_hint).into();
         form(cx)
             .when(http, |form| {
                 form.child(render_browser_source(&self.source, &self.target, t, cx))
@@ -288,13 +293,13 @@ impl Render for UrlForm {
             .child(form_field(
                 self.target.strings.change_url_label.clone(),
                 Input::new(&self.input).control(cx).w_full(),
-                Some(paste_hint),
+                http.then(|| t.text("webChangeUrlPasteHint").into()),
                 cx,
             ))
             .when_some(self.error.clone(), |this, error| {
                 this.child(field_error(error, cx))
             })
-            .child(field_hint(progress_hint, cx))
+            .child(field_hint(t.text(progress_hint).to_owned(), cx))
     }
 }
 

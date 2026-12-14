@@ -5,6 +5,7 @@ import type { ReactNode } from 'react'
 import { byteUnit, useFileSizeUnits } from '../../../lib/fileSizeUnits'
 import { useT } from '../../../i18n'
 import type { TFunction } from '../../../i18n'
+import { copyText } from '../../../lib/copy'
 import { RpcError, TASK_STATUS, rpc, useTask, useTasksLoading } from '../../../lib/rpc'
 import { RPC_ERROR_KEYS, rpcErrorKind, rpcErrorText } from '../../../lib/rpcErrorText'
 import type { TaskDto } from '../../../lib/rpc'
@@ -58,6 +59,7 @@ function SingleFieldDialog({
   errors,
   timeoutKey,
   onClose,
+  intro,
   afterField,
   describeError = rpcErrorText,
 }: {
@@ -71,6 +73,7 @@ function SingleFieldDialog({
   errors: Readonly<Record<string, string>>
   timeoutKey?: string
   onClose: () => void
+  intro?: ReactNode
   afterField?: string
   describeError?: (error: unknown, t: TFunction) => string
 }) {
@@ -202,14 +205,15 @@ function ChangeUrlBody({ taskId, task }: { taskId: string; task: TaskDto }) {
       label={t('webChangeUrlLabel')}
       placeholder={t('webChangeUrlPlaceholder')}
       okLabel={t('webChangeUrl')}
-      initial=""
-      hint={t('webChangeUrlPasteHint')}
-      afterField={t(/^https?:\/\//i.test(url) ? 'webChangeUrlProgressHint' : 'webChangeUrlRestartHint')}
+      initial={http ? '' : task.url}
+      intro={http ? <BrowserRecoveryContext key={taskUrl} taskId={taskId} taskUrl={taskUrl} /> : undefined}
+      hint={http ? t('webChangeUrlPasteHint') : undefined}
+      afterField={t(http ? 'webChangeUrlProgressHint' : 'webChangeUrlRestartHint')}
       describeError={describeChangeUrlError}
       errors={CHANGE_URL_ERRORS}
       onClose={closeChangeUrl}
       submit={async (next) => {
-        if (next === url) return
+        if (next === task.url) return
         await rpc.daemon.task.changeUrl({ taskId, url: next })
         await resumeIfFailed(taskId, task.status === TASK_STATUS.error)
       }}
@@ -226,7 +230,6 @@ function describeChangeUrlError(error: unknown, t: TFunction): string {
     default: return t(RPC_ERROR_KEYS[rpcErrorKind(error)])
   }
 }
-
 
 function BrowserRecoveryContext({ taskId, taskUrl }: { taskId: string; taskUrl: string }) {
   const t = useT()
