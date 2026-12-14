@@ -12260,6 +12260,8 @@ impl DownloadManager {
             file_name,
             name_hint,
             fresh_download,
+            name_is_hint,
+            browser_source,
             segments,
             cookies,
             referrer,
