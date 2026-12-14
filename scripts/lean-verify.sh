@@ -14,13 +14,13 @@ audit() {
   printf '\n#check %s\n' "$1"
   cat <<EOF
 run_cmd do
-  let name := "$1".toName
-  let .thmInfo _ ← Lean.getConstInfo name | throwError "{name} is not a theorem"
-  let axioms ← Lean.collectAxioms name
-  for ax in axioms do
+  let checkedTheorem := "$1".toName
+  let .thmInfo _ ← Lean.getConstInfo checkedTheorem | throwError "{checkedTheorem} is not a theorem"
+  let proofAxioms ← Lean.collectAxioms checkedTheorem
+  for ax in proofAxioms do
     unless [\`propext, \`Quot.sound, \`Classical.choice].contains ax do
-      throwError "{name} depends on unapproved axiom {ax}"
-  Lean.logInfo m!"{name} axioms: {axioms}"
+      throwError "{checkedTheorem} depends on unapproved axiom {ax}"
+  Lean.logInfo m!"{checkedTheorem} axioms: {proofAxioms}"
 EOF
 }
 
