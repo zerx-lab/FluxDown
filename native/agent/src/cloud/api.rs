@@ -107,7 +107,11 @@ impl CloudApi {
             .await
     }
 
-    pub(crate) async fn dispatch_remote(&self, body: Value) -> Result<Value, CloudRequestFailure> {
+    pub(crate) async fn dispatch_remote(
+        &self,
+        body: Value,
+        may_have_sent: Option<&mut bool>,
+    ) -> Result<Value, CloudRequestFailure> {
         self.client
             .authenticated_with_delivery(
                 Method::POST,
@@ -115,7 +119,7 @@ impl CloudApi {
                 Some(super::client::RequestBody::Json(body)),
                 self.request_epoch(),
                 None,
-                None,
+                may_have_sent,
             )
             .await
     }

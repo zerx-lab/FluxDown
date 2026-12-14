@@ -30,12 +30,13 @@ export function QuickDownload(props: { onSent?: () => void; channel?: "remote" }
       const res = await sendAction<"downloadUrls">({ action: "downloadUrls", urls: [value], channel: props.channel });
       if (res?.cancelled) {
         showToast(t("remote.manualCancelled"));
-      } else if (res?.deliveryUncertain) {
-        showToast(t("notify.deliveryUncertainDetail"));
       } else if (res?.success) {
-        showToast(t("popup.quickDownload.sent"), "success");
+        if (res.warning || res.deliveryUncertain) showToast(res.warning || t("notify.deliveryUncertainDetail"));
+        else showToast(t("popup.quickDownload.sent"), "success");
         setUrl("");
         props.onSent?.();
+      } else if (res?.warning || res?.deliveryUncertain) {
+        showToast(res.warning || t("notify.deliveryUncertainDetail"));
       } else {
         showToast(res?.message || t("popup.quickDownload.failed"), "error");
       }

@@ -358,11 +358,15 @@ struct PreferencesProtocolTests {
     @Test @MainActor func hostStateExposesDecodedPreferences() {
         var state = HostState()
         #expect(state.preferences.values.isEmpty)
+        #expect(state.preferencesSnapshot == nil)
+        state.sections[HostSection.agentPreferences] = Data(#"{"revision":0,"values":{}}"#.utf8)
+        #expect(state.preferencesSnapshot == AgentPreferencesDto())
         state.sections[HostSection.agentPreferences] = Data(#"{"revision":3,"values":{"ui.show_activity_rss":false}}"#.utf8)
         #expect(state.preferences.revision == 3)
         #expect(!state.preferences.bool("ui.show_activity_rss", default: true))
         state.sections[HostSection.agentPreferences] = Data("not json".utf8)
         #expect(state.preferences.values.isEmpty)
+        #expect(state.preferencesSnapshot == nil)
     }
 
     // MARK: - 分类

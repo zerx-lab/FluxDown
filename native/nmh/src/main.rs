@@ -1266,13 +1266,7 @@ fn serve(raw: &[u8], link: &mut AppLink) -> io::Result<()> {
     let msg_id = parsed.as_ref().map_or(0, |m| m.msg_id);
     let action = parsed.as_ref().map_or("", |m| m.action.as_str());
     let is_no_launch = is_no_launch_action(action);
-    let prewrite_failure = if matches!(action, "download" | "batch_download") {
-        "app_not_reached"
-    } else {
-        "app_not_running"
-    };
 
-    // No-launch actions only do a direct connect (no App launch for status/query checks).
     if link.pipe.is_none() {
         link.pipe = connect_for_request(is_no_launch, &mut link.last_launch);
     }
@@ -1290,40 +1284,48 @@ fn serve(raw: &[u8], link: &mut AppLink) -> io::Result<()> {
         };
     }
 
-    // Take the handle out; it is put back only if this message's
-    // write/read round-trip proves the connection healthy.
+    // Older extensions treat only app_not_reached as safe to retry or fall back
+    // for captures; app_not_running means the download may already have started.
+    let (not_delivered, delivery_uncertain) = match action {
+        "download" | "batch_download" => ("app_not_reached", "app_not_running"),
+        "task_op" | "open_file" | "reveal_file" => {
+            ("native_request_not_delivered", "native_delivery_uncertain")
+        }
+        _ => ("app_not_running", "native_delivery_uncertain"),
+    };
+
+    // Take the handle out; only put it back after receiving the reply.
     let Some(mut p) = link.pipe.take() else {
-        return respond_status(false, prewrite_failure, msg_id);
+        return respond_status(false, not_delivered, msg_id);
     };
 
     // A stale connection can fail before accepting any bytes. Retry only in that case,
     // and only once. After a partial write or a missing reply, delivery is uncertain.
-    let write_result = match p.write_message(raw) {
+    let written = match p.write_message(raw) {
         Err(AppWriteError::NotStarted(error)) => {
             log(&format!("pipe write did not start ({error}), reconnecting"));
             drop(p);
             let Some(fresh) = connect_for_request(is_no_launch, &mut link.last_launch) else {
-                return respond_status(false, prewrite_failure, msg_id);
+                return respond_status(false, not_delivered, msg_id);
             };
             p = fresh;
             p.write_message(raw)
         }
         result => result,
     };
-    match write_result {
+    match written {
         Ok(()) => {}
         Err(AppWriteError::NotStarted(error)) => {
             log(&format!(
                 "pipe write after reconnect did not start ({error})"
             ));
-            return respond_status(false, prewrite_failure, msg_id);
+            return respond_status(false, not_delivered, msg_id);
         }
         Err(AppWriteError::Uncertain(error)) => {
             log(&format!(
                 "pipe write failed after starting ({error}), dropping connection"
             ));
-            // Unlike app_not_reached, app_not_running is ambiguous for downloads.
-            return respond_status(false, "app_not_running", msg_id);
+            return respond_status(false, delivery_uncertain, msg_id);
         }
     }
 
@@ -1336,7 +1338,7 @@ fn serve(raw: &[u8], link: &mut AppLink) -> io::Result<()> {
         }
         Err(e) => {
             log(&format!("pipe read failed ({}), dropping connection", e));
-            respond_status(false, "app_not_running", msg_id)
+            respond_status(false, delivery_uncertain, msg_id)
         }
     }
 }
@@ -1345,6 +1347,39 @@ fn serve(raw: &[u8], link: &mut AppLink) -> io::Result<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broken_pipe_allows_retry_only_before_the_first_byte() {
+        struct DisconnectAfter {
+            accepted: usize,
+        }
+
+        impl Write for DisconnectAfter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let written = self.accepted.min(bytes.len());
+                if written == 0 {
+                    return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                }
+                self.accepted -= written;
+                Ok(written)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        assert!(matches!(
+            write_app_frame(&mut DisconnectAfter { accepted: 0 }, b"request"),
+            Err(AppWriteError::NotStarted(error)) if error.kind() == io::ErrorKind::BrokenPipe
+        ));
+        for accepted in [2, 5] {
+            assert!(matches!(
+                write_app_frame(&mut DisconnectAfter { accepted }, b"request"),
+                Err(AppWriteError::Uncertain(error)) if error.kind() == io::ErrorKind::BrokenPipe
+            ));
+        }
+    }
 
     #[test]
     fn no_launch_set_covers_ping_and_task_panel_actions() {
@@ -1569,25 +1604,17 @@ mod tests {
         }
 
         #[test]
-        fn app_frame_is_only_unsent_if_no_bytes_were_written() {
-            let mut failed_immediately = FailingWriter {
-                fail_at: 1,
-                operations: 0,
-                bytes: Vec::new(),
-            };
-            assert!(matches!(
-                write_app_frame(&mut failed_immediately, b"{}"),
-                Err(AppWriteError::NotStarted(_))
-            ));
-
+        fn write_zero_leaves_an_app_frame_unsent_only_if_no_bytes_were_written() {
             let mut output = [0; 5];
-            for accepted in [0, 2, 4, 5] {
-                let result = write_app_frame(&mut &mut output[..accepted], b"{}");
-                if accepted == 0 {
-                    assert!(matches!(result, Err(AppWriteError::NotStarted(_))));
-                } else {
-                    assert!(matches!(result, Err(AppWriteError::Uncertain(_))));
-                }
+            assert!(matches!(
+                write_app_frame(&mut &mut output[..0], b"{}"),
+                Err(AppWriteError::NotStarted(error)) if error.kind() == io::ErrorKind::WriteZero
+            ));
+            for accepted in [2, 4, 5] {
+                assert!(matches!(
+                    write_app_frame(&mut &mut output[..accepted], b"{}"),
+                    Err(AppWriteError::Uncertain(error)) if error.kind() == io::ErrorKind::WriteZero
+                ));
             }
         }
 

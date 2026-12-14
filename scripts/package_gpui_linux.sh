@@ -62,11 +62,16 @@ APPDIR="$WORK/AppDir"
 stage_bins "$APPDIR"
 install -m 0644 "$DESKTOP_FILE" "$APPDIR/com.fluxdown.app.desktop"
 install -m 0644 "$ICON" "$APPDIR/com.fluxdown.app.png"
+install -m 0755 "$REPO/packaging/linux/appimage-integrate.sh" "$APPDIR/appimage-integrate"
 cat >"$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
 if [ "${1:-}" = "--autostart" ]; then
   exec "$HERE/fluxdown-agent" "$@"
+fi
+if [ -n "${APPIMAGE:-}" ] && ! "$HERE/appimage-integrate" "$APPIMAGE" \
+  "$HERE/com.fluxdown.app.desktop" "$HERE/com.fluxdown.app.png"; then
+  echo "FluxDown: could not register the AppImage desktop entry" >&2
 fi
 "$HERE/fluxdown-desktop" "$@"
 status=$?

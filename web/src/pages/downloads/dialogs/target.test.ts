@@ -1,17 +1,29 @@
 import { describe, expect, test } from 'bun:test'
-import type { CloudDevice, LinkDeviceInfo } from '../../../lib/rpc'
 import { RpcError, transportError } from '../../../lib/rpc/error'
+import type { CloudDevice, LinkDeviceInfo, PendingCaptureDto } from '../../../lib/rpc'
+import { appendLiteralEntries, captureEntry, dispatchInput, editUrlDraft, parseEntries, parseManualInput, parseUrlDraft } from './model'
 import {
   buildRemoteTargets,
+  captureAllowsRemote,
+  captureContextUnavailable,
+  captureGroup,
   checkRemoteSaveDir,
   dispatchRoute,
   dispatchSequentially,
+  inferredDestinationStillApplies,
   linkDispatchParams,
+  LOCAL_TARGET,
+  localCaptureSaveDir,
+  markUnsentCaptures,
+  reconcileCaptures,
+  remainingCaptureGroups,
   remoteDispatchParams,
+  resolveDownloadDestination,
   resolveTargetValue,
+  routedCaptureParams,
 } from './target'
+import type { CaptureDeliveryEvidence } from './target'
 import { mergeDevices } from '../model/devices'
-import { appendLiteralEntries, captureEntry, dispatchInput, editUrlDraft, parseUrlDraft } from './model'
 
 function link(over: Partial<LinkDeviceInfo>): LinkDeviceInfo {
   return { fingerprint: 'fp', name: 'Phone', online: true, pairedAt: 0, lastSeenAt: 0, revoked: false, ...over }
@@ -32,6 +44,172 @@ function cloud(over: Partial<CloudDevice>): CloudDevice {
     ...over,
   }
 }
+
+for (const nested of ['magnet:?xt=embedded', 'ed2k://|file|embedded|']) {
+  test(`a capture containing ${nested} confirms its original URL and exact route`, () => {
+    const url = `https://host.test/a.zip?next=${nested}`
+    const capture: PendingCaptureDto = {
+      transactionId: 'tx', url, fileName: 'report.pdf', suggestedTarget: 'link:fp',
+      createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '', hasCookies: false, headerNames: [],
+    }
+    const draft = appendLiteralEntries({ text: '', literalUrls: new Set() }, [captureEntry(url, capture.fileName)])
+    const { entries } = parseManualInput(draft.text, draft.literalUrls)
+    expect(inferredDestinationStillApplies('link:fp', [capture], entries, false)).toBe(true)
+    expect(routedCaptureParams(capture, entries[0]!, '')).toEqual({
+      transactionId: 'tx', accepted: true, routeTarget: 'link:fp', fileNameExplicit: true,
+      request: { url, fileName: 'report.pdf', saveDir: '' },
+    })
+    expect(routedCaptureParams(capture, { url, fileName: 'report.pdf', nameIsHint: true }, '')).toEqual({
+      transactionId: 'tx', accepted: true, routeTarget: 'link:fp', fileNameExplicit: false,
+      request: { url, fileName: '', saveDir: '' },
+    })
+    expect(parseEntries(`Link: ${nested}`, false).map((entry) => entry.url)).toEqual([nested])
+  })
+}
+
+test('routed captures stay bound to their live paired alias and keep browser context local', () => {
+  const targets = buildRemoteTargets([cloud({ deviceId: 'dev' })],
+    [link({ cloudDeviceId: 'dev' })], { cloud: true, local: true })
+  const target = targets[0]!
+  const capture: PendingCaptureDto = {
+    transactionId: 'capture', url: 'https://host.test/a.zip', fileName: '',
+    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '',
+    hasCookies: false, headerNames: [], suggestedTarget: 'link:fp',
+  }
+  expect(captureAllowsRemote(capture, target, targets)).toBe(true)
+  const removed = buildRemoteTargets([cloud({ deviceId: 'dev' })], [], { cloud: true, local: true })
+  expect(captureAllowsRemote(capture, removed[0]!, removed)).toBe(false)
+  expect(captureAllowsRemote(capture, removed[0]!, removed, true)).toBe(true)
+  expect(routedCaptureParams(capture, { url: capture.url }, '', removed[0]!.value).routeTarget).toBe('cloud:dev')
+  expect(captureAllowsRemote({ ...capture, hasCookies: true }, target, targets)).toBe(false)
+  expect(captureAllowsRemote({ ...capture, headerNames: ['Authorization'] }, target, targets)).toBe(false)
+  expect(captureAllowsRemote({ ...capture, routingError: 'captureRoutingContextRequired' }, target, targets)).toBe(false)
+  expect(captureAllowsRemote({ ...capture, referrer: 'https://host.test/source' }, target, targets)).toBe(false)
+})
+
+test('capture dialogs defer different rule destinations without taking over manual links', () => {
+  const base: PendingCaptureDto = {
+    transactionId: 'a', url: 'https://host.test/a.zip', fileName: '',
+    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '', hasCookies: false, headerNames: [],
+  }
+  const a = { ...base, suggestedTarget: 'cloud:a' }
+  const b = { ...base, transactionId: 'b', suggestedTarget: 'cloud:b' }
+  const plain = { ...base, transactionId: 'plain' }
+  expect(captureGroup([a, b, plain], [], true)).toEqual([a])
+  expect(captureGroup([b, plain], [a], false)).toEqual([])
+  expect(captureGroup([b, plain], [], false)).toEqual([plain])
+  expect(captureGroup([b, plain], [], true)).toEqual([b])
+  const duplicate = { ...a, transactionId: 'repeated-a' }
+  expect(captureGroup([a, duplicate, b, plain], [], true)).toEqual([a])
+  expect(remainingCaptureGroups([duplicate, b, plain])).toBe(3)
+  expect(remainingCaptureGroups([a, duplicate, { ...a, url: 'https://host.test/b.zip' }])).toBe(2)
+})
+
+test('a sidebar device draft leaves captures for a separate confirmation, even before the first URL', () => {
+  const capture: PendingCaptureDto = {
+    transactionId: 'rule', url: 'https://host.test/a.zip', fileName: '',
+    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '/sender',
+    hasCookies: false, headerNames: [], suggestedTarget: 'cloud:rule',
+  }
+  expect(captureGroup([capture], [], true, { explicitTarget: 'link:sidebar' })).toEqual([])
+  expect(captureGroup([capture], [], true, { explicitTarget: 'cloud:rule' })).toEqual([])
+  expect(captureGroup([capture], [], true)).toEqual([capture])
+})
+
+test('explicit capture folders do not take over a manual draft or mix with category prefills', () => {
+  const capture: PendingCaptureDto = {
+    transactionId: 'explicit', url: 'https://host.test/a.zip', fileName: '',
+    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '/sender',
+    saveDirExplicit: true, hasCookies: false, headerNames: [],
+  }
+  const category = { ...capture, transactionId: 'category', url: 'https://host.test/b.zip', saveDirExplicit: false }
+  expect(captureGroup([capture], [], false)).toEqual([])
+  expect(captureGroup([capture, category], [], true)).toEqual([capture])
+  const targets = buildRemoteTargets([cloud({ deviceId: 'dev' })], [], { cloud: true, local: true })
+  expect(captureAllowsRemote(capture, targets[0]!, targets, true)).toBe(false)
+  expect(captureAllowsRemote(category, targets[0]!, targets, true)).toBe(true)
+})
+
+test('category prefills group together without sharing a destination, while explicit directories split', () => {
+  const video: PendingCaptureDto = {
+    transactionId: 'video', url: 'https://host.test/a.mp4', fileName: '',
+    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '/Videos', hasCookies: false, headerNames: [],
+  }
+  const archive = { ...video, transactionId: 'archive', url: 'https://host.test/b.zip', saveDir: '/Archives', saveDirExplicit: false }
+  const uncategorized = { ...video, transactionId: 'other', url: 'https://host.test/c.txt', saveDir: '' }
+  const captures = [video, archive, uncategorized]
+  expect(captureGroup(captures, [], true)).toEqual(captures)
+  expect(captureGroup([archive, uncategorized], [video], false)).toEqual([archive, uncategorized])
+  expect(remainingCaptureGroups(captures)).toBe(1)
+  expect(captures.map((capture) => localCaptureSaveDir(capture, '/Videos', true))).toEqual([
+    '/Videos', '/Archives', '',
+  ])
+  expect(captures.map((capture) => localCaptureSaveDir(capture, '/Chosen', false))).toEqual([
+    '/Chosen', '/Chosen', '/Chosen',
+  ])
+  const explicitlyFiled = captures.map((capture) => ({ ...capture, saveDirExplicit: true }))
+  expect(captureGroup(explicitlyFiled, [], true)).toEqual([explicitlyFiled[0]!])
+  expect(remainingCaptureGroups(explicitlyFiled)).toBe(3)
+})
+
+test('a lost routed receipt stays bound to a live transaction, not to a later capture of its URL', () => {
+  const capture: PendingCaptureDto = {
+    transactionId: 'sent', url: 'https://host.test/a.zip', fileName: '',
+    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '',
+    hasCookies: false, headerNames: [], suggestedTarget: 'cloud:rule',
+  }
+  const next = { ...capture, transactionId: 'next' }
+  const rejected = { ...capture, routingError: 'captureRoutingDispatchFailed' as const }
+  const live = reconcileCaptures([capture], [next, rejected])
+  expect(live.captures).toEqual([rejected])
+  expect(live.retiredUrls.has(capture.url)).toBe(false)
+
+  const gone = reconcileCaptures(live.captures, [next])
+  expect(gone.captures).toEqual([])
+  expect(gone.retiredUrls).toEqual(new Set([capture.url]))
+  expect(captureGroup([next], gone.captures, true, { urlsAlreadyShown: new Set([capture.url]) })).toEqual([])
+  expect(captureGroup([next], [], true)).toEqual([next])
+})
+
+test('a restart retires the lost receipt but cannot turn never-sent captures into plain URLs', async () => {
+  const first: PendingCaptureDto = {
+    transactionId: 'first', url: 'https://host.test/first', fileName: '', suggestedTarget: 'cloud:dev',
+    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '', hasCookies: false, headerNames: [],
+  }
+  const unsent = { ...first, transactionId: 'unsent', url: 'https://host.test/unsent' }
+  const later = { ...first, transactionId: 'later', url: 'https://host.test/later' }
+  const captures = [first, unsent, later]
+  const summary = await dispatchSequentially(captures, async (capture) => {
+    if (capture === first) throw transportError('no receipt', 'timeout', 'receiptLost')
+    throw transportError('not connected', 'unavailable', 'notSent')
+  }, new AbortController().signal, () => {})
+  expect(summary.uncertain).toEqual([first])
+  const delivery = markUnsentCaptures(captures, summary.unsent, new Map<string, CaptureDeliveryEvidence>([['first', 'receiptLost']]))
+  const afterRestart = reconcileCaptures(captures, [], delivery)
+  expect(afterRestart.retiredUrls).toEqual(new Set([first.url]))
+  expect(afterRestart.captures).toEqual([unsent, later])
+  expect(captureContextUnavailable(unsent, [], delivery)).toBe(true)
+  expect(captureContextUnavailable(later, [], delivery)).toBe(true)
+
+  const duplicate = { ...unsent, transactionId: 'new' }
+  const afterDuplicate = reconcileCaptures(afterRestart.captures, [duplicate], delivery)
+  expect(afterDuplicate.captures).toEqual([unsent, later])
+  expect(captureContextUnavailable(unsent, [duplicate], delivery)).toBe(true)
+  expect(captureGroup([duplicate], afterDuplicate.captures, false)).toEqual([])
+  expect(captureContextUnavailable(unsent, [unsent], delivery)).toBe(false)
+})
+
+test('an oversized range does not erase the previously inferred destination', () => {
+  const capture: PendingCaptureDto = {
+    transactionId: 'rule', url: 'https://host.test/video.mp4', fileName: '', suggestedTarget: 'cloud:dev',
+    createdAtUnixMs: 0, fileSize: 0, referrer: '', saveDir: '', hasCookies: false, headerNames: [],
+  }
+  const draft = parseManualInput(`${capture.url}\nhttps://host.test/video[1-9999].mp4`)
+  expect(draft.entries).toEqual([])
+  expect(inferredDestinationStillApplies('cloud:dev', [capture], draft.entries, draft.rangeLimitExceeded)).toBe(true)
+  const removed = parseManualInput('https://host.test/other.mp4')
+  expect(inferredDestinationStillApplies('cloud:dev', [capture], removed.entries, removed.rangeLimitExceeded)).toBe(false)
+})
 
 describe('远端保存目录校验', () => {
   test('空目录 = 目标默认目录，任何风格都合法', () => {
@@ -188,6 +366,17 @@ describe('目标列表', () => {
     expect(targets[0]?.linkFingerprint).toBe('a')
   })
 
+  test('retry keeps the explicit destination unavailable rather than choosing an alias or local', () => {
+    const cloudDevices = [cloud({ deviceId: 'dev' })]
+    const attached = [link({ cloudDeviceId: 'dev' })]
+    const prior = buildRemoteTargets(cloudDevices, attached, presence, false)
+    expect(resolveDownloadDestination('link:fp', prior, true, false).target?.value).toBe('link:fp')
+    const afterRosterChange = buildRemoteTargets(cloudDevices, attached, presence)
+    expect(resolveDownloadDestination('link:fp', afterRosterChange, true, false)).toEqual({ target: null, unavailable: true })
+    expect(resolveDownloadDestination('link:fp', [], true, false)).toEqual({ target: null, unavailable: true })
+    expect(resolveDownloadDestination(LOCAL_TARGET, afterRosterChange, true, false)).toEqual({ target: null, unavailable: false })
+  })
+
   test('合并后整表同名消歧：云 id / 指纹短码', () => {
     const cloudDevices = [cloud({ deviceId: 'dev-AAAA1111', name: 'PC' })]
     const linked = [link({ fingerprint: 'fp-bbbb2222', name: ' pc ' }), link({ fingerprint: 'fp-cc', name: '' })]
@@ -237,7 +426,7 @@ describe('目标列表', () => {
       return `task-${url}`
     }, new AbortController().signal, () => {})
     expect(seen).toEqual(urls)
-    expect(result).toEqual({ ok: 599, uncertain: 0, failed: [{ item: urls[127], reason: failure }], unsent: [] })
+    expect(result).toEqual({ ok: 599, failed: [{ item: urls[127], reason: failure }], uncertain: [], unsent: [], disconnected: false })
   })
 
   test('stops before the next RPC and reports the result of the in-flight request', async () => {
@@ -248,12 +437,15 @@ describe('目标列表', () => {
     const result = await dispatchSequentially(urls, async (url) => {
       sent.push(url)
       await Promise.resolve()
-      if (url === 'second') controller.abort()
+      if (url === 'second') {
+        controller.abort()
+        return undefined
+      }
       return `task-${url}`
     }, controller.signal, (done) => progress.push(done))
     expect(sent).toEqual(['first', 'second'])
     expect(progress).toEqual([1, 2])
-    expect(result).toEqual({ ok: 2, uncertain: 0, failed: [], unsent: ['third'] })
+    expect(result).toEqual({ ok: 1, failed: [], uncertain: ['second'], unsent: ['third'], disconnected: false })
   })
 
   test('retains only proven refusals after a mixed dispatch batch', async () => {
@@ -261,10 +453,9 @@ describe('目标列表', () => {
       new RpcError({ code: -32000, message: 'unavailable', data: { code: 'unavailable', retryable: true, reason, dispatchNotDelivered } })
     const responses = [
       ['accepted', 'task-id'],
+      ['capture-accepted', true],
       ['malformed', ' '],
-      ['disconnect', transportError('connection closed', 'unavailable', undefined, true)],
-      ['timeout', transportError('timed out', 'timeout', undefined, true)],
-      ['not-connected', transportError('not connected', 'unavailable')],
+      ['timeout', transportError('timed out', 'timeout', 'receiptLost')],
       ['legacy-unavailable', unavailable()],
       ['not-delivered', unavailable(undefined, true)],
       ['legacy-rate-limit', unavailable('rateLimited')],
@@ -272,7 +463,7 @@ describe('目标列表', () => {
       ['legacy-invalid', new RpcError({ code: -32000, message: 'invalid argument', data: { code: 'invalidArgument', retryable: false } })],
       ['legacy-not-found', new RpcError({ code: -32000, message: 'not found', data: { code: 'notFound', retryable: false } })],
       ['legacy-unauthorized', new RpcError({ code: -32000, message: 'unauthorized', data: { code: 'unauthorized', retryable: false, reason: 'sessionExpired' } })],
-      ['uncertain', unavailable('dispatchDeliveryUncertain')],
+      ['uncertain', unavailable('dispatchDeliveryUncertain', true)],
       ['offline', unavailable('targetDeviceOffline')],
       ['broken-error', new RpcError({ code: -32000, message: 'malformed failure' })],
       ['remote-code-collision', new RpcError({ code: -32001, message: 'remote failure' })],
@@ -287,8 +478,35 @@ describe('目标列表', () => {
       return reply
     }, new AbortController().signal, () => {})
     expect(sent).toEqual(responses.map(([item]) => item))
-    expect(result.ok).toBe(1)
-    expect(result.uncertain).toBe(12)
-    expect(result.failed.map(({ item: [item] }) => item)).toEqual(['not-connected', 'not-delivered', 'confirmed-rate-limit', 'offline', 'known-refusal', 'invalid-params'])
+    expect(result.ok).toBe(2)
+    expect(result.uncertain.map(([item]) => item)).toEqual([
+      'malformed', 'timeout', 'legacy-unavailable', 'legacy-rate-limit', 'legacy-invalid', 'legacy-not-found',
+      'legacy-unauthorized', 'uncertain', 'broken-error', 'remote-code-collision', 'future-reason',
+    ])
+    expect(result.failed.map(({ item: [item] }) => item)).toEqual(['not-delivered', 'confirmed-rate-limit', 'offline', 'known-refusal', 'invalid-params'])
+  })
+
+  test('a lost receipt does not hide URLs that never went out after disconnect', async () => {
+    const urls = ['https://host.test/first', 'https://host.test/second', 'https://host.test/third']
+    const attempted: string[] = []
+    const result = await dispatchSequentially(urls, async (url) => {
+      attempted.push(url)
+      throw url === urls[0]
+        ? transportError('no receipt', 'timeout', 'receiptLost')
+        : transportError('not connected', 'unavailable', 'notSent')
+    }, new AbortController().signal, () => {})
+    expect(attempted).toEqual(urls.slice(0, 2))
+    expect(result).toEqual({ ok: 0, failed: [], uncertain: [urls[0]], unsent: urls.slice(1), disconnected: true })
+  })
+
+  test('a connection loss with a receipt pending stops before the next dispatch', async () => {
+    const urls = ['https://host.test/first', 'https://host.test/second']
+    const attempted: string[] = []
+    const result = await dispatchSequentially(urls, async (url) => {
+      attempted.push(url)
+      throw transportError('connection closed', 'unavailable', 'receiptLost')
+    }, new AbortController().signal, () => {})
+    expect(attempted).toEqual(urls.slice(0, 1))
+    expect(result).toEqual({ ok: 0, failed: [], uncertain: [urls[0]], unsent: urls.slice(1), disconnected: true })
   })
 })

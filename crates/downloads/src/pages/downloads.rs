@@ -44,7 +44,7 @@ use crate::{
     pages::task_detail::TaskDetailView,
     strings::{DownloadStrings, error_text},
     submission::{
-        CancelToken, NewDownloadSubmission, SubmissionHooks, SubmissionProgress, SubmitNotice,
+        CancelToken, NewDownloadSubmission, SubmissionHooks, SubmissionProgress, SubmissionReport,
         run_submission,
     },
 };
@@ -641,12 +641,12 @@ impl DownloadView {
     /// 按表单提交创建任务 / 确认外部捕获 / 下发到其他设备；对话框确认后由宿主调用。
     ///
     /// 命令逐条执行，任一失败即在页面横幅提示（按错误 `reason` 给出原因）；同时把本次
-    /// 保存目录 / 下载目标记入本机偏好（尽力而为）。返回的 task 在全部完成后给出汇总提示。
+    /// 保存目录 / 下载目标记入本机偏好（尽力而为）。返回的 task 在全部完成后给出提交结果。
     pub fn create_download(
         &mut self,
         submission: NewDownloadSubmission,
         cx: &mut Context<Self>,
-    ) -> gpui::Task<SubmitNotice> {
+    ) -> gpui::Task<SubmissionReport> {
         let starts_immediately = submission.starts_immediately();
         let port = Arc::clone(&self.port);
         let on_user_started = self.host.on_user_started.clone();
@@ -692,22 +692,17 @@ impl DownloadView {
             {
                 cx.update(|cx| hook(UserStartIntent::Created(task_id.clone()), cx));
             }
-            let fallback = SubmitNotice {
-                ok: !report.failed(),
-                message: String::new(),
-            };
             this.update(cx, |this, cx| {
                 if let Some(id) = job {
                     this.imports.retain(|import| import.id != id);
                 }
-                let notice = report.notice(this.translator.read(cx));
                 this.last_error = report
                     .failed()
-                    .then(|| SharedString::from(notice.message.clone()));
+                    .then(|| SharedString::from(report.notice(this.translator.read(cx)).message));
                 cx.notify();
-                notice
             })
-            .unwrap_or(fallback)
+            .unwrap_or(());
+            report
         })
     }
 

@@ -43,6 +43,7 @@ internal fun HostState.skipPublicDownloadGuide(host: HostRef, done: Boolean, app
 @Composable
 internal fun PublicDownloadGuide(
     enabled: Boolean,
+    isCurrent: () -> Boolean,
     onSavingChange: (Boolean) -> Unit,
     onSaved: (String) -> Unit,
     onSkip: () -> Unit,
@@ -57,7 +58,7 @@ internal fun PublicDownloadGuide(
     val actions = LocalTaskActions.current
     val pickDirectory = rememberLocalDirectoryPicker { path ->
         val latest = container.store.state.value
-        if (!enabled || !latest.needsPublicDownloadGuide(container.host.value, settings.downloadFolderGuideDone, appDir)) {
+        if (!enabled || !isCurrent() || !latest.needsPublicDownloadGuide(container.host.value, settings.downloadFolderGuideDone, appDir)) {
             return@rememberLocalDirectoryPicker
         }
         val session = container.session

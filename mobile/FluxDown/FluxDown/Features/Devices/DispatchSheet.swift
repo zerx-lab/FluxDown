@@ -11,6 +11,12 @@ struct DispatchSummary {
     var firstError: HostError?
     var failedEntries: [UrlEntry] = []
     var uncertain = 0
+
+    mutating func recordFailure(_ error: HostError, entry: UrlEntry) {
+        failures += 1
+        failedEntries.append(entry)
+        if firstError == nil { firstError = error }
+    }
 }
 
 /// 下发的一条链接；`fileName` 为 nil 时由目标设备按 URL 推断。
@@ -28,10 +34,19 @@ enum Dispatcher {
         to target: DispatchTarget,
         saveDir: String?,
         agent: AgentAPI,
+        canSend: () -> Bool = { true },
         progress: (Int) -> Void = { _ in }
     ) async -> DispatchSummary {
         var summary = DispatchSummary()
         for (index, item) in items.enumerated() {
+            guard canSend() else {
+                // These items never entered the transport and can be retried on the same draft.
+                let error = HostError(.unavailable)
+                for pending in items[index...] {
+                    summary.recordFailure(error, entry: pending.entry)
+                }
+                break
+            }
             do throws(HostError) {
                 try await dispatch(item, to: target, saveDir: saveDir, agent: agent)
                 summary.successes += 1
@@ -39,9 +54,7 @@ enum Dispatcher {
                 if error.reason == "dispatchDeliveryUncertain" {
                     summary.uncertain += 1
                 } else {
-                    summary.failures += 1
-                    summary.failedEntries.append(item.entry)
-                    if summary.firstError == nil { summary.firstError = error }
+                    summary.recordFailure(error, entry: item.entry)
                 }
             }
             progress(index + 1)
@@ -181,7 +194,9 @@ final class DispatchModel {
             let name = single && !typedName.isEmpty ? typedName : entry.fileName
             return DispatchItem(entry: entry, fileName: name.isEmpty ? nil : name)
         }
-        let summary = await Dispatcher.run(items, to: target, saveDir: dir, agent: container.agent) { done = $0 }
+        let summary = await Dispatcher.run(
+            items, to: target, saveDir: dir, agent: container.agent, progress: { done = $0 }
+        )
         guard let failure = Dispatcher.announce(summary, target: target, toasts: container.toasts) else { return true }
         // 只保留失败的链接，成功的不会被重复下发。
         urlText = summary.failedEntries.map { $0.toText() }.joined(separator: "\n")
