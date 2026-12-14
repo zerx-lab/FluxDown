@@ -170,29 +170,24 @@ impl CaptureDispatch {
     }
 }
 
-/// 菜单 / 快捷键入口：上下文取自主窗口下载页；主窗口不存在时先重建主窗口。
+/// 已有下载页时沿用当前选择；仅托盘驻留时直接从会话构造独立表单。
 pub fn open_default(cx: &mut App) {
-    let downloads = main_downloads(cx);
-    let Some(downloads) = downloads else {
-        return;
-    };
-    let context = downloads.read(cx).new_download_context();
+    let context = Desktop::global(cx)
+        .main_downloads
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+        .map(|downloads| downloads.read(cx).new_download_context())
+        .unwrap_or_else(|| snapshot_context(cx));
     open(cx, context);
 }
 
-fn main_downloads(cx: &mut App) -> Option<gpui::Entity<fluxdown_ui_downloads::DownloadView>> {
-    if let Some(downloads) = Desktop::global(cx)
-        .main_downloads
-        .as_ref()
-        .and_then(|weak| weak.upgrade())
-    {
-        return Some(downloads);
-    }
-    crate::windows::main::open(cx);
+fn snapshot_context(cx: &App) -> NewDownloadContext {
     Desktop::global(cx)
-        .main_downloads
-        .as_ref()
-        .and_then(|weak| weak.upgrade())
+        .session
+        .read(cx)
+        .agent_snapshot()
+        .map(new_download_context_from_snapshot)
+        .unwrap_or_default()
 }
 
 pub fn open(cx: &mut App, context: NewDownloadContext) {
@@ -616,13 +611,7 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
     if fresh.is_empty() {
         return;
     }
-    let context = Desktop::global(cx)
-        .session
-        .read(cx)
-        .agent_snapshot()
-        .map(new_download_context_from_snapshot)
-        .unwrap_or_default();
-    open_with(cx, context, fresh, remaining);
+    open_with(cx, snapshot_context(cx), fresh, remaining);
 }
 
 fn open_with(
