@@ -125,6 +125,10 @@ pub enum DownloadsCommand {
     BtGuardEvidence {
         ip_group: String,
     },
+    /// Read the saved task row without depending on delivery of task table events.
+    ReadPersistedTask {
+        task_id: String,
+    },
     /// Unified task properties editor snapshot.
     TaskEditInfo {
         task_id: String,
@@ -411,9 +415,12 @@ pub struct BrowserRecoverySource {
 
 pub enum DownloadsResult {
     Unit,
+    /// `Redownload` restarted the original task without creating a replacement.
+    RestartedInPlace,
     /// 实际移除的未完成任务数，不含跳过项。
     CleanedUnfinished(usize),
     Value(serde_json::Value),
+    PersistedTask(Box<TaskDto>),
     TaskEditInfo(Box<fluxdown_protocol::TaskEditSnapshot>),
     TaskRecoverySource(Option<BrowserRecoverySource>),
     TaskActivity(TaskActivityPage),

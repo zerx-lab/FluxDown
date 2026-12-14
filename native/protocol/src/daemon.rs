@@ -300,6 +300,9 @@ pub struct DaemonCreateTaskParams {
     pub torrent_blob_id: Option<String>,
     #[serde(default)]
     pub unattended: bool,
+    /// Explicit re-download: do not deduplicate or adopt an existing artifact.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fresh_download: bool,
     /// 调用方已知的文件大小（字节，`>0` 才生效；缺省 / 非正数 = 未知）。
     /// 浏览器扩展对一次性 URL 已拿到 Content-Length 时透传，引擎据此创建任务。
     #[serde(default, skip_serializing_if = "Option::is_none")]

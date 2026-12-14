@@ -545,7 +545,7 @@ impl MovePlan {
             }
             let meta = tokio::fs::symlink_metadata(source)
                 .await
-                .map_err(|e| format!("move: {e}"))?;
+                .map_err(source_error)?;
             if meta.is_dir() {
                 tokio::fs::create_dir(target)
                     .await

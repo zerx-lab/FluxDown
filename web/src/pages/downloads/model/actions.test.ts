@@ -25,6 +25,7 @@ function view(overrides: Partial<DownloadTaskView> = {}): DownloadTaskView {
     source: 'local',
     state: 'completed',
     fileMissing: false,
+    requestMethod: '',
     ...overrides,
   } as unknown as DownloadTaskView
 }

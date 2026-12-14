@@ -32,6 +32,9 @@ internal class RustHostSession(private val session: HostSession) : HostPort {
     override suspend fun createTask(request: CreateTaskRequest): String =
         guarded { session.createTask(request.toDto()) }
 
+    override suspend fun redownloadTask(taskId: String, request: CreateTaskRequest): String =
+        guarded { session.redownloadTask(taskId, request.toDto()) }
+
     override suspend fun pause(taskId: String) = guarded { session.pause(taskId) }
     override suspend fun resume(taskId: String) = guarded { session.resume(taskId) }
     override suspend fun delete(taskId: String, deleteFiles: Boolean) = guarded { session.delete(taskId, deleteFiles) }

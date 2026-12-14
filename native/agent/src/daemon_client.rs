@@ -1925,13 +1925,12 @@ mod tests {
         let client = DaemonClient::disconnected();
         let result = client
             .call::<serde_json::Value, serde_json::Value>(
-                fluxdown_protocol::method::DAEMON_TASK_CREATE,
+                fluxdown_protocol::method::DAEMON_TASK_EDIT,
                 Some(serde_json::json!({})),
             )
             .await;
         let error = result.expect_err("disconnected command must fail");
-        assert_eq!(error.code, ApplicationErrorCode::Unavailable);
-        assert!(error.retryable);
+        assert_eq!(error, fluxdown_protocol::RpcErrorData::not_dispatched());
     }
 
     fn pending_client() -> (
