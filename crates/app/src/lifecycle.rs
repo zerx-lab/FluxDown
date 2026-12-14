@@ -7,7 +7,7 @@
 //!
 //! agent 以 `service-quit` 关闭连接（例如托盘「退出」）时本进程同样立即退出且不再重拉 agent。
 
-use std::time::Duration;
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use fluxdown_protocol::method;
 use gpui::{App, Global, Task};
@@ -23,7 +23,37 @@ struct InFlight {
     quit_pending: bool,
 }
 
-impl Global for InFlight {}
+/// The native open callback can reserve a hold before it has a GPUI app context.
+#[derive(Clone, Default)]
+pub(crate) struct UiHolds(Rc<RefCell<InFlight>>);
+
+impl Global for UiHolds {}
+
+impl UiHolds {
+    pub(crate) fn reserve(&self) -> UiHold {
+        self.0.borrow_mut().count += 1;
+        UiHold(self.0.clone())
+    }
+}
+
+#[must_use]
+pub(crate) struct UiHold(Rc<RefCell<InFlight>>);
+
+impl UiHold {
+    pub(crate) fn keep_alive<R: 'static>(self, cx: &App, task: Task<R>) -> Task<R> {
+        cx.spawn(async move |cx| {
+            let output = task.await;
+            if self.finish() {
+                cx.update(quit_ui);
+            }
+            output
+        })
+    }
+
+    fn finish(self) -> bool {
+        self.0.borrow_mut().finish()
+    }
+}
 
 impl InFlight {
     fn finish(&mut self) -> bool {
@@ -40,16 +70,9 @@ impl InFlight {
 
 /// 登记一个关窗后仍须完成的请求；返回的任务完成时解除登记（期间推迟的退出随之执行）。
 pub fn keep_alive<R: 'static>(cx: &mut App, task: Task<R>) -> Task<R> {
-    cx.default_global::<InFlight>().count += 1;
-    cx.spawn(async move |cx| {
-        let output = task.await;
-        cx.update(|cx| {
-            if cx.default_global::<InFlight>().finish() {
-                quit_ui(cx);
-            }
-        });
-        output
-    })
+    cx.default_global::<UiHolds>()
+        .reserve()
+        .keep_alive(cx, task)
 }
 
 /// 等 agent 受理 `system.shutdown` 的上限；agent 未连接时不能让界面卡在退出中。
@@ -90,7 +113,12 @@ pub fn quit_everything(cx: &mut App) {
 pub fn quit_ui(cx: &mut App) {
     cx.defer(|cx| {
         let open_windows = WindowRegistry::open_count(cx);
-        if !cx.default_global::<InFlight>().request_quit(open_windows) {
+        let can_quit = cx
+            .default_global::<UiHolds>()
+            .0
+            .borrow_mut()
+            .request_quit(open_windows);
+        if !can_quit {
             return;
         }
         let desktop = Desktop::global_mut(cx);
@@ -132,7 +160,22 @@ pub fn shutdown_request_on_app_quit(
 
 #[cfg(test)]
 mod tests {
-    use super::InFlight;
+    use super::{InFlight, UiHolds};
+
+    #[test]
+    fn native_open_queued_before_quiet_exit_holds_it_until_the_later_receipt() {
+        let holds = UiHolds::default();
+        let startup = holds.reserve();
+        assert!(!holds.0.borrow_mut().request_quit(0));
+
+        // The platform callback has accepted another open, but its app task has not run.
+        let queued_native = holds.reserve();
+        assert!(!startup.finish());
+        assert!(!holds.0.borrow_mut().request_quit(0));
+
+        assert!(queued_native.finish());
+        assert!(holds.0.borrow_mut().request_quit(0));
+    }
 
     #[test]
     fn last_window_waits_for_every_submission_then_exits() {

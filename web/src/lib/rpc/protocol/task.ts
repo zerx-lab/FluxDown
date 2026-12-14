@@ -20,17 +20,11 @@ export interface TaskEditCapabilities {
   schedule: boolean;
 }
 
-/** Captured browser navigation, independent of the request's referrer. */
-export interface BrowserSource {
-  pageUrl?: string;
-  firstUrl?: string;
-}
-
 /** Edit snapshot never returns cookie values; secret headers are represented by ********. */
 export interface TaskEditSnapshot {
   taskId: string;
   url: string;
-  browserSource?: BrowserSource;
+  browserSource?: BrowserSource | null;
   revision: string;
   saveDir: string;
   fileName: string;
@@ -299,6 +293,8 @@ export interface DaemonCreateTaskParams {
   hintFileSize?: number | null;
   /** 参照文件名（浏览器捕获的原始名）：显式名缺扩展名时借它的扩展名补全。 */
   nameHint?: string | null;
+  nameIsHint?: boolean;
+  browserSource?: BrowserSource | null;
   /** 分类目录路由：`request.saveDir` 为未命中时的基准目录，引擎按初始名与完成时的最终文件名定落点。 */
   categoryRoute?: CategoryRouteDto | null;
 }
@@ -387,6 +383,8 @@ export interface CreateTaskItem {
   url: string;
   /** 空 = 从 URL / Content-Disposition 推断；允许 `子目录/文件名`。 */
   fileName?: string;
+  nameHint?: string | null;
+  nameIsHint?: boolean;
   /** `algo=hexhash`（空 = 跳过校验）。 */
   checksum?: string;
 }
@@ -402,11 +400,24 @@ export interface CreateTaskOutcome {
   error?: RpcErrorData;
 }
 
+/** Captured browser navigation, independent of the request's referrer. */
+export interface BrowserSource {
+  pageUrl?: string | null;
+  firstUrl?: string | null;
+}
+
+export interface CaptureNameHints {
+  pageTitle?: string | null;
+  linkText?: string | null;
+}
+
 /** `agent.capture.submit` 的外部下载请求载荷（DownloadRequest）。除 `url` 外全部可省略。 */
 export interface DownloadRequest {
   /** 多行 = 批量（按换行拆成多条）。 */
   url: string;
   filename?: string;
+  nameHints?: CaptureNameHints | null;
+  browserSource?: BrowserSource | null;
   /** 空 = 由宿主按分类匹配 / 默认目录决定。 */
   saveDir?: string;
   referrer?: string;

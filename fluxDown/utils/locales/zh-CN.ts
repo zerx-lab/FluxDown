@@ -163,6 +163,8 @@ const zhCN = {
   "notify.sentToFluxDown": "{name} 已发送到 FluxDown",
   "notify.batchSentDetail": "{count} 个任务已发送到 FluxDown",
   "notify.sendFailed": "发送失败",
+  "notify.batchNotSubmitted": "有 {count} 个下载未发送。",
+  "notify.batchSubmitFailed": "批量提交失败：{message}",
   "notify.deliveryUncertain": "下载投递未确认",
   "notify.deliveryUncertainDetail": "重试前请先检查所选设备上的 FluxDown。浏览器未重新下载。",
   "notify.connectionFailed": "无法连接到 FluxDown 应用: {message}",

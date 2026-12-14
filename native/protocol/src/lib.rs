@@ -17,6 +17,8 @@ pub mod daemon_config;
 mod digest;
 pub mod error;
 pub mod event;
+#[path = "../../file_name.rs"]
+pub mod file_name;
 pub mod handshake;
 pub mod local_service;
 pub mod method;
@@ -130,12 +132,12 @@ pub use daemon::{
     BtGuardEventsListParams, BtGuardEvidenceDrainDto, BtGuardEvidenceItemDto, BtGuardExportDto,
     BtGuardExportParams, BtGuardFilterSourceDto, BtGuardFilterSourcesRefreshDto, BtGuardStateDto,
     BtGuardStatsDto, BtPeerCountsDto, BtPeerDto, BtStatusDto, BtTrackerDto, BtTrackerSource,
-    BtTrackerStatus, CREATE_TASKS_BATCH_ID_MAX_LEN, CREATE_TASKS_MAX_ITEMS, CdnConfigApplyParams,
-    CdnNodeDto, CdnReportAckParams, CdnReportLeaseDto, ChangeTaskUrlParams, ComponentFfmpegStatus,
-    ComponentInstallParams, ComponentKind, ComponentParams, ComponentProbeDto,
-    ComponentRepairParams, ComponentStatusDto, ComponentVersions, ComponentYtdlpStatus,
-    ConnPolicySummaryDto, CreateGroupRequest, CreateGroupResponse, CreateQueueRequest,
-    CreateTaskItem, CreateTaskOutcome, CreateTaskRequest, CreatedTask,
+    BtTrackerStatus, CREATE_TASKS_BATCH_ID_MAX_LEN, CREATE_TASKS_MAX_ITEMS, CaptureNameHints,
+    CdnConfigApplyParams, CdnNodeDto, CdnReportAckParams, CdnReportLeaseDto, ChangeTaskUrlParams,
+    ComponentFfmpegStatus, ComponentInstallParams, ComponentKind, ComponentParams,
+    ComponentProbeDto, ComponentRepairParams, ComponentStatusDto, ComponentVersions,
+    ComponentYtdlpStatus, ConnPolicySummaryDto, CreateGroupRequest, CreateGroupResponse,
+    CreateQueueRequest, CreateTaskItem, CreateTaskOutcome, CreateTaskRequest, CreatedTask,
     DaemonBrowserDownloadCompleteParams, DaemonBrowserDownloadFailParams,
     DaemonBrowserDownloadProgressParams, DaemonBrowserDownloadProgressResult,
     DaemonBrowserDownloadStartParams, DaemonBtStatusParams, DaemonConfigPatch,

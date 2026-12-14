@@ -82,6 +82,8 @@ export interface PageConfig {
   bypassKey: "alt" | "shift" | "off";
   /** 按下链接时上报以预热 NMH：settings.enabled && 站点 intercept !== "never"。 */
   warmOnLinkPress: boolean;
+  /** 接管启用时，顶层页可上报真实链接点击的备选文件名；独立于 NMH 预热。 */
+  captureDownloadNameHints: boolean;
   /** settings.sniffImages：DOM 扫描是否把图片链接算作可下载。 */
   sniffImages: boolean;
   /** settings.sniffMaxResources：单页 DOM 嗅探最多上报的资源数（fetch / XHR 嗅探不计入）。 */

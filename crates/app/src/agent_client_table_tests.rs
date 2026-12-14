@@ -152,6 +152,7 @@ fn start(
                 cursor: (EPOCH.to_owned(), cursor),
                 buffered,
                 tables,
+                capture_batch: false,
             },
             PreferenceWrites::new(0),
             &mut transport,
@@ -321,11 +322,11 @@ async fn reload_in_the_connection_loop_routes_command_replies_and_defers_later_f
     let (ack_one, mut ack_one_rx) = oneshot::channel();
     client
         .commands
-        .send(ClientCommand {
-            method: method::DAEMON_TASK_PAUSE.to_owned(),
-            params: Some(json!({"taskId": task_id(1)})),
-            ack: ack_one,
-        })
+        .send(ClientCommand::new(
+            method::DAEMON_TASK_PAUSE.to_owned(),
+            Some(json!({"taskId": task_id(1)})),
+            ack_one,
+        ))
         .await
         .expect("send first command");
     let command_one = next_request(&mut peer).await;
@@ -353,7 +354,7 @@ async fn reload_in_the_connection_loop_routes_command_replies_and_defers_later_f
         .expect("first ack in time")
         .expect("ack sender alive");
     assert!(
-        first_ack.is_ok(),
+        first_ack.into_rpc_result().is_ok(),
         "in-flight command reply must still be routed"
     );
 
@@ -361,11 +362,11 @@ async fn reload_in_the_connection_loop_routes_command_replies_and_defers_later_f
     let (ack_two, ack_two_rx) = oneshot::channel();
     client
         .commands
-        .send(ClientCommand {
-            method: method::DAEMON_TASK_PAUSE.to_owned(),
-            params: Some(json!({"taskId": task_id(2)})),
-            ack: ack_two,
-        })
+        .send(ClientCommand::new(
+            method::DAEMON_TASK_PAUSE.to_owned(),
+            Some(json!({"taskId": task_id(2)})),
+            ack_two,
+        ))
         .await
         .expect("send second command");
     let command_two = next_request(&mut peer).await;
@@ -375,7 +376,7 @@ async fn reload_in_the_connection_loop_routes_command_replies_and_defers_later_f
         .await
         .expect("second ack in time")
         .expect("ack sender alive");
-    assert!(second_ack.is_ok());
+    assert!(second_ack.into_rpc_result().is_ok());
 
     // 载入期间的事件：必须等表装入后才出现。
     let during = server.mutate(DaemonEvent::TaskChanged(task(&task_id(3), 3)));
