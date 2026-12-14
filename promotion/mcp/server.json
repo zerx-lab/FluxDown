@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.zerx-lab/fluxdown",
   "title": "FluxDown",
-  "description": "Control the FluxDown download manager: add, list, pause, resume and remove downloads, browse named queues, and manage RSS subscriptions.",
+  "description": "Manage FluxDown downloads, queues and RSS feeds with 14 tools. Choose media quality and torrent files or use autoSelect for unattended downloads.",
   "websiteUrl": "https://fluxdown.com",
   "repository": {
     "url": "https://github.com/zerx-lab/FluxDown",
@@ -30,6 +30,8 @@
         "download_add",
         "download_list",
         "download_get",
+        "download_selection_list",
+        "download_selection_resolve",
         "download_pause",
         "download_resume",
         "download_pause_all",

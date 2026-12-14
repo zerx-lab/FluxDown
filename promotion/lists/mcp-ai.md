@@ -10,9 +10,9 @@ FluxDown 的 MCP 是**内嵌在应用里、由用户各自本地自托管的端�
 
 - 传输：Streamable HTTP，`POST http://127.0.0.1:17800/mcp`（默认仅监听回环）
 - 鉴权：`Authorization: Bearer <admin token>`，与管理 API 共用
-- 工具：**12 个**（`download_add/list/get/pause/resume/pause_all/resume_all/remove`、`queue_list`、
-  `rss_list/rss_add/rss_remove`）。2026-07-27 已同步订正 `README.md` / `README.zh-CN.md` /
-  `promotion/README.md` / `promotion/mcp/server.json` 中过时的「9 个」。
+- 共 14 个工具（`download_add/list/get/pause/resume/pause_all/resume_all/remove`、
+  `download_selection_list`、`download_selection_resolve`、`queue_list`、`rss_list/rss_add/rss_remove`）。
+  可以查询并选择画质或 BT 文件，也可以在 `download_add` 中设置 `autoSelect: true` 自动选择。
 - 实现：`native/api/src/mcp.rs`
 - **不是** stdio 服务器，**不是** 公网可达的 remote endpoint，**没有** npm/PyPI 可安装包
 
