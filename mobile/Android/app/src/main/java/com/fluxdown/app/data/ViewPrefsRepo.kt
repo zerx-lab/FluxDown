@@ -11,7 +11,10 @@ import kotlinx.coroutines.flow.map
 enum class GroupBy(val wire: String) { None("none"), Status("status"), Date("date"), Type("type"), Queue("queue"), Site("site"), Group("group") }
 
 /** 排序键；Smart = 智能排序（活跃优先 → 最近）。 */
-enum class SortKey(val wire: String) { Smart("smart"), Created("created"), Name("name"), Size("size"), Progress("progress"), Speed("speed"), Status("status") }
+enum class SortKey(val wire: String) {
+    Smart("smart"), Created("created"), CompletedAt("completed_at"), Name("name"), Size("size"),
+    Progress("progress"), Speed("speed"), Status("status"),
+}
 
 enum class Density(val wire: String) { Comfortable("comfortable"), Compact("compact") }
 

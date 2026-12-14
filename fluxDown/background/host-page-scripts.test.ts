@@ -1,62 +1,60 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import type { NmhPortLike } from "@/utils/nmh-dedicated";
+import { createStorageArea } from "@/utils/storage-mock.test-util";
 
 /** 共享端口上的请求（`nmhCall`）与专用端口上的连接（`connectNative`）分别记录。 */
 const sharedCalls: Array<{ action: string; payload: unknown; timeoutMs: number | undefined }> = [];
 const connections: Array<{ name: string; port: NmhPortLike & { sent: Array<Record<string, unknown>>; reply(data: object): void } }> = [];
 let sharedReply: { success: boolean; message?: string; data?: unknown } = { success: true };
 
-mock.module("@/utils/native-messaging", () => ({
-  NMH_NAME: "com.fluxdown.nmh",
-  nmhCall: async (action: string, payload: unknown, timeoutMs?: number) => {
-    sharedCalls.push({ action, payload, timeoutMs });
-    return sharedReply;
-  },
-}));
-// 与 sender.test.ts 共享同一进程内的 mock.module：这里必须列全 download-dispatch 的导出，
-// 否则 sender / breaker 等模块（已被先加载）重链接时会因缺失具名导出而报错。
-mock.module("@/utils/download-dispatch", () => ({
-  checkFluxDownAvailable: async () => true,
-  checkFluxDownAvailableWithRetry: async () => true,
-  checkRemoteAvailable: async () => false,
-  effectiveRemoteMode: async () => "off",
-  isUnreachableFailure: () => false,
-  sendBatchDownloadRequest: async () => ({ success: true }),
-  sendDownloadRequest: async () => ({ success: true }),
-  warmupNativeHost: () => {},
-}));
+let restoreNmhCall: () => void;
 mock.module("wxt/browser", () => ({
-  browser: {
-    runtime: {
-      connectNative(name: string) {
-        const messageListeners: Array<(m: unknown) => void> = [];
-        const port = {
-          sent: [] as Array<Record<string, unknown>>,
-          postMessage(message: unknown) {
-            port.sent.push(message as Record<string, unknown>);
-          },
-          disconnect() {},
-          onMessage: { addListener: (l: (m: unknown) => void) => void messageListeners.push(l) },
-          onDisconnect: { addListener: () => {} },
-          reply(data: object) {
-            const msgId = port.sent.at(-1)?.msg_id;
-            for (const l of messageListeners) l({ success: true, msg_id: msgId, data });
-          },
-        };
-        connections.push({ name, port });
-        return port;
-      },
-    },
-  },
+  browser: { storage: { local: createStorageArea(), sync: createStorageArea() }, runtime: {} },
 }));
 
-// 必须在 mock.module 安装之后再加载 host（静态 import 会先于 mock 求值，host 会拿到真实的 wxt/browser 与 NMH）。
+function connectNative(name: string) {
+  const messageListeners: Array<(m: unknown) => void> = [];
+  const port = {
+    sent: [] as Array<Record<string, unknown>>,
+    postMessage(message: unknown) {
+      port.sent.push(message as Record<string, unknown>);
+    },
+    disconnect() {},
+    onMessage: { addListener: (l: (m: unknown) => void) => void messageListeners.push(l) },
+    onDisconnect: { addListener: () => {} },
+    reply(data: object) {
+      const msgId = port.sent.at(-1)?.msg_id;
+      for (const l of messageListeners) l({ success: true, msg_id: msgId, data });
+    },
+  };
+  connections.push({ name, port });
+  return port;
+}
+
+const { browser } = await import("wxt/browser");
 const host = await import("./host");
+const nativeMessaging = await import("@/utils/native-messaging");
+let restoreConnectNative: () => void;
 
 beforeEach(() => {
+  // Other test files can replace the process-wide browser mock at load time.
+  const runtime = browser.runtime;
+  const previous = runtime.connectNative;
+  Object.assign(runtime, { connectNative });
+  restoreConnectNative = () => Object.assign(runtime, { connectNative: previous });
   sharedCalls.length = 0;
   connections.length = 0;
   sharedReply = { success: true };
+  const call = spyOn(nativeMessaging, "nmhCall").mockImplementation(async (action, payload, timeoutMs) => {
+    sharedCalls.push({ action, payload, timeoutMs });
+    return sharedReply;
+  });
+  restoreNmhCall = () => call.mockRestore();
+});
+
+afterEach(() => {
+  restoreNmhCall();
+  restoreConnectNative();
 });
 
 describe("plugin invoke", () => {

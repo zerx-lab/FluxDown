@@ -4,7 +4,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use fluxdown_protocol::{EventFrame, RpcRequest, ServiceHello};
+use fluxdown_protocol::method::dispatch_task_id_pointer;
+use fluxdown_protocol::{
+    EventFrame, RpcErrorData, RpcErrorObject, RpcRequest, RpcResponse, ServiceHello,
+};
 use serde_json::Value;
 
 use crate::error::{FluxError, HostErrorDto};
@@ -13,6 +16,34 @@ use crate::error::{FluxError, HostErrorDto};
 #[async_trait]
 pub(crate) trait Caller: Send + Sync {
     async fn call(&self, method: &str, params: Option<Value>) -> Result<Value, FluxError>;
+}
+
+pub(crate) fn uncertain_dispatch(message: impl Into<String>) -> FluxError {
+    RpcErrorObject::application(message, RpcErrorData::dispatch_delivery_uncertain()).into()
+}
+
+pub(crate) fn call_result(method: &str, response: RpcResponse) -> Result<Value, FluxError> {
+    let receipt = dispatch_task_id_pointer(method);
+    match response {
+        RpcResponse::Success(success)
+            if receipt.is_some_and(|pointer| {
+                !success
+                    .result
+                    .pointer(pointer)
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.trim().is_empty())
+            }) =>
+        {
+            Err(uncertain_dispatch("dispatch receipt has no task ID"))
+        }
+        RpcResponse::Success(success) => Ok(success.result),
+        RpcResponse::Failure(failure)
+            if receipt.is_some() && failure.error.is_dispatch_delivery_uncertain() =>
+        {
+            Err(uncertain_dispatch(failure.error.message))
+        }
+        RpcResponse::Failure(failure) => Err(failure.error.into()),
+    }
 }
 
 /// 连接上的事件流：独占读取。

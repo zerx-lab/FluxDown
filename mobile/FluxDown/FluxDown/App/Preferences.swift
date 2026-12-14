@@ -71,7 +71,9 @@ nonisolated enum GroupBy: String, CaseIterable, Identifiable {
 
 /// 排序键；smart = 智能排序（活跃优先 → 最近）。
 nonisolated enum SortKey: String, CaseIterable, Identifiable {
-    case smart, created, name, size, progress, speed, status
+    case smart, created
+    case completedAt = "completed_at"
+    case name, size, progress, speed, status
     var id: String { rawValue }
 }
 

@@ -1,4 +1,4 @@
-//! FluxCloud HTTPS 客户端、并发 401 单飞刷新与一次重放。
+//! FluxCloud HTTPS 客户端、并发 401 单飞刷新与非创建请求的一次重放。
 //!
 //! 服务地址：`default_base_url` 由启动环境固定；仅调试构建允许经
 //! [`CloudClient::set_endpoint`] 覆盖（持久化在 agent 私有状态；GPUI 账户页同样只在调试构建展示该入口）
@@ -39,6 +39,13 @@ pub(crate) type CloudSocket = tokio_tungstenite::WebSocketStream<reqwest::Upgrad
 
 /// 云端连接的 TCP keepalive 探测间隔。
 const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
+pub(super) const DISPATCH_PATH: &str = "/api/v1/tasks/dispatch";
+pub(crate) const OFFLINE_TASKS_PATH: &str = "/api/v1/offline/tasks";
+
+fn requires_create_receipt(method: &Method, path: &str) -> bool {
+    *method == Method::POST && matches!(path, DISPATCH_PATH | OFFLINE_TASKS_PATH)
+}
 
 /// 提问 SSE 等响应头的基础时限。
 const STREAM_HEADERS_TIMEOUT: Duration = Duration::from_secs(15);
@@ -84,11 +91,28 @@ pub(crate) enum RequestBody {
     },
 }
 
+#[derive(Default)]
+struct SendOptions<'a> {
+    epoch: Option<RequestEpoch>,
+    timeout: Option<Duration>,
+    may_have_sent: Option<&'a mut bool>,
+}
+
+fn cloud_http_builder() -> reqwest::ClientBuilder {
+    crate::tls::client_builder(crate::tls::HttpVersion::Any)
+        .user_agent(format!("FluxDown/{}", fluxdown_protocol::APP_VERSION))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Some(TCP_KEEPALIVE))
+}
+
 #[derive(Clone)]
 pub struct CloudClient {
     default_base_url: String,
     base_url: Arc<RwLock<String>>,
     http: Arc<LazyHttpClient>,
+    create_http: Arc<LazyHttpClient>,
     stream_http: Arc<LazyHttpClient>,
     /// WebSocket 握手专用：Upgrade 只存在于 HTTP/1.1，禁用 ALPN 协商 h2。
     ws_http: Arc<LazyHttpClient>,
@@ -141,13 +165,12 @@ impl CloudClient {
         store: Arc<StateStore>,
     ) -> Result<Self, CloudError> {
         validate_base_url(&base_url)?;
-        let http = LazyHttpClient::new(|| {
-            crate::tls::client_builder(crate::tls::HttpVersion::Any)
-                .user_agent(format!("FluxDown/{}", fluxdown_protocol::APP_VERSION))
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(15))
-                .pool_idle_timeout(Duration::from_secs(15))
-                .tcp_keepalive(Some(TCP_KEEPALIVE))
+        let http = LazyHttpClient::new(cloud_http_builder);
+        let create_http = LazyHttpClient::new(|| {
+            // 不允许重定向重发建任务，也不能拿重定向目的地的拒绝判断原请求未受理。
+            cloud_http_builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
         });
         // SSE 长连接：TCP keepalive 让内核尽早发现半开连接（合盖唤醒 / NAT 静默断流），
         // 与应用层空闲看门狗互为补充。
@@ -172,6 +195,7 @@ impl CloudClient {
             base_url: Arc::new(RwLock::new(default_base_url.clone())),
             default_base_url,
             http: Arc::new(http),
+            create_http: Arc::new(create_http),
             stream_http: Arc::new(stream_http),
             ws_http: Arc::new(ws_http),
             state,
@@ -314,7 +338,7 @@ impl CloudClient {
         decode(response).await
     }
 
-    /// 登录端点调用；401 共享一次刷新并只重放一次原请求。
+    /// 登录端点调用；非创建请求在 401 后共享一次刷新并只重放一次原请求。
     pub async fn authenticated<P: Serialize, R: DeserializeOwned>(
         &self,
         method: Method,
@@ -332,12 +356,9 @@ impl CloudClient {
         body: Option<&P>,
         epoch: RequestEpoch,
     ) -> Result<R, CloudError> {
-        let body = body
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|error| CloudError::invalid(error.to_string()))?;
-        self.authenticated_body_epoch(method, path, body.map(RequestBody::Json), epoch)
+        self.authenticated_json_with_delivery(method, path, body, epoch, None, None)
             .await
+            .map_err(CloudRequestFailure::into_error)
     }
 
     /// 同 [`Self::authenticated_epoch`]，请求体可以是 JSON 或原始字节。
@@ -348,8 +369,9 @@ impl CloudClient {
         body: Option<RequestBody>,
         epoch: RequestEpoch,
     ) -> Result<R, CloudError> {
-        self.authenticated_body_timeout_epoch(method, path, body, epoch, None)
+        self.authenticated_with_delivery(method, path, body, epoch, None, None)
             .await
+            .map_err(CloudRequestFailure::into_error)
     }
 
     /// 同 [`Self::authenticated_epoch`]，但本次请求（含 401 刷新后的重放）用自己的总超时，
@@ -362,50 +384,106 @@ impl CloudClient {
         epoch: RequestEpoch,
         timeout: Duration,
     ) -> Result<R, CloudError> {
+        self.authenticated_json_with_delivery(method, path, body, epoch, Some(timeout), None)
+            .await
+            .map_err(CloudRequestFailure::into_error)
+    }
+
+    pub(super) async fn authenticated_json_with_delivery<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&P>,
+        epoch: RequestEpoch,
+        timeout: Option<Duration>,
+        may_have_sent: Option<&mut bool>,
+    ) -> Result<R, CloudRequestFailure> {
         let body = body
             .map(serde_json::to_value)
             .transpose()
-            .map_err(|error| CloudError::invalid(error.to_string()))?;
-        self.authenticated_body_timeout_epoch(
+            .map_err(|error| {
+                CloudRequestFailure::NotDelivered(CloudError::invalid(error.to_string()))
+            })?;
+        self.authenticated_with_delivery(
             method,
             path,
             body.map(RequestBody::Json),
             epoch,
-            Some(timeout),
+            timeout,
+            may_have_sent,
         )
         .await
     }
 
-    async fn authenticated_body_timeout_epoch<R: DeserializeOwned>(
+    pub(super) async fn authenticated_with_delivery<R: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
         body: Option<RequestBody>,
         epoch: RequestEpoch,
         timeout: Option<Duration>,
-    ) -> Result<R, CloudError> {
-        let attempted = self.fresh_access_token(epoch).await?;
+        mut may_have_sent: Option<&mut bool>,
+    ) -> Result<R, CloudRequestFailure> {
+        use CloudRequestFailure::{NotDelivered, Uncertain};
+        let attempted = self.fresh_access_token(epoch).await.map_err(NotDelivered)?;
+        if requires_create_receipt(&method, path) {
+            // A proxy can send a 401 after forwarding the write. Do not replay a
+            // creation POST even when other authenticated requests would refresh.
+            let response = self
+                .send_body_once(
+                    method,
+                    path,
+                    body,
+                    Some(&attempted),
+                    SendOptions {
+                        epoch: Some(epoch),
+                        timeout,
+                        may_have_sent: may_have_sent.as_deref_mut(),
+                    },
+                )
+                .await?;
+            let result = decode(response).await;
+            let classify = if result
+                .as_ref()
+                .is_err_and(CloudError::proves_create_refusal)
+            {
+                if let Some(sent) = may_have_sent {
+                    *sent = false;
+                }
+                NotDelivered
+            } else {
+                Uncertain
+            };
+            drop(self.lock_epoch(epoch).await.map_err(classify)?);
+            return result.map_err(classify);
+        }
+        let options = || SendOptions {
+            epoch: Some(epoch),
+            timeout,
+            may_have_sent: None,
+        };
         let response = self
             .send_body_once(
                 method.clone(),
                 path,
                 body.clone(),
                 Some(&attempted),
-                timeout,
+                options(),
             )
             .await?;
-        if response.status() != StatusCode::UNAUTHORIZED {
-            let result = decode(response).await;
-            drop(self.lock_epoch(epoch).await?);
-            return result;
-        }
-        let replay_token = self.refreshed_access_token(&attempted, epoch).await?;
-        drop(self.lock_epoch(epoch).await?);
-        let replay = self
-            .send_body_once(method, path, body, Some(&replay_token), timeout)
-            .await?;
-        let result = decode(replay).await;
-        drop(self.lock_epoch(epoch).await?);
+        let response = if response.status() == StatusCode::UNAUTHORIZED {
+            drop(response);
+            let replay_token = self
+                .refreshed_access_token(&attempted, epoch)
+                .await
+                .map_err(NotDelivered)?;
+            self.send_body_once(method, path, body, Some(&replay_token), options())
+                .await?
+        } else {
+            response
+        };
+        let result = decode(response).await.map_err(Uncertain);
+        drop(self.lock_epoch(epoch).await.map_err(Uncertain)?);
         result
     }
 
@@ -1146,8 +1224,15 @@ impl CloudClient {
         body: Option<Value>,
         bearer: Option<&str>,
     ) -> Result<reqwest::Response, CloudError> {
-        self.send_body_once(method, path, body.map(RequestBody::Json), bearer, None)
-            .await
+        self.send_body_once(
+            method,
+            path,
+            body.map(RequestBody::Json),
+            bearer,
+            SendOptions::default(),
+        )
+        .await
+        .map_err(CloudRequestFailure::into_error)
     }
 
     async fn send_body_once(
@@ -1156,21 +1241,30 @@ impl CloudClient {
         path: &str,
         body: Option<RequestBody>,
         bearer: Option<&str>,
-        timeout: Option<Duration>,
-    ) -> Result<reqwest::Response, CloudError> {
-        let (device_id, device_name, platform) = self.device_identity().await;
-        let client = self
-            .http
-            .get()
-            .await
-            .map_err(|error| CloudError::local(format!("cloud HTTP client: {error:#}")))?;
+        options: SendOptions<'_>,
+    ) -> Result<reqwest::Response, CloudRequestFailure> {
+        use CloudRequestFailure::{NotDelivered, Uncertain};
+        let http = if requires_create_receipt(&method, path) {
+            &self.create_http
+        } else {
+            &self.http
+        };
+        let client = http.get().await.map_err(|error| {
+            NotDelivered(CloudError::local(format!("cloud HTTP client: {error:#}")))
+        })?;
+        let state = if let Some(epoch) = options.epoch {
+            self.lock_epoch(epoch).await.map_err(NotDelivered)?
+        } else {
+            self.state.lock().await
+        };
         let mut request = client
             .request(method, format!("{}{}", self.current_base_url(), path))
-            .header("X-FluxDown-Device-Id", device_id)
-            .header("X-FluxDown-Device-Name", device_name)
-            .header("X-FluxDown-Platform", platform)
+            .header("X-FluxDown-Device-Id", state.device_id.as_str())
+            .header("X-FluxDown-Device-Name", state.device_name.as_str())
+            .header("X-FluxDown-Platform", state.platform.as_str())
             .header("X-FluxDown-Version", fluxdown_protocol::APP_VERSION);
-        if let Some(timeout) = timeout {
+        drop(state);
+        if let Some(timeout) = options.timeout {
             request = request.timeout(timeout);
         }
         if let Some(token) = bearer {
@@ -1188,11 +1282,21 @@ impl CloudClient {
             }
             None => {}
         }
+        let request = request
+            .build()
+            .map_err(|error| NotDelivered(CloudError::network(error_chain(&error))))?;
         let sent_at = unix_ms();
-        let response = request
-            .send()
-            .await
-            .map_err(|error| CloudError::network(error_chain(&error)))?;
+        if let Some(sent) = options.may_have_sent {
+            *sent = true;
+        }
+        let response = client.execute(request).await.map_err(|error| {
+            let failure = CloudError::network(error_chain(&error));
+            if error.is_connect() || error.is_builder() || http2_stream_refused(&error) {
+                NotDelivered(failure)
+            } else {
+                Uncertain(failure)
+            }
+        })?;
         self.observe_server_clock(&response, sent_at, unix_ms());
         Ok(response)
     }
@@ -1417,6 +1521,20 @@ async fn decode<R: DeserializeOwned>(response: reqwest::Response) -> Result<R, C
     })
 }
 
+/// A peer's REFUSED_STREAM reset guarantees it did not process the request (RFC 9113 §8.7).
+fn http2_stream_refused(error: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(error) = cause.downcast_ref::<h2::Error>() {
+            return error.is_reset()
+                && error.is_remote()
+                && error.reason() == Some(h2::Reason::REFUSED_STREAM);
+        }
+        source = cause.source();
+    }
+    false
+}
+
 /// reqwest 的 `Display`（含 `{:#}`）只输出最外层「error sending request for url」，
 /// 超时 / 连接重置 / TLS / 代理等根因都在 `source()` 链里，必须逐层拼出。
 fn error_chain(error: &reqwest::Error) -> String {
@@ -1467,6 +1585,19 @@ fn same_account_view(
         && a.entitlements == b.entitlements
         && a.current_plan == b.current_plan
         && a.active_subscription == b.active_subscription
+}
+
+pub(crate) enum CloudRequestFailure {
+    NotDelivered(CloudError),
+    Uncertain(CloudError),
+}
+
+impl CloudRequestFailure {
+    pub(crate) fn into_error(self) -> CloudError {
+        match self {
+            Self::NotDelivered(error) | Self::Uncertain(error) => error,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1552,6 +1683,38 @@ impl CloudError {
             unreachable: false,
             issues: None,
         }
+    }
+
+    /// A status alone may be generated by an intermediary. Require a known
+    /// Cloud refusal code as well, rather than trusting arbitrary 4xx bodies.
+    fn proves_create_refusal(&self) -> bool {
+        matches!(
+            (self.status, self.code.as_deref()),
+            (
+                Some(400 | 422),
+                Some("invalidArgument" | "validation_error")
+            ) | (Some(401), Some("unauthorized"))
+                | (
+                    Some(403),
+                    Some(
+                        "account_disabled"
+                            | "sync_device_untrusted"
+                            | "task_device_mismatch"
+                            | "offline_disabled"
+                    )
+                )
+                | (Some(403 | 409), Some("offline_quota_exceeded"))
+                | (Some(409), Some("target_device_offline"))
+                | (
+                    Some(403 | 422),
+                    Some(
+                        "offline_source_invalid"
+                            | "offline_source_unsupported"
+                            | "offline_content_blocked"
+                    )
+                )
+                | (Some(429), Some("rate_limited"))
+        )
     }
 
     /// 云端错误码 / HTTP 状态 → 稳定的细分原因（契约 §3）。网络类失败为 `cloudUnreachable`。
@@ -2423,6 +2586,134 @@ mod tests {
         let client =
             CloudClient::new(base_url, state.clone(), store.clone()).expect("cloud client");
         (client, state, store, dir)
+    }
+
+    #[tokio::test]
+    async fn dispatch_redirect_is_uncertain_without_following_or_auth_replay() {
+        use super::super::CloudApi;
+        use super::CloudRequestFailure;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let destination_hits = Arc::new(AtomicUsize::new(0));
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/prefix/api/v1/tasks/dispatch",
+                post(|| async {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(header::LOCATION, "/redirected")],
+                    )
+                }),
+            )
+            .route(
+                "/redirected",
+                post({
+                    let hits = destination_hits.clone();
+                    move || async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::UNAUTHORIZED
+                    }
+                }),
+            )
+            .route("/prefix/api/v1/auth/refresh", post(refresh))
+            .with_state(MockState {
+                refreshes: refreshes.clone(),
+            });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (client, _state, store, dir) = temp_client(
+            "dispatch_redirect",
+            format!("http://{address}/prefix"),
+            Some(CloudCredentials {
+                access_token: "old-access".to_owned(),
+                refresh_token: "refresh".to_owned(),
+                expires_at_unix: 0,
+                session: None,
+                issuer: String::new(),
+            }),
+        )
+        .await;
+        let result = CloudApi::new(client)
+            .dispatch_remote(json!({"url": "https://example.com/archive.zip"}))
+            .await;
+        assert!(matches!(
+            result,
+            Err(CloudRequestFailure::Uncertain(error))
+                if error.status == Some(StatusCode::TEMPORARY_REDIRECT.as_u16())
+        ));
+        assert_eq!(destination_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+        server.abort();
+        drop(store);
+        tokio::fs::remove_dir_all(dir)
+            .await
+            .expect("remove state directory");
+    }
+
+    #[tokio::test]
+    async fn http2_refused_stream_proves_no_delivery_but_cancel_does_not() {
+        use super::{
+            CloudRequestFailure, DISPATCH_PATH, OFFLINE_TASKS_PATH, RequestBody, SendOptions,
+        };
+        use crate::http_client::LazyHttpClient;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let request_count = requests.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let mut connection = h2::server::handshake(socket).await.expect("HTTP/2");
+            while let Some(request) = connection.accept().await {
+                let (request, mut respond) = request.expect("request");
+                request_count.fetch_add(1, Ordering::Relaxed);
+                let reason = match request.uri().path() {
+                    DISPATCH_PATH => h2::Reason::REFUSED_STREAM,
+                    OFFLINE_TASKS_PATH => h2::Reason::CANCEL,
+                    path => panic!("unexpected path: {path}"),
+                };
+                respond.send_reset(reason);
+            }
+        });
+        let (mut client, _state, store, dir) =
+            temp_client("http2_reset", format!("http://{address}"), None).await;
+        client.create_http = Arc::new(LazyHttpClient::new(|| {
+            reqwest::Client::builder()
+                .http2_prior_knowledge()
+                .retry(reqwest::retry::never())
+                .timeout(std::time::Duration::from_secs(5))
+        }));
+        let send = |path| {
+            client.send_body_once(
+                reqwest::Method::POST,
+                path,
+                Some(RequestBody::Json(
+                    json!({"url": "https://example.test/file"}),
+                )),
+                None,
+                SendOptions::default(),
+            )
+        };
+        let refused = send(DISPATCH_PATH).await;
+        let cancelled = send(OFFLINE_TASKS_PATH).await;
+        server.abort();
+        let server_result = server.await;
+        drop(client);
+        drop(store);
+        tokio::fs::remove_dir_all(dir)
+            .await
+            .expect("remove state directory");
+        if let Err(error) = server_result {
+            assert!(error.is_cancelled(), "HTTP/2 server failed: {error}");
+        }
+        assert!(matches!(refused, Err(CloudRequestFailure::NotDelivered(_))));
+        assert!(matches!(cancelled, Err(CloudRequestFailure::Uncertain(_))));
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

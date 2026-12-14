@@ -407,21 +407,18 @@ class TaskActions(
             overlays.toast(s(R.string.mobileOpenFileFailed), FluxToastKind.Error, FluxIcons.FileWarning)
             return
         }
-        val mime = mimeForFile(file.name)
-        fun view(type: String) = Intent(Intent.ACTION_VIEW).setDataAndType(uri, type)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        try {
-            context.startActivity(view(mime))
-        } catch (e: android.content.ActivityNotFoundException) {
-            android.util.Log.i("FluxDown", "no viewer for $mime: ${e.message}")
-            // 指定类型无人处理时退回 */*，保持此前能打开的文件仍可打开
-            try {
-                if (mime == "*/*") throw e
-                context.startActivity(view("*/*"))
-            } catch (e2: android.content.ActivityNotFoundException) {
-                overlays.toast(s(R.string.mobileNoAppToOpen), FluxToastKind.Warn)
-            }
-        }
+        val view = fileViewIntent(uri, mimeForFile(file.name))
+        if (tryStartViewer(view)) return
+        if (view.action != Intent.ACTION_CHOOSER && tryStartViewer(fileViewIntent(uri))) return
+        overlays.toast(s(R.string.mobileNoAppToOpen), FluxToastKind.Warn)
+    }
+
+    private fun tryStartViewer(intent: Intent): Boolean = try {
+        context.startActivity(intent)
+        true
+    } catch (e: android.content.ActivityNotFoundException) {
+        android.util.Log.i("FluxDown", "no viewer for ${intent.type ?: intent.action}: ${e.message}")
+        false
     }
 
     private fun showDetails(task: Task) = nav.push(com.fluxdown.app.nav.Route.TaskDetail(task.taskId))

@@ -6,7 +6,7 @@
  * - 不含 eval / new Function。
  */
 import { BOOT_GLOBAL, BRIDGE_VERSION } from "./wire";
-import type { BootData, BridgeCall, BridgeMediaItem, BridgeRequest, BridgeResponse } from "./wire";
+import type { BootData, BridgeCall, BridgeDownloadResult, BridgeMediaItem, BridgeRequest, BridgeResponse } from "./wire";
 
 export type SendFn = (message: BridgeRequest) => Promise<unknown>;
 
@@ -29,7 +29,7 @@ export interface Fluxdown {
     filename?: string;
     referrer?: string;
     headers?: Record<string, string>;
-  }): Promise<{ ok: boolean; message?: string }>;
+  }): Promise<BridgeDownloadResult>;
   addMedia(items: BridgeMediaItem[]): Promise<number>;
   invoke<T = unknown>(name: string, args?: unknown): Promise<T>;
   readonly storage: FluxdownStorage;
@@ -92,12 +92,12 @@ export function createFluxdown(boot: BootData, send: SendFn): Readonly<Fluxdown>
     async download(request) {
       if (typeof request !== "object" || request === null) throw new TypeError("fluxdown.download: request must be an object");
       const reply = await call({ op: "download", request });
-      const ok = typeof reply === "object" && reply !== null && "ok" in reply && reply.ok === true;
-      const message =
-        typeof reply === "object" && reply !== null && "message" in reply && typeof reply.message === "string"
-          ? reply.message
-          : undefined;
-      return { ok, ...(message !== undefined ? { message } : {}) };
+      if (typeof reply !== "object" || reply === null) return { ok: false };
+      return {
+        ok: "ok" in reply && reply.ok === true,
+        ...("message" in reply && typeof reply.message === "string" ? { message: reply.message } : {}),
+        ...("deliveryUncertain" in reply && reply.deliveryUncertain === true ? { deliveryUncertain: true } : {}),
+      };
     },
     async addMedia(items) {
       if (!Array.isArray(items)) throw new TypeError("fluxdown.addMedia: items must be an array");

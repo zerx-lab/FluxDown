@@ -108,7 +108,7 @@ impl LocalConnection {
         lock(&self.waiters).insert(wire_id.clone(), waiter);
         let rejected = match &self.lanes {
             Some(lanes) => lanes.submit(request),
-            None => Some(unavailable(wire_id.clone())),
+            None => Some(super::rejected_request(request)),
         };
         if let Some(rejected) = rejected {
             lock(&self.waiters).remove(&wire_id);
@@ -213,12 +213,11 @@ fn with_id(mut response: RpcResponse, id: RequestId) -> RpcResponse {
     response
 }
 
-fn unavailable(id: RequestId) -> RpcResponse {
-    RpcResponse::failure(
-        id,
-        RpcErrorObject::application(
-            "agent RPC failed",
-            RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
-        ),
-    )
+fn unavailable(id: RequestId, dispatch: bool) -> RpcResponse {
+    let data = if dispatch {
+        RpcErrorData::dispatch_delivery_uncertain()
+    } else {
+        RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+    };
+    RpcResponse::failure(id, RpcErrorObject::application("agent RPC failed", data))
 }

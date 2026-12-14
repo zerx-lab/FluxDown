@@ -291,8 +291,8 @@ impl GroupMeta {
 
 /// 组行的排序 / 分桶代理：把组投影成一个「任务视图」，复用任务的排序比较器与分桶规则。
 /// 名称 = 组显示名，大小 / 进度 / 速度 / 状态取聚合值，创建时间取组的创建时间（缺失时取
-/// 成员最早的），排队键与插入序取成员最小值，来源取组的来源链接。`key` 只用于比较器的
-/// 最终平局（组 id 与任务 id 都是 UUID，不会相撞），不能拿去查任务存储。
+/// 成员最早的），完成时间取当前成员中最新的有效完成时间，排队键与插入序取成员最小值，
+/// 来源取组的来源链接。`key` 只用于比较器最终平局，不能拿去查任务存储。
 pub(crate) fn group_sort_view<'a>(
     group_id: &str,
     group: &GroupMeta,
@@ -300,6 +300,7 @@ pub(crate) fn group_sort_view<'a>(
     members: impl IntoIterator<Item = &'a DownloadTaskView>,
 ) -> DownloadTaskView {
     let mut created = group.created_at_secs;
+    let mut completed = 0;
     let mut queue_order = i32::MAX;
     let mut queue_key: Option<i64> = None;
     let mut queue_id: Option<&str> = None;
@@ -311,6 +312,7 @@ pub(crate) fn group_sort_view<'a>(
                 created.min(member.created_at_secs)
             };
         }
+        completed = completed.max(member.completed_at_secs);
         queue_order = queue_order.min(member.queue_order);
         queue_key = match (queue_key, member.queue_key) {
             (Some(left), Some(right)) => Some(left.min(right)),
@@ -337,6 +339,7 @@ pub(crate) fn group_sort_view<'a>(
         },
         &group.source_url,
     );
+    view.completed_at_secs = completed;
     view.progress = aggregate.progress;
     view.progress_label = format!("{:.1}%", aggregate.progress * 100.0);
     view.eta_seconds = aggregate.eta_seconds;

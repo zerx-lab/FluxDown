@@ -51,6 +51,7 @@ const GROUP_BY_KEY: Record<ViewGroupBy, string> = {
 const SORT_KEY_KEY: Record<ViewSortKey, string> = {
   smart: 'viewSortSmart',
   created: 'viewSortCreated',
+  completed_at: 'downloadSortCompletedAt',
   name: 'viewSortName',
   size: 'viewSortSize',
   progress: 'viewSortProgress',

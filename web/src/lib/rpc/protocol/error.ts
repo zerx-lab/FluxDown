@@ -82,6 +82,7 @@ export type ErrorReason =
   | 'peerOffline'
   | 'peerOutdated'
   | 'linkUnavailable'
+  | 'dispatchDeliveryUncertain'
   | 'elevationCancelled'
   | 'elevationUnavailable'
   | 'runningElevated'
@@ -158,6 +159,8 @@ export interface RpcErrorData {
   /** 乐观并发冲突时服务端当前版本（如 daemon.config.patch）。 */
   revision?: number;
   reason?: ErrorReason;
+  /** The dispatch was explicitly refused or never sent. */
+  dispatchNotDelivered?: boolean;
   pluginDetail?: PluginFailureDetail;
 }
 

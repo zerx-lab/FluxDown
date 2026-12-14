@@ -409,6 +409,29 @@ fn write_message_frame(writer: &mut impl Write, data: &[u8]) -> io::Result<()> {
     writer.flush()
 }
 
+#[derive(Debug)]
+enum AppWriteError {
+    NotStarted(io::Error),
+    Uncertain(io::Error),
+}
+
+/// The first write can prove no bytes were accepted; `write_all` cannot report partial progress.
+fn write_app_frame(writer: &mut impl Write, data: &[u8]) -> Result<(), AppWriteError> {
+    let header = (data.len() as u32).to_le_bytes();
+    let written = loop {
+        match writer.write(&header) {
+            Ok(0) => return Err(AppWriteError::NotStarted(io::ErrorKind::WriteZero.into())),
+            Ok(written) => break written,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(AppWriteError::NotStarted(error)),
+        }
+    };
+    writer
+        .write_all(&header[written..])
+        .and_then(|()| writer.write_all(data))
+        .map_err(AppWriteError::Uncertain)
+}
+
 // ---------------------------------------------------------------------------
 // Named Pipe helpers (Windows)
 // ---------------------------------------------------------------------------
@@ -416,7 +439,7 @@ fn write_message_frame(writer: &mut impl Write, data: &[u8]) -> io::Result<()> {
 #[cfg(windows)]
 mod pipe {
     use std::fs::OpenOptions;
-    use std::io::{self, Read, Write};
+    use std::io::{self, Read};
     use std::os::windows::fs::OpenOptionsExt;
     use std::time::{Duration, Instant};
 
@@ -461,17 +484,10 @@ mod pipe {
             }
         }
 
-        pub fn write_message(&mut self, data: &[u8]) -> io::Result<()> {
-            let len = data.len() as u32;
-            self.file.write_all(&len.to_le_bytes())?;
-            self.file.write_all(data)?;
-            // NOTE: flush() is intentionally omitted.
-            // On Windows Named Pipes, File::flush() calls FlushFileBuffers(), which
-            // BLOCKS until the remote end reads all data. If the Tokio async server
-            // hasn't scheduled its read yet, this deadlocks for ~17 seconds until
-            // Windows aborts the I/O. Named pipe writes go to the kernel buffer
-            // immediately — no explicit flush is needed.
-            Ok(())
+        pub fn write_message(&mut self, data: &[u8]) -> Result<(), super::AppWriteError> {
+            // Named pipe writes go straight to the kernel buffer. FlushFileBuffers would
+            // block waiting for the receiver to read, so do not flush.
+            super::write_app_frame(&mut self.file, data)
         }
 
         pub fn read_message(&mut self) -> io::Result<Vec<u8>> {
@@ -508,7 +524,7 @@ mod pipe {
 // Non-Windows: connect to FluxDown via Unix Domain Socket.
 #[cfg(not(windows))]
 mod pipe {
-    use std::io::{self, Read, Write};
+    use std::io::{self, Read};
     use std::os::unix::net::UnixStream;
 
     /// Resolve the per-user Unix socket path the FluxDown agent listens on. There is no
@@ -532,12 +548,8 @@ mod pipe {
             Ok(PipeHandle { stream })
         }
 
-        pub fn write_message(&mut self, data: &[u8]) -> io::Result<()> {
-            let len = data.len() as u32;
-            self.stream.write_all(&len.to_le_bytes())?;
-            self.stream.write_all(data)?;
-            self.stream.flush()?;
-            Ok(())
+        pub fn write_message(&mut self, data: &[u8]) -> Result<(), super::AppWriteError> {
+            super::write_app_frame(&mut self.stream, data)
         }
 
         pub fn read_message(&mut self) -> io::Result<Vec<u8>> {
@@ -1009,36 +1021,15 @@ fn connect_with_auto_launch(last_launch: &mut Option<Instant>) -> Option<pipe::P
     None
 }
 
-/// Reconnect after a write failure and resend the frame once.
-///
-/// A write failure means the kernel never accepted the frame, so the App
-/// cannot have processed it — resending is duplicate-safe. The common cause
-/// is a stale pipe handle after the App restarted; without this, the
-/// extension pays a full port-teardown → new-NMH → ping → resend round-trip
-/// (~0.5-1s) for the first download after every App restart.
-///
-/// No-launch actions (see [`NO_LAUNCH_ACTIONS`]) reconnect without launching
-/// the App (liveness/query checks must not have side effects); everything
-/// else goes through auto-launch.
-fn reconnect_and_resend(
-    raw: &[u8],
+/// Open a request connection without launching for liveness/query actions.
+fn connect_for_request(
     is_no_launch: bool,
     last_launch: &mut Option<Instant>,
 ) -> Option<pipe::PipeHandle> {
-    let mut p = if is_no_launch {
-        connect_direct().ok()?
+    if is_no_launch {
+        connect_direct().ok()
     } else {
-        connect_with_auto_launch(last_launch)?
-    };
-    match p.write_message(raw) {
-        Ok(()) => {
-            log("reconnected and resent after write failure");
-            Some(p)
-        }
-        Err(e) => {
-            log(&format!("resend after reconnect failed ({})", e));
-            None
-        }
+        connect_with_auto_launch(last_launch)
     }
 }
 
@@ -1275,24 +1266,22 @@ fn serve(raw: &[u8], link: &mut AppLink) -> io::Result<()> {
     let msg_id = parsed.as_ref().map_or(0, |m| m.msg_id);
     let action = parsed.as_ref().map_or("", |m| m.action.as_str());
     let is_no_launch = is_no_launch_action(action);
+    let prewrite_failure = if matches!(action, "download" | "batch_download") {
+        "app_not_reached"
+    } else {
+        "app_not_running"
+    };
 
-    // Ensure IPC connection.
-    // No-launch actions only do a direct connect (no App launch for
-    // status/query checks).
+    // No-launch actions only do a direct connect (no App launch for status/query checks).
     if link.pipe.is_none() {
-        link.pipe = if is_no_launch {
-            connect_direct().ok()
-        } else {
-            connect_with_auto_launch(&mut link.last_launch)
-        };
+        link.pipe = connect_for_request(is_no_launch, &mut link.last_launch);
     }
 
     // "warmup" is answered locally — its only job is to get the App
     // launched and the pipe connected as early as possible. Never
     // forwarded to the App, so the App-side protocol is untouched.
-    // NOTE: a cached handle may be stale (App restarted); warmup does
-    // not probe it. The next real message self-heals via
-    // reconnect_and_resend, so an optimistic "warmed" costs nothing.
+    // Warmup does not probe a cached handle; the next request can reconnect if its write
+    // never started.
     if action == "warmup" {
         return if link.pipe.is_some() {
             respond_status(true, "warmed", msg_id)
@@ -1304,17 +1293,37 @@ fn serve(raw: &[u8], link: &mut AppLink) -> io::Result<()> {
     // Take the handle out; it is put back only if this message's
     // write/read round-trip proves the connection healthy.
     let Some(mut p) = link.pipe.take() else {
-        return respond_status(false, "app_not_running", msg_id);
+        return respond_status(false, prewrite_failure, msg_id);
     };
 
-    // Forward message to App. On write failure, reconnect and resend
-    // once in-process instead of bouncing the error to the extension.
-    if let Err(e) = p.write_message(raw) {
-        log(&format!("pipe write failed ({}), reconnecting", e));
-        drop(p);
-        match reconnect_and_resend(raw, is_no_launch, &mut link.last_launch) {
-            Some(fresh) => p = fresh,
-            None => return respond_status(false, "app_not_running", msg_id),
+    // A stale connection can fail before accepting any bytes. Retry only in that case,
+    // and only once. After a partial write or a missing reply, delivery is uncertain.
+    let write_result = match p.write_message(raw) {
+        Err(AppWriteError::NotStarted(error)) => {
+            log(&format!("pipe write did not start ({error}), reconnecting"));
+            drop(p);
+            let Some(fresh) = connect_for_request(is_no_launch, &mut link.last_launch) else {
+                return respond_status(false, prewrite_failure, msg_id);
+            };
+            p = fresh;
+            p.write_message(raw)
+        }
+        result => result,
+    };
+    match write_result {
+        Ok(()) => {}
+        Err(AppWriteError::NotStarted(error)) => {
+            log(&format!(
+                "pipe write after reconnect did not start ({error})"
+            ));
+            return respond_status(false, prewrite_failure, msg_id);
+        }
+        Err(AppWriteError::Uncertain(error)) => {
+            log(&format!(
+                "pipe write failed after starting ({error}), dropping connection"
+            ));
+            // Unlike app_not_reached, app_not_running is ambiguous for downloads.
+            return respond_status(false, "app_not_running", msg_id);
         }
     }
 
@@ -1555,6 +1564,29 @@ mod tests {
                     Err(io::ErrorKind::BrokenPipe.into())
                 } else {
                     Ok(())
+                }
+            }
+        }
+
+        #[test]
+        fn app_frame_is_only_unsent_if_no_bytes_were_written() {
+            let mut failed_immediately = FailingWriter {
+                fail_at: 1,
+                operations: 0,
+                bytes: Vec::new(),
+            };
+            assert!(matches!(
+                write_app_frame(&mut failed_immediately, b"{}"),
+                Err(AppWriteError::NotStarted(_))
+            ));
+
+            let mut output = [0; 5];
+            for accepted in [0, 2, 4, 5] {
+                let result = write_app_frame(&mut &mut output[..accepted], b"{}");
+                if accepted == 0 {
+                    assert!(matches!(result, Err(AppWriteError::NotStarted(_))));
+                } else {
+                    assert!(matches!(result, Err(AppWriteError::Uncertain(_))));
                 }
             }
         }

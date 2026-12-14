@@ -174,6 +174,8 @@ const en: Record<MessageKey, string> = {
   "notify.sentToFluxDown": "{name} sent to FluxDown",
   "notify.batchSentDetail": "{count} tasks sent to FluxDown",
   "notify.sendFailed": "Send Failed",
+  "notify.deliveryUncertain": "Download delivery unconfirmed",
+  "notify.deliveryUncertainDetail": "Check FluxDown on the selected device before retrying. The browser did not restart the download.",
   "notify.connectionFailed": "Cannot connect to FluxDown app: {message}",
   "notify.androidUnsupported": "This download can't be handed to the FluxDown Android app (audio/video track pairs, form submissions and FTP links need the desktop or remote channel)",
   "notify.androidHandoffFailed": "The browser refused to open the FluxDown Android app",

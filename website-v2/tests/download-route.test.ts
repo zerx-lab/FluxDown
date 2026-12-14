@@ -1,7 +1,6 @@
 import { afterAll, beforeEach, expect, mock, test } from "bun:test";
 import { bustApiCaches } from "../src/lib/api-cache";
 import { markReleaseViewer, recordUpdateAssets, resetReleaseViewers } from "../src/lib/download-gate";
-import { resetMemberCache } from "../src/lib/download-member";
 import { DOWNLOAD_PASS_COOKIE, MEMBER_PASS_COOKIE, issueDownloadPass, issueMemberPass } from "../src/lib/download-pass";
 
 let configured = true;
@@ -24,6 +23,7 @@ const envMock = () => ({
 /** FluxCloud `GET /api/v1/me` 认得的访问令牌 → 是否有套餐能力 downloadUnlimited。 */
 const CLOUD_TOKENS: Record<string, boolean> = { "member-access-token-01": true, "free-access-token-0001": false };
 mock.module("astro:env/server", envMock);
+const { resetMemberCache } = await import("../src/lib/download-member");
 const ossMock = () => ({
   ossConfigured: configured,
   cdnConfigured,

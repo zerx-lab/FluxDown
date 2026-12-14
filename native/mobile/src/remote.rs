@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fluxdown_protocol::method::{SERVICE_EVENT, SYSTEM_PING};
+use fluxdown_protocol::method::{SERVICE_EVENT, SYSTEM_PING, dispatch_task_id_pointer};
 use fluxdown_protocol::{
     ApplicationErrorCode, CLOSE_REASON_CAPABILITIES_CHANGED, CLOSE_REASON_SERVICE_QUIT,
     ErrorReason, EventFrame, RequestId, RpcErrorData, RpcErrorObject, RpcRequest, RpcResponse,
@@ -33,7 +33,7 @@ use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 use crate::error::{ErrorCodeDto, FluxError, HostErrorDto};
 use crate::link::{
     Caller, CloseInfo, ConnectFailure, Connector as LinkConnector, Established, EventSource,
-    LinkEvent,
+    LinkEvent, call_result, uncertain_dispatch,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -270,14 +270,40 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
+struct Outgoing {
+    text: String,
+    write_started: Option<oneshot::Sender<()>>,
+}
+
+impl Outgoing {
+    fn begin_write(self) -> String {
+        // Mark immediately before the socket send; enqueuing alone cannot deliver it.
+        if let Some(started) = self.write_started
+            && started.send(()).is_err()
+        {
+            tracing::trace!("dispatch caller dropped before socket write");
+        }
+        self.text
+    }
+}
+
+fn unsent_dispatch() -> FluxError {
+    RpcErrorObject::application(
+        "connection closed before dispatch write started",
+        RpcErrorData::new(ApplicationErrorCode::Unavailable, true).confirm_dispatch_rejection(),
+    )
+    .into()
+}
+
 struct RemoteCaller {
-    out: mpsc::Sender<String>,
+    out: mpsc::Sender<Outgoing>,
     pending: Arc<PendingMap>,
     next_id: AtomicI64,
 }
 
 impl RemoteCaller {
     async fn round_trip(&self, request: RpcRequest) -> Result<RpcResponse, FluxError> {
+        let dispatch = dispatch_task_id_pointer(&request.method).is_some();
         let text = serde_json::to_string(&request)
             .map_err(|error| FluxError::internal(format!("encode request failed: {error}")))?;
         let (tx, rx) = oneshot::channel();
@@ -286,8 +312,18 @@ impl RemoteCaller {
             pending: &self.pending,
             id: request.id,
         };
-        self.out
-            .send(text)
+        let (write_started, started) = if dispatch {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        if self
+            .out
+            .send(Outgoing {
+                text,
+                write_started,
+            })
             .await
             .map_err(|_| FluxError::transport("connection closed"))?;
         rx.await.map_err(|_| {
@@ -305,10 +341,8 @@ impl RemoteCaller {
 impl Caller for RemoteCaller {
     async fn call(&self, method: &str, params: Option<Value>) -> Result<Value, FluxError> {
         let id = RequestId::Integer(self.next_id.fetch_add(1, Ordering::Relaxed));
-        match self.round_trip(RpcRequest::new(id, method, params)).await? {
-            RpcResponse::Success(success) => Ok(success.result),
-            RpcResponse::Failure(failure) => Err(failure.error.into()),
-        }
+        let response = self.round_trip(RpcRequest::new(id, method, params)).await?;
+        call_result(method, response)
     }
 }
 
@@ -343,10 +377,19 @@ struct Incoming {
     method: Option<String>,
     #[serde(default)]
     params: Option<Value>,
-    #[serde(default)]
-    result: Value,
-    #[serde(default)]
-    error: Option<RpcErrorObject>,
+    #[serde(default, deserialize_with = "present_field")]
+    result: Option<Value>,
+    #[serde(default, deserialize_with = "present_field")]
+    error: Option<Option<RpcErrorObject>>,
+}
+
+// A present JSON null still counts when checking result/error exclusivity.
+fn present_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 fn close_info(frame: Option<CloseFrame>) -> CloseInfo {
@@ -370,7 +413,7 @@ async fn io_loop(
     mut socket: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
-    mut out_rx: mpsc::Receiver<String>,
+    mut out_rx: mpsc::Receiver<Outgoing>,
     pending: Arc<PendingMap>,
     events: mpsc::Sender<Box<EventFrame>>,
     close_tx: oneshot::Sender<CloseInfo>,
@@ -383,9 +426,10 @@ async fn io_loop(
         let ping_wait = ping_deadline.unwrap_or(ping_due);
         tokio::select! {
             outgoing = out_rx.recv() => {
-                let Some(text) = outgoing else {
+                let Some(outgoing) = outgoing else {
                     break CloseInfo::Lost("session dropped".to_owned());
                 };
+                let text = outgoing.begin_write();
                 if let Err(error) = socket.send(Message::Text(text.into())).await {
                     break CloseInfo::Lost(format!("write failed: {error}"));
                 }
@@ -470,10 +514,22 @@ fn dispatch(
             }
         };
     }
-    let id = frame.id?;
-    let response = match frame.error {
-        Some(error) => RpcResponse::failure(id.clone(), error),
-        None => RpcResponse::success(id.clone(), frame.result),
+    let Some(id) = frame.id else {
+        // A reply without an ID cannot settle any particular request. Closing
+        // drains all waiters according to whether their socket write started.
+        return (frame.result.is_some() || frame.error.is_some())
+            .then(|| CloseInfo::Lost("RPC response has no ID".to_owned()));
+    };
+    let response = match (frame.result, frame.error) {
+        (None, Some(Some(error))) => RpcResponse::failure(id.clone(), error),
+        (Some(result), None) => RpcResponse::success(id.clone(), result),
+        _ => RpcResponse::failure(
+            id.clone(),
+            RpcErrorObject::application(
+                "invalid RPC response envelope",
+                RpcErrorData::new(ApplicationErrorCode::Internal, false),
+            ),
+        ),
     };
     if let Some(waiter) = pending.take(&id)
         && waiter.send(response).is_err()

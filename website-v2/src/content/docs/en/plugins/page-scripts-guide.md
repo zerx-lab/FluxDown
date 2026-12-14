@@ -99,7 +99,7 @@ Available only in `isolated` scripts. Every call returns a promise that rejects 
 | API | What it does |
 |---|---|
 | `fluxdown.info` | `{ identity, scriptId, version }` of the running script. |
-| `fluxdown.download({ url, filename?, referrer?, headers? })` | Hands a download to FluxDown. `url` must be `http`/`https`. `headers` may only contain `referer`, `origin`, `user-agent`, `accept`, `accept-language`, `x-requested-with`. `referrer` defaults to the current page. Resolves `{ ok, message? }`. |
+| `fluxdown.download({ url, filename?, referrer?, headers? })` | Hands a download to FluxDown. `url` must be `http`/`https`. `headers` may only contain `referer`, `origin`, `user-agent`, `accept`, `accept-language`, `x-requested-with`. `referrer` defaults to the current page. Resolves `{ ok, message?, deliveryUncertain? }`. When `deliveryUncertain` is `true`, a task may already exist. Do not retry automatically even if `ok` is `false`. |
 | `fluxdown.addMedia([{ url, title?, mime? }])` | Adds resources to this tab's sniffed media list (the same list as sniff results, labelled with your plugin). `http`/`https` only, at most 100 per call. Resolves with the number accepted. |
 | `fluxdown.invoke(name, args?)` | Calls a handler your `main` registered with `flux.rpc.handle(name, fn, { page: true })`. |
 | `fluxdown.storage.get(key)` / `set(key, value)` / `remove(key)` | Per-plugin persistent storage in the extension. Values must be JSON-serializable. |

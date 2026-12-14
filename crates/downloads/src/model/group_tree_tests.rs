@@ -2,8 +2,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    GroupAggregate, TreeMember, TreeRow, compress_path, display_name, flatten, member_dir,
-    sparkline_height, sparkline_sample,
+    GroupAggregate, GroupMeta, TreeMember, TreeRow, compress_path, display_name, flatten,
+    group_sort_view, member_dir, sparkline_height, sparkline_sample,
 };
 use crate::model::{DownloadTaskView, TaskState};
 
@@ -14,6 +14,7 @@ struct Fixture {
     display_name: Vec<DisplayNameCase>,
     compress_path: Vec<CompressCase>,
     aggregate: Vec<AggregateCase>,
+    completion_sort: Vec<CompletionSortCase>,
     flatten: Vec<FlattenCase>,
     sparkline_sample: Vec<SampleCase>,
     sparkline_height: Vec<HeightCase>,
@@ -70,6 +71,8 @@ struct Member {
     speed: i64,
     #[serde(default)]
     save_dir: String,
+    #[serde(default)]
+    completed_at: String,
 }
 
 impl Member {
@@ -78,10 +81,27 @@ impl Member {
             "taskId": self.id, "url": "https://example.com/file", "fileName": self.name,
             "saveDir": self.save_dir, "status": self.status,
             "downloadedBytes": self.downloaded_bytes, "totalBytes": self.total_bytes,
-            "errorMessage": "", "createdAt": "1", "proxyUrl": "", "queueId": "main", "checksum": ""
+            "errorMessage": "", "createdAt": "1", "completedAt": self.completed_at,
+            "proxyUrl": "", "queueId": "main", "checksum": ""
         }))
         .expect("task dto");
         DownloadTaskView::local(&dto, Some(self.speed), false)
+    }
+}
+
+#[derive(Deserialize)]
+struct CompletionSortCase {
+    members: Vec<Member>,
+    expect: i64,
+}
+
+#[test]
+fn completion_sort_proxy_uses_latest_valid_member_time() {
+    for case in fixture().completion_sort {
+        let members: Vec<_> = case.members.iter().map(Member::view).collect();
+        let aggregate = GroupAggregate::of(&members);
+        let proxy = group_sort_view("group", &GroupMeta::default(), &aggregate, &members);
+        assert_eq!(proxy.completed_at_secs, case.expect);
     }
 }
 

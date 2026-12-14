@@ -185,6 +185,7 @@ export function ResourceList(props: Props): JSX.Element {
 
   const report = (res: SendResult | undefined) => {
     if (res?.cancelled) showToast(t("remote.manualCancelled"));
+    else if (res?.deliveryUncertain) showToast(t("notify.deliveryUncertainDetail"));
     else if (res?.success) showToast(t("list.sent"), "success");
     else showToast(res?.message || t("list.sendFailed"), "error");
   };

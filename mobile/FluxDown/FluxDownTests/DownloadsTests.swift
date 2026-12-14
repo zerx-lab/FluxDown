@@ -402,6 +402,15 @@ struct DownloadsRemoteRowsTests {
         #expect(result.list.visibleIds == ["a", "remote:r2", "remote:r1", "f", "remote:r3", "remote:r4", "b"])
     }
 
+    @Test func completionSortIncludesRemoteOnlyAndMixedRowsInVisibleSelection() {
+        let sort = order(.completedAt, ascending: false)
+        let state = makeState([makeTask("r2", .completed, completedAt: at("2026-10-08T05:00:00Z"))])
+        let remoteIds = ["remote:r4", "remote:r3", "remote:r2", "remote:r1"]
+
+        #expect(run(DownloadsFilter(remoteOnly: true), order: sort, state: state).list.visibleIds == remoteIds)
+        #expect(run(order: sort, state: state).list.visibleIds == ["r2"] + remoteIds)
+    }
+
     @Test func remoteUnknownSortsWithPendingAndBothTiersSplitInflightFromHistory() {
         let remote = [
             RemoteTaskDto(id: "u", status: .unknown("z"), createdAt: "2026-10-08T00:30:00Z"),
@@ -715,6 +724,47 @@ struct DownloadsSortTests {
         #expect(ids(derive(state, order: ViewOrder(groupBy: .none, sortKey: .created, ascending: true))) == ["small", "big", "unknown", "tie"])
     }
 
+    @Test func completionTimeReordersTheSameTaskAndKeepsUndatedRowsLast() {
+        var state = makeState([
+            makeTask("restarted", .downloading, created: 40, completedAt: 99),
+            makeTask("undated", .completed, created: 30),
+            makeTask("older", .completed, created: 20, completedAt: 10),
+            makeTask("tie-b", .completed, created: 10, completedAt: 30),
+            makeTask("tie-a", .completed, created: 10, completedAt: 30),
+        ])
+        var deriver = DownloadsDeriver()
+        func run(ascending: Bool = false) -> [String] {
+            ids(deriver.derive(
+                DeriveInput(state: state, order: ViewOrder(groupBy: .none, sortKey: .completedAt, ascending: ascending),
+                            filter: DownloadsFilter(), collapsed: []),
+                nowMs: 1000, interactionMs: 0
+            ))
+        }
+        #expect(run() == ["tie-a", "tie-b", "older", "restarted", "undated"])
+        #expect(run(ascending: true) == ["older", "tie-a", "tie-b", "restarted", "undated"])
+        state.tasks[0] = makeTask("restarted", .completed, created: 40, completedAt: 50)
+        #expect(run() == ["restarted", "tie-a", "tie-b", "older", "undated"])
+        state.tasks[0] = makeTask("restarted", .downloading, created: 40)
+        #expect(run() == ["tie-a", "tie-b", "older", "restarted", "undated"])
+    }
+
+    @Test func completionSortKeepsTheActiveTransferSummaryAndRowOrder() throws {
+        let state = makeState([
+            makeTask("older", .downloading, created: 10, completedAt: 99),
+            makeTask("newer", .preparing, created: 20),
+            makeTask("finished", .completed, created: 30, completedAt: 50),
+        ], speeds: ["older": 400, "newer": 200, "finished": 900])
+        let result = derive(
+            state, order: ViewOrder(groupBy: .none, sortKey: .completedAt, ascending: false),
+            filter: DownloadsFilter(folder: .active)
+        )
+        let header = try #require(result.list.sections.first)
+        #expect(header.kind == .inFlight)
+        #expect(header.count == 2)
+        #expect(header.downSpeed == 600)
+        #expect(result.list.visibleIds == ["newer", "older"])
+    }
+
     @Test func statusKeyUsesSmartTier() {
         let state = makeState([makeTask("p", .paused), makeTask("d", .downloading), makeTask("f", .failed)])
         let asc = derive(state, order: ViewOrder(groupBy: .none, sortKey: .status, ascending: true))
@@ -901,6 +951,23 @@ struct DownloadsGroupingTests {
         #expect(Set(sections[2].rows.map(\.id)) == ["d", "e"])
     }
 
+    @Test func completionTimeGroupsUseTheNewestMatchingMemberOnly() {
+        let state = makeState([
+            makeTask("match-old", .completed, completedAt: 10, group: "g1"),
+            makeTask("hidden-new", .completed, completedAt: 30, group: "g1"),
+            makeTask("match-mid", .completed, completedAt: 20, group: "g2"),
+            makeTask("match-unknown", .downloading, completedAt: 99, group: "g3"),
+        ], groups: ["g1", "g2", "g3"].map {
+            DownloadGroup(groupId: $0, name: $0, sourceUrl: "", saveDir: "", createdAt: 0)
+        })
+        let desc = ViewOrder(groupBy: .group, sortKey: .completedAt, ascending: false)
+        let asc = ViewOrder(groupBy: .group, sortKey: .completedAt, ascending: true)
+        #expect(derive(state, order: desc).list.sections.map(\.id) == ["group:g1", "group:g2", "group:g3"])
+        #expect(derive(state, order: asc).list.sections.map(\.id) == ["group:g2", "group:g1", "group:g3"])
+        #expect(derive(state, order: desc, filter: DownloadsFilter(query: "match")).list.sections.map(\.id)
+            == ["group:g2", "group:g1", "group:g3"])
+    }
+
     @Test func collapsedGroupKeepsCountButDropsRowsAndVisibleIds() {
         let state = makeState([makeTask("a", .paused), makeTask("b", .failed)])
         let order = ViewOrder(groupBy: .status, sortKey: .smart, ascending: false)
@@ -1063,6 +1130,17 @@ struct DownloadsRowModelTests {
         let first = deriver.derive(input, nowMs: 1, interactionMs: 0)
         let second = deriver.derive(input, nowMs: 2, interactionMs: 0)
         #expect(first.list == second.list)
+    }
+
+    @Test func directoryOverridesMisleadingExtensionAndBtFallback() throws {
+        for (name, kind) in [("Season.mkv", FileKind.video), ("seed.torrent", .torrent), ("Season", .torrent)] {
+            var task = makeTask("a", .completed, name: name, url: "magnet:?xt=urn:btih:1")
+            let file = try firstItem(derive(makeState([task])))
+            #expect(file.kind == kind)
+            task.isDirectory = true
+            let directory = try firstItem(derive(makeState([task])))
+            #expect(directory.kind == .directory)
+        }
     }
 
     @Test func btMagnetWithUnknownExtensionUsesTorrentIcon() throws {

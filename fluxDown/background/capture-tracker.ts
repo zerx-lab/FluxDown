@@ -1,13 +1,20 @@
 /**
- * capture 跟踪运行时：登记发送成功后桌面端返回的事务、轮询状态、执行动作。
- * 仅本机 NMH 通道（远程通道没有 capture_status）。纯决策见 capture-logic.ts。
+ * 登记 NMH 和 HTTP 的确认回执、轮询状态并执行动作。纯决策见 capture-logic.ts。
  */
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { t } from "@/utils/i18n";
 import { DEFAULT_SITE_PROFILE, profileFor, saveSiteProfile } from "@/utils/site-profiles";
-import { nextCaptureActions, pruneCancelStats, reconcilePending } from "./capture-logic";
-import type { CancelStats, CaptureAction, PendingCapture } from "./capture-logic";
+import { captureReceiptsOf } from "@/utils/capture-receipts";
+import { loadManualServers } from "@/utils/manual-servers";
+import type { ApiResponse, RemoteCaptureTarget } from "@/utils/native-messaging";
+import { remoteCaptureStatus } from "@/utils/remote-server";
+import type { RemoteServerConfig } from "@/utils/remote-server";
+import {
+  CAPTURE_STATUS_MAX_IDS, captureStatusKey, nextCaptureActions, pruneCancelStats,
+  reconcilePending, remoteCaptureConfig,
+} from "./capture-logic";
+import type { CancelStats, CaptureAction, CaptureState, PendingCapture } from "./capture-logic";
 import { captureStatus } from "./host";
 import { notify } from "./notify";
 import { addSendObserver, fallbackToBrowserDownload } from "./sender";
@@ -66,7 +73,11 @@ async function loadStats(): Promise<CancelStats> {
 
 async function applyAction(action: CaptureAction): Promise<void> {
   if (action.kind === "fallback") {
-    await fallbackToBrowserDownload(action.capture.url, action.capture.filename, true);
+    await fallbackToBrowserDownload(action.capture.url, action.capture.filename);
+  } else if (action.kind === "notifyCannotReplay") {
+    notify(t("notify.sendFailed"), action.url);
+  } else if (action.kind === "notifyUncertain") {
+    notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
   } else if (action.kind === "recordReject") {
     const now = Date.now();
     const stats = pruneCancelStats(await loadStats(), now);
@@ -93,6 +104,64 @@ function askExclude(host: string): void {
   ).catch(() => {});
 }
 
+async function remoteStatuses(
+  ids: string[],
+  target: RemoteCaptureTarget,
+  config: RemoteServerConfig,
+): Promise<Record<string, CaptureState>> {
+  const result: Record<string, CaptureState> = Object.create(null);
+  for (let i = 0; i < ids.length; i += CAPTURE_STATUS_MAX_IDS) {
+    const chunk = ids.slice(i, i + CAPTURE_STATUS_MAX_IDS);
+    const reply = await remoteCaptureStatus(chunk, config);
+    if (!reply.success) continue;
+    const data = reply.data;
+    if (!data || typeof data !== "object" || !("statuses" in data)) continue;
+    if (!data.statuses || typeof data.statuses !== "object") continue;
+    const statuses = data.statuses as Record<string, unknown>;
+    for (const id of chunk) {
+      const status = statuses[id];
+      if (status === "pending" || status === "accepted" || status === "rejected" ||
+          status === "failed" || status === "uncertain" || status === "unknown") {
+        result[captureStatusKey(id, target)] = status;
+      }
+    }
+  }
+  return result;
+}
+
+async function receiptStatuses(
+  captures: PendingCapture[],
+  current: RemoteServerConfig,
+): Promise<Record<string, CaptureState>> {
+  const local: string[] = [];
+  const remote = new Map<string, { target: RemoteCaptureTarget; ids: string[] }>();
+  let hasManual = false;
+  for (const capture of captures) {
+    if (!capture.remote) {
+      local.push(capture.id);
+      continue;
+    }
+    const target = capture.remote;
+    hasManual ||= !!target.manualServerId;
+    const key = JSON.stringify([target.manualServerId, target.remoteUrl]);
+    const group = remote.get(key);
+    if (group) group.ids.push(capture.id);
+    else remote.set(key, { target, ids: [capture.id] });
+  }
+
+  const localStatus = captureStatus(local);
+  // A removed target is not replaced with the primary server; keep its receipts until expiry.
+  const manual = hasManual ? (await loadManualServers()).servers : [];
+  const responses = await Promise.all([
+    localStatus,
+    ...Array.from(remote.values(), ({ target, ids }) => {
+      const config = remoteCaptureConfig(target, current, manual);
+      return config ? remoteStatuses(ids, target, config) : {};
+    }),
+  ]);
+  return Object.assign(Object.create(null), ...responses);
+}
+
 async function poll(): Promise<void> {
   if (polling) return;
   polling = true;
@@ -104,9 +173,12 @@ async function poll(): Promise<void> {
       loadStats(),
       getCachedProfiles(),
     ]);
-    const snapshot = pending;
-    const snapshotIds = new Set(snapshot.map((p) => p.id));
-    const statuses = await captureStatus(snapshot.map((p) => p.id));
+    const snapshot = pending.slice();
+    const snapshotKeys = new Set(snapshot.map((p) => captureStatusKey(p.id, p.remote)));
+    const statuses = await receiptStatuses(snapshot, {
+      remoteUrl: settings.remoteUrl.trim(),
+      remoteToken: settings.remoteToken,
+    });
     // 站点配置按后缀语义（profileFor）命中：子域名继承父域配置，不再重复询问。
     const profiledHosts = new Set(
       snapshot.map((p) => p.host).filter((host) => profileFor(profiles, host).key !== null),
@@ -119,8 +191,7 @@ async function poll(): Promise<void> {
       Date.now(),
       profiledHosts,
     );
-    // 往返期间 trackCaptures 可能已追加新事务：与快照结果合并，不能整体覆盖。
-    pending = reconcilePending(pending, snapshotIds, keep);
+    pending = reconcilePending(pending, snapshotKeys, keep);
     persistPending();
     for (const action of actions) {
       await applyAction(action).catch((e) => logWarn("[FluxDown] capture action failed:", e));
@@ -133,44 +204,43 @@ async function poll(): Promise<void> {
   }
 }
 
-/** 登记一批事务（单条发送与批量发送共用）；`metas` 与 `ids` 按序对应，不足时复用首个。 */
-export function trackCaptures(
-  ids: string[],
+/** 登记已入队的回执，即使同一批还有失败条目。 */
+export function trackCaptureResponse(
+  response: Pick<ApiResponse, "channel" | "data" | "captureTarget">,
   metas: { url: string; filename?: string; referrer?: string; pageHost?: string }[],
+  mode: "intercept" | "manual",
+  requiresReplay = false,
 ): void {
-  if (ids.length === 0 || metas.length === 0) return;
+  const { channel, captureTarget } = response;
+  if (channel !== "local" && !(channel === "remote" && captureTarget)) return;
+  const receipts = captureReceiptsOf(response.data);
+  if (receipts.length === 0) return;
   chain = chain.then(async () => {
     await ensureLoaded();
     const now = Date.now();
-    ids.forEach((id, i) => {
-      const meta = metas[i] ?? metas[0];
+    for (const { id, itemIndex } of receipts) {
+      const meta = metas[itemIndex];
+      if (!meta) continue;
       pending.push({
         id,
         url: meta.url,
         filename: meta.filename,
         host: meta.pageHost || hostOfUrl(meta.referrer) || hostOfUrl(meta.url),
         createdAt: now,
+        notifyOnly: mode === "manual",
+        requiresReplay,
+        remote: captureTarget,
       });
-    });
+    }
     persistPending();
     schedulePoll();
   });
 }
 
-/** 从应答的 data 取 transactionIds。 */
-export function transactionIdsOf(data: unknown): string[] {
-  if (!data || typeof data !== "object" || !("transactionIds" in data)) return [];
-  const ids = data.transactionIds;
-  return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
-}
-
-/** 同步注册通知监听、接入 sender 的发送成功事件，并恢复未完成的跟踪。 */
+/** 同步注册通知监听、接入 sender 的回执事件，并恢复未完成的跟踪。 */
 export function installCaptureTracker(): void {
-  addSendObserver((input, outcome) => {
-    // 只跟踪拦截来源：手动发送后在桌面端取消不应触发回退或计入「排除此站」统计。
-    if (outcome.channel !== "local" || input.origin !== "intercept") return;
-    const ids = transactionIdsOf(outcome.data);
-    trackCaptures(ids, [input]);
+  addSendObserver((input, outcome, requiresReplay) => {
+    trackCaptureResponse(outcome, [input], input.origin === "intercept" ? "intercept" : "manual", requiresReplay);
   });
 
   browser.notifications?.onButtonClicked?.addListener((notificationId, buttonIndex) => {

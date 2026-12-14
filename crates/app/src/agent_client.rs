@@ -255,10 +255,25 @@ impl AgentClient {
         let commands = self.commands.clone();
         let method_name = method_name.to_owned();
         Box::pin(async move {
+            let receipt = method::dispatch_task_id_pointer(&method_name);
+            let not_sent = |error: RpcErrorData| {
+                if receipt.is_some() {
+                    error.confirm_dispatch_rejection()
+                } else {
+                    error
+                }
+            };
+            let uncertain = |error: RpcErrorData| {
+                if receipt.is_some() && error.is_dispatch_delivery_uncertain() {
+                    RpcErrorData::dispatch_delivery_uncertain()
+                } else {
+                    error
+                }
+            };
             let params = params
                 .map(serde_json::to_value)
                 .transpose()
-                .map_err(|_| internal_error())?;
+                .map_err(|_| not_sent(internal_error()))?;
             let (ack, response) = oneshot::channel();
             commands
                 .send(ClientCommand {
@@ -267,9 +282,20 @@ impl AgentClient {
                     ack,
                 })
                 .await
-                .map_err(|_| unavailable_error())?;
-            let value = response.await.map_err(|_| unavailable_error())??;
-            serde_json::from_value(value).map_err(|_| internal_error())
+                .map_err(|_| not_sent(unavailable_error()))?;
+            let value = response
+                .await
+                .map_err(|_| uncertain(unavailable_error()))?
+                .map_err(uncertain)?;
+            if let Some(pointer) = receipt
+                && !value
+                    .pointer(pointer)
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.trim().is_empty())
+            {
+                return Err(RpcErrorData::dispatch_delivery_uncertain());
+            }
+            serde_json::from_value(value).map_err(|_| uncertain(internal_error()))
         })
     }
 
@@ -1425,10 +1451,15 @@ async fn run_connected(
                                 break;
                             }
                             preference_writes.settle(id, None);
-                            if let Some(command) = pending.remove(&id)
-                                && command.ack.send(Err(failure.error.data.unwrap_or_else(internal_error))).is_err()
-                            {
-                                log::trace!("agent request receiver released before failure reply");
+                            if let Some(command) = pending.remove(&id) {
+                                let error = if command.dispatch {
+                                    dispatch_rpc_error(failure.error)
+                                } else {
+                                    failure.error.data.unwrap_or_else(internal_error)
+                                };
+                                if command.ack.send(Err(error)).is_err() {
+                                    log::trace!("agent request receiver released before failure reply");
+                                }
                             }
                         }
                     }
@@ -1773,6 +1804,17 @@ fn interrupted_command(command: &PendingCommand) -> RpcErrorData {
 
 fn internal_error() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::Internal, false)
+}
+
+fn dispatch_rpc_error(error: fluxdown_protocol::RpcErrorObject) -> RpcErrorData {
+    if error.is_dispatch_delivery_uncertain() {
+        RpcErrorData::dispatch_delivery_uncertain()
+    } else {
+        error.data.unwrap_or_else(|| {
+            RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
+                .confirm_dispatch_rejection()
+        })
+    }
 }
 
 fn protocol_error() -> RpcErrorData {

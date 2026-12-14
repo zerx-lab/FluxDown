@@ -1,7 +1,7 @@
 //! 内置图标包、偏好投影与回退链。
 //!
 //! 选择 = 偏好 [`FILE_ICON_PACK_KEY`]（`builtin:<id>` / `custom:<id>`）。回退链从所选包沿
-//! `extends` 走到底，末尾总接 [`FALLBACK_PACK`]（Lucide，九个大类全覆盖），因此任何文件都有图标。
+//! `extends` 走到底，末尾总接 [`FALLBACK_PACK`]（Lucide，含目录的全部大类全覆盖），因此任何文件都有图标。
 //! `builtin:system` 是特殊环节：系统文件管理器图标（只有桌面能取），取不到时用它之后的链。
 
 use std::{
@@ -125,7 +125,7 @@ impl IconPackState {
     }
 
     /// 文件名（已小写）+ 大类 → 图标：沿链取第一个具体匹配；链上都没有具体匹配时取第一个
-    /// `default`。系统环节之后的匹配作为系统图标的回退。
+    /// `default`。目录只沿链匹配 `kinds.directory`，忽略文件规则。系统环节之后的匹配作为系统图标的回退。
     #[must_use]
     pub fn resolve(&self, lower_name: &str, kind: FileKind) -> Option<FileIconChoice> {
         let mut system = false;
@@ -220,7 +220,9 @@ pub fn active_icon_packs(cx: &App) -> IconPackState {
 
 #[cfg(test)]
 mod tests {
-    use super::{BUILTIN_SOURCES, FileIconChoice, IconPackState};
+    use std::sync::Arc;
+
+    use super::{BUILTIN_SOURCES, ChainLink, FileIconChoice, IconPackState, builtin_pack};
     use crate::{FileKind, parse_icon_pack};
 
     #[test]
@@ -233,11 +235,9 @@ mod tests {
                 parsed.diagnostics
             );
             assert_eq!(parsed.pack.meta.id, id);
+            let state = IconPackState::new(&format!("builtin:{id}"));
             for kind in FileKind::ALL {
-                assert!(
-                    parsed.pack.matched_icon("", kind).is_some(),
-                    "{id} lacks {kind:?}"
-                );
+                assert!(state.resolve("", kind).is_some(), "{id} lacks {kind:?}");
             }
         }
     }
@@ -276,6 +276,94 @@ mod tests {
             state.resolve("a.mp4", FileKind::Video),
             Some(FileIconChoice::System { .. })
         ));
+    }
+
+    #[test]
+    fn directory_inherits_kind_before_file_rules_or_defaults() {
+        let child = parse_icon_pack(
+            r#"{
+                "format": "fluxdown.icon-pack",
+                "icons": { "file": { "svg": "<svg/>" } },
+                "fileNames": { "movie.mkv": "file" },
+                "fileExtensions": { "mkv": "file" },
+                "kinds": { "other": "file" },
+                "default": "file"
+            }"#,
+        )
+        .expect("child")
+        .pack;
+        let parent = parse_icon_pack(
+            r#"{
+                "format": "fluxdown.icon-pack",
+                "icons": { "folder": { "svg": "<svg><path d=\"M1 1\"/></svg>" } },
+                "kinds": { "directory": "folder" }
+            }"#,
+        )
+        .expect("parent")
+        .pack;
+        let expected = parent.icon("folder").expect("folder").clone();
+        let child_default = child.default_icon().expect("default").1.clone();
+        let state = IconPackState {
+            selection: "custom:child".into(),
+            chain: vec![
+                ChainLink::Pack(Arc::new(child)),
+                ChainLink::Pack(Arc::new(parent)),
+            ]
+            .into(),
+        };
+        assert_eq!(
+            state.resolve("movie.mkv", FileKind::Directory),
+            Some(FileIconChoice::Pack(expected.clone()))
+        );
+        assert_eq!(
+            state.resolve("readme", FileKind::Directory),
+            Some(FileIconChoice::Pack(expected))
+        );
+        assert_eq!(
+            state.resolve("readme", FileKind::of_name("readme")),
+            Some(FileIconChoice::Pack(child_default))
+        );
+    }
+
+    #[test]
+    fn directory_uses_default_only_after_chain_has_no_directory_kind() {
+        let pack = parse_icon_pack(
+            r#"{
+                "format": "fluxdown.icon-pack",
+                "icons": {
+                    "file": { "svg": "<svg/>" },
+                    "video": { "svg": "<svg><path d=\"M1 1\"/></svg>" }
+                },
+                "fileExtensions": { "mkv": "video" },
+                "default": "file"
+            }"#,
+        )
+        .expect("pack")
+        .pack;
+        let expected = pack.icon("file").expect("file").clone();
+        let state = IconPackState {
+            selection: "custom:legacy".into(),
+            chain: vec![ChainLink::Pack(Arc::new(pack))].into(),
+        };
+        assert_eq!(
+            state.resolve("movie.mkv", FileKind::Directory),
+            Some(FileIconChoice::Pack(expected))
+        );
+    }
+
+    #[test]
+    fn system_directory_fallback_ignores_extension() {
+        let expected = builtin_pack("lucide")
+            .expect("lucide")
+            .matched_icon("", FileKind::Directory)
+            .expect("directory")
+            .1
+            .clone();
+        let state = IconPackState::new("builtin:system");
+        assert_eq!(
+            state.resolve("movie.mkv", FileKind::Directory),
+            Some(FileIconChoice::System { fallback: expected })
+        );
     }
 
     #[test]

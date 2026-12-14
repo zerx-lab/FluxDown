@@ -19,6 +19,8 @@ pub const PING: &str = "/ping";
 pub const DOWNLOAD: &str = "/download";
 /// 油猴脚本接管：批量。
 pub const DOWNLOAD_BATCH: &str = "/download/batch";
+/// 查询接管事务状态。
+pub const DOWNLOAD_STATUS: &str = "/download/status";
 /// aria2 JSON-RPC 兼容端点。
 pub const JSONRPC: &str = "/jsonrpc";
 /// MCP（Model Context Protocol）兼容端点。

@@ -5,6 +5,7 @@ import { CategoryIndex, builtinDefaults } from './categories'
 import { SidebarCounts } from './counts'
 import { FILTER_ALL, LOCAL_DEVICE, STATUS_FILTERS, sameSelection, selectionMatches } from './filters'
 import type { SidebarSelection } from './filters'
+import { buildVisibleRows } from './groupRows'
 import { RowEngine } from './rowEngine'
 import type { GroupTally, HoldClock, RowEngineInput, RowSnapshot } from './rowEngine'
 import { DYNAMIC_HOLD_MS, POINTER_HOLD_MS, isDynamicSortKey } from './rowOrder'
@@ -130,7 +131,7 @@ function runtime(taskId: string, sequence: number): TaskRuntimeDto {
 
 const categories = new CategoryIndex(builtinDefaults())
 const otherCategories = new CategoryIndex(builtinDefaults().slice(0, 3))
-const SORT_KEYS: ViewSortKey[] = ['smart', 'created', 'name', 'size', 'progress', 'speed', 'status']
+const SORT_KEYS: ViewSortKey[] = ['smart', 'created', 'completed_at', 'name', 'size', 'progress', 'speed', 'status']
 const SELECTIONS: SidebarSelection[] = [
   { kind: 'download', filter: FILTER_ALL },
   { kind: 'download', filter: { status: 'completed', category: null } },
@@ -205,6 +206,7 @@ function randomTask(random: () => number, id: string): TaskDto {
     status: Math.floor(random() * 6),
     downloadedBytes: Math.floor(random() * 1000),
     createdAt: String(1_700_000_000 + Math.floor(random() * 5)),
+    completedAt: String(1_700_000_100 + Math.floor(random() * 5)),
     queueId: random() < 0.3 ? 'later' : 'main',
     queueOrder: Math.floor(random() * 4),
     groupId: random() < 0.3 ? `g${Math.floor(random() * 3)}` : '',
@@ -436,7 +438,7 @@ describe('RowEngine 基本语义', () => {
     force: false,
     ...patch,
   })
-  const base = (tasks: TaskDto[], patch: Partial<RowEngineInput> = {}): RowEngineInput => ({
+  const base = (tasks: readonly TaskDto[], patch: Partial<RowEngineInput> = {}): RowEngineInput => ({
     tasks,
     speeds: {},
     uploads: {},
@@ -454,6 +456,93 @@ describe('RowEngine 基本语义', () => {
     ...patch,
   })
   const keys = (snapshot: RowSnapshot): string[] => snapshot.rows.map((row) => row.key)
+
+  test('completion sort replays first completion and restart on the same row', () => {
+    const a = task('a', { status: 3, completedAt: '20', groupId: 'g2' })
+    const b = task('b', { status: 1, createdAt: '1700000001', completedAt: '99', groupId: 'g1' })
+    const engine = new RowEngine()
+    const sort = { sortKey: 'completed_at' as const, sortDir: 'desc' as const }
+    const groupedKeys = (snapshot: RowSnapshot) => buildVisibleRows({
+      rows: snapshot.rows,
+      groups: [
+        { groupId: 'g1', name: 'One', saveDir: '/d/1', sourceUrl: '', createdAt: '1' },
+        { groupId: 'g2', name: 'Two', saveDir: '/d/2', sourceUrl: '', createdAt: '2' },
+      ],
+      compare: (left, right) => compareViews({ sort_key: sort.sortKey, sort_dir: sort.sortDir }, left, right),
+      bucketOf: null,
+      collapsedBuckets: NO_GROUP_MATCHES,
+      expanded: NO_GROUP_MATCHES,
+      dirCollapsed: NO_GROUP_MATCHES,
+      searching: false,
+    }).rows.map((row) => row.key)
+    const first = engine.update(base([a, b], sort), clock())
+    expect(first.rows.map((row) => row.view.taskId)).toEqual(['a', 'b'])
+
+    const completed = { ...b, status: 3, completedAt: '20' }
+    const done = engine.update(base([a, completed], sort), clock())
+    expect(done.rows.map((row) => row.view.taskId)).toEqual(['b', 'a'])
+    expect(done.rows[0]).toBe(first.rows[1])
+    expect(groupedKeys(done)).toEqual(['g:g2', 'g:g1'])
+
+    const refreshed = engine.update(base([a, { ...completed, completedAt: '40' }], sort), clock())
+    expect(refreshed.rows).toBe(done.rows)
+    expect(refreshed.groupingVersion > done.groupingVersion).toBe(true)
+    expect(groupedKeys(refreshed)).toEqual(['g:g1', 'g:g2'])
+
+    const restarted = engine.update(base([a, b], sort), clock())
+    expect(restarted.rows.map((row) => row.view.taskId)).toEqual(['a', 'b'])
+    expect(restarted.rows[1]).toBe(first.rows[1])
+  })
+
+  test('standalone completion updates rerank group folders without moving task rows', () => {
+    const standalone = task('standalone', { status: 3, createdAt: '2', completedAt: '20' })
+    const member = task('member', { status: 3, createdAt: '1', completedAt: '20', groupId: 'g1' })
+    const sort = { sortKey: 'completed_at' as const, sortDir: 'desc' as const }
+    const engine = new RowEngine()
+    let previous: RowSnapshot | undefined
+    let visible: string[] = []
+    const visibleKeys = (snapshot: RowSnapshot) => {
+      // Same cache keys as the task table's grouped layout.
+      if (previous?.rows !== snapshot.rows || previous.groupingVersion !== snapshot.groupingVersion) {
+        previous = snapshot
+        visible = buildVisibleRows({
+          rows: snapshot.rows,
+          groups: [{ groupId: 'g1', name: 'Group', saveDir: '/d/g1', sourceUrl: '', createdAt: '3' }],
+          compare: (left, right) => compareViews({ sort_key: sort.sortKey, sort_dir: sort.sortDir }, left, right),
+          bucketOf: null,
+          collapsedBuckets: NO_GROUP_MATCHES,
+          expanded: NO_GROUP_MATCHES,
+          dirCollapsed: NO_GROUP_MATCHES,
+          searching: false,
+        }).rows.map((row) => row.key)
+      }
+      return visible
+    }
+    const first = engine.update(base([standalone, member], sort), clock())
+    expect(keys(first)).toEqual(['l:standalone', 'l:member'])
+    expect(visibleKeys(first)).toEqual(['g:g1', 'l:standalone'])
+
+    const refreshed = engine.update(base([{ ...standalone, completedAt: '30' }, member], sort), clock())
+    expect(refreshed.rows).toBe(first.rows)
+    expect(visibleKeys(refreshed)).toEqual(['l:standalone', 'g:g1'])
+  })
+
+  test('local completion ordering treats malformed and out-of-range timestamps as undated', () => {
+    const rows = [
+      task('valid', { status: 3, completedAt: ' +20 ' }),
+      task('zero', { status: 3, completedAt: '0' }),
+      task('calendar', { status: 3, completedAt: '2026-01-01' }),
+      task('rfc3339', { status: 3, completedAt: '2026-01-01T00:00:00Z' }),
+      task('fraction', { status: 3, completedAt: '10.5' }),
+      task('oversized', { status: 3, completedAt: '9007199254740992' }),
+      task('negative', { status: 3, completedAt: '-1' }),
+    ]
+    for (const sortDir of ['asc', 'desc'] as const) {
+      const snapshot = new RowEngine().update(base(rows, { sortKey: 'completed_at', sortDir }), clock())
+      expect(keys(snapshot)[0]).toBe('l:valid')
+      expect(snapshot.rows.map(({ view }) => view.completedAtSecs)).toEqual([20, 0, 0, 0, 0, 0, 0])
+    }
+  })
 
   test('进度帧：行对象与数组身份不变，只换视图并递增内容版本', () => {
     const a = task('a', { status: 1, createdAt: '1' })

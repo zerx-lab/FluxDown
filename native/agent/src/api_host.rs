@@ -22,12 +22,13 @@ use fluxdown_protocol::{
     LinkPairRevealRequest, LinkPairRevealResponse, LinkPingInfo, MarketEntryDto,
     MarketInstallRequest, PluginAuthRequest, PluginAuthResponse, PluginDto, QueueDto,
     ResolvePreviewRequest, ResolvePreviewResponse, RpcErrorObject, RssItemActionRequest,
-    RssItemDto, RssSourceDto, RssValidateRequest, RssValidateResponse, SiteAuthCredentialDto,
-    SiteAuthEntryDto, SiteAuthGetParams, SiteAuthSaveRequest, TaskDto,
+    RssItemDto, RssSourceDto, RssValidateRequest, RssValidateResponse, SelectionRequestDto,
+    SelectionResolutionDto, SiteAuthCredentialDto, SiteAuthEntryDto, SiteAuthGetParams,
+    SiteAuthSaveRequest, TaskDto,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 
 use crate::capture::{BlobError, BlobKind, CaptureError, CaptureService, DaemonBlobClient};
@@ -140,13 +141,21 @@ impl ApiHost for AgentApiHost {
     }
 
     async fn create_task(&self, request: CreateTaskRequest) -> Result<String, ApiError> {
+        self.create_task_unattended(request, false).await
+    }
+
+    async fn create_task_unattended(
+        &self,
+        request: CreateTaskRequest,
+        unattended: bool,
+    ) -> Result<String, ApiError> {
         let result: Value = self
             .rpc(
                 method::DAEMON_TASK_CREATE,
                 DaemonCreateTaskParams {
                     request,
                     torrent_blob_id: None,
-                    unattended: false,
+                    unattended,
                     hint_file_size: None,
                     name_hint: None,
                     category_route: None,
@@ -158,6 +167,18 @@ impl ApiHost for AgentApiHost {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| ApiError::Internal("daemon returned no taskId".to_owned()))
+    }
+
+    fn pending_selections(&self) -> Vec<SelectionRequestDto> {
+        self.events
+            .inspect(|snapshot| snapshot.daemon.pending_selections.clone())
+    }
+
+    async fn resolve_selection(&self, resolution: SelectionResolutionDto) -> Result<(), ApiError> {
+        let _: Value = self
+            .rpc(method::DAEMON_SELECTION_RESOLVE, resolution)
+            .await?;
+        Ok(())
     }
 
     async fn delete_task(&self, task_id: &str, delete_files: bool) -> Result<(), ApiError> {
@@ -221,15 +242,15 @@ impl ApiHost for AgentApiHost {
             .inspect(|snapshot| snapshot.daemon.queues.clone()))
     }
 
-    async fn submit_external(&self, request: DownloadRequest) -> Result<(), ApiError> {
-        if request.url.lines().all(|line| line.trim().is_empty()) {
-            return Err(ApiError::BadRequest("url is required".to_owned()));
-        }
+    async fn submit_external(&self, requests: Vec<DownloadRequest>) -> Result<Value, ApiError> {
         self.capture
-            .submit(request, crate::capture::CaptureOrigin::External)
+            .submit_many(requests, crate::capture::CaptureOrigin::External)
             .await
-            .map(|_| ())
             .map_err(capture_error)
+    }
+
+    async fn capture_statuses(&self, ids: &[String]) -> Result<Map<String, Value>, ApiError> {
+        Ok(self.capture.statuses(ids).await)
     }
 
     async fn get_config(&self) -> Result<HashMap<String, String>, ApiError> {
@@ -732,11 +753,8 @@ fn engine_code_error(error: RpcErrorObject, codes: RenameCodes) -> ApiError {
 
 fn capture_error(error: CaptureError) -> ApiError {
     match error {
-        CaptureError::Daemon(data) => object_error(RpcErrorObject::application(
-            "daemon capture create failed",
-            data,
-        )),
-        CaptureError::Full => ApiError::Unavailable,
+        CaptureError::Daemon(_) => ApiError::Internal("download admission uncertain".to_owned()),
+        CaptureError::Full => ApiError::CaptureQueueFull,
         other => ApiError::Internal(other.to_string()),
     }
 }
@@ -755,14 +773,26 @@ mod tests {
     use fluxdown_api::service::ApiError;
     use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, RpcErrorObject};
 
-    use super::{RenameCodes, blob_error, conflict_revision, engine_code_error, object_error};
-    use crate::capture::BlobError;
+    use super::{
+        RenameCodes, blob_error, capture_error, conflict_revision, engine_code_error, object_error,
+    };
+    use crate::capture::{BlobError, CaptureError};
 
     fn internal(message: &str) -> RpcErrorObject {
         RpcErrorObject::application(
             message,
             RpcErrorData::new(ApplicationErrorCode::Internal, false),
         )
+    }
+
+    #[test]
+    fn uncertain_capture_error_is_not_mapped_to_an_http_rejection() {
+        // A silent multi-item admission can already have created earlier items.
+        let data = RpcErrorData::new(ApplicationErrorCode::Conflict, false);
+        assert!(matches!(
+            capture_error(CaptureError::Daemon(data)),
+            ApiError::Internal(_)
+        ));
     }
 
     #[test]

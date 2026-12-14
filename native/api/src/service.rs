@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use tokio::sync::broadcast;
 
 use async_trait::async_trait;
+use serde_json::{Map, Value};
 
 use fluxdown_protocol::daemon::{
     BtGuardEntriesAddParams, BtGuardEntriesListDto, BtGuardEntriesListParams, BtGuardEntryDto,
@@ -17,8 +18,8 @@ use fluxdown_protocol::daemon::{
     LinkPairHelloRequest, LinkPairHelloResponse, LinkPairRevealRequest, LinkPairRevealResponse,
     LinkPingInfo, MarketEntryDto, PluginAuthRequest, PluginAuthResponse, PluginDto, QueueDto,
     ResolvePreviewRequest, ResolvePreviewResponse, RssItemActionRequest, RssItemDto, RssSourceDto,
-    RssValidateRequest, RssValidateResponse, SiteAuthCredentialDto, SiteAuthEntryDto,
-    SiteAuthSaveRequest, TaskDto,
+    RssValidateRequest, RssValidateResponse, SelectionRequestDto, SelectionResolutionDto,
+    SiteAuthCredentialDto, SiteAuthEntryDto, SiteAuthSaveRequest, TaskDto,
 };
 
 /// 404 fallback 响应的 message —— 请求命中了未注册的路由（例如管理 API 分组
@@ -73,6 +74,9 @@ pub enum ApiError {
     /// 宿主正在关闭（命令通道已断）→ 503。
     #[error("app shutting down")]
     Unavailable,
+    /// 整批请求未受理：接管确认队列容量不足 → 503（`queue_full`）。
+    #[error("capture confirmation queue is full")]
+    CaptureQueueFull,
     /// 业务状态冲突（如重命名活跃任务）→ 409。消息为稳定错误码字符串，
     /// 原样透传给客户端做 i18n 映射。
     #[error("{0}")]
@@ -88,8 +92,7 @@ pub enum ApiError {
     Internal(String),
 }
 
-/// API 宿主能力契约。所有方法与 `/api/v1` 端点一一对应，
-/// 外加 [`submit_external`](ApiHost::submit_external)（接管/aria2 兼容入口）。
+/// API 宿主能力契约：管理下载、提交外部下载并查询接管结果。
 #[async_trait]
 pub trait ApiHost: Send + Sync {
     /// 列出全部任务。
@@ -100,6 +103,55 @@ pub trait ApiHost: Send + Sync {
 
     /// 直接创建下载任务（不弹确认框），返回新任务 ID。
     async fn create_task(&self, req: CreateTaskRequest) -> Result<String, ApiError>;
+
+    /// 创建任务，`unattended` 为真时由引擎自动选择文件与画质。
+    ///
+    /// ```
+    /// # use fluxdown_api::service::{ApiError, ApiHost};
+    /// # use fluxdown_protocol::CreateTaskRequest;
+    /// # async fn create(host: &dyn ApiHost, request: CreateTaskRequest) -> Result<String, ApiError> {
+    /// host.create_task_unattended(request, true).await
+    /// # }
+    /// ```
+    async fn create_task_unattended(
+        &self,
+        _req: CreateTaskRequest,
+        _unattended: bool,
+    ) -> Result<String, ApiError> {
+        Err(ApiError::Internal(
+            "unattended task creation not supported by this host".to_owned(),
+        ))
+    }
+
+    /// 当前仍在等待答复的选择请求快照。
+    ///
+    /// ```
+    /// # use fluxdown_api::service::ApiHost;
+    /// # fn waiting(host: &dyn ApiHost, task_id: &str) -> bool {
+    /// host.pending_selections().iter().any(|s| s.task_id == task_id)
+    /// # }
+    /// ```
+    fn pending_selections(&self) -> Vec<SelectionRequestDto> {
+        Vec::new()
+    }
+
+    /// 按请求 ID 提交一次选择，过期或已答复的请求由宿主拒绝。
+    ///
+    /// ```
+    /// # use fluxdown_api::service::{ApiError, ApiHost};
+    /// # use fluxdown_protocol::{SelectionRequestDto, SelectionResolutionDto};
+    /// # async fn accept_default(host: &dyn ApiHost, request: SelectionRequestDto) -> Result<(), ApiError> {
+    /// host.resolve_selection(SelectionResolutionDto {
+    ///     request_id: request.request_id,
+    ///     outcome: request.default_choice,
+    /// }).await
+    /// # }
+    /// ```
+    async fn resolve_selection(&self, _resolution: SelectionResolutionDto) -> Result<(), ApiError> {
+        Err(ApiError::Internal(
+            "selection resolution not supported by this host".to_owned(),
+        ))
+    }
 
     /// 删除任务。`delete_files = true` 时同时删除磁盘文件。
     async fn delete_task(&self, task_id: &str, delete_files: bool) -> Result<(), ApiError>;
@@ -149,11 +201,15 @@ pub trait ApiHost: Send + Sync {
     /// 列出全部命名队列。
     async fn list_queues(&self) -> Result<Vec<QueueDto>, ApiError>;
 
-    /// 提交一个外部下载请求（浏览器脚本接管 / aria2 兼容层）。
-    ///
-    /// 语义与浏览器扩展 NMH 一致：进入宿主的「外部下载」流程
-    /// （桌面端会弹出快速下载确认框），**不**直接创建任务。
-    async fn submit_external(&self, req: DownloadRequest) -> Result<(), ApiError>;
+    /// 将一批外部下载请求交给与 NMH 相同的接管流程，返回受理数据。
+    async fn submit_external(&self, requests: Vec<DownloadRequest>) -> Result<Value, ApiError>;
+
+    /// 按事务 ID 查询接管状态，未知 ID 对应 `unknown`。
+    async fn capture_statuses(&self, _ids: &[String]) -> Result<Map<String, Value>, ApiError> {
+        Err(ApiError::Internal(
+            "capture status not supported by this host".to_owned(),
+        ))
+    }
 
     /// 读取全局配置表快照（config key → value，FluxDown 原生键名）。
     ///

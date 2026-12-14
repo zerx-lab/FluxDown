@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createSendDeduper } from "./send-dedupe";
 
-type Outcome = { success: boolean; id?: number };
+type Outcome = { success: boolean; id?: number; deliveryUncertain?: true };
 
 function setup(windowMs = 3000) {
   let clock = 1_000;
@@ -40,6 +40,18 @@ describe("createSendDeduper", () => {
     const after = deduper.run("u", send({ success: true, id: 3 }));
     expect(after.reused).toBe(false);
     expect(await after.promise).toEqual({ success: true, id: 3 });
+    expect(calls()).toBe(2);
+  });
+
+  test("uncertain delivery prevents duplicate sends until the window expires", async () => {
+    const { deduper, send, calls, advance } = setup();
+    const uncertain = { success: false, deliveryUncertain: true } as const;
+    await deduper.run("u", send(uncertain)).promise;
+    advance(2999);
+    expect(await deduper.run("u", send({ success: true })).promise).toEqual(uncertain);
+    expect(calls()).toBe(1);
+    advance(1);
+    expect(await deduper.run("u", send({ success: true })).promise).toEqual({ success: true });
     expect(calls()).toBe(2);
   });
 

@@ -14,7 +14,8 @@
 
 import { applyAgentEvents, installQueue, installTasks, serviceEventReloadsTables, tablesLoading } from './apply'
 import { judgeFrame, type EventCursor } from './cursor'
-import { RpcError, TRANSPORT_ERROR_CODE, errorMessage, transportError } from './error'
+import { RpcError, errorMessage, transportError } from './error'
+import { INTERNAL_ERROR_CODE } from './protocol/error'
 import {
   CAPABILITY_CLIENT_SELECTIONS,
   CLOSE_REASON_SERVICE_QUIT,
@@ -708,11 +709,15 @@ class RpcConnection {
     if (!pending) return
     this.pending.delete(id)
     clearTimeout(pending.timer)
+    if ('error' in record && 'result' in record) {
+      pending.reject(transportError('RPC response contains both a result and an error', 'unavailable', pending.method, true))
+      return
+    }
     if ('error' in record && typeof record.error === 'object' && record.error !== null) {
       const error = record.error as { code?: number; message?: string; data?: RpcErrorData }
       pending.reject(
         new RpcError({
-          code: error.code ?? TRANSPORT_ERROR_CODE,
+          code: typeof error.code === 'number' ? error.code : INTERNAL_ERROR_CODE,
           message: error.message ?? 'rpc error',
           data: error.data,
           method: pending.method,
@@ -723,7 +728,8 @@ class RpcConnection {
     pending.resolve(record.result)
   }
 
-  private rejectAll(error: RpcError): void {
+  private rejectRequestsOnClose(): void {
+    const error = transportError('connection closed', 'unavailable', undefined, true)
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer)
       pending.reject(error)

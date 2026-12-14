@@ -1,6 +1,6 @@
 {
  "format": "fluxdown.icon-pack",
- "schemaVersion": 1,
+ "schemaVersion": 2,
  "meta": {
   "id": "catppuccin",
   "name": "Catppuccin",
@@ -13,6 +13,10 @@
   "_file": {
    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><path fill=\"none\" stroke=\"#cdd6f4\" stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"M13.5 6.5v6a2 2 0 01-2 2h-7a2 2 0 01-2-2v-9c0-1.1.9-2 2-2h4.01m-.01 0 5 5h-4a1 1 0 01-1-1z\" /></svg>",
    "light": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><path fill=\"none\" stroke=\"#4c4f69\" stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"M13.5 6.5v6a2 2 0 01-2 2h-7a2 2 0 01-2-2v-9c0-1.1.9-2 2-2h4.01m-.01 0 5 5h-4a1 1 0 01-1-1z\" /></svg>"
+  },
+  "_folder": {
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><path fill=\"none\" stroke=\"#cdd6f4\" stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"M4.5 4.5H12c.83 0 1.5.67 1.5 1.5v6c0 .83-.67 1.5-1.5 1.5H2A1.5 1.5 0 01.5 12V3.5a1 1 0 011-1h5a1 1 0 011 1v1\" /></svg>",
+   "light": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><path fill=\"none\" stroke=\"#4c4f69\" stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"M4.5 4.5H12c.83 0 1.5.67 1.5 1.5v6c0 .83-.67 1.5-1.5 1.5H2A1.5 1.5 0 01.5 12V3.5a1 1 0 011-1h5a1 1 0 011 1v1\" /></svg>"
   },
   "video": {
    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><g fill=\"none\" stroke=\"#74c7ec\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 2.5h10c.83 0 1.5.67 1.5 1.5v9c0 .83-.67 1.5-1.5 1.5H3A1.5 1.5 0 011.5 13V4c0-.83.67-1.5 1.5-1.5m-1.5 3h13\" /><path d=\"m3.5 5.5 2-3m1.5 3 2-3m1.5 3 2-3M6.5 8v4l4-2z\" /></g></svg>",
@@ -544,6 +548,7 @@
   "document": "text",
   "image": "image",
   "archive": "zip",
+  "directory": "_folder",
   "other": "_file"
  },
  "default": "_file"
