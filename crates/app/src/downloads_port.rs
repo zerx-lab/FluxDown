@@ -165,7 +165,7 @@ impl SubmissionGate {
         self.interruption
             .send_replace(Some(SubmissionInterruption { url }));
         log::warn!(
-            "download import suspended after an uncertain response; the command will not be retried"
+            "download import suspended after an uncertain result; the command will not be retried"
         );
     }
 
@@ -213,7 +213,9 @@ impl SubmissionGate {
 
 /// 失败后结果不确定的提交：服务端可能已落库，重发会造成重复，所以结果不确定时暂停整条导入。
 /// `CreateMany` 按 `batchId` 幂等，调用方可原样重发，不属于此类。
-fn is_non_idempotent_submission(command: &DownloadsCommand) -> bool {
+/// Capture confirmations are handled at the transport boundary, before admission
+/// is released (including when the submitting future has been cancelled).
+fn is_non_idempotent_local_submission(command: &DownloadsCommand) -> bool {
     matches!(
         command,
         DownloadsCommand::Create(_)
@@ -221,7 +223,7 @@ fn is_non_idempotent_submission(command: &DownloadsCommand) -> bool {
             | DownloadsCommand::SubmitTorrentFile { .. }
             | DownloadsCommand::SeedLocal(_)
             | DownloadsCommand::Redownload(..)
-    ) || matches!(command, DownloadsCommand::CaptureResolve(params) if params.accepted)
+    )
 }
 
 fn queue_fields(fields: &fluxdown_ui_downloads::QueueFields) -> Value {
@@ -238,17 +240,19 @@ fn queue_fields(fields: &fluxdown_ui_downloads::QueueFields) -> Value {
 
 impl DownloadsPort for AgentDownloadsPort {
     fn execute(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
-        let submission = is_non_idempotent_submission(&command);
-        let source = match &command {
-            DownloadsCommand::Create(params) => Some(params.request.url.clone()),
-            DownloadsCommand::CreateGroup { context, .. } => Some(context.url.clone()),
-            DownloadsCommand::CaptureResolve(params) => {
-                params.request.as_ref().map(|request| request.url.clone())
+        let submission = is_non_idempotent_local_submission(&command);
+        let torrent = matches!(&command, DownloadsCommand::SubmitTorrentFile { .. });
+        let source = if submission {
+            match &command {
+                DownloadsCommand::Create(params) => Some(params.request.url.clone()),
+                DownloadsCommand::CreateGroup { context, .. } => Some(context.url.clone()),
+                DownloadsCommand::SubmitTorrentFile { path, .. } => Some(path.clone()),
+                DownloadsCommand::SeedLocal(params) => Some(params.path.clone()),
+                DownloadsCommand::Redownload(request, _) => Some(request.url.clone()),
+                _ => None,
             }
-            DownloadsCommand::SubmitTorrentFile { path, .. } => Some(path.clone()),
-            DownloadsCommand::SeedLocal(params) => Some(params.path.clone()),
-            DownloadsCommand::Redownload(request, _) => Some(request.url.clone()),
-            _ => None,
+        } else {
+            None
         };
         let pause = matches!(&command, DownloadsCommand::PauseAll);
         let resume = matches!(&command, DownloadsCommand::ResumeAll);
@@ -288,6 +292,8 @@ impl DownloadsPort for AgentDownloadsPort {
             if submission
                 && result.as_ref().is_err_and(|error| {
                     error.reason != Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted)
+                        // The transport interrupts for a lost torrent reply before releasing admission.
+                        && !(torrent && error.reason == Some(fluxdown_protocol::ErrorReason::RpcReplyLost))
                         && matches!(
                             error.code,
                             fluxdown_protocol::ApplicationErrorCode::Unavailable
@@ -345,6 +351,7 @@ impl AgentDownloadsPort {
         projection: RedownloadProjection,
     ) -> PortFuture<DownloadsResult> {
         Box::pin(async move {
+            let mut capture_boundary = None;
             let (method, params) = match command {
                 DownloadsCommand::ReadPersistedTask { task_id } => {
                     let task = persisted_task(&client, task_id).await?;
@@ -700,7 +707,8 @@ impl AgentDownloadsPort {
                 DownloadsCommand::ResolveSelection(params) => {
                     (method::DAEMON_SELECTION_RESOLVE, serialize(params)?)
                 }
-                DownloadsCommand::CaptureResolve(params) => {
+                DownloadsCommand::CaptureResolve(params, boundary) => {
+                    capture_boundary = boundary;
                     (method::AGENT_CAPTURE_RESOLVE, serialize(params)?)
                 }
                 DownloadsCommand::ResolvePreview {
@@ -846,7 +854,9 @@ impl AgentDownloadsPort {
                     json!({ "values": { key: value } }),
                 ),
             };
-            let value: Value = client.call(method, Some(params)).await?;
+            let value: Value = client
+                .call_with_capture_boundary(method, Some(params), capture_boundary)
+                .await?;
             Ok(if value == json!({ "ok": true }) {
                 DownloadsResult::Unit
             } else {

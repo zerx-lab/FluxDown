@@ -278,7 +278,11 @@ if (process.env[isolated] !== "1") {
       },
     };
 
-    const outcome = await sendToFluxDown({ url: href, filename: "report.pdf", origin: "intercept", channel });
+    const details = request("main_frame", href);
+    onBeforeRequest.emit(details);
+    headers(details);
+    const capturedRequest = requestRecordCache.getForRequest(href, details.requestId);
+    const outcome = await sendToFluxDown({ url: href, filename: "report.pdf", origin: "intercept", channel, capturedRequest });
     expect(outcome).toMatchObject({ success: false, message: nativeDownloadReply.message });
     expect(outcome.deliveryUncertain).toBeUndefined();
     await fallbackAfterSendFailure(outcome);
@@ -363,14 +367,17 @@ if (process.env[isolated] !== "1") {
 
   test("a definite native partial batch preserves acceptance and counts both unsent tails", async () => {
     const receipt = {
-      taskIds: ["known"], accepted: 1, createdCount: 1, creationUnknown: 0,
+      taskIds: ["known", ...Array(999).fill(null)], accepted: 1, createdCount: 1, creationUnknown: 0,
       rejected: 1, unknown: 0, unattempted: 998, unsafeToReplay: true,
+      dispatchedCount: 1, failedCount: 1, uncertainCount: 0, pendingCount: 0,
     };
     nativeBatchReplies = [{ success: false, message: "app_not_running", data: receipt }];
     const urls = Array.from({ length: 1_001 }, (_, id) => `https://press.test/item/${id}`);
 
     const result = await downloadManualUrls(urls, undefined, undefined, "local");
-    expect(result.success).toBe(false);
+    expect(result).toMatchObject({
+      success: false, acceptedBatchItems: 1, skippedBatchItems: 999, failedCount: 1000,
+    });
     expect(result.deliveryUncertain).toBeUndefined();
     expect(result.message).toContain(t("notify.batchSentDetail", { count: "1" }));
     expect(result.message).toContain(t("notify.batchNotSubmitted", { count: "999" }));

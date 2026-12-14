@@ -330,7 +330,8 @@ extension DeviceRules {
         cloud: [CloudDevice],
         link: [LinkDevice],
         cloudPresenceKnown: Bool,
-        localReady: Bool
+        localReady: Bool,
+        mergePaired: Bool = true
     ) -> [DispatchTarget] {
         var seenCloud = Set<String>()
         var seenLink = Set<String>()
@@ -352,7 +353,7 @@ extension DeviceRules {
         for device in link where !device.fingerprint.isEmpty && !device.revoked {
             guard seenLink.insert(device.fingerprint).inserted else { continue }
             let linkOnline: Bool? = localReady ? device.online : nil
-            if let cloudId = device.cloudDeviceId, !cloudId.isEmpty,
+            if mergePaired, let cloudId = device.cloudDeviceId, !cloudId.isEmpty,
                let index = cloudIndex[cloudId], targets[index].linkFingerprint == nil
             {
                 targets[index].linkFingerprint = device.fingerprint

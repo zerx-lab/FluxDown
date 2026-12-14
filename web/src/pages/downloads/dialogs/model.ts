@@ -213,7 +213,7 @@ const INVISIBLE = /[\u200B\u200C\u200D\u2060\uFEFF]/g
  *   以链接开头的缩进行（从网页 / 聊天复制常带前导空白）按普通行解析；
  * - 零宽字符与 BOM 先整体剔除；
  * - `#` 开头为注释，空行跳过；
- * - 含 `magnet:?` / `ed2k://` 时从该位置截取到行尾；
+ * - 手动输入的完整 URL 原样保留；混合文本中含 `magnet:?` / `ed2k://` 时从该位置截取到行尾；
  * - 其余行：`loose` 时取行内首个 http(s)/ftp 链接并去掉尾部标点（TXT 导入），否则要求链接位于行首。
  */
 export function parseEntries(text: string, loose: boolean): UrlEntry[] {
@@ -257,7 +257,9 @@ function parseLines(text: string, loose: boolean, manualEntries?: Set<UrlEntry>,
       entries.push(...produced)
       continue
     }
-    const lower = asciiLower(trimmed)
+    // A nested scheme in the query of a complete URL is not a separate link.
+    const leading = loose ? undefined : LEADING_URL.exec(trimmed)?.[0]
+    const lower = leading === trimmed ? '' : asciiLower(trimmed)
     const magnet = lower.indexOf('magnet:?')
     const ed2k = lower.indexOf('ed2k://')
     if (magnet >= 0) {
@@ -270,12 +272,9 @@ function parseLines(text: string, loose: boolean, manualEntries?: Set<UrlEntry>,
         const url = trimUrlTail(found[0])
         if (url !== '') current = entry(url)
       }
-    } else {
-      const found = LEADING_URL.exec(trimmed)
-      if (found) {
-        current = entry(found[0])
-        manualEntries?.add(current)
-      }
+    } else if (leading) {
+      current = entry(leading)
+      manualEntries?.add(current)
     }
     const prefill = prefills?.get(row)
     if (current && prefill) current.hintTransactionId = prefill.transactionId
@@ -407,6 +406,39 @@ export function editUrlDraft(draft: UrlDraft, text: string, caret: number, inser
     else if (row >= last) prefills.set(row + shift, prefill)
   }
   return { text, literalUrls, prefills }
+}
+
+/** Remove whole captured URL rows without rewriting surviving commands or expanding ranges.
+ * The caller also excludes retired URLs when parsing, for URLs inside a range or mixed command. */
+export function removeDraftUrls(draft: UrlDraft, urls: ReadonlySet<string>): UrlDraft {
+  let removed = false
+  let droppingOptions = false
+  const prefills = draft.prefills?.size ? new Map<number, CapturePrefill>() : undefined
+  let keptRows = 0
+  const kept = joinContinuations(draft.text, !!prefills).split('\n').filter((line, row) => {
+    const clean = line.replace(INVISIBLE, '')
+    const trimmed = clean.trim()
+    if (trimmed !== '' && !trimmed.startsWith('#')) {
+      if (!/^[ \t]/.test(clean) || startsWithLink(rustTrim(clean))) {
+        const url = LEADING_URL.exec(trimmed)?.[0]
+        const command = url ? null : parseCommand(rustTrim(clean))
+        droppingOptions = url ? urls.has(url) : Boolean(command?.entries.length &&
+          command.entries.every((entry) => urls.has(entry.url)))
+        removed ||= droppingOptions
+      }
+      if (droppingOptions) return false
+    }
+    const prefill = draft.prefills?.get(row)
+    if (prefill) prefills?.set(keptRows, prefill)
+    keptRows++
+    return true
+  })
+  if (!removed) return draft
+  return {
+    text: kept.join('\n'),
+    literalUrls: new Set([...draft.literalUrls].filter((url) => !urls.has(url))),
+    prefills,
+  }
 }
 
 /** Only newly inserted entries become literal; a skipped duplicate does not change a manual range. */

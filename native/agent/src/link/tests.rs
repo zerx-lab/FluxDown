@@ -721,14 +721,16 @@ async fn receiver_uses_default_for_foreign_paths_but_never_replays_after_uncerta
         .reject_with_dir
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let dir = local_abs_dir("readonly");
+    let mut may_have_sent = false;
     let error = initiator
         .service
-        .dispatch(
+        .dispatch_with_delivery(
             &target,
             "https://example.com/b.bin",
             Some("browser.bin"),
             Some(&dir),
             true,
+            Some(&mut may_have_sent),
         )
         .await
         .unwrap_err();
@@ -736,6 +738,7 @@ async fn receiver_uses_default_for_foreign_paths_but_never_replays_after_uncerta
         rpc_error(&error, ErrorContext::Peer).reason,
         Some(ErrorReason::DispatchDeliveryUncertain),
     );
+    assert!(may_have_sent, "the receiver attempted task creation");
     let attempts = responder.attempts();
     assert_eq!(attempts.len(), 2, "exactly one call for each request");
     assert_eq!(attempts[1].save_dir, dir);
@@ -787,14 +790,16 @@ async fn paired_receiver_seals_a_disconnected_daemon_refusal() {
     .await;
     let initiator = Node::start("laptop").await;
     pair(&responder, &initiator).await;
+    let mut may_have_sent = false;
     let error = initiator
         .service
-        .dispatch(
+        .dispatch_with_delivery(
             &responder.fingerprint(),
             "https://example.com/a.bin",
+            Some("browser.bin"),
             None,
-            None,
-            false,
+            true,
+            Some(&mut may_have_sent),
         )
         .await
         .unwrap_err();
@@ -802,6 +807,10 @@ async fn paired_receiver_seals_a_disconnected_daemon_refusal() {
         &error,
         LinkOpError::Link(LinkError::DispatchNotDelivered)
     ));
+    assert!(
+        !may_have_sent,
+        "the authenticated reply proved non-delivery"
+    );
     let data = rpc_error(&error, ErrorContext::Peer);
     assert_eq!(data.code, ApplicationErrorCode::Unavailable);
     assert!(!data.is_dispatch_delivery_uncertain());
@@ -1072,6 +1081,31 @@ async fn rpc_dispatch_maps_methods_and_errors() {
 }
 
 // ── 纯函数 ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn dispatch_distinguishes_offline_preflight_from_lost_receipt() {
+    use fluxdown_protocol::ApplicationErrorCode;
+
+    let offline = rpc_error(
+        &LinkOpError::Link(LinkError::Unreachable),
+        ErrorContext::Peer,
+    )
+    .confirm_dispatch_rejection();
+    assert_eq!(offline.code, ApplicationErrorCode::Unavailable);
+    assert_eq!(offline.reason, Some(ErrorReason::PeerOffline));
+    assert!(offline.dispatch_not_delivered);
+
+    let lost_receipt = rpc_error(
+        &LinkOpError::Link(LinkError::DispatchDeliveryUncertain(Box::new(
+            LinkError::Io("lost task response".into()),
+        ))),
+        ErrorContext::Peer,
+    )
+    .confirm_dispatch_rejection();
+    assert_eq!(lost_receipt.code, ApplicationErrorCode::Unavailable);
+    assert!(lost_receipt.is_dispatch_delivery_uncertain());
+    assert!(!lost_receipt.dispatch_not_delivered);
+}
 
 #[test]
 fn receive_dir_only_accepts_local_style_absolute_paths() {

@@ -47,9 +47,10 @@ use crate::{
             BuiltRequests, CaptureNameChoice, DEFAULT_HASH_ALGORITHM, DraftOptions, MAX_THREADS,
             OfflineDraft, ProxyChoice, SubfolderError, ThreadChoice, UA_PRESET_CUSTOM,
             UA_PRESET_DEFAULT, UrlEntry, append_entries, append_entries_tracking_prefills,
-            build_offline_items, build_requests, capture_entry, captured_referrer, check_subfolder,
-            checksum_spec, compose_request, custom_segments, detect_ua_preset, is_http_link,
-            manual_proxy_url, parse_entries, parse_manual_input, retain_literal_urls,
+            build_offline_items, build_remote_items, build_requests, capture_entry,
+            capture_task_request, captured_referrer, check_subfolder, checksum_spec,
+            custom_segments, detect_ua_preset, is_http_link, manual_proxy_url, parse_entries,
+            parse_manual_input, remove_resolved_capture_lines, retain_literal_urls,
             suggested_subfolder, ua_preset_value,
         },
         save_dir_category::{
@@ -64,8 +65,7 @@ use crate::{
     },
     strings::NewDownloadStrings,
     submission::{
-        CapturedTask, NewDownloadSubmission, OfflineItem, RemoteItem, RemoteSubmission,
-        TorrentFileOptions,
+        CapturedTask, NewDownloadSubmission, OfflineItem, RemoteSubmission, TorrentFileOptions,
     },
 };
 use fluxdown_protocol::{
@@ -446,8 +446,11 @@ pub struct NewDownloadView {
     headers: Vec<HeaderRow>,
     header_seq: usize,
     picking: bool,
-    /// 「下载到」当前目标；非本机时必然存在于 `context.targets`（设备消失即回退本机）。
+    /// 「下载到」当前目标。规则推断的设备暂不可用时保留其目标，等待用户选择。
     target: DispatchTarget,
+    inferred_capture_target: Option<(DispatchTarget, DispatchTarget)>,
+    target_edited: bool,
+    capture_groups_remaining: usize,
     /// 下载方式选了云端离线下载（此时 `target` 保留设备选择，切回直接下载时沿用）。
     offline: bool,
     on_offline_submit: Option<NewDownloadOfflineSubmit>,
@@ -592,6 +595,9 @@ impl NewDownloadView {
             header_seq: 0,
             picking: false,
             target,
+            inferred_capture_target: None,
+            target_edited: false,
+            capture_groups_remaining: 0,
             offline: false,
             on_offline_submit: None,
             remote_save_dir,
@@ -913,6 +919,15 @@ impl NewDownloadView {
             }
         }
         self.ranges = parsed.ranges;
+        if let Some(previous) = restore_removed_capture_target(
+            &mut self.inferred_capture_target,
+            &self.captures,
+            &self.entries,
+            &self.ranges,
+        ) {
+            self.target = previous;
+            self.refresh_remote_placeholder(window, cx);
+        }
         self.sync_site_auth(window, cx);
         self.sync_referrer(&parsed.hints.referrer, window, cx);
         self.sync_hints(parsed.hints, window, cx);
@@ -943,20 +958,45 @@ impl NewDownloadView {
         }
         let current = self.urls.read(cx).value().to_string();
         if current.trim().is_empty()
-            && let Some(save_dir) = fresh
+            && !self.target_edited
+            && let Some(first) = fresh.first()
+            && let Some(raw_target) = first.suggested_target.as_deref()
+            && fresh
                 .iter()
-                .map(|capture| capture.save_dir.trim())
-                .find(|save_dir| !save_dir.is_empty())
+                .all(|capture| capture.suggested_target.as_deref() == Some(raw_target))
+            && let Some(target) = DispatchTarget::from_pref(raw_target)
         {
-            let save_dir = save_dir.to_owned();
-            // 捕获方带来的系统目录（初始目录 / 分类目录）视为表单写入值：之后仍可跟随文件名
-            // 变化、提交照常路由；其他目录按用户选择处理。
-            if self
-                .context
-                .category_route
-                .as_ref()
-                .is_some_and(|route| route.follows(&save_dir, &self.context.save_dir))
-            {
+            let previous = self
+                .inferred_capture_target
+                .take()
+                .map_or_else(|| self.target.clone(), |(_, previous)| previous);
+            self.target = resolve_target(target.clone(), &self.context.targets)
+                .unwrap_or_else(|| target.clone());
+            self.inferred_capture_target = Some((target, previous));
+            self.refresh_remote_placeholder(window, cx);
+        }
+        if current.trim().is_empty()
+            && !self.target_edited
+            && fresh.iter().any(|capture| {
+                capture.save_dir_explicit
+                    || capture.routing_error.as_deref() == Some("captureRoutingContextRequired")
+            })
+        {
+            self.target = DispatchTarget::Local;
+            self.refresh_remote_placeholder(window, cx);
+        }
+        if current.trim().is_empty()
+            && !self.category_dir_manually_edited
+            && let Some(capture) = fresh.iter().find(|capture| {
+                !capture.save_dir.trim().is_empty()
+                    && (capture.save_dir_explicit || self.category_mode == CategoryMode::Auto)
+            })
+        {
+            let save_dir = capture.save_dir.trim().to_owned();
+            if capture.save_dir_explicit {
+                self.category_dir_manually_edited = true;
+                self.category_written_dir = None;
+            } else {
                 self.category_written_dir = Some(save_dir.clone());
             }
             self.save_dir
@@ -1002,25 +1042,74 @@ impl NewDownloadView {
         self.refresh_entries(window, cx);
     }
 
-    /// 只保留 agent 仍在等待确认的捕获（其余已在别处处理 / agent 重启丢失）；对应链接行
-    /// 保留为普通链接。
-    pub fn retain_captures(
+    /// 同步当前表单；同 URL 的新事务接续该行，其余新事务按原规则追加。
+    pub fn reconcile_captures(
+        &mut self,
+        pending: &[PendingCaptureDto],
+        mut fresh: Vec<PendingCaptureDto>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let replacements = fresh
+            .extract_if(.., |capture| {
+                self.captures.iter().any(|known| known.url == capture.url)
+                    && !self
+                        .captures
+                        .iter()
+                        .chain(&self.discarded_captures)
+                        .any(|known| known.transaction_id == capture.transaction_id)
+            })
+            .collect::<Vec<_>>();
+        self.captures.extend(replacements);
+        self.retain_captures(pending, window, cx);
+        if !fresh.is_empty() {
+            self.add_captures(fresh, window, cx);
+        }
+    }
+
+    /// 同步表单内捕获的状态；已消失的捕获不再当普通链接提交（否则可能丢失原请求上下文或重复投递）。
+    fn retain_captures(
         &mut self,
         pending: &[PendingCaptureDto],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let before = self.captures.len();
-        let is_pending = |capture: &PendingCaptureDto| {
+        let mut changed = false;
+        let mut removed = HashSet::new();
+        self.captures.retain_mut(|capture| {
+            let Some(update) = pending
+                .iter()
+                .find(|pending| pending.transaction_id == capture.transaction_id)
+            else {
+                changed = true;
+                removed.insert(std::mem::take(&mut capture.url));
+                return false;
+            };
+            if *update != *capture {
+                capture.clone_from(update);
+                changed = true;
+            }
+            true
+        });
+        self.discarded_captures.retain(|capture| {
             pending
                 .iter()
-                .any(|pending| pending.transaction_id == capture.transaction_id)
-        };
-        self.captures.retain(&is_pending);
-        self.discarded_captures.retain(is_pending);
-        if self.captures.len() != before {
-            self.capture_names
-                .retain(|id, _| pending.iter().any(|capture| &capture.transaction_id == id));
+                .any(|row| row.transaction_id == capture.transaction_id)
+        });
+        self.capture_names
+            .retain(|id, _| pending.iter().any(|capture| &capture.transaction_id == id));
+        if !removed.is_empty() {
+            // Another pending capture with the same URL still owns this row.
+            removed.retain(|url| !self.captures.iter().any(|capture| &capture.url == url));
+            let current = self.urls.read(cx).value();
+            if let Some(text) =
+                remove_resolved_capture_lines(&current, &removed, &mut self.capture_name_prefills)
+            {
+                self.urls
+                    .update(cx, |input, cx| input.set_value(text, window, cx));
+            }
+        }
+        if changed {
             self.refresh_entries(window, cx);
         }
     }
@@ -1081,6 +1170,16 @@ impl NewDownloadView {
 
     /// 站点凭据回填目标：单条 http(s) 链接，且不沿用浏览器认证。
     fn site_auth_target(&self) -> Option<&str> {
+        if self.inferred_capture_target.is_some()
+            || (self.target != DispatchTarget::Local
+                && self.entries.iter().any(|entry| {
+                    self.capture_for(&entry.url).is_some_and(|capture| {
+                        capture.suggested_target.is_some() || capture.routing_error.is_some()
+                    })
+                }))
+        {
+            return None;
+        }
         let [entry] = self.entries.as_slice() else {
             return None;
         };
@@ -1199,7 +1298,7 @@ impl NewDownloadView {
 
     /// 不在本机建任务：下发到其他设备，或交给云端离线下载。
     fn is_remote(&self) -> bool {
-        self.offline || self.target_entry().is_some()
+        self.offline || self.target != DispatchTarget::Local
     }
 
     /// 离线下载时云端接不了的链接数（ftp、ed2k、thunder 等）。
@@ -1222,15 +1321,111 @@ impl NewDownloadView {
             || self.manifest.is_some()
             || self.entries.is_empty()
             || self.ranges.limit_exceeded
+            || self.capture_target_block().is_some()
         {
             return false;
         }
         if self.offline {
             return self.offline_available() && self.offline_unsupported_count() == 0;
         }
-        match self.target_entry() {
-            Some(entry) => self.remote_dir_check(entry, cx) != RemoteDirCheck::Invalid,
-            None => !self.save_dir.read(cx).value().trim().is_empty(),
+        if !self.routed_advanced_options(cx).is_empty() {
+            return false;
+        }
+        if self.target == DispatchTarget::Local {
+            !self.save_dir.read(cx).value().trim().is_empty()
+        } else {
+            self.target_entry()
+                .is_some_and(|entry| self.remote_dir_check(entry, cx) != RemoteDirCheck::Invalid)
+        }
+    }
+
+    fn has_routed_capture(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            self.capture_for(&entry.url).is_some_and(|capture| {
+                capture.suggested_target.is_some() || capture.routing_error.is_some()
+            })
+        })
+    }
+
+    fn capture_target_block(&self) -> Option<&'static str> {
+        if let Some(error) =
+            capture_delegation_block(self.offline, &self.target, &self.entries, &self.captures)
+        {
+            return Some(error);
+        }
+        // Cloud Offline is explicitly selected and does not use the inferred device target.
+        if self.offline {
+            return None;
+        }
+        if self.target != DispatchTarget::Local
+            && self.target_entry().is_none()
+            && self.has_routed_capture()
+        {
+            return Some("captureRoutingTargetUnavailable");
+        }
+        if let Some((inferred, _)) = &self.inferred_capture_target {
+            let raw = inferred.to_pref();
+            if self.entries.iter().any(|entry| {
+                self.capture_for(&entry.url)
+                    .and_then(|capture| capture.suggested_target.as_deref())
+                    != Some(raw.as_str())
+            }) {
+                return Some("captureRoutingMixedDraft");
+            }
+        }
+        None
+    }
+
+    fn routed_advanced_options(&self, cx: &App) -> Vec<&str> {
+        if self.offline || self.target == DispatchTarget::Local || !self.has_routed_capture() {
+            return Vec::new();
+        }
+        let strings = &self.strings;
+        [
+            (
+                strings.cookie.as_ref(),
+                !self.cookie.read(cx).value().trim().is_empty(),
+            ),
+            (
+                strings.referrer.as_ref(),
+                !self.referrer.read(cx).value().trim().is_empty(),
+            ),
+            (
+                strings.user_agent.as_ref(),
+                !self.user_agent.read(cx).value().trim().is_empty(),
+            ),
+            (
+                strings.http_auth.as_ref(),
+                !self.http_user.read(cx).value().is_empty()
+                    || !self.http_password.read(cx).value().is_empty(),
+            ),
+            (strings.http_auth_save.as_ref(), self.save_site_auth),
+            (
+                strings.headers.as_ref(),
+                self.headers
+                    .iter()
+                    .any(|row| !row.key.read(cx).value().trim().is_empty()),
+            ),
+            (
+                strings.proxy.as_ref(),
+                self.proxy_choice != ProxyChoice::FollowGlobal,
+            ),
+            (
+                strings.checksum.as_ref(),
+                !self.checksum.read(cx).value().trim().is_empty()
+                    || self.entries.iter().any(|entry| !entry.checksum.is_empty()),
+            ),
+            (strings.ignore_tls.as_ref(), self.ignore_tls_errors),
+        ]
+        .into_iter()
+        .filter_map(|(label, active)| active.then_some(label))
+        .collect()
+    }
+
+    pub fn set_capture_groups_remaining(&mut self, count: usize, cx: &mut Context<Self>) {
+        if count != self.capture_groups_remaining {
+            self.capture_groups_remaining = count;
+            cx.notify();
         }
     }
 
@@ -1261,10 +1456,12 @@ impl NewDownloadView {
         {
             return;
         }
+        self.target_edited = true;
+        self.inferred_capture_target = None;
         self.target = target;
-        self.sync_preflight(window, cx);
         self.refresh_remote_placeholder(window, cx);
-        self.sync_duplicate_hint(window, cx);
+        self.sync_site_auth(window, cx);
+        self.sync_probe(window, cx);
         cx.notify();
     }
 
@@ -1301,11 +1498,20 @@ impl NewDownloadView {
         if self.context.targets == targets {
             return;
         }
+        let was_remote = self.is_remote();
         self.context.targets = targets;
-        if self.target != DispatchTarget::Local && self.target_entry().is_none() {
+        if let Some((inferred, _)) = &self.inferred_capture_target {
+            self.target = resolve_target(inferred.clone(), &self.context.targets)
+                .unwrap_or_else(|| inferred.clone());
+        } else if self.target != DispatchTarget::Local
+            && self.target_entry().is_none()
+            && !self.has_routed_capture()
+        {
             self.target = DispatchTarget::Local;
-            self.sync_preflight(window, cx);
-            self.sync_duplicate_hint(window, cx);
+        }
+        if was_remote != self.is_remote() {
+            self.sync_site_auth(window, cx);
+            self.sync_probe(window, cx);
         }
         self.refresh_remote_placeholder(window, cx);
         cx.notify();
@@ -1441,7 +1647,11 @@ impl NewDownloadView {
             .values
             .get("global_user_agent")
             .map_or("", String::as_str);
-        if self.update_probe_user_agent(user_agent, window, cx) || queues_changed {
+        let user_agent_changed = self.update_probe_user_agent(user_agent, window, cx);
+        if queues_changed && !user_agent_changed {
+            self.sync_preflight(window, cx);
+        }
+        if user_agent_changed || queues_changed {
             cx.notify();
         }
     }
@@ -1614,7 +1824,6 @@ impl NewDownloadView {
                 category_mode: self.category_mode.clone(),
             });
         if built.items.len() == 1 {
-            let request = built.request_for(&built.items[0]);
             let item = &mut built.items[0];
             item.request.name_hint = self
                 .ordinary_name_hint(
@@ -1624,12 +1833,39 @@ impl NewDownloadView {
                     cx,
                 )
                 .map(str::to_owned);
+            let capture = self.capture_for(&item.request.url);
+            let request = self.preview_task_request(&built, capture, cx);
             if crate::model::preview::previewable(&request) {
                 self.start_preview(built, request, subfolder, window, cx);
                 return;
             }
         }
         self.submit_requests(built, CaptureLookup::ByUrl, subfolder, window, cx);
+    }
+
+    fn preview_task_request(
+        &self,
+        built: &BuiltRequests,
+        capture: Option<&PendingCaptureDto>,
+        cx: &App,
+    ) -> fluxdown_protocol::CreateTaskRequest {
+        let item = &built.items[0];
+        let Some(capture) = capture else {
+            return built.request_for(item);
+        };
+        let mut request_item = item.request.clone();
+        if let Some(choice) = &item.capture_name {
+            request_item.file_name = choice.name.to_string();
+        }
+        capture_task_request(
+            &built.common,
+            request_item,
+            capture,
+            &self.context.save_dir,
+            self.context.category_route.as_ref(),
+            self.routes_by_category(cx),
+        )
+        .0
     }
 
     fn submit_requests(
@@ -1730,7 +1966,16 @@ impl NewDownloadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let CaptureLookup::Preview(Some(id)) = &capture_lookup
+            && !self
+                .captures
+                .iter()
+                .any(|capture| &capture.transaction_id == id)
+        {
+            return;
+        }
         let BuiltRequests { common, items } = built;
+        let follows_category = subfolder_base.is_none() && self.routes_by_category(cx);
         let mut tasks = Vec::with_capacity(items.len());
         let mut captures = Vec::new();
         let single = items.len() == 1;
@@ -1760,15 +2005,23 @@ impl NewDownloadView {
                         item.file_name = choice.name.to_string();
                         file_name_explicit = true;
                     }
-                    // The confirmed transaction supplies its own default. Keep the full
-                    // draft until this point for preview and ordinary-task fallback.
+                    // The confirmed capture supplies its own browser filename hint.
                     if single && !file_name_explicit {
                         item.file_name.clear();
                     }
+                    let (request, disable_intake_category_route) = capture_task_request(
+                        &common,
+                        item,
+                        &capture,
+                        &self.context.save_dir,
+                        self.context.category_route.as_ref(),
+                        follows_category,
+                    );
                     captures.push(CapturedTask {
                         transaction_id: capture.transaction_id,
                         file_name_explicit,
-                        request: compose_request(&common, item),
+                        request,
+                        disable_intake_category_route,
                     });
                 }
                 None => tasks.push(item),
@@ -1786,7 +2039,7 @@ impl NewDownloadView {
                     .context
                     .category_route
                     .clone()
-                    .filter(|_| subfolder_base.is_none() && self.routes_by_category(cx)),
+                    .filter(|_| follows_category),
                 subfolder_base,
                 last_category_mode: category_mode_preference(&self.category_mode),
                 offered_save_dir,
@@ -1923,44 +2176,33 @@ impl NewDownloadView {
             RemoteDirCheck::UseDefault => None,
             RemoteDirCheck::Explicit(dir) => Some(dir),
         };
-        let rename = self.manual_rename(cx);
-        let mut captures = Vec::new();
-        let items = self
-            .entries
+        let (items, captures) = build_remote_items(
+            &self.entries,
+            &self.manual_rename(cx),
+            &mut self.captures,
+            &self.capture_names,
+            self.inferred_capture_target.is_some(),
+            || entry.target().to_pref(),
+        );
+        // 捕获指定精确线路；普通、未绑定捕获的表单优先采用设备的在线直连。
+        let route = items
             .iter()
-            .map(|item| {
-                let capture_id = self
-                    .captures
-                    .iter()
-                    .position(|capture| capture.url == item.url)
-                    .map(|index| self.captures.remove(index).transaction_id);
-                let chosen_name = capture_id
-                    .as_ref()
-                    .and_then(|id| self.capture_names.get(id));
-                let override_name = if rename.is_empty() {
-                    chosen_name.map_or("", SharedString::as_str)
-                } else {
-                    &rename
-                };
-                let (name, explicit) = item.effective_name(override_name);
-                if let Some(id) = capture_id {
-                    captures.push(id);
-                }
-                RemoteItem {
-                    url: item.url.clone(),
-                    file_name: (!name.is_empty()).then(|| name.to_owned()),
-                    name_is_hint: !name.is_empty() && !explicit,
-                }
+            .find_map(|item| {
+                let (_, target) = item.capture_route.as_ref()?;
+                DispatchTarget::from_pref(target)
             })
-            .collect();
-        // 挂接直连且在线 → 局域网直连（一次性投递），否则云端 / 独立直连按条目本身。
-        let route = entry.route();
+            .unwrap_or_else(|| entry.route());
+        let target_offline =
+            matches!(route, DispatchTarget::Cloud(_)) && entry.online == Some(false);
         (self.on_submit)(
             NewDownloadSubmission::Remote(RemoteSubmission {
-                target: route.clone(),
+                target: route,
+                remember_target: self
+                    .inferred_capture_target
+                    .is_none()
+                    .then(|| entry.target()),
                 device_label: entry.label.clone(),
-                target_offline: matches!(route, DispatchTarget::Cloud(_))
-                    && entry.online == Some(false),
+                target_offline,
                 items,
                 save_dir,
                 captures,
@@ -2032,6 +2274,7 @@ impl NewDownloadView {
                 this.picking = false;
                 if let Some(path) = picked {
                     this.category_dir_manually_edited = true;
+                    this.use_subfolder = false;
                     this.save_dir
                         .update(cx, |input, cx| input.set_value(path, window, cx));
                     this.sync_preflight(window, cx);
@@ -2464,7 +2707,10 @@ impl NewDownloadView {
     /// 「下载到」目标选择（页脚左侧）：本机 / 云设备 / 已配对设备；没有其他设备或选了云端离线
     /// 下载时不显示。
     fn render_target_picker(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.offline || self.context.targets.is_empty() {
+        let unavailable = self.target != DispatchTarget::Local
+            && self.target_entry().is_none()
+            && self.has_routed_capture();
+        if self.offline || (self.context.targets.is_empty() && !unavailable) {
             return None;
         }
         let mut options = vec![(
@@ -2479,6 +2725,15 @@ impl NewDownloadView {
                 .map(|entry| (entry.target(), self.target_label(entry), false)),
         );
         let (icon, label) = match self.target_entry() {
+            None if unavailable => (
+                FluxIcon::HardDrive,
+                SharedString::from(
+                    self.translator
+                        .read(cx)
+                        .text("captureRoutingDeviceUnavailable")
+                        .to_owned(),
+                ),
+            ),
             None => (FluxIcon::HardDrive, self.strings.this_device.clone()),
             Some(entry) => (
                 match entry.kind {
@@ -2504,6 +2759,16 @@ impl NewDownloadView {
                 .items_center()
                 .gap(gap)
                 .child(field_hint(self.strings.download_to.clone(), cx).flex_none())
+                .children(
+                    (self.inferred_capture_target.is_some() && !unavailable).then(|| {
+                        let label = self
+                            .translator
+                            .read(cx)
+                            .text("captureRoutingByRule")
+                            .to_owned();
+                        field_hint(label, cx).flex_none()
+                    }),
+                )
                 .child(Self::pick_menu(
                     button,
                     self.target.clone(),
@@ -2637,26 +2902,33 @@ impl NewDownloadView {
             );
             return self.save_field(notice, None, cx);
         }
-        if let Some(entry) = self.target_entry() {
-            let invalid = self.remote_dir_check(entry, cx) == RemoteDirCheck::Invalid;
+        if self.target != DispatchTarget::Local {
+            let entry = self.target_entry();
+            let invalid =
+                entry.filter(|entry| self.remote_dir_check(entry, cx) == RemoteDirCheck::Invalid);
             let control = input_with_action(
-                Input::new(&self.remote_save_dir).control(cx).w_full(),
+                Input::new(&self.remote_save_dir)
+                    .control(cx)
+                    .w_full()
+                    .disabled(entry.is_none()),
                 browse.disabled(true),
                 cx,
             );
             let field = self.save_field(
                 control,
-                (!invalid).then(|| self.strings.remote_dir_hint.clone()),
+                entry
+                    .filter(|_| invalid.is_none())
+                    .map(|_| self.strings.remote_dir_hint.clone()),
                 cx,
             );
             return field
-                .when(invalid, |this| {
+                .when_some(invalid, |this, entry| {
                     this.child(field_error(
                         self.strings.path_invalid_text(entry.path_style),
                         cx,
                     ))
                 })
-                .child(field_hint(self.remote_target_hint(entry), cx));
+                .children(entry.map(|entry| field_hint(self.remote_target_hint(entry), cx)));
         }
         let control = input_with_action(
             self.render_save_dir_input(cx),
@@ -2788,6 +3060,7 @@ impl NewDownloadView {
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 let value = dir.clone();
                                 this.category_dir_manually_edited = true;
+                                this.use_subfolder = false;
                                 this.save_dir
                                     .update(cx, |input, cx| input.set_value(value, window, cx));
                                 this.sync_preflight(window, cx);
@@ -2833,15 +3106,41 @@ impl NewDownloadView {
     /// 常用项在前（链接 → 文件 → 保存目录），其余收进默认折叠的「高级选项」。
     fn render_form(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let tokens = active_theme(cx).tokens().clone();
+        let advanced = self.routed_advanced_options(cx);
+        let translator = self.translator.read(cx);
+        let route_issue = self
+            .capture_target_block()
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .find_map(|entry| self.capture_for(&entry.url)?.routing_error.as_deref())
+            })
+            .map(|key| translator.text(key).to_owned());
+        let options_issue = (!advanced.is_empty()).then(|| {
+            translator.text_with(
+                "captureRoutingOptionsBlocked",
+                &[("options", &advanced.join(", "))],
+            )
+        });
+        let remaining = (self.capture_groups_remaining > 0).then(|| {
+            translator.text_with(
+                "captureRoutingGroupsRemaining",
+                &[("count", &self.capture_groups_remaining.to_string())],
+            )
+        });
         form(cx)
             .px(tokens.spacing.lg)
             .pt(tokens.spacing.md)
             .pb(tokens.spacing.lg)
+            .children(remaining.map(|text| field_hint(text, cx)))
+            .children(route_issue.map(|text| field_error(text, cx)))
+            .children(options_issue.map(|text| field_error(text, cx)))
             .child(self.render_urls(cx))
             .children(self.render_file_card(window, cx))
             .child(self.render_save_dir(cx))
             .children(
-                (self.offline || self.target_entry().is_none()).then(|| self.render_advanced(cx)),
+                (self.offline || self.target_entry().is_none() || !advanced.is_empty())
+                    .then(|| self.render_advanced(cx)),
             )
     }
 
@@ -2974,6 +3273,46 @@ impl Render for NewDownloadView {
     }
 }
 
+fn restore_removed_capture_target(
+    inferred: &mut Option<(DispatchTarget, DispatchTarget)>,
+    captures: &[PendingCaptureDto],
+    entries: &[UrlEntry],
+    ranges: &UrlRangeExpansion,
+) -> Option<DispatchTarget> {
+    // Overflow clears every parsed row, not the links in the editor.
+    if ranges.limit_exceeded {
+        return None;
+    }
+    let suggested = inferred.as_ref()?.0.to_pref();
+    if captures.iter().any(|capture| {
+        capture.suggested_target.as_deref() == Some(suggested.as_str())
+            && entries.iter().any(|entry| entry.url == capture.url)
+    }) {
+        return None;
+    }
+    inferred.take().map(|(_, previous)| previous)
+}
+
+fn capture_delegation_block(
+    offline: bool,
+    target: &DispatchTarget,
+    entries: &[UrlEntry],
+    captures: &[PendingCaptureDto],
+) -> Option<&'static str> {
+    const REASON: &str = "captureRoutingContextRequired";
+    ((offline || *target != DispatchTarget::Local)
+        && captures.iter().any(|capture| {
+            (capture.routing_error.as_deref() == Some(REASON)
+                || (!offline
+                    && (capture.save_dir_explicit
+                        || capture.has_cookies
+                        || !capture.referrer.trim().is_empty()
+                        || !capture.header_names.is_empty())))
+                && entries.iter().any(|entry| entry.url == capture.url)
+        }))
+    .then_some(REASON)
+}
+
 /// 扩展名匹配（忽略大小写），文件选择器不支持按类型过滤时在结果上兜底。
 fn has_extension(path: &std::path::Path, extensions: &[&str]) -> bool {
     path.extension()
@@ -2993,6 +3332,85 @@ mod context_tests {
 
     use super::*;
     use crate::model::devices::DeviceKind;
+
+    #[test]
+    fn correcting_an_oversized_range_keeps_the_original_capture_destination() {
+        let url = "https://host.test/captured.zip";
+        let mut captures = vec![
+            serde_json::from_value(json!({
+                "transactionId": "capture", "url": url, "createdAtUnixMs": 0,
+                "suggestedTarget": "cloud:rule"
+            }))
+            .unwrap(),
+        ];
+        let mut inferred = Some((cloud("rule"), cloud("remembered")));
+        let oversized = parse_manual_input(
+            &format!("{url}\nhttps://host.test/[0-1000]"),
+            &HashSet::new(),
+            |_| false,
+        );
+        assert!(oversized.ranges.limit_exceeded);
+        let corrected = parse_manual_input(url, &HashSet::new(), |_| false);
+        for draft in [&oversized, &corrected] {
+            assert_eq!(
+                restore_removed_capture_target(
+                    &mut inferred,
+                    &captures,
+                    &draft.entries,
+                    &draft.ranges,
+                ),
+                None
+            );
+        }
+        let (items, dismissed) = build_remote_items(
+            &corrected.entries,
+            "",
+            &mut captures,
+            &Default::default(),
+            inferred.is_some(),
+            || "cloud:remembered".into(),
+        );
+        assert!(dismissed.is_empty());
+        assert_eq!(items[0].url, url);
+        assert_eq!(
+            items[0].capture_route,
+            Some(("capture".into(), "cloud:rule".into()))
+        );
+        assert_eq!(
+            restore_removed_capture_target(&mut inferred, &captures, &[], &corrected.ranges),
+            Some(cloud("remembered"))
+        );
+    }
+
+    #[test]
+    fn context_required_capture_is_local_only_even_in_cloud_offline_mode() {
+        let blocked: PendingCaptureDto = serde_json::from_value(json!({
+            "transactionId": "blocked",
+            "url": "https://example.com/private.zip",
+            "createdAtUnixMs": 0,
+            "routingError": "captureRoutingContextRequired"
+        }))
+        .unwrap();
+        let captures = [blocked];
+        let mut entries = vec![capture_entry("https://example.com/public.zip", "")];
+        let local = DispatchTarget::Local;
+        assert_eq!(
+            capture_delegation_block(true, &local, &entries, &captures),
+            None
+        );
+
+        entries.push(capture_entry(&captures[0].url, ""));
+        for (offline, target) in [(true, local.clone()), (false, cloud("phone"))] {
+            assert_eq!(
+                capture_delegation_block(offline, &target, &entries, &captures),
+                Some("captureRoutingContextRequired")
+            );
+        }
+        assert_eq!(
+            capture_delegation_block(false, &local, &entries, &captures),
+            None
+        );
+    }
 
     fn device(id: &str) -> DeviceEntry {
         DeviceEntry {
