@@ -239,6 +239,7 @@ impl Projection {
             | AgentEvent::AssistantChanged(_)
             | AgentEvent::UpdateChanged(_)
             | AgentEvent::CaptureTasksStarted(_)
+            | AgentEvent::CaptureBatchTasksStarted(_)
             | AgentEvent::CaptureTasksResumed(_)
             | AgentEvent::SessionRevoked(_) => {
                 apply_agent_event(&mut self.snapshot, event);
@@ -1050,18 +1051,23 @@ mod tests {
     #[test]
     fn capture_tasks_started_is_forwarded_as_notice_and_advances_cursor() {
         let mut projection = projection(1, Vec::new());
-        let outcome = projection.accept(frame(
-            2,
-            AgentEvent::CaptureTasksStarted(vec!["t1".to_owned()]),
-        ));
-        assert_eq!(
-            only_event(outcome),
-            HostEventDto::Notice {
-                name: "captureTasksStarted".to_owned(),
-                json: r#"["t1"]"#.to_owned(),
-            }
-        );
-        assert_eq!(projection.sequence(), 2);
+        for (sequence, event) in [
+            (2, AgentEvent::CaptureTasksStarted(vec!["t1".to_owned()])),
+            (
+                3,
+                AgentEvent::CaptureBatchTasksStarted(vec!["t1".to_owned()]),
+            ),
+        ] {
+            let outcome = projection.accept(frame(sequence, event));
+            assert_eq!(
+                only_event(outcome),
+                HostEventDto::Notice {
+                    name: "captureTasksStarted".to_owned(),
+                    json: r#"["t1"]"#.to_owned(),
+                }
+            );
+            assert_eq!(projection.sequence(), sequence);
+        }
     }
 
     #[test]

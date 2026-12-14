@@ -188,22 +188,21 @@ impl NewDownloadView {
             self.category_predicted.clone_from(&predicted);
             cx.notify();
         }
-        if self.category_mode != CategoryMode::Auto || self.category_dir_manually_edited {
-            return;
+        if self.category_mode == CategoryMode::Auto && !self.category_dir_manually_edited {
+            let current = self.save_dir.read(cx).value();
+            if let Some(target) = auto_follow_target(
+                &current,
+                &self.context.save_dir,
+                self.category_written_dir.as_deref(),
+                predicted.as_deref(),
+                self.category_dir_manually_edited,
+            ) {
+                self.set_save_dir_text(&target, window, cx);
+                self.category_written_dir = Some(target);
+                cx.notify();
+            }
         }
-        let current = self.save_dir.read(cx).value().to_string();
-        let Some(target) = auto_follow_target(
-            &current,
-            &self.context.save_dir,
-            self.category_written_dir.as_deref(),
-            predicted.as_deref(),
-            self.category_dir_manually_edited,
-        ) else {
-            return;
-        };
-        self.set_save_dir_text(&target, window, cx);
-        self.category_written_dir = Some(target);
-        cx.notify();
+        self.sync_preflight(window, cx);
     }
 
     /// 下拉选择：`Auto` 立即按当前输入重算并写入；其余模式直接写目录框。写入值都记为
@@ -234,6 +233,7 @@ impl NewDownloadView {
         self.category_written_dir = Some(target);
         self.category_mode_touched = true;
         self.category_mode = mode;
+        self.sync_preflight(window, cx);
         cx.notify();
     }
 

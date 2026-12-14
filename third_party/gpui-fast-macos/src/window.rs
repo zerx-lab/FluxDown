@@ -1873,6 +1873,13 @@ impl PlatformWindow for MacWindow {
             .spawn(async move {
                 if !closed.load(Ordering::Acquire) {
                     let window = unsafe { &*window.cast::<NSWindow>() };
+                    if window.isMiniaturized() {
+                        window.deminiaturize(None);
+                        // Restoring can synchronously run window callbacks.
+                        if closed.load(Ordering::Acquire) {
+                            return;
+                        }
+                    }
                     if !window.isVisible() {
                         let view = unsafe { &*view.cast::<NSView>() };
                         view.setNeedsDisplay(true);

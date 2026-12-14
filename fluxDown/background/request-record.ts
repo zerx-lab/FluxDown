@@ -47,7 +47,13 @@ export function isBodylessGet(request: RequestRecord | null | undefined): reques
 
 export class RequestRecordCache {
   private readonly byId = new Map<string, RequestRecord>();
-  private readonly byOriginalUrl = new Map<string, Set<RequestRecord>>();
+  private readonly byDownloadUrl = new Map<string, Set<RequestRecord>>();
+
+  constructor(private readonly finalUrlOnly = false) {}
+
+  private downloadUrl(record: RequestRecord): string {
+    return this.finalUrlOnly ? record.url : record.originalUrl;
+  }
 
   getForRequest(url: string, requestId: string): RequestRecord | undefined {
     const record = this.byId.get(requestId);
@@ -60,7 +66,7 @@ export class RequestRecordCache {
     url: string,
     now = Date.now(),
   ): RequestRecord | undefined {
-    const records = this.byOriginalUrl.get(item.url);
+    const records = this.byDownloadUrl.get(this.finalUrlOnly ? url : item.url);
     if (!records || !item.startTime) return undefined;
     const started = Date.parse(item.startTime);
     if (!Number.isFinite(started)) return undefined;
@@ -162,14 +168,15 @@ export class RequestRecordCache {
   private delete(record: RequestRecord): boolean {
     if (this.byId.get(record.requestId) !== record) return false;
     this.byId.delete(record.requestId);
-    const records = this.byOriginalUrl.get(record.originalUrl);
-    if (records?.delete(record) && records.size === 0) this.byOriginalUrl.delete(record.originalUrl);
+    const key = this.downloadUrl(record);
+    const records = this.byDownloadUrl.get(key);
+    if (records?.delete(record) && records.size === 0) this.byDownloadUrl.delete(key);
     return true;
   }
 
   clear(): void {
     this.byId.clear();
-    this.byOriginalUrl.clear();
+    this.byDownloadUrl.clear();
   }
 
   prune(now: number): void {
@@ -179,7 +186,7 @@ export class RequestRecordCache {
     if (this.byId.size > 1000) {
       // Evict all candidates for a URL together rather than making an
       // ambiguous match look unique just because we ran out of cache space.
-      for (const records of this.byOriginalUrl.values()) {
+      for (const records of this.byDownloadUrl.values()) {
         if (this.byId.size <= 800) break;
         for (const record of records) this.delete(record);
       }
@@ -190,8 +197,9 @@ export class RequestRecordCache {
     const previous = this.byId.get(record.requestId);
     if (previous) this.delete(previous);
     this.byId.set(record.requestId, record);
-    const records = this.byOriginalUrl.get(record.originalUrl);
+    const key = this.downloadUrl(record);
+    const records = this.byDownloadUrl.get(key);
     if (records) records.add(record);
-    else this.byOriginalUrl.set(record.originalUrl, new Set([record]));
+    else this.byDownloadUrl.set(key, new Set([record]));
   }
 }

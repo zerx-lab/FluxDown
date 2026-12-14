@@ -24,6 +24,45 @@ type SharedFailure = "native_messaging_unavailable" | "timeout" | "port disconne
 /** 主机应答（原样）或连接层失败。 */
 export type SharedReply = Record<string, unknown>;
 
+/** A capture reached the agent but the daemon did not confirm its outcome. */
+export function hasUnknownCaptureOutcome(data: unknown, receipt?: CaptureReceipt): boolean {
+  if (data === null || typeof data !== "object") return false;
+  if ("outcomeUnknown" in data && data.outcomeUnknown === true) return true;
+  // New hosts also mark definite failures as uncertain for older extensions.
+  const counts = receipt ?? captureReceipt(data);
+  return counts ? counts.unknown > 0 : "deliveryStatus" in data && data.deliveryStatus === "uncertain";
+}
+
+export interface CaptureReceipt {
+  taskIds: string[];
+  accepted: number;
+  createdCount: number;
+  creationUnknown: number;
+  rejected: number;
+  unknown: number;
+  unattempted: number;
+  unsafeToReplay?: true;
+}
+
+export function captureReceipt(data: unknown): CaptureReceipt | undefined {
+  return isCaptureReceipt(data) ? data : undefined;
+}
+
+function isCaptureReceipt(data: unknown): data is CaptureReceipt {
+  if (data === null || typeof data !== "object") return false;
+  const value = data as Record<string, unknown>;
+  const { taskIds, accepted, createdCount, creationUnknown, rejected, unknown, unattempted, unsafeToReplay } = value;
+  return Array.isArray(taskIds) && taskIds.every((id) => typeof id === "string") &&
+    isCount(accepted) && isCount(createdCount) && isCount(creationUnknown) &&
+    isCount(rejected) && isCount(unknown) && isCount(unattempted) &&
+    taskIds.length <= accepted && createdCount + creationUnknown <= accepted &&
+    (unsafeToReplay === undefined || unsafeToReplay === true);
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 export interface SharedChannelOptions {
   /** 建立一条新的 NMH 连接（`runtime.connectNative`），API 不可用时抛错。 */
   connect: () => NmhPortLike;
@@ -106,11 +145,13 @@ export function createSharedChannel(options: SharedChannelOptions): SharedChanne
         connected = true;
       }
     } else {
-      if (reply.message === "app_not_running") connected = false;
+      const unknown = hasUnknownCaptureOutcome(reply.data);
+      if (!unknown && reply.message === "app_not_running") connected = false;
       options.record({
         event: "native.request_failed",
         action: request.action,
-        detail: reply.message === "app_not_running" ? "app_not_running" : "host_rejected_request",
+        detail: unknown ? "capture_outcome_unknown"
+          : reply.message === "app_not_running" ? "app_not_running" : "host_rejected_request",
       });
     }
     request.resolve(reply);

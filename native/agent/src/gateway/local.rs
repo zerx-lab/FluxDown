@@ -66,7 +66,7 @@ impl GatewayService {
         }
         let (receiver, lanes, responses) = self.open_session(&SessionContext::local(true));
         let mut pump = EventPump::new();
-        pump.attach(receiver, MAX_PENDING_FRAMES);
+        pump.attach(receiver, MAX_PENDING_FRAMES, true);
         let waiters = Arc::new(Waiters::default());
         tokio::spawn(route_responses(responses, Arc::clone(&waiters)));
         Ok(LocalConnection {
