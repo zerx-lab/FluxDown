@@ -21027,17 +21027,19 @@ impl DownloadManager {
         }
     }
 
-    /// RSS 轮询节拍：派发全部到期订阅的 off-actor 抓取。
+    /// RSS 轮询节拍：派发站点名额允许的到期订阅。
     ///
     /// 与 [`Self::tick_queue_schedules`] 同款——宿主只提供节拍，判定与派发
     /// 全在引擎内；抓取本身不在 actor 上跑，本方法立即返回。
     pub fn tick_rss_sources(&mut self) {
-        let now = crate::rss::unix_now();
-        let (proxy, ua) = (self.proxy_config.clone(), self.global_user_agent.clone());
-        self.rss.tick(now, &proxy, &ua);
+        self.rss.tick(
+            crate::rss::unix_now(),
+            &self.proxy_config,
+            &self.global_user_agent,
+        );
     }
 
-    /// 新建订阅并**立刻抓一次**，返回新订阅 ID（`url` 为空时 `None`）。
+    /// 新建订阅并请求首轮抓取，返回新订阅 ID（`url` 为空时 `None`）。
     ///
     /// 光靠 `last_fetch_at = 0` 等下一次 tick 不够：节拍是分钟级的，用户点完
     /// 「订阅」看到的是一条空列表，只能自己再按一次「立即抓取」。订阅这个动作
@@ -21056,7 +21058,7 @@ impl DownloadManager {
         Some(id)
     }
 
-    /// 立即抓取一个订阅（「立即刷新」）。已在抓取中视为成功（幂等，
+    /// 请求抓取一个订阅（「立即刷新」）。已在抓取中或排队时视为成功（幂等，
     /// [`crate::rss::RssRefreshOutcome::AlreadyRunning`]），只有订阅不存在才是
     /// [`crate::rss::RssRefreshOutcome::NotFound`]。
     pub fn refresh_rss_source(&mut self, source_id: &str) -> crate::rss::RssRefreshOutcome {
@@ -21513,6 +21515,7 @@ impl DownloadManager {
         };
         let source_id = outcome.source_id.clone();
         let plans = self.rss.apply_fetch(outcome).await;
+        self.tick_rss_sources();
         if plans.is_empty() {
             return;
         }

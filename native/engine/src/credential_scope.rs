@@ -46,6 +46,15 @@ fn site(url: &Url) -> Option<Site<'_>> {
     }
 }
 
+pub(crate) fn http_site_key(url: &Url) -> Option<&str> {
+    if !is_http(url) {
+        return None;
+    }
+    match site(url)? {
+        Site::Registrable(key) | Site::Host(key) => Some(key),
+    }
+}
+
 fn is_http(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
 }

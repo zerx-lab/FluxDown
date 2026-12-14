@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! 宿主 actor tick ──▶ RssManager::tick()
-//!                        ├─ due_sources()           纯函数，可单测
+//!                        ├─ 到期排序、站点串行与限速
 //!                        └─ spawn 抓取（off-actor）── HTTP + feed 解析
 //!                                                      │
 //!                        ┌─────────────────────────────┘ mpsc 回流
@@ -32,15 +32,18 @@ pub mod filter;
 pub mod model;
 pub mod parser;
 pub mod preview;
+mod schedule;
 
 pub use model::RSS_PROVIDER_ID;
 
-use std::collections::{HashMap, HashSet};
-use std::future::Future;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::auto_proxy::{self, CandidateSource};
 use crate::db::Db;
@@ -60,6 +63,8 @@ pub const MAX_ITEMS_PER_SOURCE: i32 = 500;
 pub const MAX_BACKOFF_SECS: i64 = 6 * 3600;
 /// 单次 feed 抓取的超时。
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// 同站上次抓取结束到下次派发的最小间隔。
+const SITE_POLL_GAP: Duration = Duration::from_secs(schedule::cooldown_seconds());
 static FEED_PARSERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 /// 单个 `.torrent` 文件的大小上限（4 MiB）。真实种子几 KB 到几百 KB；
 /// 超过这个量级的响应基本可以断定不是种子（登录页 / 误配的直链）。
@@ -112,9 +117,9 @@ pub struct RssValidateOutcome {
 /// 「立即抓取」的派发结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RssRefreshOutcome {
-    /// 已派发一次新的抓取。
+    /// 已接受一次新的抓取，站点忙时排队。
     Started,
-    /// 该订阅已有抓取在途——幂等，结果会经正常回流到达，无需重复触发。
+    /// 该订阅已有抓取在途或已排队。
     AlreadyRunning,
     /// 订阅不存在。
     NotFound,
@@ -253,14 +258,45 @@ fn url_looks_like_torrent(url: &str) -> bool {
         || (path.contains("/dl/") && has_param("jackett_apikey"))
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum FetchSite {
+    Web(String),
+    Provider(String),
+}
+
+impl FetchSite {
+    fn of(source: &RssSourceInfo) -> Self {
+        if let Ok(url) = url::Url::parse(&source.url)
+            && let Some(site) = crate::credential_scope::http_site_key(&url)
+        {
+            return Self::Web(site.to_owned());
+        }
+        // 插件源可用非 HTTP 标识符。无法识别站点时，同 provider 共用一个名额。
+        Self::Provider(source.provider_id.clone())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SiteSlot {
+    Fetching,
+    CoolingDown(Instant),
+}
+
+struct ActiveFetch {
+    site: FetchSite,
+    discard_result: bool,
+}
+
 /// 订阅调度与条目状态机。
 pub struct RssManager {
     db: Db,
     sink: Arc<dyn EventSink>,
-    /// 内存镜像（顺序即 `position`）。DB 是事实源，这里避免 tick 每 20 秒扫表。
+    /// 内存镜像（顺序即 `position`）。到期扫描不读库。
     sources: Vec<RssSourceInfo>,
-    /// 正在抓取中的订阅——防同一源被 tick 与手动刷新重复派发。
-    in_flight: HashSet<String>,
+    in_flight: HashMap<String, ActiveFetch>,
+    site_slots: HashMap<FetchSite, SiteSlot>,
+    pending_refreshes: VecDeque<String>,
+    next_dispatch: Option<Instant>,
     /// 订阅来源适配器。RSS 是内置 provider，插件可以注册自己的 provider。
     providers: HashMap<String, Arc<dyn SubscriptionProvider>>,
     /// 未命中内置 map 时交给宿主提供的动态 provider（插件路由）。
@@ -279,7 +315,10 @@ impl RssManager {
             db,
             sink,
             sources: Vec::new(),
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
+            site_slots: HashMap::new(),
+            pending_refreshes: VecDeque::new(),
+            next_dispatch: None,
             providers,
             fallback_provider: None,
             tx,
@@ -423,6 +462,9 @@ impl RssManager {
             return false;
         }
         if let Some(seeded) = runtime_reset_on_update(&old, &source) {
+            if let Some(active) = self.in_flight.get_mut(&source.source_id) {
+                active.discard_result = true;
+            }
             // 来源/鉴权变化：旧的失败退避与错误不再适用，`last_fetch_at = 0`
             // 让下一次 tick 立即重抓（与新建路径一致）。
             self.persist_runtime(
@@ -477,7 +519,11 @@ impl RssManager {
             log_error!("[rss] delete source failed: {}", e);
             return false;
         }
-        self.in_flight.remove(source_id);
+        // 旧请求仍占用站点名额，直到实际结束。相同 ID 重建时也不能接收旧结果。
+        if let Some(active) = self.in_flight.get_mut(source_id) {
+            active.discard_result = true;
+        }
+        self.pending_refreshes.retain(|id| id != source_id);
         self.broadcast_sources().await;
         true
     }
@@ -528,38 +574,111 @@ impl RssManager {
     // 调度
     // -----------------------------------------------------------------------
 
-    /// 定时节拍：派发全部到期订阅的抓取。宿主 actor 每次 tick 调用一次。
+    /// 先服务主动刷新，再按到期时间派发各站可抓取的订阅。
     pub fn tick(&mut self, now: i64, proxy: &ProxyConfig, global_ua: &str) {
-        let due = due_sources(now, self.sources.iter(), &self.in_flight);
-        for id in due {
-            self.dispatch_fetch(&id, now, proxy, global_ua);
+        self.next_dispatch = None;
+        let instant = Instant::now();
+        self.site_slots
+            .retain(|_, slot| !matches!(slot, SiteSlot::CoolingDown(until) if *until <= instant));
+
+        for _ in 0..self.pending_refreshes.len() {
+            let Some(id) = self.pending_refreshes.pop_front() else {
+                break;
+            };
+            if let Some(index) = self
+                .sources
+                .iter()
+                .position(|source| source.source_id == id)
+                && !self.try_dispatch(index, now, instant, proxy, global_ua)
+            {
+                self.pending_refreshes.push_back(id);
+            }
+        }
+
+        let due = due_sources(now, &self.sources, |id| self.in_flight.contains_key(id));
+        for (_, index) in due {
+            self.try_dispatch(index, now, instant, proxy, global_ua);
         }
     }
 
-    /// 立即抓取一个订阅（侧边栏「立即刷新」/ REST `POST /rss/{id}/refresh`）。
-    ///
-    /// 忽略 due 判定但仍尊重 `in_flight`——连点刷新不该并发打同一个站点，
-    /// 此时返回 [`RssRefreshOutcome::AlreadyRunning`]（幂等，不是错误）。
+    /// 待派发订阅遇到站点冷却时，宿主的一次性唤醒时间。
+    pub fn next_dispatch(&self) -> Option<Instant> {
+        self.next_dispatch
+    }
+
+    /// 主动刷新跳过订阅间隔和失败退避，仍和同站其他订阅串行。
     pub fn refresh_now(
         &mut self,
         source_id: &str,
         proxy: &ProxyConfig,
         global_ua: &str,
     ) -> RssRefreshOutcome {
-        if self.source(source_id).is_none() {
+        let Some(index) = self.sources.iter().position(|s| s.source_id == source_id) else {
             return RssRefreshOutcome::NotFound;
-        }
-        if self.in_flight.contains(source_id) {
+        };
+        if self.pending_refreshes.iter().any(|id| id == source_id) {
             return RssRefreshOutcome::AlreadyRunning;
         }
-        self.dispatch_fetch(source_id, unix_now(), proxy, global_ua);
+        if self
+            .in_flight
+            .get(source_id)
+            .is_some_and(|active| !active.discard_result)
+        {
+            return RssRefreshOutcome::AlreadyRunning;
+        }
+        if !self.try_dispatch(index, unix_now(), Instant::now(), proxy, global_ua) {
+            self.pending_refreshes.push_back(source_id.to_owned());
+        }
         RssRefreshOutcome::Started
     }
 
-    fn dispatch_fetch(&mut self, source_id: &str, now: i64, proxy: &ProxyConfig, global_ua: &str) {
-        let Some(source) = self.source(source_id) else {
-            return;
+    fn try_dispatch(
+        &mut self,
+        index: usize,
+        now: i64,
+        instant: Instant,
+        proxy: &ProxyConfig,
+        global_ua: &str,
+    ) -> bool {
+        let source = &self.sources[index];
+        let site = FetchSite::of(source);
+        let slot = self.site_slots.get(&site).copied();
+        let until = match slot {
+            Some(SiteSlot::CoolingDown(until)) => Some(until),
+            _ => None,
         };
+        let remaining = until.map_or(0, |until| {
+            until.saturating_duration_since(instant).as_nanos()
+        });
+        match schedule::site_admission(
+            self.in_flight.contains_key(&source.source_id),
+            matches!(slot, Some(SiteSlot::Fetching)),
+            remaining,
+        ) {
+            schedule::SiteAdmission::Busy => false,
+            schedule::SiteAdmission::Wait => {
+                if let Some(until) = until {
+                    self.next_dispatch =
+                        Some(self.next_dispatch.map_or(until, |next| next.min(until)));
+                }
+                false
+            }
+            schedule::SiteAdmission::Start => {
+                self.dispatch_fetch(index, site, now, proxy, global_ua);
+                true
+            }
+        }
+    }
+
+    fn dispatch_fetch(
+        &mut self,
+        index: usize,
+        site: FetchSite,
+        now: i64,
+        proxy: &ProxyConfig,
+        global_ua: &str,
+    ) {
+        let source = &mut self.sources[index];
         let provider_id = source.provider_id.clone();
         let base_request = FetchRequest {
             source_id: source.source_id.clone(),
@@ -600,54 +719,53 @@ impl RssManager {
             .get(&provider_id)
             .cloned()
             .or_else(|| self.fallback_provider.clone());
-        // 乐观置位 last_fetch_at：即便抓取任务本身崩了，due 判定也不会把这个
-        // 源变成每 tick 重试的死循环（回流分支会用真实结果覆盖）。
-        self.in_flight.insert(base_request.source_id.clone());
-        if let Some(s) = self
-            .sources
-            .iter_mut()
-            .find(|s| s.source_id == base_request.source_id)
-        {
-            s.last_fetch_at = now;
-        }
+        source.last_fetch_at = now;
+        self.site_slots.insert(site.clone(), SiteSlot::Fetching);
+        self.in_flight.insert(
+            base_request.source_id.clone(),
+            ActiveFetch {
+                site,
+                discard_result: false,
+            },
+        );
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let source_id = base_request.source_id.clone();
             let builtin = provider_id == RSS_PROVIDER_ID;
             let provider_available = provider.is_some();
             let started = std::time::Instant::now();
-            let outcome = match provider {
-                Some(provider) => {
-                    let result = fetch_with_auto_failover(
-                        direct_proxy,
-                        eligible,
-                        &global_proxy,
-                        |proxy_cfg| {
-                            let mut req = base_request.clone();
-                            req.proxy = proxy_cfg;
-                            req.egress = route_egress.clone();
-                            provider.fetch(req)
-                        },
-                    )
-                    .await;
-                    match result {
-                        Ok(feed) => RssFetchOutcome {
-                            source_id,
-                            feed,
-                            error: String::new(),
-                        },
-                        Err(error) => RssFetchOutcome {
-                            source_id,
-                            feed: ParsedFeed::default(),
-                            error,
-                        },
+            let result = AssertUnwindSafe(async {
+                match provider {
+                    Some(provider) => {
+                        fetch_with_auto_failover(
+                            direct_proxy,
+                            eligible,
+                            &global_proxy,
+                            |proxy_cfg| {
+                                let mut req = base_request.clone();
+                                req.proxy = proxy_cfg;
+                                req.egress = route_egress.clone();
+                                provider.fetch(req)
+                            },
+                        )
+                        .await
                     }
+                    None => Err(format!(
+                        "subscription provider not installed: {provider_id}"
+                    )),
                 }
-                None => RssFetchOutcome {
-                    source_id,
-                    feed: ParsedFeed::default(),
-                    error: format!("subscription provider not installed: {provider_id}"),
-                },
+            })
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err("RSS provider panicked during fetch".to_owned()));
+            let (feed, error) = match result {
+                Ok(feed) => (feed, String::new()),
+                Err(error) => (ParsedFeed::default(), error),
+            };
+            let outcome = RssFetchOutcome {
+                source_id,
+                feed,
+                error,
             };
             tracing::debug!(
                 source_id = %outcome.source_id,
@@ -891,8 +1009,16 @@ impl RssManager {
     /// 成功后回调 [`RssManager::mark_downloaded`]。
     pub async fn apply_fetch(&mut self, outcome: RssFetchOutcome) -> Vec<RssDownloadPlan> {
         let now = unix_now();
-        self.in_flight.remove(&outcome.source_id);
-        // 订阅可能在抓取窗口内被删除——静默丢弃，不建表也不建任务。
+        if let Some(active) = self.in_flight.remove(&outcome.source_id) {
+            self.site_slots.insert(
+                active.site,
+                SiteSlot::CoolingDown(Instant::now() + SITE_POLL_GAP),
+            );
+            if active.discard_result {
+                return Vec::new();
+            }
+        }
+        // 订阅可能在抓取窗口内被删除。
         let Some(source) = self.source(&outcome.source_id).cloned() else {
             return Vec::new();
         };
@@ -1183,8 +1309,7 @@ impl RssManager {
     /// （due 判定与 UI「上次检查」都读它，见 [`RssManager::load`] 的合并），
     /// 下次有语义变化的落库会把累计的时间戳一并带上。
     ///
-    /// 代价：进程重启后 DB 里的时间戳可能偏旧，该源会被判定为到期并立即多
-    /// 拉一次，然后恢复正常节奏——可接受。
+    /// 进程重启后 DB 里的时间戳可能偏旧。到期名额仍按站点节流。
     ///
     /// 返回是否真的写了库。
     async fn record_runtime(&mut self, source_id: &str, update: RuntimeUpdate) -> bool {
@@ -1271,22 +1396,28 @@ fn runtime_reset_on_update(old: &RssSourceInfo, new: &RssSourceInfo) -> Option<b
     }
 }
 
-/// 到期判定（纯函数）。
-///
-/// 到期条件：启用 + 不在抓取中 + `now - last_fetch_at >= 生效间隔`。
-/// 生效间隔见 [`effective_interval_secs`]。
-///
-/// 不依赖墙钟对齐——休眠唤醒后按「距上次抓取多久」判定，天然补触发。
-pub fn due_sources<'a>(
+/// 到期顺序只取决于上次抓取和生效间隔。同一到期时间按订阅顺序。
+fn due_sources(
     now: i64,
-    sources: impl Iterator<Item = &'a RssSourceInfo>,
-    in_flight: &HashSet<String>,
-) -> Vec<String> {
-    sources
-        .filter(|s| s.enabled && !in_flight.contains(&s.source_id))
-        .filter(|s| now.saturating_sub(s.last_fetch_at) >= effective_interval_secs(s))
-        .map(|s| s.source_id.clone())
-        .collect()
+    sources: &[RssSourceInfo],
+    in_flight: impl Fn(&str) -> bool,
+) -> Vec<(i128, usize)> {
+    let mut due: Vec<_> = sources
+        .iter()
+        .enumerate()
+        .filter_map(|(index, s)| {
+            schedule::due_deadline(
+                now,
+                s.last_fetch_at,
+                effective_interval_secs(s),
+                s.enabled,
+                in_flight(&s.source_id),
+            )
+            .map(|deadline| (deadline, index))
+        })
+        .collect();
+    due.sort_unstable();
+    due
 }
 
 /// 生效抓取间隔（秒）= `interval_minutes × 2^fail_count`，封顶
@@ -1598,11 +1729,9 @@ async fn fetch_torrent(req: &FetchRequest, referrer: &str) -> Result<Vec<u8>, St
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::{
-        MAX_BACKOFF_SECS, RuntimeUpdate, due_sources, effective_interval_secs, feed_origin,
-        fetch_with_auto_failover, plan_for, rule_of, runtime_needs_persist,
+        FetchSite, MAX_BACKOFF_SECS, RuntimeUpdate, due_sources, effective_interval_secs,
+        feed_origin, fetch_with_auto_failover, plan_for, rule_of, runtime_needs_persist,
         runtime_reset_on_update, torrent_retry_delay_secs, url_looks_like_torrent,
     };
     use crate::proxy_config::{ProxyConfig, ProxyMode};
@@ -1768,17 +1897,17 @@ mod tests {
     #[test]
     fn brand_new_source_is_due_immediately() {
         let sources = [source("s1", 30, 0)];
-        let due = due_sources(1_000_000, sources.iter(), &HashSet::new());
-        assert_eq!(due, vec!["s1".to_string()]);
+        let due = due_sources(1_000_000, &sources, |_| false);
+        assert_eq!(due.len(), 1);
     }
 
     #[test]
     fn source_is_not_due_before_its_interval_elapses() {
         let now = 1_000_000;
         let sources = [source("s1", 30, now - 1799)];
-        assert!(due_sources(now, sources.iter(), &HashSet::new()).is_empty());
+        assert!(due_sources(now, &sources, |_| false).is_empty());
         let sources = [source("s1", 30, now - 1800)];
-        assert_eq!(due_sources(now, sources.iter(), &HashSet::new()).len(), 1);
+        assert_eq!(due_sources(now, &sources, |_| false).len(), 1);
     }
 
     #[test]
@@ -1786,12 +1915,11 @@ mod tests {
         let now = 1_000_000;
         let mut disabled = source("s1", 30, 0);
         disabled.enabled = false;
-        assert!(due_sources(now, [disabled].iter(), &HashSet::new()).is_empty());
+        assert!(due_sources(now, &[disabled], |_| false).is_empty());
 
         let busy = source("s2", 30, 0);
-        let in_flight: HashSet<String> = ["s2".to_string()].into_iter().collect();
         assert!(
-            due_sources(now, [busy].iter(), &in_flight).is_empty(),
+            due_sources(now, &[busy], |id| id == "s2").is_empty(),
             "a source already being fetched must not be dispatched again"
         );
     }
@@ -1829,6 +1957,24 @@ mod tests {
     fn zero_interval_is_clamped_instead_of_spinning() {
         let s = source("s1", 0, 0);
         assert_eq!(effective_interval_secs(&s), 60);
+    }
+
+    #[test]
+    fn feed_site_groups_subdomains_but_keeps_private_suffix_tenants_apart() {
+        let site = |url: &str| {
+            FetchSite::of(&RssSourceInfo {
+                url: url.to_string(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            site("https://rss.example.com/feed?token=one"),
+            site("http://WWW.EXAMPLE.COM.:8000/other?token=two"),
+        );
+        assert_ne!(
+            site("https://one.github.io/feed"),
+            site("https://two.github.io/feed"),
+        );
     }
 
     #[test]

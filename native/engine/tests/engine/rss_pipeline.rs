@@ -26,8 +26,8 @@ use std::time::Duration;
 use fluxdown_engine::bt_config::BtConfig;
 use fluxdown_engine::events::{EngineEvent, EventSink};
 use fluxdown_engine::proxy_config::ProxyConfig;
-use fluxdown_engine::rss::RssRefreshOutcome;
 use fluxdown_engine::rss::model::{RssItemStatus, RssSourceInfo};
+use fluxdown_engine::rss::{RssEvent, RssRefreshOutcome, unix_now};
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 
 /// 首轮 feed：两个历史条目。
@@ -218,13 +218,198 @@ async fn make_engine_with_sink(work: &std::path::Path, sink: Arc<dyn EventSink>)
 /// 宿主 actor 里这一段就是 `Some(ev) = rss_rx.recv() => on_rss_event(ev).await`。
 async fn drain_one_rss_event(
     engine: &mut Engine,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<fluxdown_engine::rss::RssEvent>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<RssEvent>,
 ) {
-    let ev = tokio::time::timeout(Duration::from_secs(15), rx.recv())
-        .await
-        .expect("rss fetch timed out")
-        .expect("rss channel closed");
+    let ev = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let dispatch = engine.manager.rss.next_dispatch();
+            tokio::select! {
+                ev = rx.recv() => return ev,
+                () = async {
+                    if let Some(deadline) = dispatch {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if dispatch.is_some() => engine.manager.tick_rss_sources(),
+            }
+        }
+    })
+    .await;
+    let Ok(Some(ev)) = ev else {
+        panic!("RSS fetch timed out or channel closed");
+    };
     engine.manager.on_rss_event(ev).await;
+}
+
+#[tokio::test]
+async fn rss_restart_smooths_same_site_backlog_and_keeps_other_sites_parallel() {
+    let work = std::env::temp_dir().join(format!("fluxdown-rss-restart-{}", uniq()));
+    tokio::fs::create_dir_all(&work).await.expect("mkdir");
+    let (port, _) = spawn_feed_server(|host| vec![FEED_ROUND1.replace("HOST", host)]);
+    let (second_port, _) = spawn_feed_server(|host| vec![FEED_ROUND1.replace("HOST", host)]);
+    let now = unix_now();
+    let engine = make_engine(&work).await;
+    for (id, host, port, last_fetch, enabled) in [
+        ("same-later", "127.0.0.1", second_port, now - 3900, true),
+        ("same-first", "127.0.0.1", port, now - 4500, true),
+        ("same-disabled", "127.0.0.1", port, now - 4100, true),
+        ("other-site", "localhost", second_port, now - 4200, true),
+        ("not-due", "127.0.0.1", port, now - 60, true),
+        ("disabled", "127.0.0.1", port, 0, false),
+    ] {
+        engine
+            .db
+            .insert_rss_source(&RssSourceInfo {
+                source_id: id.into(),
+                url: format!("http://{host}:{port}/feed.xml"),
+                enabled,
+                last_fetch_at: last_fetch,
+                interval_minutes: 60,
+                ..Default::default()
+            })
+            .await
+            .expect("insert subscription before restart");
+    }
+    drop(engine);
+
+    let mut engine = make_engine(&work).await;
+    let mut rx = engine.manager.rss.take_event_rx().expect("rss receiver");
+    engine.manager.tick_rss_sources();
+
+    // Hold completions in the actor. Only the oldest same-site feed and an independent
+    // site may complete while the first site's slot is still held.
+    let mut first_wave = Vec::new();
+    for _ in 0..2 {
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        let Ok(Some(RssEvent::Fetched(fetch))) = event else {
+            panic!("expected two sites to fetch independently");
+        };
+        assert!(fetch.error.is_empty(), "{}", fetch.error);
+        first_wave.push(fetch);
+    }
+    first_wave.sort_unstable_by(|a, b| a.source_id.cmp(&b.source_id));
+    assert_eq!(first_wave[0].source_id, "other-site");
+    assert_eq!(first_wave[1].source_id, "same-first");
+    engine.manager.tick_rss_sources();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err(),
+        "a tick must not start a second fetch for the same site",
+    );
+
+    let finished = tokio::time::Instant::now();
+    for fetch in first_wave {
+        engine.manager.on_rss_event(RssEvent::Fetched(fetch)).await;
+    }
+    let disable = engine
+        .manager
+        .rss
+        .source("same-disabled")
+        .cloned()
+        .expect("subscription");
+    assert!(
+        engine
+            .manager
+            .rss
+            .update_source(
+                RssSourceInfo {
+                    enabled: false,
+                    ..disable
+                },
+                None
+            )
+            .await
+    );
+
+    let Some(deadline) = engine.manager.rss.next_dispatch() else {
+        panic!("the same site must retry after cooldown without waiting for a minute tick");
+    };
+    assert!(deadline >= finished + Duration::from_secs(1));
+    drain_one_rss_event(&mut engine, &mut rx).await;
+    assert!(
+        engine
+            .manager
+            .rss
+            .source("same-later")
+            .is_some_and(|source| source.seeded)
+    );
+    assert!(engine.manager.rss.next_dispatch().is_none());
+    for id in ["same-disabled", "not-due", "disabled"] {
+        assert!(
+            engine
+                .manager
+                .rss
+                .source(id)
+                .is_some_and(|source| !source.seeded),
+            "{id}"
+        );
+    }
+
+    drop(engine);
+    if let Err(error) = tokio::fs::remove_dir_all(&work).await {
+        eprintln!("best-effort test directory cleanup: {error}");
+    }
+}
+
+#[tokio::test]
+async fn rss_manual_refresh_queues_once_behind_a_failing_same_site_feed() {
+    let work = std::env::temp_dir().join(format!("fluxdown-rss-refresh-{}", uniq()));
+    tokio::fs::create_dir_all(&work).await.expect("mkdir");
+    let (port, _) = spawn_feed_server(|_| vec!["not a feed".to_owned()]);
+    let (other_port, hits) = spawn_feed_server(|host| vec![FEED_ROUND1.replace("HOST", host)]);
+    let mut engine = make_engine(&work).await;
+    let mut rx = engine.manager.rss.take_event_rx().expect("rss receiver");
+    for (id, port, enabled) in [("failing", port, true), ("manual", other_port, false)] {
+        engine
+            .manager
+            .rss
+            .create_source(
+                RssSourceInfo {
+                    source_id: id.to_owned(),
+                    url: format!("http://127.0.0.1:{port}/feed.xml"),
+                    enabled,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("subscribe");
+    }
+
+    engine.manager.tick_rss_sources();
+    assert_eq!(
+        engine.manager.refresh_rss_source("manual"),
+        RssRefreshOutcome::Started
+    );
+    assert_eq!(
+        engine.manager.refresh_rss_source("manual"),
+        RssRefreshOutcome::AlreadyRunning
+    );
+    drain_one_rss_event(&mut engine, &mut rx).await;
+    assert!(
+        engine
+            .manager
+            .rss
+            .source("failing")
+            .is_some_and(|source| source.fail_count == 1)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    drain_one_rss_event(&mut engine, &mut rx).await;
+    assert!(
+        engine
+            .manager
+            .rss
+            .source("manual")
+            .is_some_and(|source| source.seeded)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(engine.manager.rss.next_dispatch().is_none());
+
+    drop(engine);
+    if let Err(error) = tokio::fs::remove_dir_all(&work).await {
+        eprintln!("best-effort test directory cleanup: {error}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
