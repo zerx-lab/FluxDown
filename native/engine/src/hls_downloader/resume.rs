@@ -1,9 +1,10 @@
 use std::collections::HashMap;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, SeekFrom};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 use tokio::fs::{File, OpenOptions};
+use tokio::io::AsyncSeekExt as _;
 
 use super::{
     DownloadError, HlsKeyMethod, HlsSegment, MapKey, SegmentShared, format_resume_checkpoint,
@@ -311,10 +312,13 @@ impl VodResume {
             db.set_config(track.resume_key, &checkpoint).await?;
             File::create(track.path).await?
         } else {
-            let file = OpenOptions::new().append(true).open(track.path).await?;
+            // Windows append-only handles cannot truncate a partial segment or roll back a write.
+            let mut file = OpenOptions::new().write(true).open(track.path).await?;
+            let offset = self.bytes as u64;
             if self.bytes < self.file_size {
-                file.set_len(self.bytes as u64).await?;
+                file.set_len(offset).await?;
             }
+            file.seek(SeekFrom::Start(offset)).await?;
             file
         };
         if self.filter_changed {
