@@ -111,52 +111,17 @@ describe('actions task file permissions', () => {
   })
 })
 
-for (const { receipt, nameExplicit, hlsHint, success } of [
-  { receipt: { ok: true }, nameExplicit: undefined, hlsHint: undefined, success: true },
-  { receipt: { ok: false }, nameExplicit: undefined, hlsHint: undefined, success: false },
-  { receipt: false, nameExplicit: false, hlsHint: true, success: true },
-  { receipt: true, nameExplicit: false, hlsHint: true, success: true },
-  { receipt: true, nameExplicit: true, hlsHint: false, success: true },
-  { receipt: true, nameExplicit: undefined, hlsHint: undefined, success: true },
-]) test(`re-download reads metadata before restart (${JSON.stringify(receipt)}, explicit name: ${nameExplicit})`, async () => {
-  const calls: string[] = []
-  const browserSource = { pageUrl: 'https://example.test/page', firstUrl: 'https://example.test/redirect' }
-  const created: Parameters<typeof rpc.daemon.task.create>[0][] = []
-  spyOn(rpc.daemon.task, 'redownloadInfo').mockImplementation(async (params) => {
-    calls.push('info')
-    expect(params).toEqual({ taskId: 't1' })
-    return { browserSource, nameExplicit, ...(hlsHint !== undefined && { hlsHint }) }
+describe('Re-download', () => {
+  const dto = normalizeTask({
+    taskId: 'finished', status: 3, createdAt: '1', totalBytes: 42, downloadedBytes: 42,
+    url: 'https://cdn.example.test/play?signature=a%2Fb', originUrl: 'https://example.test/download',
+    fileName: 'saved.bin', saveDir: '/downloads', queueId: 'q',
+    checksum: 'sha256=known', referrer: 'https://example.test/page',
+    proxyUrl: 'http://proxy.test', ignoreTlsErrors: true,
   })
-  spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async (params) => {
-    calls.push('restart')
-    expect(params).toEqual({ taskId: 't1', recreateIfPresent: true })
-    return receipt
-  })
-  spyOn(rpc.daemon.task, 'create').mockImplementation(async (params) => {
-    calls.push('create')
-    created.push(params)
-    return { taskId: 'replacement' }
-  })
-  try {
-    const url = 'https://example.test/play?signature=a%2Fb'
-    const originUrl = hlsHint === false ? 'https://example.test/original' : ''
-    const dto = { taskId: 't1', url, originUrl, fileName: 'archive.mp4', saveDir: '/reports' } as NonNullable<DownloadTaskView['dto']>
-    expect(await redownloadViews([view({ url, dto })])).toBe(success)
-    if (receipt !== true) {
-      expect(calls).toEqual(['info', 'restart'])
-      return
-    }
-    expect(calls).toEqual(['info', 'restart', 'create'])
-    const [params] = created
-    expect(params).toMatchObject({
-      request: { url: originUrl || url, fileName: 'archive.mp4', saveDir: '/reports' },
-      freshDownload: true,
-      browserSource,
-    })
-    expect(params.categoryRoute).toBeUndefined()
-    expect(params.hlsHint).toBe(hlsHint === true ? true : undefined)
-    expect(params.nameIsHint).toBe(nameExplicit === false ? true : undefined)
-  } finally {
+  const finished = view({ taskId: dto.taskId, url: dto.url, dto })
+
+  afterEach(() => {
     jest.restoreAllMocks()
   })
 
@@ -171,7 +136,7 @@ for (const { receipt, nameExplicit, hlsHint, success } of [
       const calls: unknown[] = []
       spyOn(rpc.daemon.task, 'redownloadInfo').mockImplementation(async (params) => {
         calls.push(['info', params])
-        return {}
+        return { hlsHint: true }
       })
       spyOn(rpc.daemon.task, 'delete').mockImplementation(async () => {
         calls.push('delete')
@@ -195,13 +160,17 @@ for (const { receipt, nameExplicit, hlsHint, success } of [
     })
   }
 
-  for (const nameExplicit of [false, true, undefined]) {
-    test(`requests a fresh transfer with the original metadata (explicit: ${nameExplicit})`, async () => {
+  for (const { nameExplicit, hlsHint, originUrl } of [
+    { nameExplicit: false, hlsHint: true, originUrl: '' },
+    { nameExplicit: true, hlsHint: false, originUrl: dto.originUrl },
+    { nameExplicit: undefined, hlsHint: undefined, originUrl: dto.originUrl },
+  ]) {
+    test(`requests a fresh transfer with the original metadata (explicit: ${nameExplicit}, HLS: ${hlsHint})`, async () => {
       const calls: unknown[] = []
       const browserSource = { pageUrl: 'https://example.test/page', firstUrl: 'https://example.test/redirect' }
       spyOn(rpc.daemon.task, 'redownloadInfo').mockImplementation(async (params) => {
         calls.push(['info', params])
-        return { browserSource, nameExplicit }
+        return { browserSource, nameExplicit, ...(hlsHint !== undefined && { hlsHint }) }
       })
       spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async (params) => {
         calls.push(['restart', params])
@@ -212,16 +181,18 @@ for (const { receipt, nameExplicit, hlsHint, success } of [
         return { taskId: 'new' }
       })
 
-      expect(await redownloadViews([finished])).toBe(true)
+      const task = view({ ...finished, originUrl, dto: { ...dto, originUrl } })
+      expect(await redownloadViews([task])).toBe(true)
       expect(calls).toEqual([
         ['info', { taskId: dto.taskId }],
         ['restart', { taskId: dto.taskId, recreateIfPresent: true }],
         ['create', {
           freshDownload: true,
           browserSource,
+          ...(hlsHint === true && { hlsHint: true }),
           ...(nameExplicit === false && { nameIsHint: true }),
           request: {
-            url: dto.originUrl, fileName: dto.fileName, saveDir: dto.saveDir, queueId: dto.queueId,
+            url: originUrl || dto.url, fileName: dto.fileName, saveDir: dto.saveDir, queueId: dto.queueId,
             checksum: dto.checksum, referrer: dto.referrer, proxyUrl: dto.proxyUrl,
             ignoreTlsErrors: true, segments: 0, cookies: '', userAgent: '', startPaused: false,
           },

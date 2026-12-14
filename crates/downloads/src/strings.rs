@@ -97,6 +97,7 @@ pub(crate) struct DownloadStrings {
     pub(crate) task_error_browser_handoff_source_missing: SharedString,
     task_error_unexpected_html: SharedString,
     task_error_html_changed: SharedString,
+    task_error_unverified_source: SharedString,
     task_error_hls_replacement_invalid: SharedString,
     task_error_hls_replacement_too_large: SharedString,
     pub(crate) status_incomplete: SharedString,
@@ -309,6 +310,7 @@ impl DownloadStrings {
             ),
             task_error_unexpected_html: shared(translator.text("taskErrorUnexpectedHtml")),
             task_error_html_changed: shared(translator.text("taskErrorHtmlChanged")),
+            task_error_unverified_source: shared(translator.text("taskErrorUnverifiedSource")),
             task_error_hls_replacement_invalid: shared(
                 translator.text("taskErrorHlsReplacementInvalid"),
             ),
@@ -1233,6 +1235,9 @@ impl DownloadStrings {
                 &self.task_error_browser_handoff_source_missing
             }
             HTML_RESPONSE_CHANGED_MESSAGE => &self.task_error_html_changed,
+            fluxdown_protocol::daemon::UNVERIFIED_SOURCE_ERROR => {
+                &self.task_error_unverified_source
+            }
             HLS_REPLACEMENT_INVALID => &self.task_error_hls_replacement_invalid,
             HLS_REPLACEMENT_TOO_LARGE => &self.task_error_hls_replacement_too_large,
             _ => raw,
@@ -1387,7 +1392,7 @@ mod tests {
     }
 
     #[test]
-    fn post_only_errors_are_localized_and_others_pass_through()
+    fn known_task_errors_are_localized_and_others_pass_through()
     -> Result<(), fluxdown_ui_i18n::I18nError> {
         let catalog = fluxdown_ui_i18n::I18nCatalog::load_embedded()?;
         let translator = catalog.translator("en");

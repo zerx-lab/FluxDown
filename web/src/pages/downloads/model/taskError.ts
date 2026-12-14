@@ -16,6 +16,9 @@ export const UNEXPECTED_HTML_PREFIX = 'server returned HTML page (Content-Type: 
 /** 镜像 `native/engine/src/downloader.rs` 的 `HTML_RESPONSE_CHANGED_MESSAGE`。 */
 export const HTML_RESPONSE_CHANGED_MESSAGE = 'the server did not return a complete HTML page; nothing was saved'
 
+/** Mirrors `fluxdown_protocol::daemon::UNVERIFIED_SOURCE_ERROR`. */
+const UNVERIFIED_SOURCE_ERROR = 'download address changed; the existing partial file was kept because the new source could not be verified'
+
 // Mirrors the saved diagnostics from hls_downloader/root.rs::inspect_replacement.
 const HLS_REPLACEMENT_INVALID = 'replacement URL did not return an HLS playlist or a recognizable file'
 const HLS_REPLACEMENT_TOO_LARGE = 'replacement HLS playlist exceeds 16 MiB'
@@ -35,6 +38,8 @@ export function taskErrorKey(message: string): string | null {
       return 'taskErrorBrowserHandoffSourceMissing'
     case HTML_RESPONSE_CHANGED_MESSAGE:
       return 'taskErrorHtmlChanged'
+    case UNVERIFIED_SOURCE_ERROR:
+      return 'taskErrorUnverifiedSource'
     case HLS_REPLACEMENT_INVALID:
       return 'taskErrorHlsReplacementInvalid'
     case HLS_REPLACEMENT_TOO_LARGE:

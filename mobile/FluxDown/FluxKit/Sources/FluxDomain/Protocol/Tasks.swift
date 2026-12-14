@@ -208,6 +208,7 @@ public enum TaskErrorMessage {
         case browserOnlyResume: "taskErrorBrowserOnlyResume"
         case browserHandoffSourceMissing: "taskErrorBrowserHandoffSourceMissing"
         case htmlResponseChanged: "taskErrorHtmlChanged"
+        case unverifiedSource: "taskErrorUnverifiedSource"
         case hlsReplacementInvalid: "taskErrorHlsReplacementInvalid"
         case hlsReplacementTooLarge: "taskErrorHlsReplacementTooLarge"
         default: nil

@@ -95,6 +95,7 @@ data class CreateTaskRequest(
     val offeredSaveDir: String? = null,
     /** 免打扰外部捕获：跳过 BT 文件 / 画质 / 变体二次选择（同 `daemon.task.create.unattended`）。 */
     val unattended: Boolean = false,
+    val freshDownload: Boolean = false,
     /** 浏览器已识别该链接为 HLS 媒体；false 沿用引擎的 URL 判断。 */
     val hlsHint: Boolean = false,
     /** 来自浏览器的建议文件名，解析器可替换。 */

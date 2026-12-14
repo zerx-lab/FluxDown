@@ -31,6 +31,7 @@ internal fun TaskErrorMessage.stringRes(): Int = when (this) {
     TaskErrorMessage.BrowserHandoffSourceMissing -> R.string.taskErrorBrowserHandoffSourceMissing
     TaskErrorMessage.UnexpectedHtml -> R.string.taskErrorUnexpectedHtml
     TaskErrorMessage.HtmlChanged -> R.string.taskErrorHtmlChanged
+    TaskErrorMessage.UnverifiedSource -> R.string.taskErrorUnverifiedSource
     TaskErrorMessage.HlsReplacementInvalid -> R.string.taskErrorHlsReplacementInvalid
     TaskErrorMessage.HlsReplacementTooLarge -> R.string.taskErrorHlsReplacementTooLarge
 }

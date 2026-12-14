@@ -90,6 +90,16 @@ struct SnapshotMappingTests {
         #expect(plain.btDownloadLimitBps == 0 && plain.seedUploadLimitBps == 0 && !plain.btSuperSeeding)
     }
 
+    @Test func createTaskRequestKeepsFreshDownloadAndCaptureHints() {
+        let request = CreateTaskRequest(
+            url: "https://example.com/play", fileName: "clip.mp4",
+            freshDownload: true, hlsHint: true, nameIsHint: true
+        ).dto
+        #expect(request.freshDownload)
+        #expect(request.hlsHint)
+        #expect(request.nameIsHint)
+    }
+
     @Test func taskDtoKeepsDuplicateDownloadCompleted() {
         var dto = TaskDto(
             taskId: "t", url: "https://example.com/f", originUrl: "", fileName: "f", saveDir: "/d",

@@ -668,6 +668,7 @@ impl DaemonService {
                         "browserSource": browser_source,
                         "nameExplicit": name_explicit,
                         "hlsHint": task.hls_hint && (task.origin_url.is_empty() || task.origin_url == task.url),
+                        "currentHlsUrl": task.hls_hint.then_some(task.url.as_str()),
                     }));
                 }
                 let snapshot = fluxdown_engine::task_edit::snapshot(&self.db, &params.task.id)
@@ -4370,11 +4371,12 @@ mod tests {
                     "browserSource": {"pageUrl": page_url, "firstUrl": first_url},
                     "nameExplicit": false,
                     "hlsHint": false,
+                    "currentHlsUrl": null,
                 }),
             ),
             (
                 "explicit",
-                json!({"browserSource": null, "nameExplicit": true, "hlsHint": false}),
+                json!({"browserSource": null, "nameExplicit": true, "hlsHint": false, "currentHlsUrl": null}),
             ),
         ] {
             let projection = service

@@ -1590,7 +1590,7 @@ async fn run_hls_download_inner(
     p: &mut DownloadParams,
     discard: &CancellationToken,
     root: RootRequest<'_>,
-) -> Result<i64, DownloadError> {
+) -> Result<(i64, Arc<Path>), DownloadError> {
     tracing::info!(task_id = %p.task_id, resume = p.is_resume, "HLS task starting");
 
     // Transition to status=5 (preparing)
@@ -1625,7 +1625,7 @@ async fn run_hls_download_with_ffmpeg(
     ffmpeg: Option<PathBuf>,
     discard: &CancellationToken,
     root: RootRequest<'_>,
-) -> Result<i64, DownloadError> {
+) -> Result<(i64, Arc<Path>), DownloadError> {
     // 续传检查点先于解析读取:(1) 据此沿用上次所选变体、不再重复弹窗并保证
     // 续传前后是同一画质;(2) 已有检查点说明此 URL 早已确认是 HLS,之后解析
     // 失败必须按真实错误上报,不能退回普通 HTTP 下载把清单文本当文件存下。

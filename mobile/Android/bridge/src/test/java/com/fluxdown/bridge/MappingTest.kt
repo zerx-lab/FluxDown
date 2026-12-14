@@ -294,7 +294,10 @@ class MappingTest {
     @Test
     fun importBatchMapsCommonAndItemsToTheWire() {
         val common = CreateTaskRequest(url = "", saveDir = "/d", segments = 4, queueId = "q", startPaused = true, headers = mapOf("X" to "1"), offeredSaveDir = "/o", unattended = true)
-        val capture = common.copy(url = "https://a/play", fileName = "clip.mp4", hlsHint = true, nameIsHint = true).toDto()
+        val capture = common.copy(
+            url = "https://a/play", fileName = "clip.mp4", freshDownload = true, hlsHint = true, nameIsHint = true,
+        ).toDto()
+        assertTrue(capture.freshDownload)
         assertTrue(capture.hlsHint)
         assertTrue(capture.nameIsHint)
         val dto = ImportBatch(

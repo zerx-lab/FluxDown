@@ -340,7 +340,7 @@ class TaskActions(
                 message = s(changeUrlRecoveryHint(task)),
                 buttons = emptyList(),
                 body = { TextPrompt("", s(R.string.webChangeUrlPlaceholder), mono = true) { url ->
-                    if (url != task.shareUrl) {
+                    if (url != task.url) {
                         run({ overlays.toast(s(R.string.mobileChangeUrlDone), FluxToastKind.Success) }) { changeUrl(task.taskId, url) }
                     }
                 } },

@@ -611,6 +611,7 @@ mod tests {
             save_site_auth: false,
             unattended: false,
             offered_save_dir: None,
+            fresh_download: false,
             hls_hint: false,
             name_is_hint: false,
         }

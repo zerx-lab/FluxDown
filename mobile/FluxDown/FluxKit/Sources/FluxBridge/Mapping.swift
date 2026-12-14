@@ -433,6 +433,7 @@ extension CreateTaskRequest {
             saveSiteAuth: saveSiteAuth,
             unattended: false,
             offeredSaveDir: offeredSaveDir,
+            freshDownload: freshDownload,
             hlsHint: hlsHint,
             nameIsHint: nameIsHint
         )

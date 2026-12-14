@@ -2478,13 +2478,12 @@ enum StartOrigin {
 }
 
 /// 启动序幕所需的「文件已存在」上下文（spawn 时快照）。
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct PreludeCtx {
     global: FileExistsBehavior,
     protocol: DownloadProtocol,
     html_only: bool,
     origin: StartOrigin,
-    fresh_download: bool,
 }
 
 /// 协议对「文件已存在」询问/跳过的支持程度。
@@ -2676,6 +2675,7 @@ async fn finalize_start_file_name(
     allow_reuse: &mut bool,
     active_identity: Option<&ActiveRequestIdentity>,
     hls_root: &mut hls_downloader::RootRequest<'_>,
+    completion: (&mpsc::Sender<TaskDone>, u64),
 ) -> StartPrelude {
     // Step 1: DB 复读；存储故障不能被当成「尚无名字」继续落盘。
     let is_hls = ctx.protocol == DownloadProtocol::Hls;
@@ -3524,6 +3524,27 @@ async fn run_http_family_task(run: HttpFamilyRun) {
         }
     };
     crate::intercept::sync_egress(&params);
+    let mut allow_reuse = protocol == DownloadProtocol::Http
+        && hls_discard.is_none()
+        && !html_only
+        && !fresh_download
+        && params.audio_url.is_none()
+        && params.spec.method == reqwest::Method::GET
+        && params.spec.body.is_none()
+        && !crate::intercept::wants(
+            params.interceptor.as_ref(),
+            crate::intercept::InterceptStage::Finalize,
+        );
+    if allow_reuse {
+        allow_reuse = match params.db.can_search_reuse(&task_id).await {
+            Ok(eligible) => eligible,
+            Err(error) => {
+                tracing::warn!(%error, "could not read file-exists decision for SHA-256 reuse");
+                false
+            }
+        };
+    }
+    let starting = prelude.is_some();
     let mut hls_root = hls_downloader::RootRequest::Fetch(active_identity.as_ref());
     let start = async {
         if verify_hls_source {
@@ -3548,8 +3569,11 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                     &mut params,
                     &reserved_set,
                     ctx,
+                    fresh_download,
+                    &mut allow_reuse,
                     active_identity.as_deref(),
                     &mut hls_root,
+                    (&done_tx, spawn_gen),
                 )
                 .await
             }
@@ -14405,7 +14429,6 @@ impl DownloadManager {
                         protocol,
                         html_only: false,
                         origin: StartOrigin::New,
-                        fresh_download: task_properties.fresh_download,
                     }),
                     reserved_set,
                     checksum_prelude,
@@ -16155,6 +16178,21 @@ impl DownloadManager {
                 DownloadProtocol::Http
             } else if use_ed2k {
                 DownloadProtocol::Ed2k
+            } else if source_change == crate::db::SourceChange::File
+                && audio_url.is_none()
+                && !request_replaced
+                && matches!(task_url_protocol(&task.url), Some("http"))
+                && match self.db.has_http_download_checkpoint(task_id).await {
+                    Ok(present) => present,
+                    Err(error) => {
+                        persist_task_failure(&tid, error.to_string(), &self.db, &self.progress_tx)
+                            .await;
+                        send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                        return;
+                    }
+                }
+            {
+                DownloadProtocol::Http
             } else {
                 DownloadProtocol::for_source(&task.url, audio_url.is_some(), task.hls_hint)
             };
@@ -16476,7 +16514,6 @@ impl DownloadManager {
                         } else {
                             StartOrigin::Restored
                         },
-                        fresh_download: restart_missing || task.properties.fresh_download,
                     }),
                     reserved_set,
                     checksum_prelude,
@@ -20181,14 +20218,9 @@ impl DownloadManager {
     /// - 新地址若是 `thunder://` 链接先解出真实地址；解出/原始地址都必须
     ///   是 http(s) 或 ftp，且协议分类须与旧地址一致（HTTP↔HTTP、
     ///   FTP↔FTP）——跨协议换源等价于建新任务，不在本方法范围内。
-    /// - 写入新地址后清空历史 `error_message`（状态不变）并重置自动重试/
-    ///   failover 配额，给新地址一次干净的重试预算；同时清空首次 probe 记录的
-    ///   ETag/Last-Modified 基线——新源几乎必然给出不同 validator，不清会在
-    ///   续传首个 206 上触发 `VersionChanged` 清盘重下，与「换链续传」目的
-    ///   相悖（内容一致性此后由 Content-Range 总大小与可选 checksum 兜底）；
-    ///   同时置 `source_changed`。普通文件下次续传按新旧大小零容差比对，见
-    ///   `Db::settle_source_change`。原 HLS 任务先复核新源，确认清单后按分片断点恢复，
-    ///   确认转为普通文件后从头下载，无法判定时保留进度并报错。
+    /// - HTTP 保留原响应证据，供实际 Range 响应验证。FTP 沿用独立的换源规则。
+    /// - 旧地址的请求体不能用于新地址；受保护的凭据不能迁移到不同源。
+    /// - HLS 先复核新响应，确认是文件后才清掉旧分片。
     ///   不主动切换任务状态——续传或重试由调用方另行触发。
     /// - `new_audio_url`：视频 + 音频轨对任务同时换音频地址（与旧地址同协议分类）；只对已有
     ///   音轨的任务有效，否则 `audio-unsupported`。`None` = 音轨地址不变。

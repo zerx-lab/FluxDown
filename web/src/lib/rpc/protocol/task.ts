@@ -24,7 +24,10 @@ export interface TaskEditCapabilities {
 export interface TaskRedownloadInfo {
   browserSource?: BrowserSource | null;
   nameExplicit?: boolean | null;
+  /** HLS intent for playback of the original URL. */
   hlsHint?: boolean;
+  /** Current task URL when it is known to be HLS. */
+  currentHlsUrl?: string | null;
 }
 
 /** Edit snapshot never returns cookie values; secret headers are represented by ********. */

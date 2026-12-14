@@ -259,6 +259,7 @@ struct RedownloadProjection {
     browser_source: Option<BrowserSource>,
     #[serde(default)]
     hls_hint: bool,
+    current_hls_url: Option<String>,
 }
 
 /// 把表单请求映射为 `daemon.task.create` 参数：`offered_save_dir` 为 `Some` 且 `route`
@@ -269,6 +270,7 @@ pub(crate) fn routed_create_params(
     route: Option<&CategoryRouteDto>,
 ) -> DaemonCreateTaskParams {
     let unattended = request.unattended;
+    let fresh_download = request.fresh_download;
     let hls_hint = request.hls_hint;
     let name_is_hint = request.name_is_hint;
     let (request, category_route) = routed_request(request, route);
@@ -414,7 +416,13 @@ impl HostSession {
 
         let mut params = routed_create_params(request, None);
         params.fresh_download = true;
-        params.hls_hint = projection.hls_hint;
+        // Mobile replays the current source. Older hosts only return the original-source hint.
+        params.hls_hint = projection
+            .current_hls_url
+            .as_deref()
+            .map_or(projection.hls_hint, |url| {
+                url == params.request.url.as_str()
+            });
         if let Some(name_explicit) = projection.name_explicit {
             params.name_is_hint = !name_explicit;
         }
@@ -656,6 +664,7 @@ mod tests {
             save_site_auth: true,
             unattended: false,
             offered_save_dir: None,
+            fresh_download: false,
             hls_hint: false,
             name_is_hint: false,
         }
@@ -827,29 +836,59 @@ mod tests {
             DAEMON_TASK_CREATE, DAEMON_TASK_EDIT_INFO, DAEMON_TASK_RESTART_FILE,
         };
 
-        for (reply, recreate, explicit, hls_hint) in [
-            (json!({"ok": true}), false, None, None),
-            (json!(false), false, Some(false), Some(true)),
-            (json!(true), true, Some(false), Some(true)),
-            (json!(true), true, Some(true), Some(false)),
-            (json!(true), true, None, None),
+        let url = "https://example.com/play?signature=a%2Fb";
+        let other_url = "https://example.com/play?signature=c%2Fd";
+        for (reply, expected_id, mut projection, expected_hls_hint) in [
+            (json!({"ok": true}), Some("finished"), json!({}), None),
+            (
+                json!(false),
+                Some("finished"),
+                json!({"nameExplicit": false, "hlsHint": true}),
+                None,
+            ),
+            (
+                json!({"ok": false}),
+                None,
+                json!({"nameExplicit": false}),
+                None,
+            ),
+            (
+                json!(true),
+                Some("replacement"),
+                json!({"nameExplicit": false, "hlsHint": true}),
+                Some(true),
+            ),
+            (
+                json!(true),
+                Some("replacement"),
+                json!({"nameExplicit": true, "hlsHint": false}),
+                None,
+            ),
+            (json!(true), Some("replacement"), json!({}), None),
+            (
+                json!(true),
+                Some("replacement"),
+                json!({"nameExplicit": false, "hlsHint": false, "currentHlsUrl": url}),
+                Some(true),
+            ),
+            (
+                json!(true),
+                Some("replacement"),
+                json!({"nameExplicit": true, "hlsHint": true, "currentHlsUrl": other_url}),
+                None,
+            ),
         ] {
             let (session, recorder, _link) = ready().await;
             let browser_source = json!({
                 "pageUrl": "https://example.com/page",
                 "firstUrl": "https://example.com/redirect"
             });
-            let mut projection = json!({ "browserSource": browser_source });
-            if let Some(explicit) = explicit {
-                projection["nameExplicit"] = json!(explicit);
-            }
-            if let Some(hls_hint) = hls_hint {
-                projection["hlsHint"] = json!(hls_hint);
-            }
+            let expected_name_hint =
+                (projection["nameExplicit"].as_bool() == Some(false)).then_some(true);
+            projection["browserSource"] = browser_source.clone();
             recorder.reply(DAEMON_TASK_EDIT_INFO, Ok(projection));
             recorder.reply(DAEMON_TASK_RESTART_FILE, Ok(reply));
             recorder.reply(DAEMON_TASK_CREATE, Ok(json!({ "taskId": "replacement" })));
-            let url = "https://example.com/play?signature=a%2Fb";
             let mut original = request(url);
             original.file_name = "archive.mp4".to_owned();
             original.save_dir = "/archive".to_owned();
@@ -880,14 +919,11 @@ mod tests {
                 assert_eq!(method, DAEMON_TASK_CREATE);
                 assert_eq!(params["freshDownload"], true);
                 assert_eq!(params["request"]["url"], url);
-                assert_eq!(params["hlsHint"].as_bool(), hls_hint.filter(|hint| *hint));
+                assert_eq!(params["hlsHint"].as_bool(), expected_hls_hint);
                 assert_eq!(params["request"]["fileName"], "archive.mp4");
                 assert_eq!(params["request"]["saveDir"], "/archive");
                 assert_eq!(params["browserSource"], browser_source);
-                assert_eq!(
-                    params["nameIsHint"].as_bool(),
-                    (explicit == Some(false)).then_some(true)
-                );
+                assert_eq!(params["nameIsHint"].as_bool(), expected_name_hint);
                 assert!(params["categoryRoute"].is_null());
             }
             assert_eq!(calls.len(), if recreate { 3 } else { 2 });

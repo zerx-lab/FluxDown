@@ -3474,6 +3474,11 @@ fn held_file_info(url: &str, spec: &RequestSpec, resp: &reqwest::Response) -> Fi
         etag: header_text(reqwest::header::ETAG),
         last_modified: header_text(reqwest::header::LAST_MODIFIED),
         content_encoding_compressed,
+        sha256: crate::download_manager::content_reuse::response_sha256(
+            resp.status(),
+            headers,
+            false,
+        ),
     }
 }
 
@@ -5088,6 +5093,11 @@ async fn run_download_inner(
     } else {
         Vec::new()
     };
+    let from_hls = preprobed
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .and_then(|probe| probe.held.as_ref())
+        .is_some_and(|resp| resp.extensions().get::<InspectedPrefix>().is_some());
     let source_changed = p.db.task_source_changed(&p.task_id).await?;
     let (resume_downloaded, resume_total, resume_identity, single_prefix) = if p.is_resume {
         let task = p.db.load_task_by_id(&p.task_id).await?;
@@ -5096,12 +5106,13 @@ async fn run_download_inner(
             (task.downloaded_bytes.max(0), task.total_bytes.max(0))
         });
         let has_segment_data = existing_segment_rows.iter().any(|s| s.downloaded_bytes > 0);
-        let single_prefix = if source_changed && !has_segment_data {
+        let single_prefix = if source_changed && !from_hls && !has_segment_data {
             p.db.http_single_resume_bytes(&p.task_id).await?
         } else {
             0
         };
-        let has_durable_bytes = source_changed && (single_prefix > 0 || has_segment_data);
+        let has_durable_bytes =
+            source_changed && !from_hls && (single_prefix > 0 || has_segment_data);
         let identity = if has_durable_bytes {
             let identity = p.db.http_resume_identity(&p.task_id).await?;
             if identity.len() != 64 || total <= 0 || !p.spec.is_get_like() {
@@ -5116,14 +5127,16 @@ async fn run_download_inner(
         (0, 0, None, 0)
     };
     let verify_replacement = resume_identity.is_some();
-    let restart_changed_source = source_changed && !verify_replacement;
+    let restart_changed_source = from_hls || (source_changed && !verify_replacement);
     let resume_layout = p.is_resume && !restart_changed_source;
     let resume_downloaded = if restart_changed_source {
         0
     } else {
         resume_downloaded
     };
-    let file_size_hint = if verify_replacement {
+    let file_size_hint = if from_hls {
+        0
+    } else if verify_replacement {
         resume_total
     } else {
         p.hint_file_size
@@ -5364,9 +5377,6 @@ async fn run_download_inner(
     let connection_cap = probed_decision.max_connections.unwrap_or(p.connection_cap);
     // 单请求探测的响应终点（跟随重定向后），供下方 HTML 安全网点出被带去的页面。
     let probe_final_url = held_response.as_ref().map(|resp| resp.url().clone());
-    let from_hls = held_response
-        .as_ref()
-        .is_some_and(|resp| resp.extensions().get::<InspectedPrefix>().is_some());
     let current = applied_spec.unwrap_or_else(|| std::sync::Arc::new(p.spec.clone()));
     let mut spec = DownloadSpec::from_shared(current)
         .with_connection_cap(connection_cap)
@@ -5458,29 +5468,39 @@ async fn run_download_inner(
     let _temp_file_guard = TempFileGuard::acquire(&temp_path, &p.task_id).await?;
     clean_http_restart_for_task(&save_dir, &p.task_id).await;
 
-    // 换源结算（见 `Db::settle_source_change`）：`change_task_url` 后首次续传按零容差
-    // 比对新链接大小与旧总大小。不一致 = 换成了另一个文件——旧前缀若沿用会与新文件
-    // 尾部静默拼接（CDN 漂移容差恰好覆盖「新版本只大几百 KB」），故清空分段并删掉
-    // 旧临时文件，从头下载新文件。大小一致（如 CDN 签名过期换新链接）照常续传。
-    let source_replaced = (p.is_resume || from_hls)
-        && p.db
-            .settle_source_change(&p.task_id, info.total_bytes)
-            .await?;
-    if source_replaced && p.is_resume {
-        log_info!(
-            "[download] task {} 换源后无法复用原文件（新={}），丢弃已下进度从头下载",
-            p.task_id,
-            info.total_bytes
-        );
-        match tokio::fs::remove_file(&temp_path).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+    if single_prefix > 0 && !existing_segment_rows.is_empty() {
+        // A cancelled switch to multiple connections can leave an unwritten
+        // plan over a single-stream prefix. Verify the response before writing.
+        if !p.db.delete_unwritten_segment_plan(&p.task_id).await? {
+            return Err(DownloadError::UnverifiedSource);
         }
         existing_segment_rows.clear();
     }
 
-    if restart_changed_source {
+    if from_hls {
+        // RootRequest confirmed a full file response; an assembled HLS prefix
+        // can never be part of that HTTP representation.
+        match tokio::fs::symlink_metadata(&temp_path).await {
+            Ok(meta) if meta.is_file() => {
+                let checkpoint = format!("hls_resume_{}", p.task_id);
+                if p.db.get_config(&checkpoint).await?.is_none() {
+                    return Err(DownloadError::UnverifiedSource);
+                }
+                tokio::fs::remove_file(&temp_path).await?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(DownloadError::UnverifiedSource),
+            Err(error) => return Err(error.into()),
+        }
+        if !p
+            .db
+            .settle_source_change(&p.task_id, info.total_bytes)
+            .await?
+        {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        existing_segment_rows.clear();
+    } else if restart_changed_source {
         // A changed HTML page always starts from zero. For other downloads,
         // only a matching zero-progress plan identifies a nonempty preallocation.
         match tokio::fs::symlink_metadata(&temp_path).await {
