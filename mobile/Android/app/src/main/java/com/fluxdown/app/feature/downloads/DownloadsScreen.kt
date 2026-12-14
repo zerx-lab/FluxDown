@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -25,6 +26,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
@@ -38,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -49,6 +52,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.coerceAtLeast
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.text.BasicText
@@ -71,6 +76,7 @@ import com.fluxdown.fluxui.chrome.FluxHeader
 import com.fluxdown.fluxui.chrome.FluxHostPill
 import com.fluxdown.fluxui.chrome.FluxPill
 import com.fluxdown.fluxui.chrome.FluxTopStrip
+import com.fluxdown.fluxui.chrome.FluxTopStripHeight
 import com.fluxdown.fluxui.chrome.ScopeTab
 import com.fluxdown.fluxui.chrome.ScopeTabs
 import com.fluxdown.fluxui.controls.ButtonSize
@@ -154,9 +160,10 @@ internal fun rememberTouchExploration(): Boolean {
 @Composable
 fun DownloadsScreen(expanded: Boolean) {
     val listState = rememberLazyListState()
-    val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val topInsetPx = with(LocalDensity.current) { topInset.toPx() }
-    val tracker = remember(listState, topInsetPx) { ListTracker(listState, topInsetPx) }
+    val density = LocalDensity.current
+    val topInsetPx = WindowInsets.statusBars.getTop(density)
+    val topInset = with(density) { topInsetPx.toDp() }
+    val tracker = remember(listState, topInsetPx) { ListTracker(listState, topInsetPx.toFloat()) }
     var filtersHeight by remember { mutableIntStateOf(0) }
     // 页面级背景源：只录制列表本身，供浮在其上的读数条 / 吸顶筛选 / 选择坞采样模糊。
     // 舞台级背景源在 AppShell 里对页面内容提供 null，避免玻璃面落在自身采样源中形成 RenderNode 环。
@@ -168,8 +175,9 @@ fun DownloadsScreen(expanded: Boolean) {
         }
         CompositionLocalProvider(LocalFluxBackdrop provides listBackdrop) {
             if (!expanded) {
-                FiltersOverlay(tracker, onHeight = { filtersHeight = it })
-                TopStripHost(tracker, topInset)
+                val geometry = remember(density, topInsetPx) { CompactHeaderGeometry(density, topInsetPx) }
+                FiltersOverlay(tracker, geometry, onHeight = { filtersHeight = it })
+                TopStripHost(tracker, geometry.toolbarTopPadding)
             } else {
                 Box(
                     Modifier
@@ -202,7 +210,14 @@ internal class ListTracker(private val state: LazyListState, private val topInse
 
     private fun atRest() = state.firstVisibleItemIndex == 0 && state.firstVisibleItemScrollOffset == 0
 
-    private fun find(key: Any) = state.layoutInfo.visibleItemsInfo.firstOrNull { it.key == key }
+    private fun find(key: String): LazyListItemInfo? {
+        val items = state.layoutInfo.visibleItemsInfo
+        for (i in 0 until items.size) {
+            val item = items[i]
+            if (item.key == key) return item
+        }
+        return null
+    }
 
     /** 滚过英雄卡自然位置的像素数（静止 = 0）。 */
     fun heroScroll(): Float {
@@ -519,7 +534,7 @@ fun DownloadsRailFooter() {
 }
 
 @Composable
-private fun BoxScope.TopStripHost(tracker: ListTracker, topInset: androidx.compose.ui.unit.Dp) {
+private fun BoxScope.TopStripHost(tracker: ListTracker, topPadding: Dp) {
     val view = LocalDownloadsView.current
     val nav = LocalNavigator.current
     val actions = LocalTaskActions.current
@@ -536,7 +551,7 @@ private fun BoxScope.TopStripHost(tracker: ListTracker, topInset: androidx.compo
         onClick = { nav.openSheet(SheetRoute.Activity) },
         modifier = Modifier
             .align(Alignment.TopCenter)
-            .padding(start = 12.dp, end = 12.dp, top = (topInset - 4.dp).coerceAtLeast(0.dp)),
+            .padding(start = 12.dp, end = 12.dp, top = topPadding),
         speedDescription = str(R.string.mobileLiveSpeedDescription, "speed" to stats.speed.toString()),
         pauseDescription = str(R.string.pauseAll),
         resumeDescription = str(R.string.resumeAll),
@@ -547,17 +562,34 @@ private fun BoxScope.TopStripHost(tracker: ListTracker, topInset: androidx.compo
 
 // ── 粘性区：ScopeTabs + 分类胶囊 + 范围徽章 ─────────────────────────────────────
 
+/** 紧凑页吸顶边界。顶部内边距和读数条高度在 Compose 布局中分别取整。 */
+@Immutable
+internal class CompactHeaderGeometry(density: Density, private val statusBarPx: Int) {
+    val toolbarTopPadding = with(density) { (statusBarPx.toDp() - 4.dp).coerceAtLeast(0.dp) }
+
+    private val collapsedFiltersTopPx = with(density) {
+        toolbarTopPadding.roundToPx() + FluxTopStripHeight.roundToPx() + 5.dp.roundToPx()
+    }
+    private val fadePx = with(density) { 8.dp.toPx() }
+
+    fun pinY(collapse: Float): Float = statusBarPx + (collapsedFiltersTopPx - statusBarPx) * collapse
+
+    fun filtersTopY(collapse: Float, slotY: Float): Float = max(slotY, pinY(collapse))
+
+    fun backdropAlpha(pinY: Float, slotY: Float): Float = ((pinY - slotY) / fadePx).coerceIn(0f, 1f)
+}
+
 /**
- * 粘性筛选区。作为列表外的覆盖层按「占位项屏幕 y 与吸顶线取大」定位（draw 阶段读取，滚动零重组）；
- * 吸顶线 = 状态栏 + 54dp × 读数条折叠进度，吸顶后出现 canvas 底。
+ * 粘性筛选区跟随列表占位项，直到达到由状态栏向读数条下缘过渡的吸顶线。
+ * 吸顶后，背景从屏幕顶端延伸至筛选区底部。滚动状态仅在图层和绘制阶段读取。
  */
 @Composable
-private fun BoxScope.FiltersOverlay(tracker: ListTracker, onHeight: (Int) -> Unit) {
-    val c = FluxTheme.colors
-    val density = LocalDensity.current
-    val inset54 = with(density) { 54.dp.toPx() }
-    val fadePx = with(density) { 8.dp.toPx() }
-    val topPx = with(density) { WindowInsets.statusBars.getTop(this).toFloat() }
+private fun BoxScope.FiltersOverlay(
+    tracker: ListTracker,
+    geometry: CompactHeaderGeometry,
+    onHeight: (Int) -> Unit,
+) {
+    val fill = FluxTheme.colors.canvas.copy(alpha = 0.88f)
 
     Column(
         Modifier
@@ -565,19 +597,18 @@ private fun BoxScope.FiltersOverlay(tracker: ListTracker, onHeight: (Int) -> Uni
             .fillMaxWidth()
             .onSizeChanged { onHeight(it.height) }
             .graphicsLayer {
-                val pin = topPx + inset54 * tracker.collapse()
-                translationY = max(tracker.slotY(), pin)
+                translationY = geometry.filtersTopY(tracker.collapse(), tracker.slotY())
             }
             .drawBehind {
-                val pin = topPx + inset54 * tracker.collapse()
-                val stuck = ((pin - tracker.slotY()) / fadePx).coerceIn(0f, 1f)
-                if (stuck > 0f) {
-                    val fill = c.canvas.copy(alpha = 0.88f)
+                val pin = geometry.pinY(tracker.collapse())
+                val alpha = geometry.backdropAlpha(pin, tracker.slotY())
+                if (alpha > 0f) {
+                    // 背景开始淡入时，覆盖层已经固定在吸顶线上。
                     drawRect(
                         fill,
-                        topLeft = Offset(0f, -topPx),
-                        size = androidx.compose.ui.geometry.Size(size.width, size.height + topPx),
-                        alpha = stuck,
+                        topLeft = Offset(0f, -pin),
+                        size = Size(size.width, size.height + pin),
+                        alpha = alpha,
                     )
                 }
             },
