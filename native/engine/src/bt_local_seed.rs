@@ -40,6 +40,8 @@ pub struct LocalSeedPlan {
     pub save_dir: String,
     /// 任务文件名（内容路径末段，与种子 `name` 一致）。
     pub file_name: String,
+    /// The validated content path is a directory rather than a single file.
+    pub is_directory: bool,
     /// 种子内全部文件总大小。
     pub total_bytes: i64,
 }
@@ -73,18 +75,21 @@ fn split_content_path(path: &Path) -> Result<(String, String), LocalSeedError> {
     Ok((parent, name))
 }
 
-fn ensure_content_path(path: &Path) -> Result<(), LocalSeedError> {
+fn content_metadata(path: &Path) -> Result<std::fs::Metadata, LocalSeedError> {
     if !path.is_absolute() {
         return Err(LocalSeedError::InvalidArgument(
             "path must be absolute".to_owned(),
         ));
     }
-    if !path.exists() {
+    let metadata = std::fs::metadata(path).map_err(|error| {
+        LocalSeedError::InvalidArgument(format!("cannot read content path: {error}"))
+    })?;
+    if !metadata.is_file() && !metadata.is_dir() {
         return Err(LocalSeedError::InvalidArgument(
-            "path does not exist".to_owned(),
+            "path must be a file or directory".to_owned(),
         ));
     }
-    Ok(())
+    Ok(metadata)
 }
 /// 任务的分享材料：info hash、展示名与可直接发给别人的磁力链接。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,7 +301,7 @@ pub async fn build_torrent(
     path: &Path,
     options: &TorrentBuildOptions,
 ) -> Result<Vec<u8>, LocalSeedError> {
-    ensure_content_path(path)?;
+    content_metadata(path)?;
     options
         .validate()
         .map_err(|error| LocalSeedError::InvalidArgument(error.to_string()))?;
@@ -352,13 +357,13 @@ pub fn plan_local_seed(
     path: &Path,
     torrent_bytes: Vec<u8>,
 ) -> Result<LocalSeedPlan, LocalSeedError> {
-    ensure_content_path(path)?;
+    let metadata = content_metadata(path)?;
     let (save_dir, file_name) = split_content_path(path)?;
     let meta = crate::bt_downloader::probe_torrent_meta(String::new(), torrent_bytes.clone());
     if !meta.error.is_empty() {
         return Err(LocalSeedError::InvalidArgument(meta.error));
     }
-    if path.is_file() {
+    if metadata.is_file() {
         let single = meta.files.len() == 1
             && meta.name == file_name
             && meta
@@ -379,6 +384,7 @@ pub fn plan_local_seed(
         torrent_bytes,
         save_dir,
         file_name,
+        is_directory: metadata.is_dir(),
         total_bytes: meta.total_bytes,
     })
 }

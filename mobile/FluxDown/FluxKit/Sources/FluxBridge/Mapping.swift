@@ -79,6 +79,7 @@ extension TaskDto {
             groupId: groupId,
             rssSourceId: rssSourceId,
             fileMissing: fileMissing,
+            isDirectory: isDirectory,
             autoRoute: autoRoute,
             sourceBytes: SourceBytes(cdn: sourceCdn, proxy: sourceProxy, nic: sourceNic),
             uploadedBytes: uploadedBytes,

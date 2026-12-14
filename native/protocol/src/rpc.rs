@@ -361,12 +361,8 @@ fn validate_jsonrpc_version(version: &str) -> Result<(), RpcErrorData> {
 
 fn invalid_rpc_field(field: &str) -> RpcErrorData {
     RpcErrorData {
-        code: ApplicationErrorCode::InvalidArgument,
-        retryable: false,
         field: Some(field.to_owned()),
-        revision: None,
-        reason: None,
-        plugin_detail: None,
+        ..RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
     }
 }
 

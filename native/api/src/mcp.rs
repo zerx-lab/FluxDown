@@ -25,11 +25,15 @@
 //! `jsonrpc` 面向 aria2 客户端（方法名 `aria2.*`），`mcp` 面向 AI 客户端
 //! （方法名 `tools/call` 等）。不共享方法集，各自独立派发。
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::service::ApiHost;
-use fluxdown_protocol::daemon::{CreateTaskRequest, RssSourceDto};
+use crate::service::{ApiError, ApiHost};
+use fluxdown_protocol::daemon::{
+    CreateTaskRequest, RssSourceDto, SelectionKind, SelectionOutcome, SelectionResolutionDto,
+};
 
 /// 服务端声明支持的 MCP 协议版本（初始化时若客户端未指定则回退到此值）。
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -110,7 +114,8 @@ fn tool_definitions() -> Value {
                     "referrer": str_prop("Referer header to send. Required by sites that block hotlinking."),
                     "userAgent": str_prop("User-Agent header to send. Empty = the global user agent."),
                     "queueId": str_prop("Named queue to place the task in; see queue_list. Empty = the default queue."),
-                    "checksum": str_prop("Expected checksum in `algo=hexhash` form, e.g. `sha256=ab12...`. Empty = skip verification.")
+                    "checksum": str_prop("Expected checksum in `algo=hexhash` form, e.g. `sha256=ab12...`. Empty = skip verification."),
+                    "autoSelect": { "type": "boolean", "default": false, "description": "Skip selection prompts and use all torrent files, the highest-bandwidth HLS stream and plugin defaults. Use for unattended downloads." }
                 },
                 "required": ["url"],
                 "additionalProperties": false
@@ -132,11 +137,36 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "download_get",
-            "description": "Look up a single download task by ID and return its full detail as `{ task }`. Fails if no task has that ID.",
+            "description": "Return `{ task, pendingSelection }` by task ID. pendingSelection is null unless the task is waiting for a choice. See download_selection_resolve to answer it.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "taskId": str_prop("ID of the task, as returned by download_add or download_list. Required.") },
                 "required": ["taskId"]
+            }
+        },
+        {
+            "name": "download_selection_list",
+            "description": "Return pending choices as `{ selections, count }`. Without a connected selection consumer, FluxDown applies defaults immediately.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "taskId": str_prop("Limit results to this task. Omit to list all pending choices.") }
+            }
+        },
+        {
+            "name": "download_selection_resolve",
+            "description": "Answer an HLS, variant or BitTorrent choice from download_get or download_selection_list. Use the advertised index values. Answer fileExists and plugin requests in the FluxDown window. Returns `{ resolved: requestId }`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskId": str_prop("Task ID from the pending selection."),
+                    "requestId": str_prop("Request ID from the pending selection."),
+                    "optionIndex": { "type": "integer", "description": "Required for hls or variant. Use an index from kind.options." },
+                    "fileIndices": { "type": "array", "items": { "type": "integer" }, "description": "BitTorrent only. Use indices from kind.files. Omit or pass [] for all files." },
+                    "saveDir": str_prop("BitTorrent only. Override the destination directory."),
+                    "customName": str_prop("BitTorrent only. Override the file or root directory name.")
+                },
+                "required": ["taskId", "requestId"],
+                "additionalProperties": false
             }
         },
         {
@@ -238,6 +268,8 @@ async fn tools_call(id: &Value, params: &Value, host: &dyn ApiHost) -> Value {
 struct DownloadAddArgs {
     url: String,
     #[serde(default)]
+    auto_select: bool,
+    #[serde(default)]
     file_name: String,
     #[serde(default)]
     save_dir: String,
@@ -296,10 +328,13 @@ async fn call_tool(name: &str, args: &Value, host: &dyn ApiHost) -> Result<Value
             if req.url.trim().is_empty() {
                 return Err("url is required".to_string());
             }
-            let task_id = host
-                .create_task(req.into_create_task())
-                .await
-                .map_err(|e| e.to_string())?;
+            let task_id = if req.auto_select {
+                host.create_task_unattended(req.into_create_task(), true)
+                    .await
+            } else {
+                host.create_task(req.into_create_task()).await
+            }
+            .map_err(|e| e.to_string())?;
             Ok(json!({ "taskId": task_id }))
         }
         "download_list" => {
@@ -315,11 +350,26 @@ async fn call_tool(name: &str, args: &Value, host: &dyn ApiHost) -> Result<Value
         }
         "download_get" => {
             let task_id = require_task_id(args)?;
-            match host.get_task(task_id).await.map_err(|e| e.to_string())? {
-                Some(task) => Ok(json!({ "task": task })),
-                None => Err(format!("task not found: {task_id}")),
-            }
+            let task = host
+                .get_task(task_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("task not found: {task_id}"))?;
+            let pending = host
+                .pending_selections()
+                .into_iter()
+                .find(|s| s.task_id == task_id);
+            Ok(json!({ "task": task, "pendingSelection": pending }))
         }
+        "download_selection_list" => {
+            let mut selections = host.pending_selections();
+            if args.get("taskId").is_some() {
+                let task_id = require_task_id(args)?;
+                selections.retain(|s| s.task_id == task_id);
+            }
+            Ok(json!({ "selections": selections, "count": selections.len() }))
+        }
+        "download_selection_resolve" => resolve_selection(args, host).await,
         "download_pause" => {
             let task_id = require_task_id(args)?;
             host.pause_task(task_id).await.map_err(|e| e.to_string())?;
@@ -384,6 +434,90 @@ async fn call_tool(name: &str, args: &Value, host: &dyn ApiHost) -> Result<Value
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelectionArgs {
+    task_id: String,
+    request_id: String,
+    option_index: Option<i32>,
+    #[serde(default)]
+    file_indices: Vec<i32>,
+    save_dir: Option<String>,
+    custom_name: Option<String>,
+}
+
+impl SelectionArgs {
+    fn option_index(&self, mut indices: impl Iterator<Item = i32>) -> Result<i32, String> {
+        if !self.file_indices.is_empty() || self.save_dir.is_some() || self.custom_name.is_some() {
+            return Err("fileIndices, saveDir and customName are for bt only".to_owned());
+        }
+        let index = self.option_index.ok_or("optionIndex is required")?;
+        if !indices.any(|i| i == index) {
+            return Err(format!("invalid optionIndex: {index}"));
+        }
+        Ok(index)
+    }
+
+    fn outcome(self, kind: &SelectionKind) -> Result<SelectionOutcome, String> {
+        match kind {
+            SelectionKind::Hls { options } => Ok(SelectionOutcome::Hls {
+                index: self.option_index(options.iter().map(|o| o.index))?,
+            }),
+            SelectionKind::Variant { options } => Ok(SelectionOutcome::Variant {
+                index: self.option_index(options.iter().map(|o| o.index))?,
+            }),
+            SelectionKind::Bt { files, .. } => {
+                if self.option_index.is_some() {
+                    return Err("use fileIndices instead of optionIndex for bt".to_owned());
+                }
+                let mut indices = self.file_indices;
+                if indices.is_empty() {
+                    indices = files.iter().map(|f| f.index).collect();
+                } else {
+                    let mut available: HashSet<_> = files.iter().map(|f| f.index).collect();
+                    if let Some(index) = indices.iter().find(|&i| !available.contains(i)) {
+                        return Err(format!("invalid file index: {index}"));
+                    }
+                    indices.retain(|i| available.remove(i));
+                }
+                Ok(SelectionOutcome::Bt {
+                    indices,
+                    save_dir: self.save_dir,
+                    custom_name: self.custom_name,
+                })
+            }
+            SelectionKind::FileExists { .. } | SelectionKind::Plugin { .. } => {
+                Err("unsupported selection kind: answer it in the FluxDown window".to_owned())
+            }
+        }
+    }
+}
+
+async fn resolve_selection(args: &Value, host: &dyn ApiHost) -> Result<Value, String> {
+    const GONE: &str = "selection not found or already resolved";
+    let args: SelectionArgs =
+        serde_json::from_value(args.clone()).map_err(|e| format!("invalid arguments: {e}"))?;
+    let pending = host
+        .pending_selections()
+        .into_iter()
+        .find(|s| s.request_id == args.request_id)
+        .ok_or(GONE)?;
+    if pending.task_id != args.task_id {
+        return Err("selection does not belong to this taskId".to_owned());
+    }
+    let resolution = SelectionResolutionDto {
+        request_id: pending.request_id.clone(),
+        outcome: args.outcome(&pending.kind)?,
+    };
+    host.resolve_selection(resolution)
+        .await
+        .map_err(|error| match error {
+            ApiError::NotFound | ApiError::Conflict(_) => GONE.to_owned(),
+            other => other.to_string(),
+        })?;
+    Ok(json!({ "resolved": pending.request_id }))
+}
+
 /// 从 `arguments` 取出非空 `taskId`。
 fn require_task_id(args: &Value) -> Result<&str, String> {
     match args.get("taskId").and_then(|v| v.as_str()) {
@@ -437,15 +571,17 @@ fn rpc_err(id: &Value, code: i64, message: &str) -> Value {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::service::{ApiError, ApiHost};
     use async_trait::async_trait;
-    use fluxdown_protocol::daemon::{DownloadRequest, QueueDto, TaskDto};
+    use fluxdown_protocol::daemon::{DownloadRequest, QueueDto, SelectionRequestDto, TaskDto};
     use std::sync::Mutex;
 
     /// 记录调用的假宿主。
     #[derive(Default)]
     struct FakeHost {
         tasks: Vec<TaskDto>,
+        pending: Mutex<Vec<SelectionRequestDto>>,
+        resolutions: Mutex<Vec<SelectionResolutionDto>>,
+        resolution_error: Mutex<Option<ApiError>>,
         rss_sources: Vec<RssSourceDto>,
         calls: Mutex<Vec<String>>,
     }
@@ -474,6 +610,7 @@ mod tests {
             checksum: String::new(),
             ignore_tls_errors: false,
             file_missing: false,
+            is_directory: false,
             completed_at: String::new(),
             file_hash: String::new(),
             referrer: String::new(),
@@ -524,6 +661,31 @@ mod tests {
             self.record(&format!("create:{}:{}", req.url, req.segments));
             Ok("new-task-id".to_string())
         }
+        async fn create_task_unattended(
+            &self,
+            req: CreateTaskRequest,
+            unattended: bool,
+        ) -> Result<String, ApiError> {
+            self.record(&format!("unattended:{}:{unattended}", req.url));
+            Ok("new-task-id".to_owned())
+        }
+        fn pending_selections(&self) -> Vec<SelectionRequestDto> {
+            self.pending.lock().unwrap().clone()
+        }
+        async fn resolve_selection(
+            &self,
+            resolution: SelectionResolutionDto,
+        ) -> Result<(), ApiError> {
+            self.pending
+                .lock()
+                .unwrap()
+                .retain(|s| s.request_id != resolution.request_id);
+            self.resolutions.lock().unwrap().push(resolution);
+            if let Some(error) = self.resolution_error.lock().unwrap().take() {
+                return Err(error);
+            }
+            Ok(())
+        }
         async fn delete_task(&self, id: &str, files: bool) -> Result<(), ApiError> {
             self.record(&format!("delete:{id}:{files}"));
             Ok(())
@@ -568,6 +730,221 @@ mod tests {
 
     async fn call(host: &dyn ApiHost, body: &str) -> Option<Value> {
         handle_mcp(host, "9.9.9", body.as_bytes()).await
+    }
+
+    async fn invoke(host: &FakeHost, name: &str, args: Value, is_error: bool) -> Value {
+        let params = json!({ "name": name, "arguments": args });
+        let resp = tools_call(&json!(1), &params, host).await;
+        let result = &resp["result"];
+        assert_eq!(result["isError"], is_error, "{result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    fn selection_host() -> FakeHost {
+        let pending = serde_json::from_value(json!([
+            {
+                "taskId": "video", "requestId": "quality", "deadlineUnixMs": 4102444800000_i64,
+                "kind": { "type": "hls", "options": [
+                    { "index": 3, "width": 3840, "height": 2160, "bandwidth": 16000000 },
+                    { "index": 7, "width": 1920, "height": 1080, "bandwidth": 5000000 }
+                ] },
+                "defaultChoice": { "kind": "hls", "index": 3 }
+            },
+            {
+                "taskId": "torrent", "requestId": "files", "deadlineUnixMs": i64::MAX,
+                "kind": { "type": "bt", "saveDir": "/data", "files": [
+                    { "index": 0, "path": "a.txt", "size": 10 },
+                    { "index": 4, "path": "b.txt", "size": 20 }
+                ] },
+                "defaultChoice": { "kind": "bt", "indices": [] }
+            }
+        ]))
+        .unwrap();
+        FakeHost {
+            tasks: vec![sample_task("video", 5), sample_task("torrent", 5)],
+            pending: Mutex::new(pending),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn selections_list_and_filter_by_task() {
+        let host = selection_host();
+        let pending = host.pending_selections();
+        let all = invoke(&host, "download_selection_list", json!({}), false).await;
+        assert_eq!(all, json!({ "selections": pending, "count": 2 }));
+        let filtered = invoke(
+            &host,
+            "download_selection_list",
+            json!({"taskId": "torrent"}),
+            false,
+        )
+        .await;
+        assert_eq!(filtered, json!({ "selections": [pending[1]], "count": 1 }));
+    }
+
+    #[tokio::test]
+    async fn download_get_exposes_hls_until_answered_once() {
+        let host = selection_host();
+        let task = json!({"taskId": "video"});
+        let detail = invoke(&host, "download_get", task.clone(), false).await;
+        assert_eq!(detail["task"]["status"], 5);
+        assert_eq!(
+            detail["pendingSelection"],
+            json!(host.pending_selections()[0])
+        );
+        let choice = json!({"taskId": "video", "requestId": "quality", "optionIndex": 7});
+        let answer = invoke(&host, "download_selection_resolve", choice.clone(), false).await;
+        assert_eq!(answer, json!({"resolved": "quality"}));
+        let detail = invoke(&host, "download_get", task, false).await;
+        assert_eq!(detail.get("pendingSelection"), Some(&Value::Null));
+        let error = invoke(&host, "download_selection_resolve", choice, true).await;
+        assert_eq!(error, "selection not found or already resolved");
+        assert_eq!(
+            *host.resolutions.lock().unwrap(),
+            [SelectionResolutionDto {
+                request_id: "quality".to_owned(),
+                outcome: SelectionOutcome::Hls { index: 7 },
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn bt_selection_forwards_subset_and_defaults_to_all() {
+        for (args, expected) in [
+            (
+                json!({"fileIndices": [4], "saveDir": "/new", "customName": "docs"}),
+                SelectionOutcome::Bt {
+                    indices: vec![4],
+                    save_dir: Some("/new".into()),
+                    custom_name: Some("docs".into()),
+                },
+            ),
+            (
+                json!({"fileIndices": [0, 0]}),
+                SelectionOutcome::Bt {
+                    indices: vec![0],
+                    save_dir: None,
+                    custom_name: None,
+                },
+            ),
+            (
+                json!({"fileIndices": []}),
+                SelectionOutcome::Bt {
+                    indices: vec![0, 4],
+                    save_dir: None,
+                    custom_name: None,
+                },
+            ),
+            (
+                json!({}),
+                SelectionOutcome::Bt {
+                    indices: vec![0, 4],
+                    save_dir: None,
+                    custom_name: None,
+                },
+            ),
+        ] {
+            let host = selection_host();
+            let mut choice = args;
+            choice["taskId"] = json!("torrent");
+            choice["requestId"] = json!("files");
+            invoke(&host, "download_selection_resolve", choice, false).await;
+            assert_eq!(
+                *host.resolutions.lock().unwrap(),
+                [SelectionResolutionDto {
+                    request_id: "files".to_owned(),
+                    outcome: expected,
+                }]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn variant_uses_advertised_index() {
+        let host = selection_host();
+        host.pending.lock().unwrap()[0].kind = serde_json::from_value(json!({
+            "type": "variant", "options": [{
+                "index": 8, "label": "HD", "container": "mp4", "bandwidth": 3000000,
+                "width": 1280, "height": 720, "totalBytes": 1024
+            }]
+        }))
+        .unwrap();
+        let args = json!({"taskId": "video", "requestId": "quality", "optionIndex": 8});
+        invoke(&host, "download_selection_resolve", args, false).await;
+        assert_eq!(
+            host.resolutions.lock().unwrap()[0].outcome,
+            SelectionOutcome::Variant { index: 8 }
+        );
+    }
+
+    #[tokio::test]
+    async fn window_only_selections_stay_pending() {
+        let host = selection_host();
+        for kind in [
+            json!({"type": "plugin", "site": "example.com", "url": "https://example.com", "candidates": []}),
+            json!({"type": "fileExists", "fileName": "a.mp4", "saveDir": "/data",
+                   "renamePreview": "a (1).mp4", "actions": ["rename"]}),
+        ] {
+            host.pending.lock().unwrap()[0].kind = serde_json::from_value(kind).unwrap();
+            let args = json!({"taskId": "video", "requestId": "quality"});
+            let error = invoke(&host, "download_selection_resolve", args, true).await;
+            assert!(
+                error
+                    .as_str()
+                    .unwrap()
+                    .contains("answer it in the FluxDown window")
+            );
+        }
+        assert!(host.resolutions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_selections_never_reach_host() {
+        let host = selection_host();
+        for args in [
+            json!({"taskId": "video", "requestId": "quality", "optionIndex": 1}),
+            json!({"taskId": "video", "requestId": "quality"}),
+            json!({"taskId": "torrent", "requestId": "files", "fileIndices": [4, 1]}),
+            json!({"taskId": "torrent", "requestId": "files", "optionIndex": 4}),
+            json!({"taskId": "torrent", "requestId": "files", "fileIndicies": [4]}),
+            json!({"taskId": "torrent", "requestId": "quality", "optionIndex": 7}),
+            json!({"taskId": "video", "requestId": "unknown", "optionIndex": 7}),
+        ] {
+            invoke(&host, "download_selection_resolve", args, true).await;
+        }
+        assert!(host.resolutions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_snapshot_reports_selection_gone() {
+        for error in [
+            ApiError::Conflict("already resolved".into()),
+            ApiError::NotFound,
+        ] {
+            let host = selection_host();
+            *host.resolution_error.lock().unwrap() = Some(error);
+            let args = json!({"taskId": "torrent", "requestId": "files"});
+            let message = invoke(&host, "download_selection_resolve", args, true).await;
+            assert_eq!(message, "selection not found or already resolved");
+        }
+    }
+
+    #[tokio::test]
+    async fn download_add_only_uses_unattended_when_requested() {
+        let host = FakeHost::default();
+        for auto in [true, false] {
+            let args = json!({"url": "https://example.com/video", "autoSelect": auto});
+            let result = invoke(&host, "download_add", args, false).await;
+            assert_eq!(result["taskId"], "new-task-id");
+        }
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [
+                "unattended:https://example.com/video:true",
+                "create:https://example.com/video:0",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -616,8 +993,19 @@ mod tests {
             .await
             .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
-        assert!(tools.iter().any(|t| t["name"] == "download_add"));
+        assert_eq!(tools.len(), 14);
+        let schema = |name: &str| &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+        let list = schema("download_selection_list");
+        assert_eq!(list["properties"]["taskId"]["type"], "string");
+        assert!(list.get("required").is_none());
+        let resolve = schema("download_selection_resolve");
+        assert_eq!(resolve["required"], json!(["taskId", "requestId"]));
+        assert_eq!(resolve["properties"]["optionIndex"]["type"], "integer");
+        assert_eq!(
+            resolve["properties"]["fileIndices"]["items"]["type"],
+            "integer"
+        );
+        assert_eq!(resolve["additionalProperties"], false);
         // 每个工具都必须带 inputSchema。
         assert!(tools.iter().all(|t| t["inputSchema"].is_object()));
     }
@@ -643,6 +1031,7 @@ mod tests {
         assert_eq!(
             keys,
             vec![
+                "autoSelect",
                 "checksum",
                 "cookies",
                 "fileName",
@@ -655,6 +1044,9 @@ mod tests {
                 "userAgent",
             ]
         );
+        let auto = &tool["inputSchema"]["properties"]["autoSelect"];
+        assert_eq!(auto["type"], "boolean");
+        assert_eq!(auto["default"], false);
         assert_eq!(
             tool["inputSchema"]["additionalProperties"],
             Value::Bool(false)
@@ -722,8 +1114,7 @@ mod tests {
                 sample_task("b", 2),
                 sample_task("c", 1),
             ],
-            rss_sources: vec![],
-            calls: Mutex::new(vec![]),
+            ..Default::default()
         };
         let resp = call(
             &host,
