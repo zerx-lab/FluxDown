@@ -22,6 +22,7 @@ use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 
 const FILE_BODY: &[u8] = b"fluxdown plugin lazy resolve integration payload body!!\n";
 const CAPTURED_BODY: &[u8] = b"a different download for the browser filename case\n";
+const RENAMED_BODY: &[u8] = b"independent payload for the manually renamed download\n";
 
 /// 本地 HTTP/1.1 服务器：支持 HEAD（Content-Length + Accept-Ranges）与 GET（全量）。
 fn spawn_server() -> (u16, std::thread::JoinHandle<()>) {
@@ -43,12 +44,10 @@ fn spawn_server() -> (u16, std::thread::JoinHandle<()>) {
                 }
             }
             let is_head = header.starts_with("HEAD ");
-            let body = if header.starts_with("HEAD /captured.bin ")
-                || header.starts_with("GET /captured.bin ")
-            {
-                CAPTURED_BODY
-            } else {
-                FILE_BODY
+            let body = match header.split_whitespace().nth(1) {
+                Some("/captured.bin") => CAPTURED_BODY,
+                Some("/renamed.bin") => RENAMED_BODY,
+                _ => FILE_BODY,
             };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
@@ -258,6 +257,20 @@ async fn lazy_resolve_rewrites_and_downloads() {
     );
     assert!(!work.join("browser.bin").exists());
 
+    // Keep this name check independent of content reuse from both previous tasks.
+    engine
+        .manager
+        .plugin_manager()
+        .expect("pm installed")
+        .update_settings(
+            "test@rewriter",
+            &[(
+                "target".to_string(),
+                format!("http://127.0.0.1:{port}/renamed.bin"),
+            )],
+        )
+        .await
+        .expect("set renamed target");
     let renamed = work.join("renamed");
     tokio::fs::create_dir(&renamed).await.unwrap();
     let tid = engine
@@ -289,7 +302,7 @@ async fn lazy_resolve_rewrites_and_downloads() {
     engine.manager.on_task_done(&done).await;
     assert_eq!(
         tokio::fs::read(renamed.join("chosen.bin")).await.unwrap(),
-        CAPTURED_BODY
+        RENAMED_BODY
     );
     assert!(!renamed.join("plugin.bin").exists());
 
