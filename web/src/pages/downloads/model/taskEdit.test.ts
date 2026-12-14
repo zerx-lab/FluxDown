@@ -24,12 +24,50 @@ import {
   superSeedingAllOn,
   superSeedingTargets,
   taskLimitsParams,
+  taskRecoverySource,
 } from './taskEdit'
 import type { TaskState, TaskSource } from './task'
 
 function facts(state: TaskState, over: { source?: TaskSource; url?: string; protocol?: 'http' | 'bt' | 'ed2k' | 'ftp' | 'hls' } = {}) {
   return { source: over.source ?? 'local', state, url: over.url ?? 'https://example.com/a.bin', protocol: over.protocol ?? 'http' } as const
 }
+
+describe('browser recovery source', () => {
+  const task = { taskId: 'task', url: 'https://download.example/item' }
+  const firstUrl = 'http://[::1]:8080/file?signature=my-token'
+
+  test('prefers the page and only displays its canonical origin', () => {
+    const pageUrl = 'https://BÜCHER.example:8443/secret-path?token=abc#private'
+    expect(taskRecoverySource({ ...task, browserSource: { pageUrl, firstUrl } }, task.taskId, task.url)).toEqual({
+      url: pageUrl,
+      origin: 'https://xn--bcher-kva.example:8443',
+      firstRequest: false,
+    })
+  })
+
+  test('falls back only to a valid request, never to credentials or malformed addresses', () => {
+    for (const pageUrl of [
+      '', 'javascript:alert(1)', 'https:///host', 'https://user:password@private.example/',
+      'https://@private.example/', 'https://private.example\\@other.example',
+      'https://[invalid]/', 'https://private.example:70000/', 'https://some.example/\nsecret',
+      'https://invalid.example\u0000/', 'https://999.999.999.999/',
+    ]) {
+      expect(taskRecoverySource({ ...task, browserSource: { pageUrl, firstUrl } }, task.taskId, task.url)).toEqual({
+        url: firstUrl,
+        origin: 'http://[::1]:8080',
+        firstRequest: true,
+      })
+    }
+    expect(taskRecoverySource({ ...task, browserSource: { firstUrl: 'file:///private' } }, task.taskId, task.url)).toBeNull()
+  })
+
+  test('ignores legacy snapshots and results from another task or link', () => {
+    const snapshot = { ...task, browserSource: { firstUrl } }
+    expect(taskRecoverySource(task, task.taskId, task.url)).toBeNull()
+    expect(taskRecoverySource(snapshot, 'other', task.url)).toBeNull()
+    expect(taskRecoverySource(snapshot, task.taskId, 'https://new.example/item')).toBeNull()
+  })
+})
 
 describe('重命名可用性', () => {
   const named = (state: TaskState, over: { source?: TaskSource; url?: string; preparing?: boolean } = {}) => ({

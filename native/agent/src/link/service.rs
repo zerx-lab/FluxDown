@@ -120,6 +120,7 @@ pub trait LinkTaskCreator: Send + Sync {
     async fn create_task_with_route(
         &self,
         request: CreateTaskRequest,
+        name_is_hint: bool,
         category_route: Option<fluxdown_protocol::CategoryRouteDto>,
     ) -> Result<String, LinkTaskCreateError>;
 }
@@ -141,6 +142,7 @@ impl LinkTaskCreator for DaemonTaskCreator {
     async fn create_task_with_route(
         &self,
         request: CreateTaskRequest,
+        name_is_hint: bool,
         category_route: Option<fluxdown_protocol::CategoryRouteDto>,
     ) -> Result<String, LinkTaskCreateError> {
         let created: Value = self
@@ -155,6 +157,8 @@ impl LinkTaskCreator for DaemonTaskCreator {
                     hint_file_size: None,
                     hls_hint: false,
                     name_hint: None,
+                    name_is_hint,
+                    browser_source: None,
                     category_route,
                 }),
             )
@@ -1405,6 +1409,7 @@ impl LinkService {
         url: &str,
         file_name: Option<&str>,
         save_dir: Option<&str>,
+        name_is_hint: bool,
     ) -> Result<String, LinkOpError> {
         let url = url.trim();
         if !valid_url(url) {
@@ -1448,7 +1453,7 @@ impl LinkService {
             }
         }
         Ok(manager
-            .dispatch(fingerprint, url, save_dir, file_name)
+            .dispatch(fingerprint, url, save_dir, file_name, name_is_hint)
             .await?)
     }
 
@@ -1540,6 +1545,7 @@ impl LinkService {
                         &params.url,
                         params.file_name.as_deref(),
                         params.save_dir.as_deref(),
+                        params.name_is_hint,
                     )
                     .await
                     .map(|task_id| LinkDispatchResult { task_id }),
@@ -1672,7 +1678,13 @@ impl LinkService {
         if !valid_url(url) {
             return Ok(request.seal_task_refusal(LinkTaskRefusal::InvalidUrl));
         }
-        let file_name = task.file_name.trim();
+        let explicit_name = task.file_name.trim();
+        let (file_name, name_is_hint) = if explicit_name.is_empty() {
+            let hint = task.file_name_hint.as_deref().unwrap_or_default().trim();
+            (hint, !hint.is_empty())
+        } else {
+            (explicit_name, false)
+        };
         if !file_name.is_empty() && !valid_file_name(file_name) {
             return Ok(request.seal_task_refusal(LinkTaskRefusal::InvalidFileName));
         }
@@ -1680,7 +1692,12 @@ impl LinkService {
             return Ok(request.seal_task_refusal(LinkTaskRefusal::InvalidSaveDir));
         }
         match self
-            .create_local_task(url, file_name, resolve_receive_dir(&task.save_dir))
+            .create_local_task(
+                url,
+                file_name,
+                resolve_receive_dir(&task.save_dir),
+                name_is_hint,
+            )
             .await
         {
             Ok(task_id) => {
@@ -1697,6 +1714,7 @@ impl LinkService {
         url: &str,
         file_name: &str,
         save_dir: Option<String>,
+        name_is_hint: bool,
     ) -> Result<String, LinkTaskCreateError> {
         let route = if save_dir.is_none() {
             self.events.inspect(|snapshot| {
@@ -1707,7 +1725,9 @@ impl LinkService {
         };
         let request = build_task_request(url, file_name, save_dir.as_deref().unwrap_or_default())
             .map_err(LinkTaskCreateError::Unconfirmed)?;
-        self.tasks.create_task_with_route(request, route).await
+        self.tasks
+            .create_task_with_route(request, name_is_hint, route)
+            .await
     }
 
     /// `POST /api/v1/link/info`：双向交换设备信息（数据面 v2，请求 / 响应均为密文）。请求方的
@@ -1815,9 +1835,10 @@ impl LinkService {
         url: &str,
         save_dir: Option<&str>,
         file_name: Option<&str>,
+        name_is_hint: bool,
     ) -> Result<String, ApiError> {
         self.api_manager()?;
-        self.dispatch(fingerprint, url, file_name, save_dir)
+        self.dispatch(fingerprint, url, file_name, save_dir, name_is_hint)
             .await
             .map_err(op_api_error)
     }

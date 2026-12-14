@@ -34,8 +34,8 @@ use crate::runtime::AgentResult;
 
 /// 系统注销时等待完全退出（daemon 优雅关停）的上限；Windows 约 5s 后强制结束进程。
 const SESSION_END_BUDGET: Duration = Duration::from_millis(4500);
-/// 菜单位置：显示窗口、分隔线、全部暂停、全部恢复之后插入「取消完成后关机」。
-const CANCEL_SHUTDOWN_POSITION: usize = 5;
+/// 菜单位置：在下载总览、批量操作和游戏模式之后插入「取消完成后关机」。
+const CANCEL_SHUTDOWN_POSITION: usize = 7;
 #[cfg(not(target_os = "macos"))]
 const DEFAULT_TOOLTIP: &str = "FluxDown";
 /// 托盘固定标识。Linux 上 tray-icon 把它拼成 SNI `Id`（`tray-icon tray app fluxdown`），
@@ -277,7 +277,7 @@ where
             Event::UserEvent(HostEvent::RuntimeFinished) => {
                 finished = true;
                 // 先销毁托盘图标（Windows 需要 NIM_DELETE，否则任务栏残留幽灵图标）再结束循环。
-                ui = None;
+                release_tray(&mut ui);
                 *control_flow = ControlFlow::Exit;
             }
             Event::Opened { urls } => {
@@ -310,7 +310,7 @@ where
                         }
                     }
                 }
-                ui = None;
+                release_tray(&mut ui);
             }
             _ => {}
         }
@@ -349,6 +349,7 @@ fn configure_platform(_event_loop: &mut EventLoop<HostEvent>) {}
 #[derive(Clone)]
 struct MenuIds {
     show: MenuId,
+    failed_downloads: MenuId,
     settings: MenuId,
     pause: MenuId,
     resume: MenuId,
@@ -362,6 +363,8 @@ impl MenuIds {
     fn action(&self, id: &MenuId) -> Option<TrayAction> {
         if *id == self.show {
             Some(TrayAction::ShowWindow)
+        } else if *id == self.failed_downloads {
+            Some(TrayAction::ShowFailedDownloads)
         } else if *id == self.settings {
             Some(TrayAction::ShowSettings)
         } else if *id == self.pause {
@@ -382,6 +385,23 @@ impl MenuIds {
     }
 }
 
+/// 退出时释放托盘。
+///
+/// macOS：`TrayIcon::drop` 调用 `NSStatusBar.removeStatusItem`，与 `set_visible(false)` 同一操作，
+/// 系统记住的位置（`NSStatusItem Preferred Position`）随之被清除，下次启动图标回到最左侧。
+/// 进程退出时系统会自行移除状态栏项，因此这里泄漏而不析构。其他平台照常析构
+/// （Windows 需要 NIM_DELETE，否则任务栏残留幽灵图标）。
+fn release_tray(ui: &mut Option<TrayUi>) {
+    #[cfg(target_os = "macos")]
+    if let Some(tray) = ui.take() {
+        std::mem::forget(tray);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        *ui = None;
+    }
+}
+
 struct TrayUi {
     /// 字段按声明顺序析构：托盘（删除图标文件）必须先于 `_icon_dir`（删除目录）释放。
     icon: TrayIcon,
@@ -389,6 +409,8 @@ struct TrayUi {
     _icon_dir: linux::IconDir,
     menu: Menu,
     show: MenuItem,
+    downloads_status: MenuItem,
+    failed_downloads: MenuItem,
     settings: MenuItem,
     pause: MenuItem,
     resume: MenuItem,
@@ -430,6 +452,7 @@ impl TrayUi {
         };
         let ids = MenuIds {
             show: ui.show.id().clone(),
+            failed_downloads: ui.failed_downloads.id().clone(),
             settings: ui.settings.id().clone(),
             pause: ui.pause.id().clone(),
             resume: ui.resume.id().clone(),
@@ -493,6 +516,8 @@ impl TrayUi {
 
     fn build() -> Result<Self, String> {
         let show = MenuItem::new("Show Window", true, None);
+        let downloads_status = MenuItem::new("", false, None);
+        let failed_downloads = MenuItem::new("", true, None);
         let settings = MenuItem::new("Settings", true, None);
         let pause = MenuItem::new("Pause All", true, None);
         let resume = MenuItem::new("Resume All", true, None);
@@ -502,6 +527,8 @@ impl TrayUi {
         let quit = MenuItem::new("Exit", true, None);
         let menu = Menu::with_items(&[
             &show,
+            &downloads_status,
+            &failed_downloads,
             &PredefinedMenuItem::separator(),
             &pause,
             &resume,
@@ -541,6 +568,10 @@ impl TrayUi {
             .build()
             .map_err(|error| error.to_string())?;
         // 首个展示状态到达前保持隐藏：偏好关闭托盘时不应闪现。
+        // macOS 例外：tray-icon 的 `set_visible(false)` 会移除状态栏项，之后重新显示是一个
+        // 全新的无名项，系统记住的位置（`NSStatusItem Preferred Position`）随之丢失，
+        // 图标每次启动都回到最左侧。保持可见，由首个展示状态决定是否隐藏。
+        #[cfg(not(target_os = "macos"))]
         icon.set_visible(false).map_err(|error| error.to_string())?;
         Ok(Self {
             icon,
@@ -548,6 +579,8 @@ impl TrayUi {
             _icon_dir: icon_dir,
             menu,
             show,
+            downloads_status,
+            failed_downloads,
             settings,
             pause,
             resume,
@@ -587,6 +620,8 @@ impl TrayUi {
             }
         }
         self.show.set_text(&model.show_window);
+        self.downloads_status.set_text(&model.downloads_status);
+        self.failed_downloads.set_text(&model.failed_downloads);
         self.settings.set_text(&model.settings);
         self.pause.set_text(&model.pause_all);
         self.resume.set_text(&model.resume_all);

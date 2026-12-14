@@ -16,6 +16,158 @@ const CAPTURE_SCHEMES: [&str; 8] = [
     "ftps://",
 ];
 
+/// Admission limit for one silent system-open capture request.
+pub const SYSTEM_OPEN_BATCH_LIMIT: usize = 1_000;
+
+/// An input from the local system-open handler, before expanding link wrappers.
+pub enum SystemOpenTarget {
+    Link(String),
+    Torrent(PathBuf),
+}
+
+impl SystemOpenTarget {
+    fn into_item(self) -> Result<(serde_json::Value, usize), usize> {
+        use serde_json::{Value, json};
+
+        match self {
+            Self::Link(raw) => {
+                let association = OpenAssociation::of_url(&raw);
+                let decoded = deep_link_rest(&raw).map(decode_capture_url);
+                let count = system_open_link_count(decoded.as_deref().unwrap_or(&raw));
+                if count > SYSTEM_OPEN_BATCH_LIMIT {
+                    return Err(count);
+                }
+                let filename = if count == 1 && decoded.is_some() {
+                    deep_link_file_name(&raw).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                // Keep the wrapper intact so the receiver admits its links together.
+                let mut item = json!({ "request": {}, "association": association });
+                let request = &mut item["request"];
+                request["url"] = Value::String(decoded.unwrap_or(raw));
+                request["filename"] = Value::String(filename);
+                Ok((item, count))
+            }
+            Self::Torrent(path) => Ok((
+                json!({
+                    "path": path.display().to_string(),
+                    "association": OpenAssociation::Torrent,
+                }),
+                1,
+            )),
+        }
+    }
+}
+
+/// One bounded RPC and its expanded item count, or the size of a rejected oversized wrapper.
+pub type SystemOpenCaptureCall = Result<(&'static str, serde_json::Value, usize), usize>;
+
+/// Whether the open is a batch, and its bounded capture calls in submission order.
+/// A singleton batch tail still uses `items` to suppress single-open window intents.
+pub fn system_open_capture_calls(
+    targets: impl Iterator<Item = SystemOpenTarget>,
+) -> (bool, impl Iterator<Item = SystemOpenCaptureCall>) {
+    use crate::method::AGENT_CAPTURE_SUBMIT;
+    use serde_json::{Value, json};
+
+    let mut items = targets.map(SystemOpenTarget::into_item);
+    let first = items.next();
+    let mut items = items.peekable();
+    let batch = first
+        .as_ref()
+        .is_some_and(|item| !matches!(item, Ok((_, 1))) || items.peek().is_some());
+    let mut items = first.into_iter().chain(items).peekable();
+    let calls = std::iter::from_fn(move || {
+        let (item, mut count) = match items.next()? {
+            Ok(item) => item,
+            Err(count) => return Some(Err(count)),
+        };
+        if !batch {
+            let (method, params) = system_open_single_capture_call(item);
+            return Some(Ok((method, params, count)));
+        }
+        let mut chunk = vec![item];
+        while let Some(Ok((item, size))) = items.next_if(
+            |item| matches!(item, Ok((_, size)) if *size <= SYSTEM_OPEN_BATCH_LIMIT - count),
+        ) {
+            count += size;
+            chunk.push(item);
+        }
+        let mut params = json!({ "silent": true });
+        params["items"] = Value::Array(chunk);
+        Some(Ok((AGENT_CAPTURE_SUBMIT, params, count)))
+    });
+    (batch, calls)
+}
+
+/// The non-blank URL lines in a capture wrapper, in their original order.
+pub fn batch_urls(mut input: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || next_batch_url(&mut input))
+}
+
+/// Number of downloads represented by an intact system-open URL request.
+pub fn system_open_link_count(url: &str) -> usize {
+    batch_urls(url).count().max(1)
+}
+
+fn next_batch_url<'a>(input: &mut &'a str) -> Option<&'a str> {
+    while !input.is_empty() {
+        let (line, rest) = (*input).split_once('\n').unwrap_or((*input, ""));
+        *input = rest;
+        let url = line.trim();
+        if !url.is_empty() {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// The legacy RPC for a single item, preserving its system-open association.
+pub fn system_open_single_capture_call(
+    mut item: serde_json::Value,
+) -> (&'static str, serde_json::Value) {
+    use crate::method::{AGENT_CAPTURE_SUBMIT, AGENT_CAPTURE_SUBMIT_TORRENT_FILE};
+
+    let method = if item.get("path").is_some() {
+        AGENT_CAPTURE_SUBMIT_TORRENT_FILE
+    } else {
+        AGENT_CAPTURE_SUBMIT
+    };
+    item["silent"] = serde_json::Value::Bool(true);
+    (method, item)
+}
+
+/// Whether a silent system-open batch includes an item whose creation could not be confirmed.
+#[must_use]
+pub fn system_open_batch_outcome_unknown(response: &serde_json::Value) -> bool {
+    response
+        .get("unknown")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|count| count != 0)
+}
+
+/// Confirmed not-added URLs still to report to the user, excluding lost replies.
+#[must_use]
+pub fn system_open_batch_unreported_not_added(response: &serde_json::Value) -> u64 {
+    use serde_json::Value;
+
+    let unreported = |field, total| {
+        response
+            .get(field)
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| {
+                if response.get("quiet").and_then(Value::as_bool) == Some(true) {
+                    0
+                } else {
+                    response.get(total).and_then(Value::as_u64).unwrap_or(0)
+                }
+            })
+    };
+    unreported("unreportedRejected", "rejected")
+        .saturating_add(unreported("unreportedUnattempted", "unattempted"))
+}
+
 /// 判定 `value` 是否为可直接建任务的链接。
 ///
 /// ```
@@ -46,10 +198,11 @@ pub fn normalize_capture_url(value: &str) -> String {
     let Some(rest) = deep_link_rest(value) else {
         return value.to_owned();
     };
-    if let Some(url) = deep_link_param(rest, "url") {
-        return url;
-    }
-    percent_decode(rest)
+    decode_capture_url(rest)
+}
+
+fn decode_capture_url(rest: &str) -> String {
+    deep_link_param(rest, "url").unwrap_or_else(|| percent_decode(rest))
 }
 
 /// `fluxdown://download?url=…&filename=…` 携带的文件名（浏览器扩展协议模式会带上

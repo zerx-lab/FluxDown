@@ -260,7 +260,8 @@ impl ManifestView {
         let border = theme.extended().colors.hairline;
         let split_size = Size::Size(theme.density().control);
         let count = self.selection.selection_stat().count;
-        let enabled = count > 0 && !self.picking && !self.submitting;
+        let enabled =
+            count > 0 && !self.picking && !self.submitting && !self.submission_unconfirmed;
         let actions = h_flex()
             .w_full()
             .flex_wrap()
@@ -285,12 +286,17 @@ impl ManifestView {
                 Button::new("manifest-back")
                     .outline()
                     .control(cx)
-                    .label(self.t("back", cx))
+                    .label(self.t(
+                        if self.submission_unconfirmed {
+                            "close"
+                        } else {
+                            "back"
+                        },
+                        cx,
+                    ))
                     .disabled(self.submitting)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        if !this.submitting {
-                            (this.on_back)(window, cx);
-                        }
+                        this.leave(window, cx);
                     })),
             )
             .child(
@@ -351,7 +357,11 @@ impl ManifestView {
             .border_t(stroke)
             .border_color(border)
             .child(field_hint(
-                self.summary(self.selection.selection_stat(), true, cx),
+                if self.submission_unconfirmed {
+                    self.t("manifestSubmissionUnconfirmed", cx)
+                } else {
+                    self.summary(self.selection.selection_stat(), true, cx)
+                },
                 cx,
             ))
             .child(actions)

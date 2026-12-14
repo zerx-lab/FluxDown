@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use fluxdown_protocol::coalesce::FrameQueue;
-use fluxdown_protocol::{EventFrame, JSONRPC_VERSION, method};
+use fluxdown_protocol::{AgentEvent, EventFrame, JSONRPC_VERSION, ServiceEvent, method};
 use futures_util::SinkExt;
 use futures_util::stream::SplitSink;
 use serde::Serialize;
@@ -92,12 +92,18 @@ impl EventPump {
     }
 
     /// 开始转发；已经在转发时忽略（一条连接只订阅一次）。
-    pub(crate) fn attach(&mut self, receiver: broadcast::Receiver<Arc<EventFrame>>, limit: usize) {
+    pub(crate) fn attach(
+        &mut self,
+        receiver: broadcast::Receiver<Arc<EventFrame>>,
+        limit: usize,
+        batch_notices: bool,
+    ) {
         if self.task.is_none() {
             self.task = Some(tokio::spawn(pump(
                 Arc::clone(&self.shared),
                 receiver,
                 limit,
+                batch_notices,
             )));
         }
     }
@@ -133,8 +139,10 @@ async fn pump(
     shared: Arc<Shared>,
     mut receiver: broadcast::Receiver<Arc<EventFrame>>,
     limit: usize,
+    batch_notices: bool,
 ) {
     use broadcast::error::{RecvError, TryRecvError};
+    let mut skipped_from = None;
     loop {
         let first = receiver.recv().await;
         let end = {
@@ -144,12 +152,25 @@ async fn pump(
             let end = loop {
                 match incoming {
                     Ok(frame) => {
-                        // 合并会就地改写帧：广播环仍持有同一 Arc，这里取得自己的副本。
-                        state.queue.push(Arc::unwrap_or_clone(frame));
-                        if state.queue.len() > limit {
-                            break Some(PumpEnd::Overflow {
-                                pending: state.queue.len(),
-                            });
+                        if !batch_notices
+                            && matches!(
+                                &frame.event,
+                                ServiceEvent::Agent(AgentEvent::CaptureBatchTasksStarted(_))
+                            )
+                        {
+                            skipped_from.get_or_insert(frame.covers_from());
+                        } else {
+                            // Preserve the cursor across notices not understood by this peer.
+                            let mut frame = Arc::unwrap_or_clone(frame);
+                            if let Some(from) = skipped_from.take() {
+                                frame.previous = Some(from.min(frame.covers_from()));
+                            }
+                            state.queue.push(frame);
+                            if state.queue.len() > limit {
+                                break Some(PumpEnd::Overflow {
+                                    pending: state.queue.len(),
+                                });
+                            }
                         }
                     }
                     Err(RecvError::Lagged(skipped)) => break Some(PumpEnd::Lagged { skipped }),
@@ -270,7 +291,7 @@ pub(crate) async fn finish_writer(outbox: mpsc::Sender<Message>, mut writer: Joi
 
 #[cfg(test)]
 mod tests {
-    use fluxdown_protocol::{DaemonEvent, ServiceEvent, WsServerMsg, judge_frame};
+    use fluxdown_protocol::{DaemonEvent, WsServerMsg, judge_frame};
     use fluxdown_protocol::{DaemonRuntimeStatsDto, FrameVerdict};
 
     use super::*;
@@ -312,7 +333,7 @@ mod tests {
     async fn stalled_reader_gets_a_gapless_coalesced_chain() {
         let (sender, receiver) = broadcast::channel(64);
         let mut pump = EventPump::new();
-        pump.attach(receiver, MAX_PENDING_FRAMES);
+        pump.attach(receiver, MAX_PENDING_FRAMES, true);
         let reader = pump.reader();
 
         let tasks = 8_u64;
@@ -378,7 +399,7 @@ mod tests {
     async fn unmergeable_backlog_beyond_the_limit_ends_the_stream() {
         let (sender, receiver) = broadcast::channel(64);
         let mut pump = EventPump::new();
-        pump.attach(receiver, 8);
+        pump.attach(receiver, 8, true);
         let reader = pump.reader();
         for sequence in 1..=32 {
             let event = DaemonEvent::TaskDeleted {
@@ -404,7 +425,7 @@ mod tests {
         let (sender, receiver) = broadcast::channel(2);
         let mut pump = EventPump::new();
         // 不让出：接收任务没机会运行，广播环被写穿。
-        pump.attach(receiver, MAX_PENDING_FRAMES);
+        pump.attach(receiver, MAX_PENDING_FRAMES, true);
         let reader = pump.reader();
         for sequence in 1..=8 {
             let stats = DaemonEvent::RuntimeStatsChanged(DaemonRuntimeStatsDto::default());
@@ -414,5 +435,43 @@ mod tests {
             .await
             .expect("stream ends");
         assert!(matches!(end, Err(PumpEnd::Lagged { .. })), "{end:?}");
+    }
+
+    #[tokio::test]
+    async fn legacy_peer_skips_single_success_batch_notice_without_losing_cursor() {
+        let (sender, receiver) = broadcast::channel(8);
+        let mut legacy = EventPump::new();
+        let mut current = EventPump::new();
+        current.attach(sender.subscribe(), 8, true);
+        legacy.attach(receiver, 8, false);
+
+        sender
+            .send(Arc::new(EventFrame {
+                epoch: "epoch".to_owned(),
+                sequence: 2,
+                previous: None,
+                event: ServiceEvent::Agent(AgentEvent::CaptureBatchTasksStarted(vec![
+                    "created".to_owned(),
+                ])),
+            }))
+            .unwrap();
+        sender.send(progress(3, "created", 42)).unwrap();
+
+        let current_reader = current.reader();
+        let legacy_reader = legacy.reader();
+        let (current, legacy) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(current_reader.next(), legacy_reader.next())
+        })
+        .await
+        .expect("both peers advance");
+
+        let current = current.unwrap();
+        assert!(matches!(
+            current.event,
+            ServiceEvent::Agent(AgentEvent::CaptureBatchTasksStarted(ids)) if ids == ["created"]
+        ));
+        let legacy = legacy.unwrap();
+        assert_eq!(legacy.sequence, 3);
+        assert_eq!(judge_frame("epoch", 1, &legacy), FrameVerdict::Accept);
     }
 }

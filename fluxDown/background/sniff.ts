@@ -95,10 +95,18 @@ export function playlistContext(url: string, scope: RequestScope): IngestContext
 
 function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetails): void {
   // 只关注主框架导航（sub_frame、xhr 等交给正常 download 流程处理）
-  if (details.type !== "main_frame" || !details.responseHeaders) return;
-  const h = parseHeaders(details.responseHeaders);
-  const isAttachment = h.contentDisposition.toLowerCase().startsWith("attachment");
-  if (!isAttachment && !isDownloadContentType(h.contentType)) return;
+  if (details.type !== "main_frame") return;
+  const activeResponse = isInterceptActive() && details.statusCode >= 200 && details.statusCode < 300;
+  const h = details.responseHeaders ? parseHeaders(details.responseHeaders) : undefined;
+  const isAttachment = h?.contentDisposition.toLowerCase().startsWith("attachment") ?? false;
+  const downloadResponse = h !== undefined && (isAttachment || isDownloadContentType(h.contentType));
+  if (activeResponse) {
+    browserDownloadSource.observeResponse(details, downloadResponse,
+      downloadResponse && details.tabId >= 0 ? () => responsePolicyPage(details) : undefined);
+    // A navigation can become a browser download even without a known download MIME.
+    downloadNameHints.observeDownloadResponse(details.requestId, details.tabId, details.url);
+  }
+  if (!h || !downloadResponse) return;
 
   const dispositionFilename = parseContentDispositionFilename(
     h.contentDisposition,
@@ -132,6 +140,7 @@ function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): 
   if (!details.responseHeaders) return;
   // 跳过非成功响应（重定向、客户端/服务器错误）
   if (details.statusCode < 200 || details.statusCode >= 400) return;
+  if (details.tabId < 0) return;
   const { documentUrl, originUrl } = details as Browser.webRequest.OnHeadersReceivedDetails & {
     documentUrl?: string;
     originUrl?: string;

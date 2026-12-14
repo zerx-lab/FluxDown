@@ -203,7 +203,7 @@ internal class NewDownloadState(
         val renamed = if (list.size == 1) rename.trim() else ""
         return list.map { e ->
             val name = renamed.ifEmpty { entryFileName(e) }
-            DispatchItem(e, name.ifEmpty { null })
+            DispatchItem(e, name.ifEmpty { null }, entryNameIsHint(e, renamed, name))
         }
     }
 
@@ -249,6 +249,10 @@ internal class NewDownloadState(
 
     private fun entryFileName(entry: UrlEntry): String =
         entry.fileName.ifEmpty { external[entry.url]?.fileName.orEmpty() }
+
+    private fun entryNameIsHint(entry: UrlEntry, renamed: String, name: String): Boolean =
+        name.isNotEmpty() && renamed.isEmpty() && entry.fileName.isEmpty()
+
     private val automaticFileName by derivedStateOf {
         entries.singleOrNull()?.let { entry -> entryFileName(entry).ifEmpty { entry.batchExportName() } }.orEmpty()
     }
@@ -408,6 +412,7 @@ internal class NewDownloadState(
             val capture = external[e.url]
             val own = capture?.takeIf { e.url != primaryUrl }
             val userAgent = adv.userAgent.trim()
+            val name = renamed.ifEmpty { entryFileName(e) }
             CreateTaskRequest(
                 url = e.url,
                 fileName = renamed.ifEmpty { entryFileName(e) },

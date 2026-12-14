@@ -212,6 +212,8 @@ impl ImportBatch {
                 .map(|item| CreateTaskItem {
                     url: item.url,
                     file_name: item.file_name,
+                    name_hint: None,
+                    name_is_hint: item.name_is_hint,
                     checksum: item.checksum,
                     hls_hint: item.hls_hint,
                 })

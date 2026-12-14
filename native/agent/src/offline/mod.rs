@@ -742,6 +742,8 @@ impl OfflineService {
             hint_file_size: i64::try_from(size).ok().filter(|size| *size > 0),
             hls_hint: false,
             name_hint: None,
+            name_is_hint: false,
+            browser_source: None,
             category_route,
         };
         let params = serde_json::to_value(params).map_err(|error| {

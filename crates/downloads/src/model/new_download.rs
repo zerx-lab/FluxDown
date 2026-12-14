@@ -2,15 +2,20 @@
 //!
 //! 链接解析、任务代理、UA 预设与线程选择的纯规则，不依赖 GPUI。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::Range,
+};
 
+use fluxdown_protocol::file_name::reference_extension;
 use fluxdown_protocol::{
-    CreateTaskItem, CreateTaskRequest, MAX_TASK_SEGMENTS, OfflineHttpRequestDto, PendingCaptureDto,
+    CategoryRouteDto, CreateTaskItem, CreateTaskRequest, MAX_TASK_SEGMENTS, OfflineHttpRequestDto,
+    PendingCaptureDto, TaskCreatePreflightParams,
 };
 
 use crate::submission::OfflineItem;
 
-use super::aria2c::{RequestHints, join_continuations, parse_command};
+use super::aria2c::{RequestHints, input_lines, parse_command};
 use super::series_title::series_title;
 use super::url_range::{UrlRangeExpansion, parse_decimal_bounds};
 
@@ -19,6 +24,7 @@ use super::url_range::{UrlRangeExpansion, parse_decimal_bounds};
 pub(crate) struct UrlEntry {
     pub(crate) url: String,
     pub(crate) file_name: String,
+    pub(crate) file_name_prefilled: bool,
     pub(crate) checksum: String,
 }
 
@@ -27,6 +33,17 @@ impl UrlEntry {
         Self {
             url: url.to_owned(),
             ..Self::default()
+        }
+    }
+
+    pub(crate) fn effective_name<'a>(&'a self, rename: &'a str) -> (&'a str, bool) {
+        if !rename.is_empty() {
+            (rename, true)
+        } else {
+            (
+                &self.file_name,
+                !self.file_name.is_empty() && !self.file_name_prefilled,
+            )
         }
     }
 }
@@ -49,8 +66,101 @@ pub(crate) fn capture_entry(url: &str, file_name: &str) -> UrlEntry {
         } else {
             file_name.to_owned()
         },
-        checksum: String::new(),
+        ..UrlEntry::default()
     }
+}
+
+/// Alternative names offered by the capture page, never automatically added to the request.
+pub(crate) struct CaptureNameCandidates {
+    pub(crate) link_text: Option<String>,
+    pub(crate) page_title: Option<String>,
+}
+
+pub(crate) fn capture_name_candidates(
+    capture: &PendingCaptureDto,
+    probed_file_name: Option<&str>,
+    allow_anonymous_evidence: bool,
+) -> Option<CaptureNameCandidates> {
+    let hints = capture.name_hints.as_ref()?;
+    let url_name;
+    let extension = reference_extension(&capture.file_name);
+    let extension = if extension.is_some() || !allow_anonymous_evidence || !capture.plain_get {
+        extension
+    } else if let Some(extension) = probed_file_name.and_then(reference_extension) {
+        Some(extension)
+    } else {
+        url_name = url_file_segment(&capture.url).and_then(percent_decode_utf8);
+        url_name.as_deref().and_then(reference_extension)
+    };
+    Some(CaptureNameCandidates {
+        link_text: hints
+            .link_text
+            .as_deref()
+            .and_then(|hint| clean_name_candidate(hint, extension)),
+        page_title: hints
+            .page_title
+            .as_deref()
+            .and_then(|hint| clean_name_candidate(hint, extension)),
+    })
+}
+
+fn clean_name_candidate(hint: &str, extension: Option<&str>) -> Option<String> {
+    let cleaned: String = hint
+        .chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(*ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .map(|ch| if "/\\:*?\"<>|".contains(ch) { '_' } else { ch })
+        .collect();
+    let stem = cleaned.trim();
+    if stem.is_empty() || stem.chars().all(|ch| ch == '.' || ch.is_whitespace()) {
+        return None;
+    }
+    let already_has_extension = |extension: &str| {
+        stem.len()
+            .checked_sub(extension.len() + 1)
+            .and_then(|start| stem.get(start..))
+            .and_then(|suffix| suffix.strip_prefix('.'))
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(extension))
+    };
+    if let Some(extension) = extension.filter(|extension| !already_has_extension(extension)) {
+        Some(format!("{stem}.{extension}"))
+    } else if stem.len() == cleaned.len() {
+        Some(cleaned)
+    } else {
+        Some(stem.to_owned())
+    }
+}
+
+/// Send the submission base and let the host route the completed filename.
+/// An empty name or directory still permits the daemon to check for an active duplicate.
+pub(crate) fn preflight_params(
+    entry: &UrlEntry,
+    file_name: &str,
+    directory: &str,
+    offered_directory: &str,
+    route: Option<&CategoryRouteDto>,
+) -> Option<TaskCreatePreflightParams> {
+    let (scheme, _) = entry.url.split_once("://")?;
+    if !["http", "https", "ftp"]
+        .into_iter()
+        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+    {
+        return None;
+    }
+    let route = route.filter(|route| route.follows(directory, offered_directory));
+    let save_dir = route.map_or_else(
+        || directory.trim().to_owned(),
+        |route| route.base_dir(directory, offered_directory),
+    );
+    Some(TaskCreatePreflightParams {
+        url: entry.url.clone(),
+        file_name: file_name.to_owned(),
+        save_dir,
+        name_hint: String::new(),
+        category_route: route.cloned(),
+    })
 }
 
 /// 百分号解码为字节；非法 `%` 序列按字面保留。
@@ -237,27 +347,31 @@ pub(crate) struct ParsedInput {
 /// 提取链接 / `-o` / `--checksum`（#299，详见 [`crate::model::aria2c`]），头部信息随结果
 /// 返回；其余行的行为不变。
 pub(crate) fn parse_input(text: &str, loose: bool) -> ParsedInput {
-    parse_input_impl(text, loose, None)
+    parse_input_impl(text, loose, None, |_| false)
 }
 
 /// 只展开手动输入的链接行；外部导入和 aria2c 命令里的链接保持字面值。
-pub(crate) fn parse_manual_input(text: &str, literal_urls: &HashSet<String>) -> ParsedInput {
-    parse_input_impl(text, false, Some(literal_urls))
+pub(crate) fn parse_manual_input(
+    text: &str,
+    literal_urls: &HashSet<String>,
+    is_prefilled_line: impl FnMut(usize) -> bool,
+) -> ParsedInput {
+    parse_input_impl(text, false, Some(literal_urls), is_prefilled_line)
 }
 
 fn parse_input_impl(
     text: &str,
     loose: bool,
     literal_urls: Option<&HashSet<String>>,
+    mut is_prefilled_line: impl FnMut(usize) -> bool,
 ) -> ParsedInput {
     let visible = strip_invisible(text);
-    let text = join_continuations(&visible);
     let mut entries = Vec::new();
     let mut hints: Option<RequestHints> = None;
     let mut current: Option<UrlEntry> = None;
     let mut current_manual = false;
     let mut ranges = UrlRangeExpansion::default();
-    for line in text.split('\n') {
+    for (row, line) in input_lines(&visible) {
         if (line.starts_with(' ') || line.starts_with('\t')) && !starts_with_link(line.trim()) {
             let Some(entry) = current.as_mut() else {
                 continue;
@@ -265,6 +379,7 @@ fn parse_input_impl(
             let trimmed = line.trim();
             if let Some(name) = trimmed.strip_prefix("out=") {
                 entry.file_name = name.to_owned();
+                entry.file_name_prefilled = entry.file_name_prefilled && is_prefilled_line(row);
             } else if let Some(checksum) = trimmed.strip_prefix("checksum=") {
                 entry.checksum = checksum.to_owned();
             }
@@ -305,6 +420,9 @@ fn parse_input_impl(
         } else if let Some(url) = leading_manual_url(trimmed) {
             current = Some(UrlEntry::with_url(url));
             current_manual = literal_urls.is_some_and(|urls| !urls.contains(url));
+        }
+        if let Some(entry) = current.as_mut() {
+            entry.file_name_prefilled = is_prefilled_line(row);
         }
     }
     if let Some(entry) = current {
@@ -399,24 +517,21 @@ fn trim_url_tail(url: &str) -> &str {
     trimmed
 }
 
-/// 条目 → aria2 风格文本（含 `out=` / `checksum=` 选项行）。
-fn push_entry_text(text: &mut String, entry: &UrlEntry) {
-    text.push_str(&entry.url);
-    if !entry.file_name.is_empty() {
-        text.push_str("\n  out=");
-        text.push_str(&entry.file_name);
-    }
-    if !entry.checksum.is_empty() {
-        text.push_str("\n  checksum=");
-        text.push_str(&entry.checksum);
-    }
-}
-
-/// 追加外部条目并记住新加入的潜在模板：已有文本原样保留，重复 URL 跳过。
+/// Append external entries without marking them as capture prefills.
 pub(crate) fn append_entries(
     existing_text: &str,
     entries: impl IntoIterator<Item = UrlEntry>,
     literal_urls: &mut HashSet<String>,
+) -> String {
+    append_entries_tracking_prefills(existing_text, entries, literal_urls, None)
+}
+
+/// 追加外部条目并记住新加入的潜在模板：已有文本原样保留，重复 URL 跳过。
+pub(crate) fn append_entries_tracking_prefills(
+    existing_text: &str,
+    entries: impl IntoIterator<Item = UrlEntry>,
+    literal_urls: &mut HashSet<String>,
+    mut prefills: Option<&mut Vec<Range<usize>>>,
 ) -> String {
     let mut seen = parse_entries(existing_text, false)
         .into_iter()
@@ -430,7 +545,19 @@ pub(crate) fn append_entries(
         if !text.is_empty() {
             text.push('\n');
         }
-        push_entry_text(&mut text, &entry);
+        let start = text.len();
+        text.push_str(&entry.url);
+        if !entry.file_name.is_empty() {
+            text.push_str("\n  out=");
+            text.push_str(&entry.file_name);
+        }
+        if let Some(prefills) = prefills.as_deref_mut() {
+            prefills.push(start..text.len());
+        }
+        if !entry.checksum.is_empty() {
+            text.push_str("\n  checksum=");
+            text.push_str(&entry.checksum);
+        }
         if entry.url.contains('[') && !literal_urls.contains(&entry.url) {
             literal_urls.insert(entry.url.clone());
         }
@@ -678,7 +805,20 @@ pub(crate) struct DraftOptions {
 #[derive(Clone, Debug)]
 pub(crate) struct BuiltRequests {
     pub(crate) common: CreateTaskRequest,
-    pub(crate) items: Vec<CreateTaskItem>,
+    pub(crate) items: Vec<BuiltRequestItem>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CaptureNameChoice {
+    pub(crate) transaction_id: String,
+    pub(crate) name: gpui::SharedString,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BuiltRequestItem {
+    pub(crate) request: CreateTaskItem,
+    pub(crate) file_name_explicit: bool,
+    pub(crate) capture_name: Option<CaptureNameChoice>,
 }
 
 impl BuiltRequests {
@@ -699,6 +839,7 @@ impl BuiltRequests {
             common: request,
             items: vec![item],
         }
+        request
     }
 }
 
@@ -720,6 +861,7 @@ pub(crate) fn compose_request(
 /// `checksum=`、附带 HTTP 认证；多条时仅使用条目自带的文件名 / 校验值。
 pub(crate) fn build_requests(entries: &[UrlEntry], options: &DraftOptions) -> BuiltRequests {
     let single = entries.len() == 1;
+    let rename = if single { options.rename.as_str() } else { "" };
     let items = entries
         .iter()
         .map(|entry| CreateTaskItem {
@@ -846,12 +988,15 @@ pub(crate) fn build_offline_items(
 mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
 
-    use fluxdown_protocol::PendingCaptureDto;
+    use fluxdown_protocol::{
+        CaptureNameHints, CategoryRouteDto, CategoryRuleDto, PendingCaptureDto,
+    };
 
     use super::{
         DraftOptions, OfflineDraft, ProxyChoice, ThreadChoice, UrlEntry, append_entries,
-        build_offline_items, build_requests, capture_entry, captured_referrer, checksum_spec,
-        custom_segments, detect_ua_preset, manual_proxy_url, parse_entries, parse_input,
+        build_offline_items, build_requests, capture_entry, capture_name_candidates,
+        captured_referrer, checksum_spec, custom_segments, detect_ua_preset, manual_proxy_url,
+        parse_entries, parse_input, preflight_params,
     };
 
     #[test]
@@ -959,13 +1104,105 @@ mod tests {
             transaction_id: format!("tx-{url}"),
             url: url.to_owned(),
             file_name: String::new(),
+            name_hints: None,
             created_at_unix_ms: 0,
             file_size: 0,
             referrer: referrer.to_owned(),
             save_dir: String::new(),
             has_cookies: false,
             header_names: Vec::new(),
+            plain_get: referrer.trim().is_empty(),
         }
+    }
+
+    #[test]
+    fn capture_title_cannot_reorder_the_file_extension() {
+        assert_eq!(
+            super::clean_name_candidate("\u{061c}通知\u{202e}fdp\u{2066}\u{200f}", Some("exe"))
+                .as_deref(),
+            Some("通知fdp.exe")
+        );
+    }
+
+    #[test]
+    fn capture_name_candidates_keep_original_extension_after_dotted_text() {
+        let mut capture = capture("https://a.example/file.txt", "");
+        capture.file_name = "browser.PDF".to_owned();
+        capture.name_hints = Some(CaptureNameHints {
+            page_title: Some("  通知 v2.1 / 学校\u{0085}  ".to_owned()),
+            link_text: Some("报告.pdf".to_owned()),
+        });
+
+        let names = capture_name_candidates(&capture, Some("probe.zip"), true).unwrap();
+        assert_eq!(names.page_title.as_deref(), Some("通知 v2.1 _ 学校.PDF"));
+        assert_eq!(names.link_text.as_deref(), Some("报告.pdf"));
+    }
+
+    #[test]
+    fn capture_name_candidates_skip_unusable_text_and_decode_url_extension() {
+        let mut capture = capture("https://a.example/report%2Epdf?x=1", "");
+        capture.file_name = ".hidden".to_owned();
+        capture.name_hints = Some(CaptureNameHints {
+            page_title: Some(" . \u{0000}. ".to_owned()),
+            link_text: Some(" 结果\\\"?| ".to_owned()),
+        });
+
+        let names = capture_name_candidates(&capture, None, true).unwrap();
+        assert_eq!(names.page_title, None);
+        assert_eq!(names.link_text.as_deref(), Some("结果____.pdf"));
+    }
+
+    #[test]
+    fn capture_name_candidates_use_only_contextual_type_evidence() {
+        let mut capture = capture("https://a.example/download.PHP", "");
+        capture.name_hints = Some(CaptureNameHints {
+            page_title: Some("Source archive".to_owned()),
+            link_text: Some("Actual.Tar.Gz".to_owned()),
+        });
+        let names = capture_name_candidates(&capture, Some("download.php"), true).unwrap();
+        assert_eq!(names.page_title.as_deref(), Some("Source archive"));
+
+        let names = capture_name_candidates(&capture, Some("public.pdf"), true).unwrap();
+        assert_eq!(names.page_title.as_deref(), Some("Source archive.pdf"));
+
+        // A POST (or an older agent that cannot establish the request method)
+        // must not turn an unrelated anonymous probe's filename into an override.
+        capture.plain_get = false;
+        let names = capture_name_candidates(&capture, Some("public.pdf"), true).unwrap();
+        assert_eq!(names.page_title.as_deref(), Some("Source archive"));
+
+        capture.file_name = "browser.tar.gz".to_owned();
+        let names = capture_name_candidates(&capture, Some("public.pdf"), false).unwrap();
+        assert_eq!(names.page_title.as_deref(), Some("Source archive.tar.gz"));
+        assert_eq!(names.link_text.as_deref(), Some("Actual.Tar.Gz"));
+    }
+
+    #[test]
+    fn preflight_uses_the_current_routed_or_manually_chosen_directory() {
+        let route = CategoryRouteDto {
+            rules: vec![CategoryRuleDto {
+                match_mode: "extension".to_owned(),
+                extensions: vec!["pdf".to_owned()],
+                save_dir: "/projects".to_owned(),
+                ..CategoryRuleDto::default()
+            }],
+            ..CategoryRouteDto::default()
+        };
+        let entry = entry_of("https://a.example/get?id=123");
+        let routed =
+            preflight_params(&entry, "公告.pdf", "/downloads", "/downloads", Some(&route)).unwrap();
+        assert_eq!(routed.save_dir, "/downloads");
+        assert_eq!(routed.category_route.as_ref(), Some(&route));
+
+        // A formerly routed directory no longer applies after an edit changes the extension.
+        let changed =
+            preflight_params(&entry, "公告.txt", "/projects", "/downloads", Some(&route)).unwrap();
+        assert_eq!(changed.save_dir, "/downloads");
+
+        // Selecting a directory manually must be honored even if it is a routing destination.
+        let manual =
+            preflight_params(&entry, "公告.txt", " /projects ", "/downloads", None).unwrap();
+        assert_eq!(manual.save_dir, "/projects");
     }
 
     fn entry_of(url: &str) -> UrlEntry {
@@ -1230,6 +1467,7 @@ mod tests {
                     url: "https://a.example/one.zip".to_owned(),
                     file_name: "renamed.zip".to_owned(),
                     checksum: "sha-256=abc".to_owned(),
+                    ..UrlEntry::default()
                 },
                 UrlEntry {
                     url: "magnet:?xt=urn:btih:xyz".to_owned(),
@@ -1345,12 +1583,13 @@ mod tests {
                 UrlEntry {
                     url: "https://a.example/x".to_owned(),
                     file_name: "dup.bin".to_owned(),
-                    checksum: String::new(),
+                    ..UrlEntry::default()
                 },
                 UrlEntry {
                     url: "https://b.example/y".to_owned(),
                     file_name: String::new(),
                     checksum: "md5=ff".to_owned(),
+                    ..UrlEntry::default()
                 },
             ],
             &mut HashSet::new(),
@@ -1455,11 +1694,12 @@ mod tests {
             url: "https://a.example/x".to_owned(),
             file_name: "out.bin".to_owned(),
             checksum: "md5=ff".to_owned(),
+            ..UrlEntry::default()
         };
         let single = build_requests(std::slice::from_ref(&entry), &options);
         assert_eq!(single.items.len(), 1);
-        assert_eq!(single.items[0].file_name, "renamed.bin");
-        assert_eq!(single.items[0].checksum, "sha-256=deadbeef");
+        assert_eq!(single.items[0].request.file_name, "renamed.bin");
+        assert_eq!(single.items[0].request.checksum, "sha-256=deadbeef");
         assert_eq!(single.common.http_user, "u");
         assert!(single.common.save_site_auth);
         assert!(single.common.start_paused);
@@ -1479,8 +1719,8 @@ mod tests {
 
         let batch = build_requests(&[entry.clone(), entry], &options);
         assert_eq!(batch.items.len(), 2);
-        assert_eq!(batch.items[0].file_name, "out.bin");
-        assert_eq!(batch.items[0].checksum, "md5=ff");
+        assert_eq!(batch.items[0].request.file_name, "out.bin");
+        assert_eq!(batch.items[0].request.checksum, "md5=ff");
         assert_eq!(batch.common.http_user, "");
         assert!(!batch.common.save_site_auth);
         assert_eq!(batch.common.segments, 8);
