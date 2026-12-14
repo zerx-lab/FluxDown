@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use fluxdown_protocol::{CreateTaskRequest, DaemonCreateTaskParams, daemon::BrowserSource, method};
-use fluxdown_ui_downloads::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture};
+use fluxdown_ui_downloads::{
+    BrowserRecoverySource, DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture,
+};
 use serde_json::{Value, json};
 
 use crate::agent_client::AgentClient;
