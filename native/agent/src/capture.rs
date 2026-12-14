@@ -3329,11 +3329,16 @@ pub(crate) mod tests {
     async fn lost_confirmation_reply_finishes_capture_without_allowing_browser_fallback() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (capture, mut calls, _events, stop, server) = daemon_service().await;
-            for (group_create, expected_method) in [
-                (false, fluxdown_protocol::method::DAEMON_TASK_CREATE),
-                (true, fluxdown_protocol::method::DAEMON_GROUP_CREATE),
+            for (group_create, explicit_dir, expected_method) in [
+                (false, false, fluxdown_protocol::method::DAEMON_TASK_CREATE),
+                (false, true, fluxdown_protocol::method::DAEMON_TASK_CREATE),
+                (true, true, fluxdown_protocol::method::DAEMON_GROUP_CREATE),
             ] {
-                let id = queued_capture(&capture, get_capture()).await;
+                let mut request = get_capture();
+                if !explicit_dir {
+                    request.save_dir.clear();
+                }
+                let id = queued_capture(&capture, request).await;
                 let worker = tokio::spawn({
                     let capture = Arc::clone(&capture);
                     let id = id.clone();
@@ -3342,12 +3347,9 @@ pub(crate) mod tests {
                             capture
                                 .create_group(&id, group(), form(json!({ "url": "" })))
                                 .await
-                                .map(|_| ())
+                                .map(|_| Value::Null)
                         } else {
-                            capture
-                                .resolve(&id, true, false, false, false, None)
-                                .await
-                                .map(|_| ())
+                            capture.resolve(&id, true, false, false, false, None).await
                         }
                     }
                 });
@@ -3360,11 +3362,19 @@ pub(crate) mod tests {
                     )
                     .with_reason(fluxdown_protocol::ErrorReason::RpcReplyLost)))
                     .expect("send outcome");
-                assert!(matches!(
-                    worker.await.expect("join capture"),
-                    Err(CaptureError::Daemon(error))
-                        if error.reason == Some(fluxdown_protocol::ErrorReason::RpcReplyLost)
-                ));
+                let result = worker.await.expect("join capture");
+                if explicit_dir && !group_create {
+                    assert_eq!(
+                        result.expect("retained capture settled"),
+                        json!({"accepted": true, "deliveryStatus": "uncertain"})
+                    );
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(CaptureError::Daemon(error))
+                            if error.reason == Some(fluxdown_protocol::ErrorReason::RpcReplyLost)
+                    ));
+                }
                 assert_eq!(
                     capture.statuses(std::slice::from_ref(&id)).await[&id],
                     "uncertain"

@@ -3735,7 +3735,7 @@ mod tests {
             ),
             (
                 json!({"toDevice": "offline", "url": "https://example.test/file"}),
-                ApplicationErrorCode::Conflict,
+                ApplicationErrorCode::Unavailable,
                 Some(fluxdown_protocol::ErrorReason::TargetDeviceOffline),
                 true,
             ),

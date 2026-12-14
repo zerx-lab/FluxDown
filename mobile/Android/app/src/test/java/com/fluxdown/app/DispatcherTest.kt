@@ -30,7 +30,7 @@ class DispatcherTest {
         ).iterator()
         val session = dispatchSession(HostMethod.agentLinkDispatch) { throw outcomes.next() }
         val states = MutableStateFlow(HostState(connection = Connection.Live))
-        val items = listOf(rejected, unavailable, timeout, notFound).map { DispatchItem(it, null) }
+        val items = listOf(rejected, unavailable, timeout, notFound).map { DispatchItem(it, null, nameIsHint = false) }
 
         val result = Dispatcher.run(items, target, null, session, states, { true }) {}
 
@@ -47,7 +47,7 @@ class DispatcherTest {
             HostException(HostErrorCode.Unavailable, reason = "targetDeviceOffline"),
             HostException(HostErrorCode.Unavailable, reason = "dispatchDeliveryUncertain"),
         ).iterator()
-        val items = listOf(offline, lostReceipt).map { DispatchItem(it, "a.zip") }
+        val items = listOf(offline, lostReceipt).map { DispatchItem(it, "a.zip", nameIsHint = true) }
         val cloud = DispatchTarget(DispatchTarget.Kind.Cloud, "device", "PC", true, null, null)
         val states = MutableStateFlow(HostState(connection = Connection.Live))
         val payloads = mutableListOf<String?>()
@@ -58,7 +58,7 @@ class DispatcherTest {
 
         val result = Dispatcher.run(items, cloud, "/dl", session, states, { true }) {}
 
-        assertEquals(items.map { """{"toDevice":"device","url":"${it.entry.url}","fileName":"a.zip","saveDir":"/dl"}""" }, payloads)
+        assertEquals(items.map { """{"toDevice":"device","url":"${it.entry.url}","fileName":"a.zip","saveDir":"/dl","nameIsHint":true}""" }, payloads)
         assertEquals(1, result.uncertain)
         assertEquals(listOf(offline), result.failedEntries)
         assertEquals("targetDeviceOffline", result.firstError?.reason)
@@ -75,7 +75,7 @@ class DispatcherTest {
             throw HostException(HostErrorCode.Unavailable, reason = "dispatchDeliveryUncertain")
         }
 
-        val items = (listOf(first) + remaining).map { DispatchItem(it, null) }
+        val items = (listOf(first) + remaining).map { DispatchItem(it, null, nameIsHint = false) }
         val result = Dispatcher.run(items, target, null, session, states, { true }) {}
 
         assertEquals(1, attempts)
