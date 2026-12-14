@@ -47,6 +47,8 @@ pub struct TaskEditCapabilities {
 pub struct TaskEditSnapshot {
     pub task_id: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_source: Option<crate::daemon::BrowserSource>,
     pub revision: String,
     pub save_dir: String,
     pub file_name: String,

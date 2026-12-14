@@ -20,10 +20,17 @@ export interface TaskEditCapabilities {
   schedule: boolean;
 }
 
+/** Captured browser navigation, independent of the request's referrer. */
+export interface BrowserSource {
+  pageUrl?: string;
+  firstUrl?: string;
+}
+
 /** Edit snapshot never returns cookie values; secret headers are represented by ********. */
 export interface TaskEditSnapshot {
   taskId: string;
   url: string;
+  browserSource?: BrowserSource;
   revision: string;
   saveDir: string;
   fileName: string;
