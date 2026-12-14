@@ -3575,9 +3575,7 @@ impl Db {
         &self,
         task: &TaskInfo,
         name: &str,
-        partial: Option<(&str, &str)>,
-        audio: Option<(&str, &str)>,
-        audio_partial: Option<(&str, &str)>,
+        moved: &[Option<(&Path, &Path)>],
         raw_video: Option<&DashRawVideo>,
     ) -> Result<(), DbError> {
         let properties = serde_json::to_string(&task.properties)

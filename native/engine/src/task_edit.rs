@@ -640,24 +640,7 @@ impl Db {
             Self::relocate_dash_video_checkpoint(&mut tx, &edit.updated.task_id, video).await?;
         }
         for (old, new) in moved {
-            Self::rename_registered_artifact(&mut tx, &edit.updated.task_id, old, new).await?;
-            if audio_paths
-                .as_ref()
-                .is_some_and(|(audio, partial)| old == audio || old == partial)
-                && old.file_name() != new.file_name()
-            {
-                sqlx::query(
-                    "UPDATE tasks SET
-                         audio_output_name = CASE WHEN audio_output_name = $1 THEN $2 ELSE audio_output_name END,
-                         audio_partial_name = CASE WHEN audio_partial_name = $1 THEN $2 ELSE audio_partial_name END
-                     WHERE id = $3 AND (audio_output_name = $1 OR audio_partial_name = $1)",
-                )
-                .bind(crate::output::file_name(old)?)
-                .bind(crate::output::file_name(new)?)
-                .bind(&edit.updated.task_id)
-                .execute(&mut *tx)
-                .await?;
-            }
+            Self::rename_output_registrations(&mut tx, &edit.updated.task_id, old, new).await?;
         }
         if let Some(profile) = &edit.profile {
             insert_inline_credential(&mut tx, profile).await?;
