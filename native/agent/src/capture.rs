@@ -714,9 +714,10 @@ impl CaptureService {
             return;
         }
         if allow_windows && let [task_id] = started.as_slice() {
-            self.shell.launch_for_task_windows(task_id);
+            self.shell.announce_task_window(task_id.clone(), false);
+            return;
         }
-        let event = if allow_windows || started.len() > 1 {
+        let event = if started.len() > 1 {
             AgentEvent::CaptureTasksStarted(started)
         } else {
             AgentEvent::CaptureBatchTasksStarted(started)
