@@ -85,15 +85,10 @@ impl NewDownloadView {
         let rename = self.rename_value(cx);
         let (name, explicit) = entry.effective_name(&rename);
         let capture = self.capture_for(&entry.url);
-        let (file_name, name_hint) = match capture {
-            Some(capture) if explicit => (name, capture.file_name.trim()),
-            Some(capture) => (capture.file_name.trim(), ""),
-            None if name.is_empty() => (self.probe.file_name(&self.entries), ""),
-            None => (
-                name,
-                self.ordinary_name_hint(&entry.url, name, &self.context.queue_id, cx)
-                    .unwrap_or_default(),
-            ),
+        let file_name = if capture.is_none() && name.is_empty() {
+            self.probe.file_name(&self.entries)
+        } else {
+            name
         };
         let offered = &self.context.save_dir;
         let subfolder = self
@@ -124,11 +119,17 @@ impl NewDownloadView {
             (directory, route)
         };
         let mut params = preflight_params(entry, file_name, directory, offered, route)?;
-        if save_dir.trim().is_empty() {
+        if save_dir.trim().is_empty() || params.save_dir.is_empty() {
             // A blank directory is not a valid submission. Only ask about the URL.
             params.file_name.clear();
-        } else {
-            params.name_hint = name_hint.to_owned();
+            params.name_hint.clear();
+        } else if let Some(capture) = capture {
+            apply_capture_destination(&mut params, &capture.file_name, explicit);
+        } else if !name.is_empty()
+            && let Some(hint) =
+                self.ordinary_name_hint(&entry.url, name, &self.context.queue_id, cx)
+        {
+            hint.clone_into(&mut params.name_hint);
         }
         Some(params)
     }
