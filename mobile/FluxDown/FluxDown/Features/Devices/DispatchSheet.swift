@@ -17,15 +17,6 @@ struct DispatchSummary {
         failedEntries.append(entry)
         if firstError == nil { firstError = error }
     }
-
-    static func receiptUncertain(_ error: HostError, viaCloud: Bool = false) -> Bool {
-        switch error.code {
-        case .unavailable, .timeout, .cancelled, .internal: true
-        // Legacy agents can surface a cloud proxy's 404 even when delivery is unknown.
-        case .notFound: viaCloud
-        default: false
-        }
-    }
 }
 
 /// 下发的一条链接；`fileName` 为 nil 时由目标设备按 URL 推断。
@@ -43,7 +34,6 @@ enum Dispatcher {
         to target: DispatchTarget,
         saveDir: String?,
         agent: AgentAPI,
-        preserveUncertainty: Bool = false,
         canSend: () -> Bool = { true },
         progress: (Int) -> Void = { _ in }
     ) async -> DispatchSummary {
@@ -58,10 +48,10 @@ enum Dispatcher {
                 break
             }
             do throws(HostError) {
-                try await dispatch(item, to: target, saveDir: saveDir, agent: agent, preserveUncertainty: preserveUncertainty)
+                try await dispatch(item, to: target, saveDir: saveDir, agent: agent)
                 summary.successes += 1
             } catch {
-                if preserveUncertainty, DispatchSummary.receiptUncertain(error, viaCloud: !target.routesViaLink) {
+                if error.reason == "dispatchDeliveryUncertain" {
                     summary.uncertain += 1
                 } else {
                     summary.recordFailure(error, entry: item.entry)
@@ -76,8 +66,7 @@ enum Dispatcher {
         _ item: DispatchItem,
         to target: DispatchTarget,
         saveDir: String?,
-        agent: AgentAPI,
-        preserveUncertainty: Bool
+        agent: AgentAPI
     ) async throws(HostError) {
         let url = item.entry.url
         // 独立直连条目 / 挂接直连在线的云条目走局域网直连（一次性投递），否则走云。
@@ -86,20 +75,20 @@ enum Dispatcher {
                 LinkDispatchParams(fingerprint: fingerprint, url: url, fileName: item.fileName, saveDir: saveDir)
             )
         } else {
-            _ = try await agent.remoteDispatch(
-                RemoteDispatchParams(
-                    toDevice: target.deviceId, url: url, fileName: item.fileName, saveDir: saveDir,
-                    preserveUncertainty: preserveUncertainty ? true : nil
-                )
+            try await agent.remoteDispatch(
+                RemoteDispatchParams(toDevice: target.deviceId, url: url, fileName: item.fileName, saveDir: saveDir)
             )
         }
     }
 
     /// 结果提示：全部成功 → 成功 Toast 并返回 nil；否则返回内联失败说明（部分失败另出警告 Toast）。
     static func announce(_ summary: DispatchSummary, target: DispatchTarget, toasts: ToastCenter) -> String? {
-        if summary.failures == 0, summary.uncertain > 0 {
-            toasts.show(text: L("captureRoutingDeliveryUncertain"), tone: .warning)
-            return nil
+        if summary.uncertain > 0 {
+            toasts.show(text: L("dispatchDeliveryUncertain"), tone: .warning)
+            if summary.failures == 0 {
+                FluxHaptic.warning.play()
+                return nil
+            }
         }
         let device = target.name
         if summary.failures == 0 {

@@ -271,7 +271,6 @@ class ExternalDownloadActivity : ComponentActivity() {
                     listOf(DispatchItem(UrlEntry(request.url), request.fileName.takeIf(String::isNotBlank))),
                     target, null, session, container.store.state,
                     { container.session === session && container.host.value == host },
-                    preserveUncertainty = true,
                 ) {}
                 if (summary.failures > 0) {
                     if (container.session !== session || container.host.value != host) {
@@ -282,7 +281,7 @@ class ExternalDownloadActivity : ComponentActivity() {
                     return
                 }
                 if (summary.uncertain > 0) {
-                    android.widget.Toast.makeText(this, getString(R.string.captureRoutingDeliveryUncertain), android.widget.Toast.LENGTH_LONG).show()
+                    android.widget.Toast.makeText(this, getString(R.string.dispatchDeliveryUncertain), android.widget.Toast.LENGTH_LONG).show()
                 }
                 return
             }

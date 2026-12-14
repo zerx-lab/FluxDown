@@ -573,7 +573,7 @@ class RpcConnection {
     this.cursor = null
     this.buffered = []
     this.discardPending()
-    this.rejectAll(transportError('connection closed', 'unavailable', 'receiptLost'))
+    this.rejectRequestsOnClose()
     if (!this.wanted) return
 
     if (event.reason === CLOSE_REASON_SERVICE_RESTART) {
@@ -646,7 +646,7 @@ class RpcConnection {
     this.cursor = null
     this.buffered = []
     this.discardPending()
-    this.rejectAll(transportError('connection closed', 'unavailable', 'receiptLost'))
+    this.rejectRequestsOnClose()
   }
 
   // ---- keepalive ---------------------------------------------------------
@@ -704,7 +704,7 @@ class RpcConnection {
     this.pending.delete(id)
     clearTimeout(pending.timer)
     if ('error' in record && 'result' in record) {
-      pending.reject(transportError('RPC response contains both a result and an error', 'unavailable', pending.method, true))
+      pending.reject(transportError('RPC response contains both a result and an error', 'unavailable', 'receiptLost', pending.method))
       return
     }
     if ('error' in record && typeof record.error === 'object' && record.error !== null) {
@@ -723,7 +723,7 @@ class RpcConnection {
   }
 
   private rejectRequestsOnClose(): void {
-    const error = transportError('connection closed', 'unavailable', undefined, true)
+    const error = transportError('connection closed', 'unavailable', 'receiptLost')
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer)
       pending.reject(error)

@@ -20,56 +20,48 @@ class DispatcherTest {
     @Test fun routedLinkRetainsOnlyDefiniteRejections() = runBlocking {
         val rejected = UrlEntry("https://host.test/preflight.zip")
         val unavailable = UrlEntry("https://host.test/receipt-lost.zip")
-        val timeout = UrlEntry("https://host.test/receipt-timeout.zip")
+        val timeout = UrlEntry("https://host.test/unsent.zip")
         val notFound = UrlEntry("https://host.test/missing-peer.zip")
         val outcomes = listOf(
             HostException(HostErrorCode.Conflict, reason = "linkUnavailable"),
-            HostException(HostErrorCode.Unavailable, reason = "linkUnavailable"),
+            HostException(HostErrorCode.Unavailable, reason = "dispatchDeliveryUncertain"),
             HostException(HostErrorCode.Timeout),
-            HostException(HostErrorCode.NotFound),
+            HostException(HostErrorCode.NotFound, reason = "peerNotPaired"),
         ).iterator()
         val session = dispatchSession(HostMethod.agentLinkDispatch) { throw outcomes.next() }
         val states = MutableStateFlow(HostState(connection = Connection.Live))
         val items = listOf(rejected, unavailable, timeout, notFound).map { DispatchItem(it, null) }
 
-        val result = Dispatcher.run(items, target, null, session, states, { true }, preserveUncertainty = true) {}
+        val result = Dispatcher.run(items, target, null, session, states, { true }) {}
 
         assertEquals(0, result.successes)
-        assertEquals(2, result.uncertain)
-        assertEquals(listOf(rejected, notFound), result.failedEntries)
+        assertEquals(1, result.uncertain)
+        assertEquals(listOf(rejected, timeout, notFound), result.failedEntries)
         assertEquals(HostErrorCode.Conflict, result.firstError?.code)
     }
 
-    @Test fun routedCloudOptInRetainsOnlyDefiniteRejectionsButManualDispatchIsUnchanged() = runBlocking {
+    @Test fun cloudDispatchRetainsOnlyDefiniteRejections() = runBlocking {
         val offline = UrlEntry("https://host.test/offline.zip")
         val lostReceipt = UrlEntry("https://host.test/receipt-lost.zip")
-        val legacyProxy = UrlEntry("https://host.test/legacy-proxy.zip")
         val errors = listOf(
-            HostException(HostErrorCode.Conflict, reason = "target_device_offline"),
-            HostException(HostErrorCode.Unavailable),
-            HostException(HostErrorCode.NotFound),
-        )
-        val items = listOf(offline, lostReceipt, legacyProxy).map { DispatchItem(it, "a.zip") }
+            HostException(HostErrorCode.Unavailable, reason = "targetDeviceOffline"),
+            HostException(HostErrorCode.Unavailable, reason = "dispatchDeliveryUncertain"),
+        ).iterator()
+        val items = listOf(offline, lostReceipt).map { DispatchItem(it, "a.zip") }
         val cloud = DispatchTarget(DispatchTarget.Kind.Cloud, "device", "PC", true, null, null)
         val states = MutableStateFlow(HostState(connection = Connection.Live))
-        for (capture in listOf(true, false)) {
-            val pending = errors.iterator()
-            val payloads = mutableListOf<String?>()
-            val session = dispatchSession(HostMethod.agentRemoteDispatch) { params ->
-                payloads += params
-                throw pending.next()
-            }
-            val result = Dispatcher.run(items, cloud, "/dl", session, states, { true }, preserveUncertainty = capture) {}
-
-            val flag = if (capture) ""","preserveUncertainty":true""" else ""
-            val expectedPayloads = items.map {
-                """{"toDevice":"device","url":"${it.entry.url}","fileName":"a.zip","saveDir":"/dl"$flag}"""
-            }
-            assertEquals(expectedPayloads, payloads)
-            assertEquals(if (capture) 2 else 0, result.uncertain)
-            assertEquals(if (capture) listOf(offline) else items.map { it.entry }, result.failedEntries)
-            assertEquals("target_device_offline", result.firstError?.reason)
+        val payloads = mutableListOf<String?>()
+        val session = dispatchSession(HostMethod.agentRemoteDispatch) { params ->
+            payloads += params
+            throw errors.next()
         }
+
+        val result = Dispatcher.run(items, cloud, "/dl", session, states, { true }) {}
+
+        assertEquals(items.map { """{"toDevice":"device","url":"${it.entry.url}","fileName":"a.zip","saveDir":"/dl"}""" }, payloads)
+        assertEquals(1, result.uncertain)
+        assertEquals(listOf(offline), result.failedEntries)
+        assertEquals("targetDeviceOffline", result.firstError?.reason)
     }
 
     @Test fun sameSessionDisconnectKeepsOnlyTheUnsentRowsForRetry() = runBlocking {
@@ -80,11 +72,11 @@ class DispatcherTest {
         val session = dispatchSession(HostMethod.agentLinkDispatch) {
             attempts++
             states.value = HostState(connection = Connection.Stale)
-            throw HostException(HostErrorCode.Timeout)
+            throw HostException(HostErrorCode.Unavailable, reason = "dispatchDeliveryUncertain")
         }
 
         val items = (listOf(first) + remaining).map { DispatchItem(it, null) }
-        val result = Dispatcher.run(items, target, null, session, states, { true }, preserveUncertainty = true) {}
+        val result = Dispatcher.run(items, target, null, session, states, { true }) {}
 
         assertEquals(1, attempts)
         assertEquals(1, result.uncertain)

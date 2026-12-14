@@ -254,6 +254,9 @@ export interface SendResult {
   cancelled?: true;
   /** 已经可能投递，不能自动回退或再次发送。 */
   deliveryUncertain?: true;
+  failedCount?: number;
+  uncertainCount?: number;
+  pendingCount?: number;
   /** Acknowledgment is not necessarily dispatch; ask the user to check before retrying. */
   warning?: string;
   message?: string;

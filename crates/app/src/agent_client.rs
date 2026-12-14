@@ -180,6 +180,7 @@ struct PendingCaptureConfirmation {
 struct PendingCommand {
     ack: oneshot::Sender<Result<Value, RpcErrorData>>,
     capture: Option<PendingCaptureConfirmation>,
+    dispatch: bool,
     admission: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
@@ -1320,7 +1321,8 @@ async fn run_connected(
                     Some(Ok(Message::Close(Some(frame))))
                         if frame.reason.as_str() == CLOSE_REASON_SERVICE_QUIT =>
                     {
-                        for (_, command) in pending.drain() {
+                        for (_, mut command) in pending.drain() {
+                            command.suspend_uncertain_local_capture(&submissions.gate);
                             if command.ack.send(Err(unavailable_error())).is_err() {
                                 log::trace!("agent request receiver released before service shutdown");
                             }
@@ -1403,8 +1405,14 @@ async fn run_connected(
                             }
                             preference_writes.settle(id, None);
                             if let Some(mut command) = pending.remove(&id) {
-                                let error = failure.error.data.unwrap_or_else(internal_error);
-                                if matches!(error.code, ApplicationErrorCode::Unavailable | ApplicationErrorCode::Timeout) {
+                                let error = if command.dispatch {
+                                    dispatch_rpc_error(failure.error)
+                                } else {
+                                    failure.error.data.unwrap_or_else(internal_error)
+                                };
+                                if !error.dispatch_not_delivered
+                                    && matches!(error.code, ApplicationErrorCode::Unavailable | ApplicationErrorCode::Timeout)
+                                {
                                     command.suspend_uncertain_local_capture(&submissions.gate);
                                 }
                                 if command.ack.send(Err(error)).is_err() {
@@ -1474,6 +1482,7 @@ async fn send_command(
         PendingCommand {
             ack: command.ack,
             capture,
+            dispatch,
             admission,
         },
     );

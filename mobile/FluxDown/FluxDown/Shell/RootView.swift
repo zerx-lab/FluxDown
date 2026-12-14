@@ -266,9 +266,9 @@ struct RootView: View {
             let item = DispatchItem(
                 entry: UrlEntry(url: capture.sourceURLs[0]), fileName: capture.fileName.isEmpty ? nil : capture.fileName
             )
-            let summary = await Dispatcher.run([item], to: target, saveDir: nil, agent: agent, preserveUncertainty: true)
+            let summary = await Dispatcher.run([item], to: target, saveDir: nil, agent: agent)
             if summary.uncertain > 0 {
-                container.toasts.show(text: L("captureRoutingDeliveryUncertain"), tone: .warning)
+                container.toasts.show(text: L("dispatchDeliveryUncertain"), tone: .warning)
             } else if summary.failures > 0 {
                 if container.sessionGeneration == next.sessionGeneration {
                     confirmation.capture.routingIssue = .dispatchFailed

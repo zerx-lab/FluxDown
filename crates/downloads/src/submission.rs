@@ -22,7 +22,7 @@ use std::{
 use fluxdown_protocol::{
     ApplicationErrorCode, CaptureResolveParams, CategoryRouteDto, CreateTaskItem,
     CreateTaskOutcome, CreateTaskRequest, DaemonCreateTasksParams, DaemonCreateTasksResult,
-    ErrorReason, LinkDispatchParams, RemoteDispatchParams, RpcErrorData,
+    LinkDispatchParams, RemoteDispatchParams, RpcErrorData,
 };
 use fluxdown_ui_i18n::Translator;
 
@@ -681,9 +681,7 @@ impl SubmissionReport {
         if self.delivery_uncertain {
             return SubmitNotice {
                 ok: false,
-                message: translator
-                    .text("captureRoutingDeliveryUncertain")
-                    .to_owned(),
+                message: translator.text("dispatchDeliveryUncertain").to_owned(),
             };
         }
         let strings = NewDownloadStrings::from_translator(translator);
@@ -766,30 +764,51 @@ impl Run {
     fn record_command(
         &mut self,
         creates: bool,
+        dispatch: bool,
         capture_confirmation: Option<String>,
         result: Result<DownloadsResult, RpcErrorData>,
     ) {
-        self.summary.record(&result);
+        if dispatch
+            && result
+                .as_ref()
+                .is_err_and(RpcErrorData::is_dispatch_delivery_uncertain)
+        {
+            self.delivery_uncertain = true;
+            return;
+        }
         if let Some(transaction_id) = capture_confirmation {
             match &result {
-                Ok(DownloadsResult::Value(value)) => {
-                    self.delivery_uncertain |= value["deliveryStatus"] == "uncertain";
+                Ok(DownloadsResult::Value(value)) if value["deliveryStatus"] == "uncertain" => {
+                    self.delivery_uncertain = true;
+                    return;
                 }
-                Err(error) if is_uncertain(error) => self.delivery_uncertain = true,
-                Err(error)
-                    if matches!(
-                        error.code,
-                        ApplicationErrorCode::Conflict
-                            | ApplicationErrorCode::InvalidArgument
-                            | ApplicationErrorCode::Unauthorized
-                    ) || (error.code == ApplicationErrorCode::NotFound
-                        && matches!(error.reason, Some(ErrorReason::PeerNotPaired))) =>
+                Ok(result)
+                    if !creates
+                        && !matches!(result, DownloadsResult::Value(value)
+                            if value["accepted"] == true && value.get("deliveryStatus").is_none()) =>
                 {
+                    self.delivery_uncertain = true;
+                    return;
+                }
+                Err(error) if !creates => {
+                    // A bare invalid argument from capture.resolve is a form rejection.
+                    // Downstream dispatch refusals carry explicit delivery evidence.
+                    let invalid_form = error.code == ApplicationErrorCode::InvalidArgument
+                        && error.reason.is_none();
+                    if error.is_dispatch_delivery_uncertain() && !invalid_form {
+                        self.delivery_uncertain = true;
+                        return;
+                    }
                     self.retryable_captures.push(transaction_id);
+                }
+                Err(error) if is_uncertain(error) && !error.dispatch_not_delivered => {
+                    self.delivery_uncertain = true;
+                    return;
                 }
                 _ => {}
             }
         }
+        self.summary.record(&result);
         if creates && let Ok(result) = &result {
             self.created_task_ids.extend(result.created_task_ids());
         }
@@ -1043,6 +1062,10 @@ where
             break;
         }
         let creates = creates_local_task(&command);
+        let dispatch = matches!(
+            &command,
+            DownloadsCommand::RemoteDispatch(_) | DownloadsCommand::LinkDispatch(_)
+        );
         let capture_confirmation = match &command {
             DownloadsCommand::CaptureResolve(params, Some(boundary)) => {
                 Some((params.transaction_id.clone(), boundary.clone()))
@@ -1052,16 +1075,27 @@ where
         let mut future = execute(command);
         match settle(&mut future, &cancel, &sleep).await {
             Settled::Finished(result) => {
-                run.record_command(creates, capture_confirmation.map(|(id, _)| id), result);
+                run.record_command(
+                    creates,
+                    dispatch,
+                    capture_confirmation.map(|(id, _)| id),
+                    result,
+                );
             }
             Settled::Cancelled(settled) => {
                 run.cancelled = true;
                 match settled {
                     Some(result) => {
-                        run.record_command(creates, capture_confirmation.map(|(id, _)| id), result);
+                        run.record_command(
+                            creates,
+                            dispatch,
+                            capture_confirmation.map(|(id, _)| id),
+                            result,
+                        );
                     }
                     None => {
                         run.not_submitted += 1;
+                        run.delivery_uncertain |= dispatch;
                         if let Some((id, boundary)) = capture_confirmation {
                             if boundary.try_claim() {
                                 best_effort.push(dismiss_capture(id));
@@ -1202,19 +1236,21 @@ mod tests {
             let report = block_on(run_submission(
                 NewDownloadSubmission::Remote(submission.clone()),
                 |command| {
-                    match command {
+                    let result = match command {
                         DownloadsCommand::CaptureResolve(params, _) => {
                             assert_eq!(params.route_target.as_deref(), Some("link:fingerprint"));
+                            DownloadsResult::Value(serde_json::json!({"accepted": true}))
                         }
                         DownloadsCommand::SetLocalPreference {
                             key: LAST_DOWNLOAD_TARGET_PREF,
                             value,
                         } => {
                             *stored.borrow_mut() = value.as_str().unwrap().to_owned();
+                            DownloadsResult::Unit
                         }
                         _ => unreachable!(),
-                    }
-                    Box::pin(async { Ok(DownloadsResult::Unit) })
+                    };
+                    Box::pin(async move { Ok(result) })
                 },
                 hooks(),
             ));
@@ -1271,6 +1307,7 @@ mod tests {
             &[
                 "https://a/rejected",
                 "https://a/not-paired",
+                "https://a/known-unavailable",
                 "https://a/missing",
                 "https://a/lost-reply",
                 "https://a/uncertain",
@@ -1282,6 +1319,7 @@ mod tests {
         for (item, id) in submission.items.iter_mut().zip([
             "rejected",
             "not-paired",
+            "known-unavailable",
             "missing",
             "lost-reply",
             "uncertain",
@@ -1303,6 +1341,10 @@ mod tests {
                                 Err(RpcErrorData::new(ApplicationErrorCode::NotFound, false)
                                     .with_reason(ErrorReason::PeerNotPaired))
                             }
+                            "known-unavailable" => {
+                                Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                                    .confirm_dispatch_rejection())
+                            }
                             "missing" => {
                                 Err(RpcErrorData::new(ApplicationErrorCode::NotFound, false))
                             }
@@ -1310,10 +1352,10 @@ mod tests {
                                 Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true))
                             }
                             "uncertain" => Ok(DownloadsResult::Value(
-                                serde_json::json!({"deliveryStatus": "uncertain"}),
+                                serde_json::json!({"accepted": true, "deliveryStatus": "uncertain"}),
                             )),
                             "delivered" => Ok(DownloadsResult::Value(
-                                serde_json::json!({"taskId": "remote"}),
+                                serde_json::json!({"accepted": true}),
                             )),
                             _ => unreachable!(),
                         }
@@ -1325,7 +1367,11 @@ mod tests {
             hooks(),
         ));
 
-        assert_eq!(report.retryable_captures(), ["rejected", "not-paired"]);
+        assert_eq!(
+            report.retryable_captures(),
+            ["rejected", "not-paired", "known-unavailable"]
+        );
+        assert_eq!(report.summary.succeeded, 1);
         assert!(report.delivery_uncertain);
         assert!(report.created_task_ids().is_empty());
     }

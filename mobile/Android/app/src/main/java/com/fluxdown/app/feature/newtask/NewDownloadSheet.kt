@@ -356,7 +356,6 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
             is DeviceRules.SaveDirCheck.Explicit -> check.dir
         }
         val items = form.dispatchItems()
-        val preserveUncertainty = form.hasRoutedEntries
         val session = origin?.session ?: container.session
         form.submitting = true
         form.dispatchFailure = null
@@ -364,7 +363,6 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
         container.appScope.launch {
             val summary = Dispatcher.run(items, target, saveDir, session, container.store.state,
                 isSessionCurrent = { container.session === session && isDraftCurrent() },
-                preserveUncertainty = preserveUncertainty,
             ) { done ->
                 form.dispatchProgress = done to items.size
             }
@@ -373,16 +371,18 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
             val outcome = Dispatcher.outcome(context, summary, target)
             when {
                 outcome.failure == null -> {
-                    haptics.confirm()
-                    outcome.toast?.let { overlays.toast(it, if (summary.uncertain > 0) FluxToastKind.Warn else FluxToastKind.Success, FluxIcons.Send) }
+                    if (outcome.warning) {
+                        haptics.reject()
+                        outcome.toast?.let { overlays.toast(it, FluxToastKind.Warn) }
+                    } else {
+                        haptics.confirm()
+                        outcome.toast?.let { overlays.toast(it, FluxToastKind.Success, FluxIcons.Send) }
+                    }
                     dismiss()
                 }
                 else -> {
                     haptics.reject()
-                    if (summary.uncertain > 0) {
-                        overlays.toast(context.str(R.string.captureRoutingDeliveryUncertain), FluxToastKind.Warn)
-                    }
-                    if (outcome.partial) outcome.toast?.let { overlays.toast(it, FluxToastKind.Warn) }
+                    outcome.toast?.let { overlays.toast(it, FluxToastKind.Warn) }
                     form.retain(summary.failedEntries)
                     form.dispatchFailure = outcome.failure
                 }

@@ -15,7 +15,6 @@ import {
   LOCAL_TARGET,
   localCaptureSaveDir,
   markUnsentCaptures,
-  rawDispatchError,
   reconcileCaptures,
   remainingCaptureGroups,
   remoteDispatchParams,
@@ -176,7 +175,7 @@ test('a restart retires the lost receipt but cannot turn never-sent captures int
   const later = { ...first, transactionId: 'later', url: 'https://host.test/later' }
   const captures = [first, unsent, later]
   const summary = await dispatchSequentially(captures, async (capture) => {
-    if (capture === first) return rawDispatchError(transportError('no receipt', 'timeout', 'receiptLost'))
+    if (capture === first) throw transportError('no receipt', 'timeout', 'receiptLost')
     throw transportError('not connected', 'unavailable', 'notSent')
   }, new AbortController().signal, () => {})
   expect(summary.uncertain).toEqual([first])
@@ -205,13 +204,6 @@ test('an oversized range does not erase the previously inferred destination', ()
   expect(inferredDestinationStillApplies('cloud:dev', [capture], draft.entries, draft.rangeLimitExceeded)).toBe(true)
   const removed = parseManualInput('https://host.test/other.mp4')
   expect(inferredDestinationStillApplies('cloud:dev', [capture], removed.entries, removed.rangeLimitExceeded)).toBe(false)
-})
-
-test('raw dispatch retries require a definite rejection, not a lost or unavailable receipt', () => {
-  const rpcError = (code: 'conflict' | 'unavailable') => new RpcError({ code: -32000, message: code, data: { code, retryable: true } })
-  expect(() => rawDispatchError(rpcError('conflict'))).toThrow('conflict')
-  expect(rawDispatchError(rpcError('unavailable'))).toBe('uncertain')
-  expect(rawDispatchError(transportError('no receipt', 'timeout', 'receiptLost'))).toBe('uncertain')
 })
 
 describe('远端保存目录校验', () => {
@@ -382,12 +374,51 @@ describe('目标列表', () => {
       await Promise.resolve()
       if (url === 'second') {
         controller.abort()
-        return 'uncertain'
+        return undefined
       }
+      return `task-${url}`
     }, controller.signal, (done) => progress.push(done))
     expect(sent).toEqual(['first', 'second'])
     expect(progress).toEqual([1, 2])
     expect(result).toEqual({ ok: 1, failed: [], uncertain: ['second'], unsent: ['third'], disconnected: false })
+  })
+
+  test('retains only proven refusals after a mixed dispatch batch', async () => {
+    const unavailable = (reason?: 'dispatchDeliveryUncertain' | 'targetDeviceOffline' | 'rateLimited', dispatchNotDelivered = false) =>
+      new RpcError({ code: -32000, message: 'unavailable', data: { code: 'unavailable', retryable: true, reason, dispatchNotDelivered } })
+    const responses = [
+      ['accepted', 'task-id'],
+      ['capture-accepted', true],
+      ['malformed', ' '],
+      ['timeout', transportError('timed out', 'timeout', 'receiptLost')],
+      ['legacy-unavailable', unavailable()],
+      ['not-delivered', unavailable(undefined, true)],
+      ['legacy-rate-limit', unavailable('rateLimited')],
+      ['confirmed-rate-limit', unavailable('rateLimited', true)],
+      ['legacy-invalid', new RpcError({ code: -32000, message: 'invalid argument', data: { code: 'invalidArgument', retryable: false } })],
+      ['legacy-not-found', new RpcError({ code: -32000, message: 'not found', data: { code: 'notFound', retryable: false } })],
+      ['legacy-unauthorized', new RpcError({ code: -32000, message: 'unauthorized', data: { code: 'unauthorized', retryable: false, reason: 'sessionExpired' } })],
+      ['uncertain', unavailable('dispatchDeliveryUncertain', true)],
+      ['offline', unavailable('targetDeviceOffline')],
+      ['broken-error', new RpcError({ code: -32000, message: 'malformed failure' })],
+      ['remote-code-collision', new RpcError({ code: -32001, message: 'remote failure' })],
+      ['future-reason', new RpcError({ code: -32000, message: 'unknown', data: JSON.parse('{"code":"invalidArgument","reason":"futureReason","retryable":false}') })],
+      ['known-refusal', new RpcError({ code: -32000, message: 'directory', data: { code: 'invalidArgument', retryable: false, reason: 'saveDirUnavailable' } })],
+      ['invalid-params', new RpcError({ code: -32602, message: 'invalid params' })],
+    ] as const
+    const sent: string[] = []
+    const result = await dispatchSequentially(responses, async ([item, reply]) => {
+      sent.push(item)
+      if (reply instanceof RpcError) throw reply
+      return reply
+    }, new AbortController().signal, () => {})
+    expect(sent).toEqual(responses.map(([item]) => item))
+    expect(result.ok).toBe(2)
+    expect(result.uncertain.map(([item]) => item)).toEqual([
+      'malformed', 'timeout', 'legacy-unavailable', 'legacy-rate-limit', 'legacy-invalid', 'legacy-not-found',
+      'legacy-unauthorized', 'uncertain', 'broken-error', 'remote-code-collision', 'future-reason',
+    ])
+    expect(result.failed.map(({ item: [item] }) => item)).toEqual(['not-delivered', 'confirmed-rate-limit', 'offline', 'known-refusal', 'invalid-params'])
   })
 
   test('a lost receipt does not hide URLs that never went out after disconnect', async () => {
@@ -395,9 +426,9 @@ describe('目标列表', () => {
     const attempted: string[] = []
     const result = await dispatchSequentially(urls, async (url) => {
       attempted.push(url)
-      return url === urls[0]
-        ? rawDispatchError(transportError('no receipt', 'timeout', 'receiptLost'))
-        : rawDispatchError(transportError('not connected', 'unavailable', 'notSent'))
+      throw url === urls[0]
+        ? transportError('no receipt', 'timeout', 'receiptLost')
+        : transportError('not connected', 'unavailable', 'notSent')
     }, new AbortController().signal, () => {})
     expect(attempted).toEqual(urls.slice(0, 2))
     expect(result).toEqual({ ok: 0, failed: [], uncertain: [urls[0]], unsent: urls.slice(1), disconnected: true })
@@ -408,7 +439,7 @@ describe('目标列表', () => {
     const attempted: string[] = []
     const result = await dispatchSequentially(urls, async (url) => {
       attempted.push(url)
-      return rawDispatchError(transportError('connection closed', 'unavailable', 'receiptLost'))
+      throw transportError('connection closed', 'unavailable', 'receiptLost')
     }, new AbortController().signal, () => {})
     expect(attempted).toEqual(urls.slice(0, 1))
     expect(result).toEqual({ ok: 0, failed: [], uncertain: [urls[0]], unsent: urls.slice(1), disconnected: true })

@@ -2109,7 +2109,7 @@ impl RemoteTaskService {
             .cloud
             .at_epoch(epoch)
             .dispatch_remote(
-                &json!({
+                json!({
                     "deviceId": local_device,
                     "toDevice": params.to_device,
                     "url": params.url,
@@ -2118,9 +2118,35 @@ impl RemoteTaskService {
                 }),
                 may_have_sent,
             )
-            .await?;
-        let task_value = value.get("task").cloned().unwrap_or(value);
-        let task = serde_json::from_value::<RemoteTaskDto>(task_value)?;
+            .await
+            .map_err(|failure| match failure {
+                CloudRequestFailure::NotDelivered(error) => RemoteError::Cloud(error),
+                CloudRequestFailure::Uncertain(error) => {
+                    RemoteError::Cloud(error).with_uncertain_delivery()
+                }
+            })?;
+        let task_value = match value {
+            Value::Object(mut object) => object.remove("task").unwrap_or(Value::Object(object)),
+            value => value,
+        };
+        let task = serde_json::from_value::<RemoteTaskDto>(task_value)
+            .map_err(|error| RemoteError::Json(error).with_uncertain_delivery())?;
+        if task.id.trim().is_empty() {
+            return Err(
+                RemoteError::Protocol("empty task ID in dispatch receipt".to_owned())
+                    .with_uncertain_delivery(),
+            );
+        }
+        // Older cloud builds may omit these fields, but a contradictory receipt
+        // does not confirm this dispatch.
+        if (!task.to_device.is_empty() && task.to_device != params.to_device)
+            || (!task.from_device.is_empty() && task.from_device != local_device)
+        {
+            return Err(
+                RemoteError::Protocol("device mismatch in dispatch receipt".to_owned())
+                    .with_uncertain_delivery(),
+            );
+        }
         // 立即进入投影：UI 不必等云端推送。
         match self.upsert_task(task.clone(), epoch).await {
             Ok(()) => {}
@@ -2653,21 +2679,8 @@ impl RemoteError {
         }
     }
 
-    /// The tracked dispatch contract exposes only explicit refusals as safe to retry.
-    pub(crate) fn into_dispatch_rpc_error(self, may_have_sent: bool) -> RpcErrorData {
-        use fluxdown_protocol::ApplicationErrorCode as Code;
-        let mut data = self.into_rpc_error();
-        if may_have_sent {
-            return RpcErrorData::new(Code::Unavailable, false);
-        }
-        if !matches!(
-            data.code,
-            Code::InvalidArgument | Code::Unauthorized | Code::Conflict
-        ) {
-            data.code = Code::Conflict;
-            data.retryable = false;
-        }
-        data
+    pub(crate) fn into_dispatch_rpc_error(self) -> RpcErrorData {
+        self.into_rpc_error().confirm_dispatch_rejection()
     }
 
     /// 本机 RPC 错误详情（网关单指令与批量指令共用）；原始消息只进日志。
@@ -6213,18 +6226,25 @@ mod tests {
             ("missing-id", ErrorReason::DispatchDeliveryUncertain),
             ("wrong-device", ErrorReason::DispatchDeliveryUncertain),
         ] {
+            let mut may_have_sent = false;
             let error = harness
                 .service
-                .dispatch(RemoteDispatchParams {
-                    to_device: target.to_owned(),
-                    url: "https://example.test/file".to_owned(),
-                    file_name: None,
-                    save_dir: None,
-                })
+                .dispatch_with_delivery(
+                    RemoteDispatchParams {
+                        to_device: target.to_owned(),
+                        url: "https://example.test/file".to_owned(),
+                        file_name: None,
+                        save_dir: None,
+                    },
+                    Some(&mut may_have_sent),
+                )
                 .await
                 .expect_err("no verified receipt");
-            let data = error.into_rpc_error().confirm_dispatch_rejection();
+            let data = error.into_dispatch_rpc_error();
+            let uncertain = expected == ErrorReason::DispatchDeliveryUncertain;
             assert_eq!(data.reason, Some(expected), "{target}");
+            assert_eq!(data.dispatch_not_delivered, !uncertain, "{target}");
+            assert_eq!(may_have_sent, uncertain, "{target}");
         }
         assert!(harness.service.tasks().await.is_empty());
         let confirmed = harness

@@ -944,7 +944,7 @@ private struct NewDownloadContent: View {
                     completed.insert(request.url)
                     successes += 1
                 } catch {
-                    if isCapture, DispatchSummary.receiptUncertain(error) {
+                    if isCapture, [.unavailable, .timeout, .cancelled, .internal].contains(error.code) {
                         completed.insert(request.url)
                         uncertain = true
                     } else {
@@ -1031,15 +1031,12 @@ private struct NewDownloadContent: View {
                 form.submitting = false
             }
             let summary = await Dispatcher.run(
-                items, to: target, saveDir: saveDir, agent: agent, preserveUncertainty: isCapture,
+                items, to: target, saveDir: saveDir, agent: agent,
                 canSend: { !isCapture || (draftHost.matches(container) && !state.isReadOnly) }
             ) { done in
                 dispatchProgress = (done, items.count)
             }
             if isCapture, !draftHost.matches(container) { return }
-            if summary.failures > 0, summary.uncertain > 0 {
-                toasts.show(text: L("captureRoutingDeliveryUncertain"), tone: .warning)
-            }
             guard let failure = Dispatcher.announce(summary, target: target, toasts: toasts) else {
                 close()
                 return

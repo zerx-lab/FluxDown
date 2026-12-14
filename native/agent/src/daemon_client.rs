@@ -338,15 +338,32 @@ pub enum DaemonClientEvent {
     Fatal(RpcErrorData),
 }
 
+#[derive(Debug)]
+pub(crate) enum DaemonCallFailure {
+    NotSent(RpcErrorObject),
+    Rejected(RpcErrorObject),
+    Uncertain(RpcErrorObject),
+}
+
+impl DaemonCallFailure {
+    pub(crate) fn into_object(self) -> RpcErrorObject {
+        match self {
+            Self::NotSent(error) | Self::Rejected(error) | Self::Uncertain(error) => error,
+        }
+    }
+}
+
 pub(crate) enum CaptureCallError {
     NotSent,
     Daemon(RpcErrorData),
 }
 
+type CallAck = oneshot::Sender<Result<Value, DaemonCallFailure>>;
+
 struct ClientCommand {
     method: String,
     params: Option<Value>,
-    ack: oneshot::Sender<Result<Value, RpcErrorObject>>,
+    ack: CallAck,
     deadline: Option<tokio::time::Instant>,
 }
 
@@ -461,12 +478,35 @@ impl DaemonClient {
         method: &str,
         params: Option<P>,
     ) -> Result<R, RpcErrorObject> {
-        let response = self.enqueue_call(method, params, None).await?;
+        self.call_classified(method, params)
+            .await
+            .map_err(DaemonCallFailure::into_object)
+    }
+
+    /// Preserve whether a failed call reached the send boundary.
+    pub(crate) async fn call_classified<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Option<P>,
+    ) -> Result<R, DaemonCallFailure> {
+        self.call_classified_before_enqueue(method, params, std::future::ready(Some(())))
+            .await
+    }
+
+    /// Acquire the commit guard after waiting for queue space and hold it through enqueue.
+    pub(crate) async fn call_classified_before_enqueue<P: Serialize, R: DeserializeOwned, G>(
+        &self,
+        method: &str,
+        params: Option<P>,
+        before_enqueue: impl Future<Output = Option<G>>,
+    ) -> Result<R, DaemonCallFailure> {
+        let response = self
+            .enqueue_call(method, params, None, before_enqueue)
+            .await?;
         decode_call_response(response.await)
     }
 
-    /// Before `send` completes, no daemon can have received this command. After
-    /// enqueue, dropping the waiter or losing the connection proves nothing.
+    /// Bound capture enqueue and acknowledgement by the same deadline.
     pub(crate) async fn capture_call<P: Serialize, R: DeserializeOwned>(
         &self,
         method: &str,
@@ -478,24 +518,36 @@ impl DaemonClient {
         }
         let response = tokio::time::timeout_at(
             deadline,
-            self.enqueue_call(method, Some(params), Some(deadline)),
+            self.enqueue_call(
+                method,
+                Some(params),
+                Some(deadline),
+                std::future::ready(Some(())),
+            ),
         )
         .await
         .map_err(|_| CaptureCallError::NotSent)?
         .map_err(|_| CaptureCallError::NotSent)?;
+        let uncertain = || CaptureCallError::Daemon(RpcErrorData::dispatch_delivery_uncertain());
         let reply = tokio::time::timeout_at(deadline, response)
             .await
-            .map_err(|_| CaptureCallError::Daemon(unavailable_error()))?;
-        decode_call_response(reply)
-            .map_err(|error| CaptureCallError::Daemon(error.data.unwrap_or_else(internal_error)))
+            .map_err(|_| uncertain())?;
+        decode_call_response(reply).map_err(|error| match error {
+            DaemonCallFailure::NotSent(_) => CaptureCallError::NotSent,
+            DaemonCallFailure::Rejected(error) => {
+                CaptureCallError::Daemon(error.data.unwrap_or_else(internal_error))
+            }
+            DaemonCallFailure::Uncertain(_) => uncertain(),
+        })
     }
 
-    async fn enqueue_call<P: Serialize>(
+    async fn enqueue_call<P: Serialize, G>(
         &self,
         method: &str,
         params: Option<P>,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<oneshot::Receiver<Result<Value, RpcErrorObject>>, RpcErrorObject> {
+        before_enqueue: impl Future<Output = Option<G>>,
+    ) -> Result<oneshot::Receiver<Result<Value, DaemonCallFailure>>, DaemonCallFailure> {
         if !self.is_connected() && !self.settled.load(Ordering::Acquire) {
             tokio::select! {
                 _ = self.cancel.cancelled() => {}
@@ -516,16 +568,23 @@ impl DaemonClient {
             })?),
             None => None,
         };
-        let (ack, response) = oneshot::channel();
-        self.commands
-            .send(ClientCommand {
-                method: method.to_owned(),
-                params,
-                ack,
-                deadline,
-            })
+        let permit = self
+            .commands
+            .reserve()
             .await
-            .map_err(|_| unavailable_object())?;
+            .map_err(|_| DaemonCallFailure::NotSent(unavailable_object()))?;
+        let (ack, response) = oneshot::channel();
+        let command = ClientCommand {
+            method: method.to_owned(),
+            params,
+            ack,
+            deadline,
+        };
+        let guard = before_enqueue
+            .await
+            .ok_or_else(|| DaemonCallFailure::NotSent(unavailable_object()))?;
+        permit.send(command);
+        drop(guard);
         Ok(response)
     }
 
@@ -556,11 +615,15 @@ impl DaemonClient {
 }
 
 fn decode_call_response<R: DeserializeOwned>(
-    reply: Result<Result<Value, RpcErrorObject>, oneshot::error::RecvError>,
-) -> Result<R, RpcErrorObject> {
-    let value = reply.map_err(|_| unavailable_object())??;
-    serde_json::from_value(value)
-        .map_err(|_| RpcErrorObject::application("invalid daemon result", internal_error()))
+    reply: Result<Result<Value, DaemonCallFailure>, oneshot::error::RecvError>,
+) -> Result<R, DaemonCallFailure> {
+    let value = reply.map_err(|_| DaemonCallFailure::Uncertain(unavailable_object()))??;
+    serde_json::from_value(value).map_err(|_| {
+        DaemonCallFailure::Uncertain(RpcErrorObject::application(
+            "invalid daemon result",
+            internal_error(),
+        ))
+    })
 }
 
 /// 重连任务退出（协议不兼容 / 致命错误）时结束首次连接等待，调用方不再空等到上限。
@@ -587,7 +650,7 @@ impl Drop for SettleOnExit {
 pub(crate) type RecordedCalls = Arc<tokio::sync::Mutex<Vec<(String, Option<Value>)>>>;
 
 #[cfg(test)]
-pub(crate) type CapturedCalls = mpsc::Receiver<oneshot::Sender<Result<Value, RpcErrorObject>>>;
+pub(crate) type CapturedCalls = mpsc::Receiver<CallAck>;
 
 #[cfg(test)]
 impl DaemonClient {
@@ -1347,7 +1410,9 @@ async fn drive_link(
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(()); };
                 if command.deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
-                    drop(command.ack);
+                    if command.ack.send(Err(DaemonCallFailure::NotSent(unavailable_object()))).is_err() {
+                        tracing::trace!("expired capture caller dropped its response receiver");
+                    }
                     continue;
                 }
                 let id = link.next_id;
@@ -1901,7 +1966,7 @@ mod tests {
         drop(calls.recv().await.expect("command was enqueued"));
         assert!(matches!(
             call.await,
-            Err(super::CaptureCallError::Daemon(_))
+            Err(super::CaptureCallError::Daemon(error)) if error.is_dispatch_delivery_uncertain()
         ));
     }
 
@@ -1950,10 +2015,13 @@ mod tests {
 
         let mut enqueued = false;
         {
-            let call = std::pin::pin!(client.call_with_delivery::<(), serde_json::Value>(
+            let call = std::pin::pin!(client.call_classified_before_enqueue::<(), Value, _>(
                 method::DAEMON_TASK_CREATE,
                 None,
-                Some(&mut enqueued),
+                async {
+                    enqueued = true;
+                    Some(())
+                },
             ));
             assert!(futures_util::poll!(call).is_pending(), "waiting for reply");
         }
@@ -1964,10 +2032,13 @@ mod tests {
 
         let mut waiting = false;
         {
-            let call = std::pin::pin!(client.call_with_delivery::<(), serde_json::Value>(
+            let call = std::pin::pin!(client.call_classified_before_enqueue::<(), Value, _>(
                 method::DAEMON_TASK_CREATE,
                 None,
-                Some(&mut waiting),
+                async {
+                    waiting = true;
+                    Some(())
+                },
             ));
             assert!(
                 futures_util::poll!(call).is_pending(),

@@ -102,8 +102,7 @@ impl CaptureService {
         })
     }
 
-    /// Errors after handing a mutation to the baseline transport cannot safely invite
-    /// replay: the transport does not always distinguish rejection from lost receipts.
+    /// Keep the capture available only when the transport proves it was not delivered.
     async fn dispatch_routed(
         &self,
         target: &str,
@@ -115,7 +114,8 @@ impl CaptureService {
         let unavailable = || {
             CaptureError::Daemon(
                 RpcErrorData::new(ApplicationErrorCode::Conflict, false)
-                    .with_reason(fluxdown_protocol::ErrorReason::TargetDeviceOffline),
+                    .with_reason(fluxdown_protocol::ErrorReason::TargetDeviceOffline)
+                    .confirm_dispatch_rejection(),
             )
         };
         let dispatch = self.dispatch.as_ref().ok_or_else(unavailable)?;
@@ -141,13 +141,14 @@ impl CaptureService {
                 .await
             {
                 Ok(_) => true,
-                Err(error) if !*may_have_sent => {
-                    return Err(CaptureError::Daemon(crate::link::rpc_error(
-                        &error,
-                        crate::link::ErrorContext::Dispatch,
-                    )));
+                Err(error) => {
+                    let error = crate::link::rpc_error(&error, crate::link::ErrorContext::Peer)
+                        .confirm_dispatch_rejection();
+                    if !error.is_dispatch_delivery_uncertain() {
+                        return Err(CaptureError::Daemon(error));
+                    }
+                    false
                 }
-                Err(_) => false,
             }
         } else if let Some(id) = target.strip_prefix("cloud:") {
             match dispatch
@@ -164,10 +165,13 @@ impl CaptureService {
                 .await
             {
                 Ok(_) => true,
-                Err(error) if !*may_have_sent => {
-                    return Err(CaptureError::Daemon(error.into_dispatch_rpc_error(false)));
+                Err(error) => {
+                    let error = error.into_dispatch_rpc_error();
+                    if !error.is_dispatch_delivery_uncertain() {
+                        return Err(CaptureError::Daemon(error));
+                    }
+                    false
                 }
-                Err(_) => false,
             }
         } else {
             return Err(unavailable());

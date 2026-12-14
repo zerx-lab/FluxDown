@@ -13,29 +13,45 @@ interface BatchDispatch {
   sendCandidate(tabId: number, candidateId: string, variantId: string | undefined, target: Target): Promise<SendResult>;
   sendResources(tabId: number, resourceIds: string[], target: Target): Promise<SendResult>;
   sendUrlChunk(urls: string[], referrer: string | undefined, tabId: number | undefined, target: Target): Promise<SendResult>;
+  formatWarning(counts: IssueCounts): string | undefined;
 }
 
-type BatchIssue = Pick<SendResult, "deliveryUncertain" | "warning">;
+type IssueCounts = Required<Pick<SendResult, "failedCount" | "uncertainCount" | "pendingCount">>;
 
-function recordIssue(issue: BatchIssue, { deliveryUncertain, warning }: SendResult): void {
-  if (deliveryUncertain && !issue.deliveryUncertain) {
-    issue.deliveryUncertain = true;
-    // Without a specific uncertainty warning, let the UI show its uncertainty fallback.
-    issue.warning = warning;
-  } else if (deliveryUncertain === issue.deliveryUncertain && warning) {
-    issue.warning ??= warning;
-  }
+function batchOutcome(formatWarning: BatchDispatch["formatWarning"]) {
+  const counts: IssueCounts = { failedCount: 0, uncertainCount: 0, pendingCount: 0 };
+  let acknowledged = false;
+  return {
+    add(result: SendResult, size: number) {
+      const pending = result.pendingCount ?? 0;
+      const uncertain = result.uncertainCount || (result.deliveryUncertain
+        ? Math.max(0, size - pending - (result.failedCount ?? 0))
+        : 0);
+      const failed = result.failedCount ?? (!result.success && !result.deliveryUncertain
+        ? Math.max(0, size - pending - uncertain)
+        : 0);
+      counts.pendingCount += pending;
+      counts.uncertainCount += uncertain;
+      counts.failedCount += failed;
+      acknowledged ||= result.success;
+    },
+    finish(result: SendResult, unsent = 0): SendResult {
+      // A stopped batch leaves its unattempted links undelivered too.
+      counts.failedCount += unsent;
+      const { failedCount, uncertainCount, pendingCount } = counts;
+      if (!failedCount && !uncertainCount && !pendingCount) return result;
+      const warning = acknowledged || pendingCount || uncertainCount ? formatWarning(counts) : result.warning;
+      return {
+        ...result,
+        ...counts,
+        ...(uncertainCount ? { deliveryUncertain: true } : {}),
+        ...(warning ? { warning } : {}),
+      };
+    },
+  };
 }
 
-function withIssue(result: SendResult, issue: BatchIssue): SendResult {
-  // A confirmed rejection must not inherit a previous chunk's pending confirmation toast.
-  if (!result.success && !issue.deliveryUncertain) return result;
-  const summary = { ...result, ...issue };
-  if (summary.warning === undefined) delete summary.warning;
-  return summary;
-}
-
-export function createManualBatches({ chooseTarget, sendCandidate, sendResources, sendUrlChunk }: BatchDispatch) {
+export function createManualBatches({ chooseTarget, sendCandidate, sendResources, sendUrlChunk, formatWarning }: BatchDispatch) {
   return {
     async downloadSelection(tabId: number, candidates: CandidateSelection[], resourceIds: string[]): Promise<SendResult> {
       if (candidates.length === 0 && resourceIds.length === 0) return { success: true };
@@ -43,18 +59,18 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
       if (target === null) return CANCELLED_SELECTION;
 
       let failure: SendResult | undefined;
-      const issue: BatchIssue = {};
+      const outcome = batchOutcome(formatWarning);
       for (const { candidateId, variantId } of candidates) {
         const result = await sendCandidate(tabId, candidateId, variantId, target);
-        recordIssue(issue, result);
+        outcome.add(result, 1);
         if (!result.success) failure ??= result;
       }
       if (resourceIds.length > 0) {
         const result = await sendResources(tabId, resourceIds, target);
-        recordIssue(issue, result);
+        outcome.add(result, resourceIds.length);
         if (!result.success) failure ??= result;
       }
-      return withIssue(failure ?? { success: true }, issue);
+      return outcome.finish(failure ?? { success: true });
     },
 
     async downloadManualUrls(
@@ -69,14 +85,15 @@ export function createManualBatches({ chooseTarget, sendCandidate, sendResources
       if (target === null) return CANCELLED_SELECTION;
 
       if (uniqueUrls.length <= BATCH_LIMIT) return sendUrlChunk(uniqueUrls, referrer, tabId, target);
+      const outcome = batchOutcome(formatWarning);
       let result: SendResult = { success: true };
-      const issue: BatchIssue = {};
       for (let i = 0; i < uniqueUrls.length; i += BATCH_LIMIT) {
-        result = await sendUrlChunk(uniqueUrls.slice(i, i + BATCH_LIMIT), referrer, tabId, target);
-        recordIssue(issue, result);
-        if (!result.success) break;
+        const chunk = uniqueUrls.slice(i, i + BATCH_LIMIT);
+        result = await sendUrlChunk(chunk, referrer, tabId, target);
+        outcome.add(result, chunk.length);
+        if (!result.success) return outcome.finish(result, uniqueUrls.length - i - chunk.length);
       }
-      return withIssue(result, issue);
+      return outcome.finish(result);
     },
   };
 }

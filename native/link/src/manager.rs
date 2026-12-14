@@ -1427,7 +1427,7 @@ impl LinkManager {
         url: &str,
         save_dir: Option<&str>,
         file_name: Option<&str>,
-        may_have_sent: Option<&mut bool>,
+        mut may_have_sent: Option<&mut bool>,
     ) -> LinkResult<String> {
         let record = self.active_record(fingerprint).await?;
         let conn = self.transport.connect(&record).await?;
@@ -1448,7 +1448,7 @@ impl LinkManager {
                 LINK_TASKS_PATH,
                 &plaintext,
                 Duration::from_secs(15),
-                may_have_sent,
+                may_have_sent.as_deref_mut(),
             )
             .await?;
         let json: serde_json::Value = serde_json::from_slice(&reply).map_err(|_| {
@@ -1458,6 +1458,9 @@ impl LinkManager {
             if json.get("taskId").is_none()
                 && let Ok(refusal) = LinkTaskRefusal::deserialize(refusal)
             {
+                if let Some(sent) = may_have_sent {
+                    *sent = false;
+                }
                 return Err(refusal.into_error());
             }
             return Err(dispatch_delivery_uncertain(LinkError::Io(
@@ -1493,7 +1496,7 @@ impl LinkManager {
         path: &str,
         plaintext: &[u8],
         timeout: Duration,
-        may_have_sent: Option<&mut bool>,
+        mut may_have_sent: Option<&mut bool>,
     ) -> LinkResult<Vec<u8>> {
         if conn.link_protocol < LINK_PROTOCOL_VERSION {
             return Err(LinkError::PeerOutdated);
@@ -1531,21 +1534,20 @@ impl LinkManager {
             .timeout(timeout)
             .build()
             .map_err(|e| send_failure(&e))?;
-        if let Some(sent) = may_have_sent {
+        if let Some(sent) = may_have_sent.as_deref_mut() {
             *sent = true;
         }
-        let resp = self
-            .client
-            .execute(request)
-            .await
-            .map_err(|error| {
-                let failure = send_failure(&error);
-                if error.is_connect() || error.is_builder() {
-                    failure
-                } else {
-                    uncertain(failure)
+        let resp = self.client.execute(request).await.map_err(|error| {
+            let failure = send_failure(&error);
+            if error.is_connect() || error.is_builder() {
+                if let Some(sent) = may_have_sent {
+                    *sent = false;
                 }
-            })?;
+                failure
+            } else {
+                uncertain(failure)
+            }
+        })?;
         if !resp.status().is_success() {
             // An intermediary can generate an unsealed HTTP error even after the POST
             // reached its destination. Use it for diagnosis, not proof of non-delivery.
@@ -1561,10 +1563,10 @@ impl LinkManager {
             .await
             .map_err(|error| uncertain(send_failure(&error)))?;
         if !enc_ok {
-            return Err(LinkError::Io("missing authenticated link response".into()));
+            return Err(uncertain(LinkError::Unauthorized));
         }
         open_link_body(&aead_key, &response_aad(&exchange), &body)
-            .ok_or_else(|| LinkError::Io("invalid authenticated link response".into()))
+            .ok_or_else(|| uncertain(LinkError::Unauthorized))
     }
 
     /// 组装本机经信息交换自报的 [`PeerInfo`]：名称 / 平台 / 版本 / 云设备 ID 取自本机自报信息，

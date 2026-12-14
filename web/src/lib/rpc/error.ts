@@ -66,13 +66,12 @@ export function transportError(
   requestDelivery: RequestDelivery,
   method?: string,
 ): RpcError {
-  return new RpcError({
+  return new TransportError({
     code: TRANSPORT_ERROR_CODE,
     message,
     data: { code: appCode, retryable: true },
     requestDelivery,
     method,
-    replyLost,
   })
 }
 

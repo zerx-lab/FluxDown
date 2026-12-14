@@ -1,7 +1,14 @@
 // 新建下载「下载到」目标：本服务器 / 云账号其他设备 / 已配对局域网设备的纯规则（校验、下发参数、汇总）。
 
-import { RpcError } from '../../../lib/rpc/error'
+import { RpcError, TransportError } from '../../../lib/rpc/error'
 import { isAbsolutePath } from '../../../lib/rpc/protocol/agent'
+import {
+  APPLICATION_ERROR_CODE,
+  INVALID_PARAMS_CODE,
+  INVALID_REQUEST_CODE,
+  METHOD_NOT_FOUND_CODE,
+  PARSE_ERROR_CODE,
+} from '../../../lib/rpc/protocol/error'
 import type {
   CaptureResolveParams,
   CloudDevice,
@@ -259,38 +266,37 @@ export function linkDispatchParams(fingerprint: string, input: DispatchInput, sa
   return { fingerprint, url: input.url, ...optionalFields(input, saveDir) }
 }
 
-function isDispatchRejection(error: unknown): boolean {
-  if (!(error instanceof RpcError)) return false
+function isDispatchDeliveryUncertain(error: unknown): boolean {
+  if (!(error instanceof RpcError)) return true
+  if (error instanceof TransportError) return error.requestDelivery === 'receiptLost'
+  if (error.code !== APPLICATION_ERROR_CODE) {
+    return error.data !== undefined || ![PARSE_ERROR_CODE, INVALID_REQUEST_CODE, METHOD_NOT_FOUND_CODE, INVALID_PARAMS_CODE].includes(error.code)
+  }
+  if (error.reason === 'dispatchDeliveryUncertain') return true
+  if (error.data?.dispatchNotDelivered === true || error.reason === 'targetDeviceOffline') return false
+  if (error.reason === 'pairingNotFluxDown' || error.reason === 'rateLimited' || error.reason === 'sessionExpired' ||
+    (error.appCode === 'unauthorized' &&
+      (error.reason === 'peerNotPaired' || error.reason === 'peerClockSkew'))) return true
   switch (error.appCode) {
-    case 'invalidArgument':
+    case 'protocolIncompatible':
     case 'unauthorized':
-    case 'notFound':
     case 'conflict':
     case 'unsupported':
-      return true
-    default:
       return false
+    case 'invalidArgument':
+    case 'notFound':
+      // Only recognized legacy dispatch refusals prove non-delivery.
+      return error.reason !== 'saveDirUnavailable' && error.reason !== 'peerNotPaired' &&
+        error.reason !== 'peerOutdated' && error.reason !== 'remoteTaskGone' && error.reason !== 'taskDeviceMismatch'
+    default:
+      return true
   }
-}
-
-function lostConnectionAfterSend(error: unknown): boolean {
-  return error instanceof RpcError && error.requestDelivery === 'receiptLost' && error.appCode === 'unavailable'
-}
-
-export function uncertainDispatch(error: unknown): 'uncertain' | 'uncertainDisconnected' {
-  return lostConnectionAfterSend(error) ? 'uncertainDisconnected' : 'uncertain'
-}
-
-/** Without a capture transaction, retry only if the request was never sent or was definitely rejected. */
-export function rawDispatchError(error: unknown): ReturnType<typeof uncertainDispatch> {
-  if ((error instanceof RpcError && error.requestDelivery === 'notSent') || isDispatchRejection(error)) throw error
-  return uncertainDispatch(error)
 }
 
 /** Each dispatch uses the same serial gateway lane. Await its reply before sending the next. */
 export async function dispatchSequentially<T>(
   items: readonly T[],
-  send: (item: T) => Promise<void | ReturnType<typeof uncertainDispatch>>,
+  send: (item: T) => Promise<string | true | undefined>,
   signal: AbortSignal,
   onProgress: (done: number, failed: number) => void,
 ) {
@@ -301,16 +307,18 @@ export async function dispatchSequentially<T>(
   for (const item of items) {
     if (signal.aborted) break
     try {
-      const result = await send(item)
-      if (result) uncertain.push(item)
-      disconnected = result === 'uncertainDisconnected'
+      // Routed confirmations use an explicit acceptance flag; ordinary dispatches return a task ID.
+      const receipt = await send(item)
+      if (receipt !== true && (typeof receipt !== 'string' || !receipt.trim())) uncertain.push(item)
     } catch (reason) {
-      if (reason instanceof RpcError && reason.requestDelivery === 'notSent') {
+      if (reason instanceof TransportError && reason.requestDelivery === 'notSent') {
         disconnected = true
         break
       }
-      failed.push({ item, reason })
-      disconnected = lostConnectionAfterSend(reason)
+      if (isDispatchDeliveryUncertain(reason)) uncertain.push(item)
+      else failed.push({ item, reason })
+      disconnected = reason instanceof TransportError &&
+        reason.requestDelivery === 'receiptLost' && reason.appCode === 'unavailable'
     }
     onProgress(++done, failed.length)
     if (disconnected) break

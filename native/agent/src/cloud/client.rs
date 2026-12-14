@@ -91,9 +91,11 @@ pub(crate) enum RequestBody {
     },
 }
 
-struct CreateDelivery<'a> {
-    may_have_sent: &'a mut bool,
-    endpoint_refused: fn(&CloudError) -> bool,
+#[derive(Default)]
+struct SendOptions<'a> {
+    epoch: Option<RequestEpoch>,
+    timeout: Option<Duration>,
+    may_have_sent: Option<&'a mut bool>,
 }
 
 fn cloud_http_builder() -> reqwest::ClientBuilder {
@@ -407,34 +409,8 @@ impl CloudClient {
             path,
             body.map(RequestBody::Json),
             epoch,
-            Some(timeout),
-            None,
-        )
-        .await
-    }
-
-    /// 跟踪一次创建请求是否可能已送达；刷新令牌失败不算发过创建请求。
-    pub(crate) async fn authenticated_create_epoch<P: Serialize, R: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &P,
-        epoch: RequestEpoch,
-        timeout: Option<Duration>,
-        may_have_sent: &mut bool,
-        endpoint_refused: fn(&CloudError) -> bool,
-    ) -> Result<R, CloudError> {
-        let body =
-            serde_json::to_value(body).map_err(|error| CloudError::invalid(error.to_string()))?;
-        self.authenticated_body_timeout_epoch(
-            Method::POST,
-            path,
-            Some(RequestBody::Json(body)),
-            epoch,
             timeout,
-            Some(CreateDelivery {
-                may_have_sent,
-                endpoint_refused,
-            }),
+            may_have_sent,
         )
         .await
     }
@@ -446,59 +422,77 @@ impl CloudClient {
         body: Option<RequestBody>,
         epoch: RequestEpoch,
         timeout: Option<Duration>,
-        mut delivery: Option<CreateDelivery<'_>>,
-    ) -> Result<R, CloudError> {
-        let attempted = self.fresh_access_token(epoch).await?;
-        let mut response = self
+        mut may_have_sent: Option<&mut bool>,
+    ) -> Result<R, CloudRequestFailure> {
+        use CloudRequestFailure::{NotDelivered, Uncertain};
+        let attempted = self.fresh_access_token(epoch).await.map_err(NotDelivered)?;
+        if requires_create_receipt(&method, path) {
+            // A proxy can send a 401 after forwarding the write. Do not replay a
+            // creation POST even when other authenticated requests would refresh.
+            let response = self
+                .send_body_once(
+                    method,
+                    path,
+                    body,
+                    Some(&attempted),
+                    SendOptions {
+                        epoch: Some(epoch),
+                        timeout,
+                        may_have_sent: may_have_sent.as_deref_mut(),
+                    },
+                )
+                .await;
+            let result = match response {
+                Ok(response) => decode(response).await,
+                Err(NotDelivered(error)) => {
+                    if let Some(sent) = may_have_sent {
+                        *sent = false;
+                    }
+                    return Err(NotDelivered(error));
+                }
+                Err(error @ Uncertain(_)) => return Err(error),
+            };
+            let classify = if result
+                .as_ref()
+                .is_err_and(CloudError::proves_create_refusal)
+            {
+                if let Some(sent) = may_have_sent {
+                    *sent = false;
+                }
+                NotDelivered
+            } else {
+                Uncertain
+            };
+            drop(self.lock_epoch(epoch).await.map_err(classify)?);
+            return result.map_err(classify);
+        }
+        let options = || SendOptions {
+            epoch: Some(epoch),
+            timeout,
+            may_have_sent: None,
+        };
+        let response = self
             .send_body_once(
                 method.clone(),
                 path,
                 body.clone(),
                 Some(&attempted),
-                timeout,
-                delivery
-                    .as_mut()
-                    .map(|delivery| &mut *delivery.may_have_sent),
+                options(),
             )
             .await?;
-        if response.status() == StatusCode::UNAUTHORIZED {
-            if delivery.is_some() {
-                let error = response_error(response).await;
-                // A proxy's 401 cannot prove the original create was refused.
-                if !error.is_create_auth_refusal() {
-                    drop(self.lock_epoch(epoch).await?);
-                    return Err(error);
-                }
-            } else {
-                drop(response);
-            }
-            if let Some(delivery) = &mut delivery {
-                *delivery.may_have_sent = false;
-            }
-            let replay_token = self.refreshed_access_token(&attempted, epoch).await?;
-            drop(self.lock_epoch(epoch).await?);
-            response = self
-                .send_body_once(
-                    method,
-                    path,
-                    body,
-                    Some(&replay_token),
-                    timeout,
-                    delivery
-                        .as_mut()
-                        .map(|delivery| &mut *delivery.may_have_sent),
-                )
-                .await?;
-        }
-        let result = decode(response).await;
-        if let Some(delivery) = delivery
-            && result.as_ref().is_err_and(|error| {
-                error.is_create_auth_refusal() || (delivery.endpoint_refused)(error)
-            })
-        {
-            *delivery.may_have_sent = false;
-        }
-        drop(self.lock_epoch(epoch).await?);
+        let response = if response.status() == StatusCode::UNAUTHORIZED {
+            drop(response);
+            let replay_token = self
+                .refreshed_access_token(&attempted, epoch)
+                .await
+                .map_err(NotDelivered)?;
+            self.send_body_once(method, path, body, Some(&replay_token), options())
+                .await?
+        } else {
+            response
+        };
+        let result = decode(response).await.map_err(Uncertain);
+        drop(self.lock_epoch(epoch).await.map_err(Uncertain)?);
         result
     }
 
@@ -1629,24 +1623,6 @@ pub struct CloudError {
 }
 
 impl CloudError {
-    fn is_create_auth_refusal(&self) -> bool {
-        self.status == Some(401) && self.code.as_deref() == Some("unauthorized")
-    }
-
-    /// 只接受明确的离线创建拒绝，不以超时、非契约代理错误或 5xx 证明未受理。
-    pub(super) fn is_offline_create_refusal(&self) -> bool {
-        matches!(
-            (self.status, self.code.as_deref()),
-            (
-                Some(403),
-                Some("offline_disabled" | "offline_quota_exceeded" | "offline_content_blocked"),
-            ) | (
-                Some(422),
-                Some("offline_source_invalid" | "offline_source_unsupported"),
-            )
-        )
-    }
-
     /// 握手被判定为「不支持 WebSocket」：调用方据此粘性回退 SSE。
     pub(crate) fn is_websocket_unsupported(&self) -> bool {
         self.code.as_deref() == Some(WEBSOCKET_UNSUPPORTED)
@@ -2670,7 +2646,7 @@ mod tests {
         )
         .await;
         let result = CloudApi::new(client)
-            .dispatch_remote(json!({"url": "https://example.com/archive.zip"}))
+            .dispatch_remote(json!({"url": "https://example.com/archive.zip"}), None)
             .await;
         assert!(matches!(
             result,

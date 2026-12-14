@@ -10,6 +10,7 @@ import { ChevronDown, ChevronRight, FileText, FolderOpen, Plus, Sprout, Triangle
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import { useT } from '../../../i18n'
+import { APPLICATION_ERROR_CODE, INVALID_PARAMS_CODE } from '../../../lib/rpc/protocol/error'
 import { CUSTOM_CATEGORIES_PREF_KEY, LATER_QUEUE_ID, MAIN_QUEUE_ID, METHOD, RpcError, call, rpc, rpcStore, useAgent, useConfigValues, useConnection, useDaemon, useTasksLoading } from '../../../lib/rpc'
 import { LAST_CATEGORY_MODE_PREF, autoFollowDir, categoryModeFromPreference, categoryModePreference, eligibleRoute, matchedCategory, modeDir, pickableCategories, routeBaseDir, routeFollows, routeFromCategories, routeSaveDir } from '../../../lib/categoryRoute'
 import type { CategoryPickMode } from '../../../lib/categoryRoute'
@@ -49,7 +50,7 @@ import {
   saveDirChoices,
 } from '../../../lib/saveDirHistory'
 import { accountErrorKey } from '../../settings/sections/account/errorText'
-import { buildRemoteTargets, captureAllowsRemote, captureContextUnavailable, captureGroup, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, inferredDestinationStillApplies, isRoutedCapture, LOCAL_TARGET, linkDispatchParams, localCaptureSaveDir, markUnsentCaptures, pathExample, rawDispatchError, reconcileCaptures, remainingCaptureGroups, remoteDispatchParams, resolveDownloadDestination, routedCaptureParams, uncertainDispatch } from './target'
+import { buildRemoteTargets, captureAllowsRemote, captureContextUnavailable, captureGroup, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, inferredDestinationStillApplies, isRoutedCapture, LOCAL_TARGET, linkDispatchParams, localCaptureSaveDir, markUnsentCaptures, pathExample, reconcileCaptures, remainingCaptureGroups, remoteDispatchParams, resolveDownloadDestination, routedCaptureParams } from './target'
 import type { CaptureDeliveryEvidence, RemoteTarget } from './target'
 import { queueLabel } from './utils'
 
@@ -627,7 +628,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setCaptures(capturesRef.current)
   }
 
-  /** 逐条下发到云账号设备 / 已配对设备；成功的从文本框移除，失败的保留并逐条显示原因。 */
+  /** Keep only proven refusals and unsent entries available to retry. */
   const submitRemote = async (remote: RemoteTarget) => {
     setNotice(null)
     setFailureOverflow(0)
@@ -642,10 +643,10 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       const input = { url: entry.url, fileName: rename || entry.fileName }
       const capture = capturesRef.current.find((item) => item.url === entry.url)
       if (capture && captureContextUnavailable(capture, rpcStore.peek().snapshot?.pendingCaptures ?? EMPTY_CAPTURES, captureDelivery)) {
-        throw new Error('The original browser request is no longer available')
+        throw new RpcError({ code: INVALID_PARAMS_CODE, message: 'The original browser request is no longer available' })
       }
       if (capture && !captureAllowsRemote(capture, remote, remoteTargets, targetEdited)) {
-        throw new Error('The capture requires local confirmation')
+        throw new RpcError({ code: INVALID_PARAMS_CODE, message: 'The capture requires local confirmation' })
       }
       if (capture && isRoutedCapture(capture)) {
         try {
@@ -653,32 +654,43 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
             routedCaptureParams(capture, input, remoteSaveDir, targetEdited ? remote.value : undefined),
           )
           forgetCapture(capture.transactionId)
-          if ('deliveryStatus' in receipt && receipt.deliveryStatus === 'uncertain') return 'uncertain'
+          return receipt && typeof receipt === 'object' && 'accepted' in receipt &&
+            receipt.accepted === true && receipt.deliveryStatus === undefined
+            ? true
+            : undefined
         } catch (error) {
-          // A transaction cannot have been consumed by a request that never went out.
-          if (error instanceof RpcError) {
-            if (error.requestDelivery === 'notSent') throw error
+          if (error instanceof RpcError && error.requestDelivery) {
             if (error.requestDelivery === 'receiptLost') recordCaptureDelivery(capture.transactionId, 'receiptLost')
+            throw error
           }
           const { connection, snapshot } = rpcStore.peek()
-          if (connection.phase !== 'ready' || !snapshot ||
-            snapshot.pendingCaptures.some((item) => item.transactionId === capture.transactionId)) throw error
-          forgetCapture(capture.transactionId)
-          return uncertainDispatch(error)
+          if (connection.phase === 'ready' && snapshot &&
+            !snapshot.pendingCaptures.some((item) => item.transactionId === capture.transactionId)) {
+            forgetCapture(capture.transactionId)
+            return undefined
+          }
+          // capture.resolve validates the form independently of the downstream dispatch.
+          if (error instanceof RpcError && error.code === APPLICATION_ERROR_CODE &&
+            error.data?.code === 'invalidArgument' && error.reason === undefined) {
+            throw new RpcError({ code: INVALID_PARAMS_CODE, message: error.message })
+          }
+          throw error
         }
-        return
       }
-      if (inferredCapture && !capture) throw new Error('Choose a target for the added links')
+      if (inferredCapture && !capture) {
+        throw new RpcError({ code: INVALID_PARAMS_CODE, message: 'Choose a target for the added links' })
+      }
       try {
-        await (route.via === 'cloud'
-          ? rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
-          : rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir)))
+        const taskId = route.via === 'cloud'
+          ? (await rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir)))?.task?.id
+          : (await rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir)))?.taskId
         if (capture) recordCaptureDelivery(capture.transactionId)
+        return taskId
       } catch (error) {
         if (capture && error instanceof RpcError && error.requestDelivery === 'receiptLost') {
           recordCaptureDelivery(capture.transactionId, 'receiptLost')
         }
-        return rawDispatchError(error)
+        throw error
       }
     }, controller.signal, (done, failed) => {
       if (remoteAbort.current === controller) setProgress({ total: entries.length, done, failed, retry: null })
@@ -690,7 +702,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       const urls = summary.uncertain.map((entry) => entry.url)
       for (const url of urls) captureUrlsShown.current.add(url)
       setRetiredUrls((current) => new Set([...current, ...urls]))
-      toast.key('captureRoutingDeliveryUncertain', 'warning')
+      toast.key('dispatchDeliveryUncertain', 'warning')
     }
     if (summary.unsent.length > 0) {
       const owned = capturesRef.current
@@ -708,7 +720,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       return
     }
     const failed = summary.failed.map(({ item, reason }) => ({ entry: item, key: accountErrorKey(reason) }))
-    if (summary.unsent.length === 0 && summary.ok > 0 && failed.length > 0) {
+    if (summary.uncertain.length === 0 && summary.unsent.length === 0 && summary.ok > 0 && failed.length > 0) {
       toast.key('downloadToPartial', 'warning', { ok: summary.ok, failed: failed.length, device: remote.name })
     }
     setTargetValue(remote.value)

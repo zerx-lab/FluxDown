@@ -82,16 +82,17 @@ struct CaptureDeviceRuleTests {
         target.linkFingerprint = "peer-link"
         for viaLink in [false, true] {
             target.linkOnline = viaLink
-            for capture in [false, true] {
-                for code: HostErrorCode in [.conflict, .notFound, .unavailable, .timeout, .cancelled, .internal] {
-                    let error = HostError(code, reason: code == .conflict ? "target_device_offline" : nil)
-                    let agent = AgentAPI(session: UnavailableSession(error))
-                    let summary = await Dispatcher.run(items, to: target, saveDir: nil, agent: agent, preserveUncertainty: capture)
-                    let uncertain = capture && code != .conflict && (code != .notFound || !viaLink)
-                    #expect(summary.uncertain == (uncertain ? 1 : 0))
-                    #expect(summary.failedEntries == (uncertain ? [] : [entry]))
-                    #expect(summary.firstError == (uncertain ? nil : error))
-                }
+            for (error, uncertain) in [
+                (HostError(.unavailable, reason: "dispatchDeliveryUncertain"), true),
+                (HostError(.unavailable, reason: "targetDeviceOffline"), false),
+                (HostError(.notFound, reason: "peerNotPaired"), false),
+                (HostError(.timeout), false)
+            ] {
+                let agent = AgentAPI(session: UnavailableSession(error))
+                let summary = await Dispatcher.run(items, to: target, saveDir: nil, agent: agent)
+                #expect(summary.uncertain == (uncertain ? 1 : 0))
+                #expect(summary.failedEntries == (uncertain ? [] : [entry]))
+                #expect(summary.firstError == (uncertain ? nil : error))
             }
         }
     }
@@ -306,11 +307,11 @@ struct CaptureDeviceRuleTests {
         let urls = ["https://host.test/in-flight", "https://host.test/second", "https://host.test/third"]
         let entries = urls.map { UrlEntry(url: $0) }
         let target = DispatchTarget(kind: .link, deviceId: "peer", name: "Peer", online: true, defaultSaveDir: nil, pathStyle: nil)
-        let agent = AgentAPI(session: UnavailableSession(HostError(.timeout)))
+        let agent = AgentAPI(session: UnavailableSession(HostError(.unavailable, reason: "dispatchDeliveryUncertain")))
         var connected = true
         let summary = await Dispatcher.run(
             entries.map { DispatchItem(entry: $0, fileName: nil) }, to: target, saveDir: nil, agent: agent,
-            preserveUncertainty: true, canSend: { connected }
+            canSend: { connected }
         ) { _ in
             connected = false
         }

@@ -1131,21 +1131,22 @@ fn pending_capture_dto(request: &DownloadRequest) -> PendingCaptureDto {
 /// 对不上的普通链接而丢掉 Cookie / Referer / 请求头。多 URL 共享这些字段和保存目录，
 /// 但不能携带非 GET、请求体或音轨：不能把一个原始请求静默拆成可跨设备派发的 GET。
 fn split_batch(
-    request: DownloadRequest,
+    mut request: DownloadRequest,
     out: &mut Vec<DownloadRequest>,
 ) -> Result<(), CaptureError> {
-    let urls = request
-        .url
-        .lines()
-        .map(str::trim)
-        .filter(|url| !url.is_empty());
-    if urls.clone().nth(1).is_none() {
+    let url = request.url.trim();
+    if !url.contains('\n') {
+        // The confirmation form trims links before matching them to capture transactions.
+        if url.len() != request.url.len() {
+            request.url = url.to_owned();
+        }
         out.push(request);
         return Ok(());
     }
     if !request.allows_url_split() {
         return Err(CaptureError::InvalidBatchContext);
     }
+    let urls = url.lines().map(str::trim).filter(|url| !url.is_empty());
     out.extend(urls.map(|url| DownloadRequest {
         url: url.to_owned(),
         filename: String::new(),
@@ -1600,6 +1601,54 @@ mod tests {
         assert_eq!(pending[0].public.suggested_target, None);
         assert_eq!(pending[0].request.cookies, request.cookies);
         assert_eq!(pending[0].request.headers, request.headers);
+    }
+
+    #[tokio::test]
+    async fn padded_single_capture_preserves_device_suggestion_and_original_request() {
+        let capture = service(json!({
+            "download.capture_device_rules": "zip=cloud:phone",
+        }));
+        let portable_url = "https://example.com/app%2EZIP?next=app.exe";
+        let portable: DownloadRequest =
+            serde_json::from_value(json!({"url": format!(" \t{portable_url}  ")}))
+                .expect("portable request");
+
+        let mut original = captured();
+        original.url = "https://example.com/private.zip".to_owned();
+        original.filename.clear();
+        original.save_dir.clear();
+        let mut padded = original.clone();
+        padded.url = format!(" \r\n\t{}  \r\n", original.url);
+
+        let receipt = capture
+            .submit_many(vec![portable, padded], CaptureOrigin::External)
+            .await
+            .expect("confirmation receipt");
+        let rows = capture.list().await;
+        let [inferred, local] = rows.as_slice() else {
+            panic!("each single URL needs one confirmation");
+        };
+        assert_eq!(
+            receipt["transactionIds"],
+            json!([inferred.transaction_id, local.transaction_id])
+        );
+        assert_eq!(inferred.url, portable_url);
+        assert_eq!(inferred.suggested_target.as_deref(), Some("cloud:phone"));
+        assert_eq!(local.url, original.url);
+        assert_eq!(
+            local.routing_error.as_deref(),
+            Some(super::CONTEXT_REQUIRED)
+        );
+        assert!(local.suggested_target.is_none());
+        let pending = capture.pending.lock().await;
+        let stored = pending
+            .iter()
+            .find(|transaction| transaction.public.transaction_id == local.transaction_id)
+            .expect("the trimmed URL still identifies the original transaction");
+        assert_eq!(
+            serde_json::to_value(&stored.request).expect("stored request"),
+            serde_json::to_value(&original).expect("original request")
+        );
     }
 
     #[tokio::test]

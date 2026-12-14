@@ -27,6 +27,7 @@ import {
   sendToFluxDown,
   shouldNotifyChannel,
 } from "./sender";
+import type { SendOutcome } from "./sender";
 import { incrementStat } from "./stats";
 import { maybeArmTaskPollForChannel } from "./tasks";
 import {
@@ -38,6 +39,12 @@ import {
 } from "./tab-state";
 import { buildTabView } from "./tab-view";
 import { allRows } from "./view-model";
+
+function manualSendResult({
+  success, message, channel, warning, deliveryUncertain, failedCount, uncertainCount, pendingCount,
+}: SendOutcome): SendResult {
+  return { success, message, channel, warning, deliveryUncertain, failedCount, uncertainCount, pendingCount };
+}
 
 /** 候选下载（可指定清晰度）。 */
 export async function downloadCandidate(
@@ -87,13 +94,9 @@ export async function downloadCandidate(
     channel,
     pageHost: view.site.host,
   });
-  return {
-    success: result.success,
-    message: result.success ? undefined : result.message ?? t("notify.sendFailed"),
-    warning: result.warning,
-    channel: result.channel,
-    deliveryUncertain: result.deliveryUncertain,
-  };
+  const outcome = manualSendResult(result);
+  if (!outcome.success) outcome.message ??= t("notify.sendFailed");
+  return outcome;
 }
 
 /**
@@ -184,19 +187,21 @@ async function sendBatch(
       await sleep(800);
     }
     await incrementStat(sent > 0 ? "sent" : "failed");
-    const warning = sent > 0 && sent < items.length ? captureDeliveryWarning({ failedCount: items.length - sent }) : undefined;
+    const failedCount = items.length - sent;
+    const warning = sent > 0 ? captureDeliveryWarning({ failedCount }) : undefined;
     if (warning) notify(t("notify.deliveryIssue"), warning);
     else if (sent > 0 && (await shouldNotifyChannel("local"))) {
       notify(t("notify.downloadSent"), t("notify.batchSentDetail", { count: String(sent) }));
     }
-    return { success: sent > 0, channel: "local", ...(warning ? { warning } : {}) };
+    return { success: sent > 0, channel: "local", failedCount, ...(warning ? { warning } : {}) };
   }
 
   if (useProtocol) warmupNativeHost();
   const response = await sendBatchDownloadRequest(batchItems, useProtocol ? "local" : channel);
   trackCaptureResponse(response, items, "manual");
   const { success, channel: deliveredChannel, deliveryUncertain } = response;
-  const { failedCount = 0, uncertainCount = 0, dispatchedCount, warning } = captureOutcomeDetails(response);
+  const { dispatchedCount, warning, ...counts } = captureOutcomeDetails(response);
+  const { failedCount = 0, uncertainCount = 0 } = counts;
   const notifyOk = await shouldNotifyChannel(deliveredChannel);
   if (success && failedCount + uncertainCount < items.length) {
     await incrementStat("sent");
@@ -212,6 +217,7 @@ async function sendBatch(
   }
   return {
     success, channel: deliveredChannel, deliveryUncertain: deliveryUncertain || (uncertainCount ? true : undefined),
+    ...counts,
     ...(!success ? { message: response.message } : {}),
     ...(warning ? { warning } : {}),
   };
@@ -246,7 +252,7 @@ export async function downloadResources(
       channel,
       pageHost,
     });
-    return { success: result.success, message: result.message, warning: result.warning, channel: result.channel, deliveryUncertain: result.deliveryUncertain };
+    return manualSendResult(result);
   }
   return sendBatch(
     resources.map((r) => ({
@@ -302,7 +308,7 @@ async function sendUrlChunk(
   };
   if (urls.length === 1) {
     const result = await sendToFluxDown({ ...itemOf(urls[0]), pageReferrer: true, tabId, channel, pageHost, origin });
-    return { success: result.success, message: result.message, warning: result.warning, channel: result.channel, deliveryUncertain: result.deliveryUncertain };
+    return manualSendResult(result);
   }
 
   return sendBatch(
@@ -318,6 +324,7 @@ export const { downloadSelection, downloadManualUrls } = createManualBatches({
   sendCandidate: downloadCandidate,
   sendResources: downloadResources,
   sendUrlChunk,
+  formatWarning: captureDeliveryWarning,
 });
 
 /** 磁力点击自动接管：直接走默认路由，不询问目标。 */

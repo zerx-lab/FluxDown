@@ -25,7 +25,7 @@ internal data class DispatchSummary(
     val failures: Int,
     val firstError: HostException?,
     val failedEntries: List<UrlEntry>,
-    val uncertain: Int = 0,
+    val uncertain: Int,
 )
 
 /** A warning may accompany either a finished batch or retained, retryable entries. */
@@ -43,7 +43,6 @@ internal object Dispatcher {
         session: HostSession,
         states: StateFlow<HostState>,
         isSessionCurrent: () -> Boolean,
-        preserveUncertainty: Boolean = false,
         progress: (Int) -> Unit,
     ): DispatchSummary {
         var successes = 0
@@ -65,10 +64,10 @@ internal object Dispatcher {
                 break
             }
             try {
-                dispatch(item, target, saveDir, session, preserveUncertainty)
+                dispatch(item, target, saveDir, session)
                 successes++
             } catch (e: HostException) {
-                if (preserveUncertainty && e.code.receiptUncertain(viaCloud = !target.routesViaLink)) {
+                if (e.reason == "dispatchDeliveryUncertain") {
                     uncertain++
                 } else {
                     failed += item.entry
@@ -80,35 +79,23 @@ internal object Dispatcher {
         return DispatchSummary(successes, failed.size, firstError, failed, uncertain)
     }
 
-    private fun HostErrorCode.receiptUncertain(viaCloud: Boolean): Boolean = when (this) {
-        HostErrorCode.Unavailable, HostErrorCode.Timeout, HostErrorCode.Cancelled, HostErrorCode.Internal -> true
-        // Legacy agents can surface a cloud proxy's 404 even when delivery is unknown.
-        HostErrorCode.NotFound -> viaCloud
-        else -> false
-    }
-
-    private suspend fun dispatch(
-        item: DispatchItem,
-        target: DispatchTarget,
-        saveDir: String?,
-        session: HostSession,
-        preserveUncertainty: Boolean,
-    ) {
+    private suspend fun dispatch(item: DispatchItem, target: DispatchTarget, saveDir: String?, session: HostSession) {
         val url = item.entry.url
         // 独立直连条目 / 挂接且直连在线的云条目走局域网（一次性投递），其余走云
         val fingerprint = target.linkRouteFingerprint
         if (fingerprint != null) {
             session.callUnit(HostMethod.agentLinkDispatch, LinkDispatchParams(fingerprint, url, item.fileName, saveDir).toJson())
         } else {
-            val params = RemoteDispatchParams(target.deviceId, url, item.fileName, saveDir, preserveUncertainty)
+            val params = RemoteDispatchParams(target.deviceId, url, item.fileName, saveDir)
             session.callUnit(HostMethod.agentRemoteDispatch, params.toJson())
         }
     }
 
     /** 全部成功 → 成功提示；部分失败 → 警告提示 + 内联说明；全部失败 → 只给内联说明。 */
     fun outcome(context: Context, summary: DispatchSummary, target: DispatchTarget): DispatchOutcome {
-        if (summary.failures == 0 && summary.uncertain > 0) {
-            return DispatchOutcome(context.str(R.string.captureRoutingDeliveryUncertain), partial = false, failure = null)
+        val warning = if (summary.uncertain > 0) context.str(R.string.dispatchDeliveryUncertain) else null
+        if (summary.failures == 0 && warning != null) {
+            return DispatchOutcome(warning, warning = true, failure = null)
         }
         val device = target.name
         if (summary.failures == 0) {

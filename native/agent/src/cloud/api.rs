@@ -107,29 +107,21 @@ impl CloudApi {
             .await
     }
 
-    pub(crate) async fn dispatch_remote<P: Serialize>(
+    pub(crate) async fn dispatch_remote(
         &self,
-        body: &P,
+        body: Value,
         may_have_sent: Option<&mut bool>,
-    ) -> Result<Value, CloudError> {
-        const PATH: &str = "/api/v1/tasks/dispatch";
-        if let Some(may_have_sent) = may_have_sent {
-            self.client
-                .authenticated_create_epoch(
-                    PATH,
-                    body,
-                    self.request_epoch(),
-                    None,
-                    may_have_sent,
-                    |error| {
-                        error.status == Some(409)
-                            && error.code.as_deref() == Some("target_device_offline")
-                    },
-                )
-                .await
-        } else {
-            self.authed(Method::POST, PATH, Some(body)).await
-        }
+    ) -> Result<Value, CloudRequestFailure> {
+        self.client
+            .authenticated_with_delivery(
+                Method::POST,
+                super::client::DISPATCH_PATH,
+                Some(super::client::RequestBody::Json(body)),
+                self.request_epoch(),
+                None,
+                may_have_sent,
+            )
+            .await
     }
 
     pub async fn command_remote<P: Serialize>(
@@ -899,13 +891,13 @@ impl CloudApi {
         may_have_sent: &mut bool,
     ) -> Result<R, CloudRequestFailure> {
         self.client
-            .authenticated_create_epoch(
+            .authenticated_json_with_delivery(
+                Method::POST,
                 path,
-                body,
+                Some(body),
                 epoch,
                 timeout,
-                may_have_sent,
-                CloudError::is_offline_create_refusal,
+                Some(may_have_sent),
             )
             .await
     }

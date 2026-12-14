@@ -1486,6 +1486,32 @@ test("a manual batch ignores another tab's POST and keeps a timed-out cookie loo
   }
 });
 
+test("a manual multi-chunk selection reports all outcomes for 1002 links", async () => {
+  // Load both modules after installing the browser fixture.
+  const { downloadManualUrls } = await import("./downloads");
+  const { t } = await import("@/utils/i18n");
+  const links = Array.from({ length: 1002 }, (_, i) => `${url}&manual=${i}`);
+  const batch = spyOn(dispatch, "sendBatchDownloadRequest")
+    .mockResolvedValueOnce({
+      success: true, channel: "local",
+      data: { failedCount: 1, uncertainCount: 1, pendingCount: 998 },
+    })
+    .mockResolvedValueOnce({ success: false, channel: "local", message: "queue_full" });
+  try {
+    expect(await downloadManualUrls(links, undefined, 11, "local")).toMatchObject({
+      success: false, message: "queue_full", deliveryUncertain: true,
+      failedCount: 3, uncertainCount: 1, pendingCount: 998,
+      warning: `${t("notify.deliveryReport", { failed: "3", uncertain: "1" })} ${t("notify.deliveryPending", { count: "998" })}`,
+    });
+    expect(batch.mock.calls.map(([items, target]) => [items.map(({ url }) => url), target])).toEqual([
+      [links.slice(0, 1000), "local"],
+      [links.slice(1000), "local"],
+    ]);
+  } finally {
+    batch.mockRestore();
+  }
+});
+
 test("a POST-to-GET redirect can be taken over using only the final request's own headers", async () => {
   const onFilename = await listenForFilenames();
   const { onBeforeRequest, onBeforeRedirect, onSendHeaders, respond } = listenForRequests();

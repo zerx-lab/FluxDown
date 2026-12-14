@@ -840,17 +840,14 @@ impl GatewayService {
             }
             method::AGENT_REMOTE_LIST => remote_value(self.remote.refresh_snapshot().await),
             method::AGENT_REMOTE_DISPATCH => {
-                let params = parse_params::<RemoteDispatchRpcParams>(request.params)?;
-                if params.preserve_uncertainty {
-                    let mut may_have_sent = false;
-                    self.remote
-                        .dispatch_with_delivery(params.dispatch, Some(&mut may_have_sent))
-                        .await
-                        .map_err(|error| error.into_dispatch_rpc_error(may_have_sent))
-                        .and_then(to_value)
-                } else {
-                    remote_value(self.remote.dispatch(params.dispatch).await)
-                }
+                let params =
+                    parse_params::<fluxdown_protocol::RemoteDispatchParams>(request.params)
+                        .map_err(RpcErrorData::confirm_dispatch_rejection)?;
+                self.remote
+                    .dispatch(params)
+                    .await
+                    .map_err(RemoteError::into_dispatch_rpc_error)
+                    .and_then(to_value)
             }
             method::AGENT_REMOTE_COMMAND => {
                 let params =
@@ -1649,6 +1646,7 @@ impl GatewayService {
             .map_err(|error| {
                 tracing::debug!(error = %error, "rejected capture resolve params");
                 RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
+                    .confirm_dispatch_rejection()
             })?;
         let result = if params.accepted
             && let Some(target) = params.route_target
@@ -1667,11 +1665,10 @@ impl GatewayService {
                 )
                 .await
         };
-        // Match the tracked dispatch contract: a pre-send refusal can be offered
-        // again if still pending. Unavailable/Timeout must remain ambiguous.
         match result {
             Err(CaptureError::NotDelivered | CaptureError::Stopping) => {
-                Err(RpcErrorData::new(ApplicationErrorCode::Conflict, false))
+                Err(RpcErrorData::new(ApplicationErrorCode::Conflict, false)
+                    .confirm_dispatch_rejection())
             }
             other => capture_value(other),
         }
@@ -2260,15 +2257,6 @@ pub(crate) fn ensure_exposed_auth_token(state: &mut crate::state::AgentState) ->
         return true;
     }
     false
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RemoteDispatchRpcParams {
-    #[serde(default)]
-    preserve_uncertainty: bool,
-    #[serde(flatten)]
-    dispatch: fluxdown_protocol::RemoteDispatchParams,
 }
 
 fn remote_value<T: serde::Serialize>(
@@ -3234,7 +3222,9 @@ impl RequestLanes {
 
 fn rejected_request(request: RpcRequest) -> RpcResponse {
     let mut data = RpcErrorData::new(ApplicationErrorCode::Unavailable, true);
-    if method::dispatch_task_id_pointer(&request.method).is_some() {
+    if method::dispatch_task_id_pointer(&request.method).is_some()
+        || request.method == method::AGENT_CAPTURE_RESOLVE
+    {
         data = data.confirm_dispatch_rejection();
     }
     RpcResponse::failure(
@@ -3377,6 +3367,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, ApplicationErrorCode::Conflict);
         assert!(!error.retryable);
+        assert!(error.dispatch_not_delivered);
         let pending = gateway
             .service
             .dispatch_local(method::AGENT_CAPTURE_LIST, json!({}))
@@ -3387,7 +3378,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cloud_dispatch_opt_in_distinguishes_refusal_from_an_uncertain_write() {
+    async fn cloud_dispatch_distinguishes_refusal_from_an_uncertain_write() {
         use axum::{Json, http::StatusCode, routing::post};
         use serde_json::{Value, json};
 
@@ -3425,21 +3416,18 @@ mod tests {
             issuer: String::new(),
         });
 
-        for (params, expected_code, reason) in [
+        for (params, expected_code, reason, not_delivered) in [
             (
                 json!({"toDevice": "other", "url": "https://example.test/file"}),
-                ApplicationErrorCode::NotFound,
-                None,
-            ),
-            (
-                json!({"toDevice": "other", "url": "https://example.test/file", "preserveUncertainty": true}),
                 ApplicationErrorCode::Unavailable,
-                None,
+                Some(fluxdown_protocol::ErrorReason::DispatchDeliveryUncertain),
+                false,
             ),
             (
-                json!({"toDevice": "offline", "url": "https://example.test/file", "preserveUncertainty": true}),
+                json!({"toDevice": "offline", "url": "https://example.test/file"}),
                 ApplicationErrorCode::Conflict,
                 Some(fluxdown_protocol::ErrorReason::TargetDeviceOffline),
+                true,
             ),
         ] {
             let error = gateway
@@ -3449,6 +3437,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.code, expected_code);
             assert_eq!(error.reason, reason);
+            assert_eq!(error.dispatch_not_delivered, not_delivered);
         }
         gateway.finish().await;
         server.abort();
