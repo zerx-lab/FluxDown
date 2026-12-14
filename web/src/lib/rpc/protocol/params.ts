@@ -1,7 +1,7 @@
 // 各方法的 params / 非 DTO 结果类型（按 wire 名归类）。
 // daemon 端的 id 参数在服务端带别名（`id` / `taskId` / `queueId` / `groupId` 等价），这里统一用语义名。
 
-import type { PowerAction, PowerLowSpeedCondition, RemoteTaskDto, SyncAcceptAction, SyncCollectionPolicyDto } from './agent';
+import type { CategoryRouteDto, PowerAction, PowerLowSpeedCondition, RemoteTaskDto, SyncAcceptAction, SyncCollectionPolicyDto } from './agent';
 import type { JsonValue } from './common';
 import type { RpcErrorData } from './error';
 import type { ComponentKind, ComponentStatusDto } from './plugin';
@@ -18,6 +18,8 @@ export interface DaemonPreflightCreateParams {
   url: string;
   fileName: string;
   saveDir: string;
+  nameHint?: string;
+  categoryRoute?: CategoryRouteDto;
 }
 
 export interface DaemonPreflightCreateResult {

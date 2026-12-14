@@ -323,6 +323,10 @@ pub struct TaskCreatePreflightParams {
     pub url: String,
     pub file_name: String,
     pub save_dir: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name_hint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_route: Option<crate::agent::CategoryRouteDto>,
 }
 
 /// Advisory only: the create/write paths still make their own conflict decisions.

@@ -333,10 +333,11 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     target: preflightTarget,
     url: preflightUrl,
     fileName: recognizedFileName,
+    nameHint: captureFileName,
     saveDir,
     offeredDir: context.saveDir,
     route: preflightRoute,
-  }), [preflightVisible, preflightTarget, preflightUrl, recognizedFileName, saveDir, context.saveDir, preflightRoute])
+  }), [preflightVisible, preflightTarget, preflightUrl, recognizedFileName, captureFileName, saveDir, context.saveDir, preflightRoute])
   const duplicateKnown = duplicateTaskName !== null
   // A live task appearing and then disappearing must not revive an older answer for the same URL.
   const scope = useMemo(() => ({ preflight, duplicateKnown }), [preflight, duplicateKnown])

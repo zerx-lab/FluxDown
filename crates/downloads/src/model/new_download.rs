@@ -12,7 +12,6 @@ use fluxdown_protocol::{
 use crate::submission::OfflineItem;
 
 use super::aria2c::{RequestHints, join_continuations, parse_command};
-use super::save_dir_category::predict_save_dir;
 use super::series_title::series_title;
 use super::url_range::{UrlRangeExpansion, parse_decimal_bounds};
 
@@ -55,7 +54,7 @@ pub(crate) fn capture_entry(url: &str, file_name: &str) -> UrlEntry {
     }
 }
 
-/// Use the same routing gate as submission, checking the resulting directory rather than the base.
+/// Send the submission base and let the host route the completed filename.
 /// An empty name or directory still permits the daemon to check for an active duplicate.
 pub(crate) fn preflight_params(
     entry: &UrlEntry,
@@ -71,17 +70,17 @@ pub(crate) fn preflight_params(
     {
         return None;
     }
-    let save_dir = match route.filter(|route| route.follows(directory, offered_directory)) {
-        Some(route) => predict_save_dir(route, file_name, &entry.url).map_or_else(
-            || route.base_dir(directory, offered_directory),
-            str::to_owned,
-        ),
-        None => directory.trim().to_owned(),
-    };
+    let route = route.filter(|route| route.follows(directory, offered_directory));
+    let save_dir = route.map_or_else(
+        || directory.trim().to_owned(),
+        |route| route.base_dir(directory, offered_directory),
+    );
     Some(TaskCreatePreflightParams {
         url: entry.url.clone(),
         file_name: file_name.to_owned(),
         save_dir,
+        name_hint: String::new(),
+        category_route: route.cloned(),
     })
 }
 
@@ -1013,7 +1012,8 @@ mod tests {
         let entry = entry_of("https://a.example/get?id=123");
         let routed =
             preflight_params(&entry, "公告.pdf", "/downloads", "/downloads", Some(&route)).unwrap();
-        assert_eq!(routed.save_dir, "/projects");
+        assert_eq!(routed.save_dir, "/downloads");
+        assert_eq!(routed.category_route.as_ref(), Some(&route));
 
         // A formerly routed directory no longer applies after an edit changes the extension.
         let changed =

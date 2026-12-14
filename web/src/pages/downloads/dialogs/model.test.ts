@@ -32,7 +32,12 @@ describe('draft preflight', () => {
 
   test('uses the routed destination but respects explicit directories', () => {
     const route = { rules: [{ matchMode: 'extension', extensions: ['pdf'], saveDir: '\\\\nas\\team\\  公告' }] }
-    expect(draftPreflight({ ...draft, route })?.saveDir).toBe('\\\\nas\\team\\  公告')
+    expect(draftPreflight({ ...draft, route, fileName: 'project/公告.pdf' })).toEqual({
+      url: draft.url, saveDir: '/downloads', fileName: 'project/公告.pdf', categoryRoute: route,
+    })
+    expect(draftPreflight({ ...draft, route, fileName: '公告', nameHint: 'scan.pdf' })).toEqual({
+      url: draft.url, saveDir: '/downloads', fileName: '公告', nameHint: 'scan.pdf', categoryRoute: route,
+    })
     expect(draftPreflight({ ...draft, route, fileName: 'Notice.txt', saveDir: '\\\\nas\\team\\  公告' })?.saveDir).toBe('/downloads')
     expect(draftPreflight({ ...draft, saveDir: ' /chosen path ' })?.saveDir).toBe('/chosen path')
     expect(draftPreflight({ ...draft, saveDir: '  ' })).toEqual({ url: draft.url, fileName: '', saveDir: '' })

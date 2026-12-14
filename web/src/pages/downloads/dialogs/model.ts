@@ -5,7 +5,7 @@ import { emptyHints, joinContinuations, parseCommand, rustTrim, startsWithLink }
 import type { ParsedInput, RequestHints } from './aria2c'
 import type { CategoryRouteDto, CreateTaskItem, CreateTaskRequest, DaemonPreflightCreateParams, DaemonPreflightCreateResult } from '../../../lib/rpc'
 import { MAX_TASK_SEGMENTS } from '../../../lib/threadsRisk'
-import { routeBaseDir, routeSaveDir } from '../../../lib/categoryRoute'
+import { routeBaseDir } from '../../../lib/categoryRoute'
 import { LOCAL_TARGET } from './target'
 
 /** 一条解析出的下载条目（aria2 风格：URL + 可选 `out=` / `checksum=` 选项行）。 */
@@ -95,7 +95,7 @@ export function downloadFileName(
 
 /** Advisory lookups are only available on the server the web UI controls. */
 export function draftPreflight({
-  visible, target, url, fileName, saveDir, offeredDir, route,
+  visible, target, url, fileName, saveDir, offeredDir, route, nameHint,
 }: {
   visible: boolean
   target: string
@@ -104,10 +104,11 @@ export function draftPreflight({
   saveDir: string
   offeredDir: string
   route: CategoryRouteDto | null
+  nameHint?: string
 }): DaemonPreflightCreateParams | null {
   if (!visible || target !== LOCAL_TARGET || !(isHttpUrl(url) || asciiLower(url.slice(0, 6)) === 'ftp://')) return null
-  const destination = route ? (routeSaveDir(route, fileName, url) ?? routeBaseDir(route, saveDir, offeredDir)) : saveDir.trim()
-  return { url, fileName: destination ? fileName : '', saveDir: destination }
+  const base = route ? routeBaseDir(route, saveDir, offeredDir) : saveDir.trim()
+  return { url, fileName: base ? fileName : '', saveDir: base, ...(nameHint && { nameHint }), ...(route && { categoryRoute: route }) }
 }
 
 export async function checkDraftPreflight(

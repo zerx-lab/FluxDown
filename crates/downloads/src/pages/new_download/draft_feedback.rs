@@ -71,18 +71,23 @@ impl NewDownloadView {
         } else {
             &explicit
         };
-        if self.use_subfolder
+        let mut params = if self.use_subfolder
             && let Some(directory) = self.subfolder_target(cx)
         {
-            return preflight_params(entry, file_name, &directory, &self.context.save_dir, None);
+            preflight_params(entry, file_name, &directory, &self.context.save_dir, None)?
+        } else {
+            let save_dir = self.save_dir.read(cx).value();
+            let route = self
+                .context
+                .category_route
+                .as_ref()
+                .filter(|_| self.routes_by_category(cx));
+            preflight_params(entry, file_name, &save_dir, &self.context.save_dir, route)?
+        };
+        if let Some(capture) = self.capture_for(&entry.url) {
+            params.name_hint = capture.file_name.trim().to_owned();
         }
-        let save_dir = self.save_dir.read(cx).value();
-        let route = self
-            .context
-            .category_route
-            .as_ref()
-            .filter(|_| self.routes_by_category(cx));
-        preflight_params(entry, file_name, &save_dir, &self.context.save_dir, route)
+        Some(params)
     }
 
     pub(super) fn reset_preflight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -175,6 +180,8 @@ mod tests {
             url: "https://example.test/download".to_owned(),
             file_name: "通知.pdf".to_owned(),
             save_dir: "/projects".to_owned(),
+            name_hint: String::new(),
+            category_route: None,
         };
         let second = TaskCreatePreflightParams {
             save_dir: "/elsewhere".to_owned(),

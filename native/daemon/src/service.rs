@@ -2251,12 +2251,17 @@ impl DaemonService {
                 .await
                 .map_err(|error| internal_error(format!("{error:#}")))?
         };
+        let route = params
+            .category_route
+            .map(fluxdown_engine_protocol::category_route_to_engine);
         let (active_duplicate, file_conflict) =
             fluxdown_engine::download_manager::preflight_create(
                 &self.db,
                 &params.url,
                 &save_dir,
                 &params.file_name,
+                &params.name_hint,
+                route.as_ref(),
             )
             .await
             .map_err(|error| internal_error(format!("{error:#}")))?;

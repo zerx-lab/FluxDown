@@ -914,6 +914,8 @@ pub async fn preflight_create(
     url: &str,
     save_dir: &str,
     file_name: &str,
+    name_hint: &str,
+    route: Option<&crate::category_route::CategoryRoute>,
 ) -> Result<(bool, Option<bool>), DbError> {
     let url = normalize_url_for_dedup(url);
     if task_url_protocol(url).is_none() {
@@ -927,11 +929,17 @@ pub async fn preflight_create(
     if file_name.trim().is_empty() {
         return Ok((active_duplicate, None));
     }
-    let (save_dir, file_name) = split_relative_file_name(save_dir, file_name.trim());
+    let (directory, file_name) = split_relative_file_name(save_dir, file_name.trim());
     if file_name.is_empty() {
         return Ok((active_duplicate, None));
     }
-    let file_name = naming::complete_extension_offline(&file_name, "", url).unwrap_or(file_name);
+    let file_name =
+        naming::complete_extension_offline(&file_name, name_hint, url).unwrap_or(file_name);
+    let output = crate::category_route::output_name(&file_name, url);
+    let save_dir = route
+        .filter(|_| directory == save_dir)
+        .and_then(|route| route.save_dir_for(output.as_deref().unwrap_or(&file_name), url, url))
+        .unwrap_or(&directory);
     let file_name = if hls_downloader::is_hls_url(url) {
         hls_downloader::force_ts_extension(&file_name)
     } else if dash_downloader::is_dash_url(url)
@@ -22094,11 +22102,23 @@ mod tests {
         )
         .await
         .expect("paused task");
+        let pdf = dir.join("pdf");
+        std::fs::create_dir(&pdf).unwrap();
+        let route = crate::category_route::CategoryRoute {
+            rules: vec![crate::category_route::CategoryRule {
+                extensions: vec!["pdf".into()],
+                save_dir: pdf.to_str().unwrap().to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
         let same = preflight_create(
             &db,
             "https://example.test/file?token=one#new",
             dir_text,
             "project/公告.pdf",
+            "",
+            Some(&route),
         )
         .await
         .expect("same draft");
@@ -22107,12 +22127,21 @@ mod tests {
             "https://example.test/file?token=two",
             dir_text,
             "公告.pdf",
+            "",
+            None,
         )
         .await
         .expect("new draft in another folder");
-        let unknown = preflight_create(&db, "https://example.test/file?token=one", dir_text, "")
-            .await
-            .expect("unnamed draft");
+        let unknown = preflight_create(
+            &db,
+            "https://example.test/file?token=one",
+            dir_text,
+            "",
+            "",
+            None,
+        )
+        .await
+        .expect("unnamed draft");
         db.update_task_status("dup", 3, "")
             .await
             .expect("complete existing task");
@@ -22121,18 +22150,52 @@ mod tests {
             "https://example.test/file?token=one",
             dir_text,
             "project/公告.pdf",
+            "",
+            None,
         )
         .await
         .expect("completed task");
         std::fs::write(dir.join("公告.pdf"), b"existing").expect("occupied file");
-        let file = preflight_create(&db, "https://example.test/file", dir_text, "公告.pdf")
-            .await
-            .expect("file conflict");
+        let file = preflight_create(
+            &db,
+            "https://example.test/file",
+            dir_text,
+            "公告.pdf",
+            "",
+            None,
+        )
+        .await
+        .expect("file conflict");
         assert_eq!(file, (false, Some(true)));
         assert_eq!(same, (true, Some(true)));
         assert_eq!(distinct, (false, Some(false)));
         assert_eq!(unknown, (true, None));
         assert_eq!(completed, (false, Some(true)));
+        let check = || {
+            preflight_create(
+                &db,
+                "https://example.test/file",
+                dir_text,
+                "公告",
+                "scan.pdf",
+                Some(&route),
+            )
+        };
+        assert_eq!(check().await.unwrap(), (false, Some(false)));
+        std::fs::write(pdf.join("公告.pdf"), b"occupied").unwrap();
+        assert_eq!(check().await.unwrap(), (false, Some(true)));
+        std::fs::remove_dir(dir.join("project/公告.pdf")).unwrap();
+        let nested = preflight_create(
+            &db,
+            "https://example.test/file",
+            dir_text,
+            "project/公告.pdf",
+            "",
+            Some(&route),
+        )
+        .await
+        .unwrap();
+        assert_eq!(nested, (false, Some(false)));
     }
 
     /// 文件跟踪测试专用的唯一临时目录（防并行测试互相干扰，测后自行清理）。
