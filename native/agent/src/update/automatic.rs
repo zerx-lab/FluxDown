@@ -284,7 +284,7 @@ mod tests {
             !service.silent_update_allowed(&shell),
             "visible UI prevents install"
         );
-        shell.ui_disconnected(false).await;
+        shell.ui_disconnected().await;
         let capture = events.begin_capture().expect("silent capture admitted");
         assert!(!service.silent_update_allowed(&shell));
         assert!(!service.background_idle(&shell));

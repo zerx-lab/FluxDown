@@ -13,14 +13,18 @@ import com.fluxdown.core.model.QueueOrderEntry
 import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskRuntime
 import com.fluxdown.core.model.TaskStatus
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -51,6 +55,20 @@ class HostStoreTest {
     )
 
     private fun TestScope.store(): HostStore = HostStore(this, clock = { 1_000_000 })
+
+    @Test
+    fun identicalSnapshotWakesReconnectWaitersWithoutAStaleTransition() = runTest {
+        val s = store()
+        val current = snapshot()
+        s.apply(current)
+        val generation = s.state.value.snapshotGeneration
+        val refreshed = async(start = CoroutineStart.UNDISPATCHED) {
+            s.state.first { !it.isReadOnly && it.snapshotGeneration != generation }
+        }
+        assertFalse(refreshed.isCompleted)
+        s.apply(current)
+        assertEquals(Connection.Live, withTimeout(1_000) { refreshed.await() }.connection)
+    }
 
     @Test
     fun progressWithDeletedSentinelRemovesTaskAndRuntime() = runTest {

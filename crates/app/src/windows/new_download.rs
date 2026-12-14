@@ -31,7 +31,7 @@ use crate::{
     app::{CaptureSubmissionFailure, Desktop},
     downloads_port::AgentDownloadsPort,
     lifecycle,
-    session::{PendingLostCaptureReceipts, SessionSignal, agent_body},
+    session::{PendingCaptureReoffers, SessionSignal, agent_body},
     windows::{WindowKey, WindowRegistry},
 };
 
@@ -330,7 +330,7 @@ pub fn install_captures(cx: &mut App) {
         cache_devices(cx, &cloud, &linked, connected, user.as_deref());
         sync_captures(cx, &pending);
     }
-    cx.subscribe(&session, |_, receipts: &PendingLostCaptureReceipts, cx| {
+    cx.subscribe(&session, |_, receipts: &PendingCaptureReoffers, cx| {
         cx.global_mut::<CaptureDispatch>()
             .reoffer_pending(&receipts.0);
     })

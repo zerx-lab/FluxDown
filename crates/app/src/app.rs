@@ -4,6 +4,7 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     env,
+    future::Future,
     path::Path,
     rc::Rc,
     sync::Arc,
@@ -23,14 +24,15 @@ use gpui::{App, AppContext as _, Entity, Global, WeakEntity};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::agent_client::{
-    AgentClient, AgentClientConfig, AgentClientError, CaptureReply, capture_rpc_outcome_unknown,
+    AgentClient, AgentClientConfig, AgentClientError, AgentClientEvent, CaptureReply,
+    capture_rpc_outcome_unknown,
 };
 use crate::assets::DesktopAssets;
 use crate::instance_ipc::{self, ActivateMessage, ActivationRequest, Endpoint};
 use crate::launch::{self, LaunchOptions};
 use crate::lifecycle::{self, UiHolds};
 use crate::service_bootstrap::ServiceBootstrap;
-use crate::session::{AgentSession, SessionSignal, attach};
+use crate::session::{AgentSession, SessionSignal, TaskLaunchBootstrap, attach};
 use crate::settings_port::AgentSettingsPort;
 use crate::windows::WindowRegistry;
 
@@ -384,17 +386,7 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
         // 事件泵：按帧批处理，一次 `update` 广播一批。
         let pump_session = session.clone();
         cx.spawn(async move |cx| {
-            loop {
-                let Some(first) = agent_events.recv().await else {
-                    break;
-                };
-                let mut batch = vec![first];
-                while batch.len() < EVENT_BATCH {
-                    match agent_events.try_recv() {
-                        Ok(event) => batch.push(event),
-                        Err(_) => break,
-                    }
-                }
+            while let Some(batch) = next_agent_batch(&mut agent_events).await {
                 cx.update(|cx| {
                     pump_session.update(cx, |session, cx| session.ingest(batch, cx));
                 });
@@ -438,9 +430,8 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
                     } else if message.reveals_main(capture_batch) {
                         crate::windows::main::reveal(cx);
                     }
-                    // 窗口动作之后再判定：唤起时刚打开的主窗口应先就位，进度窗口按它是否在场决定。
                     if let Some(task_id) = message.progress_task {
-                        crate::progress_windows::user_started_on_launch(task_id, cx);
+                        drop(wait_for_task_launch(task_id, cx));
                     }
                 });
                 if acknowledgement.send(()).is_err() {
@@ -464,12 +455,6 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
             after_session_settled(cx, crate::update_notices::show_installed);
         }
         crate::progress_windows::install(cx);
-        if launch.capture_only
-            && let Some(task_id) = progress_task.take()
-        {
-            // 须先于下方「无待确认即退出」登记：意图的界面保活会推迟那次退出。
-            crate::progress_windows::user_started_on_launch(task_id, cx);
-        }
 
         if launch.settings {
             after_session_settled(cx, crate::windows::settings::open);
@@ -480,7 +465,18 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
         } else if launch.capture_only {
             // 由 agent 为待确认交互拉起：不开主窗口；确认窗口随快照 / 事件打开，全部关闭后由
             // 窗口注册表退出。启动链接提交完成后若首个快照里已无待确认项，直接退出。
-            quit_when_nothing_to_confirm(cx);
+            if let Some(task_id) = progress_task.take() {
+                let delivery = wait_for_task_launch(task_id, cx);
+                let task = cx.spawn(async move |cx| {
+                    if delivery.await.is_err() {
+                        log::debug!("task window launch sender released");
+                    }
+                    cx.update(lifecycle::quit_ui);
+                });
+                lifecycle::keep_alive(cx, task).detach();
+            } else {
+                quit_when_nothing_to_confirm(cx);
+            }
         } else if launch.minimized && !capture_batch {
             // 开机自启且托盘不可见（agent 判定没有其它入口时才拉起）：会话就绪后开最小化主窗口，
             // 新窗口不抢焦点。
@@ -509,10 +505,10 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
             });
         }
         if let Some(task_id) = progress_task {
-            // 非驻留拉起会同时打开主窗口：排在上面的开窗决定之后登记（同一快照信号里后执行），
-            // 进度窗口才不会先弹出又被随后打开的主窗口盖住。
+            // Older agents still use the CLI intent. Let the primary window's
+            // startup decision run first so it does not cover the progress view.
             after_session_settled(cx, move |cx| {
-                crate::progress_windows::user_started_on_launch(task_id, cx);
+                drop(wait_for_task_launch(task_id, cx));
             });
         }
         // 主窗口的首帧 / 快照订阅先注册，捕获确认后开，避免主窗口覆盖待确认窗口。
@@ -521,6 +517,27 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
     });
 
     Ok(RunOutcome::Completed)
+}
+
+async fn next_agent_batch(
+    events: &mut mpsc::Receiver<AgentClientEvent>,
+) -> Option<Vec<AgentClientEvent>> {
+    let mut batch = vec![events.recv().await?];
+    // The launch handler must see the projection up to the delivery, not a
+    // later row from the same UI update. Flush effects before folding that tail.
+    while batch.len() < EVENT_BATCH
+        && !matches!(
+            batch.last(),
+            Some(AgentClientEvent::UiReady(launches) | AgentClientEvent::CaptureLaunches(launches))
+                if launches.iter().any(|launch| matches!(launch, fluxdown_protocol::TaskWindowLaunch::Resumed(_)))
+        )
+    {
+        let Ok(event) = events.try_recv() else {
+            break;
+        };
+        batch.push(event);
+    }
+    Some(batch)
 }
 
 fn take_launch_activation(launch: &mut LaunchOptions) -> ActivateMessage {
@@ -695,8 +712,44 @@ fn after_session_settled(cx: &mut App, run: impl FnOnce(&mut App) + 'static) {
     }));
 }
 
+/// A modern agent owns the launch. Keep its cold process alive for delivery
+/// without arming the CLI ID against a snapshot that may already be completed.
+fn wait_for_task_launch(task_id: String, cx: &mut App) -> oneshot::Receiver<()> {
+    let (done, wait) = oneshot::channel();
+    let session = Desktop::global(cx).session.clone();
+    let finish = |bootstrap: TaskLaunchBootstrap,
+                  task_id: String,
+                  done: oneshot::Sender<()>,
+                  cx: &mut App| {
+        if let Some(task_id) = bootstrap.legacy_task(task_id) {
+            crate::progress_windows::user_started_on_launch(task_id, cx);
+        }
+        if done.send(()).is_err() {
+            log::trace!("task window launch wait receiver already released");
+        }
+    };
+    let bootstrap = session.read(cx).task_launch_bootstrap();
+    if bootstrap != TaskLaunchBootstrap::Waiting {
+        finish(bootstrap, task_id, done, cx);
+        return wait;
+    }
+    let subscription = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let holder = std::rc::Rc::clone(&subscription);
+    let mut launch = Some((task_id, done));
+    *subscription.borrow_mut() = Some(cx.observe(&session, move |session, cx| {
+        let bootstrap = session.read(cx).task_launch_bootstrap();
+        if bootstrap != TaskLaunchBootstrap::Waiting
+            && let Some((task_id, done)) = launch.take()
+        {
+            finish(bootstrap, task_id, done, cx);
+            holder.borrow_mut().take();
+        }
+    }));
+    wait
+}
+
 /// Let pending-capture windows consume the first snapshot before a windowless quit.
-/// The lifecycle also waits for every active capture submission and its receipt.
+/// The lifecycle also waits for active submissions and their receipts.
 fn quit_when_nothing_to_confirm(cx: &mut App) {
     after_first_snapshot(cx, lifecycle::quit_ui);
 }
@@ -1133,6 +1186,72 @@ fn agent_token_path() -> std::path::PathBuf {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn queued_resume_is_applied_before_a_completion_already_in_the_channel() {
+        use fluxdown_protocol::{EventFrame, TaskWindowLaunch};
+
+        let task_status = |sequence, status| {
+            let task = serde_json::from_value(serde_json::json!({
+                "taskId": "resumed", "url": "https://example.test/task",
+                "fileName": "task", "saveDir": "/tmp", "status": status,
+                "downloadedBytes": 0, "totalBytes": 1, "createdAt": "1",
+            }))
+            .expect("task fixture");
+            AgentClientEvent::Event(Box::new(EventFrame {
+                epoch: "a".to_owned(),
+                sequence,
+                previous: None,
+                event: ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(task))),
+            }))
+        };
+        let status = |event: &AgentClientEvent| {
+            let AgentClientEvent::Event(frame) = event else {
+                panic!("expected task projection");
+            };
+            let ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(task))) =
+                &frame.event
+            else {
+                panic!("expected task status");
+            };
+            task.status
+        };
+        for recovered in [false, true] {
+            let (sender, mut events) = mpsc::channel(3);
+            let launches = vec![TaskWindowLaunch::Resumed("resumed".to_owned())];
+            sender.send(task_status(1, 1)).await.expect("active row");
+            sender
+                .send(if recovered {
+                    AgentClientEvent::CaptureLaunches(launches)
+                } else {
+                    AgentClientEvent::UiReady(launches)
+                })
+                .await
+                .expect("resume delivery");
+            sender
+                .send(task_status(2, 3))
+                .await
+                .expect("completion row");
+            drop(sender);
+
+            let first = next_agent_batch(&mut events).await.expect("resume batch");
+            let [active, launch] = first.as_slice() else {
+                panic!("completion must not reach the projection in the resume update");
+            };
+            assert_eq!(status(active), 1);
+            assert!(matches!(
+                launch,
+                AgentClientEvent::UiReady(_) | AgentClientEvent::CaptureLaunches(_)
+            ));
+            let tail = next_agent_batch(&mut events)
+                .await
+                .expect("completion batch");
+            let [completed] = tail.as_slice() else {
+                panic!("completion must follow the resume update");
+            };
+            assert_eq!(status(completed), 3);
+        }
+    }
+
     fn test_dir(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("fluxdown-app-{label}-{}", std::process::id()))
     }
@@ -1453,6 +1572,56 @@ mod tests {
         assert_eq!(
             failure,
             Some(CaptureSubmissionFailure::BatchNotAdded(count))
+        );
+    }
+
+    #[tokio::test]
+    async fn system_open_legacy_mixed_batch_keeps_routing_notice_and_local_failure_count() {
+        use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, method};
+        use serde_json::json;
+
+        let captures = capture_calls(
+            [
+                SystemOpenTarget::Link("https://example.test/routed".into()),
+                SystemOpenTarget::Torrent("/tmp/release.torrent".into()),
+            ],
+            true,
+        )
+        .expect("mixed capture");
+        let mut attempts = 0;
+        let failure = submit_capture_calls(captures, |method, mut params, _| {
+            attempts += 1;
+            let reply = match attempts {
+                1 => {
+                    assert_eq!(method, method::AGENT_CAPTURE_SUBMIT);
+                    let serde_json::Value::Array(items) = params["items"].take() else {
+                        panic!("expected a batch before falling back to single requests");
+                    };
+                    CaptureReply::Legacy(items)
+                }
+                2 => {
+                    assert_eq!(method, method::AGENT_CAPTURE_SUBMIT);
+                    CaptureReply::Rpc(Ok(json!({"uncertainCount": 1})))
+                }
+                3 => {
+                    assert_eq!(method, method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE);
+                    CaptureReply::Rpc(Err(RpcErrorData::new(
+                        ApplicationErrorCode::NotFound,
+                        false,
+                    )))
+                }
+                _ => panic!("system-open retried an item"),
+            };
+            std::future::ready(reply)
+        })
+        .await;
+        assert_eq!(
+            failure,
+            Some(CaptureSubmissionFailure::Routed {
+                notice: "captureRoutingDeliveryUncertain",
+                not_added: 1,
+                unknown: false,
+            })
         );
     }
 

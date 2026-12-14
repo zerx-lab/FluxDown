@@ -38,6 +38,8 @@ actions!(
         CopyMagnetSelected,
         /// 把选中 BT 任务的 .torrent 导出为文件（右键「导出 .torrent 文件…」）。
         ExportTorrentSelected,
+        /// Create a BT task using the selected completed torrent artifact.
+        CreateFromTorrentSelected,
         RenameSelected,
         /// 更换选中任务的下载链接（右键「更换链接」）。
         ChangeSelectedUrl,

@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use fluxdown_protocol::error::RSS_IMAGE_PROXY_UNVERIFIABLE_HEADER;
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
-    AgentEvent, ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, DaemonEvent, ErrorReason,
-    EventFrame, FrameVerdict, QueueOrderEntryDto, RequestId, RpcErrorData, RpcNotification,
-    RpcRequest, RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot, SnapshotBody,
-    TablePage, TableSync, TaskDto,
+    AgentEvent, ApplicationErrorCode, CLOSE_REASON_CAPABILITIES_CHANGED, CLOSE_REASON_SERVICE_QUIT,
+    CompletedTaskWindowResume, ErrorReason, EventFrame, FrameVerdict, QueueOrderEntryDto,
+    RequestId, RpcErrorData, RpcNotification, RpcRequest, RpcResponse, ServiceEvent, ServiceHello,
+    ServiceRole, Snapshot, SnapshotBody, TablePage, TableSync, TaskDto, TaskWindowLaunch,
     capture_link::{batch_urls, system_open_batch_outcome_unknown},
     judge_frame,
 };
@@ -47,6 +47,7 @@ const HANDSHAKE_EVENT_BUFFER_LIMIT: usize = 65_536;
 /// （23 万任务约 115 页，不会被握手的 15s 总时限误杀），只有「一页迟迟不来」才判定失败并
 /// 整体重连重新载入。
 const TABLE_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const UI_READY_ID: i64 = 3;
 
 type Socket = WebSocketStream<AgentStream>;
 
@@ -56,10 +57,14 @@ pub enum AgentClientEvent {
     /// 连接 / 重连后的全量快照（带 `epoch`/`sequence` 游标）。
     Snapshot {
         snapshot: Box<Snapshot>,
-        pending_lost_capture_receipts: Vec<String>,
+        pending_capture_reoffers: Vec<String>,
     },
     Event(Box<EventFrame>),
     Stale,
+    /// Live task-window launches recovered while the projection was reloading.
+    CaptureLaunches(Vec<TaskWindowLaunch>),
+    /// Bootstrap owns task-window launches after readiness, even when the claim is empty.
+    UiReady(Vec<TaskWindowLaunch>),
     /// 本进程刚拉起了 agent（后台服务冷启动）：首个快照要等 agent 装配完成。
     ServiceStarting,
     Fatal(RpcErrorData),
@@ -79,6 +84,8 @@ pub struct TablesLoaded {
     pub epoch: String,
     /// 基准帧序号（载入触发时的投影游标）。
     pub sequence: u64,
+    /// Newest server cursor sampled by the installed task pages.
+    pub tasks_sampled_through: u64,
     /// `Some` = 任务表已载入（按 id 升序）。
     pub tasks: Option<Vec<TaskDto>>,
     /// `Some` = 队列位置表已载入（按 `order` 升序）。
@@ -88,6 +95,7 @@ pub struct TablesLoaded {
 /// 一轮在途的表分页载入（握手后，或连接中收到 `reloads_tables()` 帧）。
 struct TableLoad {
     sync: TableSync,
+    tasks_sampled_through: u64,
     /// 在途页请求的 id；`None` = 尚未发出。
     request: Option<i64>,
     /// 在途页请求的超时时刻。
@@ -97,6 +105,7 @@ struct TableLoad {
 impl TableLoad {
     fn new(sync: TableSync) -> Self {
         Self {
+            tasks_sampled_through: sync.base_sequence(),
             sync,
             request: None,
             deadline: tokio::time::Instant::now() + TABLE_PAGE_TIMEOUT,
@@ -129,8 +138,11 @@ impl CaptureReply {
 pub(crate) fn capture_rpc_outcome_unknown(error: &RpcErrorData, unreceipted_wrapper: bool) -> bool {
     // A single-request wrapper may have already created earlier URLs when a
     // later one fails; this RPC has no receipt for the URLs preceding the error.
-    error.reason == Some(ErrorReason::RpcReplyLost)
-        || (unreceipted_wrapper && error.reason != Some(ErrorReason::RpcRequestNotSubmitted))
+    match error.reason {
+        Some(ErrorReason::RpcReplyLost) => true,
+        Some(ErrorReason::RpcRequestNotSubmitted | ErrorReason::RpcCapabilitiesRefreshing) => false,
+        _ => unreceipted_wrapper,
+    }
 }
 
 struct ClientCommand {
@@ -144,38 +156,8 @@ struct ClientCommand {
 
 impl ClientCommand {
     fn new(method: String, params: Option<Value>, ack: oneshot::Sender<CaptureReply>) -> Self {
-        let submission = match method.as_str() {
-            method::DAEMON_TASK_CREATE
-            | method::DAEMON_TASK_CREATE_MANY
-            | method::DAEMON_TASK_SEED_LOCAL
-            | method::DAEMON_GROUP_CREATE
-            | method::AGENT_CAPTURE_CREATE_GROUP => SubmissionKind::Gated,
-            method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE => SubmissionKind::InterruptOnUnknown,
-            method::AGENT_CAPTURE_SUBMIT
-                if params
-                    .as_ref()
-                    .and_then(|params| params.get("items"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|items| {
-                        items
-                            .iter()
-                            .any(|item| item.get("path").is_some_and(Value::is_string))
-                    }) =>
-            {
-                SubmissionKind::InterruptOnUnknown
-            }
-            method::AGENT_CAPTURE_RESOLVE
-                if params.as_ref().is_some_and(|params| {
-                    params.get("accepted").and_then(Value::as_bool) == Some(true)
-                        && params.get("routeTarget").is_none_or(Value::is_null)
-                }) =>
-            {
-                SubmissionKind::InterruptOnUnknown
-            }
-            _ => SubmissionKind::Ungated,
-        };
         Self {
-            submission,
+            submission: SubmissionKind::classify(&method, params.as_ref()),
             method,
             params,
             ack,
@@ -219,11 +201,45 @@ enum SubmissionKind {
     InterruptOnUnknown,
 }
 
+impl SubmissionKind {
+    fn classify(method_name: &str, params: Option<&Value>) -> Self {
+        match method_name {
+            method::DAEMON_TASK_CREATE
+            | method::DAEMON_TASK_CREATE_MANY
+            | method::DAEMON_TASK_SEED_LOCAL
+            | method::DAEMON_GROUP_CREATE
+            | method::AGENT_CAPTURE_CREATE_GROUP
+            | method::DAEMON_TASK_CREATE_FROM_TORRENT => Self::Gated,
+            method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE => Self::InterruptOnUnknown,
+            method::AGENT_CAPTURE_SUBMIT
+                if params
+                    .and_then(|params| params.get("items"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item.get("path").is_some_and(Value::is_string))
+                    }) =>
+            {
+                Self::InterruptOnUnknown
+            }
+            method::AGENT_CAPTURE_RESOLVE
+                if params.is_some_and(|params| {
+                    params["accepted"].as_bool() == Some(true) && params["routeTarget"].is_null()
+                }) =>
+            {
+                Self::InterruptOnUnknown
+            }
+            _ => Self::Ungated,
+        }
+    }
+}
+
 /// Unsent creates survive reconnect without becoming ambiguous requests.
 struct SubmissionTransport {
     gate: Arc<crate::downloads_port::SubmissionGate>,
     unsent: VecDeque<ClientCommand>,
-    lost_capture_receipts: Vec<String>,
+    capture_receipts_to_reconcile: Vec<String>,
 }
 
 impl SubmissionTransport {
@@ -231,24 +247,24 @@ impl SubmissionTransport {
         Self {
             gate,
             unsent: VecDeque::new(),
-            lost_capture_receipts: Vec::new(),
+            capture_receipts_to_reconcile: Vec::new(),
         }
     }
 
-    /// Only the new handshake snapshot can tell which sent confirmations are
-    /// still pending. This is a UI recovery list, never a request replay list.
+    /// The new handshake snapshot determines which confirmations interrupted by
+    /// reconnect are still pending. Only the UI may reoffer them.
     fn reconcile_capture_receipts(
         &mut self,
         snapshot: &fluxdown_protocol::AgentSnapshot,
     ) -> Vec<String> {
-        let mut lost = std::mem::take(&mut self.lost_capture_receipts);
-        lost.retain(|id| {
+        let mut captures = std::mem::take(&mut self.capture_receipts_to_reconcile);
+        captures.retain(|id| {
             snapshot
                 .pending_captures
                 .iter()
                 .any(|row| &row.transaction_id == id)
         });
-        lost
+        captures
     }
 }
 
@@ -256,6 +272,7 @@ struct PendingCommand {
     ack: oneshot::Sender<CaptureReply>,
     capture_id: Option<String>,
     dispatch: bool,
+    torrent_import: bool,
     legacy_capture_receipt: bool,
     unreceipted_wrapper: bool,
     admission: Option<SubmissionAdmission>,
@@ -263,7 +280,8 @@ struct PendingCommand {
 
 impl PendingCommand {
     fn finish(mut self, mut result: Result<Value, RpcErrorData>) {
-        // Older agents did not distinguish an unavailable daemon from a lost reply.
+        // Older agents used the same untagged error for an unavailable daemon
+        // and a lost daemon reply after submitting a URL or torrent.
         if self.legacy_capture_receipt
             && let Err(error) = &mut result
             && error.code == ApplicationErrorCode::Unavailable
@@ -281,16 +299,22 @@ impl PendingCommand {
                     system_open_batch_outcome_unknown(response)
                         || response["deliveryStatus"] == "uncertain"
                 }
-                Err(error) => {
-                    capture_rpc_outcome_unknown(error, self.unreceipted_wrapper)
-                        || (self.capture_id.is_some()
-                            && !error.dispatch_not_delivered
-                            && error.reason != Some(ErrorReason::RpcRequestNotSubmitted)
-                            && matches!(
-                                error.code,
-                                ApplicationErrorCode::Unavailable | ApplicationErrorCode::Timeout
-                            ))
-                }
+                Err(error) => match error.reason {
+                    Some(
+                        ErrorReason::RpcRequestNotSubmitted
+                        | ErrorReason::RpcCapabilitiesRefreshing,
+                    ) => false,
+                    _ => {
+                        capture_rpc_outcome_unknown(error, self.unreceipted_wrapper)
+                            || (self.capture_id.is_some()
+                                && !error.dispatch_not_delivered
+                                && matches!(
+                                    error.code,
+                                    ApplicationErrorCode::Unavailable
+                                        | ApplicationErrorCode::Timeout
+                                ))
+                    }
+                },
             };
             if unknown {
                 drop(self.admission.take());
@@ -301,6 +325,19 @@ impl PendingCommand {
         if self.ack.send(CaptureReply::Rpc(result)).is_err() {
             log::trace!("agent request response receiver already released");
         }
+    }
+
+    fn disconnected(self) {
+        let error = if self.dispatch {
+            RpcErrorData::dispatch_delivery_uncertain()
+        } else {
+            let mut error = reply_lost_error();
+            if self.torrent_import {
+                error.retryable = false;
+            }
+            error
+        };
+        self.finish(Err(error));
     }
 }
 
@@ -316,9 +353,10 @@ struct SubmissionInterruption {
 
 impl Drop for SubmissionAdmission {
     fn drop(&mut self) {
-        if let Some(interruption) = self.interrupt_on_drop.take() {
-            // Publish the pause before releasing the admission boundary.
-            interruption.gate.interrupt(interruption.source);
+        if let Some(SubmissionInterruption { gate, source }) = self.interrupt_on_drop.take() {
+            // Pause before releasing admission, even if the caller was cancelled
+            // or the connection exited without an RPC response.
+            gate.interrupt(source);
         }
     }
 }
@@ -830,19 +868,25 @@ async fn run_client(
                 link_log.connected();
                 bootstrap.note_connected().await;
                 let cursor = (snapshot.epoch.clone(), snapshot.sequence);
-                let (preferences_revision, tables, pending_lost_capture_receipts) =
-                    match &snapshot.body {
-                        SnapshotBody::Agent(body) => (
-                            body.preferences.revision,
-                            TableSync::for_snapshot(
-                                snapshot.epoch.clone(),
-                                snapshot.sequence,
-                                &body.daemon,
-                            ),
-                            submission_transport.reconcile_capture_receipts(body),
+                let (preferences_revision, tables, pending_capture_reoffers) = match &snapshot.body
+                {
+                    SnapshotBody::Agent(body) => (
+                        body.preferences.revision,
+                        TableSync::for_snapshot(
+                            snapshot.epoch.clone(),
+                            snapshot.sequence,
+                            &body.daemon,
                         ),
-                        SnapshotBody::Daemon(_) => (0, None, Vec::new()),
-                    };
+                        submission_transport.reconcile_capture_receipts(body),
+                    ),
+                    SnapshotBody::Daemon(_) => (0, None, Vec::new()),
+                };
+                let create_from_torrent = capabilities
+                    .iter()
+                    .any(|capability| capability == method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT);
+                let acknowledge_ui_ready = capabilities
+                    .iter()
+                    .any(|capability| capability == method::CAPABILITY_CLIENT_UI_READY);
                 let capture_batch = capabilities
                     .iter()
                     .any(|capability| capability == method::CAPABILITY_AGENT_SYSTEM_OPEN_BATCH);
@@ -856,7 +900,7 @@ async fn run_client(
                 if events
                     .send(AgentClientEvent::Snapshot {
                         snapshot: Box::new(snapshot),
-                        pending_lost_capture_receipts,
+                        pending_capture_reoffers,
                     })
                     .await
                     .is_err()
@@ -871,6 +915,8 @@ async fn run_client(
                         cursor,
                         buffered,
                         tables,
+                        create_from_torrent,
+                        acknowledge_ui_ready,
                         capture_batch,
                     },
                     PreferenceWrites::new(preferences_revision),
@@ -1344,7 +1390,7 @@ async fn handshake(
         "minProtocolVersion": fluxdown_protocol::MIN_PROTOCOL_VERSION,
         "maxProtocolVersion": fluxdown_protocol::PROTOCOL_VERSION,
         "requestedRole": "agent",
-        "capabilities": [method::CAPABILITY_CLIENT_SELECTIONS]
+        "capabilities": [method::CAPABILITY_CLIENT_SELECTIONS, method::CAPABILITY_CLIENT_UI_READY]
     });
     let hello_value = call_on_socket(
         &mut socket,
@@ -1403,6 +1449,8 @@ struct Bootstrap {
     buffered: Vec<EventFrame>,
     /// 快照头带待载入标记时的分页载入；`None` = 表已完整。
     tables: Option<TableSync>,
+    create_from_torrent: bool,
+    acknowledge_ui_ready: bool,
     capture_batch: bool,
 }
 
@@ -1414,6 +1462,8 @@ impl Bootstrap {
             cursor: (epoch.to_owned(), sequence),
             buffered: Vec::new(),
             tables: None,
+            create_from_torrent: false,
+            acknowledge_ui_ready: false,
             capture_batch: false,
         }
     }
@@ -1431,6 +1481,8 @@ async fn run_connected(
         cursor: snapshot_cursor,
         buffered,
         tables,
+        create_from_torrent,
+        mut acknowledge_ui_ready,
         capture_batch,
     } = bootstrap;
     let mut next_id = 10_i64;
@@ -1464,17 +1516,40 @@ async fn run_connected(
         &mut preference_writes,
     )
     .await?;
+    let mut end = Err(());
+    let mut ui_ready_deadline = None;
+    let mut owns_capture_launches = !acknowledge_ui_ready;
+    let mut refreshing_capabilities = false;
     loop {
+        if !refreshing_capabilities && acknowledge_ui_ready && load.is_none() {
+            acknowledge_ui_ready = false;
+            let request = RpcRequest::new(
+                RequestId::Integer(UI_READY_ID),
+                method::SYSTEM_PING,
+                Some(serde_json::json!({ "uiReady": true })),
+            );
+            let Ok(text) = serde_json::to_string(&request) else {
+                break;
+            };
+            if socket.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+            ui_ready_deadline = Some(tokio::time::Instant::now() + TABLE_PAGE_TIMEOUT);
+        }
         tokio::select! {
-            admission = submissions.gate.admit(), if !submissions.unsent.is_empty() => {
-                let admission = admission.map_err(|error| {
-                    log::error!("submission transport admission failed: {:?}", error.code);
-                })?;
+            admission = submissions.gate.admit(), if !refreshing_capabilities && !submissions.unsent.is_empty() => {
+                let Ok(admission) = admission else { break; };
                 let Some(command) = submissions.unsent.pop_front() else { continue; };
                 if command.ack.is_closed() {
                     continue;
                 }
-                // Unsent commands may have crossed a reconnect since they entered the queue.
+                if command.method == method::DAEMON_TASK_CREATE_FROM_TORRENT && !create_from_torrent {
+                    let error = RpcErrorData::new(ApplicationErrorCode::Unsupported, false);
+                    if command.ack.send(CaptureReply::Rpc(Err(error))).is_err() {
+                        log::trace!("torrent import response receiver already released");
+                    }
+                    continue;
+                }
                 let Some(command) = command.for_connection(capture_batch) else { continue; };
                 let id = next_id;
                 next_id = next_id.saturating_add(1);
@@ -1482,24 +1557,31 @@ async fn run_connected(
                     break;
                 }
             }
-            command = commands.recv() => {
-                let Some(command) = command else { return Ok(SessionEnd::ClientDropped); };
+            command = commands.recv(), if !refreshing_capabilities => {
+                let Some(command) = command else {
+                    end = Ok(SessionEnd::ClientDropped);
+                    break;
+                };
                 if command.ack.is_closed() {
                     continue;
                 }
-                let Some(command) = command.for_connection(capture_batch) else { continue; };
                 if command.submission != SubmissionKind::Ungated {
                     submissions.unsent.push_back(command);
                     continue;
                 }
+                let Some(command) = command.for_connection(capture_batch) else { continue; };
                 let id = next_id;
                 next_id = next_id.saturating_add(1);
                 if send_command(&mut socket, &mut pending, &mut preference_writes, id, command, None, (&submissions.gate, capture_batch)).await.is_err() {
                     break;
                 }
             }
-            () = table_load_timeout(load.as_ref().map(|active| active.deadline)) => {
+            () = table_load_timeout(load.as_ref().map(|active| active.deadline)), if !refreshing_capabilities => {
                 log::warn!("table page request timed out after {TABLE_PAGE_TIMEOUT:?}; resyncing");
+                break;
+            }
+            () = table_load_timeout(ui_ready_deadline), if !refreshing_capabilities => {
+                log::warn!("UI readiness acknowledgement timed out; reconnecting");
                 break;
             }
             incoming = socket.next() => {
@@ -1508,10 +1590,14 @@ async fn run_connected(
                     Some(Ok(Message::Close(Some(frame))))
                         if frame.reason.as_str() == CLOSE_REASON_SERVICE_QUIT =>
                     {
-                        for (_, command) in pending.drain() {
-                            command.finish(Err(reply_lost_error()));
-                        }
-                        return Ok(SessionEnd::ServiceQuit);
+                        end = Ok(SessionEnd::ServiceQuit);
+                        break;
+                    }
+                    Some(Ok(Message::Close(Some(frame))))
+                        if frame.reason.as_str() == CLOSE_REASON_CAPABILITIES_CHANGED =>
+                    {
+                        refreshing_capabilities = true;
+                        break;
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
                     _ => break,
@@ -1521,6 +1607,14 @@ async fn run_connected(
                 {
                     let Some(params) = notification.params else { break; };
                     let Ok(mut frame) = serde_json::from_value::<EventFrame>(params) else { break; };
+                    if refreshing_capabilities {
+                        // The projection will be replaced after close; do not start another
+                        // table load or let its backlog prevent draining admitted RPC replies.
+                        if owns_capture_launches {
+                            recover_capture_frame(frame, &mut cursor, events).await;
+                        }
+                        continue;
+                    }
                     // 载入期间：只缓冲、不应用（载入完成后按序回放）。
                     if let Some(active) = load.as_mut() {
                         if let Err(error) = active.sync.push_frame(frame) {
@@ -1530,10 +1624,8 @@ async fn run_connected(
                         continue;
                     }
                     preference_writes.overlay_frame(&mut frame);
-                    let reload = reload_totals(&frame.event);
-                    let Ok(accepted) = forward_event(frame, &mut cursor, events).await else {
-                        break;
-                    };
+                    let reload = frame.event.table_reload_totals();
+                    let Ok(accepted) = forward_event(frame, &mut cursor, events).await else { break; };
                     if accepted
                         && let Some((tasks, queue)) = reload
                     {
@@ -1546,12 +1638,36 @@ async fn run_connected(
                     }
                     continue;
                 }
-                let Ok(response) = serde_json::from_str::<RpcResponse>(&text) else {
-                    break;
-                };
+                let Ok(response) = serde_json::from_str::<RpcResponse>(&text) else { break; };
                 match response {
                     RpcResponse::Success(success) => {
                         if let RequestId::Integer(id) = success.id {
+                            if id == UI_READY_ID && ui_ready_deadline.take().is_some() {
+                                #[derive(serde::Deserialize)]
+                                #[serde(rename_all = "camelCase")]
+                                struct UiReadyReply {
+                                    task_window_ids: Vec<String>,
+                                    task_window_launches: Option<Vec<TaskWindowLaunch>>,
+                                    #[serde(default)]
+                                    completed_task_window_resumes: Vec<CompletedTaskWindowResume>,
+                                }
+                                let Ok(reply) = serde_json::from_value::<UiReadyReply>(success.result)
+                                else { break; };
+                                owns_capture_launches = true;
+                                let mut launches = reply.task_window_launches.unwrap_or_else(|| {
+                                    reply.task_window_ids.into_iter().map(TaskWindowLaunch::Started).collect()
+                                });
+                                // A confirmed later run owns the completed row, not an older
+                                // start that happened to be queued for the same task ID.
+                                for completed in reply.completed_task_window_resumes {
+                                    launches.retain(|launch| launch.task_id() != completed.task_id);
+                                    launches.push(TaskWindowLaunch::CompletedResume(completed));
+                                }
+                                if events.send(AgentClientEvent::UiReady(launches)).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
                             if let Some(active) = load.as_mut().filter(|active| active.request == Some(id)) {
                                 active.request = None;
                                 let accepted = serde_json::from_value::<TablePage>(success.result)
@@ -1559,6 +1675,10 @@ async fn run_connected(
                                         log::warn!("malformed table page: {error}");
                                     })
                                     .and_then(|page| {
+                                        if page.section == fluxdown_protocol::TableSection::Tasks {
+                                            active.tasks_sampled_through =
+                                                active.tasks_sampled_through.max(page.sequence);
+                                        }
                                         active.sync.accept(page).map_err(|error| {
                                             log::warn!("table page rejected: {error:?}");
                                         })
@@ -1577,13 +1697,37 @@ async fn run_connected(
                         }
                     }
                     RpcResponse::Failure(failure) => {
+                        if failure.id.is_none() {
+                            // No request can own this response. Resolve in-flight writes as interrupted.
+                            break;
+                        }
+                        let refresh_rejection = failure.error.data.as_ref().is_some_and(|data| {
+                            data.reason == Some(ErrorReason::RpcCapabilitiesRefreshing)
+                        });
+                        if refresh_rejection && !refreshing_capabilities {
+                            refreshing_capabilities = true;
+                            if let Some(active) = load.take()
+                                && owns_capture_launches
+                            {
+                                recover_capture_launches(active.sync, &mut cursor, events).await;
+                            }
+                        }
                         if let Some(RequestId::Integer(id)) = failure.id {
+                            if id == UI_READY_ID && ui_ready_deadline.take().is_some() {
+                                if refreshing_capabilities { continue; }
+                                break;
+                            }
                             if load.as_ref().is_some_and(|active| active.request == Some(id)) {
                                 log::warn!("table page request failed: {:?}", failure.error.data.as_ref().map(|data| data.code));
                                 break;
                             }
                             preference_writes.settle(id, None);
-                            if let Some(command) = pending.remove(&id) {
+                            if let Some(mut command) = pending.remove(&id) {
+                                if refresh_rejection {
+                                    submissions
+                                        .capture_receipts_to_reconcile
+                                        .extend(command.capture_id.take());
+                                }
                                 let error = if command.dispatch {
                                     dispatch_rpc_error(failure.error)
                                 } else {
@@ -1597,13 +1741,59 @@ async fn run_connected(
             }
         }
     }
+    // A ready connection may already be reloading tables when it is asked to
+    // reconnect. Its flushed launch events are not part of the next snapshot.
+    if refreshing_capabilities
+        && owns_capture_launches
+        && let Some(active) = load
+    {
+        recover_capture_launches(active.sync, &mut cursor, events).await;
+    }
     for (_, mut command) in pending {
         submissions
-            .lost_capture_receipts
+            .capture_receipts_to_reconcile
             .extend(command.capture_id.take());
-        command.finish(Err(reply_lost_error()));
+        command.disconnected();
     }
-    Err(())
+    end
+}
+
+async fn recover_capture_launches(
+    sync: TableSync,
+    cursor: &mut (String, u64),
+    events: &mpsc::Sender<AgentClientEvent>,
+) {
+    for frame in sync.into_parts().backlog {
+        if !recover_capture_frame(frame, cursor, events).await {
+            break;
+        }
+    }
+}
+
+async fn recover_capture_frame(
+    frame: EventFrame,
+    cursor: &mut (String, u64),
+    events: &mpsc::Sender<AgentClientEvent>,
+) -> bool {
+    match judge_frame(&cursor.0, cursor.1, &frame) {
+        FrameVerdict::Skip => return true,
+        FrameVerdict::Resync => return false,
+        FrameVerdict::Accept => cursor.1 = frame.sequence,
+    }
+    let event = match frame.event {
+        ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if ids.len() == 1 => {
+            AgentClientEvent::CaptureLaunches(
+                ids.into_iter().map(TaskWindowLaunch::Started).collect(),
+            )
+        }
+        ServiceEvent::Agent(AgentEvent::CaptureTasksResumed(ids)) if ids.len() == 1 => {
+            AgentClientEvent::CaptureLaunches(
+                ids.into_iter().map(TaskWindowLaunch::Resumed).collect(),
+            )
+        }
+        _ => return true,
+    };
+    events.send(event).await.is_ok()
 }
 
 async fn send_command(
@@ -1656,6 +1846,7 @@ async fn send_command(
                     .is_some_and(|url| batch_urls(url).nth(1).is_some())
         });
     let dispatch = method::dispatch_task_id_pointer(&command.method).is_some();
+    let torrent_import = command.method == method::DAEMON_TASK_CREATE_FROM_TORRENT;
     let request = RpcRequest::new(RequestId::Integer(id), command.method, command.params);
     let text = match serde_json::to_string(&request) {
         Ok(text) => text,
@@ -1692,6 +1883,7 @@ async fn send_command(
             ack: command.ack,
             capture_id,
             dispatch,
+            torrent_import,
             legacy_capture_receipt,
             unreceipted_wrapper,
             admission,
@@ -1703,25 +1895,6 @@ async fn send_command(
         .map_err(|error| {
             log::debug!("agent command send failed: {error}");
         })
-}
-
-/// 本事件要求分页重载表时的 `(任务总数, 队列位置总数)`（见 [`ServiceEvent::reloads_tables`]）。
-fn reload_totals(event: &ServiceEvent) -> Option<(Option<u64>, Option<u64>)> {
-    if !event.reloads_tables() {
-        return None;
-    }
-    match event {
-        ServiceEvent::Daemon(DaemonEvent::SnapshotReplaced(header))
-        | ServiceEvent::Agent(AgentEvent::DaemonSnapshotReplaced(header))
-        | ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(header))) => {
-            Some((header.task_total, header.queue_total))
-        }
-        ServiceEvent::Daemon(DaemonEvent::TablesReloading { tasks, queue })
-        | ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TablesReloading { tasks, queue })) => {
-            Some((*tasks, *queue))
-        }
-        _ => None,
-    }
 }
 
 async fn table_load_timeout(deadline: Option<tokio::time::Instant>) {
@@ -1742,7 +1915,7 @@ async fn replay(
     let mut frames = frames.into_iter();
     while let Some(mut frame) = frames.next() {
         preference_writes.overlay_frame(&mut frame);
-        let reload = reload_totals(&frame.event);
+        let reload = frame.event.table_reload_totals();
         let accepted = forward_event(frame, cursor, events).await?;
         let Some((tasks, queue)) = reload.filter(|_| accepted) else {
             continue;
@@ -1803,6 +1976,7 @@ async fn advance_load(
             .send(AgentClientEvent::TablesLoaded(Box::new(TablesLoaded {
                 epoch,
                 sequence,
+                tasks_sampled_through: current.tasks_sampled_through,
                 tasks: loaded.tasks,
                 queue: loaded.queue,
             })))
@@ -2025,6 +2199,11 @@ mod delivery_tests {
 #[cfg(test)]
 #[path = "agent_client_submission_tests.rs"]
 mod submission_tests;
+
+#[cfg(test)]
+pub(crate) fn detached_test_client(runtime: &Arc<tokio::runtime::Runtime>) -> Arc<AgentClient> {
+    submission_tests::test_client(runtime).0
+}
 
 #[cfg(test)]
 #[path = "agent_client_connect_tests.rs"]

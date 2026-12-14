@@ -211,21 +211,6 @@ impl SubmissionGate {
     }
 }
 
-/// 失败后结果不确定的提交：服务端可能已落库，重发会造成重复，所以结果不确定时暂停整条导入。
-/// `CreateMany` 按 `batchId` 幂等，调用方可原样重发，不属于此类。
-/// Capture confirmations are handled at the transport boundary, before admission
-/// is released (including when the submitting future has been cancelled).
-fn is_non_idempotent_local_submission(command: &DownloadsCommand) -> bool {
-    matches!(
-        command,
-        DownloadsCommand::Create(_)
-            | DownloadsCommand::CreateGroup { .. }
-            | DownloadsCommand::SubmitTorrentFile { .. }
-            | DownloadsCommand::SeedLocal(_)
-            | DownloadsCommand::Redownload(..)
-    )
-}
-
 fn queue_fields(fields: &fluxdown_ui_downloads::QueueFields) -> Value {
     json!({
         "name": fields.name,
@@ -240,19 +225,16 @@ fn queue_fields(fields: &fluxdown_ui_downloads::QueueFields) -> Value {
 
 impl DownloadsPort for AgentDownloadsPort {
     fn execute(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
-        let submission = is_non_idempotent_local_submission(&command);
+        // Capture confirmations pause in transport, even if the caller cancels.
+        // CreateMany can be resent idempotently with the same batchId.
         let torrent = matches!(&command, DownloadsCommand::SubmitTorrentFile { .. });
-        let source = if submission {
-            match &command {
-                DownloadsCommand::Create(params) => Some(params.request.url.clone()),
-                DownloadsCommand::CreateGroup { context, .. } => Some(context.url.clone()),
-                DownloadsCommand::SubmitTorrentFile { path, .. } => Some(path.clone()),
-                DownloadsCommand::SeedLocal(params) => Some(params.path.clone()),
-                DownloadsCommand::Redownload(request, _) => Some(request.url.clone()),
-                _ => None,
-            }
-        } else {
-            None
+        let source = match &command {
+            DownloadsCommand::Create(params) => Some(params.request.url.clone()),
+            DownloadsCommand::CreateGroup { context, .. } => Some(context.url.clone()),
+            DownloadsCommand::SubmitTorrentFile { path, .. } => Some(path.clone()),
+            DownloadsCommand::SeedLocal(params) => Some(params.path.clone()),
+            DownloadsCommand::Redownload(request, _) => Some(request.url.clone()),
+            _ => None,
         };
         let pause = matches!(&command, DownloadsCommand::PauseAll);
         let resume = matches!(&command, DownloadsCommand::ResumeAll);
@@ -289,21 +271,27 @@ impl DownloadsPort for AgentDownloadsPort {
                     .submissions
                     .complete_control(revision, resume, result.is_ok());
             }
-            if submission
-                && result.as_ref().is_err_and(|error| {
-                    error.reason != Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted)
-                        // The transport interrupts for a lost torrent reply before releasing admission.
-                        && !(torrent && error.reason == Some(fluxdown_protocol::ErrorReason::RpcReplyLost))
-                        && matches!(
-                            error.code,
-                            fluxdown_protocol::ApplicationErrorCode::Unavailable
-                                | fluxdown_protocol::ApplicationErrorCode::Timeout
-                        )
+            if let Some(source) = source
+                && result.as_ref().is_err_and(|error| match error.reason {
+                    Some(
+                        fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted
+                        | fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing,
+                    ) => false,
+                    // Transport already interrupted a torrent file with a lost reply.
+                    Some(fluxdown_protocol::ErrorReason::RpcReplyLost) => !torrent,
+                    _ => {
+                        !error.dispatch_not_delivered
+                            && matches!(
+                                error.code,
+                                fluxdown_protocol::ApplicationErrorCode::Unavailable
+                                    | fluxdown_protocol::ApplicationErrorCode::Timeout
+                            )
+                    }
                 })
             {
                 // The server may have committed this command. Never retry it;
                 // retain the remaining list until explicit ResumeAll after reconnect.
-                client.submissions.interrupt(source);
+                client.submissions.interrupt(Some(source));
             }
             if let Some(done) = done
                 && done.send(()).is_err()
@@ -577,6 +565,10 @@ impl AgentDownloadsPort {
                         },
                     ));
                 }
+                DownloadsCommand::CreateFromTorrent { task_id } => (
+                    method::DAEMON_TASK_CREATE_FROM_TORRENT,
+                    json!({ "taskId": task_id }),
+                ),
                 DownloadsCommand::SeedLocal(params) => {
                     (method::DAEMON_TASK_SEED_LOCAL, serialize(*params)?)
                 }

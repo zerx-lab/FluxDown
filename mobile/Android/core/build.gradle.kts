@@ -20,6 +20,12 @@ android {
     }
 }
 
+extensions.configure<com.android.build.api.dsl.LibraryExtension> {
+    sourceSets.named("test") {
+        resources.srcDir("../../../crates/downloads/tests/fixtures")
+    }
+}
+
 dependencies {
     api(libs.kotlinx.coroutines.core)
     testImplementation(libs.junit)

@@ -1,6 +1,7 @@
 pub(crate) mod aria2c;
 pub(crate) mod bt_files;
 pub(crate) mod bt_guard;
+pub(crate) mod bt_selection;
 pub(crate) mod bt_trackers;
 pub(crate) mod categories;
 pub(crate) mod counts;

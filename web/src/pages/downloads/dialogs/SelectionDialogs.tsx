@@ -5,22 +5,25 @@
 // HLS 没有取消入口。BT 可改名（只在改过时下发 `customName`）；BT 的「取消」按钮 = 连同已暂存数据删除任务
 // （删除撤回选择请求，对话框随之关闭），关闭对话框（Esc / 关闭按钮）仍答复 `cancelled` 暂停任务。
 
-import { ChevronDown, ChevronRight } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { ArrowDown, ArrowUp, ArrowUpDown, ChevronDown, ChevronRight, Folder } from 'lucide-react'
+import { useMemo, useRef, useState } from 'react'
 import { useT } from '../../../i18n'
 import { hasSelectionDeadline, rpc, useAgent, usePref, useTasks } from '../../../lib/rpc'
 import type { BtFileDto, HlsQualityOptionDto, ResolveVariantOptionDto, SelectionKind, SelectionOutcome, SelectionRequestDto } from '../../../lib/rpc'
 import { SAVE_DIR_HISTORY_ENABLED_PREF, SAVE_DIR_HISTORY_PREF, readSaveDirHistory, saveDirChoices } from '../../../lib/saveDirHistory'
-import { Button, Checkbox, Dialog, DialogFooter, FieldHint, FormField, Icon, Input } from '../../../ui'
+import { Button, Checkbox, Dialog, DialogFooter, FieldHint, FormField, Icon, Input, Select } from '../../../ui'
 import { toastRpcError } from '../../../lib/rpcToast'
 import { cn } from '../../../lib/cn'
 import { byteUnit, useFileSizeUnits } from '../../../lib/fileSizeUnits'
 import { formatBytes, useNow } from './utils'
 import { PluginChoiceDialog } from './PluginChoiceDialog'
 import { SaveDirCombo } from './SaveDirCombo'
-import { btCategoryClassifier, btFileMatches, btSelectionCanConfirm, btSelectionName, btSelectionSaveDir } from './btSelection'
+import { btCategoryClassifier, btCheckState, btExtension, btFileMatches, btRangeSelection, btSelectionCanConfirm, btSelectionName, btSelectionSaveDir, btSelectionStats, btSetMany, btTreeView, buildBtTree, nextBtSort } from './btSelection'
+import type { BtCategory, BtSort, BtSortColumn } from './btSelection'
 import { BUILTIN_OTHER_ID, categoriesFromPreference } from '../model/categories'
 import { categoryLabel } from '../state'
+import { PathText } from '../../../ui/PathText'
+
 
 type ChoiceKind = Exclude<SelectionKind, { type: 'fileExists' | 'plugin' }>
 
@@ -111,9 +114,9 @@ function SelectionDialog({ request, kind }: { request: SelectionRequestDto; kind
   }
 
   // BT：`indices` 为空数组在协议里表示「全部文件」，所以没有勾选时必须禁用确认。
-  const btSize = kind.type === 'bt' ? kind.files.filter((file) => btSelected.has(file.index)).reduce((sum, file) => sum + Math.max(0, file.size), 0) : 0
-  const confirmLabel = kind.type === 'bt' ? t('btFileSelectConfirm', { count: btSelected.size, size: formatBytes(btSize, units) }) : t('confirm')
-  const canConfirm = kind.type !== 'bt' || btSelectionCanConfirm(btPrefill, btSaveDir, btSelected.size)
+  const btStats = useMemo(() => kind.type === 'bt' ? btSelectionStats(kind.files, btSelected) : { count: 0, size: 0 }, [kind, btSelected])
+  const confirmLabel = kind.type === 'bt' ? t('btFileSelectConfirm', { count: btStats.count, size: formatBytes(btStats.size, units) }) : t('confirm')
+  const canConfirm = kind.type !== 'bt' || btSelectionCanConfirm(btPrefill, btSaveDir, btStats.count)
 
   return (
     <Dialog
@@ -160,7 +163,7 @@ function SelectionDialog({ request, kind }: { request: SelectionRequestDto; kind
               onChange={setBtSaveDir}
             />
           </FormField>
-          <BtFiles files={kind.files} selected={btSelected} onSelectedChange={setBtSelected} />
+          <BtFiles files={kind.files} selected={btSelected} stats={btStats} onSelectedChange={setBtSelected} />
         </div>
       )}
     </Dialog>
@@ -234,71 +237,15 @@ function VariantOptions({
 
 // ── BT：文件树 ──
 
-interface DirNode {
-  name: string
-  path: string
-  dirs: Map<string, DirNode>
-  files: BtFileDto[]
-}
-
-type TreeRow =
-  | { type: 'dir'; key: string; name: string; depth: number; path: string; indices: number[]; size: number; collapsed: boolean }
-  | { type: 'file'; key: string; depth: number; file: BtFileDto; name: string }
-
-function buildTree(files: readonly BtFileDto[]): DirNode {
-  const root: DirNode = { name: '', path: '', dirs: new Map(), files: [] }
-  for (const file of files) {
-    const parts = file.path.split('/').filter((part) => part !== '')
-    let node = root
-    for (const part of parts.slice(0, -1)) {
-      let next = node.dirs.get(part)
-      if (!next) {
-        next = { name: part, path: node.path === '' ? part : `${node.path}/${part}`, dirs: new Map(), files: [] }
-        node.dirs.set(part, next)
-      }
-      node = next
-    }
-    node.files.push(file)
-  }
-  return root
-}
-
-function collectVisible(node: DirNode, matches: (file: BtFileDto) => boolean): BtFileDto[] {
-  const own = node.files.filter(matches)
-  for (const child of node.dirs.values()) own.push(...collectVisible(child, matches))
-  return own
-}
-
-function flatten(node: DirNode, depth: number, matches: (file: BtFileDto) => boolean, collapsed: ReadonlySet<string>, filtering: boolean, out: TreeRow[]): void {
-  for (const child of node.dirs.values()) {
-    const visible = collectVisible(child, matches)
-    if (visible.length === 0) continue
-    const isCollapsed = !filtering && collapsed.has(child.path)
-    out.push({
-      type: 'dir',
-      key: `d:${child.path}`,
-      name: child.name,
-      depth,
-      path: child.path,
-      indices: visible.map((file) => file.index),
-      size: visible.reduce((sum, file) => sum + Math.max(0, file.size), 0),
-      collapsed: isCollapsed,
-    })
-    if (!isCollapsed) flatten(child, depth + 1, matches, collapsed, filtering, out)
-  }
-  for (const file of node.files) {
-    if (!matches(file)) continue
-    out.push({ type: 'file', key: `f:${file.index}`, depth, file, name: file.path.split('/').pop() ?? file.path })
-  }
-}
-
 function BtFiles({
   files,
   selected,
+  stats,
   onSelectedChange,
 }: {
   files: readonly BtFileDto[]
   selected: ReadonlySet<number>
+  stats: { count: number; size: number }
   onSelectedChange: (selected: ReadonlySet<number>) => void
 }) {
   const units = useFileSizeUnits()
@@ -308,10 +255,16 @@ function BtFiles({
   const [minSize, setMinSize] = useState(0)
   const [categories, setCategories] = useState<ReadonlySet<string>>(new Set())
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set())
+  const [category, setCategory] = useState<BtCategory>('all')
+  const [extension, setExtension] = useState('')
+  const [sort, setSort] = useState<BtSort>({ column: 'name', direction: 'original' })
+  const anchor = useRef<number | null>(null)
+  const shift = useRef(false)
 
   const categoriesPref = usePref('custom_categories')
   const rules = useMemo(() => categoriesFromPreference(categoriesPref), [categoriesPref])
-  const tree = useMemo(() => buildTree(files), [files])
+  const tree = useMemo(() => buildBtTree(files), [files])
+  const extensions = useMemo(() => [...new Set(files.map((file) => btExtension(file.path)))].filter(Boolean).sort(), [files])
   const { categoryByIndex, counts } = useMemo(() => {
     const categoryByIndex = new Map<number, string>()
     const counts = new Map<string, number>()
@@ -324,27 +277,26 @@ function BtFiles({
     }
     return { categoryByIndex, counts }
   }, [files, rules])
-  const needle = filter.trim().toLowerCase()
-  const filtering = expanded && (needle !== '' || minSize > 0 || categories.size > 0)
-  const rows = useMemo(() => {
-    const out: TreeRow[] = []
-    const matches = (file: BtFileDto) => !filtering ||
-      btFileMatches(file.path, file.size, categoryByIndex.get(file.index) ?? BUILTIN_OTHER_ID, needle, minSize, categories)
-    flatten(tree, 0, matches, collapsed, filtering, out)
-    return out
-  }, [tree, needle, collapsed, filtering, minSize, categories, categoryByIndex])
+  const query = expanded ? filter.trim() : ''
+  const customFiltering = expanded && (minSize > 0 || categories.size > 0)
+  const filterCategory = expanded ? category : 'all'
+  const filterExtension = expanded ? extension : ''
+  const filtering = query !== '' || customFiltering || filterCategory !== 'all' || filterExtension !== ''
+  const { rows, matching, visible } = useMemo(() => btTreeView(tree, {
+    query, category: filterCategory, extension: filterExtension,
+  }, sort, collapsed, customFiltering
+    ? (file) => btFileMatches(file.path, file.size, categoryByIndex.get(file.index) ?? BUILTIN_OTHER_ID, '', minSize, categories)
+    : undefined), [tree, query, filterCategory, filterExtension, sort, collapsed, customFiltering, minSize, categories, categoryByIndex])
 
-  const selectedSize = files.filter((file) => selected.has(file.index)).reduce((sum, file) => sum + Math.max(0, file.size), 0)
-
-  const setMany = (indices: readonly number[], checked: boolean) => {
-    const next = new Set(selected)
-    for (const index of indices) {
-      if (checked) next.add(index)
-      else next.delete(index)
-    }
-    onSelectedChange(next)
+  const setMany = (indices: readonly number[], checked: boolean) => onSelectedChange(btSetMany(selected, indices, checked))
+  const toggleFile = (index: number, checked: boolean) => {
+    onSelectedChange(shift.current ? btRangeSelection(selected, visible, anchor.current, index, checked) : btSetMany(selected, [index], checked))
+    anchor.current = index
   }
-  const visibleIndices = filtering ? rows.flatMap((row) => (row.type === 'file' ? [row.file.index] : [])) : []
+  const sortLabel = (column: BtSortColumn) => {
+    const direction = sort.column === column ? sort.direction : 'original'
+    return t(direction === 'original' ? 'btFileSortOriginal' : direction === 'ascending' ? 'btFileSortAscending' : 'btFileSortDescending')
+  }
   const seenCategoryIds = new Set<string>()
   const categoryLabels = rules.flatMap((rule) => {
     if (seenCategoryIds.has(rule.id)) return []
@@ -358,10 +310,10 @@ function BtFiles({
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="outline" disabled={filtering && !visibleIndices.length} onClick={() => filtering ? setMany(visibleIndices, true) : onSelectedChange(new Set(files.map((file) => file.index)))}>
+        <Button variant="outline" disabled={filtering && !visible.length} onClick={() => filtering ? setMany(visible, true) : onSelectedChange(new Set(tree.indices))}>
           {t(filtering ? 'btFilterSelectVisible' : 'btFileSelectAll')}
         </Button>
-        <Button variant="outline" disabled={filtering && !visibleIndices.length} onClick={() => filtering ? setMany(visibleIndices, false) : onSelectedChange(new Set())}>
+        <Button variant="outline" disabled={filtering && !visible.length} onClick={() => filtering ? setMany(visible, false) : onSelectedChange(new Set())}>
           {t(filtering ? 'btFilterClearVisible' : 'deselectAll')}
         </Button>
         {files.length > 1 && (
@@ -370,7 +322,7 @@ function BtFiles({
           </Button>
         )}
         <span className="tabular ml-auto text-xs text-muted-foreground">
-          {t('selectedCount', { n: selected.size })} · {formatBytes(selectedSize, units)}
+          {t('selectedCount', { n: stats.count })} · {formatBytes(stats.size, units)}
         </span>
       </div>
       {expanded && (
@@ -397,21 +349,44 @@ function BtFiles({
               <option value={1024 * 1024 * 1024}>1 {byteUnit(3, units)}</option>
             </select>
           </label>
+          <div className="grid grid-cols-2 gap-2">
+            <Select<BtCategory>
+              value={category}
+              onValueChange={setCategory}
+              aria-label={t('mobileFileType')}
+              options={(['all', 'video', 'subtitle', 'audio', 'image', 'other'] as const).map((value) => ({
+                value, label: t({ all: 'btFileFilterAll', video: 'btFileFilterVideo', subtitle: 'btFileFilterSubtitle', audio: 'btFileFilterAudio', image: 'btFileFilterImage', other: 'btFileFilterOther' }[value]),
+              }))}
+            />
+            <Select
+              value={extension === '' ? 'all' : `.${extension}`}
+              onValueChange={(value) => setExtension(value === 'all' ? '' : value.slice(1))}
+              aria-label={t('extensionsLabel')}
+              options={[{ value: 'all', label: t('btFileExtensionAll') }, ...extensions.map((value) => ({ value: `.${value}`, label: `.${value}` }))]}
+            />
+          </div>
         </div>
       )}
+      <div className="flex items-center gap-2">
+        {(['name', 'size'] as const).map((column) => (
+          <Button key={column} variant="ghost" title={sortLabel(column)} aria-label={`${t(column === 'name' ? 'btFileColumnName' : 'btFileColumnSize')} · ${sortLabel(column)}`} onClick={() => setSort(nextBtSort(sort, column))}>
+            {t(column === 'name' ? 'btFileColumnName' : 'btFileColumnSize')}
+            <Icon icon={sort.column !== column || sort.direction === 'original' ? ArrowUpDown : sort.direction === 'ascending' ? ArrowUp : ArrowDown} size="sm" />
+          </Button>
+        ))}
+      </div>
       <div className="max-h-[52dvh] overflow-y-auto rounded-md border border-hairline p-1 mobile:max-h-none">
         {rows.length === 0 && filtering && <FieldHint>{t('btFilterNoMatches')}</FieldHint>}
         {rows.map((row) => {
           const indent = { paddingLeft: `${4 + Math.min(row.depth, 6) * 16}px` }
           if (row.type === 'dir') {
-            const count = row.indices.filter((index) => selected.has(index)).length
-            const state = count === 0 ? false : count === row.indices.length ? true : 'indeterminate'
             return (
               <div key={row.key} className="flex min-h-control items-center gap-1 rounded-sm pr-2 hover:bg-row-hover coarse:min-h-touch" style={indent}>
                 <button
                   type="button"
                   className="flex size-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground coarse:size-touch"
                   aria-label={row.name}
+                  aria-expanded={!row.collapsed}
                   disabled={filtering}
                   onClick={() =>
                     setCollapsed((prev) => {
@@ -424,8 +399,9 @@ function BtFiles({
                   <Icon icon={row.collapsed ? ChevronRight : ChevronDown} size="md" />
                 </button>
                 <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-sm">
-                  <Checkbox checked={state} onCheckedChange={(checked) => setMany(row.indices, checked)} />
-                  <span className="min-w-0 flex-1 truncate font-medium">{row.name}</span>
+                  <Checkbox checked={btCheckState(row.indices, selected)} onCheckedChange={(checked) => setMany(row.indices, checked)} />
+                  <Icon icon={Folder} size="md" className="text-muted-foreground" />
+                  <PathText path={row.name} title={row.path} className="flex-1 font-medium" />
                   <span className="tabular shrink-0 text-xs text-muted-foreground">{formatBytes(row.size, units)}</span>
                 </label>
               </div>
@@ -437,16 +413,26 @@ function BtFiles({
               key={row.key}
               className={cn('flex min-h-control cursor-pointer items-center gap-2 rounded-sm pr-2 text-sm coarse:min-h-touch', checked ? 'bg-accent' : 'hover:bg-row-hover')}
               style={{ ...indent, paddingLeft: `${4 + 24 + Math.min(row.depth, 6) * 16}px`, contentVisibility: 'auto', containIntrinsicSize: 'auto 32px' }}
+              onClickCapture={(event) => { shift.current = event.shiftKey }}
+              onKeyDownCapture={(event) => { shift.current = event.shiftKey }}
             >
-              <Checkbox checked={checked} onCheckedChange={(next) => setMany([row.file.index], next)} />
-              <span className="min-w-0 flex-1 truncate" title={row.file.path}>
-                {row.name}
-              </span>
+              <Checkbox checked={checked} onCheckedChange={(next) => toggleFile(row.file.index, next)} aria-label={row.file.path} />
+              <PathText path={row.name} title={row.file.path} className="flex-1" />
               <span className="tabular shrink-0 text-xs text-muted-foreground">{formatBytes(Math.max(0, row.file.size), units)}</span>
             </label>
           )
         })}
       </div>
+      {filtering && matching.length > visible.length ? (
+        <div className="flex flex-wrap gap-2">
+          <Button variant="ghost" onClick={() => setMany(matching, true)}>
+            {t('btFileSelectMatches')}
+          </Button>
+          <Button variant="ghost" onClick={() => setMany(matching, false)}>
+            {t('btFileDeselectMatches')}
+          </Button>
+        </div>
+      ) : null}
     </div>
   )
 }

@@ -14,6 +14,10 @@ export interface TaskIdParams {
   taskId: string;
 }
 
+export interface DaemonCreateFromTorrentParams {
+  taskId: string;
+}
+
 export interface DaemonPreflightCreateParams {
   url: string;
   fileName: string;

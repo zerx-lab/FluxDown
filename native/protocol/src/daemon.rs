@@ -324,6 +324,13 @@ pub struct DaemonCreateTaskParams {
     pub category_route: Option<crate::agent::CategoryRouteDto>,
 }
 
+/// Create an interactive BT task from a completed `.torrent` artifact on this host.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DaemonCreateFromTorrentParams {
+    pub task_id: String,
+}
+
 /// Outcome of `daemon.task.restartFile` with `recreateIfPresent` enabled.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(try_from = "RestartFileReply")]

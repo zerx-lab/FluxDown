@@ -5,7 +5,7 @@
 use fluxdown_engine::bt_verify::BtIntegrityStatus;
 use librqbit::TorrentVersion;
 
-use super::swarm::{Downloader, PIECE_LEN, Seeder, Tracker, patterned};
+use super::swarm::{Downloader, PIECE_LEN, Seeder, TORRENT_NAME, Tracker, patterned};
 
 /// 大文件长度不是整片（v2 末片较短 / 混合种子补 padding），另有一个小于一片的文件
 /// （v2 只按 pieces root 校验）与子目录。
@@ -44,6 +44,7 @@ async fn v2_and_hybrid_torrents_download_verify_and_land_byte_identical() {
             (3, ""),
             "{version:?}"
         );
+        assert_eq!(task.file_name, TORRENT_NAME, "{version:?}");
         for (rel, bytes) in seeder
             .files
             .iter()
@@ -74,6 +75,7 @@ async fn v2_and_hybrid_partial_selection_lands_only_the_chosen_file() {
             (3, ""),
             "{version:?}"
         );
+        assert_eq!(task.file_name, TORRENT_NAME, "{version:?}");
         assert_eq!(
             leech.landed(&task, "sub/b.bin").await.as_deref(),
             Some(seeder.content_of("sub/b.bin")),
@@ -115,6 +117,7 @@ async fn v2_and_hybrid_magnets_download_and_share_both_hashes() {
             (3, ""),
             "{version:?}"
         );
+        assert_eq!(task.file_name, TORRENT_NAME, "{version:?}");
         for (rel, bytes) in seeder
             .files
             .iter()

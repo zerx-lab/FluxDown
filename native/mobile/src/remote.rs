@@ -13,10 +13,14 @@ use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fluxdown_protocol::method::{SERVICE_EVENT, SYSTEM_PING, dispatch_task_id_pointer};
+use fluxdown_protocol::method::{
+    DAEMON_TASK_CREATE, DAEMON_TASK_CREATE_FROM_TORRENT, SERVICE_EVENT, SYSTEM_PING,
+    dispatch_task_id_pointer,
+};
 use fluxdown_protocol::{
-    ApplicationErrorCode, CLOSE_REASON_SERVICE_QUIT, EventFrame, RequestId, RpcErrorData,
-    RpcErrorObject, RpcRequest, RpcResponse, ServiceHello,
+    ApplicationErrorCode, CLOSE_REASON_CAPABILITIES_CHANGED, CLOSE_REASON_SERVICE_QUIT,
+    ErrorReason, EventFrame, RequestId, RpcErrorData, RpcErrorObject, RpcRequest, RpcResponse,
+    ServiceHello,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -194,7 +198,7 @@ impl RemoteConnector {
             caller,
             events: Box::new(RemoteEvents {
                 rx: events_rx,
-                close: Some(close_rx),
+                close: close_rx,
             }),
         })
     }
@@ -247,7 +251,7 @@ impl PendingMap {
             .remove(id)
     }
 
-    /// 连接结束：丢弃全部等待者，它们收到 `Closed` 后报告传输错误。
+    /// 连接结束：关闭所有仍在等待的应答通道。
     fn fail_all(&self) {
         self.inner
             .lock()
@@ -303,6 +307,13 @@ struct RemoteCaller {
 impl RemoteCaller {
     async fn round_trip(&self, request: RpcRequest) -> Result<RpcResponse, FluxError> {
         let dispatch = dispatch_task_id_pointer(&request.method).is_some();
+        let torrent_import = request.method == DAEMON_TASK_CREATE_FROM_TORRENT
+            || (request.method == DAEMON_TASK_CREATE
+                && request
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.pointer("/request/torrentB64"))
+                    .is_some_and(Value::is_string));
         let text = serde_json::to_string(&request)
             .map_err(|error| FluxError::internal(format!("encode request failed: {error}")))?;
         let (tx, rx) = oneshot::channel();
@@ -311,7 +322,7 @@ impl RemoteCaller {
             pending: &self.pending,
             id: request.id,
         };
-        let (write_started, started) = if dispatch {
+        let (write_started, started) = if dispatch || torrent_import {
             let (tx, rx) = oneshot::channel();
             (Some(tx), Some(rx))
         } else {
@@ -330,15 +341,22 @@ impl RemoteCaller {
             return Ok(response);
         }
 
-        Err(match started {
-            Some(mut started) => {
-                if started.try_recv().is_ok() {
-                    uncertain_dispatch("connection closed before the dispatch receipt")
-                } else {
-                    unsent_dispatch()
-                }
+        let write_started = started.is_some_and(|mut started| started.try_recv().is_ok());
+        Err(if dispatch {
+            if write_started {
+                uncertain_dispatch("connection closed before the dispatch receipt")
+            } else {
+                unsent_dispatch()
             }
-            None => FluxError::transport("connection closed"),
+        } else if torrent_import && write_started {
+            RpcErrorObject::application(
+                "connection closed before the torrent import reply",
+                RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
+                    .with_reason(ErrorReason::RpcReplyLost),
+            )
+            .into()
+        } else {
+            FluxError::transport("connection closed")
         })
     }
 }
@@ -354,7 +372,7 @@ impl Caller for RemoteCaller {
 
 struct RemoteEvents {
     rx: mpsc::Receiver<Box<EventFrame>>,
-    close: Option<oneshot::Receiver<CloseInfo>>,
+    close: oneshot::Receiver<CloseInfo>,
 }
 
 #[async_trait]
@@ -363,14 +381,14 @@ impl EventSource for RemoteEvents {
         if let Some(frame) = self.rx.recv().await {
             return LinkEvent::Frame(frame);
         }
-        // 缓冲已排空：io 任务已结束，原因随后到达。
-        let info = match self.close.take() {
-            Some(close) => close
-                .await
-                .unwrap_or_else(|_| CloseInfo::Lost("connection task ended".to_owned())),
-            None => CloseInfo::Lost("connection closed".to_owned()),
-        };
+        let info = self
+            .take_close()
+            .unwrap_or_else(|| CloseInfo::Lost("connection task ended".to_owned()));
         LinkEvent::Closed(info)
+    }
+
+    fn take_close(&mut self) -> Option<CloseInfo> {
+        self.close.try_recv().ok()
     }
 }
 
@@ -405,6 +423,8 @@ fn close_info(frame: Option<CloseFrame>) -> CloseInfo {
     let code = u16::from(frame.code);
     if frame.reason.as_str() == CLOSE_REASON_SERVICE_QUIT {
         CloseInfo::ServiceQuit
+    } else if frame.reason.as_str() == CLOSE_REASON_CAPABILITIES_CHANGED {
+        CloseInfo::CapabilitiesChanged
     } else if code == CLOSE_CODE_EVENT_GAP {
         CloseInfo::EventGap
     } else {
@@ -485,15 +505,16 @@ async fn io_loop(
         }
     };
 
-    // Close the queue first so callers cannot register a new enqueued request after the drain.
+    // Publish the typed close before a failed write or missing reply can wake the driver.
+    if close_tx.send(info).is_err() {
+        tracing::debug!("remote connection owner already gone");
+    }
+    // Close the write queue before waking waiters so new calls cannot enqueue on a dead socket.
     drop(out_rx);
     pending.fail_all();
     // 尽力发送关闭帧；连接多半已断，失败无需处理。
     if let Err(error) = socket.close(None).await {
         tracing::debug!("closing remote socket: {error}");
-    }
-    if close_tx.send(info).is_err() {
-        tracing::debug!("remote connection owner already gone");
     }
 }
 
@@ -548,7 +569,9 @@ mod tests {
     use std::sync::atomic::AtomicI64;
     use std::time::Duration;
 
-    use fluxdown_protocol::method::{AGENT_LINK_DISPATCH, SYSTEM_PING};
+    use fluxdown_protocol::method::{
+        AGENT_LINK_DISPATCH, DAEMON_TASK_CREATE, DAEMON_TASK_CREATE_FROM_TORRENT, SYSTEM_PING,
+    };
     use futures_util::poll;
     use tokio::sync::mpsc;
     use tokio::time::timeout;
@@ -700,6 +723,108 @@ mod tests {
             Err(FluxError::Rpc { reason: Some(reason), retryable: false, .. })
                 if reason == "dispatchDeliveryUncertain"
         ));
+    }
+
+    #[tokio::test]
+    async fn torrent_create_distinguishes_lost_reply_from_closed_write_queue() {
+        for method in [DAEMON_TASK_CREATE_FROM_TORRENT, DAEMON_TASK_CREATE] {
+            for write_started in [false, true] {
+                let (caller, mut writes) = single_slot_send_queue();
+                let params = (method == DAEMON_TASK_CREATE)
+                    .then(|| serde_json::json!({"request":{"torrentB64":"ZGU="}}));
+                let request = caller.call(method, params);
+                tokio::pin!(request);
+                assert!(poll!(&mut request).is_pending());
+                if write_started {
+                    drop(
+                        writes
+                            .try_recv()
+                            .expect("queued torrent import")
+                            .begin_write(),
+                    );
+                }
+                drop(writes);
+                caller.pending.fail_all();
+
+                let result = request.await;
+                if write_started {
+                    assert!(matches!(
+                        result,
+                        Err(FluxError::Rpc {
+                            code: ErrorCodeDto::Unavailable,
+                            reason: Some(reason),
+                            retryable: false,
+                            ..
+                        }) if reason == "rpcReplyLost"
+                    ));
+                } else {
+                    assert!(matches!(result, Err(FluxError::Transport { .. })));
+                }
+                assert!(matches!(
+                    caller.call(method, None).await,
+                    Err(FluxError::Transport { .. })
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_snapshot_can_observe_the_remote_capability_close_before_events_drain() {
+        use super::{
+            CLOSE_REASON_CAPABILITIES_CHANGED, CloseFrame, CloseInfo, EventSource, Message,
+            RemoteEvents, RpcRequest, io_loop, oneshot,
+        };
+        use fluxdown_protocol::method::SYSTEM_SNAPSHOT;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let message = socket.next().await.unwrap().unwrap();
+                let snapshot: RpcRequest =
+                    serde_json::from_str(message.to_text().unwrap()).unwrap();
+                assert_eq!(snapshot.method, SYSTEM_SNAPSHOT);
+                socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Away,
+                        reason: CLOSE_REASON_CAPABILITIES_CHANGED.into(),
+                    })))
+                    .await
+                    .unwrap();
+            });
+            let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/rpc"))
+                .await
+                .unwrap();
+            let (out, writes) = mpsc::channel(1);
+            let (events, rx) = mpsc::channel(1);
+            let (close_tx, close) = oneshot::channel();
+            let pending = Arc::new(PendingMap::default());
+            // Keep event delivery open so the driver cannot observe a stream EOF instead.
+            let io = tokio::spawn(io_loop(
+                socket,
+                writes,
+                pending.clone(),
+                events.clone(),
+                close_tx,
+            ));
+            let caller = RemoteCaller {
+                out,
+                pending,
+                next_id: AtomicI64::new(2),
+            };
+            let mut source = RemoteEvents { rx, close };
+            assert!(caller.call(SYSTEM_SNAPSHOT, None).await.is_err());
+            assert_eq!(source.take_close(), Some(CloseInfo::CapabilitiesChanged));
+            drop(events);
+            server.await.unwrap();
+            io.await.unwrap();
+        })
+        .await
+        .expect("remote close should reach the pending snapshot");
     }
 
     fn norm(input: &str) -> String {
