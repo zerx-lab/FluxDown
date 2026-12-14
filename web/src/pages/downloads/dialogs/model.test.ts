@@ -1,5 +1,9 @@
 import { describe, expect, test } from 'bun:test'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, checkDraftPreflight, downloadFileName, draftPreflight, entryToText, parseEntries, parseManualInput } from './model'
+import {
+  activeRename, appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry,
+  captureNameSuggestions, captureResolveParams, capturedReferrer, checkDraftPreflight, downloadFileName,
+  draftPreflight, editUrlDraft, parseEntries, parseManualInput, parseUrlDraft, preflightFileName,
+} from './model'
 import type { DraftOptions } from './model'
 import type { DaemonPreflightCreateResult } from '../../../lib/rpc'
 import { LOCAL_TARGET } from './target'
@@ -16,6 +20,53 @@ describe('captureEntry', () => {
     expect(captureEntry('https://x.example/%B6%D4.zip', '对.zip').fileName).toBe('对.zip')
     expect(captureEntry('https://x.example/%B6%D4.zip', '%B6%D4.zip').fileName).toBe('')
     expect(captureEntry('https://x.example/', 'index.html').fileName).toBe('index.html')
+  })
+})
+
+describe('captureNameSuggestions', () => {
+  const url = 'https://a.example/fetch%2Epdf?download=abc.zip'
+  const capture = { url, transactionId: 'tx', fileName: 'scan.pdf', nameHints: { linkText: '公告/修订:\u0085  第 2.1 期 ', pageTitle: 'Notice.docx' } }
+
+  test('keeps the captured type and cleans control characters and unsafe path separators', () => {
+    expect(captureNameSuggestions({ ...capture, fileName: 'C:\\Downloads\\scan.PDF', plainGet: true }, 'result.zip')).toEqual([
+      { label: 'downloadNameFromLinkText', fileName: '公告_修订_  第 2.1 期.PDF', extension: '.PDF' },
+      { label: 'downloadNameFromPageTitle', fileName: 'Notice.docx.PDF', extension: '.PDF' },
+    ])
+    const archive = { ...capture, fileName: '/home/a.tar.gz', nameHints: { linkText: 'مرحبا  e\u0301.Tar.Gz', pageTitle: 'مرحبا  e\u0301.Tar.Gz' } }
+    expect(captureNameSuggestions(archive)).toEqual([{ label: 'downloadNameFromLinkText', fileName: 'مرحبا  e\u0301.Tar.Gz', extension: '.Tar.Gz' }])
+  })
+
+  test('does not infer a type from an unrelated anonymous response, script, version or query', () => {
+    const item = { url, fileName: '.hidden', nameHints: { linkText: ' . \t ... ', pageTitle: 'Notice' } }
+    expect(captureNameSuggestions(undefined)).toEqual([])
+    expect(captureNameSuggestions({ url, fileName: 'file.zip' })).toEqual([])
+    expect(captureNameSuggestions(item, 'public.zip')).toEqual([{ label: 'downloadNameFromPageTitle', fileName: 'Notice', extension: '' }])
+    const plain = { ...item, plainGet: true }
+    expect(captureNameSuggestions(plain)[0].fileName).toBe('Notice')
+    expect(captureNameSuggestions(plain, 'public.zip')[0].fileName).toBe('Notice.zip')
+    expect(captureNameSuggestions(plain, 'index.PHP')[0].fileName).toBe('Notice.pdf')
+    expect(captureNameSuggestions({ ...plain, fileName: 'v2.1', url: 'https://a/fetch.aspx?name=abc.zip' }, '')[0].fileName).toBe('Notice')
+  })
+
+  test('choosing a suggestion applies only to the current single capture', () => {
+    const entry = captureEntry(url, capture.fileName)
+    const [suggestion] = captureNameSuggestions(capture)
+    const choice = { fileName: suggestion.fileName, transactionId: capture.transactionId }
+    expect(downloadFileName([entry], activeRename(choice, capture), capture.fileName, null).override).toBe('公告_修订_  第 2.1 期.pdf')
+    expect(downloadFileName([entry, captureEntry('https://b/', '')], choice.fileName, '', null).override).toBe('')
+    expect(activeRename(choice, { transactionId: 'replacement' })).toBeNull()
+    expect(activeRename(choice, undefined)).toBeNull()
+  })
+
+  test('strips bidi formatting from untrusted suggestions before applying the known extension', () => {
+    const controls = '\u061C\u200E\u200F\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069'
+    const nameHints = { linkText: `تقرير ${controls}gpj.exe`, pageTitle: ` .${controls}. ` }
+    expect(captureNameSuggestions({ ...capture, nameHints })).toEqual([
+      { label: 'downloadNameFromLinkText', fileName: 'تقرير gpj.exe.pdf', extension: '.pdf' },
+    ])
+    expect(captureNameSuggestions({ ...capture, fileName: '', nameHints })).toEqual([
+      { label: 'downloadNameFromLinkText', fileName: 'تقرير gpj.exe', extension: '.exe' },
+    ])
   })
 })
 
@@ -40,7 +91,16 @@ describe('draft preflight', () => {
     })
     expect(draftPreflight({ ...draft, route, fileName: 'Notice.txt', saveDir: '\\\\nas\\team\\  公告' })?.saveDir).toBe('/downloads')
     expect(draftPreflight({ ...draft, saveDir: ' /chosen path ' })?.saveDir).toBe('/chosen path')
-    expect(draftPreflight({ ...draft, saveDir: '  ' })).toEqual({ url: draft.url, fileName: '', saveDir: '' })
+    expect(draftPreflight({ ...draft, saveDir: '  ', nameHint: 'scan.pdf' })).toEqual({ url: draft.url, fileName: '', saveDir: '' })
+  })
+
+  test('checks a capture only for duplicate URLs when the agent can still route it', () => {
+    const route = { rules: [{ matchMode: 'extension', extensions: ['pdf'], saveDir: '/papers' }] }
+    const captureDraft = { ...draft, captured: true, saveDir: '/papers', nameHint: 'scan.pdf' }
+    expect(draftPreflight({ ...captureDraft, route })).toEqual({ url: draft.url, fileName: '', saveDir: '' })
+    expect(draftPreflight({ ...captureDraft, route: null })).toEqual({
+      url: draft.url, fileName: draft.fileName, saveDir: '/papers', nameHint: 'scan.pdf',
+    })
   })
 
   test('does not probe while hidden, in a batch, or targeting a dispatch-only device', () => {
@@ -139,6 +199,28 @@ describe('buildRequests', () => {
         fileNameExplicit: explicit, request: { url, fileName: explicit ? fileName : '' },
       })
     }
+  })
+
+  test('preflight uses the same capture name and extension reference as submission', () => {
+    const previous = { transactionId: capture.transactionId, fileName: 'old choice.zip' }
+    const pending = { ...capture, transactionId: 'replacement', fileName: 'current.pdf' }
+    const [entry] = parseUrlDraft(original, [pending]).entries
+    const rename = activeRename(previous, pending) ?? ''
+    expect(preflightFileName(entry, rename, pending.fileName, 'anonymous.zip')).toEqual({ fileName: 'current.pdf' })
+    expect(preflightFileName(entry, rename, '', 'anonymous.zip')).toEqual({ fileName: '' })
+
+    const text = `${url}\n  out=project/公告`
+    const out = editUrlDraft(original, text, text.length, 'project/公告')
+    const [explicit] = parseUrlDraft(out, [pending]).entries
+    const [request] = buildRequests([explicit], { ...options, saveDir: '/chosen' })
+    const params = captureResolveParams(pending.transactionId, explicit, request, '', true)
+    expect(draftPreflight({
+      visible: true, target: LOCAL_TARGET, url, saveDir: request.saveDir ?? '', offeredDir: '/dl',
+      captured: true, route: null, ...preflightFileName(explicit, '', pending.fileName, 'anonymous.zip'),
+    })).toEqual({ url, saveDir: '/chosen', fileName: params.request?.fileName, nameHint: 'current.pdf' })
+    expect(preflightFileName(explicit, 'Notice', pending.fileName, 'anonymous.zip')).toEqual({
+      fileName: 'Notice', nameHint: 'current.pdf',
+    })
   })
 
   test('unrelated edits, command continuations and retries preserve only untouched browser hints', () => {
