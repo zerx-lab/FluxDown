@@ -245,6 +245,8 @@ pub fn task_info_to_dto(task: TaskInfo) -> TaskDto {
         downloaded_bytes: task.downloaded_bytes,
         total_bytes: task.total_bytes,
         error_message: task.error_message,
+        offline_failure_revision: (task.status == 4 && task.offline_failure_revision != 0)
+            .then_some(task.offline_failure_revision),
         created_at: task.created_at,
         proxy_url: task.proxy_url,
         queue_id: task.queue_id,

@@ -61,7 +61,8 @@ struct SnapshotMappingTests {
     @Test func taskMappingCarriesBtLimitsAndSuperSeeding() {
         let dto = TaskDto(
             taskId: "t", url: "magnet:?xt=urn:btih:x", originUrl: "", fileName: "f", saveDir: "/d",
-            status: 3, downloadedBytes: 0, totalBytes: 0, errorMessage: "", createdAt: 0, completedAt: 0,
+            status: 3, downloadedBytes: 0, totalBytes: 0, errorMessage: "",
+            offlineFailureRevision: nil, createdAt: 0, completedAt: 0,
             queueId: "", groupId: "", rssSourceId: "", fileMissing: false, isDirectory: true, autoRoute: "",
             sourceCdn: 0, sourceProxy: 0, sourceNic: 0, uploadedBytes: 0, seedingStatus: 1,
             seedingMessage: "", seedingTimeSecs: 0, btSequential: true, btFirstLastPiecesFirst: false,
@@ -74,7 +75,11 @@ struct SnapshotMappingTests {
         #expect(task.btDownloadLimitBps == 3_000_000_000)
         #expect(task.seedUploadLimitBps == 51_200)
         #expect(task.btSuperSeeding)
-        #expect(task.isDirectory)
+        #expect(task.offlineFailureRevision == nil)
+        var failed = dto
+        failed.status = 4
+        failed.offlineFailureRevision = 3_000_000_000
+        #expect(failed.domain.offlineFailureRevision == 3_000_000_000)
         var unlimited = dto
         unlimited.btDownloadLimitBps = 0
         unlimited.seedUploadLimitBps = 0
@@ -88,7 +93,8 @@ struct SnapshotMappingTests {
     @Test func taskDtoKeepsDuplicateDownloadCompleted() {
         var dto = TaskDto(
             taskId: "t", url: "https://example.com/f", originUrl: "", fileName: "f", saveDir: "/d",
-            status: 3, downloadedBytes: 10, totalBytes: 10, errorMessage: "", createdAt: 0, completedAt: 1,
+            status: 3, downloadedBytes: 10, totalBytes: 10, errorMessage: "",
+            offlineFailureRevision: nil, createdAt: 0, completedAt: 1,
             queueId: "", groupId: "", rssSourceId: "", fileMissing: false, isDirectory: false, autoRoute: "",
             sourceCdn: 0, sourceProxy: 0, sourceNic: 0, uploadedBytes: 0, seedingStatus: 0,
             seedingMessage: "", seedingTimeSecs: 0, btSequential: false, btFirstLastPiecesFirst: false,

@@ -63,6 +63,9 @@ impl DownloadManager {
             || edit.original.save_dir != edit.updated.save_dir
         {
             self.check_file_clear_path_edit(&edit.original)?;
+            super::recover_offline_audio(&self.db, &id)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         #[cfg(feature = "bt")]
         if edit.relocate

@@ -459,6 +459,7 @@ impl TrayRound {
 pub struct AgentEventHub {
     state: Arc<Mutex<AgentEventState>>,
     events: broadcast::Sender<Arc<EventFrame>>,
+    offline_events: broadcast::Sender<Arc<EventFrame>>,
     // Reader = capture in flight, writer = install/shutdown; true = permanently closed.
     captures: Arc<tokio::sync::RwLock<bool>>,
 }
@@ -469,6 +470,7 @@ impl AgentEventHub {
         // 慢连接（网络 RPC 在途 / 网络抖动）期间事件会在广播队列里排队；容量溢出会让该连接
         // 以 4009 event-gap 断线重连并重拉快照。任务进度事件较密，留足余量。
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (offline_events, _) = broadcast::channel(EVENT_CAPACITY);
         Self {
             state: Arc::new(Mutex::new(AgentEventState {
                 epoch: Uuid::new_v4().to_string(),
@@ -479,8 +481,13 @@ impl AgentEventHub {
                 tray: TrayRound::default(),
             })),
             events,
+            offline_events,
             captures: Arc::default(),
         }
+    }
+
+    pub(crate) fn subscribe_offline(&self) -> broadcast::Receiver<Arc<EventFrame>> {
+        self.offline_events.subscribe()
     }
 
     pub(crate) fn begin_capture(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<bool>> {
@@ -747,6 +754,63 @@ impl AgentEventHub {
         self.publish(AgentEvent::DaemonSnapshotReplaced(snapshot))
     }
 
+    pub(crate) fn task_failure_matches(
+        &self,
+        task_id: &str,
+        must_exist: bool,
+        predicate: impl FnOnce(&str) -> bool,
+    ) -> Option<bool> {
+        let state = lock_or_recover(&self.state);
+        let daemon = &state.snapshot.daemon;
+        match daemon.task(task_id) {
+            Some(task) => {
+                let message = state
+                    .failure_annotations
+                    .0
+                    .get(task_id)
+                    .map_or(task.error_message.as_str(), |annotation| {
+                        annotation.original.as_str()
+                    });
+                Some(task.status == 4 && predicate(message))
+            }
+            None => (must_exist && daemon.task_total.is_none()).then_some(false),
+        }
+    }
+
+    /// Retain the instruction through refreshes only while they show the same failure.
+    pub(crate) fn annotate_task_failure(
+        &self,
+        task_id: &str,
+        revision: Option<i64>,
+        matches_failure: impl FnOnce(&str) -> bool,
+        message: &str,
+    ) {
+        let mut state = lock_or_recover(&self.state);
+        let Some(task) = state.snapshot.daemon.task(task_id) else {
+            return;
+        };
+        if task.status == 4
+            && task.offline_failure_revision == revision
+            && matches_failure(&task.error_message)
+        {
+            let task = task.clone();
+            state.failure_annotations.0.insert(
+                task_id.to_owned(),
+                FailureAnnotation {
+                    url: task.url.clone(),
+                    revision,
+                    original: task.error_message.clone(),
+                    instruction: message.to_owned(),
+                    seen_in_replacement: false,
+                },
+            );
+            self.publish_locked(
+                &mut state,
+                AgentEvent::Daemon(DaemonEvent::TaskChanged(task)),
+            );
+        }
+    }
+
     /// 先更新完整投影，再递增 sequence 并广播。广播 / 线上形态里的整表替换换成头或重载宣告
     /// （[`AgentEvent::into_wire`]），任何一帧都不随任务数增长；订阅者经 `system.taskPage`
     /// 分页取表，进程内消费者读 [`Self::inspect`] 的完整投影。
@@ -762,9 +826,20 @@ impl AgentEventHub {
                 tray,
                 sequence,
                 ..
-            } = &mut *state;
+            } = state;
             tray.sequence = *sequence;
             tray.apply(&event, &mut snapshot.daemon);
+        }
+        let forward_offline = offline && original.is_none();
+        if let Some(original) = original {
+            // Observe authoritative failures at this sequence, including the
+            // complete reconnect snapshot before wire truncation.
+            drop(self.offline_events.send(Arc::new(EventFrame {
+                epoch: state.epoch.clone(),
+                sequence: state.sequence,
+                previous: None,
+                event: ServiceEvent::Agent(original),
+            })));
         }
         let frame = Arc::new(EventFrame {
             epoch: state.epoch.clone(),
@@ -772,6 +847,9 @@ impl AgentEventHub {
             previous: None,
             event: ServiceEvent::Agent(event.into_wire()),
         });
+        if forward_offline {
+            drop(self.offline_events.send(Arc::clone(&frame)));
+        }
         // 无订阅者时快照仍需更新，但无需入队，也不逐事件刷生命周期日志。
         if self.events.receiver_count() > 0 && self.events.send(Arc::clone(&frame)).is_err() {
             tracing::trace!(
@@ -1227,10 +1305,129 @@ mod tests {
     }
 
     use fluxdown_protocol::{
-        AgentSnapshot, DaemonEvent, DaemonSnapshot, SnapshotBody, TaskDto, WsServerMsg,
+        AgentEvent, AgentSnapshot, DaemonEvent, DaemonSnapshot, ServiceEvent, SnapshotBody,
+        TaskDto, WsServerMsg,
     };
 
     use super::AgentEventHub;
+
+    #[test]
+    fn offline_upgrade_instruction_survives_table_refresh_and_reconnect()
+    -> Result<(), serde_json::Error> {
+        let (hub, task) = annotated_offline_failure()?;
+        let frame = hub.apply_daemon_event(DaemonEvent::Engine(WsServerMsg::TasksSnapshot {
+            tasks: vec![task.clone()],
+        }));
+        assert!(matches!(
+            &frame.event,
+            ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::Engine(
+                WsServerMsg::TasksSnapshot { tasks }
+            ))) if tasks[0].error_message == UPGRADE
+        ));
+
+        hub.publish(AgentEvent::DaemonConnectionChanged(false));
+        hub.replace_daemon_snapshot(DaemonSnapshot {
+            tasks: vec![task],
+            ..DaemonSnapshot::default()
+        });
+        hub.publish(AgentEvent::DaemonConnectionChanged(true));
+        assert_eq!(offline_error(&hub).as_deref(), Some(UPGRADE));
+        Ok(())
+    }
+
+    #[test]
+    fn offline_upgrade_instruction_clears_when_failure_is_superseded()
+    -> Result<(), serde_json::Error> {
+        let (hub, mut task) = annotated_offline_failure()?;
+        let mut started = task.clone();
+        started.status = 1;
+        started.error_message.clear();
+        hub.apply_daemon_event(DaemonEvent::TaskChanged(started));
+        hub.apply_daemon_event(DaemonEvent::TaskChanged(task.clone()));
+        assert_eq!(offline_error(&hub).as_deref(), Some(OFFLINE_ERROR));
+
+        hub.annotate_task_failure(
+            "offline",
+            Some(1),
+            |message| message == OFFLINE_ERROR,
+            UPGRADE,
+        );
+        task.error_message = "permission denied".to_owned();
+        hub.apply_daemon_event(DaemonEvent::TasksChanged(vec![task]));
+        assert_eq!(offline_error(&hub).as_deref(), Some("permission denied"));
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_scopes_offline_upgrade_instruction_to_the_failure_revision()
+    -> Result<(), serde_json::Error> {
+        let (hub, mut task) = annotated_offline_failure()?;
+        let mut offline = hub.subscribe_offline();
+        hub.replace_daemon_snapshot(DaemonSnapshot {
+            tasks: vec![task.clone()],
+            ..DaemonSnapshot::default()
+        });
+        assert_eq!(offline_error(&hub).as_deref(), Some(UPGRADE));
+        let frame = offline
+            .try_recv()
+            .expect("receive unchanged reconnect failure");
+        assert!(matches!(
+            &frame.event,
+            ServiceEvent::Agent(AgentEvent::DaemonSnapshotReplaced(snapshot))
+                if snapshot.tasks[0].error_message == OFFLINE_ERROR
+        ));
+
+        task.offline_failure_revision = Some(2);
+        hub.replace_daemon_snapshot(DaemonSnapshot {
+            tasks: vec![task],
+            ..DaemonSnapshot::default()
+        });
+        assert_eq!(offline_error(&hub).as_deref(), Some(OFFLINE_ERROR));
+        hub.annotate_task_failure(
+            "offline",
+            Some(1),
+            |message| message == OFFLINE_ERROR,
+            UPGRADE,
+        );
+        assert_eq!(offline_error(&hub).as_deref(), Some(OFFLINE_ERROR));
+        Ok(())
+    }
+
+    const OFFLINE_ERROR: &str = "HTTP 403";
+    const UPGRADE: &str = "Update the download service";
+
+    fn annotated_offline_failure() -> Result<(AgentEventHub, TaskDto), serde_json::Error> {
+        let hub = AgentEventHub::new(AgentSnapshot::default());
+        let task: TaskDto = serde_json::from_value(serde_json::json!({
+            "taskId": "offline",
+            "url": "https://example.com/file",
+            "fileName": "file.bin",
+            "saveDir": "/tmp",
+            "status": 4,
+            "downloadedBytes": 0,
+            "totalBytes": 100,
+            "errorMessage": OFFLINE_ERROR,
+            "offlineFailureRevision": 1,
+            "createdAt": "1"
+        }))?;
+        hub.apply_daemon_event(DaemonEvent::TaskChanged(task.clone()));
+        hub.annotate_task_failure(
+            "offline",
+            Some(1),
+            |message| message == OFFLINE_ERROR,
+            UPGRADE,
+        );
+        Ok((hub, task))
+    }
+
+    fn offline_error(hub: &AgentEventHub) -> Option<String> {
+        hub.inspect(|snapshot| {
+            snapshot
+                .daemon
+                .task("offline")
+                .map(|task| task.error_message.clone())
+        })
+    }
 
     #[test]
     fn daemon_snapshot_then_delta_share_agent_sequence_and_preserve_metadata()

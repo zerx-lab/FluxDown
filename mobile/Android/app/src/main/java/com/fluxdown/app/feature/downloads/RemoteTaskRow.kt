@@ -233,6 +233,7 @@ internal fun RemoteTaskRow(entry: RemoteRowEntry, style: RowStyle, flowIndex: In
         errorBrowserHandoffSourceMissing = str(R.string.taskErrorBrowserHandoffSourceMissing),
         errorUnexpectedHtml = str(R.string.taskErrorUnexpectedHtml),
         errorHtmlChanged = str(R.string.taskErrorHtmlChanged),
+        errorUnverifiedSource = str(R.string.taskErrorUnverifiedSource),
         statusCompleted = str(R.string.statusCompleted),
         statusDownloading = str(R.string.statusDownloading),
         statusPending = str(R.string.statusPending),
@@ -480,6 +481,7 @@ private data class RemoteRowStrings(
     val errorBrowserHandoffSourceMissing: String,
     val errorUnexpectedHtml: String,
     val errorHtmlChanged: String,
+    val errorUnverifiedSource: String,
 ) {
     fun taskError(raw: String?): String? = raw?.let {
         when (TaskErrorMessage.match(it)) {
@@ -489,6 +491,7 @@ private data class RemoteRowStrings(
             TaskErrorMessage.BrowserHandoffSourceMissing -> errorBrowserHandoffSourceMissing
             TaskErrorMessage.UnexpectedHtml -> errorUnexpectedHtml
             TaskErrorMessage.HtmlChanged -> errorHtmlChanged
+            TaskErrorMessage.UnverifiedSource -> errorUnverifiedSource
             null -> it
         }
     }

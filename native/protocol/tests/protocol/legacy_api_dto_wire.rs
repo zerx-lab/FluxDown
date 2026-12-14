@@ -130,6 +130,7 @@ fn task_dto_serializes_camel_case_with_correct_values() {
         downloaded_bytes: 10,
         total_bytes: 100,
         error_message: String::new(),
+        offline_failure_revision: None,
         created_at: "1700000000".to_string(),
         proxy_url: String::new(),
         queue_id: String::new(),

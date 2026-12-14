@@ -3547,7 +3547,7 @@
             }
           },
           "409": {
-            "description": "业务拒绝（message 为错误码 `task-active` / `task-completed` / `bt-unsupported` / `protocol-unsupported` / `protocol-mismatch`）",
+            "description": "业务拒绝（message 为错误码 `task-active` / `task-completed` / `bt-unsupported` / `protocol-unsupported` / `protocol-mismatch` / `credential-origin-mismatch` / `checkpoint-unsupported`）",
             "content": {
               "application/json": {
                 "schema": {
@@ -7368,6 +7368,14 @@
           "isDirectory": {
             "type": "boolean",
             "description": "The completed primary artifact is a directory; never inferred from its name."
+          },
+          "offlineFailureRevision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Distinguishes failures of successive attempts at the same delivery URL."
           },
           "originUrl": {
             "type": "string",
