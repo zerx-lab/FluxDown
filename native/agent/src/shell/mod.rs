@@ -59,7 +59,6 @@ pub enum TrayAvailability {
 pub enum TrayAction {
     ShowWindow,
     ShowSettings,
-    ShowFailedDownloads,
     /// 全局快捷键「新建下载」：拉起桌面程序并要求打开新建下载窗口。
     NewDownload,
     PauseAll,
@@ -90,7 +89,12 @@ pub struct TrayModel {
     pub visible: bool,
     pub show_window: String,
     pub downloads_status: String,
-    pub failed_downloads: String,
+    #[cfg(feature = "desktop")]
+    transfers: tray_model::Transfers,
+    #[cfg(feature = "desktop")]
+    receipt: Option<String>,
+    #[cfg(feature = "desktop")]
+    new_download: String,
     pub settings: String,
     pub pause_all: String,
     pub resume_all: String,
@@ -999,11 +1003,6 @@ async fn handle_action(
         TrayAction::ShowSettings => {
             if let Err(error) = crate::platform::launch_desktop(&["--settings"]) {
                 tracing::warn!(error = %error, "could not launch desktop settings");
-            }
-        }
-        TrayAction::ShowFailedDownloads => {
-            if let Err(error) = crate::platform::launch_desktop(&["--failed-downloads"]) {
-                tracing::warn!(%error, "could not show failed downloads");
             }
         }
         TrayAction::NewDownload => {

@@ -2089,7 +2089,6 @@
   "trayDownloadStatusDesc": "在 Windows 通知区域显示未读下载状态",
   "trayDownloadsStatus": "活动：{active} · 等待：{waiting}",
   "trayDownloadsUnavailable": "下载状态不可用",
-  "trayFailedDownloads": "失败下载",
   "quietBatchTitle": "免打扰下载",
   "quietBatchAdded": "已添加：{count}",
   "quietBatchNotAdded": "未添加：{count}",

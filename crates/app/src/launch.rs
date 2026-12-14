@@ -23,7 +23,7 @@ pub struct LaunchOptions {
     pub settings: bool,
     /// 直接打开新建下载窗口（agent 全局快捷键「新建下载」拉起；已有主实例时转交它处理）。
     pub new_download: bool,
-    /// 打开下载页的「失败」过滤器（托盘「失败下载」）。
+    /// 打开下载页的「失败」过滤器。
     pub failed_downloads: bool,
     /// 仅唤起已有 UI；绝不新建 UI 或启动本机后台服务。
     pub activate_existing: bool,

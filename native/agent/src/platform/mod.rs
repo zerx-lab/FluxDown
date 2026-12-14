@@ -30,6 +30,8 @@ pub(crate) mod hotkey;
 mod macos_cf;
 #[cfg(all(target_os = "macos", feature = "desktop"))]
 mod macos_default_app;
+#[cfg(all(target_os = "macos", feature = "desktop"))]
+pub(crate) mod macos_tray;
 #[cfg(windows)]
 pub mod pipe_security;
 mod protocol_registry;

@@ -2089,7 +2089,6 @@
   "trayDownloadStatusDesc": "Show unread download status in the Windows notification area",
   "trayDownloadsStatus": "Active: {active} · Waiting: {waiting}",
   "trayDownloadsUnavailable": "Download status unavailable",
-  "trayFailedDownloads": "Failed Downloads",
   "quietBatchTitle": "Silent Downloads",
   "quietBatchAdded": "Added: {count}",
   "quietBatchNotAdded": "Not added: {count}",
