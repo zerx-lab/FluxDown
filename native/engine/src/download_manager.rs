@@ -890,8 +890,8 @@ pub const UNSUPPORTED_PROTOCOL_MESSAGE: &str =
 /// 下载链接的 fragment 极少携带语义（网页锚点惯例），刻意不处理 query——
 /// 部分 CDN 签名 URL 用不同 query token 分发同一份内容，一并折叠会把两个
 /// 真正不同的签名链接误判为重复。
-fn normalize_url_for_dedup(url: &str) -> String {
-    url.split('#').next().unwrap_or(url).trim().to_string()
+fn normalize_url_for_dedup(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(head, _)| head).trim()
 }
 
 /// 任务地址的换源协议分类：仅 http(s)/ftp 允许 [`DownloadManager::change_task_url`]
@@ -904,6 +904,69 @@ fn task_url_protocol(url: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Check the current host for an active duplicate URL and an occupied draft target.
+///
+/// This does not reserve the target, send requests to the source or alter tasks. A missing
+/// filename or a failed path lookup leaves the disk result unknown.
+pub async fn preflight_create(
+    db: &Db,
+    url: &str,
+    save_dir: &str,
+    file_name: &str,
+    name_hint: &str,
+    route: Option<&crate::category_route::CategoryRoute>,
+) -> Result<(bool, Option<bool>), DbError> {
+    let url = normalize_url_for_dedup(url);
+    if task_url_protocol(url).is_none() {
+        return Ok((false, None));
+    }
+    let active_duplicate = db
+        .active_task_urls()
+        .await?
+        .iter()
+        .any(|(_, existing)| normalize_url_for_dedup(existing) == url);
+    if file_name.trim().is_empty() {
+        return Ok((active_duplicate, None));
+    }
+    let (directory, file_name) = split_relative_file_name(save_dir, file_name.trim());
+    if file_name.is_empty() {
+        return Ok((active_duplicate, None));
+    }
+    let file_name =
+        naming::complete_extension_offline(&file_name, name_hint, url).unwrap_or(file_name);
+    let output = crate::category_route::output_name(&file_name, url);
+    let save_dir = route
+        .filter(|_| directory == save_dir)
+        .and_then(|route| route.save_dir_for(output.as_deref().unwrap_or(&file_name), url, url))
+        .unwrap_or(&directory);
+    let file_name = if hls_downloader::is_hls_url(url) {
+        hls_downloader::force_ts_extension(&file_name)
+    } else if dash_downloader::is_dash_url(url)
+        && let Some((stem, suffix)) = file_name.rsplit_once('.')
+        && suffix.eq_ignore_ascii_case("mpd")
+    {
+        format!("{stem}.mp4")
+    } else {
+        file_name
+    };
+    let path = Path::new(&save_dir).join(naming::sanitize_filename(&file_name));
+    let file_conflict = match tokio::time::timeout(
+        std::time::Duration::from_secs(FILE_SCAN_STAT_TIMEOUT_SECS),
+        tokio::fs::symlink_metadata(path),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Some(true),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Ok(Err(error)) => {
+            tracing::debug!(kind = ?error.kind(), "download preflight could not inspect target");
+            None
+        }
+        Err(_) => None,
+    };
+    Ok((active_duplicate, file_conflict))
 }
 
 /// webhook 载荷的临时文件名：探测前任务还没有 `file_name` 时，从来源 URL 推断。
@@ -3459,8 +3522,10 @@ impl std::fmt::Display for CreateRejection {
 /// [`DownloadManager::create_tasks_batch`] 的单项结果（与入参同序）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BatchItemOutcome {
-    /// 新建成功的任务 ID；`dedup_same_url` 命中时为已有活跃任务的 ID。
+    /// A newly inserted task.
     Created(String),
+    /// An existing active task matched the URL.
+    Existing(String),
     /// 该项被拒绝，未创建任务。
     Rejected(CreateRejection),
 }
@@ -3585,6 +3650,8 @@ impl PreparedTask {
             url: &self.db_url,
             file_name,
             name_inferred,
+            name_explicit: self.name_explicit,
+            browser_source: self.browser_source.as_ref(),
             save_dir: &self.save_dir,
             segments: self.segments,
             status,
@@ -3648,7 +3715,7 @@ impl CreateBatchContext {
             && !task.resolver_unavailable()
         {
             active
-                .entry(normalize_url_for_dedup(&task.db_url))
+                .entry(normalize_url_for_dedup(&task.db_url).to_owned())
                 .or_insert_with(|| task.task_id.clone());
         }
     }
@@ -3750,6 +3817,8 @@ pub struct CreateGroupSpec {
     pub ignore_tls_errors: bool,
     /// 稍后下载：透传给每个成员的 [`NewTaskSpec::start_paused`]。
     pub start_paused: bool,
+    /// Display-only browser provenance shared by all selected members.
+    pub browser_source: Option<crate::task_edit::BrowserSource>,
     pub items: Vec<GroupItemSpec>,
     /// 预览时产出清单的插件 identity（`ResolvePreviewOutcome::plugin_id`），逐成员透传为
     /// [`NewTaskSpec::resolver_plugin_id`]。空 = 旧客户端，成员按预览同款规则
@@ -5806,7 +5875,7 @@ impl DownloadManager {
         };
 
         match out.result {
-            Ok(applied) => {
+            Ok(mut applied) => {
                 if let Some(metadata) = applied.as_ref().and_then(|result| {
                     result
                         .manifest
@@ -5846,6 +5915,27 @@ impl DownloadManager {
                         self.apply_manifest_fission(task, out.identity, res).await;
                     }
                     return;
+                }
+                if let Some(res) = applied.as_mut()
+                    && task.properties.name_explicit
+                    && task.group_id.is_empty()
+                    && !task.file_name.is_empty()
+                {
+                    // A request patch may contribute an extension, but never replace the stem.
+                    let patch_name = res
+                        .request
+                        .as_mut()
+                        .and_then(|request| request.file_name.take());
+                    res.file_name = Some(
+                        res.file_name
+                            .as_deref()
+                            .into_iter()
+                            .chain(patch_name.as_deref())
+                            .find_map(|name| {
+                                naming::complete_extension_from_name(&task.file_name, name)
+                            })
+                            .unwrap_or(task.file_name),
+                    );
                 }
                 // Ok(Some) = 改写；Ok(None) = 放行（用原 url）。
                 match out.kind {
@@ -6042,12 +6132,18 @@ impl DownloadManager {
 
         if manifest.items.len() == 1 {
             let item = &manifest.items[0];
+            let file_name = if task.properties.name_explicit && !task.file_name.is_empty() {
+                // The resolved variant, not the manifest's display name, determines the extension.
+                task.file_name.clone()
+            } else {
+                item.name.clone()
+            };
             let resolver_item = manifest_item_resolver_token(item);
             let (new_save_dir, item_route) = match &route {
                 Some(route) if item.path.is_empty() => (
                     route
                         .save_dir_for(
-                            &item.name,
+                            &file_name,
                             &task.url,
                             crate::category_route::source_address(&task.origin_url, &task.url),
                         )
@@ -6062,7 +6158,7 @@ impl DownloadManager {
                 .rewrite_task_for_item(
                     &task_id,
                     &new_save_dir,
-                    &item.name,
+                    &file_name,
                     item.size.unwrap_or(0).max(0),
                     item_route,
                 )
@@ -10990,12 +11086,18 @@ impl DownloadManager {
     /// 与 [`Self::create_tasks_batch`] 共用同一条「准备 → 落库 → 发布」流水线，
     /// 单个创建就是只含一项、无幂等记录的批次，创建事实以 `TaskChanged` 发布。
     pub async fn create_task(&mut self, spec: NewTaskSpec) -> Option<String> {
+        self.create_task_with_receipt(spec).await.map(|(id, _)| id)
+    }
+
+    /// Return the task ID and whether this request created it.
+    pub async fn create_task_with_receipt(&mut self, spec: NewTaskSpec) -> Option<(String, bool)> {
         match self
             .create_tasks_inner(None, vec![spec], CreationAnnounce::Single)
             .await
         {
             Ok(outcomes) => match outcomes.into_iter().next() {
-                Some(BatchItemOutcome::Created(task_id)) => Some(task_id),
+                Some(BatchItemOutcome::Created(task_id)) => Some((task_id, true)),
+                Some(BatchItemOutcome::Existing(task_id)) => Some((task_id, false)),
                 Some(BatchItemOutcome::Rejected(reason)) => {
                     log_info!("[manager] task creation rejected: {}", reason);
                     None
@@ -11552,7 +11654,7 @@ impl DownloadManager {
                     prepared.push(*task);
                 }
                 PrepareOutcome::Deduped(existing_id) => {
-                    outcomes.push(BatchItemOutcome::Created(existing_id));
+                    outcomes.push(BatchItemOutcome::Existing(existing_id));
                 }
                 PrepareOutcome::Rejected(reason) => {
                     outcomes.push(BatchItemOutcome::Rejected(reason));
@@ -11599,7 +11701,7 @@ impl DownloadManager {
             let mut active = HashMap::with_capacity(candidates.len());
             for (task_id, url) in candidates {
                 active
-                    .entry(normalize_url_for_dedup(&url))
+                    .entry(normalize_url_for_dedup(&url).to_owned())
                     .or_insert(task_id);
             }
             Some(active)
@@ -11651,6 +11753,7 @@ impl DownloadManager {
             save_site_auth,
             category_route,
         } = spec;
+        let name_explicit = !name_is_hint && !file_name.trim().is_empty() && group_id.is_empty();
         // thunder:// 是迅雷专有的 base64 封装协议，真实下载地址被包裹在
         // `AA`…`ZZ` 之间。先于站点鉴权匹配和协议判定解出真实地址，后续
         // 全部按解出的真实协议处理；显示仍用原始 thunder 链接（写入
@@ -11692,7 +11795,7 @@ impl DownloadManager {
             && torrent_file_bytes.is_empty()
             && !url.is_empty()
             && let Some(active) = &context.dedup
-            && let Some(existing_id) = active.get(&normalize_url_for_dedup(&url))
+            && let Some(existing_id) = active.get(normalize_url_for_dedup(&url))
         {
             log_info!(
                 "[manager] create_task: URL already active as task {} — dedup_same_url returns existing task instead of creating a duplicate",
@@ -11883,6 +11986,8 @@ impl DownloadManager {
             origin_url,
             save_dir,
             file_name,
+            name_explicit,
+            browser_source,
             provisional_name,
             segments,
             hint_file_size,
@@ -18406,6 +18511,7 @@ impl DownloadManager {
                     ignore_tls_errors: spec.ignore_tls_errors,
                     extra_headers: item.member_headers(&spec),
                     start_paused: spec.start_paused,
+                    browser_source: spec.browser_source.clone(),
                     group_id: group_id.clone(),
                     resolver_item: if direct {
                         String::new()
@@ -18483,6 +18589,7 @@ impl DownloadManager {
             url: item.member_url(spec),
             save_dir,
             file_name: item.file_name.clone(),
+            name_is_hint: true,
             segments: spec.segments,
             cookies: spec.cookies.clone(),
             referrer: spec.referrer.clone(),
@@ -18493,6 +18600,7 @@ impl DownloadManager {
             ignore_tls_errors: spec.ignore_tls_errors,
             extra_headers: item.member_headers(spec),
             start_paused: spec.start_paused,
+            browser_source: spec.browser_source.clone(),
             resolver_item: if direct {
                 String::new()
             } else {
@@ -18648,6 +18756,8 @@ impl DownloadManager {
         if naming::sanitize_filename(new_name) != new_name {
             return Err("invalid-name".to_string());
         }
+        let mut t = t;
+        t.properties.name_explicit = true;
         if t.file_clear_state.retains_path_only() {
             self.db
                 .rename_task_outputs(task_id, new_name, &[])
@@ -22161,6 +22271,123 @@ mod tests {
             task_target_path("save/dir", "movie.mp4"),
             Some(PathBuf::from("save/dir").join("movie.mp4"))
         );
+    }
+
+    #[tokio::test]
+    async fn preflight_create_checks_active_url_and_actual_draft_folder_independently() {
+        let db = Db::connect("sqlite::memory:").await.expect("database");
+        let dir = FiletrackTestDir::new("create_preflight");
+        let dir = &dir.0;
+        let dir_text = dir.to_str().expect("temporary path");
+        std::fs::create_dir_all(dir.join("project").join("公告.pdf")).expect("occupied directory");
+        db.insert_task(
+            "dup",
+            "https://example.test/file?token=one#old",
+            "公告.pdf",
+            dir_text,
+            1,
+            0,
+            "",
+            MAIN_QUEUE_ID,
+            "",
+            2,
+        )
+        .await
+        .expect("paused task");
+        let pdf = dir.join("pdf");
+        std::fs::create_dir(&pdf).unwrap();
+        let route = crate::category_route::CategoryRoute {
+            rules: vec![crate::category_route::CategoryRule {
+                extensions: vec!["pdf".into()],
+                save_dir: pdf.to_str().unwrap().to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let same = preflight_create(
+            &db,
+            "https://example.test/file?token=one#new",
+            dir_text,
+            "project/公告.pdf",
+            "",
+            Some(&route),
+        )
+        .await
+        .expect("same draft");
+        let distinct = preflight_create(
+            &db,
+            "https://example.test/file?token=two",
+            dir_text,
+            "公告.pdf",
+            "",
+            None,
+        )
+        .await
+        .expect("new draft in another folder");
+        let unknown = preflight_create(
+            &db,
+            "https://example.test/file?token=one",
+            dir_text,
+            "",
+            "",
+            None,
+        )
+        .await
+        .expect("unnamed draft");
+        db.update_task_status("dup", 3, "")
+            .await
+            .expect("complete existing task");
+        let completed = preflight_create(
+            &db,
+            "https://example.test/file?token=one",
+            dir_text,
+            "project/公告.pdf",
+            "",
+            None,
+        )
+        .await
+        .expect("completed task");
+        std::fs::write(dir.join("公告.pdf"), b"existing").expect("occupied file");
+        let file = preflight_create(
+            &db,
+            "https://example.test/file",
+            dir_text,
+            "公告.pdf",
+            "",
+            None,
+        )
+        .await
+        .expect("file conflict");
+        assert_eq!(file, (false, Some(true)));
+        assert_eq!(same, (true, Some(true)));
+        assert_eq!(distinct, (false, Some(false)));
+        assert_eq!(unknown, (true, None));
+        assert_eq!(completed, (false, Some(true)));
+        let check = || {
+            preflight_create(
+                &db,
+                "https://example.test/file",
+                dir_text,
+                "公告",
+                "scan.pdf",
+                Some(&route),
+            )
+        };
+        assert_eq!(check().await.unwrap(), (false, Some(false)));
+        std::fs::write(pdf.join("公告.pdf"), b"occupied").unwrap();
+        assert_eq!(check().await.unwrap(), (false, Some(true)));
+        std::fs::remove_dir(dir.join("project/公告.pdf")).unwrap();
+        let nested = preflight_create(
+            &db,
+            "https://example.test/file",
+            dir_text,
+            "project/公告.pdf",
+            "",
+            Some(&route),
+        )
+        .await
+        .unwrap();
+        assert_eq!(nested, (false, Some(false)));
     }
 
     /// 文件跟踪测试专用的唯一临时目录（防并行测试互相干扰，测后自行清理）。

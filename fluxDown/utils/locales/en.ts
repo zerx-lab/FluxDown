@@ -174,6 +174,8 @@ const en: Record<MessageKey, string> = {
   "notify.sentToFluxDown": "{name} sent to FluxDown",
   "notify.batchSentDetail": "{count} tasks sent to FluxDown",
   "notify.sendFailed": "Send Failed",
+  "notify.batchNotSubmitted": "Downloads not sent: {count}.",
+  "notify.batchSubmitFailed": "Batch submission failed: {message}",
   "notify.deliveryUncertain": "Download delivery unconfirmed",
   "notify.deliveryUncertainDetail": "Check FluxDown on the selected device before retrying. The browser did not restart the download.",
   "notify.connectionFailed": "Cannot connect to FluxDown app: {message}",

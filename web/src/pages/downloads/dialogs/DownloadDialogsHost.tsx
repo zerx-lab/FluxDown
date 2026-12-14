@@ -16,10 +16,11 @@ export function DownloadDialogsHost() {
   const captures = useAgent((snapshot) => snapshot.pendingCaptures, EMPTY_CAPTURES)
 
   // 外部捕获（浏览器扩展 / 协议关联）到达：拉起新建下载表单并把捕获并入链接行。
-  const hasFreshCapture = captures.some((capture) => !capturesShown.has(capture.transactionId))
   useEffect(() => {
-    if (hasFreshCapture && state.newDownload === null) openNewDownload()
-  }, [hasFreshCapture, state.newDownload])
+    if (state.newDownload === null && captures.some((capture) => !capturesShown.has(capture.transactionId))) {
+      openNewDownload()
+    }
+  }, [captures, state.newDownload])
 
   return (
     <>

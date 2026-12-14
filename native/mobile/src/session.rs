@@ -53,7 +53,10 @@ pub(crate) fn client_hello() -> Result<RpcRequest, FluxError> {
         min_protocol_version: MIN_PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
         requested_role: ServiceRole::Agent,
-        capabilities: vec![CAPABILITY_CLIENT_SELECTIONS.to_owned()],
+        capabilities: vec![
+            CAPABILITY_CLIENT_SELECTIONS.to_owned(),
+            CAPABILITY_CLIENT_CAPTURE_BATCH_NOTICES.to_owned(),
+        ],
     };
     let params = serde_json::to_value(hello)
         .map_err(|error| FluxError::internal(format!("encode hello failed: {error}")))?;
@@ -253,6 +256,7 @@ pub(crate) fn routed_create_params(
     route: Option<&CategoryRouteDto>,
 ) -> DaemonCreateTaskParams {
     let unattended = request.unattended;
+    let name_is_hint = request.name_is_hint;
     let (request, category_route) = routed_request(request, route);
     DaemonCreateTaskParams {
         request,
@@ -262,6 +266,8 @@ pub(crate) fn routed_create_params(
         fresh_download: false,
         hint_file_size: None,
         name_hint: None,
+        name_is_hint,
+        browser_source: None,
         category_route,
     }
 }
@@ -619,6 +625,7 @@ mod tests {
             save_site_auth: true,
             unattended: false,
             offered_save_dir: None,
+            name_is_hint: false,
         }
     }
 
@@ -1137,9 +1144,11 @@ mod tests {
                     url: "https://x/1".to_owned(),
                     file_name: "one.bin".to_owned(),
                     checksum: "sha256=ab".to_owned(),
+                    name_is_hint: true,
                 },
                 ImportItemDto {
                     url: "bad".to_owned(),
+                    file_name: "chosen.zip".to_owned(),
                     ..ImportItemDto::default()
                 },
             ],
@@ -1168,6 +1177,9 @@ mod tests {
         assert_eq!(params["items"][0]["url"], "https://x/1");
         assert_eq!(params["items"][0]["fileName"], "one.bin");
         assert_eq!(params["items"][0]["checksum"], "sha256=ab");
+        assert_eq!(params["items"][0]["nameIsHint"], true);
         assert_eq!(params["items"][1]["url"], "bad");
+        assert_eq!(params["items"][1]["fileName"], "chosen.zip");
+        assert!(params["items"][1].get("nameIsHint").is_none());
     }
 }

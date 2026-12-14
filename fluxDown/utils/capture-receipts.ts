@@ -18,8 +18,14 @@ export function captureReceiptsOf(data: unknown): CaptureReceipt[] {
   );
 }
 
-export function captureReceiptData(captureReceipts: CaptureReceipt[]) {
-  return captureReceipts.length > 0
+/** The desktop agent owns quiet receipts; avoid a second browser notification. */
+export function hasQuietCaptureReceipt(data: unknown): boolean {
+  return data !== null && typeof data === "object" && "quiet" in data && data.quiet === true;
+}
+
+export function captureReceiptData(captureReceipts: CaptureReceipt[], quiet = false) {
+  const receipts = captureReceipts.length > 0
     ? { captureReceipts, transactionIds: captureReceipts.map(({ id }) => id) }
     : undefined;
+  return quiet ? { ...receipts, quiet: true } : receipts;
 }

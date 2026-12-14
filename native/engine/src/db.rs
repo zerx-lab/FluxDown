@@ -991,6 +991,8 @@ pub struct NewTaskRow<'a> {
     pub file_name: &'a str,
     /// 文件名来源（见 `name_inferred` 迁移注释）。
     pub name_inferred: bool,
+    pub name_explicit: bool,
+    pub browser_source: Option<&'a crate::task_edit::BrowserSource>,
     pub save_dir: &'a str,
     pub segments: i32,
     /// 初始状态：0 pending / 2 paused / 4 error（创建即失败）。
@@ -1092,8 +1094,8 @@ pub struct GroupSiblingSpec {
 
 /// [`Db::fission_into_group`] 的裂变请求：组行字段 + 母任务改写字段 + 兄弟
 /// 任务列表。母任务的队列/代理/TLS 策略/分段数/resolver 插件绑定/请求上下文
-/// （cookies/referrer/extra_headers）由 `fission_into_group` 内部从 DB 读回
-/// 并复制给每个兄弟任务，无需在此重复携带。
+/// （cookies/referrer/extra_headers）和浏览器来源由 `fission_into_group`
+/// 内部从 DB 读回并复制给每个兄弟任务，无需在此重复携带。
 #[derive(Debug, Clone, Default)]
 pub struct FissionSpec {
     pub group_id: String,
@@ -2069,6 +2071,17 @@ impl Db {
             .unwrap_or_default()
             .as_secs();
         let created_at = now_secs.to_string();
+        let explicit_properties = if rows.iter().any(|row| row.name_explicit) {
+            Some(
+                serde_json::to_string(&crate::task_edit::TaskProperties {
+                    name_explicit: true,
+                    ..Default::default()
+                })
+                .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?,
+            )
+        } else {
+            None
+        };
         let mut tx = self.begin_write().await?;
         // 进程内建任务串行（单线程 actor）；跨进程并发（CLI --local 与 App
         // 同库）由 BEGIN IMMEDIATE 串行化写入，撞序仍由
@@ -3299,7 +3312,7 @@ impl Db {
 
     pub(crate) async fn rename_task_outputs(
         &self,
-        task: &str,
+        task: &TaskInfo,
         name: &str,
         moved: &[Option<(&Path, &Path)>],
     ) -> Result<(), DbError> {

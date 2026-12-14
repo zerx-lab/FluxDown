@@ -241,42 +241,29 @@ fn strip_continuation(line: &str) -> Option<&str> {
     (run % 2 == 1).then(|| &line[..line.len() - 1])
 }
 
-/// 合并 aria2c 命令的续行（`\`+换行、Windows `^`+换行），只作用于 aria2c 命令内部；
-/// 其余行逐字保留。必须先于按行解析进行：续行后的缩进行否则会被当作选项行丢弃。
-pub(crate) fn join_continuations(text: &str) -> Cow<'_, str> {
-    let needs_join = text
-        .split('\n')
-        .any(|line| command_args(line).is_some() && strip_continuation(line.trim_end()).is_some());
-    if !needs_join {
-        return Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut lines = text.split('\n');
-    let mut first = true;
-    while let Some(line) = lines.next() {
-        if !first {
-            out.push('\n');
-        }
-        first = false;
+/// Join aria2c continuations without losing the original line numbers.
+pub(crate) fn input_lines(text: &str) -> impl Iterator<Item = (usize, Cow<'_, str>)> {
+    let mut lines = text.split('\n').enumerate();
+    std::iter::from_fn(move || {
+        let (row, line) = lines.next()?;
+        let Some(first) = strip_continuation(line.trim_end()) else {
+            return Some((row, Cow::Borrowed(line)));
+        };
         if command_args(line).is_none() {
-            out.push_str(line);
-            continue;
+            return Some((row, Cow::Borrowed(line)));
         }
-        let mut piece = line;
-        loop {
-            let trimmed = piece.trim_end();
-            let Some(stripped) = strip_continuation(trimmed) else {
-                out.push_str(trimmed);
+        let mut joined = first.to_owned();
+        for (_, next) in lines.by_ref() {
+            let trimmed = next.trim_end();
+            if let Some(piece) = strip_continuation(trimmed) {
+                joined.push_str(piece);
+            } else {
+                joined.push_str(trimmed);
                 break;
-            };
-            out.push_str(stripped);
-            match lines.next() {
-                Some(next) => piece = next,
-                None => break,
             }
         }
-    }
-    Cow::Owned(out)
+        Some((row, Cow::Owned(joined)))
+    })
 }
 
 /// 切词结果；`literal` = 含引号 / 转义（此时 `&&` 等不是 shell 运算符）。
@@ -569,7 +556,9 @@ pub(crate) fn plan_field_fill(current: &str, filled: Option<&str>, hint: &str) -
 
 #[cfg(test)]
 mod tests {
-    use super::{RequestHints, join_continuations, parse_command};
+    use std::borrow::Cow;
+
+    use super::{RequestHints, input_lines, parse_command};
     use crate::model::new_download::{UrlEntry, parse_entries};
 
     fn urls(command: &str) -> Vec<String> {
@@ -785,20 +774,34 @@ mod tests {
     #[test]
     fn continuations_merge_only_inside_aria2c_commands() {
         let text = "aria2c -x16 \\\n  -o a.zip \\\r\n  https://a.example/x\nhttps://b.example/y\n  out=b.zip";
+        let joined: Vec<_> = input_lines(text).collect();
         assert_eq!(
-            join_continuations(text),
-            "aria2c -x16   -o a.zip   https://a.example/x\nhttps://b.example/y\n  out=b.zip"
+            joined,
+            [
+                (
+                    0,
+                    Cow::Borrowed("aria2c -x16   -o a.zip   https://a.example/x")
+                ),
+                (3, Cow::Borrowed("https://b.example/y")),
+                (4, Cow::Borrowed("  out=b.zip")),
+            ]
         );
         // Windows `^` 续行；`^^` / `\\` 是字面字符，不续行。
+        let joined_text = |text: &str| {
+            input_lines(text)
+                .map(|(_, line)| line)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         assert_eq!(
-            join_continuations("aria2c ^\n  -o a.zip ^\n  https://a.example/x"),
+            joined_text("aria2c ^\n  -o a.zip ^\n  https://a.example/x"),
             "aria2c   -o a.zip   https://a.example/x"
         );
         let literal = "aria2c https://a.example/x\\\\\nhttps://b.example/y";
-        assert_eq!(join_continuations(literal), literal);
+        assert_eq!(joined_text(literal), literal);
         // 非 aria2c 行末尾的反斜杠逐字保留。
         let plain = "https://a.example/x\\\n  out=a.zip";
-        assert_eq!(join_continuations(plain), plain);
+        assert_eq!(joined_text(plain), plain);
     }
 
     #[test]
@@ -818,6 +821,7 @@ mod tests {
                         url: "https://b.example/b?x=1&y=2".to_owned(),
                         file_name: "b.zip".to_owned(),
                         checksum: "md5=ff".to_owned(),
+                        ..UrlEntry::default()
                     },
                     entry("magnet:?xt=urn:btih:xyz"),
                     entry("https://tail.example/t"),

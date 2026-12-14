@@ -201,6 +201,7 @@ fn touch(frame: &EventFrame) -> Touch<'_> {
             | AgentEvent::UpdateChanged(_)
             | AgentEvent::CloudNotifyChanged(_)
             | AgentEvent::CaptureTasksStarted(_)
+            | AgentEvent::CaptureBatchTasksStarted(_)
             | AgentEvent::CaptureTasksResumed(_)
             | AgentEvent::SessionRevoked(_) => Touch::None,
             AgentEvent::AssistantChanged(_) => Touch::Keyed(Key::Assistant),

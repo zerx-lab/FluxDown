@@ -166,6 +166,7 @@ export type AgentEvent =
   | { type: 'gameModeChanged'; data: GameModeStatusDto }
   /** 外部来源未经确认直接建成的任务 ID（含插件页面脚本新建；一次性通知，不进快照）。 */
   | { type: 'captureTasksStarted'; data: string[] }
+  | { type: 'captureBatchTasksStarted'; data: string[] }
   /** 外部来源恢复的已有任务 ID（插件页面脚本恢复；一次性通知，不进快照）。 */
   | { type: 'captureTasksResumed'; data: string[] }
   /** 云端推送状态整体替换。 */

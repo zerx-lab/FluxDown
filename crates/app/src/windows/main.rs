@@ -13,7 +13,7 @@ use fluxdown_ui_shell::{
     ChromeEditingChanged, ShellAction, ShellChrome, ShellRoute, ShellSidePanel, ShellView,
     main_window_options,
 };
-use gpui::{App, AppContext as _, Window, WindowHandle, px, size};
+use gpui::{App, AppContext as _, Entity, Render, Window, WindowHandle, px, size};
 use gpui_component::{Icon, Root};
 
 use crate::{
@@ -22,15 +22,45 @@ use crate::{
     capability_ports::{AgentAssistantPort, AgentOfflinePort, AgentRssPort},
     downloads_port::AgentDownloadsPort,
     session::attach,
-    windows::{RememberedWindow, WindowKey, WindowRegistry, confirm_active_tasks},
+    windows::{RememberedWindow, WindowKey, WindowRegistry, bring_to_front, confirm_active_tasks},
 };
 
 pub(super) const MAIN_WINDOW_SIZE: gpui::Size<gpui::Pixels> = size(px(1120.), px(760.));
 
 /// 显示 / 恢复 / 聚焦主窗口；窗口已关闭时重建。
 pub fn reveal(cx: &mut App) {
-    open(cx);
-    cx.activate(true);
+    if let Some(handle) = WindowRegistry::handle(cx, &WindowKey::Main) {
+        // A reveal can originate from the main window's own action dispatch.
+        cx.defer(move |cx| {
+            if let Err(error) = handle.update(cx, |_, window, cx| bring_to_front(window, cx)) {
+                log::debug!("main window closed before reveal: {error:#}");
+            }
+        });
+    } else {
+        open(cx);
+        cx.activate(true);
+    }
+}
+
+pub(crate) fn reveal_failed_downloads(cx: &mut App) {
+    crate::command_palette::navigate_now(cx, crate::activity::DOWNLOADS_ROUTE);
+    let Some(downloads) = Desktop::global(cx)
+        .main_downloads
+        .as_ref()
+        .and_then(gpui::WeakEntity::upgrade)
+    else {
+        return;
+    };
+    let Some(main) = WindowRegistry::handle(cx, &WindowKey::Main) else {
+        return;
+    };
+    if let Err(error) = main.update(cx, |_, window, cx| {
+        downloads.update(cx, |downloads, cx| {
+            downloads.show_failed_downloads(window, cx)
+        });
+    }) {
+        log::debug!("main window closed before navigating to failed downloads: {error:#}");
+    }
 }
 
 /// 打开或聚焦主窗口。返回新建窗口句柄（已开时 `None`）。
@@ -38,349 +68,371 @@ pub fn open(cx: &mut App) -> Option<WindowHandle<Root>> {
     open_with(cx, true)
 }
 
-/// 开机自启（托盘不可见时）：新建的主窗口不抢焦点，随后由调用方最小化。
+/// Create an unfocused main window if it is absent, even when an auxiliary window is open.
 pub fn open_unfocused(cx: &mut App) -> Option<WindowHandle<Root>> {
     open_with(cx, false)
 }
 
-fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
-    let desktop = Desktop::global(cx);
-    let translator = desktop.translator.clone();
-    let session = desktop.session.clone();
-    let client = desktop.client.clone();
-    let settings_store = desktop.settings_store.clone();
+pub(super) fn open_main_window<V: Render>(
+    cx: &mut App,
+    focus: bool,
+    configure: impl FnOnce(&mut gpui::WindowOptions, &App),
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+) -> Option<WindowHandle<V>> {
+    if !focus && WindowRegistry::is_open(cx, &WindowKey::Main) {
+        return None;
+    }
     let mut options = main_window_options();
     options.focus = focus;
-    WindowRegistry::restore_bounds(RememberedWindow::Main, &mut options, MAIN_WINDOW_SIZE, cx);
+    configure(&mut options, cx);
+    WindowRegistry::open_or_focus(cx, WindowKey::Main, options, build)
+}
 
-    let handle = WindowRegistry::open_or_focus(cx, WindowKey::Main, options, move |window, cx| {
-        fluxdown_ui_theme::show_backdrop_image(window, cx);
-        let downloads_port = Arc::new(AgentDownloadsPort::new(client.clone()));
-        let downloads =
-            cx.new(|cx| DownloadView::new(translator.clone(), downloads_port, window, cx));
-        watch_import_suspension(&client, &downloads, cx);
-        let rss_port = Arc::new(AgentRssPort::new(client.clone()));
-        let rss = cx.new(|cx| RssView::new(translator.clone(), rss_port, window, cx));
-        let assistant_port = Arc::new(AgentAssistantPort::new(client.clone()));
-        let assistant = cx.new(|cx| {
-            AssistantView::new(
-                translator.clone(),
-                assistant_port,
-                AssistantHost {
-                    open_account: Rc::new(|_, cx| activity::open_account(cx)),
-                    open_plan_purchase: Rc::new(crate::account_host::open_plan_purchase_dialog),
-                },
-                window,
-                cx,
-            )
-        });
-        let offline_port = Arc::new(AgentOfflinePort::new(client.clone()));
-        let offline = cx.new(|cx| {
-            let visible = Desktop::global(cx).offline_supported;
-            let mut view = OfflineView::new(
-                translator.clone(),
-                offline_port,
-                OfflineHost {
-                    open_account: Rc::new(|_, cx| activity::open_account(cx)),
-                    open_plan_purchase: Rc::new(crate::account_host::open_plan_purchase_dialog),
-                    open_downloads: Rc::new(|_, cx| {
-                        crate::command_palette::navigate(cx, activity::DOWNLOADS_ROUTE);
-                    }),
-                    open_offline: Rc::new(|_, cx| {
-                        crate::command_palette::navigate(cx, activity::OFFLINE_ROUTE);
-                    }),
-                    page_active: Rc::new(|cx| {
-                        if !Desktop::global(cx).offline_supported {
-                            return false;
-                        }
-                        Desktop::global(cx)
-                            .main_shell
-                            .as_ref()
-                            .and_then(gpui::WeakEntity::upgrade)
-                            .is_some_and(|shell| {
-                                shell.read(cx).active_route() == Some(&activity::OFFLINE_ROUTE)
-                            })
-                    }),
-                    set_layout: Rc::new(|layout, cx| {
-                        Desktop::set_pref(
-                            cx,
-                            fluxdown_ui_offline::LAYOUT_PREF,
-                            serde_json::Value::from(layout),
-                        );
-                    }),
-                },
-                window,
-                cx,
-            );
-            view.set_feature_visible(visible, cx);
-            view
-        });
-        let push = cx.new(|cx| {
-            PushView::new(
-                translator.clone(),
-                settings_store.clone(),
-                PushHost {
-                    open_account: Rc::new(|_, cx| activity::open_account(cx)),
-                },
-                cx,
-            )
-        });
-        let downloads_title_bar = downloads.update(cx, |downloads, cx| downloads.new_title_bar(cx));
-
-        let downloads_sidebar = downloads.read(cx).sidebar_state();
-        let rss_sidebar = rss.read(cx).sidebar_state();
-        let assistant_header = assistant.update(cx, |assistant, cx| assistant.new_panel_header(cx));
-        // 推送通知页没有侧边菜单，不登记侧栏；RSS 的切换按钮由 shell 提供。
-        let mut routes = Vec::new();
-        let mut actions = Vec::new();
-        for entry in ActivityEntry::ALL {
-            let button_id = entry.button_id();
-            match entry {
-                ActivityEntry::Downloads => routes.push(
-                    ShellRoute::new(
-                        crate::activity::DOWNLOADS_ROUTE,
-                        button_id,
-                        "activity-downloads-tooltip",
-                        entry.label_key(),
-                        Icon::new(FluxIcon::Download),
-                        downloads.clone().into(),
-                    )
-                    .with_title_bar(downloads_title_bar.clone())
-                    .with_sidebar(downloads_sidebar.clone()),
-                ),
-                ActivityEntry::Rss => routes.push(
-                    ShellRoute::new(
-                        crate::activity::RSS_ROUTE,
-                        button_id,
-                        "activity-rss-tooltip",
-                        entry.label_key(),
-                        Icon::new(FluxIcon::Rss),
-                        rss.clone().into(),
-                    )
-                    .with_sidebar(rss_sidebar.clone()),
-                ),
-                ActivityEntry::Offline => routes.push(
-                    ShellRoute::new(
-                        crate::activity::OFFLINE_ROUTE,
-                        button_id,
-                        "activity-offline-tooltip",
-                        entry.label_key(),
-                        Icon::new(FluxIcon::CloudCog),
-                        offline.clone().into(),
-                    )
-                    .on_activate({
-                        let offline = offline.downgrade();
-                        Rc::new(move |window, cx| {
-                            if Desktop::global(cx).offline_supported
-                                && let Some(offline) = offline.upgrade()
-                            {
-                                offline.update(cx, |offline, cx| offline.on_shown(window, cx));
+fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
+    let handle = open_main_window(
+        cx,
+        focus,
+        |options, cx| {
+            WindowRegistry::restore_bounds(RememberedWindow::Main, options, MAIN_WINDOW_SIZE, cx);
+        },
+        |window, cx| {
+            let desktop = Desktop::global(cx);
+            let translator = desktop.translator.clone();
+            let session = desktop.session.clone();
+            let client = desktop.client.clone();
+            let settings_store = desktop.settings_store.clone();
+            fluxdown_ui_theme::show_backdrop_image(window, cx);
+            let downloads_port = Arc::new(AgentDownloadsPort::new(client.clone()));
+            let downloads =
+                cx.new(|cx| DownloadView::new(translator.clone(), downloads_port, window, cx));
+            watch_import_suspension(&client, &downloads, cx);
+            let rss_port = Arc::new(AgentRssPort::new(client.clone()));
+            let rss = cx.new(|cx| RssView::new(translator.clone(), rss_port, window, cx));
+            let assistant_port = Arc::new(AgentAssistantPort::new(client.clone()));
+            let assistant = cx.new(|cx| {
+                AssistantView::new(
+                    translator.clone(),
+                    assistant_port,
+                    AssistantHost {
+                        open_account: Rc::new(|_, cx| activity::open_account(cx)),
+                        open_plan_purchase: Rc::new(crate::account_host::open_plan_purchase_dialog),
+                    },
+                    window,
+                    cx,
+                )
+            });
+            let offline_port = Arc::new(AgentOfflinePort::new(client.clone()));
+            let offline = cx.new(|cx| {
+                let visible = Desktop::global(cx).offline_supported;
+                let mut view = OfflineView::new(
+                    translator.clone(),
+                    offline_port,
+                    OfflineHost {
+                        open_account: Rc::new(|_, cx| activity::open_account(cx)),
+                        open_plan_purchase: Rc::new(crate::account_host::open_plan_purchase_dialog),
+                        open_downloads: Rc::new(|_, cx| {
+                            crate::command_palette::navigate(cx, activity::DOWNLOADS_ROUTE);
+                        }),
+                        open_offline: Rc::new(|_, cx| {
+                            crate::command_palette::navigate(cx, activity::OFFLINE_ROUTE);
+                        }),
+                        page_active: Rc::new(|cx| {
+                            if !Desktop::global(cx).offline_supported {
+                                return false;
                             }
-                        })
-                    }),
-                ),
-                ActivityEntry::Assistant => actions.push(
-                    ShellAction::side_panel_toggle(
-                        button_id,
-                        "activity-assistant-tooltip",
-                        entry.label_key(),
-                        Icon::new(FluxIcon::Sparkles),
-                    )
-                    .layout_id(entry.layout_id())
-                    .indicator({
-                        let assistant = assistant.downgrade();
-                        move |cx| {
-                            assistant
-                                .upgrade()
-                                .is_some_and(|assistant| assistant.read(cx).badge_pending())
-                        }
-                    }),
-                ),
-                ActivityEntry::Webhooks => routes.push(ShellRoute::new(
-                    crate::activity::WEBHOOKS_ROUTE,
-                    button_id,
-                    "activity-webhooks-tooltip",
-                    entry.label_key(),
-                    Icon::new(FluxIcon::Webhook),
-                    push.clone().into(),
-                )),
-                ActivityEntry::Account => {
-                    let host = Desktop::global(cx).account_host.clone();
-                    let button = cx.new(|cx| {
-                        AccountRailButton::new(
-                            host,
-                            ShellView::ACTION_BUTTON_SIZE,
-                            |_, cx| activity::open_account(cx),
-                            cx,
+                            Desktop::global(cx)
+                                .main_shell
+                                .as_ref()
+                                .and_then(gpui::WeakEntity::upgrade)
+                                .is_some_and(|shell| {
+                                    shell.read(cx).active_route() == Some(&activity::OFFLINE_ROUTE)
+                                })
+                        }),
+                        set_layout: Rc::new(|layout, cx| {
+                            Desktop::set_pref(
+                                cx,
+                                fluxdown_ui_offline::LAYOUT_PREF,
+                                serde_json::Value::from(layout),
+                            );
+                        }),
+                    },
+                    window,
+                    cx,
+                );
+                view.set_feature_visible(visible, cx);
+                view
+            });
+            let push = cx.new(|cx| {
+                PushView::new(
+                    translator.clone(),
+                    settings_store.clone(),
+                    PushHost {
+                        open_account: Rc::new(|_, cx| activity::open_account(cx)),
+                    },
+                    cx,
+                )
+            });
+            let downloads_title_bar =
+                downloads.update(cx, |downloads, cx| downloads.new_title_bar(cx));
+
+            let downloads_sidebar = downloads.read(cx).sidebar_state();
+            let rss_sidebar = rss.read(cx).sidebar_state();
+            let assistant_header =
+                assistant.update(cx, |assistant, cx| assistant.new_panel_header(cx));
+            // 推送通知页没有侧边菜单，不登记侧栏；RSS 的切换按钮由 shell 提供。
+            let mut routes = Vec::new();
+            let mut actions = Vec::new();
+            for entry in ActivityEntry::ALL {
+                let button_id = entry.button_id();
+                match entry {
+                    ActivityEntry::Downloads => routes.push(
+                        ShellRoute::new(
+                            crate::activity::DOWNLOADS_ROUTE,
+                            button_id,
+                            "activity-downloads-tooltip",
+                            entry.label_key(),
+                            Icon::new(FluxIcon::Download),
+                            downloads.clone().into(),
                         )
-                    });
-                    actions.push(
-                        ShellAction::view(button_id, entry.label_key(), button.into())
-                            .layout_id(entry.layout_id()),
-                    );
-                }
-                ActivityEntry::Settings => actions.push(
-                    ShellAction::new(
+                        .with_title_bar(downloads_title_bar.clone())
+                        .with_sidebar(downloads_sidebar.clone()),
+                    ),
+                    ActivityEntry::Rss => routes.push(
+                        ShellRoute::new(
+                            crate::activity::RSS_ROUTE,
+                            button_id,
+                            "activity-rss-tooltip",
+                            entry.label_key(),
+                            Icon::new(FluxIcon::Rss),
+                            rss.clone().into(),
+                        )
+                        .with_sidebar(rss_sidebar.clone()),
+                    ),
+                    ActivityEntry::Offline => routes.push(
+                        ShellRoute::new(
+                            crate::activity::OFFLINE_ROUTE,
+                            button_id,
+                            "activity-offline-tooltip",
+                            entry.label_key(),
+                            Icon::new(FluxIcon::CloudCog),
+                            offline.clone().into(),
+                        )
+                        .on_activate({
+                            let offline = offline.downgrade();
+                            Rc::new(move |window, cx| {
+                                if Desktop::global(cx).offline_supported
+                                    && let Some(offline) = offline.upgrade()
+                                {
+                                    offline.update(cx, |offline, cx| offline.on_shown(window, cx));
+                                }
+                            })
+                        }),
+                    ),
+                    ActivityEntry::Assistant => actions.push(
+                        ShellAction::side_panel_toggle(
+                            button_id,
+                            "activity-assistant-tooltip",
+                            entry.label_key(),
+                            Icon::new(FluxIcon::Sparkles),
+                        )
+                        .layout_id(entry.layout_id())
+                        .indicator({
+                            let assistant = assistant.downgrade();
+                            move |cx| {
+                                assistant
+                                    .upgrade()
+                                    .is_some_and(|assistant| assistant.read(cx).badge_pending())
+                            }
+                        }),
+                    ),
+                    ActivityEntry::Webhooks => routes.push(ShellRoute::new(
+                        crate::activity::WEBHOOKS_ROUTE,
                         button_id,
-                        "activity-settings-tooltip",
+                        "activity-webhooks-tooltip",
                         entry.label_key(),
-                        Icon::new(FluxIcon::Settings),
-                        move |_, cx| crate::windows::settings::open(cx),
-                    )
-                    .layout_id(entry.layout_id()),
-                ),
-            }
-        }
-        let version_button = cx.new(|cx| {
-            VersionButton::new(
-                translator.clone(),
-                settings_store.clone(),
-                VersionHost {
-                    open_update_prompt: Rc::new(crate::windows::update_prompt::open),
-                    check_update: Rc::new(crate::update_notices::check_now),
-                    open_logs_folder: Rc::new(crate::menus::open_logs_folder),
-                    open_about: Rc::new(crate::menus::open_about),
-                },
-                cx,
-            )
-        });
-        let chrome = ShellChrome {
-            widgets: crate::chrome_layout::widgets(&downloads, &version_button, cx),
-            catalog: crate::chrome_layout::catalog(),
-            on_layout_change: Rc::new(|value, cx| {
-                Desktop::set_pref(cx, crate::chrome_layout::CHROME_LAYOUT_PREF, value);
-            }),
-        };
-        let assistant_for_focus = assistant.downgrade();
-        let assistant_for_close = assistant.downgrade();
-        let side_panel =
-            ShellSidePanel::new(assistant_header, assistant.clone(), "assistantPanelClose")
-                .on_open(move |window, cx| {
-                    let Ok(()) = assistant_for_focus
-                        .update(cx, |assistant, cx| assistant.on_panel_open(window, cx))
-                    else {
-                        // 助手视图已随窗口释放，无需聚焦。
-                        return;
-                    };
-                })
-                .on_close(move |window, cx| {
-                    let Ok(()) = assistant_for_close
-                        .update(cx, |assistant, cx| assistant.on_panel_close(window, cx))
-                    else {
-                        // 助手视图已随窗口释放，无需归还焦点。
-                        return;
-                    };
-                });
-        let shell = cx.new(|cx| {
-            ShellView::new(translator.clone(), routes, actions, chrome, cx)
-                .with_side_panel(side_panel)
-                .on_entry_visibility_change(|layout_id, visible, cx| {
-                    if let Some(pref_key) = crate::activity::pref_key_for_layout_id(layout_id) {
-                        Desktop::set_pref(cx, pref_key, serde_json::Value::Bool(visible));
+                        Icon::new(FluxIcon::Webhook),
+                        push.clone().into(),
+                    )),
+                    ActivityEntry::Account => {
+                        let host = Desktop::global(cx).account_host.clone();
+                        let button = cx.new(|cx| {
+                            AccountRailButton::new(
+                                host,
+                                ShellView::ACTION_BUTTON_SIZE,
+                                |_, cx| activity::open_account(cx),
+                                cx,
+                            )
+                        });
+                        actions.push(
+                            ShellAction::view(button_id, entry.label_key(), button.into())
+                                .layout_id(entry.layout_id()),
+                        );
                     }
-                })
-        });
-        // 页面插槽不进 chrome 布局：编辑模式下由插槽自己提供外观切换。
-        let title_bar_for_editing = downloads_title_bar.downgrade();
-        cx.subscribe(&shell, move |_, event: &ChromeEditingChanged, cx| {
-            let editing = event.0;
-            let Ok(()) = title_bar_for_editing.update(cx, |title_bar, cx| {
-                title_bar.set_editing(editing, cx);
-            }) else {
-                // 下载页插槽已随窗口释放，无需同步编辑态。
-                return;
-            };
-        })
-        .detach();
-        shell.update(cx, |shell, cx| {
-            shell.observe_widget_source(&downloads, cx);
-            // 版本条目被隐藏时，更新状态变化决定是否临时显示它。
-            shell.observe_widget_source(&version_button, cx);
-            // 面板收起或停在历史视图时有待确认的工具调用，助手按钮显示圆点（对话视图里确认卡片就在
-            // 眼前，不重复提醒）；流式回答的逐帧更新不触发 shell 重绘。
-            let had_pending = std::cell::Cell::new(false);
-            cx.observe(&assistant, move |_, assistant, cx| {
-                let pending = assistant.read(cx).badge_pending();
-                if had_pending.replace(pending) != pending {
-                    cx.notify();
+                    ActivityEntry::Settings => actions.push(
+                        ShellAction::new(
+                            button_id,
+                            "activity-settings-tooltip",
+                            entry.label_key(),
+                            Icon::new(FluxIcon::Settings),
+                            move |_, cx| crate::windows::settings::open(cx),
+                        )
+                        .layout_id(entry.layout_id()),
+                    ),
                 }
+            }
+            let version_button = cx.new(|cx| {
+                VersionButton::new(
+                    translator.clone(),
+                    settings_store.clone(),
+                    VersionHost {
+                        open_update_prompt: Rc::new(crate::windows::update_prompt::open),
+                        check_update: Rc::new(crate::update_notices::check_now),
+                        open_logs_folder: Rc::new(crate::menus::open_logs_folder),
+                        open_about: Rc::new(crate::menus::open_about),
+                    },
+                    cx,
+                )
+            });
+            let chrome = ShellChrome {
+                widgets: crate::chrome_layout::widgets(&downloads, &version_button, cx),
+                catalog: crate::chrome_layout::catalog(),
+                on_layout_change: Rc::new(|value, cx| {
+                    Desktop::set_pref(cx, crate::chrome_layout::CHROME_LAYOUT_PREF, value);
+                }),
+            };
+            let assistant_for_focus = assistant.downgrade();
+            let assistant_for_close = assistant.downgrade();
+            let side_panel =
+                ShellSidePanel::new(assistant_header, assistant.clone(), "assistantPanelClose")
+                    .on_open(move |window, cx| {
+                        let Ok(()) = assistant_for_focus
+                            .update(cx, |assistant, cx| assistant.on_panel_open(window, cx))
+                        else {
+                            // 助手视图已随窗口释放，无需聚焦。
+                            return;
+                        };
+                    })
+                    .on_close(move |window, cx| {
+                        let Ok(()) = assistant_for_close
+                            .update(cx, |assistant, cx| assistant.on_panel_close(window, cx))
+                        else {
+                            // 助手视图已随窗口释放，无需归还焦点。
+                            return;
+                        };
+                    });
+            let shell = cx.new(|cx| {
+                ShellView::new(translator.clone(), routes, actions, chrome, cx)
+                    .with_side_panel(side_panel)
+                    .on_entry_visibility_change(|layout_id, visible, cx| {
+                        if let Some(pref_key) = crate::activity::pref_key_for_layout_id(layout_id) {
+                            Desktop::set_pref(cx, pref_key, serde_json::Value::Bool(visible));
+                        }
+                    })
+            });
+            // 页面插槽不进 chrome 布局：编辑模式下由插槽自己提供外观切换。
+            let title_bar_for_editing = downloads_title_bar.downgrade();
+            cx.subscribe(&shell, move |_, event: &ChromeEditingChanged, cx| {
+                let editing = event.0;
+                let Ok(()) = title_bar_for_editing.update(cx, |title_bar, cx| {
+                    title_bar.set_editing(editing, cx);
+                }) else {
+                    // 下载页插槽已随窗口释放，无需同步编辑态。
+                    return;
+                };
             })
             .detach();
-            let preferences = Desktop::preferences(cx).clone();
-            activity::apply_visibility(shell, &preferences, cx);
-            crate::chrome_layout::apply(shell, &preferences, cx);
-            crate::menus::apply_menu_bar_visibility(shell, &preferences, cx);
-        });
+            shell.update(cx, |shell, cx| {
+                shell.observe_widget_source(&downloads, cx);
+                // 版本条目被隐藏时，更新状态变化决定是否临时显示它。
+                shell.observe_widget_source(&version_button, cx);
+                // 面板收起或停在历史视图时有待确认的工具调用，助手按钮显示圆点（对话视图里确认卡片就在
+                // 眼前，不重复提醒）；流式回答的逐帧更新不触发 shell 重绘。
+                let had_pending = std::cell::Cell::new(false);
+                cx.observe(&assistant, move |_, assistant, cx| {
+                    let pending = assistant.read(cx).badge_pending();
+                    if had_pending.replace(pending) != pending {
+                        cx.notify();
+                    }
+                })
+                .detach();
+                let preferences = Desktop::preferences(cx).clone();
+                activity::apply_visibility(shell, &preferences, cx);
+                crate::chrome_layout::apply(shell, &preferences, cx);
+                crate::menus::apply_menu_bar_visibility(shell, &preferences, cx);
+            });
 
-        let settings_for_categories = settings_store.clone();
-        let translator_for_categories = translator.clone();
-        let shutdown_status = crate::power::status(cx);
-        let shutdown_port = crate::power::shutdown_port(cx);
-        let game_mode_status = crate::game_mode::status(cx);
-        let game_mode_port = crate::game_mode::port(cx);
-        downloads.update(cx, |downloads, _| {
-            let host = DownloadHostActions {
-                open_new_download: Some(Rc::new(|context, _, cx| {
-                    crate::windows::new_download::open(cx, context);
-                })),
-                open_task_window: Some(Rc::new(|task_id, _, cx| {
-                    crate::windows::task_detail::open(cx, task_id);
-                })),
-                open_group_window: Some(Rc::new(|group_id, _, cx| {
-                    crate::windows::group_detail::open(cx, group_id);
-                })),
-                open_queue_manager: Some(Rc::new(|_, cx| {
-                    crate::windows::queue_manager::open(cx);
-                })),
-                open_add_device: Some(Rc::new(crate::account_host::open_add_device_dialog)),
-                rename_linked_device: Some(Rc::new(crate::account_host::open_link_rename_dialog)),
-                unpair_linked_device: Some(Rc::new(crate::account_host::confirm_link_unpair)),
-                open_file_conflicts: Some(Rc::new(|window, cx| {
-                    crate::windows::file_conflict::open_from_window(window, cx);
-                })),
-                open_category_editor: Some(Rc::new(move |id, window, cx| {
-                    let translator = translator_for_categories.read(cx).clone();
-                    fluxdown_ui_settings::open_category_editor(
-                        settings_for_categories.clone(),
-                        &translator,
-                        id,
-                        window,
-                        cx,
-                    );
-                })),
-                shutdown_status,
-                shutdown: shutdown_port,
-                game_mode_status,
-                game_mode: game_mode_port,
-                on_user_started: Some(Rc::new(crate::progress_windows::user_started)),
-                run_plugin_command: Some(crate::plugin_contributions::command_runner()),
-                plugin_tab_view: Some(crate::plugin_contributions::tab_view_factory()),
-            };
-            downloads.set_host_actions(host);
-        });
+            let settings_for_categories = settings_store.clone();
+            let translator_for_categories = translator.clone();
+            let shutdown_status = crate::power::status(cx);
+            let shutdown_port = crate::power::shutdown_port(cx);
+            let game_mode_status = crate::game_mode::status(cx);
+            let game_mode_port = crate::game_mode::port(cx);
+            downloads.update(cx, |downloads, _| {
+                let host = DownloadHostActions {
+                    open_new_download: Some(Rc::new(|context, _, cx| {
+                        crate::windows::new_download::open(cx, context);
+                    })),
+                    open_task_window: Some(Rc::new(|task_id, _, cx| {
+                        crate::windows::task_detail::open(cx, task_id);
+                    })),
+                    open_group_window: Some(Rc::new(|group_id, _, cx| {
+                        crate::windows::group_detail::open(cx, group_id);
+                    })),
+                    open_queue_manager: Some(Rc::new(|_, cx| {
+                        crate::windows::queue_manager::open(cx);
+                    })),
+                    open_add_device: Some(Rc::new(crate::account_host::open_add_device_dialog)),
+                    rename_linked_device: Some(Rc::new(
+                        crate::account_host::open_link_rename_dialog,
+                    )),
+                    unpair_linked_device: Some(Rc::new(crate::account_host::confirm_link_unpair)),
+                    open_file_conflicts: Some(Rc::new(|window, cx| {
+                        crate::windows::file_conflict::open_from_window(window, cx);
+                    })),
+                    open_category_editor: Some(Rc::new(move |id, window, cx| {
+                        let translator = translator_for_categories.read(cx).clone();
+                        fluxdown_ui_settings::open_category_editor(
+                            settings_for_categories.clone(),
+                            &translator,
+                            id,
+                            window,
+                            cx,
+                        );
+                    })),
+                    shutdown_status,
+                    shutdown: shutdown_port,
+                    game_mode_status,
+                    game_mode: game_mode_port,
+                    on_user_started: Some(Rc::new(crate::progress_windows::user_started)),
+                    run_plugin_command: Some(crate::plugin_contributions::command_runner()),
+                    plugin_tab_view: Some(crate::plugin_contributions::tab_view_factory()),
+                };
+                downloads.set_host_actions(host);
+            });
 
-        attach(&session, &downloads, cx);
-        attach(&session, &rss, cx);
-        attach(&session, &offline, cx);
-        attach(&session, &assistant, cx);
-        {
-            let desktop = Desktop::global_mut(cx);
-            desktop.main_downloads = Some(downloads.downgrade());
-            desktop.main_offline = Some(offline.downgrade());
-            desktop.main_shell = Some(shell.downgrade());
-            desktop.main_assistant = Some(assistant.downgrade());
-        }
-        crate::plugin_contributions::attach_main_window(cx);
+            attach(&session, &downloads, cx);
+            attach(&session, &rss, cx);
+            attach(&session, &offline, cx);
+            attach(&session, &assistant, cx);
+            {
+                let desktop = Desktop::global_mut(cx);
+                desktop.main_downloads = Some(downloads.downgrade());
+                desktop.main_offline = Some(offline.downgrade());
+                desktop.main_shell = Some(shell.downgrade());
+                desktop.main_assistant = Some(assistant.downgrade());
+            }
+            crate::plugin_contributions::attach_main_window(cx);
 
-        let root = cx.new(|cx| Root::new(shell.clone(), window, cx));
-        if cfg!(windows) {
-            let failures = downloads.update(cx, |view, cx| view.watch_visible_failed_tasks(cx));
-            watch_tray_downloads(&root, &shell, &session, &failures, window, cx);
-        }
-        WindowRegistry::persist_bounds(RememberedWindow::Main, client, &root, window, cx);
-        install_close_policy(window, cx);
-        root
-    });
+            let root = cx.new(|cx| Root::new(shell.clone(), window, cx));
+            if cfg!(windows) {
+                let failures = downloads.update(cx, |view, cx| view.watch_visible_failed_tasks(cx));
+                watch_tray_downloads(&root, &shell, &session, &failures, window, cx);
+            }
+            WindowRegistry::persist_bounds(RememberedWindow::Main, client, &root, window, cx);
+            install_close_policy(window, cx);
+            root
+        },
+    );
     if handle.is_some() {
         // 启动前就已存在的入站配对请求、窗口尚未就绪时跳过的插件熔断提示：窗口就绪后补弹。
         cx.defer(crate::account_host::replay_pending);

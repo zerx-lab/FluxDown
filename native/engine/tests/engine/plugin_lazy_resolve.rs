@@ -21,6 +21,7 @@ use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 
 const FILE_BODY: &[u8] = b"fluxdown plugin lazy resolve integration payload body!!\n";
+const CAPTURED_BODY: &[u8] = b"a different download for the browser filename case\n";
 
 /// 本地 HTTP/1.1 服务器：支持 HEAD（Content-Length + Accept-Ranges）与 GET（全量）。
 fn spawn_server() -> (u16, std::thread::JoinHandle<()>) {
@@ -42,9 +43,16 @@ fn spawn_server() -> (u16, std::thread::JoinHandle<()>) {
                 }
             }
             let is_head = header.starts_with("HEAD ");
+            let body = if header.starts_with("HEAD /captured.bin ")
+                || header.starts_with("GET /captured.bin ")
+            {
+                CAPTURED_BODY
+            } else {
+                FILE_BODY
+            };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
-                FILE_BODY.len()
+                body.len()
             );
 
             stream.write_all(resp.as_bytes()).unwrap_or_else(|error| {
@@ -59,7 +67,7 @@ fn spawn_server() -> (u16, std::thread::JoinHandle<()>) {
                 );
             });
             if !is_head {
-                stream.write_all(FILE_BODY).unwrap_or_else(|error| {
+                stream.write_all(body).unwrap_or_else(|error| {
                     assert!(
                         matches!(
                             error.kind(),
@@ -106,7 +114,7 @@ async fn write_rewrite_plugin(dir: &std::path::Path) {
       globalThis.resolve = async (ctx) => {
         const t = flux.settings.target;
         if (!t) return null;
-        return { url: t };
+        return { url: t, fileName: "plugin.bin" };
       };
     "#;
     tokio::fs::write(dir.join("resolve.js"), resolve_js)
@@ -206,6 +214,84 @@ async fn lazy_resolve_rewrites_and_downloads() {
         resolve_count, 1,
         "resolve should fire exactly once for a fresh create"
     );
+
+    // A browser-detected suggestion, unlike an explicit name, does not suppress the resolver.
+    // Use different content so automatic deduplication doesn't reuse the explicit-name file.
+    engine
+        .manager
+        .plugin_manager()
+        .expect("pm installed")
+        .update_settings(
+            "test@rewriter",
+            &[(
+                "target".to_string(),
+                format!("http://127.0.0.1:{port}/captured.bin"),
+            )],
+        )
+        .await
+        .expect("set captured target");
+    engine
+        .manager
+        .create_task(fluxdown_engine::download_manager::NewTaskSpec {
+            url: "http://origin.test/watch?v=browser".into(),
+            save_dir: save,
+            file_name: "browser.bin".into(),
+            name_is_hint: true,
+            segments: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("create captured download");
+    let done = loop {
+        tokio::select! {
+            Some(out) = resolve_rx.recv() => engine.manager.on_resolve_ready(out).await,
+            Some(done) = done_rx.recv() => break done,
+            _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("captured download did not complete"),
+        }
+    };
+    engine.manager.on_task_done(&done).await;
+    assert_eq!(
+        tokio::fs::read(work.join("plugin.bin"))
+            .await
+            .expect("resolved name"),
+        CAPTURED_BODY
+    );
+    assert!(!work.join("browser.bin").exists());
+
+    let renamed = work.join("renamed");
+    tokio::fs::create_dir(&renamed).await.unwrap();
+    let tid = engine
+        .manager
+        .create_task(fluxdown_engine::download_manager::NewTaskSpec {
+            url: "http://origin.test/watch?v=rename".into(),
+            save_dir: renamed.to_string_lossy().into_owned(),
+            file_name: "suggestion.bin".into(),
+            name_is_hint: true,
+            start_paused: true,
+            segments: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    engine
+        .manager
+        .rename_task(&tid, "chosen.bin")
+        .await
+        .unwrap();
+    engine.manager.resume_task(&tid).await;
+    let done = loop {
+        tokio::select! {
+            Some(out) = resolve_rx.recv() => engine.manager.on_resolve_ready(out).await,
+            Some(done) = done_rx.recv() => break done,
+            _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("renamed download did not complete"),
+        }
+    };
+    engine.manager.on_task_done(&done).await;
+    assert_eq!(
+        tokio::fs::read(renamed.join("chosen.bin")).await.unwrap(),
+        CAPTURED_BODY
+    );
+    assert!(!renamed.join("plugin.bin").exists());
 
     if let Err(error) = tokio::fs::remove_dir_all(&work).await
         && error.kind() != std::io::ErrorKind::NotFound
@@ -381,7 +467,7 @@ async fn resume_of_errored_resolver_task_reresolves() {
         &mut engine,
         "http://origin.test/watch?v=abc",
         &save,
-        "out.bin",
+        "项目公告",
     )
     .await;
 
@@ -402,7 +488,7 @@ async fn resume_of_errored_resolver_task_reresolves() {
         .await
         .expect("set status 4");
 
-    if let Err(error) = tokio::fs::remove_file(work.join("out.bin")).await {
+    if let Err(error) = tokio::fs::remove_file(work.join("项目公告.bin")).await {
         assert_eq!(
             error.kind(),
             std::io::ErrorKind::NotFound,
@@ -422,7 +508,7 @@ async fn resume_of_errored_resolver_task_reresolves() {
     };
     engine.manager.on_task_done(&done2).await;
 
-    let bytes = tokio::fs::read(work.join("out.bin"))
+    let bytes = tokio::fs::read(work.join("项目公告.bin"))
         .await
         .expect("read after resume");
     assert_eq!(bytes, FILE_BODY, "resume 应重新 resolve 并重下完成");
