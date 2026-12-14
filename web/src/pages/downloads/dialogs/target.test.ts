@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { CloudDevice, LinkDeviceInfo } from '../../../lib/rpc'
+import { RpcError, transportError } from '../../../lib/rpc/error'
 import {
   buildRemoteTargets,
   checkRemoteSaveDir,
@@ -163,7 +164,7 @@ describe('目标列表', () => {
   test('dispatches a large range in order without queueing against an in-flight request', async () => {
     const urls = Array.from({ length: 600 }, (_, index) => `https://example.com/${index}.zip`)
     const seen: string[] = []
-    const failure = new Error('device rejected this URL')
+    const failure = new RpcError({ code: -32000, message: 'invalid URL', data: { code: 'invalidArgument', retryable: false, dispatchNotDelivered: true } })
     let busy = false
     const result = await dispatchSequentially(urls, async (url) => {
       if (busy) throw new Error('gateway lane full')
@@ -172,9 +173,10 @@ describe('目标列表', () => {
       busy = false
       seen.push(url)
       if (url === urls[127]) throw failure
+      return `task-${url}`
     }, new AbortController().signal, () => {})
     expect(seen).toEqual(urls)
-    expect(result).toEqual({ ok: 599, failed: [{ item: urls[127], reason: failure }], unsent: [] })
+    expect(result).toEqual({ ok: 599, uncertain: 0, failed: [{ item: urls[127], reason: failure }], unsent: [] })
   })
 
   test('stops before the next RPC and reports the result of the in-flight request', async () => {
@@ -186,9 +188,46 @@ describe('目标列表', () => {
       sent.push(url)
       await Promise.resolve()
       if (url === 'second') controller.abort()
+      return `task-${url}`
     }, controller.signal, (done) => progress.push(done))
     expect(sent).toEqual(['first', 'second'])
     expect(progress).toEqual([1, 2])
-    expect(result).toEqual({ ok: 2, failed: [], unsent: ['third'] })
+    expect(result).toEqual({ ok: 2, uncertain: 0, failed: [], unsent: ['third'] })
+  })
+
+  test('retains only proven refusals after a mixed dispatch batch', async () => {
+    const unavailable = (reason?: 'dispatchDeliveryUncertain' | 'targetDeviceOffline' | 'rateLimited', dispatchNotDelivered = false) =>
+      new RpcError({ code: -32000, message: 'unavailable', data: { code: 'unavailable', retryable: true, reason, dispatchNotDelivered } })
+    const responses = [
+      ['accepted', 'task-id'],
+      ['malformed', ' '],
+      ['disconnect', transportError('connection closed', 'unavailable', undefined, true)],
+      ['timeout', transportError('timed out', 'timeout', undefined, true)],
+      ['not-connected', transportError('not connected', 'unavailable')],
+      ['legacy-unavailable', unavailable()],
+      ['not-delivered', unavailable(undefined, true)],
+      ['legacy-rate-limit', unavailable('rateLimited')],
+      ['confirmed-rate-limit', unavailable('rateLimited', true)],
+      ['legacy-invalid', new RpcError({ code: -32000, message: 'invalid argument', data: { code: 'invalidArgument', retryable: false } })],
+      ['legacy-not-found', new RpcError({ code: -32000, message: 'not found', data: { code: 'notFound', retryable: false } })],
+      ['legacy-unauthorized', new RpcError({ code: -32000, message: 'unauthorized', data: { code: 'unauthorized', retryable: false, reason: 'sessionExpired' } })],
+      ['uncertain', unavailable('dispatchDeliveryUncertain')],
+      ['offline', unavailable('targetDeviceOffline')],
+      ['broken-error', new RpcError({ code: -32000, message: 'malformed failure' })],
+      ['remote-code-collision', new RpcError({ code: -32001, message: 'remote failure' })],
+      ['future-reason', new RpcError({ code: -32000, message: 'unknown', data: JSON.parse('{"code":"invalidArgument","reason":"futureReason","retryable":false}') })],
+      ['known-refusal', new RpcError({ code: -32000, message: 'directory', data: { code: 'invalidArgument', retryable: false, reason: 'saveDirUnavailable' } })],
+      ['invalid-params', new RpcError({ code: -32602, message: 'invalid params' })],
+    ] as const
+    const sent: string[] = []
+    const result = await dispatchSequentially(responses, async ([item, reply]) => {
+      sent.push(item)
+      if (reply instanceof RpcError) throw reply
+      return reply
+    }, new AbortController().signal, () => {})
+    expect(sent).toEqual(responses.map(([item]) => item))
+    expect(result.ok).toBe(1)
+    expect(result.uncertain).toBe(12)
+    expect(result.failed.map(({ item: [item] }) => item)).toEqual(['not-connected', 'not-delivered', 'confirmed-rate-limit', 'offline', 'known-refusal', 'invalid-params'])
   })
 })
