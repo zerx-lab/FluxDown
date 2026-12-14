@@ -142,11 +142,21 @@ pub(super) fn sync_xdg_override(
     store: &IconStore,
     choice: &AppIconChoice,
 ) -> Result<(), PlatformError> {
+    let appimage = std::env::var_os("APPIMAGE").is_some_and(|path| !path.is_empty());
     let png = match store.image_for(choice).map_err(platform_error)? {
         Some(image) => Some(
             pipeline::resized_png(&image, XDG_ICON_SIZE)
                 .map_err(|error| failed("encode XDG icon", error))?,
         ),
+        // AppImage 的桌面项由用户级集成注册，默认图标也需要保留在用户级覆盖中。
+        None if appimage => {
+            let image = pipeline::decode_limited(DEFAULT_LOGO_PNG)
+                .map_err(|error| failed("decode default XDG icon", error))?;
+            Some(
+                pipeline::resized_png(&image, XDG_ICON_SIZE)
+                    .map_err(|error| failed("encode default XDG icon", error))?,
+            )
+        }
         None => None,
     };
     let data_home = xdg::data_home_from_env().ok_or(PlatformError::Unsupported(

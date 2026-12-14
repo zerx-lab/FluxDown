@@ -281,6 +281,9 @@ impl NewDownloadView {
     }
 
     pub(super) fn render_duplicate_hint(&self, cx: &App) -> Option<AnyElement> {
+        if self.is_remote() {
+            return None;
+        }
         let (name, task_exists) = if let Some(task) = &self.duplicate_hint.task {
             let name = if task.name.trim().is_empty() {
                 self.entries.first()?.url.as_str()

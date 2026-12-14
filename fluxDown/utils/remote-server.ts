@@ -33,8 +33,9 @@ export interface RemoteServerConfig {
   rejectRedirects?: boolean;
 }
 
-// 下载投递超时：服务端只需入队建任务、无需等待下载完成，但预留网络抖动余量。
-const DOWNLOAD_TIMEOUT_MS = 15000;
+// 等待 agent 最多 24 秒的投递回执，并为网络传输留出余量。
+const ADMISSION_TIMEOUT_MS = 35_000;
+const MANAGEMENT_TIMEOUT_MS = 15_000;
 // ping 探活超时：短超时，用于快速判定远程是否在线（fallback 路由决策 / popup 测试连接）。
 const PING_TIMEOUT_MS = 4000;
 
@@ -89,7 +90,7 @@ async function postJson(
       headers: buildHeaders(cfg),
       body: JSON.stringify(body),
       redirect: "error",
-      signal: AbortSignal.timeout(isAdmission ? DOWNLOAD_TIMEOUT_MS : PING_TIMEOUT_MS),
+      signal: AbortSignal.timeout(isAdmission ? ADMISSION_TIMEOUT_MS : PING_TIMEOUT_MS),
     });
   } catch (err) {
     return postFailure(`remote_unreachable: ${String(err)}`, isAdmission);
@@ -105,7 +106,7 @@ async function postJson(
   const receipt = isAdmission ? captureReceipt(reply?.data) : undefined;
   const uncertain = isAdmission && hasUnknownCaptureOutcome(reply?.data, receipt);
 
-  if (!resp.ok || reply?.success !== true || uncertain) {
+  if (!resp.ok || reply?.success !== true) {
     const authRefusal = resp.status === 401 || resp.status === 403;
     // A silent capture can fail with HTTP 503 after attempting part of a
     // submission. Only a receipt accounting for the entire request resolves it.
@@ -115,7 +116,7 @@ async function postJson(
       ? receipt : undefined;
     // Without a complete receipt, retain the legacy pre-admission markers.
     const refused = reply?.success === false && (
-      (resp.status === 503 && reply.code === "queue_full") ||
+      (resp.status === 503 && (reply.code === "queue_full" || reply.code === "capture_not_admitted")) ||
       (reply.code === "capture_rejected" && (authRefusal || resp.status === 400 || resp.status === 404))
     );
     const message = authRefusal
@@ -136,6 +137,7 @@ async function postJson(
   return {
     success: true,
     ...(receipt ? { captureReceipt: receipt } : {}),
+    ...(uncertain ? { deliveryUncertain: true } : {}),
     message: typeof reply.message === "string" ? reply.message : undefined,
     data: reply.data,
   };
@@ -173,7 +175,7 @@ async function taskRequest(cfg: RemoteServerConfig, method: "GET" | "DELETE", su
     headers: buildHeaders(cfg),
     redirect: "error",
     credentials: "omit",
-    signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+    signal: AbortSignal.timeout(MANAGEMENT_TIMEOUT_MS),
   });
   if (method === "GET" && response.status === 404) {
     throw new Error(REMOTE_MANAGEMENT_UNAVAILABLE);

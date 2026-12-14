@@ -30,6 +30,9 @@ import com.fluxdown.fluxui.theme.FluxText
 import com.fluxdown.fluxui.theme.FluxTheme
 import com.fluxdown.fluxui.theme.fluxPressable
 
+/** 顶部读数条的布局高度，供下方吸顶内容计算边界。 */
+val FluxTopStripHeight = 48.dp
+
 /**
  * 顶部读数条（01 §12.6）：下载页滚动后，速度仪表收为顶部 Real 玻璃细条上的实时读数。
  *
@@ -40,7 +43,7 @@ import com.fluxdown.fluxui.theme.fluxPressable
  *   [meta]（`monoS inkMuted`）、36dp 暂停 / 恢复钮（[allPaused] 时显示播放）。
  * - 点按整条 → [onClick]。无障碍：读数 / 波形 / 元信息合并为一句“实时下载速度 …”且**不设 liveRegion**；暂停钮独立。
  * - [label] 非空（多选模式）：整条只显示这行文字（如「已选 3 项」，`h2` ink），不显示读数 / 波形 / 暂停钮，也不可点。
- * - 尺寸：满宽、高 46、圆角全圆；位置（left/right 12、top = 状态栏 − 4）由调用方摆放。
+ * - 尺寸：满宽、高 [FluxTopStripHeight]、圆角全圆；位置由调用方摆放。
  */
 @Composable
 fun FluxTopStrip(
@@ -84,7 +87,7 @@ fun FluxTopStrip(
     Row(
         modifier
             .fillMaxWidth()
-            .height(48.dp)
+            .height(FluxTopStripHeight)
             .chromeFade(translateY = (-14).dp, scaleFrom = 0.96f, pivotY = 0f) { presence.progress.value }
             .then(if (label == null) Modifier.fluxPressable(onClick = onClick, scale = 0.98f, enabled = visible, role = Role.Button) else Modifier)
             .floatingChromeSurface(shape)

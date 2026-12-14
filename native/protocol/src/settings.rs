@@ -851,6 +851,7 @@ mod tests {
         assert!(setting_spec("ui.show_sidebar_status").is_some());
         // 侧栏「设备区」显隐是设备本地偏好，永不入目录。
         assert!(setting_spec("ui.show_sidebar_devices").is_none());
+        assert!(setting_spec("download.capture_device_rules").is_none());
     }
 
     #[test]

@@ -441,8 +441,17 @@ impl CloudClient {
                         may_have_sent: may_have_sent.as_deref_mut(),
                     },
                 )
-                .await?;
-            let result = decode(response).await;
+                .await;
+            let result = match response {
+                Ok(response) => decode(response).await,
+                Err(NotDelivered(error)) => {
+                    if let Some(sent) = may_have_sent {
+                        *sent = false;
+                    }
+                    return Err(NotDelivered(error));
+                }
+                Err(error @ Uncertain(_)) => return Err(error),
+            };
             let classify = if result
                 .as_ref()
                 .is_err_and(CloudError::proves_create_refusal)
@@ -2637,7 +2646,7 @@ mod tests {
         )
         .await;
         let result = CloudApi::new(client)
-            .dispatch_remote(json!({"url": "https://example.com/archive.zip"}))
+            .dispatch_remote(json!({"url": "https://example.com/archive.zip"}), None)
             .await;
         assert!(matches!(
             result,

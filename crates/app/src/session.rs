@@ -197,7 +197,12 @@ impl CompletedResumes {
     }
 }
 
+/// Sent before the handshake snapshot signal, for captures confirmed on the
+/// previous connection without a receipt that are still pending in this one.
+pub(crate) struct PendingLostCaptureReceipts(pub Vec<String>);
+
 impl EventEmitter<SessionSignal> for AgentSession {}
+impl EventEmitter<PendingLostCaptureReceipts> for AgentSession {}
 
 impl AgentSession {
     /// 创建会话并开始启动宽限计时：首个快照在宽限内到达则视图全程不见连接态。
@@ -317,6 +322,9 @@ impl AgentSession {
                     self.stale = false;
                     self.offline_notified = false;
                     self.offline_generation = self.offline_generation.wrapping_add(1);
+                    if !pending_lost_capture_receipts.is_empty() {
+                        cx.emit(PendingLostCaptureReceipts(pending_lost_capture_receipts));
+                    }
                     cx.emit(SessionSignal::Snapshot(snapshot));
                 }
                 AgentClientEvent::Event(mut frame) => {

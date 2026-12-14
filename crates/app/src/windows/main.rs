@@ -21,7 +21,7 @@ use crate::{
     app::Desktop,
     capability_ports::{AgentAssistantPort, AgentOfflinePort, AgentRssPort},
     downloads_port::AgentDownloadsPort,
-    session::attach,
+    session::{SessionSignal, attach},
     windows::{RememberedWindow, WindowKey, WindowRegistry, bring_to_front, confirm_active_tasks},
 };
 
@@ -566,9 +566,11 @@ fn watch_tray_downloads(
         })
         .detach();
         let readiness = check.clone();
-        cx.subscribe_in(session, window, move |_, _, _, window, cx| {
-            readiness(window, cx)
-        })
+        cx.subscribe_in(
+            session,
+            window,
+            move |_, _, _: &SessionSignal, window, cx| readiness(window, cx),
+        )
         .detach();
         check(window, cx);
     });

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { ANDROID_EXTRA, ANDROID_PACKAGE, buildAndroidIntentUrl } from "./android-intent";
+import type { BatchDownloadItem } from "./native-messaging";
 
 /**
  * 按 Android `Intent.parseUri(uri, URI_INTENT_SCHEME)` 的规则还原：数据部分 = 最后一个 `#` 之前，
@@ -32,6 +33,7 @@ describe("buildAndroidIntentUrl", () => {
       filename: "  报告 v2;final.zip ",
       cookies: "sid=a=b; token=c;d",
       referrer: "https://example.com/page?x=1#top",
+      saveDir: "/storage/emulated/0/下载 + 报告;#",
       headers,
     });
     expect(uri).not.toBeNull();
@@ -40,6 +42,7 @@ describe("buildAndroidIntentUrl", () => {
     expect(parsed.props.get("package")).toBe(ANDROID_PACKAGE);
     expect(parsed.props.get("action")).toBe("android.intent.action.VIEW");
     expect(parsed.extras.get(ANDROID_EXTRA.fileName)).toBe("报告 v2;final.zip");
+    expect(parsed.extras.get(ANDROID_EXTRA.saveDir)).toBe("/storage/emulated/0/下载 + 报告;#");
     expect(parsed.extras.get(ANDROID_EXTRA.cookie)).toBe("sid=a=b; token=c;d");
     expect(parsed.extras.get(ANDROID_EXTRA.referer)).toBe("https://example.com/page?x=1#top");
     expect(parsed.extras.get(ANDROID_EXTRA.userAgent)).toBe(headers["User-Agent"]);
@@ -57,6 +60,21 @@ describe("buildAndroidIntentUrl", () => {
   test("user agent extra is found case-insensitively", () => {
     const parsed = parseIntentUri(buildAndroidIntentUrl({ url: "https://h/x", headers: { "user-agent": "UA/1" } })!);
     expect(parsed.extras.get(ANDROID_EXTRA.userAgent)).toBe("UA/1");
+  });
+
+  test("a batch item's unverified context and replay metadata round-trip for local use", () => {
+    const item: BatchDownloadItem = {
+      url: "https://host.test/a.zip",
+      headers: { "User-Agent": "Fallback UA" },
+      referrer: "https://host.test/page",
+      routingHints: { pageReferrer: true, fallbackUserAgent: true, contextUnknown: true },
+      saveDir: "/storage/emulated/0/local;#",
+    };
+    const parsed = parseIntentUri(buildAndroidIntentUrl(item)!);
+    expect(parsed.extras.get(ANDROID_EXTRA.referer)).toBe(item.referrer);
+    expect(parsed.extras.get(ANDROID_EXTRA.saveDir)).toBe(item.saveDir);
+    expect(JSON.parse(parsed.extras.get(ANDROID_EXTRA.headers)!)).toEqual(item.headers);
+    expect(JSON.parse(parsed.extras.get(ANDROID_EXTRA.routingHints)!)).toEqual(item.routingHints);
   });
 
   test("magnet and ed2k keep their scheme and escape '#'", () => {

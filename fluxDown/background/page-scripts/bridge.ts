@@ -30,6 +30,7 @@ export interface DownloadCall {
   url: string;
   filename?: string;
   referrer: string;
+  pageReferrer?: true;
   headers: Record<string, string>;
   tabId?: number;
 }
@@ -113,6 +114,7 @@ export interface ValidatedDownload {
   url: string;
   filename?: string;
   referrer: string;
+  pageReferrer?: true;
   headers: Record<string, string>;
 }
 
@@ -152,7 +154,8 @@ export function validateDownload(request: unknown, defaultReferrer: string): Che
       headers[lower] = value;
     }
   }
-  return { ok: true, value: { url: url.value, ...(filename ? { filename } : {}), referrer, headers } };
+  return { ok: true, value: { url: url.value, ...(filename ? { filename } : {}), referrer,
+    ...(r.referrer === undefined ? { pageReferrer: true } : {}), headers } };
 }
 
 /**

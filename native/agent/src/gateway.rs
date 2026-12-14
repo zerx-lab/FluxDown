@@ -38,7 +38,10 @@ use uuid::Uuid;
 
 use crate::api_host::AgentApiHost;
 use crate::assistant::{AssistantError, AssistantService};
-use crate::capture::{BlobError, BlobKind, CaptureError, CaptureService, DaemonBlobClient};
+use crate::capture::{
+    BlobError, BlobKind, CaptureError, CaptureOrigin, CaptureService, DaemonBlobClient,
+    capture_deadline,
+};
 use crate::cloud::{CloudApi, CloudAuthService, CloudError};
 use crate::cloud_notify::CloudNotifyService;
 use crate::daemon_client::DaemonClient;
@@ -258,6 +261,15 @@ impl GatewayService {
                 RpcResponse::failure(id, RpcErrorObject::application("agent RPC failed", data))
             }
         }
+    }
+
+    pub(crate) fn notify_system_open_issue(&self, key: &'static str) {
+        let locale = self
+            .events
+            .inspect(crate::background_effects::locale_preference);
+        let body = crate::notification::NoticeText.text(key, locale.as_deref());
+        let notifier = Arc::clone(&self.local.notifier);
+        tokio::task::spawn_blocking(move || notifier.show("FluxDown", &body));
     }
 
     /// agent 内部组件（托盘、剪贴板监听）复用与 UI 相同的 RPC 分发入口。
@@ -860,7 +872,7 @@ impl GatewayService {
                 self.remote
                     .dispatch(params)
                     .await
-                    .map_err(|error| error.into_rpc_error().confirm_dispatch_rejection())
+                    .map_err(RemoteError::into_dispatch_rpc_error)
                     .and_then(to_value)
             }
             method::AGENT_REMOTE_COMMAND => {
@@ -906,8 +918,11 @@ impl GatewayService {
                 }
             }
             method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE => {
-                self.capture_submit_torrent_file(params_or_empty(request.params))
-                    .await
+                self.capture_submit_torrent_file(
+                    params_or_empty(request.params),
+                    capture_deadline(),
+                )
+                .await
             }
             method::AGENT_CAPTURE_LIST => serde_json::to_value(self.capture.list().await)
                 .map_err(|error| internal_error("capture list", error)),
@@ -1643,9 +1658,9 @@ impl GatewayService {
             {
                 return Err(invalid_field("request"));
             }
-            crate::capture::CaptureOrigin::SystemOpen
+            system_open_origin(&params)
         } else {
-            crate::capture::CaptureOrigin::Prompt
+            CaptureOrigin::Prompt
         };
         capture_value(self.capture.submit(request, origin).await)
     }
@@ -1673,7 +1688,10 @@ impl GatewayService {
                 .checked_sub(system_open_item_count(item))
                 .ok_or_else(|| invalid_field("items"))?;
         }
+        let deadline = capture_deadline();
         let mut task_ids = Vec::new();
+        let mut transaction_ids = Vec::new();
+        let (mut dispatched, mut pending) = (0, 0);
         let policy = self.capture.system_open_batch_policy();
         let mut confirmations = Vec::new();
         let (mut rejected, mut unknown, mut unattempted) = (0, 0, 0);
@@ -1682,6 +1700,10 @@ impl GatewayService {
         let (mut quiet_rejected, mut quiet_unattempted) = (0, 0);
         let mut items = items.into_iter();
         for mut item in items.by_ref() {
+            if tokio::time::Instant::now() >= deadline {
+                unattempted += system_open_item_count(&item);
+                break;
+            }
             if item.get("path").is_none() {
                 let request = match self.open_associations.intercept(&item).and_then(|ignored| {
                     if ignored {
@@ -1698,14 +1720,28 @@ impl GatewayService {
                         continue;
                     }
                 };
+                let origin = system_open_origin(&item);
                 let SystemOpenBatchPolicy::Quiet { skip_selection } = &policy else {
-                    confirmations.push(request);
+                    confirmations.push((request, origin));
                     continue;
                 };
-                let receipt = self
+                let receipt = match self
                     .capture
-                    .submit_quiet_system_open_batch_link(request, *skip_selection)
-                    .await;
+                    .submit_quiet_system_open_batch_link(request, origin, *skip_selection, deadline)
+                    .await
+                {
+                    Ok(receipt) => receipt,
+                    Err(error) if error.outcome_unknown(true) => {
+                        tracing::warn!(%error, "system-open link outcome unknown");
+                        unknown += system_open_item_count(&item);
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "system-open batch link rejected");
+                        rejected += system_open_item_count(&item);
+                        continue;
+                    }
+                };
                 quiet_requested += receipt.accepted - receipt.creation_unknown
                     + receipt.rejected
                     + receipt.unattempted;
@@ -1713,7 +1749,10 @@ impl GatewayService {
                 creation_unknown += receipt.creation_unknown;
                 quiet_rejected += receipt.rejected;
                 quiet_unattempted += receipt.unattempted;
-                task_ids.extend(receipt.task_ids.into_iter().map(Value::String));
+                task_ids.extend(receipt.task_ids.into_iter().flatten());
+                transaction_ids.extend(receipt.transaction_ids.into_iter().flatten().flatten());
+                dispatched += receipt.dispatched_count;
+                pending += receipt.pending_count;
                 rejected += receipt.rejected;
                 unknown += receipt.unknown;
                 unattempted += receipt.unattempted;
@@ -1729,7 +1768,7 @@ impl GatewayService {
             } else {
                 quiet = matches!(&policy, SystemOpenBatchPolicy::Quiet { .. });
                 item["silent"] = Value::Bool(true);
-                self.capture_submit_torrent_file(item).await
+                self.capture_submit_torrent_file(item, deadline).await
             };
             match result {
                 Ok(mut value)
@@ -1740,7 +1779,7 @@ impl GatewayService {
                 {
                     let created = value["created"].as_bool();
                     if let Value::String(id) = value["taskId"].take() {
-                        task_ids.push(Value::String(id));
+                        task_ids.push(id);
                         if quiet {
                             match created {
                                 Some(created) => {
@@ -1753,9 +1792,7 @@ impl GatewayService {
                     }
                 }
                 Ok(_) => {}
-                Err(error)
-                    if error.reason == Some(fluxdown_protocol::ErrorReason::RpcReplyLost) =>
-                {
+                Err(error) if error.reason == Some(ErrorReason::RpcReplyLost) => {
                     tracing::debug!(
                         "system-open batch item outcome unknown after daemon disconnect"
                     );
@@ -1777,17 +1814,27 @@ impl GatewayService {
         unattempted += items
             .map(|item| system_open_item_count(&item))
             .sum::<usize>();
-        let transaction_ids = match policy {
-            SystemOpenBatchPolicy::Confirm(route) => {
-                let (ids, queue_rejected) = self
-                    .capture
-                    .enqueue_system_open_batch(confirmations, route.as_ref())
-                    .await;
-                rejected += queue_rejected;
-                ids
+        if let SystemOpenBatchPolicy::Confirm(route) = policy {
+            let count = confirmations
+                .iter()
+                .map(|(request, _)| system_open_link_count(&request.url))
+                .sum::<usize>();
+            match self
+                .capture
+                .enqueue_system_open_batch(confirmations, route.as_ref())
+                .await
+            {
+                Ok((ids, queue_rejected)) => {
+                    rejected += queue_rejected;
+                    pending += ids.len();
+                    transaction_ids.extend(ids);
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "system-open confirmation queue unavailable");
+                    rejected += count;
+                }
             }
-            SystemOpenBatchPolicy::Quiet { .. } => Vec::new(),
-        };
+        }
         let recorded = self
             .local
             .shell
@@ -1795,6 +1842,10 @@ impl GatewayService {
         Ok(json!({
             "taskIds": task_ids,
             "transactionIds": transaction_ids,
+            "dispatchedCount": dispatched,
+            "failedCount": rejected,
+            "uncertainCount": unknown,
+            "pendingCount": pending,
             "rejected": rejected,
             "unknown": unknown,
             "creationUnknown": creation_unknown,
@@ -1813,8 +1864,20 @@ impl GatewayService {
             .map_err(|error| {
                 tracing::debug!(error = %error, "rejected capture resolve params");
                 RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
+                    .confirm_dispatch_rejection()
             })?;
-        capture_value(
+        let result = if params.accepted
+            && let Some(target) = params.route_target
+        {
+            self.capture
+                .resolve_routed(
+                    &params.transaction_id,
+                    target,
+                    params.request,
+                    params.file_name_explicit,
+                )
+                .await
+        } else {
             self.capture
                 .resolve(
                     &params.transaction_id,
@@ -1824,8 +1887,16 @@ impl GatewayService {
                     params.file_name_explicit,
                     params.request,
                 )
-                .await,
-        )
+                .await
+        };
+        match result {
+            Err(CaptureError::NotDelivered | CaptureError::Stopping) => {
+                Err(RpcErrorData::new(ApplicationErrorCode::Conflict, false)
+                    .with_reason(ErrorReason::RpcRequestNotSubmitted)
+                    .confirm_dispatch_rejection())
+            }
+            other => capture_value(other),
+        }
     }
 
     async fn capture_preview(
@@ -1865,6 +1936,7 @@ impl GatewayService {
     async fn capture_submit_torrent_file(
         &self,
         params: serde_json::Value,
+        deadline: tokio::time::Instant,
     ) -> Result<serde_json::Value, RpcErrorData> {
         if self.open_associations.intercept(&params)? {
             return Ok(ignored_capture());
@@ -1874,8 +1946,15 @@ impl GatewayService {
         let params =
             parse_params::<fluxdown_protocol::agent::CaptureSubmitTorrentFileParams>(Some(params))?;
         let path = PathBuf::from(&params.path);
-        let bytes = read_upload_file(&path).await?;
-        let blob_id = blob_value(self.blobs.upload(BlobKind::Torrent, bytes).await)?;
+        let blob_id = tokio::time::timeout_at(deadline, async {
+            let bytes = read_upload_file(&path).await?;
+            blob_value(self.blobs.upload(BlobKind::Torrent, bytes).await)
+        })
+        .await
+        .map_err(|_| {
+            RpcErrorData::new(ApplicationErrorCode::Timeout, true)
+                .with_reason(ErrorReason::RpcRequestNotSubmitted)
+        })??;
         let file_name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1901,13 +1980,18 @@ impl GatewayService {
             method: None,
             body: None,
             audio_url: None,
+            routing_hints: None,
         };
         let options = crate::capture::TorrentCreateOptions {
             unattended: params.silent,
             queue_id: params.queue_id.filter(|id| !id.trim().is_empty()),
             start_paused: params.start_paused.unwrap_or(false),
         };
-        capture_value(self.capture.create_torrent(request, blob_id, options).await)
+        capture_value(
+            self.capture
+                .create_torrent(request, blob_id, options, deadline)
+                .await,
+        )
     }
 
     /// 读取本机插件包，上传 daemon blob 后转 `daemon.plugin.install`。
@@ -2113,6 +2197,18 @@ fn capture_request_value(params: &serde_json::Value) -> &serde_json::Value {
     params.get("request").unwrap_or(params)
 }
 
+fn system_open_origin(params: &serde_json::Value) -> CaptureOrigin {
+    if params
+        .get("contextUnknown")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        CaptureOrigin::SystemOpenUnknownContext
+    } else {
+        CaptureOrigin::SystemOpen
+    }
+}
+
 fn system_open_item_count(item: &serde_json::Value) -> usize {
     if item.get("path").is_some() {
         1
@@ -2239,15 +2335,27 @@ fn capture_value<T: serde::Serialize>(
         Ok(value) => {
             serde_json::to_value(value).map_err(|error| internal_error("capture result", error))
         }
-        Err(CaptureError::Full) => Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true)),
+        Err(CaptureError::Full | CaptureError::Stopping | CaptureError::NotDelivered) => {
+            Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(ErrorReason::RpcRequestNotSubmitted))
+        }
         Err(CaptureError::NotFound) => {
             Err(RpcErrorData::new(ApplicationErrorCode::NotFound, false))
         }
         Err(CaptureError::Busy) => Err(RpcErrorData::new(ApplicationErrorCode::Conflict, true)),
-        Err(CaptureError::InvalidGroup) => Err(RpcErrorData::new(
+        Err(
+            CaptureError::InvalidGroup
+            | CaptureError::InvalidBatchContext
+            | CaptureError::LocalContextRequired,
+        ) => Err(RpcErrorData::new(
             ApplicationErrorCode::InvalidArgument,
             false,
         )),
+        Err(CaptureError::Daemon(error))
+            if error.reason == Some(ErrorReason::DispatchDeliveryUncertain) =>
+        {
+            Err(error.with_reason(ErrorReason::RpcReplyLost))
+        }
         Err(CaptureError::Daemon(error)) => Err(error),
         Err(CaptureError::Json(_)) => Err(RpcErrorData::new(
             ApplicationErrorCode::InvalidArgument,
@@ -3876,6 +3984,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refused_capture_confirmation_remains_retryable_on_the_same_connection() {
+        use fluxdown_protocol::method;
+        use serde_json::json;
+
+        let gateway = TestGateway::new("capture_not_delivered").await;
+        let receipt = gateway
+            .service
+            .capture
+            .submit(
+                serde_json::from_value(json!({
+                    "url": "https://example.test/file.zip", "saveDir": "/chosen"
+                }))
+                .unwrap(),
+                crate::capture::CaptureOrigin::Prompt,
+            )
+            .await
+            .unwrap();
+        let id = &receipt["transactionIds"][0];
+        // The gateway is live but its test daemon cannot accept the creation.
+        let error = gateway
+            .service
+            .dispatch_local(
+                method::AGENT_CAPTURE_RESOLVE,
+                json!({"transactionId": id, "accepted": true}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ApplicationErrorCode::Conflict);
+        assert!(!error.retryable);
+        assert!(error.dispatch_not_delivered);
+        let pending = gateway
+            .service
+            .dispatch_local(method::AGENT_CAPTURE_LIST, json!({}))
+            .await
+            .unwrap();
+        assert_eq!(&pending[0]["transactionId"], id);
+        gateway.finish().await;
+    }
+
+    #[tokio::test]
+    async fn cloud_dispatch_distinguishes_refusal_from_an_uncertain_write() {
+        use axum::{Json, http::StatusCode, routing::post};
+        use serde_json::{Value, json};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/api/v1/tasks/dispatch",
+            post(|Json(body): Json<Value>| async move {
+                if body["toDevice"] == "offline" {
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({"code": "target_device_offline"})),
+                    )
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"message": "proxy returned no upstream route"})),
+                    )
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let gateway = TestGateway::new("cloud_dispatch_uncertainty").await;
+        gateway
+            .service
+            .cloud
+            .set_endpoint(&format!("http://{address}"))
+            .await
+            .unwrap();
+        gateway.state.lock().await.credentials = Some(crate::state::CloudCredentials {
+            access_token: "access".into(),
+            refresh_token: "refresh".into(),
+            expires_at_unix: i64::MAX,
+            session: None,
+            issuer: String::new(),
+        });
+
+        for (params, expected_code, reason, not_delivered) in [
+            (
+                json!({"toDevice": "other", "url": "https://example.test/file"}),
+                ApplicationErrorCode::Unavailable,
+                Some(fluxdown_protocol::ErrorReason::DispatchDeliveryUncertain),
+                false,
+            ),
+            (
+                json!({"toDevice": "offline", "url": "https://example.test/file"}),
+                ApplicationErrorCode::Unavailable,
+                Some(fluxdown_protocol::ErrorReason::TargetDeviceOffline),
+                true,
+            ),
+        ] {
+            let error = gateway
+                .service
+                .dispatch_local(fluxdown_protocol::method::AGENT_REMOTE_DISPATCH, params)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, expected_code);
+            assert_eq!(error.reason, reason);
+            assert_eq!(error.dispatch_not_delivered, not_delivered);
+        }
+        gateway.finish().await;
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn independent_connections_discard_profile_and_dispatch_from_previous_account() {
         use axum::routing::{get, post};
         use serde_json::json;
@@ -4204,6 +4418,7 @@ mod tests {
                         "127.0.0.1:9".parse().expect("test daemon address"),
                     ))),
                     dir.clone(),
+                    events.clone(),
                 )),
                 notifier: Arc::new(crate::notification::Notifier::new(dir.clone())),
             };
@@ -4589,6 +4804,59 @@ mod tests {
             pending
                 .iter()
                 .any(|item| item.url == "https://example.test/third.zip")
+        );
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn system_open_batch_retains_device_routing_context() {
+        use fluxdown_protocol::method;
+        use serde_json::json;
+
+        let harness = TestGateway::new("system-open-batch-routing-context").await;
+        assert!(matches!(
+            harness
+                .call(
+                    method::AGENT_PREFERENCES_PATCH,
+                    json!({ "values": {
+                        (crate::capture::SILENT_DOWNLOAD_PREF): true,
+                        "download.capture_device_rules": "zip=link:unavailable",
+                    } }),
+                )
+                .await,
+            RpcResponse::Success(_)
+        ));
+        let response = harness
+            .call(
+                method::AGENT_CAPTURE_SUBMIT,
+                json!({ "silent": true, "items": [
+                    { "request": { "url": "https://example.test/deep-link.zip" }, "contextUnknown": true },
+                    { "request": { "url": "https://example.test/direct.zip" } },
+                ] }),
+            )
+            .await;
+        let RpcResponse::Success(response) = response else {
+            panic!("expected a routing receipt: {response:?}");
+        };
+        let pending = harness.service.capture.list().await;
+        assert_eq!(response.result["pendingCount"], 2);
+        assert_eq!(response.result["rejected"], 0);
+        assert_eq!(
+            response.result["transactionIds"],
+            json!([pending[0].transaction_id, pending[1].transaction_id])
+        );
+        assert_eq!(
+            pending[0].routing_error.as_deref(),
+            Some("captureRoutingContextRequired")
+        );
+        assert_eq!(pending[0].suggested_target, None);
+        assert_eq!(
+            pending[1].routing_error.as_deref(),
+            Some("captureRoutingTargetUnavailable")
+        );
+        assert_eq!(
+            pending[1].suggested_target.as_deref(),
+            Some("link:unavailable")
         );
         harness.finish().await;
     }
@@ -5084,7 +5352,7 @@ mod tests {
                 3 - accepted - rejected - unknown
             );
             if accepted != 0 {
-                assert_eq!(body["data"]["taskIds"], json!(["accepted"]));
+                assert_eq!(body["data"]["taskIds"], json!(["accepted", null, null]));
             }
         }
         harness.finish().await;

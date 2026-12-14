@@ -69,11 +69,11 @@ export function LinkGrabber(props: { tabId: number; pageUrl: string }): JSX.Elem
       const res = await sendAction<"downloadUrls">({
         action: "downloadUrls",
         urls,
-        referrer: props.pageUrl,
+        pageUrl: props.pageUrl,
         tabId: props.tabId,
       });
       if (res?.cancelled) showToast(t("remote.manualCancelled"));
-      else if (res?.deliveryUncertain) showToast(t("notify.deliveryUncertainDetail"));
+      else if (res?.warning || res?.deliveryUncertain) showToast(res.warning || t("notify.deliveryUncertainDetail"));
       else if (res?.success) showToast(t("links.sent", { count: String(urls.length) }), "success");
       else showToast(res?.message || t("list.sendFailed"), "error");
     } catch {
