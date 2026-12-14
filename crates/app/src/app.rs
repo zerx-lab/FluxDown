@@ -1301,11 +1301,13 @@ mod tests {
                 {
                     "request": {"url": "magnet:?xt=abc", "filename": "one"},
                     "association": null,
+                    "contextUnknown": true,
                 },
                 {"path": file.display().to_string(), "association": OpenAssociation::Torrent},
                 {
                     "request": {"url": "magnet:?xt=def", "filename": ""},
                     "association": OpenAssociation::Magnet,
+                    "contextUnknown": false,
                 },
             ],
         });
@@ -1370,6 +1372,7 @@ mod tests {
                     Some(&json!({
                         "request": { "url": url, "filename": "" },
                         "association": OpenAssociation::Magnet,
+                        "contextUnknown": false,
                     })),
                 );
             }
