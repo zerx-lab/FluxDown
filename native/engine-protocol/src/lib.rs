@@ -245,6 +245,8 @@ pub fn task_info_to_dto(task: TaskInfo) -> TaskDto {
         downloaded_bytes: task.downloaded_bytes,
         total_bytes: task.total_bytes,
         error_message: task.error_message,
+        offline_failure_revision: (task.status == 4 && task.offline_failure_revision != 0)
+            .then_some(task.offline_failure_revision),
         created_at: task.created_at,
         proxy_url: task.proxy_url,
         queue_id: task.queue_id,
@@ -252,6 +254,7 @@ pub fn task_info_to_dto(task: TaskInfo) -> TaskDto {
         ignore_tls_errors: task.ignore_tls_errors,
         file_missing: task.file_missing,
         is_directory: task.is_directory,
+        duplicate_download: task.duplicate_download,
         completed_at: task.completed_at,
         file_hash: task.file_hash,
         referrer: task.referrer,

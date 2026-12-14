@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fluxdown_engine::bt_config::BtConfig;
-use fluxdown_engine::download_manager::{FileExistsBehavior, NewTaskSpec};
+use fluxdown_engine::download_manager::{FileExistsBehavior, NewTaskSpec, TaskDonePhase};
 use fluxdown_engine::downloader::{
     CapturedRequestBody, POST_ONLY_ENDPOINT_MESSAGE, POST_ONLY_RESUME_MESSAGE,
 };
@@ -36,6 +36,8 @@ const SIGNED_PATH: &str = "/signed/OneDrive.zip";
 const HTML_PATH: &str = "/share";
 const DIRECT_HTML_PATH: &str = "/page.html";
 const HTML_BODY: &[u8] = b"<!doctype html><p>Shared file</p>";
+const REPLACEMENT_HTML_PATH: &str = "/replacement-page.html";
+const REPLACEMENT_HTML_BODY: &[u8] = b"<!doctype html><p>New page</p>";
 const CHECKSUM: &str = "sha256=0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Read the request line, complete body, and headers.
@@ -120,8 +122,25 @@ async fn serve(mut stream: TcpStream, server: Arc<Server>) {
         )
         .into_bytes();
         if method != "HEAD" {
-            response.extend_from_slice(body);
+            let truncated = server.truncate_next_html.swap(false, Ordering::SeqCst);
+            response.extend_from_slice(if truncated {
+                &body[..body.len() / 2]
+            } else {
+                body
+            });
         }
+        response
+    } else if path == REPLACEMENT_HTML_PATH && method == "GET" {
+        assert!(!head.lines().any(|line| {
+            line.split_once(':')
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("range"))
+        }));
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            REPLACEMENT_HTML_BODY.len(),
+        )
+        .into_bytes();
+        response.extend_from_slice(REPLACEMENT_HTML_BODY);
         response
     } else if path == PLAIN_PATH && method == "GET" {
         zip_response(ZIP_BODY)
@@ -148,6 +167,7 @@ type ShareResponse = (&'static str, &'static str, &'static [u8]);
 struct Server {
     log: Mutex<Vec<String>>,
     truncate_next_zip: AtomicBool,
+    truncate_next_html: AtomicBool,
     share_response: Mutex<Option<ShareResponse>>,
 }
 
@@ -268,11 +288,17 @@ impl Harness {
     }
 
     async fn finish(&mut self, task_id: &str) -> fluxdown_engine::model::TaskInfo {
-        let done = tokio::time::timeout(Duration::from_secs(30), self.done_rx.recv())
-            .await
-            .expect("download should settle")
-            .expect("done channel open");
-        self.engine.manager.on_task_done(&done).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let done = self.done_rx.recv().await.expect("done channel open");
+                self.engine.manager.on_task_done(&done).await;
+                if done.task_id == task_id && matches!(done.phase, TaskDonePhase::Finished) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("download should settle");
         self.engine
             .db
             .load_task_by_id(task_id)
@@ -585,14 +611,64 @@ async fn save_html_keeps_original_and_existing_file_and_rejects_changed_response
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn changed_url_restarts_an_interrupted_html_save() {
+    let mut h = Harness::new("save_html_changed_url").await;
+    h.engine.manager.set_max_auto_retries(0);
+    let mut spec = h.share_spec(None);
+    spec.hint_file_size = -1;
+    let original = h.engine.manager.create_task(spec).await.unwrap();
+    let failed = h.finish(&original).await;
+    assert_eq!(failed.status, 4);
+
+    h.server.truncate_next_html.store(true, Ordering::SeqCst);
+    let saved = h
+        .engine
+        .manager
+        .save_html_response(&original)
+        .await
+        .unwrap();
+    let interrupted = h.finish(&saved).await;
+    assert_eq!(interrupted.status, 4);
+    assert!(
+        interrupted.error_message.contains("incomplete download"),
+        "{}",
+        interrupted.error_message
+    );
+    let partial = h
+        .work_dir
+        .join(format!("{}.fdownloading", interrupted.file_name));
+    assert_eq!(
+        tokio::fs::read(&partial).await.unwrap(),
+        &HTML_BODY[..HTML_BODY.len() / 2]
+    );
+
+    h.clear_requests();
+    let replacement = format!("http://{}{REPLACEMENT_HTML_PATH}", h.addr);
+    h.engine
+        .manager
+        .change_task_url(&saved, &replacement, None)
+        .await
+        .unwrap();
+    h.engine.manager.resume_task(&saved).await;
+    let page = h.finish(&saved).await;
+    assert_eq!(page.status, 3, "{}", page.error_message);
+    assert_eq!(h.output(&page).await, REPLACEMENT_HTML_BODY);
+    assert_eq!(h.requests(), [format!("GET {REPLACEMENT_HTML_PATH}")]);
+    assert!(!partial.exists());
+    h.cleanup().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn unnamed_direct_html_and_html_attachments_download_normally() {
     let mut h = Harness::new("normal_html").await;
-    for (path, headers, expected_name, hint) in [
+    // Distinct responses keep verified reuse from bypassing each naming case.
+    for (path, headers, expected_name, hint, body) in [
         (
             DIRECT_HTML_PATH,
             "Content-Type: text/html\r\n",
             "page.html",
             0,
+            HTML_BODY,
         ),
         (
             HTML_PATH,
@@ -600,6 +676,7 @@ async fn unnamed_direct_html_and_html_attachments_download_normally() {
              Content-Disposition: attachment; filename=report.html\r\n",
             "report.html",
             0,
+            b"<!doctype html><p>Attached report</p>".as_slice(),
         ),
         (
             HTML_PATH,
@@ -607,9 +684,10 @@ async fn unnamed_direct_html_and_html_attachments_download_normally() {
              Content-Disposition: Attachment; filename=hinted.html\r\n",
             "hinted.html",
             -1,
+            b"<!doctype html><p>Hinted attachment</p>".as_slice(),
         ),
     ] {
-        *h.server.share_response.lock().unwrap() = Some(("200 OK", headers, HTML_BODY));
+        *h.server.share_response.lock().unwrap() = Some(("200 OK", headers, body));
         let mut spec = h.share_spec(None);
         spec.url = format!("http://{}{path}", h.addr);
         spec.file_name.clear();
@@ -619,7 +697,7 @@ async fn unnamed_direct_html_and_html_attachments_download_normally() {
         let page = h.finish(&task).await;
         assert_eq!(page.status, 3, "{}", page.error_message);
         assert_eq!(page.file_name, expected_name);
-        assert_eq!(h.output(&page).await, HTML_BODY);
+        assert_eq!(h.output(&page).await, body);
     }
     h.cleanup().await;
 }
@@ -627,12 +705,16 @@ async fn unnamed_direct_html_and_html_attachments_download_normally() {
 #[tokio::test(flavor = "current_thread")]
 async fn html_url_suffix_does_not_override_explicit_binary_target() {
     let mut h = Harness::new("binary_at_html_url").await;
-    *h.server.share_response.lock().unwrap() = Some((
-        "200 OK",
-        "Content-Type: application/octet-stream\r\n",
-        ZIP_BODY,
-    ));
-    for (hint, file_name) in [(0, "probed.zip"), (-1, "unprobed.zip")] {
+    for (hint, file_name, body) in [
+        (0, "probed.zip", ZIP_BODY),
+        (
+            -1,
+            "unprobed.zip",
+            b"PK\x03\x04 another zip payload".as_slice(),
+        ),
+    ] {
+        *h.server.share_response.lock().unwrap() =
+            Some(("200 OK", "Content-Type: application/octet-stream\r\n", body));
         let mut spec = h.share_spec(None);
         spec.url = format!("http://{}{DIRECT_HTML_PATH}", h.addr);
         spec.file_name = file_name.into();
@@ -642,13 +724,14 @@ async fn html_url_suffix_does_not_override_explicit_binary_target() {
         let task = h.finish(&task).await;
         assert_eq!(task.status, 3, "{}", task.error_message);
         assert_eq!(task.file_name, file_name);
-        assert_eq!(h.output(&task).await, ZIP_BODY);
+        assert_eq!(h.output(&task).await, body);
     }
     h.cleanup().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn html_response_name_is_evidence_not_download_intent() {
+    const INLINE_NAME: &str = "Content-Disposition: inline; filename=login.html\r\n";
     let mut h = Harness::new("html_response_filename").await;
     for (headers, hint, filename) in [
         (
@@ -662,11 +745,7 @@ async fn html_response_name_is_evidence_not_download_intent() {
             -1,
             "archive.zip",
         ),
-        (
-            "Content-Disposition: inline; filename=login.html\r\n",
-            0,
-            "",
-        ),
+        (INLINE_NAME, 0, ""),
     ] {
         *h.server.share_response.lock().unwrap() = Some(("200 OK", headers, HTML_BODY));
         let mut spec = h.share_spec(None);
@@ -690,6 +769,9 @@ async fn html_response_name_is_evidence_not_download_intent() {
         assert_eq!(h.output(&page).await, HTML_BODY);
     }
 
+    // Exercise explicit HTML naming rather than reusing one of the saved copies.
+    let explicit_body = b"<!doctype html><p>Explicitly requested page</p>".as_slice();
+    *h.server.share_response.lock().unwrap() = Some(("200 OK", INLINE_NAME, explicit_body));
     let mut spec = h.share_spec(None);
     spec.file_name = "explicit.html".into();
     spec.checksum.clear();
@@ -697,7 +779,7 @@ async fn html_response_name_is_evidence_not_download_intent() {
     let page = h.finish(&task).await;
     assert_eq!(page.status, 3, "{}", page.error_message);
     assert_eq!(page.file_name, "explicit.html");
-    assert_eq!(h.output(&page).await, HTML_BODY);
+    assert_eq!(h.output(&page).await, explicit_body);
     h.cleanup().await;
 }
 

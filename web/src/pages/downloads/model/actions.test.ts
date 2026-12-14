@@ -3,6 +3,7 @@ import { canCopyTaskFiles, canOpenTaskFile, canRedownload, canRevealTaskFile, is
 import type { DownloadTaskView } from './task'
 import { CAPABILITY_AGENT_COPY_TASK_FILES, CAPABILITY_AGENT_OPEN_TASK_FILES, rpc, rpcStore } from '../../../lib/rpc'
 import type { ServiceHello } from '../../../lib/rpc'
+import { normalizeTask } from '../../../lib/rpc/normalize'
 
 function mockHello(capabilities: string[]): ServiceHello {
   return {
@@ -157,20 +158,87 @@ for (const { receipt, nameExplicit, hlsHint, success } of [
     expect(params.nameIsHint).toBe(nameExplicit === false ? true : undefined)
   } finally {
     jest.restoreAllMocks()
+  })
+
+  for (const { receipt, success } of [
+    { receipt: false, success: true },
+    { receipt: { ok: true }, success: true },
+    { receipt: { ok: false }, success: false },
+    { receipt: new Error('restart refused'), success: false },
+  ]) {
+    const label = receipt instanceof Error ? receipt.message : JSON.stringify(receipt)
+    test(`does not recreate after ${label}`, async () => {
+      const calls: unknown[] = []
+      spyOn(rpc.daemon.task, 'redownloadInfo').mockImplementation(async (params) => {
+        calls.push(['info', params])
+        return {}
+      })
+      spyOn(rpc.daemon.task, 'delete').mockImplementation(async () => {
+        calls.push('delete')
+        return { ok: true }
+      })
+      spyOn(rpc.daemon.task, 'create').mockImplementation(async () => {
+        calls.push('create')
+        return { taskId: 'new' }
+      })
+      spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async (params) => {
+        calls.push(['restart', params])
+        if (receipt instanceof Error) throw receipt
+        return receipt
+      })
+
+      expect(await redownloadViews([finished])).toBe(success)
+      expect(calls).toEqual([
+        ['info', { taskId: dto.taskId }],
+        ['restart', { taskId: dto.taskId, recreateIfPresent: true }],
+      ])
+    })
   }
-})
 
-test('browser-only artifacts cannot be redownloaded from the host', () => {
-  expect(canRedownload(view({ url: 'blob:https://example.test/id' }))).toBe(false)
-  expect(canRedownload(view({ url: 'https://example.test/report.pdf', originUrl: 'data:text/plain,hi' }))).toBe(false)
-})
+  for (const nameExplicit of [false, true, undefined]) {
+    test(`requests a fresh transfer with the original metadata (explicit: ${nameExplicit})`, async () => {
+      const calls: unknown[] = []
+      const browserSource = { pageUrl: 'https://example.test/page', firstUrl: 'https://example.test/redirect' }
+      spyOn(rpc.daemon.task, 'redownloadInfo').mockImplementation(async (params) => {
+        calls.push(['info', params])
+        return { browserSource, nameExplicit }
+      })
+      spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async (params) => {
+        calls.push(['restart', params])
+        return true
+      })
+      spyOn(rpc.daemon.task, 'create').mockImplementation(async (params) => {
+        calls.push(['create', params])
+        return { taskId: 'new' }
+      })
 
-test('re-download requires a replayable request even when the file is missing', () => {
-  const url = 'https://example.test/report.pdf'
-  for (const state of ['completed', 'failed'] as const) {
-    for (const fileMissing of [false, true]) {
-      expect(canRedownload(view({ url, state, fileMissing }))).toBe(true)
-      expect(canRedownload(view({ url, state, fileMissing, requestMethod: 'POST' }))).toBe(false)
+      expect(await redownloadViews([finished])).toBe(true)
+      expect(calls).toEqual([
+        ['info', { taskId: dto.taskId }],
+        ['restart', { taskId: dto.taskId, recreateIfPresent: true }],
+        ['create', {
+          freshDownload: true,
+          browserSource,
+          ...(nameExplicit === false && { nameIsHint: true }),
+          request: {
+            url: dto.originUrl, fileName: dto.fileName, saveDir: dto.saveDir, queueId: dto.queueId,
+            checksum: dto.checksum, referrer: dto.referrer, proxyUrl: dto.proxyUrl,
+            ignoreTlsErrors: true, segments: 0, cookies: '', userAgent: '', startPaused: false,
+          },
+        }],
+      ])
+    })
+  }
+
+  test('rejects browser-only URLs and requests that require the captured body', () => {
+    expect(canRedownload(view({ url: 'blob:https://example.test/id' }))).toBe(false)
+    const url = 'https://example.test/report.pdf'
+    expect(canRedownload(view({ url, originUrl: 'data:text/plain,hi' }))).toBe(false)
+    for (const state of ['completed', 'failed'] as const) {
+      for (const fileMissing of [false, true]) {
+        expect(canRedownload(view({ url, state, fileMissing }))).toBe(true)
+        expect(canRedownload(view({ url, state, fileMissing, requestMethod: 'POST' }))).toBe(false)
+      }
     }
-  }
+  })
 })

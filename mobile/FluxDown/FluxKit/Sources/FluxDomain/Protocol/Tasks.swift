@@ -192,6 +192,8 @@ public enum TaskErrorMessage {
     public static let browserHandoffSourceMissing = "The downloaded file was moved or deleted before archiving"
     private static let unexpectedHtmlPrefix = "server returned HTML page (Content-Type: "
     private static let htmlResponseChanged = "the server did not return a complete HTML page; nothing was saved"
+    /// Mirrors `fluxdown_protocol::daemon::UNVERIFIED_SOURCE_ERROR`.
+    private static let unverifiedSource = "download address changed; the existing partial file was kept because the new source could not be verified"
 
     private static let hlsReplacementInvalid = "replacement URL did not return an HLS playlist or a recognizable file"
     private static let hlsReplacementTooLarge = "replacement HLS playlist exceeds 16 MiB"

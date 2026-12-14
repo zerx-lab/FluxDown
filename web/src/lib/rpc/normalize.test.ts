@@ -34,6 +34,7 @@ const DEFAULTS = {
   ignoreTlsErrors: false,
   fileMissing: false,
   isDirectory: false,
+  duplicateDownload: false,
   completedAt: '',
   fileHash: '',
   referrer: '',
@@ -70,8 +71,11 @@ describe('normalizeTask', () => {
     const task = normalizeTask(
       wire('t', {
         errorMessage: 'boom',
+        offlineFailureRevision: 3_000_000_000,
         queueId: 'later',
         ignoreTlsErrors: true,
+        status: 3,
+        duplicateDownload: true,
         seedRatioLimitMilli: -1,
         seedTimeLimitMinutes: 0,
         seedUploadLimitBps: 1024,
@@ -81,8 +85,10 @@ describe('normalizeTask', () => {
       }),
     )
     expect(task.errorMessage).toBe('boom')
+    expect(task.offlineFailureRevision).toBe(3_000_000_000)
     expect(task.queueId).toBe('later')
     expect(task.ignoreTlsErrors).toBe(true)
+    expect(task.duplicateDownload).toBe(true)
     expect(task.seedRatioLimitMilli).toBe(-1)
     expect(task.seedTimeLimitMinutes).toBe(0)
     expect(task.seedPostRatioLimitMilli).toBe(-2)

@@ -277,7 +277,7 @@ pub(crate) fn routed_create_params(
         torrent_blob_id: None,
         // 交互式：声明了 client.selections，需要选择时请求会推到本 UI；免打扰由调用方声明。
         unattended,
-        fresh_download: false,
+        fresh_download,
         hint_file_size: None,
         hls_hint,
         name_hint: None,
@@ -775,6 +775,18 @@ mod tests {
         assert!(!routed("", None).unattended);
     }
 
+    #[tokio::test]
+    async fn task_create_forwards_fresh_download_to_the_daemon() {
+        let (session, recorder, _link) = ready().await;
+        recorder.reply("daemon.task.create", Ok(json!({ "taskId": "new-1" })));
+        let mut req = request("https://example.com/a.zip");
+        req.fresh_download = true;
+        session.create_task(req).await.expect("re-download");
+        let calls = recorder.calls();
+        assert_eq!(calls[0].0, "daemon.task.create");
+        assert_eq!(calls[0].1["freshDownload"], true);
+    }
+
     async fn ready() -> (Arc<HostSession>, Arc<Recorder>, LinkHandle) {
         let (session, link) = session_with_recorder().await;
         let recorder = Arc::clone(&link.recorder);
@@ -843,9 +855,11 @@ mod tests {
             original.save_dir = "/archive".to_owned();
             let actual = session
                 .redownload_task("finished".to_owned(), original)
-                .await
-                .expect("redownload");
-            assert_eq!(actual, if recreate { "replacement" } else { "finished" });
+                .await;
+            match expected_id {
+                Some(id) => assert_eq!(actual.expect("redownload"), id),
+                None => assert!(actual.is_err(), "refused restart reported success"),
+            }
             let calls = recorder.calls();
             assert_eq!(
                 calls[..2],
@@ -860,6 +874,7 @@ mod tests {
                     ),
                 ],
             );
+            let recreate = expected_id == Some("replacement");
             if recreate {
                 let (method, params) = &calls[2];
                 assert_eq!(method, DAEMON_TASK_CREATE);

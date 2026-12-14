@@ -59,7 +59,7 @@ async fn rejects_escape_and_network_args() {
         vec!["-i", "concat:a.ts|b.ts", "out.mp4"],
     ] {
         let r = bridge
-            .run_ffmpeg("test@ff", jail.clone(), spec(&args))
+            .run_ffmpeg("test@ff", jail.clone().into(), spec(&args))
             .await;
         assert!(r.is_err(), "args {args:?} must be rejected before spawn");
     }
@@ -67,7 +67,7 @@ async fn rejects_escape_and_network_args() {
     // 空参数也拒。
     assert!(
         bridge
-            .run_ffmpeg("test@ff", jail.clone(), spec(&[]))
+            .run_ffmpeg("test@ff", jail.clone().into(), spec(&[]))
             .await
             .is_err()
     );
@@ -91,7 +91,7 @@ async fn runs_real_ffmpeg_into_jail() {
     let out = bridge
         .run_ffmpeg(
             "test@ff",
-            jail.clone(),
+            jail.clone().into(),
             spec(&[
                 "-f",
                 "lavfi",

@@ -19,7 +19,8 @@ use fluxdown_protocol::daemon::{
     LinkPingInfo, MarketEntryDto, PluginAuthRequest, PluginAuthResponse, PluginDto, QueueDto,
     ResolvePreviewRequest, ResolvePreviewResponse, RssItemActionRequest, RssItemDto, RssSourceDto,
     RssValidateRequest, RssValidateResponse, SelectionRequestDto, SelectionResolutionDto,
-    SiteAuthCredentialDto, SiteAuthEntryDto, SiteAuthSaveRequest, TaskDto,
+    SiteAuthCredentialDto, SiteAuthEntryDto, SiteAuthSaveRequest, TaskDto, VerifyTaskHashRequest,
+    VerifyTaskHashResponse,
 };
 
 /// 404 fallback 响应的 message —— 请求命中了未注册的路由（例如管理 API 分组
@@ -215,12 +216,12 @@ pub trait ApiHost: Send + Sync {
         ))
     }
 
-    /// 更换任务下载源地址（旧链接失效但内容不变，保留已下载进度续传）。
+    /// 更换任务下载源地址。HTTP 仅在验证新链接仍指向同一版本后复用已下载的部分。
     ///
     /// 错误消息为稳定错误码字符串（`invalid-url` / `task-active` /
     /// `task-completed` / `bt-unsupported` / `not-found` /
-    /// `protocol-unsupported` / `protocol-mismatch`，或 thunder 链接解码
-    /// 失败的原文），宿主实现须按状态映射：`not-found` →
+    /// `protocol-unsupported` / `protocol-mismatch` / `credential-origin-mismatch` /
+    /// `checkpoint-unsupported`，或 thunder 解码错误原文），宿主须按状态映射：`not-found` →
     /// [`ApiError::NotFound`]、`invalid-url` → [`ApiError::BadRequest`]、
     /// 其余业务拒绝 → [`ApiError::Conflict`]，且除 `not-found` 外错误码
     /// 字符串原样保留。默认实现返回不支持错误。
@@ -228,6 +229,19 @@ pub trait ApiHost: Send + Sync {
         let _ = (task_id, url);
         Err(ApiError::Internal(
             "task url change not supported by this host".to_string(),
+        ))
+    }
+
+    /// 重新读取已完成任务的单个落盘文件，仅保存实际摘要。
+    ///
+    /// 仅当实际完成了比较才返回成功；不匹配返回 `matches: false`，不是操作错误。
+    async fn verify_task_hash(
+        &self,
+        _task_id: &str,
+        _request: VerifyTaskHashRequest,
+    ) -> Result<VerifyTaskHashResponse, ApiError> {
+        Err(ApiError::Internal(
+            "task hash verification not supported by this host".to_string(),
         ))
     }
 

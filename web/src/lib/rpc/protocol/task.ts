@@ -107,9 +107,12 @@ export interface TaskDto {
   saveDir: string;
   /** 0 待处理 / 1 下载中 / 2 已暂停 / 3 已完成 / 4 出错 / 5 准备中，见 {@link TASK_STATUS}。 */
   status: number;
+  /** 自动 SHA-256 去重复用了已有文件；缺省 false，任务仍为已完成。 */
+  duplicateDownload: boolean;
   downloadedBytes: number;
   totalBytes: number;
   errorMessage: string;
+  offlineFailureRevision?: number;
   /** Unix 秒级时间戳（字符串）。 */
   createdAt: string;
   /** Optional on old daemon versions. */
@@ -355,12 +358,16 @@ export interface TaskVerifyResult {
 export interface DaemonTaskHashParams {
   taskId: string;
   algorithm: string;
+  /** 提供时主机重新读盘核对。裸十六进制；长度取决于所选算法。 */
+  expectedHex?: string;
 }
 
 /** `daemon.task.hash` 结果。 */
 export interface TaskHashResult {
   /** 记入任务的哈希，格式同 `TaskDto.fileHash`。 */
   fileHash: string;
+  /** 仅核对模式有值；false 表示已成功读盘但摘要不一致。 */
+  matches?: boolean;
 }
 
 /** `daemon.task.createMany` 单次调用的条目上限（`CREATE_TASKS_MAX_ITEMS`）；更大的导入须按块拆分。 */

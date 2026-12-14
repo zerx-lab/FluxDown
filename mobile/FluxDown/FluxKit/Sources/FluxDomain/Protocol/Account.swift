@@ -671,6 +671,8 @@ public enum AccountRules {
         case "syncFeatureMissing": "errReasonSyncFeatureMissing"
         case "saveDirUnavailable": "errReasonSaveDirUnavailable"
         case "taskFileClearPending": "errReasonTaskFileClearPending"
+        case "changeUrlCredentialOrigin": "errReasonChangeUrlCredentialOrigin"
+        case "changeUrlCheckpoint": "errReasonChangeUrlCheckpoint"
         case "browserRequestRequired": "taskErrorPostOnlyResume"
         default: nil
         }

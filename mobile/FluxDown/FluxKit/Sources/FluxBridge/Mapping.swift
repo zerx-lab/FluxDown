@@ -72,6 +72,7 @@ extension TaskDto {
             downloadedBytes: downloadedBytes,
             totalBytes: totalBytes,
             errorMessage: errorMessage,
+            offlineFailureRevision: offlineFailureRevision,
             createdAt: createdAt,
             completedAt: completedAt,
             queueId: queueId,
@@ -89,7 +90,9 @@ extension TaskDto {
             btFirstLastPiecesFirst: btFirstLastPiecesFirst,
             btDownloadLimitBps: btDownloadLimitBps,
             seedUploadLimitBps: seedUploadLimitBps,
-            btSuperSeeding: btSuperSeeding
+            btSuperSeeding: btSuperSeeding,
+            duplicateDownload: duplicateDownload,
+            requestMethod: requestMethod
         )
     }
 }

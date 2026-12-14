@@ -39,6 +39,7 @@ internal class RowText(c: Context) {
     val seeding = c.str(R.string.statusSeeding)
     val seedingQueued = c.str(R.string.seedingStatusQueued)
     val completed = c.str(R.string.statusCompleted)
+    val duplicateDownload = c.str(R.string.statusDuplicateDownload)
     val missing = c.str(R.string.statusFileMissing)
     val failed = c.str(R.string.statusError)
     private val taskErrors = TaskErrorMessage.entries.associateWith { c.str(it.stringRes()) }
@@ -200,6 +201,7 @@ internal fun buildRowMeta(
         }
         TaskVisualState.Missing -> {
             part(t.missing, MetaTone.Amber)
+            if (task.duplicateDownload) part(t.duplicateDownload)
             if (showSize) part(totalSize)
         }
         TaskVisualState.Seeding -> {
@@ -212,7 +214,8 @@ internal fun buildRowMeta(
             if (showSize) part(totalSize)
         }
         TaskVisualState.Completed -> {
-            var any = false
+            if (task.duplicateDownload) part(t.duplicateDownload)
+            var any = task.duplicateDownload
             if (showSize && total > 0) {
                 part(totalSize)
                 any = true

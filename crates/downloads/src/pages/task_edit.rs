@@ -281,6 +281,11 @@ impl Render for UrlForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.target.translator.read(cx);
         let http = !matches!(self.source, SourceLookup::NotApplicable);
+        let progress_hint = if http {
+            "webChangeUrlProgressHint"
+        } else {
+            "webChangeUrlRestartHint"
+        };
         form(cx)
             .when(http, |form| {
                 form.child(render_browser_source(&self.source, &self.target, t, cx))
@@ -294,6 +299,7 @@ impl Render for UrlForm {
             .when_some(self.error.clone(), |this, error| {
                 this.child(field_error(error, cx))
             })
+            .child(field_hint(t.text(progress_hint).to_owned(), cx))
     }
 }
 

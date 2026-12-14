@@ -15,7 +15,7 @@
 | 脚本接管 | `POST /download`、`/download/batch`、`/download/status` | `local_server_takeover_enabled`（默认开） | `X-FluxDown-Client` 头 + 可选 token |
 | aria2 兼容 | `POST /jsonrpc`（36 方法）+ `GET /jsonrpc`（WS 升级，`jsonrpc_ws.rs`：RPC + `onDownloadXxx` 通知推送） | `local_server_jsonrpc_enabled`（默认开） | 可选 token（`X-FluxDown-Token` 或 `params[0]="token:xxx"`） |
 | 管理 API | `/api/v1/*`（info、tasks CRUD+pause/continue[all]、queues、resolve/preview、groups CRUD+pause/continue、plugins list/install/install-dev/enabled/settings/**auth**（begin/poll/cancel/logout/status）/uninstall + ignore-plugin-retry、**site-auth** list/save/get/delete（`GET /site-auth/{site}` 回传明文密码，仅定向查询用于编辑表单回填）、market list/install、**rss** CRUD+refresh+items+items/action+validate） | `local_server_api_enabled`（桌面默认**关**；server 强制开） | **强制** token（Bearer 或 `X-FluxDown-Token`） |
-| MCP | `POST /mcp`（Streamable HTTP 无状态子集，协议 2025-06-18，14 个工具，见 `mcp.rs::tool_definitions`） | `local_server_mcp_enabled`（桌面默认关；server 默认开） | 同管理 API token |
+| MCP | `POST /mcp`（Streamable HTTP 无状态子集，协议 2025-06-18，15 个工具，见 `mcp.rs::tool_definitions`） | `local_server_mcp_enabled`（桌面默认关；server 默认开） | 同管理 API token |
 | OpenAPI | `GET /api/v1/openapi.json`（utoipa 3.1，含漂移守卫测试） | 随管理 API | 无 |
 
 - MCP 选择请求由 `AgentApiHost::pending_selections` 读取 agent 快照。`download_get` 返回 `pendingSelection`（无则为 `null`），`download_selection_list` 可按 `taskId` 筛选。`download_selection_resolve` 校验 `taskId`、`requestId` 和候选索引后转发 `daemon.selection.resolve`（HLS / variant 用 `optionIndex`，BT 用 `fileIndices`，缺省或空数组全选）。文件冲突与插件选择仍在窗口处理。MCP 不订阅选择事件，无订阅者时 daemon 立即采用默认值。无人值守用 `download_add` 的 `autoSelect: true`（默认关，映射到 `DaemonCreateTaskParams.unattended`）。

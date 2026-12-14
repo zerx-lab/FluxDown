@@ -60,7 +60,7 @@ import java.io.File
 /** Re-download uses the connected host. Browser-only and torrent-file URLs cannot be replayed. */
 internal val Task.canRedownload: Boolean
     get() = (status == TaskStatus.Completed || status == TaskStatus.Failed) &&
-        !isBrowserOnlyUrl && !url.startsWith("torrent-file://")
+        requestMethod.isEmpty() && !hasBrowserOnlySource && !url.startsWith("torrent-file://")
 
 /** Recreate from the current source, not the original link retained for sharing. */
 internal fun Task.redownloadRequest(): CreateTaskRequest = CreateTaskRequest(
@@ -214,6 +214,8 @@ class TaskActions(
         "taskFilesInUse" -> s(R.string.errReasonTaskFilesInUse)
         "taskFilesNotDeleted" -> s(R.string.errReasonTaskFilesNotDeleted)
         "taskFileClearPending" -> s(R.string.errReasonTaskFileClearPending)
+        "changeUrlCredentialOrigin" -> s(R.string.errReasonChangeUrlCredentialOrigin)
+        "changeUrlCheckpoint" -> s(R.string.errReasonChangeUrlCheckpoint)
         "browserRequestRequired" -> s(R.string.taskErrorPostOnlyResume)
         "taskRestartTimeout" -> s(R.string.errReasonTaskRestartTimeout)
         "saveDirUnavailable" -> s(R.string.errReasonSaveDirUnavailable)
@@ -284,7 +286,7 @@ class TaskActions(
         onDone()
     }) { if (ids.size == 1) delete(ids[0], withFiles) else deleteMany(ids, withFiles) }
 
-    /** The task's host decides whether to restart in place or recreate. */
+    /** 重新下载需确认；由任务所在主机判断是原地重启还是重建。 */
     fun confirmRedownload(task: Task) {
         if (!guard()) return
         if (!task.canRedownload) {
@@ -335,9 +337,12 @@ class TaskActions(
             FluxDialogSpec(
                 title = s(R.string.mobileChangeUrl),
                 icon = FluxIcons.Link,
+                message = s(changeUrlRecoveryHint(task)),
                 buttons = emptyList(),
-                body = { TextPrompt(task.shareUrl, s(R.string.urlPlaceholder), mono = true) { url ->
-                    run({ overlays.toast(s(R.string.mobileChangeUrlDone), FluxToastKind.Success) }) { changeUrl(task.taskId, url) }
+                body = { TextPrompt("", s(R.string.webChangeUrlPlaceholder), mono = true) { url ->
+                    if (url != task.shareUrl) {
+                        run({ overlays.toast(s(R.string.mobileChangeUrlDone), FluxToastKind.Success) }) { changeUrl(task.taskId, url) }
+                    }
                 } },
             ),
         )
@@ -758,3 +763,10 @@ fun superSeedingChange(tasks: List<Task>, enabled: Boolean): List<Task> = tasks.
 
 /** 限速输入只收数字，最多 15 位（始终在 [BtTaskLimits.MAX_KIB] 内）。 */
 internal fun limitDigits(text: String): String = text.filter { it in '0'..'9' }.take(15)
+
+internal fun changeUrlRecoveryHint(task: Task): Int =
+    if (task.url.startsWith("ftp://", ignoreCase = true)) {
+        R.string.webChangeUrlRestartHint
+    } else {
+        R.string.webChangeUrlProgressHint
+    }

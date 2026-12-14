@@ -4,6 +4,10 @@ import { BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE, BROWSER_ONLY_RESUME_MESSAGE, HT
 test('引擎稳定错误消息映射到 i18n key，其余原样', () => {
   expect(taskErrorKey(POST_ONLY_ENDPOINT_MESSAGE)).toBe('taskErrorPostOnlyEndpoint')
   expect(taskErrorKey(`  ${POST_ONLY_RESUME_MESSAGE}\n`)).toBe('taskErrorPostOnlyResume')
+  expect(localizeTaskError(
+    (key) => `L:${key}`,
+    'download address changed; the existing partial file was kept because the new source could not be verified',
+  )).toBe('L:taskErrorUnverifiedSource')
   expect(taskErrorKey(BROWSER_ONLY_RESUME_MESSAGE)).toBe('taskErrorBrowserOnlyResume')
   expect(taskErrorKey(` ${BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE}\n`)).toBe('taskErrorBrowserHandoffSourceMissing')
   expect(taskErrorKey('connection reset')).toBeNull()

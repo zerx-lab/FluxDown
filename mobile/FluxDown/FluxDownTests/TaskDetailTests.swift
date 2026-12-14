@@ -160,14 +160,30 @@ struct TaskDetailTests {
     }
 
     @Test func browserOnlyTasksHaveNoRedownloadInMissingDetailOrAvailableMenu() throws {
-        for url in ["  BLoB:https://example.com/opaque", "data:application/octet-stream;base64,AA=="] {
-            var completed = task(url: url, status: .completed, origin: "https://example.com/page")
+        for (url, origin) in [
+            ("  BLoB:https://example.com/opaque", "https://example.com/page"),
+            ("https://example.com/a.bin", "data:application/octet-stream;base64,AA=="),
+        ] {
+            var completed = task(url: url, status: .completed, origin: origin)
             #expect(!completed.canRedownload)
             completed.fileMissing = true
             var state = HostState()
             state.tasks = [completed]
             let model = try #require(TaskDetailModel(state: state, taskId: completed.taskId))
             #expect(model.visual == .missing)
+            #expect(!model.showsMissingFileRedownload)
+        }
+    }
+
+    @Test func capturedRequestsCannotBeRedownloaded() throws {
+        for status in [TaskStatus.completed, .failed] {
+            var captured = task(url: "https://example.com/a.bin", status: status)
+            captured.requestMethod = "POST"
+            #expect(!captured.canRedownload)
+            captured.fileMissing = true
+            var state = HostState()
+            state.tasks = [captured]
+            let model = try #require(TaskDetailModel(state: state, taskId: captured.taskId))
             #expect(!model.showsMissingFileRedownload)
         }
     }

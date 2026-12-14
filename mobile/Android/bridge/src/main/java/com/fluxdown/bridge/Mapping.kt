@@ -167,6 +167,7 @@ internal fun TaskDto.toCore() = Task(
     downloadedBytes = downloadedBytes,
     totalBytes = totalBytes,
     errorMessage = errorMessage,
+    offlineFailureRevision = offlineFailureRevision,
     createdAt = createdAt,
     completedAt = completedAt,
     queueId = queueId,
@@ -185,6 +186,8 @@ internal fun TaskDto.toCore() = Task(
     btDownloadLimitBps = btDownloadLimitBps,
     seedUploadLimitBps = seedUploadLimitBps,
     btSuperSeeding = btSuperSeeding,
+    duplicateDownload = duplicateDownload,
+    requestMethod = requestMethod,
 )
 
 internal fun SegmentDto.toCore() = Segment(

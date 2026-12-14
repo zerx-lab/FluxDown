@@ -28,6 +28,7 @@ pub struct TaskDto {
     pub downloaded_bytes: i64,
     pub total_bytes: i64,
     pub error_message: String,
+    pub offline_failure_revision: Option<i64>,
     /// Unix 秒；0 = 无。
     pub created_at: i64,
     pub completed_at: i64,
@@ -54,6 +55,8 @@ pub struct TaskDto {
     pub seed_upload_limit_bps: i64,
     /// 超级做种（`daemon.task.setSuperSeeding`）。
     pub bt_super_seeding: bool,
+    /// 自动按内容去重复用现有文件；任务仍为已完成。
+    pub duplicate_download: bool,
     /// 浏览器捕获的非 GET HTTP 方法（如 `"POST"`；普通 GET 为空）。
     pub request_method: String,
 }
@@ -70,6 +73,7 @@ impl From<&proto::TaskDto> for TaskDto {
             downloaded_bytes: task.downloaded_bytes,
             total_bytes: task.total_bytes,
             error_message: task.error_message.clone(),
+            offline_failure_revision: task.offline_failure_revision,
             created_at: unix_secs(&task.created_at),
             completed_at: unix_secs(&task.completed_at),
             queue_id: task.queue_id.clone(),
@@ -90,6 +94,7 @@ impl From<&proto::TaskDto> for TaskDto {
             bt_download_limit_bps: task.bt_download_limit_bps,
             seed_upload_limit_bps: task.seed_upload_limit_bps,
             bt_super_seeding: task.bt_super_seeding,
+            duplicate_download: task.duplicate_download,
             request_method: task.request_method.clone(),
         }
     }
@@ -1033,16 +1038,40 @@ mod tests {
         let wire = task_json(json!({
             "completedAt": "1700000100",
             "originUrl": "https://origin/a",
+            "offlineFailureRevision": 3_000_000_000_i64,
             "sourceBytes": { "cdnBytes": 1, "proxyBytes": 2, "nicBytes": 3 }
         }))?;
         let dto = TaskDto::from(&wire);
         assert_eq!(dto.created_at, 1_700_000_000);
         assert_eq!(dto.completed_at, 1_700_000_100);
         assert_eq!(dto.origin_url, "https://origin/a");
+        assert_eq!(dto.offline_failure_revision, Some(3_000_000_000));
         assert_eq!(
             (dto.source_cdn, dto.source_proxy, dto.source_nic),
             (1, 2, 3)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn task_dto_keeps_duplicate_download_completed() -> Result<(), serde_json::Error> {
+        let duplicate = task_json(json!({ "status": 3, "duplicateDownload": true }))?;
+        let dto = TaskDto::from(&duplicate);
+        assert_eq!(dto.status, 3);
+        assert!(dto.duplicate_download);
+
+        let older_host = task_json(json!({ "status": 3 }))?;
+        assert!(!TaskDto::from(&older_host).duplicate_download);
+        Ok(())
+    }
+
+    #[test]
+    fn task_dto_keeps_browser_request_method() -> Result<(), serde_json::Error> {
+        let captured = task_json(json!({ "requestMethod": "POST" }))?;
+        assert_eq!(TaskDto::from(&captured).request_method, "POST");
+
+        let ordinary = task_json(json!({}))?;
+        assert!(TaskDto::from(&ordinary).request_method.is_empty());
         Ok(())
     }
 

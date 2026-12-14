@@ -64,6 +64,7 @@ impl DownloadManager {
         let cancel = bt.closing_token();
         let results = self.bt_archive_results.clone();
         let sender = self.done_tx.clone();
+        let completion_hooks = self.db.completion_hook_outputs.clone();
         results
             .lock()
             .await
@@ -73,6 +74,7 @@ impl DownloadManager {
             let _local_work = local_work;
             let work = async {
                 let root = PathBuf::from(&task.save_dir);
+                completion_hooks.wait_for(&root.join(&task.file_name)).await;
                 let top = task.file_name.clone();
                 let path = tokio::task::spawn_blocking(move || {
                     selected_path(&sidecar, &root, &top, index, size)
@@ -173,7 +175,7 @@ impl DownloadManager {
             | None => {}
         }
         if let Some(algorithm) = self.hash_after_download {
-            self.spawn_auto_file_hash(task_id, algorithm).await;
+            self.spawn_auto_file_hash(task_id, algorithm, None).await;
         }
     }
 }

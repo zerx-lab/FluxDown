@@ -1448,7 +1448,7 @@ impl DownloadView {
         match self.detail.clone() {
             Some(detail) if detail.read(cx).task_id() == task_id => return,
             Some(detail) => {
-                detail.update(cx, |detail, cx| detail.set_task(task_id, cx));
+                detail.update(cx, |detail, cx| detail.set_task(task_id, window, cx));
             }
             None => {
                 let plugin_tabs = self.plugin_tabs.clone();
@@ -2279,25 +2279,18 @@ impl DownloadView {
         let selected = self.table_state.read(cx).delegate().selected_keys();
         selected
             .iter()
-            .filter(|key| key.is_local())
             .filter_map(|key| {
-                let task_id = key.task_id();
-                let row = self.controller.store().get(key)?;
-                if !matches!(row.state, TaskState::Completed | TaskState::Failed)
-                    || row.url.starts_with("torrent-file://")
-                    || crate::components::task_table::is_browser_only_url(&row.url)
-                {
+                let facts = task_menu_facts_for(self.controller.store(), key)?;
+                if !facts.can_redownload() {
                     return None;
                 }
-                if row.is_file_missing() && !crate::components::task_table::is_bt_url(&row.url) {
+                let task_id = key.task_id();
+                if facts.file_missing && !facts.is_bt {
                     return Some(DownloadsCommand::RestartMissingFile {
                         task_id: task_id.to_owned(),
                     });
                 }
                 let dto = self.controller.task_dto(task_id)?;
-                if crate::components::task_table::is_browser_only_url(&dto.origin_url) {
-                    return None;
-                }
                 let request = fluxdown_protocol::CreateTaskRequest {
                     url: if dto.origin_url.is_empty() {
                         dto.url.clone()

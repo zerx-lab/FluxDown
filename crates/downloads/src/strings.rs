@@ -88,6 +88,7 @@ pub(crate) struct DownloadStrings {
     pub(crate) sidebar_queues: SharedString,
     pub(crate) status_all: SharedString,
     pub(crate) status_completed: SharedString,
+    status_duplicate_download: SharedString,
     pub(crate) status_downloading: SharedString,
     pub(crate) status_error: SharedString,
     pub(crate) task_error_post_only_endpoint: SharedString,
@@ -297,6 +298,7 @@ impl DownloadStrings {
             sidebar_queues: shared(translator.text(keys::SIDEBAR_QUEUES)),
             status_all: shared(translator.text(keys::TAB_ALL)),
             status_completed: shared(translator.text(keys::STATUS_COMPLETED)),
+            status_duplicate_download: shared(translator.text("statusDuplicateDownload")),
             status_downloading: shared(translator.text(keys::STATUS_DOWNLOADING)),
             status_error: shared(translator.text(keys::STATUS_ERROR)),
             task_error_post_only_endpoint: shared(translator.text("taskErrorPostOnlyEndpoint")),
@@ -566,6 +568,8 @@ impl DownloadStrings {
             } else {
                 self.status_seeding.clone()
             }
+        } else if task.state == crate::model::TaskState::Completed && task.duplicate_download {
+            self.status_duplicate_download.clone()
         } else {
             self.state_label(task.state)
         }
@@ -1145,6 +1149,8 @@ pub(crate) fn error_text(
         ErrorReason::TaskFilesInUse => Some("errReasonTaskFilesInUse"),
         ErrorReason::TaskFilesNotDeleted => Some("errReasonTaskFilesNotDeleted"),
         ErrorReason::TaskFileClearPending => Some("errReasonTaskFileClearPending"),
+        ErrorReason::ChangeUrlCredentialOrigin => Some("errReasonChangeUrlCredentialOrigin"),
+        ErrorReason::ChangeUrlCheckpoint => Some("errReasonChangeUrlCheckpoint"),
         ErrorReason::BrowserRequestRequired => Some("taskErrorPostOnlyResume"),
         ErrorReason::TaskRestartTimeout => Some("errReasonTaskRestartTimeout"),
         ErrorReason::CloudUnreachable => Some("accountErrorNetwork"),
@@ -1410,6 +1416,10 @@ mod tests {
         assert_eq!(
             super::error_text(&translator, &error),
             translator.text("taskErrorPostOnlyResume")
+        );
+        assert_eq!(
+            strings.task_error_text(fluxdown_protocol::daemon::UNVERIFIED_SOURCE_ERROR),
+            translator.text("taskErrorUnverifiedSource")
         );
         assert_eq!(strings.task_error_text("disk full"), "disk full");
         Ok(())

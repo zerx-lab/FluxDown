@@ -8,6 +8,7 @@ mod bt_parts_reseed;
 mod bt_sparse_add;
 mod change_url_resume;
 mod completion_naming;
+mod content_reuse;
 mod corruption_test;
 mod dash_track_pair_progress;
 mod dash_track_pair_resume;

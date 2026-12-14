@@ -235,6 +235,7 @@ function MemberRow({ task }: { task: TaskDto }) {
   const fmtBytes = useByteFormatter(formatBytes)
   const t = useT()
   const done = task.status === TASK_STATUS.completed
+  const status = t(done && task.duplicateDownload ? 'statusDuplicateDownload' : statusKey(task.status))
   const progress = done ? 1 : task.totalBytes > 0 ? Math.min(1, task.downloadedBytes / task.totalBytes) : null
   const percent = progress === null ? '' : `${Math.round(progress * 100)}%`
   const size = task.totalBytes > 0 ? fmtBytes(task.totalBytes) : '—'
@@ -265,7 +266,7 @@ function MemberRow({ task }: { task: TaskDto }) {
           {task.fileName || task.url}
         </div>
         <div className="tabular text-xs text-muted-foreground desktop:hidden">
-          {size} · <span className={STATUS_COLOR[task.status] ?? 'text-text-tertiary'}>{t(statusKey(task.status))}</span>
+          {size} · <span className={STATUS_COLOR[task.status] ?? 'text-text-tertiary'}>{status}</span>
           {percent ? ` · ${percent}` : ''}
         </div>
         {task.status === TASK_STATUS.error && task.errorMessage ? <div className="truncate text-xs text-destructive" title={localizeTaskError(t, task.errorMessage)}>{localizeTaskError(t, task.errorMessage)}</div> : null}
@@ -279,7 +280,7 @@ function MemberRow({ task }: { task: TaskDto }) {
           </>
         )}
       </div>
-      <span className={`hidden text-xs desktop:block ${STATUS_COLOR[task.status] ?? 'text-text-tertiary'}`}>{t(statusKey(task.status))}</span>
+      <span className={`hidden text-xs desktop:block ${STATUS_COLOR[task.status] ?? 'text-text-tertiary'}`}>{status}</span>
       <div className="row-start-1 col-start-2 flex justify-end desktop:row-start-auto desktop:col-start-auto">
         {action ? (
           <Tooltip content={action.label}>

@@ -537,11 +537,19 @@ impl AgentDownloadsPort {
                         .await?;
                     return Ok(DownloadsResult::TaskVerify(result));
                 }
-                DownloadsCommand::HashTask { task_id, algorithm } => {
+                DownloadsCommand::HashTask {
+                    task_id,
+                    algorithm,
+                    expected_hex,
+                } => {
                     let result = client
                         .call(
                             method::DAEMON_TASK_HASH,
-                            Some(json!({ "taskId": task_id, "algorithm": algorithm })),
+                            Some(serialize(fluxdown_protocol::DaemonTaskHashParams {
+                                task_id,
+                                algorithm,
+                                expected_hex,
+                            })?),
                         )
                         .await?;
                     return Ok(DownloadsResult::TaskHash(result));
