@@ -15596,6 +15596,30 @@ impl DownloadManager {
         if is_bt_url(&task.url) && self.bt_move_pending(task_id).await {
             return;
         }
+        if !task.checksum.is_empty() {
+            // An interrupted discard can make the in-memory checksum claim
+            // unowned while the database still describes the invalid file.
+            // Reconcile before deciding between a fresh start and a resume.
+            match downloader::recover_http_checksum_discard(
+                &self.db,
+                task_id,
+                &task.save_dir,
+                &task.file_name,
+            )
+            .await
+            {
+                Ok(true) => {
+                    task.downloaded_bytes = 0;
+                    self.checksum_preludes.remove(task_id);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    persist_task_failure(task_id, error.to_string(), &self.db, &self.progress_tx)
+                        .await;
+                    return;
+                }
+            }
+        }
         let html_only = task.html_only;
         // 任务持久化的原始 URL（拦截上下文 `sourceUrl`），早于 resolver 改写。
         let source_url = task.url.clone();

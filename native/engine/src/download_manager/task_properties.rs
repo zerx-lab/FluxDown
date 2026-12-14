@@ -89,7 +89,18 @@ impl DownloadManager {
             {
                 return Err("edit-busy".into());
             }
-            self.edit_move_plan(&edit, false).await?;
+            // A pending discard can leave a registered partial already unlinked.
+            // Wait for the writer to stop before reconciling it at the old path.
+            let discard_pending = !edit.original.checksum.is_empty()
+                && self
+                    .db
+                    .http_checksum_discard(&id)
+                    .await
+                    .map_err(|error| format!("move: {error}"))?
+                    .is_some();
+            if !discard_pending {
+                self.edit_move_plan(&edit, false).await?;
+            }
         }
         let active = self.active_tasks.contains_key(&id) || matches!(edit.original.status, 1 | 5);
         let future = edit.updated.properties.scheduled_at > crate::auth::now_unix();
@@ -153,6 +164,25 @@ impl DownloadManager {
             {
                 self.abandon_task_edit(session).await;
                 return Err(error);
+            }
+            if !current.checksum.is_empty() {
+                match crate::downloader::recover_http_checksum_discard(
+                    &self.db,
+                    &id,
+                    &current.save_dir,
+                    &current.file_name,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        self.checksum_preludes.remove(&id);
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.abandon_task_edit(session).await;
+                        return Err(format!("move: {error}"));
+                    }
+                }
             }
             match self.edit_move_plan(&session.edit, true).await {
                 Ok(mut plan) => {
@@ -385,6 +415,20 @@ impl DownloadManager {
             || owned.as_ref().is_some_and(|task| {
                 !task.audio_partial_name.is_empty() || !task.audio_output_name.is_empty()
             });
+        // A direct pair may pause after recording its raw video but before
+        // registering an audio partial. The file version proves ownership.
+        let require_primary = require_primary
+            || (owned.as_ref().is_some_and(|task| task.has_checkpoint)
+                && !old.file_name.is_empty()
+                && self
+                    .db
+                    .dash_pair_video_checkpoint(&old.task_id)
+                    .await
+                    .map_err(|error| format!("move: {error}"))?
+                    .validated(&old_path)
+                    .await
+                    .map_err(|error| format!("move: {error}"))?
+                    .is_some());
         let mut candidates = Vec::new();
         if require_primary {
             if old.file_name.is_empty() {

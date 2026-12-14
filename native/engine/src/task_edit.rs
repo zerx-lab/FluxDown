@@ -574,6 +574,7 @@ impl Db {
             } else {
                 None
             };
+            plan.verify_raw_video().await?;
             let mut write = self.durable_storage_write().await?;
             let result = async {
                 let mut tx = write.begin().await.map_err(DbError::from)?;
@@ -632,7 +633,7 @@ impl Db {
         let dir_changed = edit.original.save_dir != edit.updated.save_dir;
         // An unchanged field must not overwrite a name concurrently bound by the start prelude.
         // Keep the collision decision on metadata-only edits and keep adopted outputs unowned.
-        let old_partial: String = sqlx::query_scalar("UPDATE tasks SET name_inferred = CASE WHEN $11 AND file_name <> $1 THEN 0 ELSE name_inferred END,
+        let (old_partial, old_audio_partial): (String, String) = sqlx::query_as("UPDATE tasks SET name_inferred = CASE WHEN $11 AND file_name <> $1 THEN 0 ELSE name_inferred END,
             category_route = CASE WHEN $12 AND save_dir <> $2 THEN '' ELSE category_route END,
             file_name = CASE WHEN $11 THEN $1 ELSE file_name END,
             save_dir = CASE WHEN $12 THEN $2 ELSE save_dir END,
@@ -641,39 +642,72 @@ impl Db {
             exists_decision = CASE WHEN NOT ($11 OR $12)
                 OR (status = 3 AND exists_decision IN ($13, $14)) THEN exists_decision ELSE '' END,
             bt_download_limit_bps = $9
-            WHERE id = $10 RETURNING http_partial_name")
+            WHERE id = $10 RETURNING http_partial_name, audio_partial_name")
             .bind(&edit.updated.file_name).bind(&edit.updated.save_dir).bind(&edit.updated.proxy_url)
             .bind(edit.updated.segments).bind(props).bind(&edit.cookies).bind(&edit.referrer).bind(headers)
             .bind(edit.updated.bt_download_limit_bps).bind(&edit.updated.task_id)
             .bind(name_changed).bind(dir_changed)
             .bind(ExistsDecision::Skip.as_db()).bind(ExistsDecision::Reuse.as_db())
             .fetch_one(&mut **tx).await?;
-        if let Some(plan) = plan {
-            for (old, new) in &plan.pairs {
-                Self::rename_output_registrations(tx, &edit.updated.task_id, old, new).await?;
-            }
-        }
-        if (name_changed || dir_changed) && !old_partial.is_empty() {
-            // A collision-suffixed partial may not match the task's basename.
-            // Only a published pair can carry its registration to the new location.
-            let source = Path::new(&edit.original.save_dir).join(&old_partial);
-            let moved_partial = plan
-                .and_then(|plan| {
-                    plan.pairs.iter().find_map(|(old, new)| {
-                        if old == &source {
-                            new.file_name()?.to_str()
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .unwrap_or_default();
-            if moved_partial != old_partial {
-                sqlx::query("UPDATE tasks SET http_partial_name = $1 WHERE id = $2")
-                    .bind(moved_partial)
+        if name_changed || dir_changed {
+            let dir = Path::new(&edit.original.save_dir);
+            let pairs = plan.map_or(&[][..], |plan| plan.pairs.as_slice());
+            let moved_partial = if old_partial.is_empty() {
+                // Older tasks may have bytes in the conventional partial without a registration.
+                let source = dir.join(format!(
+                    "{}{}",
+                    edit.original.file_name,
+                    crate::downloader::TEMP_EXT
+                ));
+                !edit.original.file_name.is_empty() && pairs.iter().any(|(old, _)| *old == source)
+            } else {
+                let source = dir.join(&old_partial);
+                pairs.iter().any(|(old, _)| *old == source)
+            };
+            if !moved_partial {
+                let moved_audio_partial = !old_audio_partial.is_empty() && {
+                    let source = dir.join(&old_audio_partial);
+                    pairs.iter().any(|(old, _)| *old == source)
+                };
+                if moved_audio_partial {
+                    if !old_partial.is_empty() {
+                        sqlx::query("UPDATE tasks SET http_partial_name = '' WHERE id = $1")
+                            .bind(&edit.updated.task_id)
+                            .execute(&mut **tx)
+                            .await?;
+                    }
+                } else {
+                    // A checkpoint belongs to bytes at the old location.
+                    sqlx::query(
+                        "DELETE FROM task_segments WHERE task_id = $1 AND EXISTS (
+                             SELECT 1 FROM tasks WHERE id = $1 AND status <> 3 AND http_resume_identity <> ''
+                         )",
+                    )
                     .bind(&edit.updated.task_id)
                     .execute(&mut **tx)
                     .await?;
+                    sqlx::query(
+                        "UPDATE tasks SET http_partial_name = '', http_resume_identity = '',
+                             http_single_resume_bytes = 0,
+                             downloaded_bytes = CASE WHEN status = 3 THEN downloaded_bytes ELSE 0 END,
+                             src_cdn_bytes = CASE WHEN status = 3 THEN src_cdn_bytes ELSE 0 END,
+                             src_proxy_bytes = CASE WHEN status = 3 THEN src_proxy_bytes ELSE 0 END,
+                             src_nic_bytes = CASE WHEN status = 3 THEN src_nic_bytes ELSE 0 END
+                         WHERE id = $1 AND
+                             (http_partial_name <> '' OR http_resume_identity <> '' OR http_single_resume_bytes <> 0)",
+                    )
+                    .bind(&edit.updated.task_id)
+                    .execute(&mut **tx)
+                    .await?;
+                }
+            }
+        }
+        if let Some(plan) = plan {
+            if let Some((_, video)) = &plan.raw_video {
+                Self::relocate_dash_video_checkpoint(tx, &edit.updated.task_id, video).await?;
+            }
+            for (old, new) in &plan.pairs {
+                Self::rename_output_registrations(tx, &edit.updated.task_id, old, new).await?;
             }
         }
         if let Some(profile) = &edit.profile {

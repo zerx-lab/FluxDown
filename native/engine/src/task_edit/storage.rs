@@ -1,6 +1,7 @@
 //! Publish relocated task files without overwriting targets or removing the old copy before commit.
-use crate::db::Db;
+use crate::db::{DashRawVideo, Db, DbError};
 use crate::download_manager::content_reuse::linked_path_in;
+use crate::file_hash::PersistentFileVersion;
 #[cfg(all(feature = "bt", windows))]
 use crate::{
     bt_downloader::reassert_windows_flat_binding,
@@ -43,6 +44,9 @@ pub(crate) struct MovePlan {
     #[cfg(feature = "bt")]
     #[serde(default, skip_serializing_if = "FlatEditCopies::is_empty")]
     pub flat: FlatEditCopies,
+    // Committed with the new task path. Recovery only needs the file proof.
+    #[serde(skip)]
+    pub(crate) raw_video: Option<(PathBuf, DashRawVideo)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -50,6 +54,8 @@ struct RegularCopy {
     source_path: PathBuf,
     source: EntryStamp,
     target: EntryStamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_version: Option<PersistentFileVersion>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -435,6 +441,15 @@ impl MovePlan {
         serde_json::to_string(self)
     }
 
+    pub(crate) async fn verify_raw_video(&self) -> Result<(), DbError> {
+        if let Some((path, video)) = &self.raw_video
+            && !video.matches_file(path).await?
+        {
+            return Err(std::io::Error::other("relocated DASH video changed before commit").into());
+        }
+        Ok(())
+    }
+
     async fn save(&self, db: &Db) -> Result<(), String> {
         let raw = serde_json::to_string(self).map_err(|e| format!("move journal: {e}"))?;
         db.set_config(&self.key(), &raw)
@@ -540,12 +555,15 @@ impl MovePlan {
                 .await
                 .map_err(|e| format!("move: {e}"))?;
         }
-        for (source, target) in &self.pairs {
+        let primary = Path::new(&self.old_dir).join(&self.old_name);
+        for index in 0..self.pairs.len() {
             if cancel.is_cancelled() {
                 return Err("edit-cancelled".into());
             }
+            let source = &self.pairs[index].0;
             #[cfg(feature = "bt")]
             if self.flat.tracks(source) {
+                let target = &self.pairs[index].1;
                 #[cfg(windows)]
                 let windows = WindowsFlatEdit {
                     token: *uuid::Uuid::new_v4().as_bytes(),
@@ -633,17 +651,8 @@ impl MovePlan {
                 }
                 continue;
             }
-            if let Err(error) = copy_regular_tree(
-                db,
-                &self.task_id,
-                source,
-                target,
-                cancel,
-                &mut self.regular,
-                &mut self.created,
-            )
-            .await
-            {
+            let is_primary = source == &primary;
+            if let Err(error) = copy_regular_tree(db, self, index, is_primary, cancel).await {
                 if let Err(journal) = self.save(db).await {
                     return Err(format!("{error}; preserve rollback journal: {journal}"));
                 }
@@ -1074,6 +1083,18 @@ pub(crate) async fn recover_with(
                 )
                 .await?;
             } else {
+                // Publication may have stopped just after creating a target.
+                // An unproved name must block recovery until it is resolved.
+                for (_, target) in &plan.pairs {
+                    if plan.regular.contains_key(target) {
+                        continue;
+                    }
+                    #[cfg(feature = "bt")]
+                    if plan.flat.files.contains_key(target) {
+                        continue;
+                    }
+                    require_unbound(target).await?;
+                }
                 plan.rollback(db).await?;
             }
             Ok(())
@@ -1179,6 +1200,16 @@ async fn remove_regular_entries(
             .map_err(|error| format!("move recovery: retained copy unavailable: {error}"))?;
         if !keep_stamp.same_version(&retained) {
             return Err("move recovery: retained copy changed".into());
+        }
+        if committed
+            && let Some(expected) = &copy.target_version
+            && PersistentFileVersion::capture(keep)
+                .await
+                .map_err(|error| format!("move recovery: {error}"))?
+                .as_ref()
+                != Some(expected)
+        {
+            return Err("move recovery: retained DASH video changed".into());
         }
         let Some((_, observed)) = observed else {
             continue;
@@ -1549,13 +1580,7 @@ async fn create_destination(
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             Err("target-exists".into())
         }
-        Err(error) if hard_link_can_copy(&error) => tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(target)
-            .await
-            .map(Some)
-            .map_err(|e| format!("move: {e}")),
+        Err(error) if hard_link_can_copy(&error) => create_copy_destination(target).await.map(Some),
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound
                 && matches!(tokio::fs::symlink_metadata(source).await, Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
@@ -1566,15 +1591,29 @@ async fn create_destination(
     }
 }
 
+async fn create_copy_destination(target: &Path) -> Result<tokio::fs::File, String> {
+    match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .await
+    {
+        Ok(file) => Ok(file),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err("target-exists".into())
+        }
+        Err(error) => Err(format!("move: {error}")),
+    }
+}
+
 async fn copy_open_file(
-    mut input: tokio::fs::File,
-    mut output: tokio::fs::File,
-) -> Result<EntryStamp, String> {
-    tokio::io::copy(&mut input, &mut output)
+    input: &mut tokio::fs::File,
+    output: &mut tokio::fs::File,
+) -> Result<(), String> {
+    tokio::io::copy(input, output)
         .await
         .map_err(|e| format!("move: {e}"))?;
-    finish_copy(&input, &mut output).await?;
-    EntryStamp::from_file(&output.into_std().await).map_err(|e| format!("move: {e}"))
+    finish_copy(input, output).await
 }
 
 #[cfg(feature = "bt")]
@@ -1635,39 +1674,51 @@ async fn finish_copy(input: &tokio::fs::File, output: &mut tokio::fs::File) -> R
 
 async fn copy_regular_tree(
     db: &Db,
-    task_id: &str,
-    source: &Path,
-    target: &Path,
+    plan: &mut MovePlan,
+    index: usize,
+    is_primary: bool,
     cancel: &CancellationToken,
-    copies: &mut BTreeMap<PathBuf, RegularCopy>,
-    created: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    let mut pending = vec![(source.to_owned(), target.to_owned())];
+    let mut pending = vec![plan.pairs[index].clone()];
     let mut directories = Vec::new();
-    while let Some((from, to)) = pending.pop() {
+    let mut root = true;
+    while let Some((source, target)) = pending.pop() {
         if cancel.is_cancelled() {
             return Err("edit-cancelled".into());
         }
-        if from.as_path() != source {
-            if path_claimed(db, task_id, parent_dir(&from)?, &from).await? {
+        let is_root = std::mem::take(&mut root);
+        if !is_root {
+            if path_claimed(db, &plan.task_id, parent_dir(&source)?, &source).await? {
                 return Err("shared-source-file".into());
             }
-            if path_claimed(db, task_id, parent_dir(&to)?, &to).await? {
+            if path_claimed(db, &plan.task_id, parent_dir(&target)?, &target).await? {
                 return Err("target-exists".into());
             }
         }
-        let (source, target) = (from, to);
         let (input, source_stamp) = require_entry(&source).await.map_err(source_error)?;
         let directory = source_stamp.directory;
+        let video = if is_root && is_primary && !directory {
+            db.dash_pair_video_checkpoint(&plan.task_id)
+                .await
+                .map_err(|e| format!("move: {e}"))?
+                .validated(&source)
+                .await
+                .map_err(|e| format!("move: {e}"))?
+        } else {
+            None
+        };
         let output = if directory {
             tokio::fs::create_dir(&target)
                 .await
                 .map_err(|e| format!("move: {e}"))?;
             None
+        } else if video.is_some() {
+            // Removing either hard link would invalidate the raw video checkpoint.
+            Some(create_copy_destination(&target).await?)
         } else {
             create_destination(&source, &target).await?
         };
-        created.push(target.clone());
+        plan.created.push(target.clone());
         let (published, target_stamp) = require_entry(&target)
             .await
             .map_err(|e| format!("move: {e}"))?;
@@ -1688,8 +1739,15 @@ async fn copy_regular_tree(
             source_path: source.clone(),
             source: source_stamp,
             target: target_stamp,
+            target_version: None,
         };
-        let copy = copies.entry(target.clone()).or_insert(copy);
+        plan.regular.insert(target.clone(), copy);
+        if video.is_some() {
+            // Record ownership before the long copy so recovery can unlink
+            // a partly written target while leaving its source checkpoint intact.
+            plan.save(db).await?;
+        }
+        let copy = plan.regular.get_mut(&target).ok_or("missing copy proof")?;
         if directory {
             let permissions = input.metadata().await.map_err(source_error)?.permissions();
             directories.push((target.clone(), permissions));
@@ -1701,22 +1759,46 @@ async fn copy_regular_tree(
             {
                 pending.push((entry.path(), target.join(entry.file_name())));
             }
-        } else if let Some(output) = output {
-            let written = tokio::select! {
-                () = cancel.cancelled() => return Err("edit-cancelled".into()),
-                result = copy_open_file(input, output) => result?,
+        } else if let Some(mut output) = output {
+            let mut input = input;
+            let result = tokio::select! {
+                () = cancel.cancelled() => Err("edit-cancelled".into()),
+                result = copy_open_file(&mut input, &mut output) => result,
             };
-            let (_, observed) = require_entry(&target)
+            // A cancelled Tokio write can still hold the file open during rollback.
+            let output = output.into_std().await;
+            result?;
+            let written = EntryStamp::from_file(&output).map_err(|e| format!("move: {e}"))?;
+            drop(output);
+            let (published, observed) = require_entry(&target)
                 .await
                 .map_err(|e| format!("move: {e}"))?;
-            copy.target = written;
-            if !copy.target.same_version(&observed) || copy.source.len != observed.len {
+            if !written.same_version(&observed) || copy.source.len != observed.len {
                 return Err("move: target binding changed during publication".into());
             }
-            let (_, observed) = require_entry(&source).await.map_err(source_error)?;
-            if !copy.source.same_version(&observed) {
+            let (_, source_now) = require_entry(&source).await.map_err(source_error)?;
+            if !copy.source.same_version(&source_now) {
                 return Err("move: source changed during publication".into());
             }
+            if let Some(video) = video {
+                let version = PersistentFileVersion::of(&published.into_std().await)
+                    .map_err(|error| format!("move: {error}"))?;
+                let video = video
+                    .relocated(&source, &target)
+                    .await
+                    .map_err(|error| format!("move: {error}"))?;
+                if PersistentFileVersion::capture(&target)
+                    .await
+                    .map_err(|error| format!("move: {error}"))?
+                    .as_ref()
+                    != Some(&version)
+                {
+                    return Err("move: relocated DASH video changed during publication".into());
+                }
+                copy.target_version = Some(version);
+                plan.raw_video = Some((target, video));
+            }
+            copy.target = observed;
         } else {
             #[cfg(unix)]
             published
@@ -1731,7 +1813,7 @@ async fn copy_regular_tree(
         let (directory, observed) = require_entry(&path)
             .await
             .map_err(|e| format!("move: {e}"))?;
-        if !copies[&path].target.same_owner(&observed) {
+        if !plan.regular[&path].target.same_owner(&observed) {
             return Err("move: target directory changed during publication".into());
         }
         #[cfg(unix)]
@@ -1753,7 +1835,7 @@ async fn copy_regular_tree(
         drop(directory);
     }
     #[cfg(unix)]
-    sync_regular_destination(target).await?;
+    sync_regular_destination(&plan.pairs[index].1).await?;
     Ok(())
 }
 
@@ -1799,6 +1881,23 @@ mod regular_tests {
         }
     }
 
+    async fn edit_for_move(db: &Db, plan: &MovePlan) -> PreparedEdit {
+        let original = db.load_task_by_id(&plan.task_id).await.unwrap().unwrap();
+        let mut updated = original.clone();
+        updated.save_dir.clone_from(&plan.new_dir);
+        updated.file_name.clone_from(&plan.new_name);
+        PreparedEdit {
+            original,
+            updated,
+            cookies: String::new(),
+            referrer: String::new(),
+            headers: Default::default(),
+            profile: None,
+            reconnect: false,
+            relocate: true,
+        }
+    }
+
     #[tokio::test]
     async fn task_edit_registers_only_the_partial_it_published() {
         for publish_partial in [false, true] {
@@ -1839,37 +1938,95 @@ mod regular_tests {
                 .execute(db.pool())
                 .await
                 .unwrap();
-            let original = db.load_task_by_id(&plan.task_id).await.unwrap().unwrap();
-            let mut updated = original.clone();
-            updated.save_dir.clone_from(&plan.new_dir);
-            updated.file_name.clone_from(&plan.new_name);
-            let edit = PreparedEdit {
-                original,
-                updated,
-                cookies: String::new(),
-                referrer: String::new(),
-                headers: Default::default(),
-                profile: None,
-                reconnect: false,
-                relocate: true,
-            };
+            db.record_http_resume_identity(&plan.task_id, "!", false)
+                .await
+                .unwrap();
+            db.insert_segments(&plan.task_id, &[(0, 0, 9)])
+                .await
+                .unwrap();
+            db.update_segment_progress(&plan.task_id, 0, 7)
+                .await
+                .unwrap();
+            let edit = edit_for_move(&db, &plan).await;
             plan.publish(&db, &CancellationToken::new()).await.unwrap();
             db.commit_task_edit(&edit, Some(&mut plan)).await.unwrap();
             let stored = db.load_cleanup_task(&plan.task_id).await.unwrap().unwrap();
             assert_eq!(stored.save_dir, plan.new_dir);
             if publish_partial {
                 assert_eq!(stored.http_partial_name, new_partial);
+                assert_eq!(db.http_resume_identity(&plan.task_id).await.unwrap(), "!");
+                let segments = db.load_segments(&plan.task_id).await.unwrap();
+                assert_eq!(segments[0].downloaded_bytes, 7);
                 assert_eq!(
                     std::fs::read(Path::new(&plan.new_dir).join(new_partial)).unwrap(),
                     b"partial",
                 );
             } else {
                 assert!(stored.http_partial_name.is_empty());
+                assert!(
+                    db.http_resume_identity(&plan.task_id)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(db.load_segments(&plan.task_id).await.unwrap().is_empty());
                 assert_eq!(
                     std::fs::read(Path::new(&plan.new_dir).join(old_partial)).unwrap(),
                     b"foreign",
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_video_checkpoint_survives_relocation_recovery() {
+        for committed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut plan = move_fixture(root.path(), "video.mp4");
+            let (source, target) = plan.pairs[0].clone();
+            std::fs::write(&source, b"raw video").unwrap();
+            let db = Db::connect("sqlite::memory:").await.unwrap();
+            db.seed_builtin_queues().await.unwrap();
+            db.insert_task(
+                &plan.task_id,
+                "https://example.com/video.mp4",
+                &plan.old_name,
+                &plan.old_dir,
+                1,
+                9,
+                "",
+                crate::model::MAIN_QUEUE_ID,
+                "",
+                2,
+            )
+            .await
+            .unwrap();
+            db.record_dash_pair_video_output(&plan.task_id, &source, 9, "")
+                .await
+                .unwrap();
+            let edit = edit_for_move(&db, &plan).await;
+            plan.publish(&db, &CancellationToken::new()).await.unwrap();
+            if committed {
+                db.commit_task_edit(&edit, Some(&mut plan)).await.unwrap();
+            }
+            let key = plan.key();
+            drop(plan);
+            recover(&db).await.unwrap();
+
+            let (kept, removed) = if committed {
+                (target, source)
+            } else {
+                (source, target)
+            };
+            assert_eq!(std::fs::read(&kept).unwrap(), b"raw video");
+            assert!(!removed.exists());
+            assert_eq!(
+                db.validated_pair_video_bytes(&edit.original.task_id, &kept)
+                    .await
+                    .unwrap(),
+                Some(9),
+            );
+            assert_eq!(db.get_config(&key).await.unwrap(), None);
         }
     }
 

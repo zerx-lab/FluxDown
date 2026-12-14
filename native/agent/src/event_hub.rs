@@ -1,11 +1,11 @@
 //! agent 自有状态与 daemon 缓存的原子投影和事件序列。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, DaemonEvent, DaemonSnapshot, EventFrame, ServiceEvent, Snapshot,
-    SnapshotBody, WsServerMsg, apply_agent_event,
+    SnapshotBody, TaskDto, WsServerMsg, apply_agent_event,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -22,6 +22,7 @@ struct AgentEventState {
     snapshot: AgentSnapshot,
     /// Sequence of a real transition into a new run, not a completion snapshot.
     recent_task_runs: VecDeque<ObservedTaskRun>,
+    failure_annotations: FailureAnnotations,
     #[cfg(all(feature = "desktop", any(windows, test)))]
     tray: TrayRound,
 }
@@ -110,6 +111,127 @@ impl AgentEventState {
             started: self.sequence,
             completed: false,
         });
+    }
+}
+
+#[derive(Default)]
+struct FailureAnnotations(HashMap<String, FailureAnnotation>);
+
+struct FailureAnnotation {
+    url: String,
+    revision: Option<i64>,
+    original: String,
+    instruction: String,
+    seen_in_replacement: bool,
+}
+
+impl FailureAnnotations {
+    fn apply(
+        &mut self,
+        task_id: &str,
+        status: i32,
+        url: &str,
+        revision: Option<i64>,
+        message: &mut String,
+        replacement: bool,
+    ) {
+        if let Some(annotation) = self.0.get_mut(task_id) {
+            if status == 4
+                && url == annotation.url
+                && revision == annotation.revision
+                && *message == annotation.original
+            {
+                message.clone_from(&annotation.instruction);
+                annotation.seen_in_replacement = replacement;
+            } else {
+                self.0.remove(task_id);
+            }
+        }
+    }
+
+    fn apply_row(&mut self, task: &mut TaskDto, replacement: bool) {
+        self.apply(
+            &task.task_id,
+            task.status,
+            &task.url,
+            task.offline_failure_revision,
+            &mut task.error_message,
+            replacement,
+        );
+    }
+
+    fn touches_annotated_task(&self, event: &AgentEvent) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        match event {
+            AgentEvent::Daemon(DaemonEvent::TaskChanged(task)) => {
+                self.0.contains_key(&task.task_id)
+            }
+            AgentEvent::Daemon(DaemonEvent::TasksChanged(tasks)) => {
+                tasks.iter().any(|task| self.0.contains_key(&task.task_id))
+            }
+            AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TaskProgress {
+                task_id, ..
+            })) => self.0.contains_key(task_id),
+            _ => false,
+        }
+    }
+
+    fn replace_tasks(&mut self, tasks: &mut [TaskDto]) {
+        for task in tasks {
+            self.apply_row(task, true);
+        }
+        self.0
+            .retain(|_, annotation| std::mem::take(&mut annotation.seen_in_replacement));
+    }
+
+    fn apply_event(&mut self, event: &mut AgentEvent, daemon: &DaemonSnapshot) {
+        if self.0.is_empty() {
+            return;
+        }
+        match event {
+            AgentEvent::DaemonSnapshotReplaced(snapshot)
+            | AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(snapshot))
+                if snapshot.task_total.is_none() =>
+            {
+                self.replace_tasks(&mut snapshot.tasks);
+            }
+            AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TasksSnapshot { tasks })) => {
+                self.replace_tasks(tasks);
+            }
+            AgentEvent::Daemon(DaemonEvent::TaskChanged(task)) => self.apply_row(task, false),
+            AgentEvent::Daemon(DaemonEvent::TasksChanged(tasks)) => {
+                for task in tasks {
+                    self.apply_row(task, false);
+                }
+            }
+            AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TaskProgress {
+                task_id,
+                status,
+                url,
+                error_message,
+                ..
+            })) if self.0.contains_key(task_id.as_str()) => {
+                let task = daemon.task(task_id);
+                let url = if url.is_empty() {
+                    task.map_or("", |task| task.url.as_str())
+                } else {
+                    url.as_str()
+                };
+                let revision = task.and_then(|task| task.offline_failure_revision);
+                self.apply(task_id, *status, url, revision, error_message, false);
+            }
+            AgentEvent::Daemon(DaemonEvent::TaskDeleted { task_id }) => {
+                self.0.remove(task_id);
+            }
+            AgentEvent::Daemon(DaemonEvent::TasksDeleted { task_ids }) => {
+                for task_id in task_ids {
+                    self.0.remove(task_id);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -477,6 +599,7 @@ impl AgentEventHub {
                 sequence: 0,
                 snapshot,
                 recent_task_runs: VecDeque::new(),
+                failure_annotations: FailureAnnotations::default(),
                 #[cfg(all(feature = "desktop", any(windows, test)))]
                 tray: TrayRound::default(),
             })),
@@ -811,13 +934,31 @@ impl AgentEventHub {
         }
     }
 
-    /// 先更新完整投影，再递增 sequence 并广播。广播 / 线上形态里的整表替换换成头或重载宣告
-    /// （[`AgentEvent::into_wire`]），任何一帧都不随任务数增长；订阅者经 `system.taskPage`
-    /// 分页取表，进程内消费者读 [`Self::inspect`] 的完整投影。
+    /// 在同一临界区内更新完整投影与 sequence，再广播。线上整表替换换成头或重载宣告
+    /// （[`AgentEvent::into_wire`]）；订阅者经 `system.taskPage` 分页取表，进程内消费者
+    /// 读 [`Self::inspect`] 的完整投影。
     pub fn publish(&self, event: AgentEvent) -> Arc<EventFrame> {
         let mut state = lock_or_recover(&self.state);
+        self.publish_locked(&mut state, event)
+    }
+
+    fn publish_locked(
+        &self,
+        state: &mut AgentEventState,
+        mut event: AgentEvent,
+    ) -> Arc<EventFrame> {
+        let offline = self.offline_events.receiver_count() > 0;
+        // The renewal observer needs raw errors and unpaged reconnect snapshots.
+        let original = (offline
+            && (event.replaces_daemon_snapshot()
+                || state.failure_annotations.touches_annotated_task(&event)))
+        .then(|| event.clone());
+
         state.sequence = state.sequence.saturating_add(1);
         state.observe_run_transitions(&event);
+        state
+            .failure_annotations
+            .apply_event(&mut event, &state.snapshot.daemon);
         apply_agent_event(&mut state.snapshot, &event);
         #[cfg(all(feature = "desktop", any(windows, test)))]
         {
@@ -830,25 +971,29 @@ impl AgentEventHub {
             tray.sequence = *sequence;
             tray.apply(&event, &mut snapshot.daemon);
         }
-        let forward_offline = offline && original.is_none();
-        if let Some(original) = original {
-            // Observe authoritative failures at this sequence, including the
-            // complete reconnect snapshot before wire truncation.
-            drop(self.offline_events.send(Arc::new(EventFrame {
-                epoch: state.epoch.clone(),
-                sequence: state.sequence,
-                previous: None,
-                event: ServiceEvent::Agent(original),
-            })));
-        }
         let frame = Arc::new(EventFrame {
             epoch: state.epoch.clone(),
             sequence: state.sequence,
             previous: None,
             event: ServiceEvent::Agent(event.into_wire()),
         });
-        if forward_offline {
-            drop(self.offline_events.send(Arc::clone(&frame)));
+        if offline {
+            let offline_frame = if let Some(original) = original {
+                Arc::new(EventFrame {
+                    epoch: frame.epoch.clone(),
+                    sequence: frame.sequence,
+                    previous: None,
+                    event: ServiceEvent::Agent(original),
+                })
+            } else {
+                Arc::clone(&frame)
+            };
+            if self.offline_events.send(offline_frame).is_err() {
+                tracing::trace!(
+                    sequence = frame.sequence,
+                    "last offline event subscriber disconnected"
+                );
+            }
         }
         // 无订阅者时快照仍需更新，但无需入队，也不逐事件刷生命周期日志。
         if self.events.receiver_count() > 0 && self.events.send(Arc::clone(&frame)).is_err() {
@@ -1390,6 +1535,52 @@ mod tests {
             UPGRADE,
         );
         assert_eq!(offline_error(&hub).as_deref(), Some(OFFLINE_ERROR));
+        Ok(())
+    }
+
+    #[test]
+    fn annotated_failure_retry_keeps_event_and_run_sequences() -> Result<(), serde_json::Error> {
+        let (hub, mut task) = annotated_offline_failure()?;
+        let mut offline = hub.subscribe_offline();
+        let mut client = hub.subscribe();
+        let failed = hub.apply_daemon_event(DaemonEvent::TaskChanged(task.clone()));
+        for (frame, message) in [
+            (offline.try_recv().expect("raw failure"), OFFLINE_ERROR),
+            (client.try_recv().expect("annotated failure"), UPGRADE),
+        ] {
+            assert_eq!(frame.sequence, failed.sequence);
+            assert!(matches!(
+                &frame.event,
+                ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(row)))
+                    if row.error_message == message
+            ));
+        }
+
+        task.status = 1;
+        task.error_message.clear();
+        let started = hub.apply_daemon_event(DaemonEvent::TaskChanged(task.clone()));
+        assert!(
+            hub.completed_run_after("offline", failed.sequence)
+                .is_none()
+        );
+        task.status = 3;
+        let completed = hub.apply_daemon_event(DaemonEvent::TaskChanged(task));
+        let (run, sequence) = hub
+            .completed_run_after("offline", failed.sequence)
+            .expect("completed retry");
+        assert_eq!(run, format!("{}:{}", started.epoch, started.sequence));
+        assert_eq!(sequence, completed.sequence);
+        for mut receiver in [offline, client] {
+            for (expected, status) in [(&started, 1), (&completed, 3)] {
+                let frame = receiver.try_recv().expect("retry transition");
+                assert_eq!(frame.sequence, expected.sequence);
+                assert!(matches!(
+                    &frame.event,
+                    ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(row)))
+                        if row.status == status && row.error_message.is_empty()
+                ));
+            }
+        }
         Ok(())
     }
 

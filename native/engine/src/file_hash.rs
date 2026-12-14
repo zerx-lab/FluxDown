@@ -461,7 +461,7 @@ impl PersistentFileVersion {
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
         };
-        let identity = handle_file_identity(file)?;
+        let identity = windows_file_info(file)?;
         let mut info = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
         // SAFETY: the file handle is live and the buffer is sized for FileBasicInfo.
         if unsafe {
@@ -478,7 +478,11 @@ impl PersistentFileVersion {
         // SAFETY: the successful query initialized the complete buffer.
         let info = unsafe { info.assume_init() };
         Ok(Self::Windows {
-            identity,
+            identity: (
+                identity.dwVolumeSerialNumber,
+                identity.nFileIndexHigh,
+                identity.nFileIndexLow,
+            ),
             len,
             modified: info.LastWriteTime,
             changed: info.ChangeTime,
@@ -526,16 +530,6 @@ pub(crate) fn file_identity(
         let _ = (path, require_hardlinks);
         Err(std::io::ErrorKind::Unsupported.into())
     }
-}
-
-#[cfg(windows)]
-fn handle_file_identity(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
-    let info = windows_file_info(file)?;
-    Ok((
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    ))
 }
 
 #[cfg(windows)]
