@@ -449,6 +449,7 @@ mod tests {
                     Ok(DownloadsResult::TaskEditInfo(Box::new(TaskEditSnapshot {
                         task_id: task_id.clone(),
                         url: "https://example.com/notice.pdf".to_owned(),
+                        browser_source: None,
                         revision: "snapshot-revision".to_owned(),
                         save_dir: self.submitted_dir.unwrap_or(SOURCE).to_owned(),
                         file_name: "notice.pdf".to_owned(),
