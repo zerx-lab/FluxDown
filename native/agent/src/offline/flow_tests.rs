@@ -478,6 +478,12 @@ struct Fixture {
 
 impl Fixture {
     async fn start(logged_in: bool) -> Self {
+        let fixture = Self::new(logged_in).await;
+        tokio::spawn(fixture.service.clone().run(fixture.cancel.clone()));
+        fixture
+    }
+
+    async fn new(logged_in: bool) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let mock = Arc::new(Mock {
@@ -540,7 +546,6 @@ impl Fixture {
             store,
         ));
         let cancel = CancellationToken::new();
-        tokio::spawn(service.clone().run(cancel.clone()));
         Self {
             service,
             daemon,
@@ -1391,6 +1396,43 @@ async fn offline_renewal_uses_the_lookup_failure_instead_of_delayed_progress() {
     assert_eq!(calls[0]["expectedFailureRevision"], 2);
     let queries = fixture.mock.url_queries.lock().unwrap();
     assert_eq!(queries[1].get("exclude").map(String::as_str), Some("d1"));
+}
+
+#[tokio::test]
+async fn offline_renewal_observer_recovers_already_projected_failure_once() {
+    let fixture = Fixture::new(true).await;
+    let [id, other]: [String; 2] = fixture
+        .service
+        .fetch(fixture.fetch_all())
+        .await
+        .unwrap()
+        .task_ids
+        .try_into()
+        .unwrap();
+    fixture.daemon.failure_revision.store(2, Ordering::SeqCst);
+    fixture.reconnect_failed(&id, "HTTP 403", 2);
+
+    let observer = tokio::spawn(fixture.service.clone().run(fixture.cancel.clone()));
+    let method = method::DAEMON_TASK_RENEW_OFFLINE;
+    let calls = fixture.wait_for(method, 1).await;
+    assert_eq!(calls[0]["taskId"], id);
+    assert_eq!(calls[0]["expectedFailureRevision"], 2);
+    fixture.wait_for_domain(&id, "d3").await;
+
+    fixture.reconnect_failed(&id, "HTTP 403", 2);
+    fixture.progress(&id, 4, "HTTP 403");
+    // A different task's renewal shows the observer processed the queued notifications.
+    fixture.fail(&other, "HTTP 403");
+    let calls = fixture.wait_for(method, 2).await;
+    assert_eq!(calls[1]["taskId"], other);
+    fixture.wait_for_domain(&other, "d4").await;
+
+    fixture.cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), observer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixture.daemon.calls_of(method).await.len(), 2);
 }
 
 #[tokio::test]

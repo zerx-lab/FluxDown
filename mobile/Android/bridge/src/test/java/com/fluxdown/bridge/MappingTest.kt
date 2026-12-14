@@ -406,6 +406,7 @@ class MappingTest {
     ) = TaskDto(
         taskId = "t1", url = "https://example.com/a.bin", originUrl = "", fileName = "a.bin", saveDir = "/data",
         status = status, downloadedBytes = 5, totalBytes = 10, errorMessage = "", createdAt = 1_700_000_000,
+        offlineFailureRevision = if (status == 4) 3_000_000_000L else null,
         completedAt = 0, queueId = "main", groupId = "", rssSourceId = "", fileMissing = false,
         isDirectory = isDirectory, autoRoute = "",
         sourceCdn = 1, sourceProxy = 2, sourceNic = 3, uploadedBytes = 0, seedingStatus = seeding,

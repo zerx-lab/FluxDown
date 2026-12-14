@@ -229,6 +229,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     offline_delivery TEXT NOT NULL DEFAULT '',
     offline_renewal_revoked INTEGER NOT NULL DEFAULT 0,
     offline_audio_cleanup TEXT NOT NULL DEFAULT '',
+    audio_partial_version TEXT NOT NULL DEFAULT '',
     offline_failure_revision BIGINT NOT NULL DEFAULT 0,
     offline_failure_audio INTEGER NOT NULL DEFAULT 0,
     category_route TEXT NOT NULL DEFAULT '',
@@ -544,6 +545,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     offline_delivery TEXT NOT NULL DEFAULT '',
     offline_renewal_revoked INTEGER NOT NULL DEFAULT 0,
     offline_audio_cleanup TEXT NOT NULL DEFAULT '',
+    audio_partial_version TEXT NOT NULL DEFAULT '',
     offline_failure_revision BIGINT NOT NULL DEFAULT 0,
     offline_failure_audio INTEGER NOT NULL DEFAULT 0,
     category_route TEXT NOT NULL DEFAULT '',
@@ -1076,7 +1078,7 @@ fn task_from_row(row: &AnyRow) -> Result<TaskInfo, sqlx::Error> {
     })
 }
 
-const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, is_directory, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, edit_properties, html_only, exists_decision, request_method";
+const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, is_directory, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, edit_properties, html_only, exists_decision, request_method, offline_failure_revision";
 
 /// 新建任务的完整落库行（[`Db::insert_new_tasks`]）。
 ///
@@ -2028,6 +2030,8 @@ impl Db {
         )
         .await?;
         self.add_column_if_missing("tasks", "offline_audio_cleanup", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing("tasks", "audio_partial_version", "TEXT NOT NULL DEFAULT ''")
             .await?;
         self.add_column_if_missing(
             "tasks",
@@ -3932,12 +3936,53 @@ impl Db {
     }
 
     pub(crate) async fn record_audio_partial(&self, task: &str, name: &str) -> Result<(), DbError> {
-        sqlx::query("UPDATE tasks SET audio_partial_name = $1 WHERE id = $2")
-            .bind(name)
-            .bind(task)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE tasks SET audio_partial_name = $1, audio_partial_version = '' WHERE id = $2",
+        )
+        .bind(name)
+        .bind(task)
+        .execute(&self.pool)
+        .await?;
         Ok(())
+    }
+
+    pub(crate) async fn checkpoint_audio_partial(
+        &self,
+        task: &str,
+        path: &Path,
+    ) -> Result<(), DbError> {
+        let version = crate::file_hash::PersistentFileVersion::capture(path).await?;
+        let encoded = version
+            .map(|v| serde_json::to_string(&v))
+            .transpose()
+            .map_err(|e| DbError::InvalidConfig(e.to_string()))?
+            .unwrap_or_default();
+        sqlx::query(
+            "UPDATE tasks SET audio_partial_version = $1 WHERE id = $2 AND audio_partial_name = $3",
+        )
+        .bind(encoded)
+        .bind(task)
+        .bind(crate::output::file_name(path)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn verified_audio_partial(
+        &self,
+        task: &str,
+        path: &Path,
+    ) -> Result<Option<crate::file_hash::PersistentFileVersion>, DbError> {
+        let raw: Option<String> = sqlx::query_scalar("SELECT audio_partial_version FROM tasks WHERE id = $1 AND audio_partial_name = $2 AND audio_partial_version <> ''")
+            .bind(task).bind(crate::output::file_name(path)?).fetch_optional(&self.pool).await?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let expected = serde_json::from_str::<crate::file_hash::PersistentFileVersion>(&raw)
+            .map_err(|e| DbError::InvalidConfig(e.to_string()))?;
+        Ok(crate::file_hash::PersistentFileVersion::capture(path)
+            .await?
+            .filter(|v| v == &expected))
     }
 
     /// Retire the audio layout and its ownership before any video rows are saved.

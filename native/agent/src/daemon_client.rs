@@ -348,7 +348,17 @@ pub(crate) enum DaemonCallFailure {
 impl DaemonCallFailure {
     pub(crate) fn into_object(self) -> RpcErrorObject {
         match self {
-            Self::NotSent(error) | Self::Rejected(error) | Self::Uncertain(error) => error,
+            Self::Rejected(error) => error,
+            Self::NotSent(error) | Self::Uncertain(error)
+                if !error
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data.code == ApplicationErrorCode::Unavailable) =>
+            {
+                error
+            }
+            Self::NotSent(_) => not_dispatched_object(),
+            Self::Uncertain(_) => reply_lost_object(),
         }
     }
 }
@@ -1819,6 +1829,10 @@ pub enum DaemonClientError {
 
 fn unavailable_error() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+}
+
+fn unavailable_object() -> RpcErrorObject {
+    RpcErrorObject::application("daemon unavailable", unavailable_error())
 }
 
 fn not_dispatched_object() -> RpcErrorObject {

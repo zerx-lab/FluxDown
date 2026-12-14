@@ -61,7 +61,8 @@ struct SnapshotMappingTests {
     @Test func taskMappingCarriesBtLimitsAndSuperSeeding() {
         let dto = TaskDto(
             taskId: "t", url: "magnet:?xt=urn:btih:x", originUrl: "", fileName: "f", saveDir: "/d",
-            status: 3, downloadedBytes: 0, totalBytes: 0, errorMessage: "", createdAt: 0, completedAt: 0,
+            status: 3, downloadedBytes: 0, totalBytes: 0, errorMessage: "",
+            offlineFailureRevision: nil, createdAt: 0, completedAt: 0,
             queueId: "", groupId: "", rssSourceId: "", fileMissing: false, isDirectory: true, autoRoute: "",
             sourceCdn: 0, sourceProxy: 0, sourceNic: 0, uploadedBytes: 0, seedingStatus: 1,
             seedingMessage: "", seedingTimeSecs: 0, btSequential: true, btFirstLastPiecesFirst: false,

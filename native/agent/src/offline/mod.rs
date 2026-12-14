@@ -38,7 +38,7 @@ use fluxdown_protocol::{
     OfflineFetchParams, OfflineFetchResultDto, OfflineHttpRequestDto, OfflineListParams,
     OfflinePhase, OfflineQuotaDto, OfflineSourceKind, OfflineTaskDto, OfflineTaskPageDto,
     ResolvePreviewRequest, ResolveSourceResponse, RpcErrorData, RpcErrorObject, ServiceEvent,
-    SiteAuthCredentialDto, WsServerMsg, method,
+    SiteAuthCredentialDto, TaskDto, WsServerMsg, method,
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use reqwest::Method;
@@ -963,6 +963,16 @@ impl OfflineService {
         let cancel = cancel.child_token();
         let mut frames = self.events.subscribe_offline();
         let mut queue = renew::Queue::default();
+        {
+            // The daemon may have projected failures before the observer started.
+            let state = self.state.lock().await;
+            let bindings = &state.offline_bindings;
+            if !bindings.is_empty() {
+                self.events.inspect(|snapshot| {
+                    Self::reconcile_snapshot(&snapshot.daemon.tasks, bindings, &mut queue);
+                });
+            }
+        }
         let mut pending = FuturesUnordered::new();
         // Do not park the observer behind a state write while it owns the
         // renewal futures that need to keep making progress.
@@ -975,21 +985,9 @@ impl OfflineService {
                 }
             }
         });
+        // Drain the startup queue even if no frames arrive after subscription.
+        let mut first = None;
         'observe: loop {
-            let first = tokio::select! {
-                () = cancel.cancelled() => break,
-                frame = frames.recv() => Some(frame.map_err(|error| match error {
-                    RecvError::Closed => TryRecvError::Closed,
-                    RecvError::Lagged(skipped) => TryRecvError::Lagged(skipped),
-                })),
-                Some((local_id, changed)) = pending.next() => {
-                    queue.completed(local_id);
-                    if changed == Some(true) {
-                        save.send_replace(());
-                    }
-                    None
-                }
-            };
             // 同一次失败常同时带来进度帧与任务事实两条事件，先合并已到达的通知。
             let buffered = frames.len();
             let batch = first
@@ -1017,6 +1015,20 @@ impl OfflineService {
                     (local_id, changed)
                 });
             }
+            first = tokio::select! {
+                () = cancel.cancelled() => break,
+                frame = frames.recv() => Some(frame.map_err(|error| match error {
+                    RecvError::Closed => TryRecvError::Closed,
+                    RecvError::Lagged(skipped) => TryRecvError::Lagged(skipped),
+                })),
+                Some((local_id, changed)) = pending.next() => {
+                    queue.completed(local_id);
+                    if changed == Some(true) {
+                        save.send_replace(());
+                    }
+                    None
+                }
+            };
         }
         cancel.cancel();
         while let Some((_, changed)) = pending.next().await {
@@ -1030,24 +1042,32 @@ impl OfflineService {
         }
     }
 
+    fn reconcile_snapshot(
+        tasks: &[TaskDto],
+        bindings: &BTreeMap<String, OfflineBinding>,
+        queue: &mut renew::Queue,
+    ) {
+        // Progress retires a finished renewal. Its next failure may be
+        // visible only in this snapshot, even at the same primary URL.
+        for task in tasks {
+            if task.status != 4 {
+                queue.restarted(&task.task_id);
+            } else if bindings.contains_key(&task.task_id)
+                && renew::classify(&task.error_message).is_some()
+            {
+                queue.reconnected(&task.task_id, task.offline_failure_revision);
+            }
+        }
+    }
+
     async fn observe(&self, event: &ServiceEvent, queue: &mut renew::Queue) -> bool {
         match event {
             ServiceEvent::Agent(
                 AgentEvent::DaemonSnapshotReplaced(snapshot)
                 | AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(snapshot)),
             ) => {
-                // Progress retires a finished renewal. Its next failure may be
-                // visible only in this snapshot, even at the same primary URL.
                 let state = self.state.lock().await;
-                for task in &snapshot.tasks {
-                    if task.status != 4 {
-                        queue.restarted(&task.task_id);
-                    } else if state.offline_bindings.contains_key(&task.task_id)
-                        && renew::classify(&task.error_message).is_some()
-                    {
-                        queue.reconnected(&task.task_id, task.offline_failure_revision);
-                    }
-                }
+                Self::reconcile_snapshot(&snapshot.tasks, &state.offline_bindings, queue);
             }
             ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::Engine(
                 WsServerMsg::TaskProgress {

@@ -1376,6 +1376,10 @@ async fn download_track_coordinated(
     )
     .await;
 
+    if result.is_err() && role == DashTrack::Audio {
+        p.db.checkpoint_audio_partial(&p.task_id, &temp_path)
+            .await?;
+    }
     match result {
         Ok(final_total) => {
             // 本轨完成：段行使命结束，清掉（下一轨/完成态不再引用）。
@@ -3068,6 +3072,10 @@ async fn download_track(
         last_modified,
     )
     .await;
+    if result.is_err() && resume_track.is_some() && role == DashTrack::Audio {
+        p.db.checkpoint_audio_partial(&p.task_id, &temp_path)
+            .await?;
+    }
     if result.is_err() && resume_track.is_none() {
         if role == DashTrack::Audio {
             if let Err(error) =

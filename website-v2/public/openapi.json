@@ -7048,6 +7048,14 @@
             "type": "boolean",
             "description": "The completed primary artifact is a directory; never inferred from its name."
           },
+          "offlineFailureRevision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Distinguishes failures of successive attempts at the same delivery URL."
+          },
           "originUrl": {
             "type": "string",
             "description": "展示用原始来源链接（空 = 用 `url`）。`.torrent` 任务的 `url` 是\n`torrent-file://local` 哨兵，客户端「复制链接」应优先取本字段。"

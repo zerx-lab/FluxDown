@@ -18726,6 +18726,9 @@ impl DownloadManager {
             return Ok(());
         }
         self.check_file_clear_path_edit(&t)?;
+        recover_offline_audio(&self.db, task_id)
+            .await
+            .map_err(|e| e.to_string())?;
         // 名字未变时上面已直接放行：`out=` 等入口落库的未清洗原名（起跑前尚未被下载器改写）
         // 原样确认不应报错。
         if naming::sanitize_filename(new_name) != new_name {
@@ -19311,22 +19314,30 @@ impl DownloadManager {
         } else {
             None
         };
-        if audio_lease.is_none() {
-            files.audio_paths[0] = None;
-        }
-        // A retained video fixes the next audio path. Carry the old object's
-        // version across the commit; a matching name alone never permits unlink.
-        let cleanup = if video_bytes.is_some()
+        // A lease excludes other writers now, not a replacement since the last write.
+        let cleanup = if audio_lease.is_some()
             && let Some(path) = files.audio_paths[0].take()
         {
-            let version = crate::file_hash::PersistentFileVersion::capture(&path)
+            let Some(version) = self
+                .db
+                .verified_audio_partial(task_id, &path)
                 .await
-                .map_err(|e| e.to_string())?
-                .ok_or("unverified-audio-partial")?;
-            serde_json::to_string(&(path, version)).map_err(|e| e.to_string())?
+                .map_err(db_error)?
+            else {
+                return Ok(OfflineRenewalOutcome::TargetChanged);
+            };
+            if video_bytes.is_some() {
+                serde_json::to_string(&(path, version)).map_err(|e| e.to_string())?
+            } else {
+                files.audio_paths[0] = Some(path);
+                String::new()
+            }
         } else {
             String::new()
         };
+        if audio_lease.is_none() {
+            files.audio_paths[0] = None;
+        }
         if !self
             .db
             .reset_offline_delivery(
@@ -25497,6 +25508,7 @@ mod tests {
         let audio = dir.join("file.audio.m4a.fdownloading");
         std::fs::write(&primary, b"video").unwrap();
         std::fs::write(&audio, b"audio").unwrap();
+        db.checkpoint_audio_partial(id, &audio).await.unwrap();
         sqlx::query(
             "CREATE TRIGGER reject_checkpoint_reset BEFORE DELETE ON config
              WHEN OLD.key = 'hls_filter_offline-atomic'
@@ -25561,6 +25573,7 @@ mod tests {
         let audio = dir.join("file.audio.m4a.fdownloading");
         std::fs::write(&unrelated, b"someone else's file").unwrap();
         std::fs::write(&audio, b"old audio").unwrap();
+        db.checkpoint_audio_partial(id, &audio).await.unwrap();
 
         let mut manager = sched_manager(&db, 1);
         let _progress = manager.take_progress_rx().unwrap();
@@ -25583,6 +25596,26 @@ mod tests {
         assert_eq!(stale.unwrap(), OfflineRenewalOutcome::TargetChanged);
         assert_eq!(db.load_segments(id).await.unwrap()[0].downloaded_bytes, 4);
         assert_eq!(std::fs::read(&audio).unwrap(), b"old audio");
+
+        std::fs::rename(&audio, dir.join("previous-audio")).unwrap();
+        std::fs::write(&audio, b"unrelated").unwrap();
+        assert_eq!(
+            manager
+                .renew_offline_delivery(
+                    id,
+                    1,
+                    None,
+                    Some(new_source("https://example.com/new-audio"))
+                )
+                .await
+                .unwrap(),
+            OfflineRenewalOutcome::TargetChanged
+        );
+        assert_eq!(std::fs::read(&audio).unwrap(), b"unrelated");
+        assert_eq!(db.load_segments(id).await.unwrap()[0].downloaded_bytes, 4);
+        std::fs::remove_file(&audio).unwrap();
+        std::fs::rename(dir.join("previous-audio"), &audio).unwrap();
+        db.checkpoint_audio_partial(id, &audio).await.unwrap();
 
         // Replace the video with an identically sized file and preserve its
         // mtime, so neither length nor mtime can detect the substitution.
@@ -25858,7 +25891,15 @@ mod tests {
             if id == "replaced" {
                 std::fs::rename(&path, dir.0.join("old")).unwrap();
                 std::fs::write(&path, b"new").unwrap();
-                assert!(recover_offline_audio(&db, id).await.is_err());
+                let mut manager = sched_manager(&db, 1);
+                assert!(manager.rename_task(id, "renamed.bin").await.is_err());
+                let destination = dir.0.join("moved");
+                let patch = crate::task_edit::storage_move(&db, id, destination.to_str().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(manager.begin_task_edit(patch).await.is_err());
+                assert_eq!(db.offline_audio_cleanup(id).await.unwrap(), intent);
                 assert_eq!(std::fs::read(&path).unwrap(), b"new");
                 continue;
             }
