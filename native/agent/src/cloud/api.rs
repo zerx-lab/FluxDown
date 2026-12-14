@@ -4,6 +4,7 @@ use reqwest::Method;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::client::CloudRequestFailure;
 use super::{CloudClient, CloudError};
 
 /// 分享嗅探规则的请求总超时：略小于扩展侧等待的 60 s。
@@ -888,6 +889,7 @@ impl CloudApi {
             .await
     }
 
+    /// 建任务不在 401 后重发；上传种子可用单独的总超时。取消时用 `may_have_sent` 判断是否可能已送达。
     pub(crate) async fn offline_create<P: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         path: &str,
@@ -895,7 +897,7 @@ impl CloudApi {
         epoch: super::client::RequestEpoch,
         timeout: Option<std::time::Duration>,
         may_have_sent: &mut bool,
-    ) -> Result<R, CloudError> {
+    ) -> Result<R, CloudRequestFailure> {
         self.client
             .authenticated_create_epoch(
                 path,

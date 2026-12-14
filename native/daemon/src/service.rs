@@ -3348,12 +3348,8 @@ fn actor_error(error: ActorCallError) -> RpcErrorObject {
             RpcErrorObject::application(
                 "config revision conflict",
                 RpcErrorData {
-                    code: ApplicationErrorCode::Conflict,
-                    retryable: false,
-                    field: None,
                     revision: Some(current),
-                    plugin_detail: None,
-                    reason: None,
+                    ..RpcErrorData::new(ApplicationErrorCode::Conflict, false)
                 },
             )
         }
@@ -3419,12 +3415,8 @@ fn invalid_argument(field: &str, message: &str) -> RpcErrorObject {
     RpcErrorObject::application(
         message,
         RpcErrorData {
-            code: ApplicationErrorCode::InvalidArgument,
-            retryable: false,
             field: Some(field.to_owned()),
-            revision: None,
-            plugin_detail: None,
-            reason: None,
+            ..RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
         },
     )
 }

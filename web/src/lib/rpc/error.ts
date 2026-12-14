@@ -72,8 +72,12 @@ export function transportError(
     data: { code: appCode, retryable: true },
     requestDelivery,
     method,
+    replyLost,
   })
 }
+
+/** Only local failures have this type; a peer can send the same numeric code. */
+export class TransportError extends RpcError {}
 
 /** 任意抛出值 → 可展示文本（`{e:#}` 风格：优先 Error.message）。 */
 export function errorMessage(error: unknown): string {

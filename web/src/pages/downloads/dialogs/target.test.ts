@@ -357,7 +357,7 @@ describe('目标列表', () => {
   test('dispatches a large range in order without queueing against an in-flight request', async () => {
     const urls = Array.from({ length: 600 }, (_, index) => `https://example.com/${index}.zip`)
     const seen: string[] = []
-    const failure = new Error('device rejected this URL')
+    const failure = new RpcError({ code: -32000, message: 'invalid URL', data: { code: 'invalidArgument', retryable: false, dispatchNotDelivered: true } })
     let busy = false
     const result = await dispatchSequentially(urls, async (url) => {
       if (busy) throw new Error('gateway lane full')
@@ -366,6 +366,7 @@ describe('目标列表', () => {
       busy = false
       seen.push(url)
       if (url === urls[127]) throw failure
+      return `task-${url}`
     }, new AbortController().signal, () => {})
     expect(seen).toEqual(urls)
     expect(result).toEqual({ ok: 599, failed: [{ item: urls[127], reason: failure }], uncertain: [], unsent: [], disconnected: false })

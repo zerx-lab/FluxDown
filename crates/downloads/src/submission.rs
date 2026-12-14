@@ -1394,6 +1394,48 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_remote_receipt_is_not_reported_as_an_ordinary_failure() -> Result<(), I18nError> {
+        let catalog = I18nCatalog::load_embedded()?;
+        let translator = catalog.translator("en");
+        let calls = RefCell::new(Vec::new());
+        let report = block_on(run_submission(
+            NewDownloadSubmission::Remote(remote(
+                DispatchTarget::Paired("peer".to_owned()),
+                &["https://a/refused", "https://a/unconfirmed"],
+                None,
+            )),
+            |command| {
+                let result = match command {
+                    DownloadsCommand::LinkDispatch(params) => {
+                        let error = if params.url.ends_with("refused") {
+                            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                                .confirm_dispatch_rejection()
+                        } else {
+                            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                                .with_reason(ErrorReason::PeerOffline)
+                        };
+                        calls.borrow_mut().push(params.url);
+                        Err(error)
+                    }
+                    _ => Ok(DownloadsResult::Unit),
+                };
+                Box::pin(async move { result })
+            },
+            hooks(),
+        ));
+        assert_eq!(
+            calls.into_inner(),
+            ["https://a/refused", "https://a/unconfirmed"]
+        );
+        assert!(report.failed());
+        assert_eq!(
+            report.notice(&translator).message,
+            translator.text("dispatchDeliveryUncertain"),
+        );
+        Ok(())
+    }
+
+    #[test]
     fn all_dispatched_offline_target_mentions_it_will_run_later() -> Result<(), I18nError> {
         let catalog = I18nCatalog::load_embedded()?;
         let translator = catalog.translator("en");

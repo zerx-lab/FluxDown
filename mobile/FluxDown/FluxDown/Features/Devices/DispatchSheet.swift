@@ -82,7 +82,7 @@ enum Dispatcher {
         let url = item.entry.url
         // 独立直连条目 / 挂接直连在线的云条目走局域网直连（一次性投递），否则走云。
         if let fingerprint = target.dispatchFingerprint {
-            _ = try await agent.linkDispatch(
+            try await agent.linkDispatch(
                 LinkDispatchParams(fingerprint: fingerprint, url: url, fileName: item.fileName, saveDir: saveDir)
             )
         } else {
@@ -124,7 +124,7 @@ enum Dispatcher {
                 "downloadToPartial",
                 ["ok": summary.successes, "failed": summary.failures, "device": device]
             )
-            toasts.show(text: partial, tone: .warning)
+            if summary.uncertain == 0 { toasts.show(text: partial, tone: .warning) }
             FluxHaptic.warning.play()
             return partial + "\n" + reason
         }
