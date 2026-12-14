@@ -30542,6 +30542,11 @@ mod tests {
             db.save_audio_url(id, "https://example.com/audio")
                 .await
                 .expect("record audio");
+            if status == 3 {
+                db.record_audio_output(id, &sidecar).await.unwrap();
+            } else {
+                db.record_audio_partial(id, &sidecar).await.unwrap();
+            }
             std::fs::write(dir.join(primary), b"video").expect("write primary");
             std::fs::write(dir.join(&sidecar), b"audio").expect("write sidecar");
             let owner = format!("owner-{id}");
