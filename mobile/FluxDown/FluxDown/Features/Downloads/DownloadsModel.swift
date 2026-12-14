@@ -134,6 +134,7 @@ nonisolated struct TaskItem: Identifiable, Equatable {
     let connectedPeers: Int?
 
     var id: String { task.taskId }
+    var accessibilityRingAction: RingGlyph? { ring == .preparing ? nil : ring }
 }
 
 /// 分区 / 分组标题（视图层解析为文案；与 Android `GroupLabel` 同构）。

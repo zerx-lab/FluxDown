@@ -56,7 +56,7 @@ impl MovePlan {
             }
             let meta = tokio::fs::symlink_metadata(source)
                 .await
-                .map_err(|e| format!("move: {e}"))?;
+                .map_err(source_error)?;
             if meta.is_dir() {
                 tokio::fs::create_dir(target)
                     .await
@@ -161,6 +161,14 @@ async fn remove_entry(path: &std::path::Path) -> Result<(), std::io::Error> {
     }
 }
 
+pub(crate) fn source_error(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        "missing-source-file".into()
+    } else {
+        format!("move: {error}")
+    }
+}
+
 async fn create_destination(
     source: &std::path::Path,
     target: &std::path::Path,
@@ -177,6 +185,12 @@ async fn create_destination(
         {
             create_copy_destination(target).await.map(Some)
         }
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && matches!(tokio::fs::symlink_metadata(source).await, Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Err(source_error(error))
+        }
         Err(error) => Err(format!("move: {error}")),
     }
 }
@@ -191,9 +205,7 @@ async fn create_copy_destination(target: &std::path::Path) -> Result<tokio::fs::
 }
 
 async fn copy_file(source: &std::path::Path, mut output: tokio::fs::File) -> Result<(), String> {
-    let mut input = tokio::fs::File::open(source)
-        .await
-        .map_err(|e| format!("move: {e}"))?;
+    let mut input = tokio::fs::File::open(source).await.map_err(source_error)?;
     tokio::io::copy(&mut input, &mut output)
         .await
         .map_err(|e| format!("move: {e}"))?;

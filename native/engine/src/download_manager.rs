@@ -52,6 +52,7 @@ mod bt_archive;
 #[cfg(feature = "bt")]
 mod bt_storage_ops;
 mod group_dirs;
+mod rename;
 #[cfg(feature = "plugins")]
 mod resolve_route;
 mod retention_grace;
@@ -2139,6 +2140,7 @@ struct PreludeCtx {
     support: crate::file_exists::AskSupport,
     html_only: bool,
     restart_missing: bool,
+    fresh_download: bool,
 }
 
 /// 协议对「文件已存在」询问/跳过的支持程度。
@@ -2503,7 +2505,7 @@ async fn finalize_start_file_name(
             }
         };
         use crate::file_exists::{AskSupport, ExistsDecision};
-        let requires_checksum = !ctx.restart_missing && !params.checksum.is_empty();
+        let requires_checksum = !ctx.fresh_download && !params.checksum.is_empty();
         let mut decision = if existing.is_some() || requires_checksum {
             match params.db.get_exists_decision(&params.task_id).await {
                 Ok(value) => ExistsDecision::from_db(&value),
@@ -2613,7 +2615,7 @@ async fn finalize_start_file_name(
                 unattended: params.unattended,
                 can_prompt: params.selector.can_prompt(),
             };
-            if ctx.restart_missing {
+            if ctx.fresh_download {
                 // Explicit redownload cannot adopt an unrelated file as its result.
                 // An explicit Overwrite still follows the normal new-download policy.
                 if facts.decision == crate::file_exists::ExistsDecision::Skip {
@@ -3488,6 +3490,8 @@ pub struct NewTaskSpec {
     /// 参照文件名（浏览器捕获时浏览器定下的原始名；空 = 无）。`file_name` 是缺类型
     /// 扩展名的显式名时借它的扩展名补全，见 [`naming::complete_extension_offline`]。
     pub name_hint: String,
+    /// Explicit re-download bypasses URL deduplication and file adoption.
+    pub fresh_download: bool,
     /// The supplied name was inferred by the capture source, not chosen by the user.
     pub name_is_hint: bool,
     /// Browser navigation metadata; not used as a request header.
@@ -3653,6 +3657,7 @@ struct PreparedTask {
     origin_url: String,
     save_dir: String,
     file_name: String,
+    fresh_download: bool,
     name_explicit: bool,
     browser_source: Option<crate::task_edit::BrowserSource>,
     /// hint 稍后下载任务的 URL 推断占位名及其「推断」标记；随创建行一并落库。
@@ -3758,6 +3763,7 @@ impl PreparedTask {
             torrent_file_bytes: &self.torrent_file_bytes,
             bt_sequential: self.bt_sequential,
             bt_first_last_pieces_first: self.bt_first_last_pieces_first,
+            fresh_download: self.fresh_download,
             ..Default::default()
         }
     }
@@ -11634,6 +11640,7 @@ impl DownloadManager {
         let properties = crate::task_edit::TaskProperties {
             user_agent: source.properties.user_agent,
             auth_ref: source.properties.auth_ref,
+            fresh_download: source.properties.fresh_download,
             credential_ref: profile
                 .as_ref()
                 .map(|profile| profile.auth_ref.clone())
@@ -11768,9 +11775,9 @@ impl DownloadManager {
         &self,
         specs: &[NewTaskSpec],
     ) -> Result<CreateBatchContext, DbError> {
-        let comparable = specs
-            .iter()
-            .any(|spec| spec.torrent_file_bytes.is_empty() && !spec.url.is_empty());
+        let comparable = specs.iter().any(|spec| {
+            !spec.fresh_download && spec.torrent_file_bytes.is_empty() && !spec.url.is_empty()
+        });
         let dedup = if comparable
             && self.db.get_config("dedup_same_url").await?.as_deref() == Some("true")
         {
@@ -11804,6 +11811,7 @@ impl DownloadManager {
             save_dir,
             file_name,
             name_hint,
+            fresh_download,
             name_is_hint,
             browser_source,
             segments,
@@ -11869,7 +11877,8 @@ impl DownloadManager {
             return PrepareOutcome::Rejected(CreateRejection::UnsupportedProtocol);
         }
         // URL 去重（config `dedup_same_url`，默认关闭）：种子上传没有真实 URL 可比较。
-        if torrent_file_bytes.is_empty()
+        if !fresh_download
+            && torrent_file_bytes.is_empty()
             && !url.is_empty()
             && let Some(active) = &context.dedup
             && let Some(existing_id) = active.get(normalize_url_for_dedup(&url))
@@ -12094,6 +12103,7 @@ impl DownloadManager {
             bt_first_last_pieces_first: is_bt && self.bt_config.first_last_pieces_first,
             category_route,
             request_method,
+            fresh_download,
         }))
     }
 
@@ -13793,6 +13803,7 @@ impl DownloadManager {
                         support,
                         html_only: false,
                         restart_missing: false,
+                        fresh_download: task_properties.fresh_download,
                     }),
                     reserved_set,
                     checksum_prelude,
@@ -14376,12 +14387,19 @@ impl DownloadManager {
         {
             return Err(unavailable());
         }
+        if is_browser_only_scheme(&task.url) || is_browser_only_scheme(&task.origin_url) {
+            return Err(downloader::DownloadError::BrowserRequestRequired);
+        }
         let pending = task.file_clear_state == FileClearState::Pending;
         if task.file_clear_state == FileClearState::RestartPending {
             self.resume_task(task_id).await;
             return Ok(true);
         }
         if !pending && (task.status != 3 || !task.file_missing || is_bt_url(&task.url)) {
+            // A replacement create cannot replay the captured request body.
+            if !task.request_method.is_empty() {
+                return Err(downloader::DownloadError::BrowserRequestRequired);
+            }
             return Ok(false);
         }
         if pending {
@@ -15782,6 +15800,7 @@ impl DownloadManager {
                         support,
                         html_only,
                         restart_missing,
+                        fresh_download: restart_missing || task.properties.fresh_download,
                     }),
                     reserved_set,
                     checksum_prelude,
@@ -18806,9 +18825,8 @@ impl DownloadManager {
     ///   有新的 start/resume 插入。
     /// - BT 任务不支持：其落盘名由 `bt_custom_name`/metadata 驱动，且可能是
     ///   目录（librqbit 持句柄期间目录 rename 必败），语义与单文件重命名不同。
-    /// - 磁盘上同时迁移：最终文件、`.fdownloading` 临时文件（暂停任务续传
-    ///   路径按 `save_dir/file_name + TEMP_EXT` 重建，改名后无缝续传）、
-    ///   DASH 音轨 sidecar 及其临时文件。均不存在时仅改 DB（未开始/文件丢失）。
+    /// - 磁盘上同时迁移最终文件、未完成任务的 `.fdownloading` 临时文件，以及任务
+    ///   已登记的音轨文件。均不存在时仅改 DB（未开始/文件丢失）。
     /// - 清理后保留的路径只改任务记录，不探测或移动磁盘文件。
     /// - 迁移文件时，目标名已被磁盘占用即拒绝，绝不覆盖既有文件。
     /// - 新名必须是 [`naming::sanitize_filename`] 的不动点：各下载器（HTTP / FTP /
@@ -18874,6 +18892,139 @@ impl DownloadManager {
         Ok(())
     }
 
+    async fn registered_audio_moves(
+        &self,
+        task: &TaskInfo,
+        new_dir: &Path,
+        new_name: &str,
+    ) -> Result<[Option<(PathBuf, PathBuf)>; 2], String> {
+        let owned = self
+            .db
+            .load_cleanup_task(&task.task_id)
+            .await
+            .map_err(|e| format!("db: {e:#}"))?
+            .ok_or("not-found")?;
+        let rename = task.file_name != new_name;
+        let mut audio = owned.audio_output_name;
+        if rename && audio.is_empty() && !task.file_name.is_empty() {
+            // Older downloads may have registered the canonical companion only as an artifact.
+            let legacy = dash_downloader::build_audio_path(Path::new(&task.file_name));
+            let name = crate::output::file_name(&legacy).map_err(|_| "invalid-artifact-name")?;
+            if self
+                .db
+                .has_task_artifact(&task.task_id, name)
+                .await
+                .map_err(|e| format!("db: {e:#}"))?
+            {
+                audio = name.to_owned();
+            }
+        }
+        let partial = owned.audio_partial_name;
+        let old_dir = Path::new(&task.save_dir);
+        let audio = is_safe_file_name(&audio).then_some(audio);
+        let partial = is_safe_file_name(&partial).then_some(partial);
+        let mut renamed_audio = (rename && (audio.is_some() || partial.is_some()))
+            .then(|| dash_downloader::build_audio_path(&new_dir.join(new_name)));
+        let renamed_partial = partial.as_ref().and_then(|_| {
+            let path = if audio.is_some() {
+                renamed_audio.clone()
+            } else {
+                renamed_audio.take()
+            }?;
+            let mut path = path.into_os_string();
+            path.push(downloader::TEMP_EXT);
+            Some(PathBuf::from(path))
+        });
+        let pair = |name: String, target: Option<PathBuf>| {
+            let source = old_dir.join(&name);
+            (source, target.unwrap_or_else(|| new_dir.join(name)))
+        };
+        Ok([
+            audio.map(|name| pair(name, renamed_audio)),
+            partial.map(|name| pair(name, renamed_partial)),
+        ])
+    }
+
+    async fn check_rename_destination(
+        old: &Path,
+        new: &Path,
+        source_present: bool,
+    ) -> Result<bool, String> {
+        async fn is_case_alias(
+            old: &Path,
+            new: &Path,
+            target: &std::fs::Metadata,
+        ) -> std::io::Result<bool> {
+            let (Some(dir), Some(old_name), Some(new_name)) =
+                (old.parent(), old.file_name(), new.file_name())
+            else {
+                return Ok(false);
+            };
+            let folded = new_name.to_string_lossy().to_lowercase();
+            if new.parent() != Some(dir) || old_name.to_string_lossy().to_lowercase() != folded {
+                return Ok(false);
+            }
+
+            #[cfg(not(unix))]
+            let _ = target;
+            #[cfg(unix)]
+            let same_file = {
+                use std::os::unix::fs::MetadataExt as _;
+                let source = tokio::fs::symlink_metadata(old).await?;
+                (source.dev(), source.ino()) == (target.dev(), target.ino())
+            };
+            #[cfg(windows)]
+            let same_file = {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                };
+                let (old, new) = (old.to_owned(), new.to_owned());
+                tokio::task::spawn_blocking(move || {
+                    let mut options = std::fs::OpenOptions::new();
+                    options
+                        .access_mode(0)
+                        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+                    crate::file_hash::same_file(&options.open(old)?, &options.open(new)?)
+                })
+                .await??
+            };
+            #[cfg(not(any(unix, windows)))]
+            let same_file = false;
+            if !same_file {
+                return Ok(false);
+            }
+
+            // Identity alone would also accept two hard links. A true case alias
+            // has only one directory entry for the two spellings.
+            let mut entries = tokio::fs::read_dir(dir).await?;
+            let mut found = false;
+            while let Some(entry) = entries.next_entry().await? {
+                if entry.file_name().to_string_lossy().to_lowercase() == folded {
+                    if found {
+                        return Ok(false);
+                    }
+                    found = true;
+                }
+            }
+            Ok(found)
+        }
+
+        match tokio::fs::symlink_metadata(new).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(format!("rename: {error}")),
+            Ok(target)
+                if source_present
+                    && is_case_alias(old, new, &target)
+                        .await
+                        .map_err(|error| format!("rename: {error}"))? =>
+            {
+                Ok(true)
+            }
+            Ok(_) => Err("target-exists".into()),
+        }
+    }
+
     async fn rename_task_files(&self, t: &TaskInfo, new_name: &str) -> Result<(), String> {
         let task_id = &t.task_id;
         async fn rollback_rename(
@@ -18881,9 +19032,10 @@ impl DownloadManager {
             task: &TaskInfo,
             video: Option<&crate::db::DashRawVideo>,
             paths: &[Option<(&Path, &Path)>; 4],
-            moved: &[bool; 4],
+            moved: &[Option<rename::Source>; 4],
             mut primary: String,
         ) -> String {
+            let mut incomplete = false;
             for (index, pair) in paths.iter().enumerate().rev() {
                 let Some((old, new)) = pair.filter(|_| moved[index]) else {
                     continue;
@@ -18894,6 +19046,7 @@ impl DownloadManager {
                         "roll back task rename",
                         &error,
                     );
+                    incomplete = true;
                     primary.push_str(&format!(
                         "; rollback {} -> {}: {error}",
                         new.display(),
@@ -18916,60 +19069,32 @@ impl DownloadManager {
                     }
                 }
             }
+            if incomplete && let Err(error) = db.quarantine_failed_rename(task_id).await {
+                primary.push_str(&format!("; quarantine: {error:#}"));
+            }
             primary
         }
 
         let dir = PathBuf::from(&t.save_dir);
         let old_path = dir.join(&t.file_name);
         let new_path = dir.join(new_name);
-        let old_temp = PathBuf::from(format!("{}{}", old_path.display(), downloader::TEMP_EXT));
-        let new_temp = PathBuf::from(format!("{}{}", new_path.display(), downloader::TEMP_EXT));
-        let case_only = t.file_name.to_lowercase() == new_name.to_lowercase();
-        if !case_only
-            && (tokio::fs::try_exists(&new_path)
-                .await
-                .map_err(|error| format!("rename: {error}"))?
-                || tokio::fs::try_exists(&new_temp)
-                    .await
-                    .map_err(|error| format!("rename: {error}"))?)
-        {
-            return Err("target-exists".to_string());
-        }
-        let has_audio_sidecar = dash_downloader::is_dash_url(&t.url)
-            || !self
-                .db
-                .audio_output_name(task_id)
-                .await
-                .map_err(|error| format!("db: {error}"))?
-                .is_empty()
-            || !self
-                .db
-                .audio_partial_name(task_id)
-                .await
-                .map_err(|error| format!("db: {error}"))?
-                .is_empty()
-            || self
-                .db
-                .load_audio_url(task_id)
-                .await
-                .map_err(|error| format!("db: {error}"))?
-                .is_some();
-        let audio_paths = has_audio_sidecar.then(|| {
-            let old = dash_downloader::build_audio_path(&old_path);
-            let new = dash_downloader::build_audio_path(&new_path);
-            let old_temp = PathBuf::from(format!("{}{}", old.display(), downloader::TEMP_EXT));
-            let new_temp = PathBuf::from(format!("{}{}", new.display(), downloader::TEMP_EXT));
-            (old, new, old_temp, new_temp)
-        });
+        let old_temp = download_temp_path(&t.save_dir, &t.file_name);
+        let reservation = ReservedTempPath::try_new(
+            &self.reserved_temp_paths,
+            download_temp_path(&t.save_dir, new_name),
+        )
+        .ok_or("target-exists")?;
+        let safe_source = is_safe_file_name(&t.file_name);
+        let [audio, audio_partial] = self.registered_audio_moves(t, &dir, new_name).await?;
         let paths: [Option<(&Path, &Path)>; 4] = [
             Some((&old_path, &new_path)),
-            Some((&old_temp, &new_temp)),
-            audio_paths
+            Some((&old_temp, &reservation.path)),
+            audio
                 .as_ref()
-                .map(|(old, new, _, _)| (old.as_path(), new.as_path())),
-            audio_paths
+                .map(|(old, new)| (old.as_path(), new.as_path())),
+            audio_partial
                 .as_ref()
-                .map(|(_, _, old, new)| (old.as_path(), new.as_path())),
+                .map(|(old, new)| (old.as_path(), new.as_path())),
         ];
         let mut present = [false; 4];
         let mut moved = [false; 4];
@@ -18984,13 +19109,22 @@ impl DownloadManager {
                     present[index] = tokio::fs::try_exists(old)
                         .await
                         .map_err(|error| format!("rename: {error}"))?;
-                    if present[index]
-                        && !case_only
-                        && tokio::fs::try_exists(new)
-                            .await
-                            .map_err(|error| format!("rename: {error}"))?
+                // Primary names must also be unoccupied for a DB-only rename.
+                if index >= 2 {
+                    if !present {
+                        continue;
+                    }
+                    let excluded = std::slice::from_ref(task_id);
+                    let old_name =
+                        crate::output::file_name(old).map_err(|_| "invalid-original-name")?;
+                    let new_name = crate::output::file_name(new).map_err(|_| "invalid-name")?;
+                    if file_name_claimed_by_others(&self.db, &t.save_dir, old_name, excluded).await
                     {
-                        return Err("target-exists".to_string());
+                        return Err("shared-source-file".into());
+                    }
+                    if file_name_claimed_by_others(&self.db, &t.save_dir, new_name, excluded).await
+                    {
+                        return Err("target-exists".into());
                     }
                 }
             }
@@ -19023,9 +19157,19 @@ impl DownloadManager {
                 }
             }
         }
-        let renamed = |index: usize| {
-            if !moved[index] {
-                return None;
+        for (index, pair) in paths.iter().enumerate() {
+            if let Some(source) = planned[index].take()
+                && let Some((old, new)) = pair
+            {
+                if let Err(error) = source.publish(old, new).await {
+                    let message = if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        "target-exists".to_owned()
+                    } else {
+                        format!("rename: {error}")
+                    };
+                    return Err(rollback_rename(&self.db, task_id, &paths, &moved, message).await);
+                }
+                moved[index] = Some(source);
             }
             let (old, new) = paths[index]?;
             Some((
@@ -22775,10 +22919,10 @@ mod tests {
         ))
     }
 
-    struct FiletrackTestDir(PathBuf);
+    pub(super) struct FiletrackTestDir(pub(super) PathBuf);
 
     impl FiletrackTestDir {
-        fn new(tag: &str) -> Self {
+        pub(super) fn new(tag: &str) -> Self {
             let dir = unique_filetrack_test_dir(tag);
             std::fs::create_dir(&dir).expect("create test directory");
             Self(dir)
@@ -26781,9 +26925,12 @@ mod tests {
     async fn rename_database_failure_rolls_back_main_temp_and_audio_files() {
         let (dir, db, injector) = sqlite_fault_fixture("rename_db_failure").await;
         insert_task_at_status(&db, "rename-db", &dir.to_string_lossy(), "old.bin", 2).await;
-        db.save_audio_url("rename-db", "https://example.com/audio.m4a")
+        db.record_audio_output("rename-db", "old.audio.m4a")
             .await
-            .expect("save audio URL");
+            .expect("register audio output");
+        db.record_audio_partial("rename-db", "old.audio.m4a.fdownloading")
+            .await
+            .expect("register audio partial");
         let files = [
             ("old.bin", b"final".as_slice()),
             ("old.bin.fdownloading", b"partial".as_slice()),
@@ -28928,7 +29075,23 @@ mod tests {
         )
         .expect("construct manager");
 
-        // 完成任务：最终文件迁移。
+        let partial = dir.join(format!("new.bin{}", downloader::TEMP_EXT));
+        let reservation =
+            super::ReservedTempPath::try_new(&mgr.reserved_temp_paths, partial.clone())
+                .expect("reserve destination");
+        assert_eq!(
+            mgr.rename_task("r-done", "new.bin").await.unwrap_err(),
+            "target-exists"
+        );
+        drop(reservation);
+        std::fs::write(&partial, b"another download").unwrap();
+        assert_eq!(
+            mgr.rename_task("r-done", "new.bin").await.unwrap_err(),
+            "target-exists"
+        );
+        assert_eq!(std::fs::read(&partial).unwrap(), b"another download");
+        assert_eq!(std::fs::read(dir.join("old.bin")).unwrap(), b"data");
+        std::fs::remove_file(partial).unwrap();
         mgr.rename_task("r-done", "new.bin").await.expect("rename");
         assert!(!dir.join("old.bin").exists(), "old final must be gone");
         assert!(dir.join("new.bin").exists(), "new final must exist");
@@ -29054,9 +29217,9 @@ mod tests {
             mgr.rename_task("ghost", "x.bin").await,
             Err("not-found".to_string())
         );
-        db.save_audio_url("r1", "https://example.com/audio.m4a")
+        db.record_audio_output("r1", "a.audio.m4a")
             .await
-            .expect("save audio URL");
+            .expect("register audio output");
         std::fs::write(dir.join("a.audio.m4a"), b"audio").expect("write audio");
         std::fs::create_dir_all(dir.join("sidecar.audio.m4a")).expect("block sidecar target");
         assert!(
@@ -29104,6 +29267,106 @@ mod tests {
             // Windows 上 DB 句柄可能仍持有目录；清理不改变行为断言结果。
             crate::logger::report_warning("download-manager-test", "remove test directory", &error);
         }
+    }
+
+    #[tokio::test]
+    async fn rename_task_case_only_renames_primary_and_registered_audio() {
+        let dir = FiletrackTestDir::new("rename_case_only");
+        let db = Db::connect("sqlite::memory:")
+            .await
+            .expect("connect mem db");
+        insert_task_at_status(&db, "rename-case", &dir.0.to_string_lossy(), "Clip.mp4", 3).await;
+        db.record_audio_output("rename-case", "Clip.audio.m4a")
+            .await
+            .expect("register audio");
+        std::fs::write(dir.0.join("Clip.mp4"), b"video").expect("write video");
+        std::fs::write(dir.0.join("Clip.audio.m4a"), b"audio").expect("write audio");
+
+        let mut manager = sched_manager(&db, 1);
+        manager
+            .rename_task("rename-case", "clip.mp4")
+            .await
+            .expect("rename video and audio");
+        let mut names: Vec<_> = std::fs::read_dir(&dir.0)
+            .expect("list renamed files")
+            .map(|entry| entry.expect("directory entry").file_name())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                std::ffi::OsString::from("clip.audio.m4a"),
+                std::ffi::OsString::from("clip.mp4"),
+            ]
+        );
+        assert_eq!(
+            std::fs::read(dir.0.join("clip.mp4")).expect("video"),
+            b"video"
+        );
+        assert_eq!(
+            std::fs::read(dir.0.join("clip.audio.m4a")).expect("audio"),
+            b"audio"
+        );
+        let task = db
+            .load_task_by_id("rename-case")
+            .await
+            .expect("load task")
+            .expect("task");
+        assert_eq!(task.file_name, "clip.mp4");
+        let cleanup = db
+            .load_cleanup_task("rename-case")
+            .await
+            .expect("load cleanup record")
+            .expect("cleanup record");
+        assert_eq!(cleanup.audio_output_name, "clip.audio.m4a");
+    }
+
+    #[tokio::test]
+    async fn rename_task_case_only_rejects_distinct_primary_and_sidecar_targets() {
+        let dir = FiletrackTestDir::new("rename_case_collision");
+        std::fs::write(dir.0.join("Clip.mp4"), b"video").expect("write video");
+        if dir.0.join("clip.mp4").try_exists().expect("check casing") {
+            // This filesystem treats the two spellings as one entry.
+            return;
+        }
+        std::fs::write(dir.0.join("Clip.audio.m4a"), b"audio").expect("write audio");
+        let db = Db::connect("sqlite::memory:")
+            .await
+            .expect("connect mem db");
+        insert_task_at_status(&db, "rename-case", &dir.0.to_string_lossy(), "Clip.mp4", 3).await;
+        db.record_audio_output("rename-case", "Clip.audio.m4a")
+            .await
+            .expect("register audio");
+        let mut manager = sched_manager(&db, 1);
+
+        for target in ["clip.audio.m4a", "clip.mp4"] {
+            let target = dir.0.join(target);
+            std::fs::write(&target, b"unrelated").expect("write collision");
+            assert_eq!(
+                manager.rename_task("rename-case", "clip.mp4").await,
+                Err("target-exists".into()),
+                "{}",
+                target.display()
+            );
+            assert_eq!(std::fs::read(&target).expect("foreign file"), b"unrelated");
+            assert_eq!(
+                std::fs::read(dir.0.join("Clip.mp4")).expect("original video"),
+                b"video"
+            );
+            assert_eq!(
+                std::fs::read(dir.0.join("Clip.audio.m4a")).expect("original audio"),
+                b"audio"
+            );
+            std::fs::remove_file(target).expect("reset collision");
+        }
+        assert_eq!(
+            db.load_task_by_id("rename-case")
+                .await
+                .expect("load task")
+                .expect("task")
+                .file_name,
+            "Clip.mp4"
+        );
     }
 
     /// 换源成功面：暂停/错误任务可换同协议新地址，进度/分段不受影响；

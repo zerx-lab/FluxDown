@@ -61,6 +61,9 @@ pub struct TaskProperties {
     pub scheduled_at: i64,
     /// Reference to this task's own protected request material (never projected).
     pub(crate) credential_ref: String,
+    /// Explicit re-download must not adopt an existing artifact, even after restart.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) fresh_download: bool,
     /// A resolver can complete the extension but cannot replace a user's own basename.
     pub(crate) name_explicit: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -263,7 +266,15 @@ pub async fn snapshot(db: &Db, task_id: &str) -> Result<EditSnapshot, String> {
         .await
         .map_err(|e| format!("credentials: {e:#}"))?;
     let revision = revision(&task, &context).map_err(|e| format!("db: {e:#}"))?;
-    let capabilities = capabilities(&task);
+    let mut capabilities = capabilities(&task);
+    if task.status == 3
+        && db.get_exists_decision(task_id).await.map_or(true, |value| {
+            crate::file_exists::ExistsDecision::from_db(&value).has_unowned_path()
+        })
+    {
+        capabilities.storage = false;
+        capabilities.rename = false;
+    }
     let mut headers = context.2;
     for (name, value) in &mut headers {
         if secret_header(name) {

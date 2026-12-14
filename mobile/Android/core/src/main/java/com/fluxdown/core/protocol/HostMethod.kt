@@ -38,6 +38,8 @@ object HostMethod {
     const val daemonTaskPauseAll = "daemon.task.pauseAll"
     const val daemonTaskResumeAll = "daemon.task.resumeAll"
     const val daemonTaskRescan = "daemon.task.rescan"
+    /** 由 Rust 会话重新下载流程使用。`recreateIfPresent` 时返回是否需要重建任务。 */
+    const val daemonTaskRestartFile = "daemon.task.restartFile"
     const val daemonTaskSetSeedLimits = "daemon.task.setSeedLimits"
     const val daemonTaskVerify = "daemon.task.verify"
     /** 已完成任务落盘文件的哈希（`{taskId, algorithm}` → `{fileHash}`），结果同时记入任务 `fileHash`。 */

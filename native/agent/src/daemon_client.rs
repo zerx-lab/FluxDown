@@ -1876,7 +1876,7 @@ mod tests {
         let client = DaemonClient::disconnected();
         let result = client
             .call::<serde_json::Value, serde_json::Value>(
-                fluxdown_protocol::method::DAEMON_TASK_CREATE,
+                fluxdown_protocol::method::DAEMON_TASK_EDIT,
                 Some(serde_json::json!({})),
             )
             .await;
