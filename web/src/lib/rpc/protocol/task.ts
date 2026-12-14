@@ -20,12 +20,6 @@ export interface TaskEditCapabilities {
   schedule: boolean;
 }
 
-/** Captured browser navigation, independent of the request's referrer. */
-export interface BrowserSource {
-  pageUrl?: string;
-  firstUrl?: string;
-}
-
 /** Edit snapshot never returns cookie values; secret headers are represented by ********. */
 export interface TaskEditSnapshot {
   taskId: string;
@@ -406,6 +400,7 @@ export interface CreateTaskOutcome {
   error?: RpcErrorData;
 }
 
+/** Captured browser navigation, independent of the request's referrer. */
 export interface BrowserSource {
   pageUrl?: string | null;
   firstUrl?: string | null;
