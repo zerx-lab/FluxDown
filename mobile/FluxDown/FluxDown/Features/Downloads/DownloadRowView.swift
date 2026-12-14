@@ -138,7 +138,7 @@ struct DownloadRowView: View, Equatable {
     @ViewBuilder
     private func accessibilityMenu(text: RowText) -> some View {
         let task = item.task
-        if let glyph = item.ring, glyph != .preparing {
+        if let glyph = item.accessibilityRingAction {
             Button(text.ringAction(glyph, isLocalHost: isLocalHost)) { actions.primary(task) }
         }
         if task.status == .downloading || task.status == .pending {

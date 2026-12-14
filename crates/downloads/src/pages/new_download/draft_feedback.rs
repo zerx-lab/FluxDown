@@ -56,6 +56,23 @@ impl DraftPreflight {
     }
 }
 
+fn apply_capture_destination(
+    params: &mut TaskCreatePreflightParams,
+    captured_name: &str,
+    name_explicit: bool,
+) {
+    if params.category_route.take().is_some() {
+        // The agent owns the captured route and may choose a different destination.
+        // Only check the URL for duplicates until the destination is explicit.
+        params.file_name.clear();
+        params.save_dir.clear();
+    } else if name_explicit {
+        captured_name.trim().clone_into(&mut params.name_hint);
+    } else {
+        captured_name.trim().clone_into(&mut params.file_name);
+    }
+}
+
 impl NewDownloadView {
     fn draft_preflight_params(&self, cx: &App) -> Option<TaskCreatePreflightParams> {
         let [entry] = self.entries.as_slice() else {
@@ -65,11 +82,12 @@ impl NewDownloadView {
         if self.is_remote() {
             return None;
         }
-        let explicit = self.rename_value(cx);
-        let file_name = if explicit.is_empty() {
+        let rename = self.rename_value(cx);
+        let (file_name, name_explicit) = entry.effective_name(&rename);
+        let file_name = if file_name.is_empty() {
             self.probe.file_name(&self.entries)
         } else {
-            &explicit
+            file_name
         };
         let mut params = if self.use_subfolder
             && let Some(directory) = self.subfolder_target(cx)
@@ -85,7 +103,12 @@ impl NewDownloadView {
             preflight_params(entry, file_name, &save_dir, &self.context.save_dir, route)?
         };
         if let Some(capture) = self.capture_for(&entry.url) {
-            params.name_hint = capture.file_name.trim().to_owned();
+            apply_capture_destination(&mut params, &capture.file_name, name_explicit);
+        }
+        if params.save_dir.is_empty() {
+            // A blank directory is not a valid submission in this form. Only ask about the URL.
+            params.file_name.clear();
+            params.name_hint.clear();
         }
         Some(params)
     }
@@ -103,13 +126,9 @@ impl NewDownloadView {
             return;
         };
         cx.notify();
-        let Some(mut params) = params else {
+        let Some(params) = params else {
             return;
         };
-        if params.save_dir.is_empty() {
-            // A blank directory is not a valid submission in this form. Only ask about the URL.
-            params.file_name.clear();
-        }
         let port = self.port.clone();
         self.preflight.task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(PREFLIGHT_DEBOUNCE).await;
@@ -172,7 +191,43 @@ fn preflight_warning(text: SharedString, cx: &App) -> Div {
 mod tests {
     use fluxdown_protocol::{TaskCreatePreflightParams, TaskCreatePreflightResult};
 
-    use super::DraftPreflight;
+    use super::{DraftPreflight, apply_capture_destination};
+
+    #[test]
+    fn captured_preflight_uses_the_current_name_and_only_checks_known_destinations() {
+        let params = TaskCreatePreflightParams {
+            url: "https://example.test/download".to_owned(),
+            file_name: "stale-name".to_owned(),
+            save_dir: "/projects".to_owned(),
+            name_hint: String::new(),
+            category_route: None,
+        };
+
+        let mut routed = TaskCreatePreflightParams {
+            category_route: Some(Default::default()),
+            ..params.clone()
+        };
+        apply_capture_destination(&mut routed, "capture.pdf", true);
+        assert_eq!(routed.url, params.url);
+        assert!(routed.file_name.is_empty());
+        assert!(routed.save_dir.is_empty());
+        assert!(routed.category_route.is_none());
+
+        let mut automatic = params.clone();
+        apply_capture_destination(&mut automatic, "capture.pdf", false);
+        assert_eq!(automatic.file_name, "capture.pdf");
+        assert_eq!(automatic.save_dir, "/projects");
+        assert!(automatic.name_hint.is_empty());
+
+        let mut explicit = TaskCreatePreflightParams {
+            file_name: "chosen".to_owned(),
+            ..params
+        };
+        apply_capture_destination(&mut explicit, "capture.pdf", true);
+        assert_eq!(explicit.file_name, "chosen");
+        assert_eq!(explicit.name_hint, "capture.pdf");
+        assert_eq!(explicit.save_dir, "/projects");
+    }
 
     #[test]
     fn changing_or_revisiting_the_draft_cannot_display_old_preflight_results() {

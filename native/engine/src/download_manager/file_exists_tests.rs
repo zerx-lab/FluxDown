@@ -370,12 +370,10 @@ async fn skip_answer_adopts_existing_file_and_delete_recreate_keeps_it() {
         .delete_task(&id, true)
         .await
         .expect("delete adopted task");
-    fx.mgr.set_file_exists_behavior(FileExistsBehavior::Rename);
-    let recreated = fx
-        .mgr
-        .create_task(fx.spec("a.bin"))
-        .await
-        .expect("recreate");
+    fx.mgr.set_file_exists_behavior(FileExistsBehavior::Skip);
+    let mut replacement = fx.spec("a.bin");
+    replacement.fresh_download = true;
+    let recreated = fx.mgr.create_task(replacement).await.expect("recreate");
     assert_ne!(recreated, id);
     fx.pump_until_status(&recreated, 3).await;
     assert_eq!(fx.name(&recreated).await, "a (1).bin");
@@ -388,6 +386,8 @@ async fn skip_answer_adopts_existing_file_and_delete_recreate_keeps_it() {
         b"abc"
     );
     server.abort();
+    fx.mgr.shutdown().await;
+    std::fs::remove_dir_all(fx.dir).expect("remove fixture");
 }
 
 fn checksum_fixture_server() -> (String, tokio::task::JoinHandle<()>) {
@@ -1870,6 +1870,26 @@ async fn never_started_task_resumed_honours_global_skip() {
 }
 
 #[tokio::test]
+async fn paused_fresh_download_does_not_adopt_a_colliding_file() {
+    let (selector, _answers) = FakeSelector::new(false);
+    let mut fx = fixture("fresh-later", 1, selector, FileExistsBehavior::Skip).await;
+    let (url, server) = checksum_fixture_server();
+    fx.base_url = url;
+    fx.write_existing("a.bin", b"mine");
+    let mut spec = fx.spec("a.bin");
+    spec.fresh_download = true;
+    spec.start_paused = true;
+    let id = fx.mgr.create_task(spec).await.expect("create");
+    fx.mgr.resume_task(&id).await;
+    fx.pump_until_status(&id, 3).await;
+    assert_eq!(std::fs::read(fx.dir.join("a.bin")).unwrap(), b"mine");
+    assert_eq!(std::fs::read(fx.dir.join("a (1).bin")).unwrap(), b"abc");
+    server.abort();
+    fx.mgr.shutdown().await;
+    std::fs::remove_dir_all(fx.dir).expect("remove fixture");
+}
+
+#[tokio::test]
 async fn never_started_task_does_not_resume_another_tasks_partial() {
     let (selector, _answers) = FakeSelector::new(false);
     let mut fx = fixture("retained_partial", 1, selector, FileExistsBehavior::Rename).await;
@@ -2268,6 +2288,68 @@ async fn single_stream_empty_response_still_completes_as_empty_file() {
     assert!(server.await.expect_err("abort server").is_cancelled());
     fx.mgr.shutdown().await;
     std::fs::remove_dir_all(fx.dir).expect("remove fixture");
+}
+
+#[tokio::test]
+async fn missing_registered_outputs_never_claim_destination_files() {
+    use crate::task_edit::{EditTask, snapshot};
+
+    let (selector, _answers) = FakeSelector::new(false);
+    let mut fx = fixture(
+        "missing_registered",
+        1,
+        selector,
+        FileExistsBehavior::Rename,
+    )
+    .await;
+    let occupied = fx.dir.join("occupied");
+    let next = fx.dir.join("next");
+    std::fs::create_dir(&occupied).unwrap();
+    for name in [
+        "track.m4a",
+        "track.m4a.fdownloading",
+        "subtitles.srt",
+        "movie.mp4.fdownloading",
+    ] {
+        let mut spec = fx.spec("movie.mp4");
+        spec.start_paused = true;
+        let id = fx.mgr.create_task(spec).await.unwrap();
+        if name == "movie.mp4.fdownloading" {
+            fx.db.record_http_partial(&id, name).await.unwrap();
+        } else {
+            fx.db.update_task_status(&id, 3, "").await.unwrap();
+            match name {
+                "track.m4a" => fx.db.record_audio_output(&id, name).await.unwrap(),
+                "track.m4a.fdownloading" => fx.db.record_audio_partial(&id, name).await.unwrap(),
+                _ => fx.db.add_task_artifact(&id, name).await.unwrap(),
+            }
+            fx.write_existing("movie.mp4", b"video");
+        }
+        let unrelated = occupied.join(name);
+        std::fs::write(&unrelated, b"unrelated").unwrap();
+        let revision = snapshot(&fx.db, &id).await.unwrap().revision;
+        let patch = |dir: &Path| EditTask {
+            task_id: id.clone(),
+            expected_revision: revision.clone(),
+            save_dir: Some(dir.to_str().unwrap().to_owned()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            fx.mgr.begin_task_edit(patch(&occupied)).await,
+            Err(error) if error == "missing-source-file"
+        ));
+        assert!(!occupied.join("movie.mp4").exists());
+        fx.write_existing(name, b"restored");
+        let TaskEditStep::Started(job) = fx.mgr.begin_task_edit(patch(&next)).await.unwrap() else {
+            panic!("restored output should move with the video");
+        };
+        fx.mgr.finish_task_edit(job.await).await.unwrap();
+        assert_eq!(std::fs::read(next.join(name)).unwrap(), b"restored");
+        fx.mgr.delete_task(&id, true).await.unwrap();
+        assert!(!next.join(name).exists());
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"unrelated");
+    }
+    std::fs::remove_dir_all(fx.dir).unwrap();
 }
 
 #[tokio::test]

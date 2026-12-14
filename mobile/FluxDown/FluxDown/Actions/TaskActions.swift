@@ -3,16 +3,34 @@ import FluxUI
 import SwiftUI
 import UIKit
 
+nonisolated extension DownloadTask {
+    /// 浏览器专用链接和 torrent 文件哨兵不可重放；store 构建也不重新下载 P2P。
+    var canRedownload: Bool {
+        guard status == .completed || status == .failed,
+              !isBrowserOnlyUrl, !url.hasPrefix("torrent-file://") else { return false }
+        #if FULL_FLAVOR
+        return true
+        #else
+        return !P2PLink.isP2P(url)
+        #endif
+    }
+
+    /// Recreate from the current source, not the original link retained for sharing.
+    var redownloadRequest: CreateTaskRequest {
+        CreateTaskRequest(url: url, fileName: fileName, saveDir: saveDir, queueId: queueId)
+    }
+}
+
 /// 需要确认 / 输入的任务对话框（由根视图的 `.taskActionDialogs()` 统一呈现）。
 /// 删除确认不在此列：它由触发视图挂载的 alert 承担（见 `taskDeleteHost()`）。
 nonisolated enum TaskDialog: Identifiable {
-    case redownload(DownloadTask)
+    case redownload(DownloadTask, owner: any HostSession)
     case rename(DownloadTask)
     case changeUrl(DownloadTask)
 
     var id: String {
         switch self {
-        case let .redownload(task): "redownload:" + task.taskId
+        case let .redownload(task, _): "redownload:" + task.taskId
         case let .rename(task): "rename:" + task.taskId
         case let .changeUrl(task): "url:" + task.taskId
         }
@@ -146,38 +164,22 @@ final class TaskActions {
         }
     }
 
-    /// 可重新下载：已完成 / 失败，且 url 不是 `torrent-file://` 哨兵（GPUI `redownload_commands` 同规则）；
-    /// store 构建不含 P2P，magnet / ed2k 任务也不可重新下载。
-    func canRedownload(_ task: DownloadTask) -> Bool {
-        guard task.status == .completed || task.status == .failed, !task.url.hasPrefix("torrent-file://") else { return false }
-        #if FULL_FLAVOR
-        return true
-        #else
-        return !P2PLink.isP2P(task.url)
-        #endif
-    }
-
     func confirmRedownload(_ task: DownloadTask) {
         guard guardWritable() else { return }
-        guard canRedownload(task) else {
+        guard task.canRedownload else {
             toasts.show(text: L("mobileFileNotFound"), tone: .warning, systemImage: "exclamationmark.triangle")
             return
         }
-        dialog = .redownload(task)
+        dialog = .redownload(task, owner: container.session)
     }
 
-    /// 删除任务与已有文件后按原参数重建（GPUI `DownloadsCommand::Redownload` 同语义）。
-    func redownload(_ task: DownloadTask) {
+    /// 由任务所在主机决定原地重下还是按原参数重建。
+    func redownload(_ task: DownloadTask, owner: any HostSession) {
+        guard container.session === owner else { return }
         run(onSuccess: { [toasts] in
             toasts.show(text: L("mobileDownloadStarted"), tone: .success, systemImage: FluxSymbol.retry)
         }) { session throws(HostError) in
-            try await session.delete(task.taskId, deleteFiles: true)
-            _ = try await session.createTask(CreateTaskRequest(
-                url: task.url,
-                fileName: task.fileName,
-                saveDir: task.saveDir,
-                queueId: task.queueId
-            ))
+            _ = try await session.redownloadTask(task.taskId, request: task.redownloadRequest)
         }
     }
 

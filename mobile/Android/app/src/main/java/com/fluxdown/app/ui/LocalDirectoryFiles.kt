@@ -173,7 +173,7 @@ internal fun pathCrumbs(path: String, rootLabel: String, volumeRoots: List<Pair<
     return crumbs
 }
 
-private fun sharedStoragePath(path: String, primaryRoot: File): File? {
+internal fun sharedStoragePath(path: String, primaryRoot: File): File? {
     val candidate = File(path)
     if (!candidate.isAbsolute) return null
     return try {
