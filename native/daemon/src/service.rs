@@ -2372,6 +2372,7 @@ impl DaemonService {
                 request: Box::new(request),
                 torrent_file_bytes: bytes,
                 fresh_download: false,
+                hls_hint: false,
                 hint_file_size: 0,
                 name_hint: String::new(),
                 name_is_hint: false,
