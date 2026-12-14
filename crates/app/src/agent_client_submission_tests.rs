@@ -270,11 +270,11 @@ fn windows_open_and_reveal_use_committed_paths_before_projection_catches_up() {
                 };
                 command
                     .ack
-                    .send(Ok(json!({
+                    .send(super::CaptureReply::Rpc(Ok(json!({
                         "taskId": "t", "url": "https://example.test/movie",
                         "fileName": name, "saveDir": dir, "status": 3,
                         "downloadedBytes": 1, "totalBytes": 1, "createdAt": "1"
-                    })))
+                    }))))
                     .unwrap();
             };
             let (args, ()) = tokio::join!(lookup, respond);

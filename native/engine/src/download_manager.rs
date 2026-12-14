@@ -3586,6 +3586,8 @@ struct PreparedTask {
     save_dir: String,
     file_name: String,
     fresh_download: bool,
+    name_explicit: bool,
+    browser_source: Option<crate::task_edit::BrowserSource>,
     /// hint 稍后下载任务的 URL 推断占位名及其「推断」标记；随创建行一并落库。
     provisional_name: Option<(String, bool)>,
     segments: i32,
@@ -11732,6 +11734,8 @@ impl DownloadManager {
             file_name,
             name_hint,
             fresh_download,
+            name_is_hint,
+            browser_source,
             segments,
             cookies,
             referrer,
