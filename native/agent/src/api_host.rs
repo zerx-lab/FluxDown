@@ -843,10 +843,10 @@ mod tests {
     use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, RpcErrorObject};
 
     use super::{
-        RenameCodes, blob_error, conflict_revision, engine_code_error, object_error,
-        verified_task_hash,
+        RenameCodes, blob_error, capture_error, capture_reply, conflict_revision,
+        engine_code_error, object_error, verified_task_hash,
     };
-    use crate::capture::BlobError;
+    use crate::capture::{BlobError, CaptureError, CaptureSubmission};
 
     fn internal(message: &str) -> RpcErrorObject {
         RpcErrorObject::application(
