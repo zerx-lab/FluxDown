@@ -260,10 +260,10 @@ async function mapWithConcurrency<T, R>(
 const TRACK_PAIR_FANOUT_CONCURRENCY = 6;
 
 /**
- * 服务端 /download/batch 把整批 URL 共用「首个非空」的 cookies/referrer/headers，
- * 且旧版不会保留逐条元数据（如 filename、fileSize、mimeType、nameHints、browserSource、
- * saveDir、routingHints、method/body、audioUrl）。
- * 只有上下文完全相同且没有逐条元数据的条目才能合并；其余逐条 POST /download，
+ * 旧版服务端 /download/batch 把整批 URL 共用「首个非空」的 cookies/referrer/headers，
+ * 且丢弃 filename、fileSize、mimeType、hlsHint、nameHints、browserSource、saveDir、
+ * routingHints、method/body 和 audioUrl。只有上下文完全相同且无逐条字段的条目才能合并；
+ * 其余逐条 POST /download，
  * 避免 A 站的 Cookie/Authorization 被发往批内其他主机。
  */
 function batchContextKey(item: BatchDownloadItem): string | null {
@@ -273,6 +273,7 @@ function batchContextKey(item: BatchDownloadItem): string | null {
     item.browserSource ||
     item.filename ||
     item.mimeType ||
+    item.hlsHint ||
     item.method ||
     item.body ||
     item.saveDir ||

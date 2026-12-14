@@ -11,7 +11,8 @@ import { extractFilenameFromUrl, isStreamingUrl } from "./resource-types";
 import { hostMatches } from "@/rules/glob";
 import { extractExtension } from "@/rules/url";
 import { normalizeDashManifest, SEGMENT_PLACEHOLDER } from "./dash-manifest";
-import { hlsSegmentDir, type HlsPlaylistEntry, type HlsPlaylistInfo } from "./hls-playlist";
+import { HLS_MIME, hasHlsExtension, isHlsMime, type HlsPlaylistEntry, type HlsPlaylistInfo } from "./hls-playlist";
+import { hlsDirectoryOwner, hlsReferences, type KeyLookup } from "./hls-ownership";
 
 export type MediaCandidateSource =
   | "direct"
@@ -77,12 +78,12 @@ export interface MediaCandidateOptions {
   /** Localized label used when multiple candidates share one page title. */
   videoLabel?: string;
   manifests?: DashManifestEntry[];
-  /** 已观察到的 HLS 播放列表关联（子列表 / 分片目录）。 */
+  /** 已观察到的 HLS 播放列表关联（子列表、分片 URL 和目录）。 */
   hlsPlaylists?: HlsPlaylistEntry[];
   /** mirror 规则声明的镜像域名组（host 模式）。 */
   mirrorGroups?: string[][];
-  /** URL 去重键（调用方传入 `engine.dedupeKey` 的闭包）。 */
-  key: (url: string) => string;
+  /** 传入引擎的去重方法，按页面作用域匹配并复用分片索引。 */
+  key: (url: string, pageUrl: string) => string;
 }
 
 /**
@@ -140,7 +141,7 @@ export function isMediaFragment(url: string, mimeType?: string): boolean {
   if (FRAGMENT_MIMES.has(mime)) return true;
   return (
     (mime.startsWith("video/") || mime.startsWith("audio/")) &&
-    !mime.endsWith("mpegurl") &&
+    !isHlsMime(mime) &&
     DISGUISED_FRAGMENT_EXTS.has(ext)
   );
 }
@@ -149,27 +150,54 @@ function isFragmentResource(resource: DetectedResource): boolean {
   return isMediaFragment(resource.url, resource.mimeType);
 }
 
-/** URL / MIME 是否为播放清单（HLS / DASH）；分片不算。 */
-export function isManifestUrl(url: string, mimeType?: string): boolean {
-  if (isStreamingUrl(url) && !isMediaFragment(url, mimeType)) return true;
-  const mime = mimeType?.toLowerCase().split(";", 1)[0].trim() ?? "";
-  // HLS 的 MIME 写法很多（application/vnd.apple.mpegurl、audio/mpegurl、audio/x-mpegurl…）
-  return mime.endsWith("mpegurl") ||
-    mime === "application/octet-stream-m3u8" ||
-    mime === "application/dash+xml";
+function isManifestMime(mime?: string): boolean {
+  return isHlsMime(mime) || mime?.split(";", 1)[0].trim().toLowerCase() === "application/dash+xml";
 }
 
-function isCompleteFragmentResource(resource: DetectedResource): boolean {
+/** URL / MIME 提供的清单线索。已有正文时通过 mediaOwnership 解析归属。 */
+export function isManifestUrl(url: string, mimeType?: string): boolean {
+  if (isStreamingUrl(url) && !isMediaFragment(url, mimeType)) return true;
+  return isManifestMime(mimeType);
+}
+
+type MediaRole =
+  | { kind: "manifest"; owner?: string | null }
+  | { kind: "segment"; owner: string | null }
+  | { kind: "other" };
+
+const manifestRole: MediaRole = { kind: "manifest" };
+const otherRole: MediaRole = { kind: "other" };
+
+/** 候选、分片配额和跨页预取共用优先级。路径关键字不能推翻正文引用。 */
+export function mediaOwnership(
+  playlists: ReadonlyMap<string, HlsPlaylistInfo>,
+  present: KeyLookup,
+  dash: KeyLookup,
+  key: MediaCandidateOptions["key"],
+  pageUrl: string,
+) {
+  const { parents, segmentOwner } = hlsReferences(playlists, present, key, pageUrl);
+  function roleOf(resource: DetectedResource, id = resource.id): MediaRole {
+    if (parents.has(id)) return { kind: "manifest", owner: parents.get(id) };
+    if (playlists.has(id) || dash.has(id)) return manifestRole;
+    const owner = segmentOwner(resource, id);
+    if (owner !== undefined && !isManifestMime(resource.mimeType)) return { kind: "segment", owner };
+    return isManifestUrl(resource.url, resource.mimeType) ? manifestRole : otherRole;
+  }
+  return { parents, roleOf };
+}
+
+/** 带分片特征但有完整文件证据的资源，在没有清单明确引用时也要保留。 */
+export function isCompleteFragmentResource(resource: DetectedResource): boolean {
   if (!isFragmentResource(resource)) return false;
   // tab-state 入库时会用 URL 基名补全 filename，所以 filename 非空并不代表服务器
   // 给了 Content-Disposition 文件名；只有与 URL 基名不同的名字才算显式信号。
   // 无显式名字的媒体，超大响应也不是普通 MSE 分片。
+  if (resource.isAttachment || resource.size >= 16 * 1024 * 1024) return true;
   const filename = resource.filename?.trim();
-  const explicitName =
-    Boolean(filename) &&
+  return Boolean(filename) &&
     filename !== extractFilenameFromUrl(resource.url) &&
     filename !== extractFilenameFromUrl(resource.finalUrl ?? "");
-  return Boolean(resource.isAttachment || explicitName) || resource.size >= 16 * 1024 * 1024;
 }
 
 function isCompleteVideoResource(resource: DetectedResource): boolean {
@@ -276,6 +304,7 @@ function hlsQualityVariants(playlist: HlsPlaylistInfo | undefined, resourceId: s
       bandwidth: track.bandwidth,
       codec: shortCodec(track.codecs),
       frameRate: track.frameRate,
+      mimeType: HLS_MIME,
     }));
 }
 
@@ -641,7 +670,8 @@ export function buildMediaCandidates(
   resources: DetectedResource[],
   options: MediaCandidateOptions,
 ): MediaCandidate[] {
-  const urlKey = options.key;
+  const pageUrl = options.pageUrl ?? "";
+  const urlKey = (url: string) => options.key(url, pageUrl);
   const mediaResources = resources.filter(
     (resource) =>
       resource.type === "video" ||
@@ -811,72 +841,54 @@ export function buildMediaCandidates(
   }
 
   // HLS：主播放列表吸收它引用的子列表（各档视频 / 音轨），播放列表吸收自己的分片。
-  // 关联来自播放列表正文（见 `parseHlsPlaylist`），不按目录或文件名猜测。
-  const presentManifestKeys = new Set(
-    mediaResources
-      .filter((resource) => !usedResourceIds.has(resource.id) && isManifestUrl(resource.url, resource.mimeType))
-      .map((resource) => urlKey(resource.url)),
-  );
   const hlsPlaylists = new Map<string, HlsPlaylistInfo>();
   for (const entry of options.hlsPlaylists ?? []) hlsPlaylists.set(urlKey(entry.url), entry.playlist);
-  const hlsParent = new Map<string, string>();
-  for (const [key, playlist] of hlsPlaylists) {
-    if (!presentManifestKeys.has(key)) continue;
-    for (const child of playlist.children) {
-      const childKey = urlKey(child);
-      if (childKey !== key && !hlsParent.has(childKey)) hlsParent.set(childKey, key);
-    }
-  }
-  // 分片目录（或收敛后的公共目录前缀）→ 所属播放列表；按最长前缀匹配。
-  const segmentOwners: Array<{ dir: string; owner: string }> = [];
-  for (const [key, playlist] of hlsPlaylists) {
-    const owner = hlsParent.get(key) ?? key;
-    if (!presentManifestKeys.has(owner)) continue;
-    for (const dir of playlist.segmentDirs) segmentOwners.push({ dir, owner });
-  }
-  segmentOwners.sort((a, b) => b.dir.length - a.dir.length);
-  const attach = (owner: string, resource: DetectedResource): void => {
-    usedResourceIds.add(resource.id);
-    manifestSegments.set(owner, [...(manifestSegments.get(owner) ?? []), resource]);
-  };
+  const remaining = new Map<DetectedResource, string>();
   for (const resource of mediaResources) {
-    if (usedResourceIds.has(resource.id)) continue;
-    if (isManifestUrl(resource.url, resource.mimeType)) {
-      const parent = hlsParent.get(urlKey(resource.url));
-      if (parent) attach(parent, resource);
+    if (!usedResourceIds.has(resource.id)) remaining.set(resource, urlKey(resource.url));
+  }
+  const present = new Set(remaining.values());
+  const { parents, roleOf } = mediaOwnership(hlsPlaylists, present, latestByManifestUrl, options.key, pageUrl);
+  const directoryOwner = hlsDirectoryOwner(hlsPlaylists, present, parents);
+  const unresolvedSegments: DetectedResource[] = [];
+  const manifests: DetectedResource[] = [];
+  for (const [resource, id] of remaining) {
+    const role = roleOf(resource, id);
+    if (role.kind === "manifest" && !role.owner) {
+      manifests.push(resource);
       continue;
     }
-    const dir = hlsSegmentDir(resource.url);
-    const owner = dir ? segmentOwners.find((entry) => dir.startsWith(entry.dir))?.owner : undefined;
-    if (owner) attach(owner, resource);
+    let owner: string | null | undefined;
+    if (role.kind !== "other") owner = role.owner;
+    else if (isFragmentResource(resource) && !isCompleteFragmentResource(resource)) owner = directoryOwner(resource.url);
+    if (owner === undefined) continue;
+    usedResourceIds.add(resource.id);
+    if (owner === null) {
+      unresolvedSegments.push(resource);
+      continue;
+    }
+    const related = manifestSegments.get(owner);
+    if (related) related.push(resource);
+    else manifestSegments.set(owner, [resource]);
   }
 
   // Manifest URLs not parsed as DASH are still valid complete HLS/DASH sources.
-  for (const resource of mediaResources) {
-    if (
-      usedResourceIds.has(resource.id) ||
-      !isManifestUrl(resource.url, resource.mimeType) ||
-      seenManifestUrls.has(urlKey(resource.url))
-    ) {
-      continue;
-    }
-    usedResourceIds.add(resource.id);
-    const mime = resource.mimeType?.toLowerCase() || "";
-    const source: MediaCandidateSource = extractExtension(resource.url) === "m3u8" ||
-      mime.includes("mpegurl")
-      ? "hls"
-      : "dash";
+  for (const resource of manifests) {
     const key = urlKey(resource.url);
+    if (seenManifestUrls.has(key)) continue;
+    usedResourceIds.add(resource.id);
     const related = manifestSegments.get(key) ?? [];
     const playlist = hlsPlaylists.get(key);
+    const source = playlist || isHlsMime(resource.mimeType) || hasHlsExtension(resource.url) ? "hls" : "dash";
     const childProtected = (playlist?.children ?? []).some((child) => hlsPlaylists.get(urlKey(child))?.protected);
     const isProtected = manifestProtected.has(key) || playlist?.protected === true || childProtected;
     const auto: MediaCandidateVariant = {
       id: `${source}:${resource.id}`,
       label: "auto",
       videoUrl: resource.url,
-      mimeType: resource.mimeType,
-      fileSize: resource.size > 0 ? resource.size : undefined,
+      // HLS 各档交给宿主的是清单，不能把清单的字节数当成视频大小。
+      mimeType: source === "hls" ? HLS_MIME : resource.mimeType,
+      fileSize: source !== "hls" && resource.size > 0 ? resource.size : undefined,
       resourceId: resource.id,
     };
     candidates.push({
@@ -887,7 +899,7 @@ export function buildMediaCandidates(
       pageUrl: options.pageUrl || resource.pageUrl,
       variants: [auto, ...hlsQualityVariants(playlist, resource.id)],
       rawResourceIds: [resource.id, ...related.map((item) => item.id)],
-      fragmentCount: related.filter((item) => !isManifestUrl(item.url, item.mimeType)).length,
+      fragmentCount: related.filter((item) => !parents.has(remaining.get(item) ?? "")).length,
       downloadable: true,
       ...(isProtected ? { protected: true } : {}),
       ...(resource.carried ? { provisional: true } : {}),
@@ -915,28 +927,22 @@ export function buildMediaCandidates(
     });
   }
 
-  // Keep orphan fragments as one internal summary. The popup and page panel only
-  // render downloadable candidates, while raw media IDs are still consumed so
-  // audio/m4s/ts requests do not reappear as ordinary resource rows.
-  const orphanGroups = new Map<string, DetectedResource[]>();
+  // 归属冲突和无清单的分片只汇总为一个不可下载的诊断项。
   for (const resource of mediaResources) {
-    if (usedResourceIds.has(resource.id) || !isFragmentResource(resource) || isCompleteFragmentResource(resource)) continue;
-    const key = fragmentFamilyKey(resource.url);
-    const group = orphanGroups.get(key) || [];
-    group.push(resource);
-    orphanGroups.set(key, group);
+    if (!usedResourceIds.has(resource.id) && isFragmentResource(resource) && !isCompleteFragmentResource(resource)) {
+      unresolvedSegments.push(resource);
+    }
   }
-  if (orphanGroups.size > 0) {
-    const group = Array.from(orphanGroups.values()).flat();
+  if (unresolvedSegments.length > 0) {
     candidates.push({
       id: "fragments:unresolved",
       title: baseTitle,
       type: "stream",
       source: "fragments",
-      pageUrl: options.pageUrl || group[0]?.pageUrl || "",
+      pageUrl: options.pageUrl || unresolvedSegments[0]?.pageUrl || "",
       variants: [],
-      rawResourceIds: group.map((resource) => resource.id),
-      fragmentCount: group.length,
+      rawResourceIds: unresolvedSegments.map((resource) => resource.id),
+      fragmentCount: unresolvedSegments.length,
       downloadable: false,
     });
   }
@@ -968,7 +974,7 @@ function safeFilenamePart(value: string): string {
 }
 
 function variantExtension(variant: MediaCandidateVariant): string {
-  if (variant.audioUrl) return "mp4";
+  if (variant.audioUrl || variant.mimeType === HLS_MIME) return "mp4";
   const ext = extractExtension(variant.videoUrl);
   // 清单类候选的产物都是 mp4：
   // - .m3u8 走引擎 HLS 下载器，分片拼接后转封装为 mp4（fMP4 直接改名；转封装失败才保留 .ts）；

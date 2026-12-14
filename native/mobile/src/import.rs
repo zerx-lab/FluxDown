@@ -50,10 +50,13 @@ pub struct ImportItemDto {
     pub file_name: String,
     /// `algo=hexhash`，空 = 跳过校验。
     pub checksum: String,
+    /// 仅当前链接的 HLS 媒体意图，独立于同批其他条目。
+    pub hls_hint: bool,
+    /// 当前条目的文件名是建议名，可由解析器替换。
     pub name_is_hint: bool,
 }
 
-/// 共享同一份建任务选项的一组链接。链接、文件名、命名意图和校验值由条目决定；
+/// 共享同一份建任务选项的一组链接。链接、文件名、校验值、HLS 与命名提示由各条目决定；
 /// 分块不会跨组，一次导入可含多组（条目各带独立 Cookie / 请求头时按选项分组）。
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct ImportBatchDto {
@@ -214,6 +217,7 @@ impl ImportBatch {
                     name_hint: None,
                     name_is_hint: item.name_is_hint,
                     checksum: item.checksum,
+                    hls_hint: item.hls_hint,
                 })
                 .collect(),
             category_route,
@@ -608,6 +612,7 @@ mod tests {
             unattended: false,
             offered_save_dir: None,
             fresh_download: false,
+            hls_hint: false,
             name_is_hint: false,
         }
     }
@@ -624,6 +629,7 @@ mod tests {
                     url: format!("https://x/{prefix}{index}"),
                     file_name: String::new(),
                     checksum: String::new(),
+                    hls_hint: false,
                     name_is_hint: false,
                 })
                 .collect(),

@@ -1,6 +1,6 @@
 /**
  * 第一层：webRequest 缓存。
- * - URL evidence is only for network detection; sniffing reads the exact request's headers.
+ * - 嗅探响应匹配请求 ID 和原始 URL；没有响应 ID 的清单正文按标签页、帧和文档匹配。
  * - 自动接管使用同一请求 ID 的 method、正文标记和实际请求头；不保存请求正文。
  */
 import { browser } from "wxt/browser";
@@ -10,14 +10,14 @@ import { readDispositionHeader } from "@/utils/filename";
 import type { DispositionHeader } from "@/utils/filename";
 import { getTabPageUrl } from "./tab-state";
 import { RequestRecordCache } from "./request-record";
-import type { CapturedRequestHeaders, RequestRecord } from "./request-record";
+import { RequestHeaderCache } from "./request-headers";
+import type { CapturedRequestHeaders, RequestRecord, RequestScope } from "./request-record";
 import { browserDownloadSource } from "./browser-download-source";
 import { downloadNameHints } from "./download-name-hints";
 import { peekCachedSettings } from "./settings-cache";
 
 // 请求头缓存（Cookie / Authorization）；兼作「该 URL 确有网络请求」的证据（见 sawNetworkRequest）。
-export const requestHeaderCache = new Map<string, CapturedRequestHeaders>();
-const headersByRequest = new Map<string, { url: string; headers: CapturedRequestHeaders }>();
+export const requestHeaderCache = new RequestHeaderCache();
 
 export const requestRecordCache = new RequestRecordCache(import.meta.env.FIREFOX);
 const downloadRequestTypes = new Set<Browser.webRequest.OnSendHeadersDetails["type"]>(["main_frame", "sub_frame", "other"]);
@@ -157,13 +157,19 @@ function onNavigationCompleted(details: Browser.webRequest.OnCompletedDetails): 
   requestRecordCache.claim(record);
 }
 
+/** 只有部分浏览器提供跨文档稳定的标识。 */
+export function requestDocumentId(details: object): string | undefined {
+  return "documentId" in details && typeof details.documentId === "string" ? details.documentId : undefined;
+}
+
 function onSendHeadersHandler(
   details: Browser.webRequest.OnSendHeadersDetails,
   cookiesHidden = false,
 ) {
-  const downloadRequest = details.method !== "OPTIONS" && downloadRequestTypes.has(details.type);
+  if (details.method === "OPTIONS") return;
+  const downloadRequest = downloadRequestTypes.has(details.type);
   if (!details.requestHeaders) {
-    headersByRequest.delete(details.requestId);
+    requestHeaderCache.deleteForRequest(details.requestId, details.url);
     if (downloadRequest) {
       const previous = requestRecordCache.getForRequest(details.url, details.requestId);
       if (previous) forgetRequestHeaders(previous);
@@ -193,9 +199,13 @@ function onSendHeadersHandler(
       }
     }
   }
-  const entry = { cookies, headers, ts: Date.now(), navigationPreload, cookiesHidden, incomplete, referrer };
+  const { tabId, frameId, requestId, type, method } = details;
+  const entry = {
+    cookies, headers, ts: Date.now(), navigationPreload, cookiesHidden, incomplete, referrer,
+    source: { tabId, frameId, requestId, type, method, documentId: requestDocumentId(details) },
+    sourcePageUrl: getTabPageUrl(tabId),
+  };
   requestHeaderCache.set(details.url, entry);
-  headersByRequest.set(details.requestId, { url: details.url, headers: entry });
   if (downloadRequest) {
     requestRecordCache.recordHeaders(details.requestId, details.url, details.method, entry, details.timeStamp);
   }
@@ -219,9 +229,8 @@ export function claimRequest(record: RequestRecord): boolean {
 
 /** A takeover keeps the per-request response match, but its URL auth cache is no longer reusable. */
 export function forgetRequestHeaders(record: RequestRecord): void {
-  if (requestHeaderCache.get(record.url) === record.sentHeaders) {
-    requestHeaderCache.delete(record.url);
-  }
+  const sent = record.sentHeaders;
+  if (sent) requestHeaderCache.delete(record.url, sent.source, sent);
 }
 
 // === 认证信息提取辅助 ===
@@ -251,12 +260,9 @@ export function withBrowserUserAgent(headers: Record<string, string>): Record<st
     : { ...headers, "User-Agent": navigator.userAgent };
 }
 
-/** Only the matching browser transaction can provide credentials for a stored resource. */
+/** 嗅探响应只能读取同一事务的最终请求头。 */
 export function extractAuthFromCache(requestId: string, url: string) {
-  const entry = headersByRequest.get(requestId);
-  if (!entry || entry.url !== url) return { cookies: undefined, headers: undefined, contextUnknown: true };
-  const { headers } = entry;
-  return { ...extractCapturedAuth(headers), contextUnknown: Boolean(headers.cookiesHidden || headers.incomplete || headers.navigationPreload) };
+  return extractCapturedAuth(requestHeaderCache.getForRequest(requestId, url));
 }
 
 export function extractCapturedAuth(
@@ -264,9 +270,10 @@ export function extractCapturedAuth(
 ): {
   cookies: string | undefined;
   headers: Record<string, string> | undefined;
+  contextUnknown: boolean;
   rangeHeaders?: { name: string; value: string }[];
 } {
-  if (!cached) return { cookies: undefined, headers: undefined };
+  if (!cached || cached.navigationPreload) return { cookies: undefined, headers: undefined, contextUnknown: true };
 
   const cookies = cached.cookiesHidden ? undefined : cached.cookies;
   const filtered: Record<string, string> = {};
@@ -281,7 +288,8 @@ export function extractCapturedAuth(
     }
   }
   const headers = Object.keys(filtered).length > 0 ? filtered : undefined;
-  return { cookies, headers, ...(rangeHeaders ? { rangeHeaders } : {}) };
+  return { cookies, headers, contextUnknown: Boolean(cached.cookiesHidden || cached.incomplete),
+    ...(rangeHeaders ? { rangeHeaders } : {}) };
 }
 
 /** 同步注册 webRequest 监听与周期清理；由 startBackground 调用一次。 */
@@ -385,34 +393,5 @@ export function installRequestCache(isInterceptActive: () => boolean): void {
     }
   }
 
-  // Bug R2-8 修复：将 requestHeaderCache 清理从"每次请求时全量遍历"改为周期性清理。
-  // 高流量页面（如视频网站）每秒可能触发数百次 onSendHeaders，之前每次都 O(n) 遍历会造成性能问题。
-  setInterval(() => {
-    const now = Date.now();
-    for (const [cachedUrl, entry] of requestHeaderCache) {
-      if (now - entry.ts > 60_000) {
-        requestHeaderCache.delete(cachedUrl);
-      }
-    }
-    for (const [id, entry] of headersByRequest) {
-      if (now - entry.headers.ts > 60_000) headersByRequest.delete(id);
-    }
-    if (headersByRequest.size > 1000) {
-      let excess = headersByRequest.size - 800;
-      for (const id of headersByRequest.keys()) {
-        if (excess-- === 0) break;
-        headersByRequest.delete(id);
-      }
-    }
-    // 强制大小上限（防止突发积累过多条目）
-    if (requestHeaderCache.size > 1000) {
-      const excess = requestHeaderCache.size - 800;
-      let deleted = 0;
-      for (const key of requestHeaderCache.keys()) {
-        if (deleted >= excess) break;
-        requestHeaderCache.delete(key);
-        deleted++;
-      }
-    }
-  }, 30_000); // 每 30 秒清理一次，远低于 60 秒有效期
+  setInterval(() => requestHeaderCache.prune(Date.now()), 30_000);
 }

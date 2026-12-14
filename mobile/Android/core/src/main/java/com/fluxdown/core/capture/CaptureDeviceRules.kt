@@ -63,7 +63,15 @@ object CaptureDeviceRules {
         download.cookies.isNotBlank() || (download.referrer.isNotBlank() && !download.pageReferrerHint) ||
             (download.headers.isNotEmpty() &&
                 !(download.fallbackUserAgentHint && download.headers.size == 1 && "User-Agent" in download.headers)) ||
-            download.contextUnknown || download.hasUnusableRoutingContext || !download.saveDir.isNullOrBlank()
+            download.contextUnknown || download.hasUnusableRoutingContext || !download.saveDir.isNullOrBlank() ||
+            needsHlsHint(download)
+
+    /** Dispatch omits the media hint. Another device can only infer HLS from the URL suffix. */
+    private fun needsHlsHint(download: ExternalDownload): Boolean {
+        if (!download.hlsHint) return false
+        val path = download.url.substringBefore('?').substringBefore('#')
+        return !path.endsWith(".m3u8", ignoreCase = true) && !path.endsWith(".m3u", ignoreCase = true)
+    }
 
     fun targets(state: HostState): List<DispatchTarget> {
         val live = state.connection == Connection.Live

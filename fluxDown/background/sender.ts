@@ -9,6 +9,7 @@ import type { DispatchTarget } from "@/utils/download-dispatch";
 import { captureOutcomeCounts, hasQuietCaptureReceipt, type DeliveryCounts } from "@/utils/capture-receipts";
 import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 import { extractCleanFilename } from "@/utils/filename";
+import { hasHlsExtension } from "@/utils/hls-playlist";
 import { t } from "@/utils/i18n";
 import { allowBypass, claimAppDownNotice, isAppKnownDown, markAppDown, markAppUp, probeAppReachable } from "./breaker";
 import { notify } from "./notify";
@@ -90,7 +91,7 @@ export function browserCookieContext(tabId?: number) {
 /** URL-only protocol handoff cannot carry any real replay context. */
 export function canUseLegacyProtocol(request: DownloadRequest): boolean {
   const hints = request.routingHints;
-  if (hints?.contextUnknown || request.cookies || request.saveDir || request.method || request.body ||
+  if (hints?.contextUnknown || request.hlsHint || request.cookies || request.saveDir || request.method || request.body ||
       request.nameHints || request.browserSource ||
       request.audioUrl || request.fileSize || request.mimeType || (request.referrer && !hints?.pageReferrer)) return false;
   const headers = Object.keys(request.headers ?? {});
@@ -130,6 +131,7 @@ export interface SendInput {
   browserSource?: DownloadRequest["browserSource"];
   fileSize?: number;
   mimeType?: string;
+  hlsHint?: boolean;
   /** The referrer is synthesized source-page metadata, not an actual request header. */
   pageReferrer?: boolean;
   tabId?: number;
@@ -178,6 +180,15 @@ export async function resolveSaveDir(input: SendInput): Promise<string | undefin
     if (saveDir) return saveDir;
   }
   return undefined;
+}
+
+type DownloadSource = Pick<SendInput, "url" | "audioUrl" | "mimeType" | "fileSize" | "hlsHint">;
+
+/** URL 后缀沿用引擎的 HLS 分派并跳过排队探测；无后缀时只有媒体入口能指定 HLS。 */
+export function downloadHints({ url, audioUrl, mimeType, fileSize, hlsHint }: DownloadSource) {
+  return !audioUrl && (hlsHint || hasHlsExtension(url))
+    ? { mimeType, fileSize: -1, hlsHint: true }
+    : { mimeType, fileSize };
 }
 
 /**
@@ -338,11 +349,12 @@ export function sendToFluxDown(input: SendInput): Promise<SendOutcome> {
 }
 
 async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
-  const { url, referrer, filename, fileSize, mimeType, storedCookies, storedHeaders, audioUrl, channel, capturedRequest } = input;
+  const { url, referrer, filename, storedCookies, storedHeaders, audioUrl, channel, capturedRequest } = input;
   const automatic = input.origin !== undefined && !channel;
   const browserCapture = input.origin === "intercept";
   const boundCapture = browserCapture || capturedRequest !== undefined;
   const settings = await getCachedSettings();
+  // The legacy protocol cannot carry a separate audio track or any replay metadata.
   const useProtocol = settings.enableFluxdownProtocol && !audioUrl && !channel && !(await isAndroidPlatform());
   if (!useProtocol && (!channel || channel === "local")) warmupNativeHost(automatic);
 
@@ -350,10 +362,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   const auth = extractCapturedAuth(captured);
   const extraHeaders = (boundCapture ? auth.headers : storedHeaders) ?? {};
   const { cookies, contextUnknown: unknownCookies } = boundCapture
-    ? {
-        cookies: captured?.cookies ?? "",
-        contextUnknown: !captured || captured.cookiesHidden || captured.incomplete || captured.navigationPreload ? true as const : undefined,
-      }
+    ? { cookies: auth.cookies ?? "", contextUnknown: auth.contextUnknown }
     : await browserCookieContext(input.tabId)(url, storedCookies, input.contextUnknown);
   const contextUnknown = input.contextUnknown || unknownCookies ? true : undefined;
 
@@ -371,8 +380,7 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
       routingHints: contextUnknown ? { contextUnknown } : undefined,
     } : manualReplayContext(url, captured?.referrer ?? referrer, extraHeaders,
       !captured?.referrer && input.pageReferrer, contextUnknown)),
-    fileSize,
-    mimeType,
+    ...downloadHints(input),
     audioUrl: audioUrl || undefined,
     saveDir: await resolveSaveDir(input),
   };

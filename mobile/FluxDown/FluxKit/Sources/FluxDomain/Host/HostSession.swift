@@ -134,6 +134,9 @@ public struct CreateTaskRequest: Sendable, Hashable {
     /// 非 nil 时由 Rust 按当前主机的分类规则决定最终目录。
     public var offeredSaveDir: String?
     public var freshDownload: Bool
+    public var hlsHint: Bool
+    /// 浏览器给出的建议文件名，解析器可替换。
+    public var nameIsHint: Bool
 
     public init(
         url: String,
@@ -153,7 +156,9 @@ public struct CreateTaskRequest: Sendable, Hashable {
         httpPassword: String = "",
         saveSiteAuth: Bool = false,
         offeredSaveDir: String? = nil,
-        freshDownload: Bool = false
+        freshDownload: Bool = false,
+        hlsHint: Bool = false,
+        nameIsHint: Bool = false
     ) {
         self.url = url
         self.fileName = fileName
@@ -173,6 +178,8 @@ public struct CreateTaskRequest: Sendable, Hashable {
         self.saveSiteAuth = saveSiteAuth
         self.offeredSaveDir = offeredSaveDir
         self.freshDownload = freshDownload
+        self.hlsHint = hlsHint
+        self.nameIsHint = nameIsHint
     }
 }
 

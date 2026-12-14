@@ -283,7 +283,7 @@ fn serve_range(stream: &mut TcpStream, state: &RangeServerState, body: &[u8], ar
     }
 }
 
-/// 按路径返回固定内容（路径不含查询串；404 兜底），记录请求路径。
+/// 按路径和查询串精确匹配并记录请求，未命中返回 404。
 fn spawn_static_server(routes: HashMap<String, Vec<u8>>) -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
@@ -295,9 +295,8 @@ fn spawn_static_server(routes: HashMap<String, Vec<u8>>) -> (u16, Arc<Mutex<Vec<
             let Some(req) = read_request(&mut stream) else {
                 continue;
             };
-            let path = req.path.split('?').next().unwrap_or("").to_string();
-            log.lock().expect("seen").push(path.clone());
-            match routes.get(&path) {
+            log.lock().expect("seen").push(req.path.clone());
+            match routes.get(&req.path) {
                 Some(body) => {
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -504,18 +503,9 @@ fn playlist_b() -> String {
 async fn run_to_done(
     engine: &mut Engine,
     done_rx: &mut tokio::sync::mpsc::Receiver<fluxdown_engine::download_manager::TaskDone>,
-    url: String,
-    save_dir: &Path,
+    spec: NewTaskSpec,
 ) -> fluxdown_engine::model::TaskInfo {
-    let id = engine
-        .manager
-        .create_task(NewTaskSpec {
-            url,
-            save_dir: save_dir.to_string_lossy().into_owned(),
-            ..Default::default()
-        })
-        .await
-        .expect("create task");
+    let id = engine.manager.create_task(spec).await.expect("create task");
     loop {
         let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
             .await
@@ -527,6 +517,53 @@ async fn run_to_done(
         }
     }
     engine.db.load_task_by_id(&id).await.unwrap().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prepare_renews_hinted_hls_signature_for_this_run_only() {
+    let work = std::env::temp_dir().join(format!("fluxdown-intercept-hls-{}", uniq()));
+    tokio::fs::create_dir_all(&work).await.expect("mkdir work");
+    let manifest = b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nclip.ts\n#EXT-X-ENDLIST\n";
+    let (port, seen) = spawn_static_server(HashMap::from([
+        ("/encfile?sign=a%2Fb".into(), manifest.to_vec()),
+        ("/clip.ts".into(), b"video".to_vec()),
+    ]));
+    let mut engine = make_engine(&work).await;
+    install_plugin(
+        &engine,
+        &work.join("plugin_src"),
+        "tester@sign",
+        r#"["prepare"]"#,
+        r#"globalThis.intercept = ({ task, request }) => {
+            if (task.protocol !== "hls") throw new Error("expected HLS");
+            return { url: request.url.replace("sign=old", "sign=a%2Fb") };
+        };"#,
+    )
+    .await;
+    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
+    let original = format!("http://127.0.0.1:{port}/encfile?sign=old");
+    let task = run_to_done(
+        &mut engine,
+        &mut done_rx,
+        NewTaskSpec {
+            url: original.clone(),
+            save_dir: work.to_string_lossy().into_owned(),
+            hls_hint: true,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    assert_eq!(
+        *seen.lock().expect("seen"),
+        ["/encfile?sign=a%2Fb", "/clip.ts"]
+    );
+    assert_eq!(task.status, 3, "{}", task.error_message);
+    assert_eq!(task.url, original);
+    assert!(task.hls_hint);
+    let bytes = tokio::fs::read(work.join(&task.file_name)).await.unwrap();
+    assert_eq!(bytes, b"video");
+    cleanup(&work).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -558,8 +595,11 @@ async fn hls_segment_filter_and_finalize_fail() {
     let task = run_to_done(
         &mut engine,
         &mut done_rx,
-        format!("http://127.0.0.1:{port}/v.m3u8"),
-        &ok_dir,
+        NewTaskSpec {
+            url: format!("http://127.0.0.1:{port}/v.m3u8"),
+            save_dir: ok_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
     )
     .await;
     assert_eq!(task.status, 3, "hls task failed: {}", task.error_message);
@@ -587,8 +627,11 @@ async fn hls_segment_filter_and_finalize_fail() {
     let task = run_to_done(
         &mut engine,
         &mut done_rx,
-        format!("http://127.0.0.1:{port}/blocked/v.m3u8"),
-        &blocked_dir,
+        NewTaskSpec {
+            url: format!("http://127.0.0.1:{port}/blocked/v.m3u8"),
+            save_dir: blocked_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
     )
     .await;
     assert_eq!(task.status, 4);
@@ -722,8 +765,11 @@ async fn ephemeral_prepare_and_refresh_issue_one_token_per_request() {
     let task = run_to_done(
         &mut engine,
         &mut done_rx,
-        format!("http://127.0.0.1:{port}/file.bin"),
-        &work,
+        NewTaskSpec {
+            url: format!("http://127.0.0.1:{port}/file.bin"),
+            save_dir: work.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
     )
     .await;
     if task.status != 3 {

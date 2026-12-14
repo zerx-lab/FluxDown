@@ -61,8 +61,14 @@ pub(super) fn is_fallback_ua(name: &str) -> bool {
 pub(super) fn portable(request: &DownloadRequest) -> bool {
     let hints = request.routing_hints.unwrap_or_default();
     !hints.context_unknown
-        && http_url(&request.url)
-            .is_some_and(|url| url.username().is_empty() && url.password().is_none())
+        && http_url(&request.url).is_some_and(|url| {
+            url.username().is_empty()
+                && url.password().is_none()
+                && (!request.hls_hint
+                    || url.path().rsplit_once('.').is_some_and(|(_, suffix)| {
+                        suffix.eq_ignore_ascii_case("m3u8") || suffix.eq_ignore_ascii_case("m3u")
+                    }))
+        })
         && request.cookies.trim().is_empty()
         && (request.referrer.trim().is_empty() || hints.page_referrer)
         && request.headers.as_ref().is_none_or(|headers| {
@@ -380,6 +386,22 @@ mod tests {
         request.cookies = "session=secret".into();
         assert_eq!(target(rules, &request), Some("link:paired"));
         assert!(!portable(&request));
+    }
+
+    #[test]
+    fn device_routing_requires_the_target_to_recognize_the_playlist() {
+        for (path, expected) in [
+            ("file?id=.m3u8", false),
+            ("file.mp4", false),
+            ("list.M3U8?key=1", true),
+            ("list.m3u", true),
+        ] {
+            let request: DownloadRequest = serde_json::from_value(json!({
+                "url": format!("https://host.test/{path}"), "hlsHint": true,
+            }))
+            .unwrap();
+            assert_eq!(portable(&request), expected, "{path}");
+        }
     }
 
     #[test]

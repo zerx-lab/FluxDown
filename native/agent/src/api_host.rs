@@ -161,6 +161,7 @@ impl ApiHost for AgentApiHost {
                     unattended,
                     fresh_download: false,
                     hint_file_size: None,
+                    hls_hint: false,
                     name_hint: None,
                     name_is_hint: false,
                     browser_source: None,

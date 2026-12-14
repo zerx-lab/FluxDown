@@ -679,6 +679,8 @@ impl DaemonService {
                     return Ok(json!({
                         "browserSource": browser_source,
                         "nameExplicit": name_explicit,
+                        "hlsHint": task.hls_hint && (task.origin_url.is_empty() || task.origin_url == task.url),
+                        "currentHlsUrl": task.hls_hint.then_some(task.url.as_str()),
                     }));
                 }
                 let snapshot = fluxdown_engine::task_edit::snapshot(&self.db, &params.task.id)
@@ -2370,6 +2372,7 @@ impl DaemonService {
                 request: Box::new(request),
                 torrent_file_bytes: bytes,
                 fresh_download: false,
+                hls_hint: false,
                 hint_file_size: 0,
                 name_hint: String::new(),
                 name_is_hint: false,
@@ -2452,6 +2455,7 @@ impl DaemonService {
                 request: Box::new(params.request),
                 torrent_file_bytes: bytes,
                 hint_file_size: params.hint_file_size.filter(|size| *size > 0).unwrap_or(0),
+                hls_hint: params.hls_hint,
                 name_hint: params.name_hint.unwrap_or_default(),
                 name_is_hint: params.name_is_hint,
                 browser_source: params.browser_source,
@@ -4451,11 +4455,13 @@ mod tests {
                 json!({
                     "browserSource": {"pageUrl": page_url, "firstUrl": first_url},
                     "nameExplicit": false,
+                    "hlsHint": false,
+                    "currentHlsUrl": null,
                 }),
             ),
             (
                 "explicit",
-                json!({"browserSource": null, "nameExplicit": true}),
+                json!({"browserSource": null, "nameExplicit": true, "hlsHint": false, "currentHlsUrl": null}),
             ),
         ] {
             let projection = service

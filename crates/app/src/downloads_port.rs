@@ -18,6 +18,8 @@ use crate::agent_client::AgentClient;
 struct RedownloadProjection {
     name_explicit: Option<bool>,
     browser_source: Option<BrowserSource>,
+    #[serde(default)]
+    hls_hint: bool,
 }
 
 impl RedownloadProjection {
@@ -28,6 +30,7 @@ impl RedownloadProjection {
             unattended: false,
             fresh_download: true,
             hint_file_size: None,
+            hls_hint: self.hls_hint,
             name_hint: None,
             // Older daemons only report browserSource; keep their prior behavior.
             name_is_hint: self.name_explicit == Some(false),
@@ -1207,6 +1210,24 @@ mod tests {
                     .as_deref(),
                 Some(page_url)
             );
+        }
+    }
+
+    #[test]
+    fn redownload_preserves_hls_intent_for_an_extensionless_signed_url() {
+        let url = "https://cdn.example.test/play?signature=a%2Fb";
+        for response in [json!({"hlsHint": true}), json!({})] {
+            let expected = response.get("hlsHint").cloned();
+            let projection: super::RedownloadProjection =
+                serde_json::from_value(response).expect("redownload metadata");
+            let request = serde_json::from_value(json!({
+                "url": url,
+                "fileName": "Saved clip.mp4",
+            }))
+            .expect("saved task request");
+            let params = super::serialize(projection.recreate(request)).expect("create params");
+            assert_eq!(params["request"]["url"], url);
+            assert_eq!(params.get("hlsHint"), expected.as_ref());
         }
     }
 }

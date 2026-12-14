@@ -466,12 +466,21 @@ internal fun CreateTaskRequest.toDto() = CreateTaskRequestDto(
     offeredSaveDir = offeredSaveDir,
     unattended = unattended,
     freshDownload = freshDownload,
+    hlsHint = hlsHint,
     nameIsHint = nameIsHint,
 )
 
 internal fun ImportBatch.toDto() = ImportBatchDto(
     common = common.toDto(),
-    items = items.map { ImportItemDto(url = it.url, fileName = it.fileName, checksum = it.checksum, nameIsHint = it.nameIsHint) },
+    items = items.map {
+        ImportItemDto(
+            url = it.url,
+            fileName = it.fileName,
+            checksum = it.checksum,
+            hlsHint = it.hlsHint,
+            nameIsHint = it.nameIsHint,
+        )
+    },
 )
 
 /** 单条拒绝没有文案（`message` 只带违规字段名）：空串按「无说明」处理，由 reason / code 兜底。 */

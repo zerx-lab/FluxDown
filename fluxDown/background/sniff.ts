@@ -7,14 +7,15 @@ import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { parseContentDispositionFilename, readDispositionHeader } from "@/utils/filename";
 import { hostOf } from "@/rules/url";
-import { isDownloadContentType, isInterceptActive, urlHost } from "./intercept";
 import { browserDownloadSource } from "./browser-download-source";
 import { downloadNameHints } from "./download-name-hints";
-import { extractAuthFromCache } from "./request-cache";
+import { isDownloadContentType, isInterceptActive, urlHost } from "./intercept";
+import { extractAuthFromCache, extractCapturedAuth, requestDocumentId, requestHeaderCache } from "./request-cache";
+import type { CapturedRequestHeaders, RequestScope } from "./request-record";
 import { recordRuleHit } from "./rule-hits";
 import { getEngine } from "./rules-store";
 import { peekCachedProfiles, peekCachedSettings } from "./settings-cache";
-import { getTabPageUrl, ingestResources } from "./tab-state";
+import { getTabPageUrl, ingestResources, refreshHlsAuth, type IngestContext } from "./tab-state";
 import { profileFor } from "@/utils/site-profiles";
 import { logWarn } from "@/utils/error-log";
 
@@ -78,6 +79,31 @@ function sniffAllowed(tabId: number, pageUrl: string): boolean {
   return true;
 }
 
+/** 只有浏览器记录的请求可以补充认证信息。未匹配到请求时仍可接收资源。 */
+function requestContext(scope: RequestScope, sent?: CapturedRequestHeaders): IngestContext {
+  return {
+    frameId: scope.frameId,
+    documentId: requestDocumentId(scope),
+    requestPageUrl: sent?.sourcePageUrl,
+    auth: sent && extractCapturedAuth(sent),
+  };
+}
+
+export function playlistContext(url: string, scope: RequestScope): IngestContext {
+  const { tabId, frameId } = scope;
+  const sent = requestHeaderCache.get(url, { tabId, frameId, documentId: requestDocumentId(scope), type: "xmlhttprequest" });
+  return requestContext(scope, sent);
+}
+
+function responseContext(details: Browser.webRequest.OnHeadersReceivedDetails): IngestContext {
+  return {
+    frameId: details.frameId,
+    documentId: requestDocumentId(details),
+    requestPageUrl: requestHeaderCache.getForRequest(details.requestId, details.url)?.sourcePageUrl,
+    auth: extractAuthFromCache(details.requestId, details.url),
+  };
+}
+
 function responsePolicyPage(details: Browser.webRequest.OnHeadersReceivedDetails): string | undefined | Promise<string | undefined> {
   const cached = getTabPageUrl(details.tabId);
   if (cached) return cached;
@@ -89,7 +115,10 @@ function responsePolicyPage(details: Browser.webRequest.OnHeadersReceivedDetails
 function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetails): void {
   // 只关注主框架导航（sub_frame、xhr 等交给正常 download 流程处理）
   if (details.type !== "main_frame") return;
-  const activeResponse = isInterceptActive() && details.statusCode >= 200 && details.statusCode < 300;
+  const successful = details.statusCode >= 200 && details.statusCode < 300;
+  const current = details.tabId >= 0 && requestHeaderCache.response(details);
+  if (!successful && details.statusCode !== 304) return;
+  const activeResponse = successful && isInterceptActive();
   const h = details.responseHeaders ? parseHeaders(details.responseHeaders) : undefined;
   const isAttachment = h?.contentDisposition.toLowerCase().startsWith("attachment") ?? false;
   const downloadResponse = h !== undefined && (isAttachment || isDownloadContentType(h.contentType));
@@ -107,8 +136,7 @@ function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetail
     { host: urlHost(details.url) },
   );
   // 把 main_frame 下载资源加入嗅探面板。
-  if (details.tabId < 0 || !sniffAllowed(details.tabId, details.url)) return;
-  const auth = extractAuthFromCache(details.requestId, details.url);
+  if (!current || !sniffAllowed(details.tabId, details.url)) return;
   ingestResources(
     details.tabId,
     "",
@@ -123,21 +151,22 @@ function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetail
         isAttachment,
       },
     ],
-    { frameId: details.frameId, cookies: auth.cookies, headers: auth.headers, contextUnknown: auth.contextUnknown },
+    responseContext(details),
   );
 }
 
 function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): void {
-  if (isInterceptActive() && details.statusCode >= 200 && details.statusCode < 300 &&
-      details.method !== "OPTIONS" && (details.type === "sub_frame" || details.type === "other")) {
+  const successful = details.statusCode >= 200 && details.statusCode < 300;
+  if (successful && isInterceptActive() && details.method !== "OPTIONS" &&
+      (details.type === "sub_frame" || details.type === "other")) {
     browserDownloadSource.observeResponse(details);
     // Inline and unlisted MIME types can still become downloads. DownloadItem has no request ID.
     downloadNameHints.observeDownloadResponse(details.requestId, details.tabId, details.url);
   }
-  if (!details.responseHeaders) return;
-  // 跳过非成功响应（重定向、客户端/服务器错误）
-  if (details.statusCode < 200 || details.statusCode >= 400) return;
   if (details.tabId < 0) return;
+  if (!requestHeaderCache.response(details)) return;
+  // 重定向不表示已取得资源；304 可补充缓存资源的响应头。
+  if (!details.responseHeaders || (!successful && details.statusCode !== 304)) return;
   const { documentUrl, originUrl } = details as Browser.webRequest.OnHeadersReceivedDetails & {
     documentUrl?: string;
     originUrl?: string;
@@ -162,8 +191,12 @@ function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): 
   // 命中统计含 ignore 决定：回答「为什么没识别到 X」，也用于清理从不命中的死规则。
   if (decision.decision !== "none") recordRuleHit(decision.rule.id);
   if (decision.decision === "ignore") return;
-  // 既非规则命中、又非附件 → 丢弃
-  if (decision.decision === "none" && !isAttachment) return;
+  if (decision.decision === "none" && !isAttachment) {
+    if (details.type === "xmlhttprequest" && details.method === "GET") {
+      refreshHlsAuth(details.tabId, details.url, () => playlistContext(details.url, details));
+    }
+    return;
+  }
 
   const type = decision.decision === "resource" ? decision.type : engine.classify(details.url, h.contentType);
   const filename = h.contentDisposition
@@ -171,8 +204,6 @@ function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): 
         host: urlHost(details.url),
       })
     : "";
-  // 随资源一起持久存储认证信息：用户稍后点下载时 requestHeaderCache 可能已过期。
-  const auth = extractAuthFromCache(details.requestId, details.url);
   ingestResources(
     details.tabId,
     "",
@@ -188,11 +219,8 @@ function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): 
       },
     ],
     {
-      frameId: details.frameId,
+      ...responseContext(details),
       ruleIds: decision.decision === "resource" ? [decision.rule.id] : undefined,
-      cookies: auth.cookies,
-      headers: auth.headers,
-      contextUnknown: auth.contextUnknown,
     },
   );
 }

@@ -3,7 +3,7 @@ package com.fluxdown.core.model
 /**
  * 引擎产生的稳定任务错误文案；`:app` 将 [i18nKey] 映射到 `R.string.<i18nKey>` 本地化展示。
  *
- * 字面量镜像 `native/engine/src/downloader.rs`；改动引擎文案须同步此处。
+ * 字面量镜像引擎的 `downloader.rs`、`hls_downloader/root.rs` 和协议的 `UNVERIFIED_SOURCE_ERROR`。
  */
 enum class TaskErrorMessage(val raw: String, val i18nKey: String) {
     PostOnlyEndpoint(
@@ -33,6 +33,14 @@ enum class TaskErrorMessage(val raw: String, val i18nKey: String) {
     UnverifiedSource(
         "download address changed; the existing partial file was kept because the new source could not be verified",
         "taskErrorUnverifiedSource",
+    ),
+    HlsReplacementInvalid(
+        "replacement URL did not return an HLS playlist or a recognizable file",
+        "taskErrorHlsReplacementInvalid",
+    ),
+    HlsReplacementTooLarge(
+        "replacement HLS playlist exceeds 16 MiB",
+        "taskErrorHlsReplacementTooLarge",
     ),
     ;
 

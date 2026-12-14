@@ -28,6 +28,29 @@ class CaptureDeviceRulesTest {
         )) assertFalse(CaptureDeviceRules.canDispatch(protected))
     }
 
+    @Test fun matchingDeviceRuleCannotDropRequiredHlsIntent() {
+        val rules = "mp4=link:peer"
+        val media = ExternalIntake.fromView(
+            "https://host.test/play?name=stream.m3u8",
+            fileName = "clip.mp4",
+            hlsHint = "1",
+        )!!
+        assertEquals("link:peer", CaptureDeviceRules.targetId(rules, media))
+        assertTrue(CaptureDeviceRules.requiresOrigin(media))
+        assertFalse(CaptureDeviceRules.canDispatch(media))
+        assertTrue(CaptureDeviceRules.canDispatch(media.copy(hlsHint = false)))
+        assertTrue(CaptureDeviceRules.canDispatch(media.copy(url = "https://host.test/stream.M3U8?token=a")))
+        assertTrue(CaptureDeviceRules.canDispatch(media.copy(url = "https://host.test/stream.m3u#chapter")))
+    }
+
+    @Test fun ambiguousMediaMarkerCannotFallThroughToCrossDeviceRouting() {
+        val url = "https://host.test/play"
+        val malformed = ExternalIntake.fromView(url, hlsHint = "true")!!
+        assertFalse(CaptureDeviceRules.canDispatch(malformed))
+        val conflicting = ExternalIntake.fromView("fluxdown://download?url=$url", hlsHint = "1")!!
+        assertFalse(CaptureDeviceRules.canDispatch(conflicting))
+    }
+
     @Test fun onlyMarkedBrowserFallbackContextCanBeDiscarded() {
         val request = ExternalIntake.fromView(
             "https://host.test/a.zip",

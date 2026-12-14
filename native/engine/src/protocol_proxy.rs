@@ -40,14 +40,16 @@ impl DownloadProtocol {
     }
 
     pub(crate) fn for_http_family(url: &str, has_audio: bool) -> Self {
-        if crate::download_manager::is_ftp_url(url) {
-            Self::Ftp
-        } else if crate::hls_downloader::is_hls_url(url) {
-            Self::Hls
-        } else if has_audio || crate::dash_downloader::is_dash_url(url) {
-            Self::Dash
-        } else {
-            Self::Http
+        Self::for_source(url, has_audio, false)
+    }
+
+    pub(crate) fn for_source(url: &str, has_audio: bool, hls_hint: bool) -> Self {
+        use crate::intercept::{ProtocolKind, protocol_kind_for_source};
+        match protocol_kind_for_source(url, has_audio, hls_hint) {
+            ProtocolKind::Http => Self::Http,
+            ProtocolKind::Ftp => Self::Ftp,
+            ProtocolKind::Hls => Self::Hls,
+            ProtocolKind::Dash => Self::Dash,
         }
     }
 }

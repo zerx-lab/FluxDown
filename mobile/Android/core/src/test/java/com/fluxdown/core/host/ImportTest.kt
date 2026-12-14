@@ -88,6 +88,15 @@ class ImportTest {
     }
 
     @Test
+    fun mediaIntentStaysOnTheItemWithoutSplittingTheBatch() {
+        val media = request("https://cdn.example/play").copy(hlsHint = true)
+        val file = request("https://cdn.example/clip.mp4")
+        val batch = groupImportBatches(listOf(media, file)).single()
+        assertEquals(false, batch.common.hlsHint)
+        assertEquals(listOf(true, false), batch.items.map { it.hlsHint })
+    }
+
+    @Test
     fun differingRequestContextSplitsIntoBatchesInFirstSeenOrder() {
         val batches = groupImportBatches(
             listOf(

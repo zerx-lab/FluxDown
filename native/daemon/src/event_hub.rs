@@ -1488,6 +1488,7 @@ mod tests {
             source_bytes: Default::default(),
             properties: Default::default(),
             html_only: false,
+            hls_hint: false,
             request_method: String::new(),
         }
     }

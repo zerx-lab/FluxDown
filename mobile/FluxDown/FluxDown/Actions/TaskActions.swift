@@ -235,7 +235,7 @@ final class TaskActions {
 
     func submitChangeUrl(_ task: DownloadTask, to url: String) {
         let value = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, value != task.shareUrl else { return }
+        guard !value.isEmpty, value != task.url else { return }
         run(onSuccess: { [toasts] in toasts.show(text: L("mobileChangeUrlDone"), tone: .success, systemImage: FluxSymbol.link) }) { session throws(HostError) in
             try await session.changeUrl(task.taskId, url: value)
         }

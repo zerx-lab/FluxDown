@@ -10,6 +10,7 @@ import {
 import type { MediaCandidateOptions } from "./media-candidates";
 import { compileBundled } from "@/rules/engine";
 import { parseDashXml } from "./dash-manifest";
+import { normalizeHlsPlaylist, parseHlsPlaylist, parseHlsResponse } from "./hls-playlist";
 import type { DashManifest } from "./dash-manifest";
 import type { DetectedResource } from "./resource-types";
 
@@ -601,6 +602,165 @@ describe("同一媒体的多份清单与画质档", () => {
 });
 
 describe("播放列表与分片的归属", () => {
+  test("无后缀 HLS 可以只靠响应类型识别", () => {
+    const url = "https://cdn.example.com/encfile?sign=a%2Fb";
+    const mimeType = "Application/Vnd.Apple.MpegURL; charset=utf-8";
+    const [candidate] = buildMediaCandidates([
+      resource({ url, type: rules.classify(url, mimeType), mimeType, size: 20487 }),
+    ], { fallbackTitle: "Video" });
+    expect(candidate.source).toBe("hls");
+    expect(candidate.variants[0].videoUrl).toBe(url);
+    expect(candidate.variants[0].mimeType).toBe("application/vnd.apple.mpegurl");
+    expect(candidate.variants[0].fileSize).toBeUndefined();
+  });
+
+  test("无后缀 HLS 的自动与指定画质都保留签名地址和协议，不使用清单大小", () => {
+    const url = "https://cdn.example.com/encfile?sign=a%2Fb";
+    const hd = "https://cdn.example.com/encfile?sign=hd";
+    const sd = "https://cdn.example.com/play.php?sign=sd";
+    const [candidate] = buildMediaCandidates([
+      resource({ url, mimeType: "Application/Vnd.Apple.MpegURL; charset=utf-8", size: 20487 }),
+    ], {
+      fallbackTitle: "Video",
+      hlsPlaylists: [{ url, playlist: {
+        children: [hd, sd], segmentDirs: [],
+        variants: [{ url: hd, height: 1280 }, { url: sd, height: 720 }],
+      } }],
+    });
+    expect(candidate.source).toBe("hls");
+    expect(candidate.variants.map((v) => v.videoUrl)).toEqual([url, hd, sd]);
+    for (const variant of candidate.variants) {
+      expect(variant.mimeType).toBe("application/vnd.apple.mpegurl");
+      expect(variant.fileSize).toBeUndefined();
+      expect(candidateFilename(candidate, variant)).toEndWith(".mp4");
+    }
+  });
+
+  test("根目录分片不会吞掉附件、子目录视频、小视频和完整 TS", () => {
+    const base = "https://cdn.example/";
+    for (const path of ["radio.m3u", "stream?sign=a%2Fb", "standard.m3u8"]) {
+      const url = base + path;
+      const body = "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\nseg.ts\n#EXT-X-ENDLIST";
+      const playlist = normalizeHlsPlaylist(parseHlsResponse(body, url, "application/octet-stream"))!;
+      const file = (id: string, size: number, isAttachment = false) => resource({
+        id, url: base + id, type: "video", mimeType: id.endsWith(".ts") ? "video/mp2t" : "video/mp4",
+        isAttachment, size: size * 1024 * 1024,
+      });
+      const independent = [file("other.mp4", 95, true), file("elsewhere/intro.mp4", 66),
+        file("short.mp4", 1), file("recording.ts", 80), file("download.ts", 2, true)];
+      const candidates = buildMediaCandidates([
+        resource({ id: "hls", url, mimeType: "application/octet-stream" }), file("seg.ts", 2), ...independent,
+      ], { fallbackTitle: "Video", hlsPlaylists: [{ url, playlist }] });
+      expect(candidates.filter((c) => c.source === "direct").flatMap((c) => c.rawResourceIds))
+        .toEqual(independent.map((r) => r.id));
+      expect(candidates.find((c) => c.source === "hls")).toMatchObject({
+        rawResourceIds: ["hls", "seg.ts"], fragmentCount: 1,
+      });
+    }
+  });
+
+  test("子列表明确引用的初始化段、fMP4 和动态地址归入主列表，保留区分资源的参数", () => {
+    const base = "https://cdn.example/v/";
+    const master = base + "main.m3u8";
+    const child = base + "media.m3u8";
+    const playlist = parseHlsPlaylist([
+      "#EXTM3U", '#EXT-X-MAP:URI="init.mp4"', "#EXTINF:4,", "chunk.mp4?cb=1",
+      "#EXTINF:4,", "file.php?id=2", "#EXT-X-ENDLIST",
+    ].join("\n"), child)!;
+    const resources = ["main.m3u8", "media.m3u8", "init.mp4", "chunk.mp4?cb=2", "file.php?id=2", "file.php?id=3"]
+      .map((id) => resource({ id, url: base + id, type: "video", size: 2_000_000, mimeType: "video/mp4" }));
+    const candidates = buildMediaCandidates(resources, {
+      fallbackTitle: "Video",
+      hlsPlaylists: [
+        { url: master, playlist: { children: [child], segmentDirs: [] } },
+        { url: child, playlist: normalizeHlsPlaylist(playlist)! },
+      ],
+    });
+    expect(candidates.map((c) => [c.source, c.rawResourceIds])).toEqual([
+      ["hls", resources.slice(0, 5).map((r) => r.id)], ["direct", ["file.php?id=3"]],
+    ]);
+    expect(candidates[0].fragmentCount).toBe(3);
+  });
+
+  test("长清单经页面消息和快照往返后只认领实际列出的地址，保留缺号、其他参数和独立视频", () => {
+    for (const [count, length] of [[4100, 0], [1800, 190]]) {
+      const base = "https://cdn.example/v/" + "x".repeat(length) + "/";
+      const url = base + "main.m3u8";
+      const paths = Array.from({ length: count }, (_, i) => `chunk-${i + 1}.mp4?id=1&cb=1`);
+      paths[count - 2] = "interlude.mp4";
+      const body = ["#EXTM3U", ...paths.map((p) => `#EXTINF:4,\n${p}`), "#EXT-X-ENDLIST"].join("\n");
+      const parsed = parseHlsResponse(body, url, "application/octet-stream")!;
+      const playlist = normalizeHlsPlaylist(JSON.parse(JSON.stringify(normalizeHlsPlaylist(parsed))))!;
+      const segments = [paths[0], paths[count - 4], "interlude.mp4", paths[count - 1].replace("cb=1", "cb=2")];
+      const independent = [`chunk-${count - 1}.mp4?id=1`, `chunk-${count}.mp4?id=2`, "trailer.mp4"];
+      const candidates = buildMediaCandidates([
+        resource({ id: "main", url }),
+        ...[...segments, ...independent].map((id) => resource({
+          id, url: base + id, type: "video", mimeType: "video/mp4", size: 2_000_000,
+        })),
+      ], { fallbackTitle: "Video", hlsPlaylists: [{ url, playlist }] });
+      expect(candidates.find((c) => c.source === "hls")?.rawResourceIds).toEqual(["main", ...segments]);
+      expect(candidates.filter((c) => c.source === "direct").flatMap((c) => c.rawResourceIds)).toEqual(independent);
+    }
+  });
+
+  test("共享初始化段不能成为直链或绑定到其中一份清单，明确引用优先于更深的目录", () => {
+    const base = "https://cdn.example/";
+    const shared = base + "v/init.mp4";
+    const segment = base + "v/chunk.ts";
+    const a = base + "a.m3u8";
+    const b = base + "b.m3u8";
+    const candidates = buildMediaCandidates([
+      resource({ id: "a", url: a }), resource({ id: "b", url: b }),
+      resource({ id: "shared", url: shared, type: "video", mimeType: "video/mp4" }),
+      resource({ id: "segment", url: segment, type: "video" }),
+    ], {
+      fallbackTitle: "Video",
+      hlsPlaylists: [
+        { url: a, playlist: { children: [], segmentDirs: [base], segmentUrls: [shared, segment] } },
+        { url: b, playlist: { children: [], segmentDirs: [base + "v/"], segmentUrls: [shared] } },
+      ],
+    });
+    expect(candidates.map((c) => [c.source, c.rawResourceIds])).toEqual([
+      ["hls", ["a", "segment"]], ["hls", ["b"]], ["fragments", ["shared"]],
+    ]);
+  });
+
+  test("明确的清单身份优先于冲突引用，无法确定主列表的分片保持不可下载", () => {
+    const base = "https://cdn.example/playlist/";
+    const [a, b, child, dash, shared] = ["a.m3u8", "b.m3u8", "child", "manifest", "init.mp4"].map((p) => base + p);
+    const candidates = buildMediaCandidates([
+      resource({ id: "a", url: a }), resource({ id: "b", url: b }),
+      resource({ id: "child", url: child }), resource({ id: "dash", url: dash, mimeType: "application/dash+xml" }),
+      resource({ id: "shared", url: shared, mimeType: "video/mp4" }),
+    ], {
+      fallbackTitle: "Video",
+      hlsPlaylists: [
+        { url: a, playlist: { children: [child], segmentDirs: [], segmentUrls: [shared] } },
+        { url: b, playlist: { children: [], segmentDirs: [base], segmentUrls: [shared, child, dash, a] } },
+      ],
+    });
+    expect(candidates.map((c) => [c.source, c.rawResourceIds, c.fragmentCount])).toEqual([
+      ["hls", ["a", "child"], 0], ["hls", ["b"], 0], ["dash", ["dash"], 0], ["fragments", ["shared"], 1],
+    ]);
+    expect(candidates.at(-1)?.downloadable).toBe(false);
+  });
+
+  test("旧快照的目录只关联分片，等长目录有多个归属时不猜测", () => {
+    const dir = "https://cdn.example/stream/";
+    const masters = ["a.m3u8", "b.m3u8"].map((id) => resource({ id, url: dir + id }));
+    const candidates = buildMediaCandidates([
+      ...masters,
+      resource({ id: "clip", type: "video", url: dir + "clip.mp4", size: 2_000_000 }),
+      resource({ id: "seg", type: "video", url: dir + "seg.js", mimeType: "video/mp2t" }),
+    ], {
+      fallbackTitle: "Video",
+      hlsPlaylists: masters.map(({ url }) => ({ url, playlist: { children: [], segmentDirs: [dir] } })),
+    });
+    expect(candidates.map((c) => c.rawResourceIds)).toEqual([["a.m3u8"], ["b.m3u8"], ["clip"], ["seg"]]);
+    expect(candidates.at(-1)?.downloadable).toBe(false);
+  });
+
   test("HLS 主列表吸收子列表与各档分片：同一视频只有一个候选", () => {
     const base = "https://test.example.com/x36";
     const resources = [

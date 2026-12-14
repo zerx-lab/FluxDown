@@ -42,13 +42,13 @@ export function isSkippableCt(ct: string): boolean {
 }
 
 /**
- * 判断响应体前缀是否为 HLS / DASH 清单。
+ * 识别可能的播放列表 / DASH 前缀。M3U 文件头只触发解析，不能据此判定 HLS。
  *
  * HLS 规范要求 `#EXTM3U` 为文件首行 → 用严格前缀判定（比全串扫描更快也更符合规范）。
  * DASH MPD 有 XML 序言（`<?xml ...?>`）→ 用有界（前 300 字符）`<MPD` includes 判定。
  *
  * @param text 响应体（或其前缀切片）
- * @returns 命中的清单哨兵字符串（下游 mapFetchEventType 映射为 ResourceType:"stream"），否则 null
+ * @returns 待验证的清单类型，未命中时为 null
  */
 export function sniffManifestMagic(
   text: string,

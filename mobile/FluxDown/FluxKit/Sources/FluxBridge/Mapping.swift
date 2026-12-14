@@ -434,7 +434,8 @@ extension CreateTaskRequest {
             unattended: false,
             offeredSaveDir: offeredSaveDir,
             freshDownload: freshDownload,
-            nameIsHint: false
+            hlsHint: hlsHint,
+            nameIsHint: nameIsHint
         )
     }
 }

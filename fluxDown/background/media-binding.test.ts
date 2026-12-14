@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { compileBundled } from "@/rules/engine";
 import type { DashManifest } from "@/utils/dash-manifest";
 import { ServiceWorkerScopes } from "@/utils/download-source";
+import { normalizeHlsPlaylist, parseHlsPlaylist } from "@/utils/hls-playlist";
 import type { DetectedResource } from "@/utils/resource-types";
 import { activeElement, bindCandidates, rankElement } from "./media-binding";
 import type { ElementState } from "./protocol";
@@ -338,6 +339,117 @@ describe("元素事实与推断关联", () => {
     tabId: 1,
     pageUrl: PAGE_URL,
     confidence: "high",
+  });
+
+  const playlistUrl = "https://cdn.example.com/v/export?token=a%2Fb";
+  const attachment: DetectedResource = {
+    ...mp4(0), id: engine.dedupeKey(playlistUrl, PAGE_URL), url: playlistUrl, type: "stream",
+    filename: "stations.m3u", mimeType: "audio/x-mpegurl", isAttachment: true, size: 4096,
+  };
+
+  test("仅有 MIME 或普通 M3U 引用时保留文件行，不认领独立视频，也不靠唯一播放元素推断 HLS", () => {
+    const clip = mp4(1);
+    const playlist = parseHlsPlaylist(`#EXTM3U\n#EXTINF:223,Song\n${clip.url}`, playlistUrl)!;
+    for (const hlsPlaylists of [[], [{ url: playlistUrl, playlist }]]) {
+      const view = composeTabView(input({ resources: [attachment, clip], hlsPlaylists, elements: [element()] }));
+      expect(view.files.map((r) => r.resource.filename)).toEqual(["stations.m3u"]);
+      expect(view.playing.map((r) => r.candidate.source)).toEqual(["direct"]);
+      expect(view.unbound).toHaveLength(0);
+      expect(badgeCount(view)).toBe(2);
+    }
+    expect(attachment.type).toBe("stream");
+  });
+
+  test("宽松解析出的分片必须实际请求且匹配清单引用，同目录分片不足以提升歌单", () => {
+    const url = "https://cdn.example.com/v/1.ts";
+    const segment = { ...mp4(1), url, id: engine.dedupeKey(url, PAGE_URL), mimeType: "video/mp2t", filename: "1.ts" };
+    for (const name of ["1.ts", "2.ts"]) {
+      const playlist = parseHlsPlaylist(`#EXTM3U\n#EXTINF:6,\n${name}`, playlistUrl)!;
+      const view = composeTabView(input({
+        resources: [attachment, segment], hlsPlaylists: [{ url: playlistUrl, playlist }],
+      }));
+      expect(view.files).toHaveLength(name === "1.ts" ? 0 : 1);
+      expect(view.unbound.some((row) => row.candidate.source === "hls")).toBe(name === "1.ts");
+    }
+  });
+
+  test("附件有播放器直连或已播放分片的精确证据时保留 HLS", () => {
+    const segment = mp4(2);
+    const playlist = parseHlsPlaylist(`#EXTM3U\n#EXTINF:6,\n${segment.url}`, playlistUrl)!;
+    const binding = { sbId: 1, mime: "video/mp4", kind: "video" as const, exact: [segment.url], temporal: [] };
+    for (const el of [element({ currentSrc: playlistUrl }), element({ bindings: [binding] })]) {
+      const view = composeTabView(input({
+        resources: [attachment, segment], elements: [el], hlsPlaylists: [{ url: playlistUrl, playlist }],
+      }));
+      expect(view.playing.map((r) => r.candidate.source)).toEqual(["hls"]);
+      expect(view.playing[0].candidate.variants[0].videoUrl).toBe(playlistUrl);
+      expect(view.files).toHaveLength(0);
+    }
+  });
+
+  test("带附件头的主子清单仍合并为可选画质的一个 HLS 候选", () => {
+    const child = "https://cdn.example.com/v/play?sign=hd";
+    const sd = "https://cdn.example.com/v/sd?sign=sd";
+    const playlist = parseHlsPlaylist([
+      "#EXTM3U", "#EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1920x1080", child,
+      "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720", sd,
+    ].join("\n"), playlistUrl)!;
+    const view = composeTabView(input({
+      resources: [attachment, { ...attachment, id: engine.dedupeKey(child, PAGE_URL), url: child }],
+      hlsPlaylists: [{ url: playlistUrl, playlist }],
+    }));
+    expect(view.files).toHaveLength(0);
+    expect(view.unbound).toHaveLength(1);
+    expect(view.unbound[0].candidate.variants.map((v) => v.videoUrl)).toEqual([playlistUrl, child, sd]);
+  });
+
+  test("路径像清单的 MP4 分片只绑定到实际播放的 HLS，保留同目录独立视频", () => {
+    const base = "https://cdn.example.com/";
+    const url = base + "stream.m3u8";
+    const media = (url: string, mimeType: string): DetectedResource => ({
+      ...mp4(0), url, id: engine.dedupeKey(url, PAGE_URL), mimeType,
+    });
+    for (const path of ["playlist/seg.mp4", "manifest/seg.mp4", "v/seg.mp4?next=/playlist"]) {
+      const playlist = parseHlsPlaylist(`#EXTM3U\n#EXTINF:4,\n${path}\n#EXT-X-ENDLIST`, url)!;
+      const segment = media(base + path, "video/mp4");
+      const clip = media(new URL("trailer.mp4", segment.url).href, "video/mp4");
+      const playing = element({
+        bindings: [{ sbId: 1, mime: "video/mp4", kind: "video", exact: [segment.url], temporal: [] }],
+      });
+      const view = composeTabView(input({
+        resources: [segment, clip, media(url, "application/vnd.apple.mpegurl")],
+        hlsPlaylists: [{ url, playlist }], elements: [playing],
+      }));
+      expect(view.playing.map((r) => r.candidate.variants[0].videoUrl)).toEqual([url]);
+      expect(view.playing[0].candidate.fragmentCount).toBe(1);
+      expect(view.unbound.map((r) => r.candidate.variants[0].videoUrl)).toEqual([clip.url]);
+      expect(badgeCount(view)).toBe(2);
+    }
+  });
+
+  test("同目录的两套 HLS 与独立视频各自绑定播放元素，关联与清单顺序无关", () => {
+    const playlists = ["a", "b"].map((name) => {
+      const url = `https://cdn.example.com/v/${name}.m3u8`;
+      const playlist = parseHlsPlaylist(`#EXTM3U\n#EXTINF:6,\n${name}.ts`, url);
+      return { url, playlist: normalizeHlsPlaylist(playlist)! };
+    });
+    const media = (url: string, mimeType: string): DetectedResource => ({
+      ...mp4(0), url, id: engine.dedupeKey(url, PAGE_URL), filename: url.split("/").pop()!, mimeType,
+    });
+    const a = media("https://cdn.example.com/v/a.ts", "video/mp2t");
+    const b = media("https://cdn.example.com/v/b.ts", "video/mp2t");
+    const resources = [...playlists.map(({ url }) => media(url, "application/vnd.apple.mpegurl")), a, b, mp4(1)];
+    for (const hlsPlaylists of [playlists, [...playlists].reverse()]) {
+      for (const [playing, expected] of [[b.url, playlists[1].url], [mp4(1).url, mp4(1).url]]) {
+        const el = element({
+          bindings: [{ sbId: 1, mime: "video/mp4", kind: "video", exact: [playing], temporal: [] }],
+        });
+        const view = composeTabView(input({ resources, hlsPlaylists, elements: [el] }));
+        expect(view.playing.map((r) => r.candidate.variants[0].videoUrl)).toEqual([expected]);
+        expect(view.playing[0].binding).toBe("exact");
+        expect(badgeCount(view)).toBe(3);
+      }
+    }
   });
 
   test("关联到元素的候选用元素标题；元素 EME 加密时候选标为受保护", () => {

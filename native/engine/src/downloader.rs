@@ -547,7 +547,7 @@ pub struct PreprobedInfo {
     /// 探测靠请求头自适应才通过时的适配后 spec；序幕已落库，下载器只需沿用。
     pub adapted: Option<RequestSpec>,
     /// 单请求探测（[`resolve_file_info_held`]）保留下来的响应：已读完响应头、
-    /// body 未动，随后成为第一条数据连接（见 [`DownloadSpec::take_held_response`]）。
+    /// 已读的文件头随响应保留，随后成为第一条数据连接（见 [`DownloadSpec::take_held_response`]）。
     /// `None` = 探测走的是 HEAD ∥ Range 路径或响应已不可用。
     pub held: Option<reqwest::Response>,
 }
@@ -3429,55 +3429,83 @@ async fn resolve_file_info_held_once(
         )));
     }
 
-    let info = {
-        let headers = resp.headers();
-        let total_bytes = headers
-            .get(reqwest::header::CONTENT_LENGTH)
+    Ok((held_file_info(url, spec, &resp), resp))
+}
+
+fn held_file_info(url: &str, spec: &RequestSpec, resp: &reqwest::Response) -> FileInfo {
+    let label = spec.method.as_str();
+    let headers = resp.headers();
+    let total_bytes = headers
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let header_text = |name: reqwest::header::HeaderName| {
+        headers
+            .get(name)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(0);
-        let header_text = |name: reqwest::header::HeaderName| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string()
-        };
-        let content_encoding_compressed = detect_content_encoding(headers).is_some();
-        let accepts_ranges = headers
-            .get(reqwest::header::ACCEPT_RANGES)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes"));
-        let supports_range =
-            spec.is_get_like() && accepts_ranges && !content_encoding_compressed && total_bytes > 0;
-        let resolved = extract_filename(headers, url, resp.url().as_str());
-        log_info!(
-            "[resolve] single {} url={} → name={}, size={}, range={}, ct={}",
-            label,
-            crate::logger::sanitize_log_str(url),
-            resolved.name,
-            total_bytes,
-            supports_range,
-            header_text(reqwest::header::CONTENT_TYPE)
-        );
-        FileInfo {
-            html_attachment: is_html_attachment(headers, &resolved.name, resolved.source),
-            file_name: resolved.name,
-            name_source: resolved.source,
-            total_bytes,
-            supports_range,
-            content_type: header_text(reqwest::header::CONTENT_TYPE),
-            etag: header_text(reqwest::header::ETAG),
-            last_modified: header_text(reqwest::header::LAST_MODIFIED),
-            content_encoding_compressed,
-            sha256: crate::download_manager::content_reuse::response_sha256(
-                resp.status(),
-                resp.headers(),
-                false,
-            ),
-        }
+            .unwrap_or("")
+            .to_string()
     };
-    Ok((info, resp))
+    let content_encoding_compressed = detect_content_encoding(headers).is_some();
+    let accepts_ranges = headers
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes"));
+    let supports_range =
+        spec.is_get_like() && accepts_ranges && !content_encoding_compressed && total_bytes > 0;
+    let resolved = extract_filename(headers, url, resp.url().as_str());
+    log_info!(
+        "[resolve] single {} url={} → name={}, size={}, range={}, ct={}",
+        label,
+        crate::logger::sanitize_log_str(url),
+        resolved.name,
+        total_bytes,
+        supports_range,
+        header_text(reqwest::header::CONTENT_TYPE)
+    );
+    FileInfo {
+        html_attachment: is_html_attachment(headers, &resolved.name, resolved.source),
+        file_name: resolved.name,
+        name_source: resolved.source,
+        total_bytes,
+        supports_range,
+        content_type: header_text(reqwest::header::CONTENT_TYPE),
+        etag: header_text(reqwest::header::ETAG),
+        last_modified: header_text(reqwest::header::LAST_MODIFIED),
+        content_encoding_compressed,
+        sha256: crate::download_manager::content_reuse::response_sha256(
+            resp.status(),
+            headers,
+            false,
+        ),
+    }
+}
+
+// 前缀随原响应一起转交，重试换来的响应不会误用第一次读取的字节。
+#[derive(Clone)]
+struct InspectedPrefix(bytes::Bytes);
+
+pub(crate) fn inspected_file(
+    url: &str,
+    spec: &RequestSpec,
+    mut resp: reqwest::Response,
+    prefix: bytes::Bytes,
+) -> PreprobedInfo {
+    let info = held_file_info(url, spec, &resp);
+    resp.extensions_mut().insert(InspectedPrefix(prefix));
+    PreprobedInfo {
+        info,
+        adapted: None,
+        held: Some(resp),
+    }
+}
+
+pub(crate) fn response_stream(
+    mut resp: reqwest::Response,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin + Send {
+    let prefix = resp.extensions_mut().remove::<InspectedPrefix>();
+    futures_util::stream::iter(prefix.map(|p| Ok(p.0))).chain(resp.bytes_stream())
 }
 
 /// 单流样本可信所需的最小传输量与时长：越过 TCP 慢启动（高 RTT 链路首秒
@@ -5065,6 +5093,11 @@ async fn run_download_inner(
     } else {
         Vec::new()
     };
+    let from_hls = preprobed
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .and_then(|probe| probe.held.as_ref())
+        .is_some_and(|resp| resp.extensions().get::<InspectedPrefix>().is_some());
     let source_changed = p.db.task_source_changed(&p.task_id).await?;
     let (resume_downloaded, resume_total, resume_identity, single_prefix) = if p.is_resume {
         let task = p.db.load_task_by_id(&p.task_id).await?;
@@ -5073,12 +5106,13 @@ async fn run_download_inner(
             (task.downloaded_bytes.max(0), task.total_bytes.max(0))
         });
         let has_segment_data = existing_segment_rows.iter().any(|s| s.downloaded_bytes > 0);
-        let single_prefix = if source_changed && !has_segment_data {
+        let single_prefix = if source_changed && !from_hls && !has_segment_data {
             p.db.http_single_resume_bytes(&p.task_id).await?
         } else {
             0
         };
-        let has_durable_bytes = source_changed && (single_prefix > 0 || has_segment_data);
+        let has_durable_bytes =
+            source_changed && !from_hls && (single_prefix > 0 || has_segment_data);
         let identity = if has_durable_bytes {
             let identity = p.db.http_resume_identity(&p.task_id).await?;
             if identity.len() != 64 || total <= 0 || !p.spec.is_get_like() {
@@ -5093,14 +5127,16 @@ async fn run_download_inner(
         (0, 0, None, 0)
     };
     let verify_replacement = resume_identity.is_some();
-    let restart_changed_source = source_changed && !verify_replacement;
+    let restart_changed_source = from_hls || (source_changed && !verify_replacement);
     let resume_layout = p.is_resume && !restart_changed_source;
     let resume_downloaded = if restart_changed_source {
         0
     } else {
         resume_downloaded
     };
-    let file_size_hint = if verify_replacement {
+    let file_size_hint = if from_hls {
+        0
+    } else if verify_replacement {
         resume_total
     } else {
         p.hint_file_size
@@ -5433,17 +5469,38 @@ async fn run_download_inner(
     clean_http_restart_for_task(&save_dir, &p.task_id).await;
 
     if single_prefix > 0 && !existing_segment_rows.is_empty() {
-        // A cancelled switch to multiple connections may have made a plan
-        // and preallocated the file without writing any of its segments.
-        // Leave the file untouched until the single-stream writer has verified
-        // the replacement response; it will use the synced offset, not file size.
+        // A cancelled switch to multiple connections can leave an unwritten
+        // plan over a single-stream prefix. Verify the response before writing.
         if !p.db.delete_unwritten_segment_plan(&p.task_id).await? {
             return Err(DownloadError::UnverifiedSource);
         }
         existing_segment_rows.clear();
     }
 
-    if restart_changed_source {
+    if from_hls {
+        // RootRequest confirmed a full file response; an assembled HLS prefix
+        // can never be part of that HTTP representation.
+        match tokio::fs::symlink_metadata(&temp_path).await {
+            Ok(meta) if meta.is_file() => {
+                let checkpoint = format!("hls_resume_{}", p.task_id);
+                if p.db.get_config(&checkpoint).await?.is_none() {
+                    return Err(DownloadError::UnverifiedSource);
+                }
+                tokio::fs::remove_file(&temp_path).await?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(DownloadError::UnverifiedSource),
+            Err(error) => return Err(error.into()),
+        }
+        if !p
+            .db
+            .settle_source_change(&p.task_id, info.total_bytes)
+            .await?
+        {
+            return Err(DownloadError::UnverifiedSource);
+        }
+        existing_segment_rows.clear();
+    } else if restart_changed_source {
         // A changed HTML page always starts from zero. For other downloads,
         // only a matching zero-progress plan identifies a nonempty preallocation.
         match tokio::fs::symlink_metadata(&temp_path).await {
@@ -7499,7 +7556,15 @@ async fn download_single_once(
             .map(|cl| existing_len + cl as i64)
             .unwrap_or(-1)
     } else {
-        resp.content_length().map(|cl| cl as i64).unwrap_or(-1)
+        // reqwest 的 size_hint 只算尚未读取的部分，回放的文件头也属于完整响应。
+        let prefix = resp
+            .extensions()
+            .get::<InspectedPrefix>()
+            .map_or(0, |p| p.0.len());
+        resp.content_length()
+            .and_then(|n| n.checked_add(u64::try_from(prefix).ok()?))
+            .and_then(|n| i64::try_from(n).ok())
+            .unwrap_or(-1)
     };
 
     let open_from_zero = async || -> Result<_, DownloadError> {
@@ -7569,7 +7634,7 @@ async fn download_single_once(
         None
     };
     // The stream yields Result<Bytes, io::Error> with or without decompression.
-    let raw_stream = resp.bytes_stream();
+    let raw_stream = response_stream(resp);
     let received = AtomicI64::new(0);
     let staged = !persist_checkpoint;
     // A replacement range is also provisional until its exact body and EOF

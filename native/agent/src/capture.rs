@@ -1187,7 +1187,8 @@ impl CaptureService {
                     torrent_blob_id,
                     unattended,
                     fresh_download: false,
-                    hint_file_size: spec.hint_file_size,
+                    hint_file_size: spec.hints.file_size,
+                    hls_hint: spec.hints.hls,
                     name_hint: spec.name_hint,
                     name_is_hint: spec.name_is_hint,
                     browser_source: spec.browser_source,
@@ -1372,7 +1373,7 @@ fn pending_capture_dto(request: &DownloadRequest) -> PendingCaptureDto {
         file_name: request.filename.clone(),
         name_hints,
         created_at_unix_ms: now_unix_ms(),
-        file_size: request.file_size.unwrap_or(0).max(0),
+        file_size: capture_hints(request).file_size.unwrap_or(0),
         referrer: request.referrer.clone(),
         save_dir: request.save_dir.clone(),
         save_dir_explicit: !request.save_dir.trim().is_empty(),
@@ -1415,6 +1416,7 @@ fn split_batch(
         headers: request.headers.clone(),
         file_size: None,
         mime_type: None,
+        hls_hint: false,
         method: None,
         body: None,
         audio_url: None,
@@ -1468,8 +1470,7 @@ fn finalize_receipt(receipt: &mut CaptureReceipt) {
 /// 建任务请求 + 不在 `CreateTaskRequest` 内的捕获附加信息（大小提示、参照文件名、分类路由）。
 struct CaptureCreate {
     request: CreateTaskRequest,
-    /// 仅 >0 才有意义：daemon 据此跳过一次性 URL 的探测请求。
-    hint_file_size: Option<i64>,
+    hints: CaptureHints,
     /// 表单改了名时，浏览器定下的原始名：用户名缺扩展名时引擎借它的扩展名补全。
     name_hint: Option<String>,
     name_is_hint: bool,
@@ -1478,9 +1479,30 @@ struct CaptureCreate {
     category_route: Option<CategoryRouteDto>,
 }
 
+struct CaptureHints {
+    file_size: Option<i64>,
+    hls: bool,
+}
+
+fn capture_hints(request: &DownloadRequest) -> CaptureHints {
+    // 普通歌单与 HLS 可以有相同的 MIME，只有发起下载的一方知道要保存哪种产物。
+    let hls = request.hls_hint
+        && request
+            .method
+            .as_deref()
+            .is_none_or(|m| m.eq_ignore_ascii_case("GET"))
+        && request.body.is_none()
+        && request.audio_url.is_none();
+    CaptureHints {
+        // 清单的 Content-Length 只描述文本，不能用于确认页或成品大小提示。
+        file_size: request.file_size.filter(|size| *size > 0 && !hls),
+        hls,
+    }
+}
+
 /// 按捕获原请求建任务（静默提交 / 未带表单结果的确认）；队列与分段走 daemon 默认。
 fn captured_create_request(request: DownloadRequest) -> CaptureCreate {
-    let hint_file_size = request.file_size.filter(|size| *size > 0);
+    let hints = capture_hints(&request);
     CaptureCreate {
         request: CreateTaskRequest {
             url: request.url,
@@ -1504,7 +1526,7 @@ fn captured_create_request(request: DownloadRequest) -> CaptureCreate {
             http_password: String::new(),
             save_site_auth: false,
         },
-        hint_file_size,
+        hints,
         name_hint: None,
         name_is_hint: true,
         browser_source: request.browser_source,
@@ -1533,7 +1555,7 @@ fn merge_confirmed_request(
 ) -> CaptureCreate {
     let CaptureCreate {
         request: base,
-        hint_file_size,
+        hints,
         browser_source,
         ..
     } = captured_create_request(captured);
@@ -1568,7 +1590,7 @@ fn merge_confirmed_request(
     confirmed.headers = (!headers.is_empty()).then_some(headers);
     CaptureCreate {
         request: confirmed,
-        hint_file_size,
+        hints,
         name_hint,
         name_is_hint,
         browser_source,
@@ -2805,6 +2827,7 @@ pub(crate) mod tests {
     fn batch_request_splits_per_url_sharing_only_request_context() {
         let mut batch = captured();
         batch.url = "https://example.com/a.bin\n\n  https://example.com/b.bin  \n".to_owned();
+        batch.hls_hint = true;
         let mut split = Vec::new();
         assert!(matches!(
             split_batch(batch.clone(), &mut split),
@@ -2826,6 +2849,7 @@ pub(crate) mod tests {
             assert!(request.filename.is_empty());
             assert!(request.method.is_none() && request.body.is_none());
             assert!(request.audio_url.is_none() && request.file_size.is_none());
+            assert!(!request.hls_hint);
         }
 
         let mut single = Vec::new();
@@ -2853,6 +2877,7 @@ pub(crate) mod tests {
             ])),
             file_size: Some(-1),
             mime_type: None,
+            hls_hint: false,
             method: Some("POST".to_owned()),
             body: Some(RequestBody::Urlencoded {
                 raw: "k=v".to_owned(),
@@ -3888,6 +3913,86 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn playlist_mime_alone_preserves_file_download_even_after_rename() {
+        for mime in [
+            "audio/x-mpegurl",
+            "audio/mpegurl",
+            "application/x-mpegurl",
+            "Application/Vnd.Apple.MpegURL; charset=utf-8",
+        ] {
+            let request: DownloadRequest = serde_json::from_value(json!({
+                "url": "https://radio.example/export?id=123",
+                "filename": "stations.m3u",
+                "mimeType": mime,
+                "fileSize": 20487
+            }))
+            .unwrap();
+            assert_eq!(pending_capture_dto(&request).file_size, 20487);
+            for spec in [
+                captured_create_request(request.clone()),
+                merge_confirmed_request(
+                    request,
+                    form(json!({"url": "", "fileName": "music.mp4"})),
+                    true,
+                ),
+            ] {
+                assert!(!spec.hints.hls);
+                assert_eq!(spec.hints.file_size, Some(20487));
+            }
+        }
+    }
+
+    #[test]
+    fn captured_hls_preserves_signed_url_and_ignores_playlist_size() {
+        let request = DownloadRequest {
+            url: "https://cdn.test/encfile?sign=a%2Fb".into(),
+            filename: "clip.mp4".into(),
+            mime_type: Some("application/octet-stream".into()),
+            hls_hint: true,
+            file_size: Some(20487),
+            method: None,
+            body: None,
+            audio_url: None,
+            ..captured()
+        };
+        assert_eq!(pending_capture_dto(&request).file_size, 0);
+        for spec in [
+            captured_create_request(request.clone()),
+            merge_confirmed_request(
+                request.clone(),
+                form(json!({"url": "", "fileName": "movie.mp4"})),
+                true,
+            ),
+        ] {
+            assert!(spec.hints.hls);
+            assert_eq!(spec.request.url, request.url);
+            assert_eq!(spec.hints.file_size, None);
+        }
+        for other in [
+            DownloadRequest {
+                hls_hint: false,
+                ..request.clone()
+            },
+            DownloadRequest {
+                method: Some("POST".into()),
+                ..request.clone()
+            },
+            DownloadRequest {
+                body: captured().body,
+                ..request.clone()
+            },
+            DownloadRequest {
+                audio_url: captured().audio_url,
+                ..request
+            },
+        ] {
+            let spec = captured_create_request(other);
+            assert!(!spec.hints.hls);
+            assert_eq!(spec.hints.file_size, Some(20487));
+        }
+    }
+
+    #[test]
     fn pending_summary_distinguishes_plain_get_from_other_requests() {
         let mut request = DownloadRequest {
             referrer: String::new(),
@@ -3942,22 +4047,24 @@ pub(crate) mod tests {
             ..captured()
         };
         assert_eq!(
-            captured_create_request(with_size(Some(4096))).hint_file_size,
+            captured_create_request(with_size(Some(4096)))
+                .hints
+                .file_size,
             Some(4096)
         );
         // 未知（-1 / 0 / 缺省）不提示，daemon 照常探测。
         for size in [Some(-1), Some(0), None] {
             assert_eq!(
-                captured_create_request(with_size(size)).hint_file_size,
+                captured_create_request(with_size(size)).hints.file_size,
                 None
             );
         }
         // 表单确认沿用捕获方声明的大小。
         let merged =
             merge_confirmed_request(with_size(Some(4096)), form(json!({ "url": "" })), false);
-        assert_eq!(merged.hint_file_size, Some(4096));
+        assert_eq!(merged.hints.file_size, Some(4096));
         let merged = merge_confirmed_request(with_size(None), form(json!({ "url": "" })), false);
-        assert_eq!(merged.hint_file_size, None);
+        assert_eq!(merged.hints.file_size, None);
     }
 
     #[test]

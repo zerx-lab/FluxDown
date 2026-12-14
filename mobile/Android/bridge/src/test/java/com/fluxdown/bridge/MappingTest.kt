@@ -294,7 +294,19 @@ class MappingTest {
     @Test
     fun importBatchMapsCommonAndItemsToTheWire() {
         val common = CreateTaskRequest(url = "", saveDir = "/d", segments = 4, queueId = "q", startPaused = true, headers = mapOf("X" to "1"), offeredSaveDir = "/o", unattended = true)
-        val dto = ImportBatch(common, listOf(ImportItem("https://a/1", "one.bin", "sha256=ab", nameIsHint = true), ImportItem("https://a/2"))).toDto()
+        val capture = common.copy(
+            url = "https://a/play", fileName = "clip.mp4", freshDownload = true, hlsHint = true, nameIsHint = true,
+        ).toDto()
+        assertTrue(capture.freshDownload)
+        assertTrue(capture.hlsHint)
+        assertTrue(capture.nameIsHint)
+        val dto = ImportBatch(
+            common,
+            listOf(
+                ImportItem("https://a/1", "one.bin", "sha256=ab", nameIsHint = true),
+                ImportItem("https://a/2", hlsHint = true),
+            ),
+        ).toDto()
         assertEquals("/d", dto.common.saveDir)
         assertEquals("/o", dto.common.offeredSaveDir)
         assertTrue(dto.common.unattended)
@@ -303,7 +315,10 @@ class MappingTest {
         assertTrue(dto.common.startPaused)
         assertEquals(mapOf("X" to "1"), dto.common.headers)
         assertEquals(
-            listOf(ImportItemDto("https://a/1", "one.bin", "sha256=ab", true), ImportItemDto("https://a/2", "", "", false)),
+            listOf(
+                ImportItemDto(url = "https://a/1", fileName = "one.bin", checksum = "sha256=ab", hlsHint = false, nameIsHint = true),
+                ImportItemDto(url = "https://a/2", fileName = "", checksum = "", hlsHint = true, nameIsHint = false),
+            ),
             dto.items,
         )
     }

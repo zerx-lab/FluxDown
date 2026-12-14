@@ -833,6 +833,7 @@ fn validate_item(item: &ItemArgs) -> Result<CreateTaskItem, String> {
         name_hint: None,
         name_is_hint: false,
         checksum: checksum.to_owned(),
+        hls_hint: false,
     })
 }
 

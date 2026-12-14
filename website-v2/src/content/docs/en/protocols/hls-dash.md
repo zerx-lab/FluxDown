@@ -11,6 +11,12 @@ HLS (HTTP Live Streaming, `.m3u8` playlists) and DASH (Dynamic Adaptive Streamin
 
 HLS/DASH downloads are most often started from the **FluxDown browser extension**, which sniffs network traffic per-tab and flags HLS/DASH manifests (including HLS's `application/vnd.apple.mpegurl` content type) as you browse or play a video, so you can grab them with one click. You can also paste a direct `.m3u8` or `.mpd` URL into the New Download dialog manually if you already have one.
 
+Some sites serve an HLS playlist from a signed URL with no `.m3u8` suffix. Play the video, then select the stream in the [extension's resource panel](/docs/en/browser-extension/usage/). The extension keeps the signed URL intact and tells FluxDown to read it as HLS. Pasting the address alone may download only the playlist. If no name was supplied, FluxDown uses the first playlist response when the task starts to determine the output name. The playlist's size is not the video's size.
+
+## Replacing an expired HLS link
+
+When you replace the source and resume the task, FluxDown checks what the new link returns. A valid HLS playlist continues through the stream downloader. A direct file starts a file download without mixing in old video segments. If the new link returns a sign-in page or another unrecognized response, get a fresh link from the player and retry. The existing segment progress is kept. If the replacement playlist exceeds 16 MiB, choose another playlist link. This limit applies only to the playlist. The video can be much larger.
+
 ## Quality selection
 
 When a playlist offers more than one bitrate — a master playlist in HLS, multiple Representations in DASH — FluxDown shows a quality-selection dialog before downloading starts. Each option lists its bandwidth (e.g. "5.2 Mbps") and resolution, with friendly labels for common heights (4K, 2K, 1080p, 720p, 480p, 360p). Pick one and the download begins at that quality.

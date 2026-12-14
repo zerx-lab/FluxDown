@@ -1668,6 +1668,7 @@ impl RemoteTaskService {
                     unattended: true,
                     fresh_download: false,
                     hint_file_size: None,
+                    hls_hint: false,
                     name_hint: None,
                     name_is_hint,
                     browser_source: None,

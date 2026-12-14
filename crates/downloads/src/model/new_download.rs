@@ -972,6 +972,7 @@ pub(crate) fn build_requests(entries: &[UrlEntry], options: &DraftOptions) -> Bu
                     } else {
                         entry.checksum.clone()
                     },
+                    hls_hint: false,
                 },
                 file_name_explicit,
                 capture_name: None,
@@ -1970,6 +1971,31 @@ mod tests {
         assert_eq!(batch.common.http_user, "");
         assert!(!batch.common.save_site_auth);
         assert_eq!(batch.common.segments, 8);
+    }
+
+    #[test]
+    fn full_request_applies_capture_name_without_overwriting_the_fallback() {
+        let url = "https://cdn.example.test/play?signature=a%2Fb";
+        let mut built = build_requests(
+            &[UrlEntry {
+                url: url.to_owned(),
+                file_name: "browser.mp4".to_owned(),
+                file_name_prefilled: true,
+                ..UrlEntry::default()
+            }],
+            &DraftOptions::default(),
+        );
+        built.items[0].capture_name = Some(super::CaptureNameChoice {
+            transaction_id: "capture".to_owned(),
+            name: "Selected clip.mp4".into(),
+        });
+
+        let item = &built.items[0];
+        let request = built.request_for(item);
+        assert_eq!(request.url, url);
+        assert_eq!(request.file_name, "Selected clip.mp4");
+        assert_eq!(item.request.file_name, "browser.mp4");
+        assert!(item.request.name_is_hint);
     }
 
     #[test]

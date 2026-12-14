@@ -107,9 +107,17 @@ impl ProtocolKind {
 
 /// 与 `do_start_task` 的协议分派同优先级：FTP → HLS → DASH（含音视频轨对）→ HTTP。
 pub fn protocol_kind(url: &str, has_audio_track: bool) -> ProtocolKind {
+    protocol_kind_for_source(url, has_audio_track, false)
+}
+
+pub(crate) fn protocol_kind_for_source(
+    url: &str,
+    has_audio_track: bool,
+    hls_hint: bool,
+) -> ProtocolKind {
     if crate::download_manager::is_ftp_url(url) {
         ProtocolKind::Ftp
-    } else if crate::hls_downloader::is_hls_url(url) {
+    } else if hls_hint || crate::hls_downloader::is_hls_url(url) {
         ProtocolKind::Hls
     } else if crate::dash_downloader::is_dash_url(url) || has_audio_track {
         ProtocolKind::Dash

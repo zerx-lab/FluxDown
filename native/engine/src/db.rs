@@ -76,6 +76,24 @@ impl DurableStorageWrite {
     }
 }
 
+// source_changed 保存换源前的续传约束。HLS 需要验证清单，不能拿清单长度比较媒体大小。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceChange {
+    Unchanged,
+    File,
+    Hls,
+}
+
+impl SourceChange {
+    fn from_db(value: i32) -> Self {
+        match value {
+            0 => Self::Unchanged,
+            2 => Self::Hls,
+            _ => Self::File,
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum DbError {
     #[error("database error: {0}")]
@@ -103,6 +121,20 @@ pub enum ConfigPatchError {
     RevisionOverflow,
     #[error("stored config revision is invalid: {0}")]
     InvalidStoredRevision(String),
+}
+
+async fn clear_hls_checkpoints(
+    tx: &mut sqlx::Transaction<'_, Any>,
+    id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM config WHERE key IN ($1, $2, $3, $4)")
+        .bind(format!("hls_resume_{id}"))
+        .bind(format!("hls_audio_resume_{id}"))
+        .bind(format!("hls_filter_{id}"))
+        .bind(format!("hls_audio_filter_{id}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 // Keep deletion/restart and resume on the same task-ID-scoped checkpoint predicate.
@@ -291,6 +323,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     request_method TEXT NOT NULL DEFAULT '',
     edit_properties TEXT NOT NULL DEFAULT '{}',
     html_only INTEGER NOT NULL DEFAULT 0,
+    hls_hint INTEGER NOT NULL DEFAULT 0,
     manifest_singleton INTEGER NOT NULL DEFAULT 0,
     queue_order INTEGER NOT NULL DEFAULT 0,
     uploaded_bytes BIGINT NOT NULL DEFAULT 0,
@@ -608,6 +641,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     request_method TEXT NOT NULL DEFAULT '',
     edit_properties TEXT NOT NULL DEFAULT '{}',
     html_only INTEGER NOT NULL DEFAULT 0,
+    hls_hint INTEGER NOT NULL DEFAULT 0,
     manifest_singleton INTEGER NOT NULL DEFAULT 0,
     queue_order INTEGER NOT NULL DEFAULT 0,
     uploaded_bytes BIGINT NOT NULL DEFAULT 0,
@@ -1141,11 +1175,12 @@ fn task_from_row(row: &AnyRow) -> Result<TaskInfo, sqlx::Error> {
         properties: serde_json::from_str(row.try_get::<&str, _>("edit_properties")?)
             .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
         html_only: row.try_get::<i32, _>("html_only")? != 0,
+        hls_hint: row.try_get::<i32, _>("hls_hint")? != 0,
         request_method: row.try_get("request_method").unwrap_or_default(),
     })
 }
 
-const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, is_directory, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, edit_properties, html_only, exists_decision, request_method, offline_failure_revision";
+const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, is_directory, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, edit_properties, html_only, hls_hint, exists_decision, request_method, offline_failure_revision";
 
 /// 新建任务的完整落库行（[`Db::insert_new_tasks`]）。
 ///
@@ -1195,6 +1230,7 @@ pub struct NewTaskRow<'a> {
     pub bt_sequential: bool,
     pub bt_first_last_pieces_first: bool,
     pub(crate) html_only: bool,
+    pub(crate) hls_hint: bool,
     pub(crate) edit_properties: Option<&'a str>,
     pub(crate) inline_credentials: Option<&'a crate::auth::AuthProfile>,
 }
@@ -2090,7 +2126,7 @@ impl Db {
             .await?;
         self.add_column_if_missing("tasks", "src_nic_bytes", "BIGINT NOT NULL DEFAULT 0")
             .await?;
-        // 换源须从实际数据响应证明与现有 HTTP 断点同源同版本。
+        // 换源标记（SourceChange）：0 已结算，1 待比较文件大小，2 原 HLS 任务待确认新源。
         self.add_column_if_missing("tasks", "source_changed", "INTEGER NOT NULL DEFAULT 0")
             .await?;
         self.add_column_if_missing("tasks", "http_resume_identity", "TEXT NOT NULL DEFAULT ''")
@@ -2138,6 +2174,8 @@ impl Db {
         self.add_column_if_missing("tasks", "edit_properties", "TEXT NOT NULL DEFAULT '{}'")
             .await?;
         self.add_column_if_missing("tasks", "html_only", "INTEGER NOT NULL DEFAULT 0")
+            .await?;
+        self.add_column_if_missing("tasks", "hls_hint", "INTEGER NOT NULL DEFAULT 0")
             .await?;
         self.add_column_if_missing("tasks", "manifest_singleton", "INTEGER NOT NULL DEFAULT 0")
             .await?;
@@ -2350,9 +2388,9 @@ impl Db {
                  created_at, proxy_url, queue_id, checksum, ignore_tls_errors, queue_order, cookies, referrer, \
                  extra_headers, origin_url, audio_url, resolver_plugin_id, group_id, resolver_item, unattended, \
                  bt_selected_files, resolver_choice_pending, category_route, request_method, \
-                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, manifest_singleton) \
+                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, hls_hint, manifest_singleton) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, \
-                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)",
+                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33)",
             )
             .bind(row.id)
             .bind(row.url)
@@ -2385,6 +2423,7 @@ impl Db {
             .bind(i32::from(row.bt_first_last_pieces_first))
             .bind(i32::from(row.html_only))
             .bind(edit_properties)
+            .bind(i32::from(row.hls_hint))
             .bind(i32::from(row.manifest_singleton))
             .execute(&mut *tx)
             .await?;
@@ -3043,13 +3082,7 @@ impl Db {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM config WHERE key IN ($1, $2, $3, $4)")
-            .bind(format!("hls_resume_{id}"))
-            .bind(format!("hls_audio_resume_{id}"))
-            .bind(format!("hls_filter_{id}"))
-            .bind(format!("hls_audio_filter_{id}"))
-            .execute(&mut *tx)
-            .await?;
+        clear_hls_checkpoints(&mut tx, id).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -3816,13 +3849,23 @@ impl Db {
     }
 
     pub async fn load_task_by_id(&self, id: &str) -> Result<Option<TaskInfo>, DbError> {
-        let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1");
+        Ok(self.load_task_for_resume(id).await?.map(|(task, _)| task))
+    }
+
+    pub(crate) async fn load_task_for_resume(
+        &self,
+        id: &str,
+    ) -> Result<Option<(TaskInfo, SourceChange)>, DbError> {
+        let sql = format!("SELECT {TASK_COLUMNS}, source_changed FROM tasks WHERE id = $1");
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
         match row {
-            Some(row) => Ok(Some(task_from_row(&row)?)),
+            Some(row) => Ok(Some((
+                task_from_row(&row)?,
+                SourceChange::from_db(row.try_get("source_changed")?),
+            ))),
             None => Ok(None),
         }
     }
@@ -6324,6 +6367,18 @@ impl Db {
         Ok(())
     }
 
+    // 启动时同一快照读取名称和来源，避免在两次查询之间把用户改名当成占位名。
+    pub(crate) async fn load_task_name(&self, id: &str) -> Result<(String, bool), DbError> {
+        let row = sqlx::query("SELECT file_name, name_inferred FROM tasks WHERE id = $1")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok((
+            row.try_get("file_name")?,
+            row.try_get::<i32, _>("name_inferred")? != 0,
+        ))
+    }
+
     /// 读取 `(name_inferred, resp_name, resp_mime)`；任务不存在时为「显式、无证据」，
     /// 完成期据此不做任何改名。
     pub async fn get_task_naming_state(&self, id: &str) -> Result<(bool, String, String), DbError> {
@@ -7794,6 +7849,20 @@ impl Db {
         Ok(())
     }
 
+    pub(crate) async fn has_hls_source_evidence(&self, id: &str) -> Result<bool, DbError> {
+        // DASH shares the config namespace but never has a numeric fragment index.
+        let found: i32 = sqlx::query_scalar(
+            "SELECT CASE WHEN source_changed = 2 OR EXISTS (
+                 SELECT 1 FROM config WHERE key IN ('hls_resume_' || $1, 'hls_audio_resume_' || $1)
+                   AND substr(value, 1, 1) BETWEEN '0' AND '9'
+             ) THEN 1 ELSE 0 END FROM tasks WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(found != 0)
+    }
+
     pub(crate) async fn has_http_download_checkpoint(
         &self,
         task_id: &str,
@@ -7821,7 +7890,7 @@ impl Db {
             "UPDATE tasks SET source_changed = 0, http_resume_identity = '', downloaded_bytes = 0,
                  file_name = $2, total_bytes = $3, orig_etag = '', orig_last_modified = '',
                  src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0, http_single_resume_bytes = 0
-             WHERE id = $1 AND source_changed <> 0
+             WHERE id = $1 AND source_changed = 1
                  AND (html_only <> 0 OR http_single_resume_bytes = 0)
                  AND NOT EXISTS (
                      SELECT 1 FROM task_segments WHERE task_id = $1 AND downloaded_bytes > 0
@@ -7858,7 +7927,9 @@ impl Db {
         // Revoking cloud ownership must not change that independent policy.
         sqlx::query(
             "UPDATE tasks SET url = $1, audio_url = COALESCE($3, audio_url),
-                 source_changed = 1, offline_renewal_revoked = 1,
+                 hls_hint = 0, source_changed = CASE WHEN hls_hint <> 0 OR source_changed = 2 OR EXISTS (
+                     SELECT 1 FROM config WHERE key IN ('hls_resume_' || $2, 'hls_audio_resume_' || $2)
+                 ) THEN 2 ELSE 1 END, offline_renewal_revoked = 1,
                  offline_failure_revision = CASE WHEN unattended <> 0 AND status = 4
                      THEN offline_failure_revision + 1 ELSE offline_failure_revision END,
                  offline_failure_audio = 0,
@@ -8064,7 +8135,23 @@ impl Db {
         Ok(true)
     }
 
-    /// 任务是否带未结算的换源标记（见 [`Self::settle_source_change`]）；任务不存在为 `false`。
+    pub(crate) async fn confirm_hls_source(
+        &self,
+        id: &str,
+        retained_bytes: i64,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE tasks SET hls_hint = 1, source_changed = 0, downloaded_bytes = $1, total_bytes = 0
+             WHERE id = $2 AND source_changed = 2",
+        )
+        .bind(retained_bytes)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 任务是否带未结算的换源标记；任务不存在为 `false`。
     pub async fn task_source_changed(&self, task_id: &str) -> Result<bool, DbError> {
         let flag: Option<i32> =
             sqlx::query_scalar("SELECT source_changed FROM tasks WHERE id = $1")
@@ -8074,14 +8161,8 @@ impl Db {
         Ok(flag.is_some_and(|flag| flag != 0))
     }
 
-    /// 换源后的首次续传探测结算（单事务读-判-写）。仅当任务带 `source_changed` 时生效：
-    /// - 新旧总大小都已知且**不完全相等**（零容差，不套用 CDN 漂移容差）→ 视为已换成
-    ///   另一个文件：删除分段行、已下字节与来源计数清零、`total_bytes` 改为新值，返回
-    ///   `true`（调用方须删除旧临时文件后从头下载）；
-    /// - 其余（大小一致或任一方未知，无证据判定换了文件）→ 沿用进度，返回 `false`。
-    ///
-    /// 两种情形都清除标记：此后的续传恢复常规容差。
-    pub async fn settle_source_change(
+    /// FTP 首次换源探测按已知大小判断是否重置进度。
+    pub(crate) async fn settle_ftp_source_change(
         &self,
         task_id: &str,
         probed_total_bytes: i64,
@@ -8096,7 +8177,7 @@ impl Db {
             return Ok(false);
         };
         let flagged: i32 = row.try_get("source_changed")?;
-        if flagged == 0 {
+        if flagged != 1 {
             tx.commit().await?;
             return Ok(false);
         }
@@ -8126,6 +8207,37 @@ impl Db {
         }
         tx.commit().await?;
         Ok(replaced)
+    }
+
+    /// 原 HLS 地址已确认换成普通文件，原子清除旧分片和 HTTP 续传证据。
+    pub async fn settle_source_change(
+        &self,
+        task_id: &str,
+        probed_total_bytes: i64,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.begin_write().await?;
+        let changed = sqlx::query(
+            "UPDATE tasks SET downloaded_bytes = 0, http_single_resume_bytes = 0, total_bytes = $1,
+                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
+                 http_resume_identity = '', orig_etag = '', orig_last_modified = '',
+                 hls_hint = 0, source_changed = 0
+             WHERE id = $2 AND source_changed = 2",
+        )
+        .bind(probed_total_bytes)
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if changed {
+            clear_hls_checkpoints(&mut tx, task_id).await?;
+            sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
+                .bind(task_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(changed)
     }
 
     /// 写入 `ProxyMode::Auto` 的任务级最终链路标签（wire 值见
@@ -8450,10 +8562,8 @@ mod tests {
         close_test_db(&db, dir).await;
     }
 
-    /// 换源结算：仅换源后首次生效；大小（零容差）不一致即清空进度并改用新大小，
-    /// 一致则沿用进度；结算后标记清除，未换源任务不受影响。
     #[tokio::test]
-    async fn settle_source_change_resets_only_after_url_change_with_size_mismatch() {
+    async fn settle_ftp_source_change_resets_only_after_url_change_with_size_mismatch() {
         let (db, dir) = open_test_db().await;
         for id in ["swapped", "same", "untouched"] {
             insert_task(&db, id).await;
@@ -8464,16 +8574,16 @@ mod tests {
                 .await
                 .expect("segments");
         }
-        db.update_task_url("swapped", "http://example.com/other.bin")
+        db.update_task_url("swapped", "ftp://example.com/other.bin")
             .await
             .expect("swap url");
-        db.update_task_url("same", "http://cdn.example.com/file.bin?sig=new")
+        db.update_task_url("same", "ftp://cdn.example.com/file.bin?sig=new")
             .await
             .expect("refresh url");
 
         // 新文件只大 1 KB：在 CDN 漂移容差内，换源后仍必须判为另一个文件。
         assert!(
-            db.settle_source_change("swapped", 1_001_024)
+            db.settle_ftp_source_change("swapped", 1_001_024)
                 .await
                 .expect("settle")
         );
@@ -8488,6 +8598,72 @@ mod tests {
             (1_001_024, 0)
         );
         // 标记已清除：后续续传回到常规容差路径。
+        assert!(
+            !db.settle_ftp_source_change("swapped", 2_000_000)
+                .await
+                .expect("settle")
+        );
+
+        assert!(
+            !db.settle_ftp_source_change("same", 1_000_000)
+                .await
+                .expect("settle")
+        );
+        assert_eq!(db.load_segments("same").await.expect("segs").len(), 2);
+
+        assert!(
+            !db.settle_ftp_source_change("untouched", 2_000_000)
+                .await
+                .expect("settle")
+        );
+        assert_eq!(db.load_segments("untouched").await.expect("segs").len(), 2);
+
+        close_test_db(&db, dir).await;
+    }
+    #[tokio::test]
+    async fn confirmed_file_replacement_only_resets_pending_hls() {
+        let (db, dir) = open_test_db().await;
+        for id in ["swapped", "same", "untouched"] {
+            insert_task(&db, id).await;
+            db.update_task_total_bytes(id, 1_000_000)
+                .await
+                .expect("total");
+            db.insert_segments(id, &[(0, 0, 499_999), (1, 500_000, 999_999)])
+                .await
+                .expect("segments");
+        }
+        db.set_config("hls_resume_swapped", "2:700:0")
+            .await
+            .expect("checkpoint");
+        db.update_task_url("swapped", "http://example.com/other.bin")
+            .await
+            .expect("swap url");
+        db.update_task_url("same", "http://cdn.example.com/file.bin?sig=new")
+            .await
+            .expect("refresh url");
+
+        // 即使大小相同也不能将 HLS 分片当作文件前缀。
+        assert!(
+            db.settle_source_change("swapped", 1_000_000)
+                .await
+                .expect("settle")
+        );
+        assert!(db.load_segments("swapped").await.expect("segs").is_empty());
+        let swapped = db
+            .load_task_by_id("swapped")
+            .await
+            .expect("load")
+            .expect("exists");
+        assert_eq!(
+            (swapped.total_bytes, swapped.downloaded_bytes),
+            (1_000_000, 0)
+        );
+        assert!(
+            db.get_config("hls_resume_swapped")
+                .await
+                .expect("checkpoint")
+                .is_none()
+        );
         assert!(
             !db.settle_source_change("swapped", 2_000_000)
                 .await

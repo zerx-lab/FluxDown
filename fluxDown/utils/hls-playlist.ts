@@ -6,12 +6,33 @@
  * 播放元素也无法关联到候选（浮钮不出现）。
  */
 
+import { SegmentUrls, type HlsSegments } from "./hls-segments";
+
+export const HLS_MIME = "application/vnd.apple.mpegurl";
+
+// MIME 只用于嗅探候选，浏览器接管文件时不能据此决定是否下载媒体。
+const HLS_TYPES = new Set([
+  HLS_MIME, "application/x-mpegurl", "application/mpegurl", "application/octet-stream-m3u8",
+  "audio/mpegurl", "audio/x-mpegurl", "video/mpegurl", "video/x-mpegurl",
+]);
+
+export function isHlsMime(value?: string): boolean {
+  return typeof value === "string" && HLS_TYPES.has(value.split(";", 1)[0].trim().toLowerCase());
+}
+
+/** 与引擎的 is_hls_url 一致，只检查路径，签名参数和片段不参与。 */
+export function hasHlsExtension(url: string): boolean {
+  return /^[^?#]*\.m3u8?(?:[?#]|$)/i.test(url);
+}
+
 /** 单份播放列表的关联信息。 */
-export interface HlsPlaylistInfo {
+export interface HlsPlaylistInfo extends HlsSegments {
   /** 主播放列表引用的子播放列表（各档视频、独立音轨 / 字幕、I 帧列表），绝对 URL。 */
   children: string[];
   /** 媒体播放列表的分片所在目录（`origin + 目录路径`，不含文件名）。 */
   segmentDirs: string[];
+  /** 正文满足 HLS 结构校验。仅凭 URL / MIME 宽松提取的歌单引用不算。 */
+  confirmed?: true;
   /** 主播放列表的各档视频（EXT-X-STREAM-INF 属性）。 */
   variants?: HlsVariant[];
   /** 使用 SAMPLE-AES / 非 identity KEYFORMAT（FairPlay / Widevine 等 DRM），下载得到的是密文。 */
@@ -38,6 +59,16 @@ export interface HlsPlaylistEntry {
 
 const MAX_CHILDREN = 64;
 const MAX_SEGMENT_DIRS = 16;
+
+/** 直播滑窗前进时保留仍在资源表里的已播分片，避免它们重新变成直链。新窗口优先。 */
+export function retainHlsSegments(playlist: HlsPlaylistInfo, observed: string[]): HlsPlaylistInfo {
+  if (!observed.length) return playlist;
+  const segments = SegmentUrls.from(playlist);
+  for (const url of observed) segments.add(url);
+  const merged = { ...playlist };
+  segments.attach(merged);
+  return merged;
+}
 
 function absolute(uri: string, baseUrl: string): string | null {
   try {
@@ -91,19 +122,46 @@ function isDrmKey(line: string): boolean {
   return format !== "identity";
 }
 
-/** 解析 m3u8 文本；不是 HLS 播放列表时返回 null。 */
-export function parseHlsPlaylist(text: string, baseUrl: string): HlsPlaylistInfo | null {
-  if (!text.trimStart().startsWith("#EXTM3U")) return null;
+/**
+ * 仅凭正文认定 HLS 时，普通 M3U 也有的 #EXTM3U 和 #EXTINF 不能单独作为证据。
+ * 已由 URL / 响应头识别的清单仍允许从简化文本提取分片关联。
+ */
+export function parseHlsResponse(text: string, url: string, mime: string): HlsPlaylistInfo | null {
+  return parseHlsPlaylist(text, url, { requireHlsTags: !hasHlsExtension(url) && !isHlsMime(mime) });
+}
+
+/** 已知播放列表只提取关联，嗅探未知响应还需验证主列表或媒体列表结构。 */
+export function parseHlsPlaylist(
+  text: string,
+  baseUrl: string,
+  { requireHlsTags = false } = {},
+): HlsPlaylistInfo | null {
+  if (!/^#EXTM3U[ \t]*(?:\r?\n|$)/.test(text.trimStart())) return null;
   const children = new Set<string>();
   const segmentDirs = new Set<string>();
+  const segments = new SegmentUrls();
+  function addSegment(url: string): void {
+    const dir = hlsSegmentDir(url);
+    if (dir) segmentDirs.add(dir);
+    segments.add(url);
+  }
   const variants: HlsVariant[] = [];
   let pendingVariant: Omit<HlsVariant, "url"> | null = null;
   let drm = false;
+  let mediaTag = false;
+  let pendingSegment = false;
+  let hasSegment = false;
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
     if (line.startsWith("#")) {
-      if (line.startsWith("#EXT-X-STREAM-INF")) {
+      if (!hasSegment && line.startsWith("#EXTINF:")) {
+        pendingSegment = /^#EXTINF:\s*\d+(?:\.\d*)?\s*(?:,|$)/.test(line);
+      }
+      if (!mediaTag) {
+        mediaTag = line === "#EXT-X-ENDLIST" || /^#EXT-X-(?:TARGETDURATION|MEDIA-SEQUENCE|VERSION):\s*\d+$/.test(line);
+      }
+      if (line.startsWith("#EXT-X-STREAM-INF:")) {
         const attrs = attributes(line);
         const resolution = /^(\d+)x(\d+)$/i.exec(attrs.RESOLUTION ?? "");
         const bandwidth = positiveNumber(attrs["AVERAGE-BANDWIDTH"]) ?? positiveNumber(attrs.BANDWIDTH);
@@ -115,21 +173,22 @@ export function parseHlsPlaylist(text: string, baseUrl: string): HlsPlaylistInfo
           ...(attrs.CODECS ? { codecs: attrs.CODECS } : {}),
           ...(attrs.AUDIO ? { audioGroup: true } : {}),
         };
-      } else if (line.startsWith("#EXT-X-MEDIA:") || line.startsWith("#EXT-X-I-FRAME-STREAM-INF")) {
+      } else if (line.startsWith("#EXT-X-MEDIA:") || line.startsWith("#EXT-X-I-FRAME-STREAM-INF:")) {
         const uri = uriAttribute(line);
         const url = uri ? absolute(uri, baseUrl) : null;
         if (url && children.size < MAX_CHILDREN) children.add(url);
-      } else if (line.startsWith("#EXT-X-MAP")) {
+      } else if (line.startsWith("#EXT-X-MAP:") || line.startsWith("#EXT-X-PART:")) {
         const uri = uriAttribute(line);
         const url = uri ? absolute(uri, baseUrl) : null;
-        const dir = url ? hlsSegmentDir(url) : null;
-        if (dir) segmentDirs.add(dir);
+        if (url) addSegment(url);
       } else if (line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-SESSION-KEY")) {
         if (isDrmKey(line)) drm = true;
       }
       continue;
     }
     const url = absolute(line, baseUrl);
+    if (url && pendingSegment && !pendingVariant) hasSegment = true;
+    pendingSegment = false;
     if (!url) {
       pendingVariant = null;
       continue;
@@ -142,11 +201,14 @@ export function parseHlsPlaylist(text: string, baseUrl: string): HlsPlaylistInfo
       pendingVariant = null;
       continue;
     }
-    const dir = hlsSegmentDir(url);
-    if (dir) segmentDirs.add(dir);
+    addSegment(url);
   }
   if (children.size === 0 && segmentDirs.size === 0) return null;
+  const confirmed = children.size > 0 || (mediaTag && hasSegment);
+  if (requireHlsTags && !confirmed) return null;
   const info: HlsPlaylistInfo = { children: [...children], segmentDirs: compactDirs([...segmentDirs]) };
+  if (confirmed) info.confirmed = true;
+  segments.attach(info);
   if (variants.length > 0) info.variants = variants;
   if (drm) info.protected = true;
   return info;
@@ -215,10 +277,10 @@ export function normalizeHlsPlaylist(raw: unknown): HlsPlaylistInfo | null {
   const variants = Array.isArray(record.variants)
     ? record.variants.slice(0, MAX_CHILDREN).map(normalizeVariant).filter((v): v is HlsVariant => v !== null)
     : [];
-  return {
-    children,
-    segmentDirs,
-    ...(variants.length > 0 ? { variants } : {}),
-    ...(record.protected === true ? { protected: true } : {}),
-  };
+  const info: HlsPlaylistInfo = { children, segmentDirs };
+  SegmentUrls.from(record).attach(info);
+  if (variants.length > 0) info.variants = variants;
+  if (record.confirmed === true) info.confirmed = true;
+  if (record.protected === true) info.protected = true;
+  return info;
 }

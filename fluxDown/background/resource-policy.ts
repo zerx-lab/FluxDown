@@ -1,15 +1,36 @@
 /**
- * 资源入库策略：分类型大小阈值、置信度与「是否值得展示」。
- *
- * 噪音 / API 判断由规则引擎（`builtin.noise.*`）负责，blob/data 过滤在入库前完成；
- * 这里只保留大小与置信度逻辑。
+ * 资源入库策略：跨页清单合并、分类型大小阈值、置信度与「是否值得展示」。
+ * 噪音 / API 判断由规则引擎（`builtin.noise.*`）负责，blob/data 过滤在入库前完成。
  */
+import { hasHlsExtension, isHlsMime } from "@/utils/hls-playlist";
 import type {
   ConfidenceLevel,
   DetectedResource,
   DetectionMethod,
+  ResourceMessagePayload,
   ResourceType,
 } from "@/utils/resource-types";
+
+/** 同一去重键可能跨页复用。只允许实际响应确认或取代预取清单，实时入库和会话恢复共用。 */
+export function carriedHlsAction(
+  previous: DetectedResource,
+  hasPlaylist: boolean,
+  incoming: ResourceMessagePayload,
+): "keep" | "merge" | "replace" {
+  if (!previous.carried || !(hasPlaylist || isHlsMime(previous.mimeType))) return "merge";
+  switch (hlsResponseEvidence(incoming)) {
+    case "playlist": return "merge";
+    case "media": return "replace";
+    case "unknown": return "keep";
+  }
+}
+
+/** 音视频响应也可能是另一份清单的分片，交回正常分类流程。通用二进制响应仍需等待正文。 */
+export function hlsResponseEvidence({ url, detectedBy, mimeType }: ResourceMessagePayload): "playlist" | "media" | "unknown" {
+  if (detectedBy !== "webRequest" && detectedBy !== "fetch-intercept" && detectedBy !== "xhr-intercept") return "unknown";
+  if (isHlsMime(mimeType) || hasHlsExtension(url)) return "playlist";
+  return /^(?:audio|video)\//i.test(mimeType?.trim() ?? "") ? "media" : "unknown";
+}
 
 /** 分类型最低大小阈值（字节），-1 表示不限。低于阈值的资源被认为是噪音（预加载片段、缩略图等）。 */
 export const SIZE_THRESHOLDS: Record<ResourceType, number> = {

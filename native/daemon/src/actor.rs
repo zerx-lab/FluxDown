@@ -76,6 +76,7 @@ pub enum ActorOperation {
         request: Box<CreateTaskRequest>,
         torrent_file_bytes: Vec<u8>,
         hint_file_size: i64,
+        hls_hint: bool,
         /// 参照文件名（浏览器捕获的原始名），见 `DaemonCreateTaskParams::name_hint`。
         name_hint: String,
         name_is_hint: bool,
@@ -1463,6 +1464,7 @@ async fn execute_operation(
             request,
             mut torrent_file_bytes,
             hint_file_size,
+            hls_hint,
             name_hint,
             name_is_hint,
             browser_source,
@@ -1499,6 +1501,7 @@ async fn execute_operation(
                     cookies: request.cookies,
                     referrer: request.referrer,
                     hint_file_size,
+                    hls_hint,
                     name_hint,
                     name_is_hint,
                     browser_source: browser_source.and_then(|source| {
@@ -1912,6 +1915,7 @@ async fn execute_operation(
                     user_agent: common.user_agent.clone(),
                     queue_id: queue_id.clone(),
                     checksum: item.checksum,
+                    hls_hint: item.hls_hint,
                     ignore_tls_errors: common.ignore_tls_errors,
                     extra_headers: extra_headers.clone(),
                     start_paused: common.start_paused,
@@ -4571,6 +4575,7 @@ mod tests {
             ),
             torrent_file_bytes: torrent,
             hint_file_size: 0,
+            hls_hint: false,
             name_hint: String::new(),
             name_is_hint: false,
             browser_source: None,
@@ -6463,6 +6468,7 @@ mod tests {
             name_hint: None,
             name_is_hint: false,
             checksum: checksum.to_owned(),
+            hls_hint: false,
         };
         let operation = || ActorOperation::CreateTasks {
             batch_id: "batch-1".to_owned(),
@@ -6578,6 +6584,7 @@ mod tests {
             name_hint: None,
             name_is_hint: false,
             checksum: String::new(),
+            hls_hint: false,
         };
         let operation = ActorOperation::CreateTasks {
             batch_id: "route-batch".to_owned(),

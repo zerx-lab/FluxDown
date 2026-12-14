@@ -327,7 +327,7 @@ export interface MessageMap {
     res: { ok: boolean };
   };
   hlsObserved: {
-    req: { url: string; playlist: HlsPlaylistInfo; pageUrl: string };
+    req: { url: string; playlist: HlsPlaylistInfo; pageUrl: string; via?: "fetch" | "xhr" };
     res: { ok: boolean };
   };
   bodyObserved: {

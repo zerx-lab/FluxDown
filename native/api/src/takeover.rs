@@ -40,6 +40,7 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<Vec<DownloadRequest>, String> {
         request.name_hints = None;
         request.browser_source = None;
         request.mime_type = None;
+        request.hls_hint = false;
         request.routing_hints = request
             .routing_hints
             .filter(|hints| hints.context_unknown)
@@ -135,6 +136,19 @@ mod tests {
         for body in cases {
             assert!(parse_batch(body).is_err(), "expected error for {body:?}");
         }
+    }
+
+    #[test]
+    fn parse_batch_keeps_hls_intent_per_item() {
+        let parsed = parse_batch(
+            br#"{"items":[
+                {"url":"https://radio.example/export","mimeType":"audio/x-mpegurl"},
+                {"url":"https://radio.example/play","mimeType":"audio/x-mpegurl","hlsHint":true}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(!parsed[0].hls_hint);
+        assert!(parsed[1].hls_hint);
     }
 
     #[test]

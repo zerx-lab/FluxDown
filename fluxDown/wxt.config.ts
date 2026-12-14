@@ -1,5 +1,4 @@
-import type { Plugin } from "vite";
-import { defineConfig } from "wxt";
+import { defineConfig, type WxtViteConfig } from "wxt";
 
 /**
  * 内联 CSS 虚拟模块的 id：`\0` 前缀让其他插件跳过它；`.js` 后缀不可省，以 `.css` 结尾的 id
@@ -14,7 +13,7 @@ const CONTENT_CSS_SUFFIX = ".js";
  * UI 经 `createShadowRootUi(ctx, { css: contentCss() })` 注入，运行期零 fetch（原因见 ui/content-css.ts）。
  * 组件仍照常 `import "./x.css"`，扩展页面构建不受影响。
  */
-function inlineContentCss(): Plugin {
+function inlineContentCss(): NonNullable<WxtViteConfig["plugins"]>[number] {
   return {
     name: "fluxdown:inline-content-css",
     enforce: "pre",

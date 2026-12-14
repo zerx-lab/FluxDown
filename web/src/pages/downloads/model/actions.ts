@@ -277,6 +277,7 @@ export function redownloadViews(views: readonly DownloadTaskView[]): Promise<boo
       await rpc.daemon.task.create({
         request,
         freshDownload: true,
+        ...(metadata.hlsHint === true && { hlsHint: true }),
         ...(metadata.nameExplicit === false && { nameIsHint: true }),
         ...(metadata.browserSource && { browserSource: metadata.browserSource }),
       })

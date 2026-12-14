@@ -8,7 +8,23 @@ const REQUEST_TTL_MS = 60_000;
 // the item started (not when its listener happened to run).
 const DOWNLOAD_RESPONSE_WINDOW_MS = 250;
 
+export interface RequestScope {
+  tabId: number;
+  frameId?: number;
+  documentId?: string;
+  type?: string;
+}
+
+export interface RequestSource extends RequestScope {
+  requestId: string;
+  type: string;
+  method: string;
+}
+
 export interface CapturedRequestHeaders {
+  source?: RequestSource;
+  /** 请求发出时的顶层页面，用于识别 SPA 换页后迟到的响应。 */
+  sourcePageUrl?: string;
   cookies: string;
   headers: Record<string, string>;
   ts: number;

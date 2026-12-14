@@ -1058,11 +1058,11 @@ async fn run_ftp_download_inner(
     // p.file_name 即可，仅当为空时（兜底）使用 probe 结果。
     let actual_name = auto_name.clone();
 
-    // 换源结算（同 HTTP，见 `Db::settle_source_change`）：必须先于下面覆盖 total_bytes。
+    // FTP 换源须先比对大小，再覆盖 total_bytes。
     // 新链接大小与旧总大小不一致 = 换成了另一个文件，清空进度并删除旧临时文件。
     if p.is_resume
         && p.db
-            .settle_source_change(&p.task_id, info.total_bytes)
+            .settle_ftp_source_change(&p.task_id, info.total_bytes)
             .await?
     {
         log_info!(

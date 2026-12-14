@@ -23,7 +23,8 @@ fun str(@StringRes id: Int, vararg args: Pair<String, Any?>): String = stringRes
 
 fun Context.str(@StringRes id: Int, vararg args: Pair<String, Any?>): String = getString(id).fill(*args)
 
-private fun TaskErrorMessage.stringRes(): Int = when (this) {
+@StringRes
+internal fun TaskErrorMessage.stringRes(): Int = when (this) {
     TaskErrorMessage.PostOnlyEndpoint -> R.string.taskErrorPostOnlyEndpoint
     TaskErrorMessage.PostOnlyResume -> R.string.taskErrorPostOnlyResume
     TaskErrorMessage.BrowserOnlyResume -> R.string.taskErrorBrowserOnlyResume
@@ -31,6 +32,8 @@ private fun TaskErrorMessage.stringRes(): Int = when (this) {
     TaskErrorMessage.UnexpectedHtml -> R.string.taskErrorUnexpectedHtml
     TaskErrorMessage.HtmlChanged -> R.string.taskErrorHtmlChanged
     TaskErrorMessage.UnverifiedSource -> R.string.taskErrorUnverifiedSource
+    TaskErrorMessage.HlsReplacementInvalid -> R.string.taskErrorHlsReplacementInvalid
+    TaskErrorMessage.HlsReplacementTooLarge -> R.string.taskErrorHlsReplacementTooLarge
 }
 
 /** 引擎稳定错误文案 → 本地化文本；其余原样返回。 */

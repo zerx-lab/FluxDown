@@ -78,6 +78,28 @@ class NewDownloadStateCategoryTest {
         assertTrue(form.remoteContextSupported())
     }
 
+    @Test fun mediaRequiringItsHintStaysOnTheOriginAfterADeviceWasSelected() {
+        val mediaUrl = "https://example.com/play?token=a%2Fb"
+        val media = ExternalDownload(mediaUrl, fileName = "clip.mp4", hlsHint = true, routingTargetId = "link:peer")
+        val form = form("https://example.com/plain.mp4")
+        form.chooseTarget("link:peer")
+        assertEquals("link:peer", form.targetId)
+
+        form.addExternal(media)
+        assertFalse(form.remoteContextSupported())
+        form.chooseTarget(null)
+        form.chooseTarget("link:peer")
+        assertNull(form.targetId)
+        assertFalse(form.routedUnreadableContext)
+
+        form.keepOnly(setOf(mediaUrl))
+        val localRequest = form.buildRequests(false, "", "").single()
+        assertEquals(mediaUrl, localRequest.url)
+        assertEquals("clip.mp4", localRequest.fileName)
+        assertTrue(localRequest.nameIsHint)
+        assertTrue(localRequest.hlsHint)
+    }
+
     @Test fun failedCookieLookupAllowsLocalConfirmationButDamagedHeadersDoNot() {
         val url = "https://example.com/private.zip"
         val capture = ExternalIntake.fromView(

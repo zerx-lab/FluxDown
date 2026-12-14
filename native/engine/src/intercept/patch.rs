@@ -112,6 +112,31 @@ pub(crate) fn valid_file_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+fn validate_url_rewrite(target: &RequestTarget<'_>, next: &str) -> Result<(), String> {
+    if next.len() > MAX_URL_LEN {
+        return Err("url 超过 8 KiB".to_string());
+    }
+    let mut current = reqwest::Url::parse(target.url).map_err(|_| "url 非法".to_string())?;
+    let mut candidate = reqwest::Url::parse(next).map_err(|_| "url 非法".to_string())?;
+    if candidate.host_str() != current.host_str() {
+        return Err("url 只能在同一主机内改写（跨站改写请使用 resolver）".to_string());
+    }
+    let next_kind = protocol_kind(next, target.has_audio_track);
+    if next_kind == target.kind {
+        return Ok(());
+    }
+
+    // 无后缀清单换签时沿用当前请求的 HLS 判定，不能把提示带到其他路径。
+    if target.kind == ProtocolKind::Hls && next_kind == ProtocolKind::Http {
+        current.set_query(None);
+        candidate.set_query(None);
+        if current == candidate {
+            return Ok(());
+        }
+    }
+    Err("url 不能改变下载协议类别".to_string())
+}
+
 /// 应用补丁。失败时返回固定文案，目标不变。
 pub fn apply_request_patch(
     target: &mut RequestTarget<'_>,
@@ -140,19 +165,7 @@ pub fn apply_request_patch(
 
     // 2. url：同主机、同协议类别。
     if let Some(next) = &patch.url {
-        if next.len() > MAX_URL_LEN {
-            return Err("url 超过 8 KiB".to_string());
-        }
-        let parsed = reqwest::Url::parse(next).map_err(|_| "url 非法".to_string())?;
-        let current_host = reqwest::Url::parse(&url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string));
-        if parsed.host_str().map(str::to_string) != current_host {
-            return Err("url 只能在同一主机内改写（跨站改写请使用 resolver）".to_string());
-        }
-        if protocol_kind(next, target.has_audio_track) != kind {
-            return Err("url 不能改变下载协议类别".to_string());
-        }
+        validate_url_rewrite(target, next)?;
         url = next.clone();
         out.mark("链接");
     }
@@ -655,6 +668,53 @@ mod tests {
         };
         f.apply(ProtocolKind::Hls, false, &same).expect("same host");
         assert_eq!(f.url, "https://example.com/v2.m3u8?t=1");
+    }
+
+    #[test]
+    fn hinted_hls_accepts_query_changes_and_unchanged_urls() {
+        let mut f = Fixture::new("https://example.com/encfile?sign=old#track");
+        for next in [
+            "https://example.com/encfile?sign=old#track",
+            "https://example.com/encfile?sign=a%2Fb&expires=1#track",
+            "https://example.com/encfile#track",
+            "https://example.com/encfile?sign=new#track",
+            "https://example.com/video.m3u8",
+        ] {
+            let patch = RequestPatch {
+                url: Some(next.to_string()),
+                cookies: Some("session=new".to_string()),
+                ..Default::default()
+            };
+            f.apply(ProtocolKind::Hls, false, &patch).unwrap();
+            assert_eq!(f.url, next);
+            assert_eq!(f.spec.cookies, "session=new");
+        }
+    }
+
+    #[test]
+    fn hinted_hls_does_not_transfer_to_a_different_resource() {
+        let original = "https://example.com/encfile?sign=old";
+        for next in [
+            "https://cdn.example.com/encfile?sign=new",
+            "http://example.com/encfile?sign=new",
+            "https://example.com:8443/encfile?sign=new",
+            "https://user@example.com/encfile?sign=new",
+            "https://example.com/encfile?sign=new#other",
+            "https://example.com/other?sign=new",
+            "https://example.com/video.mp4",
+            "https://example.com/video.mpd",
+            "ftp://example.com/encfile?sign=new",
+        ] {
+            let mut f = Fixture::new(original);
+            let patch = RequestPatch {
+                url: Some(next.to_string()),
+                cookies: Some("session=new".to_string()),
+                ..Default::default()
+            };
+            assert!(f.apply(ProtocolKind::Hls, false, &patch).is_err(), "{next}");
+            assert_eq!(f.url, original);
+            assert!(f.spec.cookies.is_empty());
+        }
     }
 
     #[test]
