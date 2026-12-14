@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { activeRename, appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, captureNameSuggestions, capturedReferrer, downloadFileName, editUrlDraft, entryToText, isProvisionalName, parseEntries, parseManualInput } from './model'
+import { activeRename, appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, captureNameSuggestions, capturedReferrer, captureResolveParams, downloadFileName, editUrlDraft, parseEntries, parseManualInput, parseUrlDraft } from './model'
 import type { DraftOptions } from './model'
 
 describe('captureEntry', () => {
@@ -52,17 +52,15 @@ describe('captureNameSuggestions', () => {
     expect(activeRename(choice, undefined)).toBeNull()
   })
 
-  test('an unchanged capture prefill is a hint, but entering the same name explicitly overrides it', () => {
-    const entry = captureEntry(url, capture.fileName)
-    const draft = appendLiteralEntries({ text: '', literalUrls: new Set() }, [entry], true)
-    const override = (value: string | null) => downloadFileName([entry], value, capture.fileName, null).override
-    expect(isProvisionalName(entry, override(null), draft.capturePrefills)).toBe(true)
-    expect(isProvisionalName(entry, override('  scan.pdf '), draft.capturePrefills)).toBe(false)
-    expect(isProvisionalName(entry, override('  '), draft.capturePrefills)).toBe(true)
-    const manual = appendLiteralEntries({ text: entryToText(entry), literalUrls: new Set() }, [entry], true)
-    expect(isProvisionalName(entry, '', manual.capturePrefills)).toBe(false)
-    const edited = editUrlDraft(draft, `${url}\n  out=other.pdf`)
-    expect(isProvisionalName(entry, '', editUrlDraft(edited, draft.text).capturePrefills)).toBe(false)
+  test('strips bidi formatting from untrusted suggestions before applying the known extension', () => {
+    const controls = '\u061C\u200E\u200F\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069'
+    const nameHints = { linkText: `تقرير ${controls}gpj.exe`, pageTitle: ` .${controls}. ` }
+    expect(captureNameSuggestions({ ...capture, nameHints })).toEqual([
+      { label: 'downloadNameFromLinkText', fileName: 'تقرير gpj.exe.pdf', extension: '.pdf' },
+    ])
+    expect(captureNameSuggestions({ ...capture, fileName: '', nameHints })).toEqual([
+      { label: 'downloadNameFromLinkText', fileName: 'تقرير gpj.exe', extension: '.exe' },
+    ])
   })
 })
 
@@ -85,7 +83,7 @@ describe('capturedReferrer', () => {
   })
 })
 
-describe('buildRequests referrer', () => {
+describe('buildRequests', () => {
   const options: DraftOptions = {
     saveDir: '/dl',
     segments: 0,
@@ -103,6 +101,52 @@ describe('buildRequests referrer', () => {
     httpPassword: '',
     saveSiteAuth: false,
   }
+
+  const url = 'https://example.test/content'
+  const fileName = 'suggestion.zip'
+  const capture = { transactionId: 'original', url, fileName }
+  const original = appendLiteralEntries({ text: '', literalUrls: new Set() }, [captureEntry(url, fileName, capture.transactionId)])
+
+  test('capture.resolve uses the current transaction unless the user explicitly chose a name', () => {
+    const replacement = { ...capture, transactionId: 'replacement', fileName: 'new.pdf' }
+    const explicitOut = editUrlDraft(original, original.text, original.text.length, fileName)
+    const typedFirst = appendLiteralEntries({ text: original.text, literalUrls: new Set() }, [captureEntry(url, fileName, 'original')])
+    const command = `aria2c -o ${fileName} ${url}`
+    const explicitCommand = editUrlDraft(original, command, command.length, command)
+    for (const [draft, pending, rename, explicit] of [
+      [original, capture, '', false],
+      [original, replacement, '', false],
+      [explicitOut, capture, '', true],
+      [typedFirst, capture, '', true],
+      [original, capture, fileName, true],
+      [explicitOut, replacement, '', true],
+      [explicitCommand, capture, '', true],
+      [explicitCommand, replacement, '', true],
+    ] as const) {
+      const { entries } = parseUrlDraft(draft, [pending])
+      const [request] = buildRequests(entries, { ...options, rename })
+      const params = captureResolveParams(pending.transactionId, entries[0], request, rename, true)
+      expect(params).toMatchObject({
+        transactionId: pending.transactionId, accepted: true, disableCategoryRoute: true,
+        fileNameExplicit: explicit, request: { url, fileName: explicit ? fileName : '' },
+      })
+    }
+  })
+
+  test('unrelated edits, command continuations and retries preserve only untouched browser hints', () => {
+    const prefix = 'aria2c -x 2 \\\n  https://example.test/other\n'
+    const withCommand = editUrlDraft(original, prefix + original.text, prefix.length, prefix)
+    const suffix = '\nhttps://example.test/second\n  out=suggestion.zip'
+    const text = withCommand.text + suffix
+    const edited = editUrlDraft(withCommand, text, text.length, suffix)
+    const retained = parseUrlDraft(edited, [capture]).entries.slice(1)
+    const retry = appendLiteralEntries({ text: '', literalUrls: new Set() }, retained)
+    const { items } = buildBatch(parseUrlDraft(retry, []).entries, options)
+    expect(items).toEqual([
+      { url, fileName, checksum: '', nameIsHint: true },
+      { url: 'https://example.test/second', fileName, checksum: '' },
+    ])
+  })
 
   test('来源页进入每条请求，留空保持空串', () => {
     const entries = [
@@ -267,7 +311,7 @@ describe('manual HTTP filename ranges', () => {
     const command = parseManualInput(`aria2c -o retry.zip '${url}'`)
     expect(command.entries).toEqual([{ url, fileName: 'retry.zip', checksum: '' }])
     expect(command.rangeLimitExceeded).toBe(false)
-    const retry = parseManualInput(command.entries.map(entryToText).join('\n'), new Set([url]))
+    const retry = parseUrlDraft(appendLiteralEntries({ text: '', literalUrls: new Set() }, command.entries), [])
     expect(retry.entries).toEqual(command.entries)
     expect(retry.rangeLimitExceeded).toBe(false)
   })

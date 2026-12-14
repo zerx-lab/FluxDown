@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { CloudDevice, LinkDeviceInfo } from '../../../lib/rpc'
+import { RpcError, transportError } from '../../../lib/rpc/error'
 import {
   buildRemoteTargets,
   checkRemoteSaveDir,
@@ -10,6 +11,7 @@ import {
   resolveTargetValue,
 } from './target'
 import { mergeDevices } from '../model/devices'
+import { appendLiteralEntries, captureEntry, dispatchInput, editUrlDraft, parseUrlDraft } from './model'
 
 function link(over: Partial<LinkDeviceInfo>): LinkDeviceInfo {
   return { fingerprint: 'fp', name: 'Phone', online: true, pairedAt: 0, lastSeenAt: 0, revoked: false, ...over }
@@ -53,12 +55,64 @@ describe('远端保存目录校验', () => {
 })
 
 describe('下发参数', () => {
-  test('only forwards the hint flag for a provisional, nonblank capture name', () => {
-    const input = { url: 'https://a/x', fileName: 'capture.pdf', nameIsHint: true }
-    expect(remoteDispatchParams('d', input, '')).toEqual({ toDevice: 'd', ...input })
-    expect(linkDispatchParams('fp', input, '')).toEqual({ fingerprint: 'fp', ...input })
-    expect(remoteDispatchParams('d', { ...input, nameIsHint: false }, '').nameIsHint).toBeUndefined()
-    expect(linkDispatchParams('fp', { ...input, fileName: ' ' }, '').nameIsHint).toBeUndefined()
+  test('cloud and paired dispatch preserve browser intent across same-URL replacement and explicit rename', () => {
+    const url = 'https://example.test/file'
+    const fileName = 'browser.zip'
+    const original = { transactionId: 'first', url, fileName }
+    const replacement = { transactionId: 'second', url, fileName: 'new.pdf' }
+    const draft = appendLiteralEntries({ text: '', literalUrls: new Set() }, [captureEntry(url, fileName, original.transactionId)])
+    for (const pending of [original, replacement]) {
+      const [entry] = parseUrlDraft(draft, [pending]).entries
+      for (const rename of ['', pending.fileName]) {
+        const input = dispatchInput(entry, rename)
+        const expected = { url, fileName: pending.fileName, ...(rename ? {} : { nameIsHint: true }) }
+        expect(remoteDispatchParams('device', input, '')).toEqual({ toDevice: 'device', ...expected })
+        expect(linkDispatchParams('fp', input, '')).toEqual({ fingerprint: 'fp', ...expected })
+      }
+    }
+  })
+
+  test('cloud and paired dispatch treat aria2c -o as explicit even when it matches a replaced prefill', () => {
+    const url = 'https://example.test/file'
+    const fileName = 'browser.zip'
+    const empty = { text: '', literalUrls: new Set<string>() }
+    const generated = appendLiteralEntries(empty, [captureEntry(url, fileName, 'original')])
+    const command = `aria2c -o ${fileName} ${url}`
+    const edited = editUrlDraft(generated, command, command.length, command)
+    const replacement = { transactionId: 'replacement', url, fileName: 'new.pdf' }
+    const draft = appendLiteralEntries(edited, [captureEntry(url, replacement.fileName, replacement.transactionId)])
+    const [entry] = parseUrlDraft(draft, [replacement]).entries
+    const input = dispatchInput(entry, '')
+    expect(remoteDispatchParams('device', input, '')).toEqual({ toDevice: 'device', url, fileName })
+    expect(linkDispatchParams('fp', input, '')).toEqual({ fingerprint: 'fp', url, fileName })
+  })
+
+  for (const fileName of ['', 'report.zip']) test(`same-URL replacement dispatches its hint for an untouched URL with initial name "${fileName}"`, () => {
+    const url = 'https://example.test/report.zip'
+    const original = captureEntry(url, fileName, 'original')
+    const replacement = { transactionId: 'replacement', url, fileName: 'new.pdf' }
+    const empty = { text: '', literalUrls: new Set<string>() }
+    const generated = appendLiteralEntries(empty, [original])
+    expect(generated.text).toBe(url)
+
+    const urlEdited = editUrlDraft(generated, url, url.length, url)
+    const withOutput = (out: string) => {
+      const suffix = `\n  out=${out}`
+      return editUrlDraft(generated, url + suffix, url.length + suffix.length, suffix)
+    }
+    for (const [draft, expectedName] of [
+      [generated, { fileName: 'new.pdf', nameIsHint: true }],
+      [urlEdited, {}],
+      [withOutput(''), {}],
+      [withOutput('manual.pdf'), { fileName: 'manual.pdf' }],
+      [{ ...empty, text: url }, {}],
+    ] as const) {
+      const appended = appendLiteralEntries(draft, [captureEntry(url, replacement.fileName, replacement.transactionId)])
+      const [entry] = parseUrlDraft(appended, [replacement]).entries
+      const input = dispatchInput(entry, '')
+      expect(remoteDispatchParams('device', input, '')).toEqual({ toDevice: 'device', url, ...expectedName })
+      expect(linkDispatchParams('fp', input, '')).toEqual({ fingerprint: 'fp', url, ...expectedName })
+    }
   })
 
   test('空目录省略 saveDir；空文件名省略 fileName', () => {
@@ -171,7 +225,7 @@ describe('目标列表', () => {
   test('dispatches a large range in order without queueing against an in-flight request', async () => {
     const urls = Array.from({ length: 600 }, (_, index) => `https://example.com/${index}.zip`)
     const seen: string[] = []
-    const failure = new Error('device rejected this URL')
+    const failure = new RpcError({ code: -32000, message: 'invalid URL', data: { code: 'invalidArgument', retryable: false, dispatchNotDelivered: true } })
     let busy = false
     const result = await dispatchSequentially(urls, async (url) => {
       if (busy) throw new Error('gateway lane full')
@@ -180,9 +234,10 @@ describe('目标列表', () => {
       busy = false
       seen.push(url)
       if (url === urls[127]) throw failure
+      return `task-${url}`
     }, new AbortController().signal, () => {})
     expect(seen).toEqual(urls)
-    expect(result).toEqual({ ok: 599, failed: [{ item: urls[127], reason: failure }], unsent: [] })
+    expect(result).toEqual({ ok: 599, uncertain: 0, failed: [{ item: urls[127], reason: failure }], unsent: [] })
   })
 
   test('stops before the next RPC and reports the result of the in-flight request', async () => {
@@ -194,9 +249,46 @@ describe('目标列表', () => {
       sent.push(url)
       await Promise.resolve()
       if (url === 'second') controller.abort()
+      return `task-${url}`
     }, controller.signal, (done) => progress.push(done))
     expect(sent).toEqual(['first', 'second'])
     expect(progress).toEqual([1, 2])
-    expect(result).toEqual({ ok: 2, failed: [], unsent: ['third'] })
+    expect(result).toEqual({ ok: 2, uncertain: 0, failed: [], unsent: ['third'] })
+  })
+
+  test('retains only proven refusals after a mixed dispatch batch', async () => {
+    const unavailable = (reason?: 'dispatchDeliveryUncertain' | 'targetDeviceOffline' | 'rateLimited', dispatchNotDelivered = false) =>
+      new RpcError({ code: -32000, message: 'unavailable', data: { code: 'unavailable', retryable: true, reason, dispatchNotDelivered } })
+    const responses = [
+      ['accepted', 'task-id'],
+      ['malformed', ' '],
+      ['disconnect', transportError('connection closed', 'unavailable', undefined, true)],
+      ['timeout', transportError('timed out', 'timeout', undefined, true)],
+      ['not-connected', transportError('not connected', 'unavailable')],
+      ['legacy-unavailable', unavailable()],
+      ['not-delivered', unavailable(undefined, true)],
+      ['legacy-rate-limit', unavailable('rateLimited')],
+      ['confirmed-rate-limit', unavailable('rateLimited', true)],
+      ['legacy-invalid', new RpcError({ code: -32000, message: 'invalid argument', data: { code: 'invalidArgument', retryable: false } })],
+      ['legacy-not-found', new RpcError({ code: -32000, message: 'not found', data: { code: 'notFound', retryable: false } })],
+      ['legacy-unauthorized', new RpcError({ code: -32000, message: 'unauthorized', data: { code: 'unauthorized', retryable: false, reason: 'sessionExpired' } })],
+      ['uncertain', unavailable('dispatchDeliveryUncertain')],
+      ['offline', unavailable('targetDeviceOffline')],
+      ['broken-error', new RpcError({ code: -32000, message: 'malformed failure' })],
+      ['remote-code-collision', new RpcError({ code: -32001, message: 'remote failure' })],
+      ['future-reason', new RpcError({ code: -32000, message: 'unknown', data: JSON.parse('{"code":"invalidArgument","reason":"futureReason","retryable":false}') })],
+      ['known-refusal', new RpcError({ code: -32000, message: 'directory', data: { code: 'invalidArgument', retryable: false, reason: 'saveDirUnavailable' } })],
+      ['invalid-params', new RpcError({ code: -32602, message: 'invalid params' })],
+    ] as const
+    const sent: string[] = []
+    const result = await dispatchSequentially(responses, async ([item, reply]) => {
+      sent.push(item)
+      if (reply instanceof RpcError) throw reply
+      return reply
+    }, new AbortController().signal, () => {})
+    expect(sent).toEqual(responses.map(([item]) => item))
+    expect(result.ok).toBe(1)
+    expect(result.uncertain).toBe(12)
+    expect(result.failed.map(({ item: [item] }) => item)).toEqual(['not-connected', 'not-delivered', 'confirmed-rate-limit', 'offline', 'known-refusal', 'invalid-params'])
   })
 })

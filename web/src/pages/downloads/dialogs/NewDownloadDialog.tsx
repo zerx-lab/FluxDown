@@ -27,7 +27,7 @@ import { ManifestSelectDialog } from './ManifestSelectDialog'
 import type { ManifestBaseOptions } from './ManifestSelectDialog'
 import { DEFAULT_HASH_ALGORITHM, HASH_ALGORITHMS, MAX_THREADS, PROXY_CHOICES, THREAD_PRESETS } from './model'
 import type { DraftOptions, ProxyChoice, RenameDraft, ThreadChoice, UrlDraft, UrlEntry } from './model'
-import { activeRename, appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, captureNameSuggestions, capturedReferrer, checksumSpec, customSegments, downloadFileName, editUrlDraft, entryToText, isHttpUrl, isMagnetUrl, isProvisionalName, manualProxyUrl, parseEntries, parseManualInput, proxyWire, threadChoiceFromSegments } from './model'
+import { activeRename, appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, captureNameSuggestions, capturedReferrer, captureResolveParams, checksumSpec, customSegments, dispatchInput, downloadFileName, editUrlDraft, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseUrlDraft, proxyWire, threadChoiceFromSegments } from './model'
 import { applyHints, emptyHints, emptyTracking, hintsEqual, planFieldFill } from './aria2c'
 import type { FillTracking, RequestHints } from './aria2c'
 import { IMPORT_CHUNK_SIZE, importNotice, runImport } from './importRunner'
@@ -117,10 +117,11 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const categoryHistoryValue = useAgent((snapshot) => snapshot.preferences.values[CATEGORY_SAVE_DIR_HISTORY_PREF], undefined)
   const categoryHistory = useMemo(() => readCategorySaveDirHistory(categoryHistoryValue), [categoryHistoryValue])
 
-  const [{ text, literalUrls, capturePrefills }, setUrlDraft] = useState<UrlDraft>(() => ({
+  const [urlDraft, setUrlDraft] = useState<UrlDraft>(() => ({
     text: session.initialUrls.join('\n'),
     literalUrls: new Set(session.initialUrls),
   }))
+  const { text } = urlDraft
   const [captures, setCaptures] = useState<PendingCaptureDto[]>([])
   const [saveDir, setSaveDir] = useState(context.saveDir)
   const [threads, setThreads] = useState<ThreadChoice>(() => threadChoiceFromSegments(context.segments))
@@ -156,7 +157,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const txtInput = useRef<HTMLInputElement>(null)
   const resolveToken = useRef(0)
 
-  const parsed = useMemo(() => parseManualInput(text, literalUrls), [text, literalUrls])
+  const parsed = useMemo(() => parseUrlDraft(urlDraft, captures), [urlDraft, captures])
   const entries = parsed.entries
 
   // aria2c 命令带出的 Cookie / UA / 请求头回填到高级字段（规则同桌面端，见 `aria2c.ts`）：
@@ -353,7 +354,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         }
       }
       setUrlDraft((current) => {
-        const draft = appendLiteralEntries(current, fresh.map((capture) => captureEntry(capture.url, capture.fileName)), true)
+        const draft = appendLiteralEntries(current, fresh.map((capture) => captureEntry(capture.url, capture.fileName, capture.transactionId)))
         // An existing URL line can also be used to confirm this newly arrived capture.
         const literalUrls = new Set(draft.literalUrls)
         for (const capture of fresh) {
@@ -538,14 +539,10 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       setRenameDraft(null)
       setChecksum('')
     }
-    setUrlDraft({
-      text: retained.map(entryToText).join('\n'),
-      literalUrls: new Set(retained.map((entry) => entry.url)),
-      capturePrefills: capturePrefills && new Map(retained.filter((entry) => isProvisionalName(entry, '', capturePrefills)).map((entry) => [entry.url, entry.fileName])),
-    })
+    setUrlDraft(appendLiteralEntries({ text: '', literalUrls: new Set() }, retained))
   }
 
-  /** 逐条下发到云账号设备 / 已配对设备；成功的从文本框移除，失败的保留并逐条显示原因。 */
+  /** Keep only proven refusals and unsent entries available to retry. */
   const submitRemote = async (remote: RemoteTarget) => {
     setNotice(null)
     setFailureOverflow(0)
@@ -556,17 +553,27 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     remoteAbort.current = controller
     setCancelling(false)
     setProgress({ total: entries.length, done: 0, failed: 0, retry: null })
-    const summary = await dispatchSequentially(entries, (entry) => {
-      const input = { url: entry.url, fileName: rename || entry.fileName, nameIsHint: isProvisionalName(entry, rename, capturePrefills) }
-      return route.via === 'cloud'
-        ? rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
-        : rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir))
+    const summary = await dispatchSequentially(entries, async (entry) => {
+      const input = dispatchInput(entry, rename)
+      if (route.via === 'cloud') {
+        const reply = await rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
+        return reply?.task?.id
+      }
+      const reply = await rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir))
+      return reply?.taskId
     }, controller.signal, (done, failed) => {
       if (remoteAbort.current === controller) setProgress({ total: entries.length, done, failed, retry: null })
     })
     if (remoteAbort.current !== controller) return
     remoteAbort.current = null
     setProgress(null)
+    if (summary.uncertain > 0) {
+      toast.key('dispatchDeliveryUncertain', 'warning')
+      if (!summary.failed.length && !summary.unsent.length) {
+        closeNewDownload()
+        return
+      }
+    }
     if (summary.unsent.length > 0) {
       setNotice(t('importCancelled', { added: summary.ok.toLocaleString(), total: entries.length.toLocaleString() }))
     }
@@ -577,7 +584,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       return
     }
     const failed = summary.failed.map(({ item, reason }) => ({ entry: item, key: accountErrorKey(reason) }))
-    if (summary.unsent.length === 0 && summary.ok > 0) {
+    if (summary.uncertain === 0 && summary.unsent.length === 0 && summary.ok > 0) {
       toast.key('downloadToPartial', 'warning', { ok: summary.ok, failed: failed.length, device: remote.name })
     }
     retryEntries([...failed.map((item) => item.entry), ...summary.unsent])
@@ -659,16 +666,10 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         continue
       }
       try {
-        const provisional = isProvisionalName(entries[index], options.rename, capturePrefills)
-        // Let the agent supply this capture's original name, including on hosts without an explicitness flag.
-        if (singleCapture && provisional && request.fileName === capture.fileName.trim()) request.fileName = ''
-        await rpc.agent.capture.resolve({
-          transactionId: capture.transactionId,
-          accepted: true,
-          fileNameExplicit: !!request.fileName?.trim() && !provisional,
-          disableCategoryRoute: eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen.current, options.saveDir, context.saveDir) === null,
-          request,
-        })
+        await rpc.agent.capture.resolve(captureResolveParams(
+          capture.transactionId, entries[index], request, rename,
+          eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen.current, options.saveDir, context.saveDir) === null,
+        ))
         consumed.add(capture.transactionId)
       } catch (error) {
         retained.push({ index, error })
@@ -951,9 +952,18 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               spellCheck={false}
               autoFocus
               placeholder={t('newDownloadUrlPlaceholder')}
+              onInput={(event) => {
+                // React skips onChange when a selection is replaced with identical text.
+                if (event.currentTarget.value === text && urlDraft.prefills?.size) {
+                  const caret = event.currentTarget.selectionStart
+                  const inserted = (event.nativeEvent as InputEvent).data
+                  setUrlDraft((current) => editUrlDraft(current, text, caret, inserted))
+                }
+              }}
               onChange={(event) => {
-                const value = event.target.value
-                setUrlDraft((current) => editUrlDraft(current, value))
+                const { value, selectionStart } = event.currentTarget
+                const inserted = (event.nativeEvent as InputEvent).data
+                setUrlDraft((current) => editUrlDraft(current, value, selectionStart, inserted))
               }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
@@ -1105,6 +1115,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                 autoCorrect="off"
                 autoCapitalize="none"
                 spellCheck={false}
+                onInput={(event) => {
+                  if (event.currentTarget.value === fileNameValue) setRenameDraft(fileNameValue)
+                }}
                 onChange={(event) => setRenameDraft(event.target.value)}
                 onBlur={(event) => {
                   // Keep the field blank while the user replaces its contents.
