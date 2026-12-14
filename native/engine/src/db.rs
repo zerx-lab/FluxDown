@@ -7689,6 +7689,20 @@ impl Db {
         Ok(())
     }
 
+    pub(crate) async fn has_hls_source_evidence(&self, id: &str) -> Result<bool, DbError> {
+        // DASH shares the config namespace but never has a numeric fragment index.
+        let found: i32 = sqlx::query_scalar(
+            "SELECT CASE WHEN source_changed = 2 OR EXISTS (
+                 SELECT 1 FROM config WHERE key IN ('hls_resume_' || $1, 'hls_audio_resume_' || $1)
+                   AND substr(value, 1, 1) BETWEEN '0' AND '9'
+             ) THEN 1 ELSE 0 END FROM tasks WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(found != 0)
+    }
+
     pub(crate) async fn has_http_download_checkpoint(
         &self,
         task_id: &str,

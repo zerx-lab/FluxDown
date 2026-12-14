@@ -20323,26 +20323,37 @@ impl DownloadManager {
                 .get_task_resolver_item(task_id)
                 .await
                 .map_err(|error| format!("db: {error:#}"))?;
-            let manifest_or_pair = audio.is_some()
-                || hls_downloader::is_hls_url(&decoded_new)
+            if !resolver_item.is_empty() {
+                return Err(CHANGE_URL_CHECKPOINT_ERROR.to_owned());
+            }
+            let dash_or_pair = audio.is_some()
                 || dash_downloader::is_dash_url(&t.url)
                 || dash_downloader::is_dash_url(&decoded_new);
-            // A playlist-looking old URL can have been handled by the plain
-            // HTTP writer. Only actual HTTP checkpoint evidence overrides its suffix.
-            if !resolver_item.is_empty()
-                || ((manifest_or_pair || hls_downloader::is_hls_url(&t.url))
-                    && !self
-                        .never_started(&t)
-                        .await
-                        .map_err(|error| format!("db: {error:#}"))?
-                    && (manifest_or_pair
-                        || !self
-                            .db
-                            .has_http_download_checkpoint(task_id)
-                            .await
-                            .map_err(|error| format!("db: {error:#}"))?))
+            let new_hls = hls_downloader::is_hls_url(&decoded_new);
+            if (dash_or_pair || new_hls || hls_downloader::is_hls_url(&t.url))
+                && !self
+                    .never_started(&t)
+                    .await
+                    .map_err(|error| format!("db: {error:#}"))?
             {
-                return Err(CHANGE_URL_CHECKPOINT_ERROR.to_owned());
+                // Legacy HLS tasks can lack a capture hint. Only persisted evidence
+                // permits a playlist restart or a plain HTTP resume across a URL change.
+                let supported = !dash_or_pair
+                    && (t.hls_hint
+                        || self
+                            .db
+                            .has_hls_source_evidence(task_id)
+                            .await
+                            .map_err(|error| format!("db: {error:#}"))?
+                        || (!new_hls
+                            && self
+                                .db
+                                .has_http_download_checkpoint(task_id)
+                                .await
+                                .map_err(|error| format!("db: {error:#}"))?));
+                if !supported {
+                    return Err(CHANGE_URL_CHECKPOINT_ERROR.to_owned());
+                }
             }
         }
         if let Err(e) = self
