@@ -31,8 +31,10 @@ desktop_file=$desktop_dir/$id.desktop
 icon_dir=$data_home/icons/hicolor/256x256/apps
 icon_file=$icon_dir/$id.png
 
+replace_desktop=false
 if [ -e "$desktop_file" ] || [ -L "$desktop_file" ]; then
   grep -Fqx 'X-FluxDown-AppImage=true' "$desktop_file" || exit 0
+  replace_desktop=true
 else
   data_dirs=${XDG_DATA_DIRS:-/usr/local/share:/usr/share}
   old_ifs=$IFS
@@ -49,35 +51,52 @@ else
   set +f
 fi
 
-mkdir -p "$desktop_dir" "$icon_dir"
-desktop_tmp=$desktop_file.tmp.$$
-icon_tmp=$icon_file.tmp.$$
-trap 'rm -f "$desktop_tmp" "$icon_tmp"' EXIT HUP INT TERM
+# Return false if another process already installed the destination.
+publish_new() {
+  if mv -nT "$1" "$2"; then
+    [ ! -e "$1" ]
+  elif [ -e "$2" ] || [ -L "$2" ]; then
+    return 1
+  else
+    exit 1
+  fi
+}
 
-if [ ! -e "$icon_file" ] && [ ! -L "$icon_file" ]; then
-  cp "$icon_source" "$icon_tmp"
-  chmod 0644 "$icon_tmp"
-  mv -f "$icon_tmp" "$icon_file"
-  touch "$data_home/icons/hicolor"
-fi
+desktop_tmp=
+icon_tmp=
+trap 'rm -f "$desktop_tmp" "$icon_tmp"' EXIT
+trap 'exit 1' HUP INT TERM
 
-APPIMAGE_PATH=$appimage awk '
+mkdir -p "$desktop_dir"
+desktop_tmp=$(mktemp "$desktop_file.tmp.XXXXXXXXXX")
+
+LC_ALL=C APPIMAGE_PATH=$appimage awk '
   function exec_value(path,    i, c, value) {
     value = "\""
     for (i = 1; i <= length(path); i++) {
       c = substr(path, i, 1)
-      if (c == "%") {
+      # Escape the quoted Exec argument, then escape its backslashes for the key file.
+      if (c == "\\")
+        value = value "\\\\\\\\"
+      else if (c == "\"" || c == "`" || c == "$")
+        value = value "\\\\" c
+      else if (c == "\t")
+        value = value "\\t"
+      else if (c == "\r")
+        value = value "\\r"
+      else if (c == "%")
         value = value "%%"
-      } else {
-        if (c == "\\" || c == "\"" || c == "`" || c == "$")
-          value = value "\\"
+      else
         value = value c
-      }
     }
-    return value "\" %U"
+    return value "\""
   }
   /^Exec=/ {
-    print "Exec=" exec_value(ENVIRON["APPIMAGE_PATH"])
+    path = ENVIRON["APPIMAGE_PATH"]
+    # GLib checks argv[0] before expanding %%. Exec also forbids "=" in argv[0].
+    # nice with a zero adjustment forwards the path and URLs without changing priority.
+    prefix = path ~ /[%=]/ ? "nice -n 0 " : ""
+    print "Exec=" prefix exec_value(path) " %U"
     found_exec = 1
     next
   }
@@ -91,13 +110,25 @@ APPIMAGE_PATH=$appimage awk '
 ' "$desktop_template" >"$desktop_tmp"
 chmod 0644 "$desktop_tmp"
 
-if ! cmp -s "$desktop_tmp" "$desktop_file"; then
-  mv -f "$desktop_tmp" "$desktop_file"
-  if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database "$desktop_dir" >/dev/null 2>&1 || {
-      echo "FluxDown: could not refresh the desktop application database" >&2
-    }
+if [ ! -e "$icon_file" ] && [ ! -L "$icon_file" ]; then
+  mkdir -p "$icon_dir"
+  icon_tmp=$(mktemp "$icon_file.tmp.XXXXXXXXXX")
+  cp "$icon_source" "$icon_tmp"
+  chmod 0644 "$icon_tmp"
+  if publish_new "$icon_tmp" "$icon_file"; then
+    touch "$data_home/icons/hicolor"
   fi
-else
-  rm -f "$desktop_tmp"
+fi
+
+cmp -s "$desktop_tmp" "$desktop_file" && exit 0
+if "$replace_desktop"; then
+  mv -fT "$desktop_tmp" "$desktop_file"
+elif ! publish_new "$desktop_tmp" "$desktop_file"; then
+  exit 0
+fi
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$desktop_dir" >/dev/null 2>&1 || {
+    echo "FluxDown: could not refresh the desktop application database" >&2
+  }
 fi
