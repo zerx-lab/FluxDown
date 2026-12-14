@@ -167,6 +167,7 @@ internal fun TaskDto.toCore() = Task(
     downloadedBytes = downloadedBytes,
     totalBytes = totalBytes,
     errorMessage = errorMessage,
+    offlineFailureRevision = offlineFailureRevision,
     createdAt = createdAt,
     completedAt = completedAt,
     queueId = queueId,

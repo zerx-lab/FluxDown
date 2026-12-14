@@ -1988,7 +1988,12 @@ mod tests {
             )
             .await;
         let error = result.expect_err("disconnected command must fail");
-        assert_eq!(error, fluxdown_protocol::RpcErrorData::not_dispatched());
+        assert_eq!(error.code, ApplicationErrorCode::Unavailable);
+        assert!(error.retryable);
+        assert_eq!(
+            error.reason,
+            Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted)
+        );
     }
 
     fn pending_client() -> (

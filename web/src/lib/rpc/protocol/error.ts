@@ -64,6 +64,8 @@ export type ErrorReason =
   | 'taskFilesInUse'
   | 'taskFilesNotDeleted'
   | 'taskFileClearPending'
+  | 'changeUrlCredentialOrigin'
+  | 'changeUrlCheckpoint'
   | 'browserRequestRequired'
   | 'taskRestartTimeout'
   | 'rssImageProxyUnverifiable'
@@ -122,6 +124,9 @@ export type ErrorReason =
   | 'offlineSourceUnsupported'
   | 'offlineDeliveryMonthlyExceeded'
   | 'offlineDeliveryDailyExceeded'
+  | 'offlinePublicationBusy'
+  | 'offlineTaskBusy'
+  | 'offlineTargetChanged'
   | 'subscriptionConflict'
   | 'syncInvalidHeaders'
   | 'syncCredentialRequired'
@@ -129,6 +134,7 @@ export type ErrorReason =
   | 'rpcReplyLost'
   | 'rpcRequestNotSubmitted'
   | 'storageUnavailable'
+  | 'rpcReplyLost'
   | 'unknown';
 
 /** Safe plugin diagnostics mirrored from `fluxdown_protocol::PluginFailureDetail`. */

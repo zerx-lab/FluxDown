@@ -51,6 +51,9 @@ impl DownloadManager {
             || edit.original.save_dir != edit.updated.save_dir
         {
             self.check_file_clear_path_edit(&edit.original)?;
+            super::recover_offline_audio(&self.db, &id)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         #[cfg(feature = "bt")]
         if edit.relocate
@@ -129,6 +132,17 @@ impl DownloadManager {
             {
                 self.abandon_task_edit(session).await;
                 return Err(error);
+            }
+            if let Err(error) = crate::downloader::recover_http_checksum_discard(
+                &self.db,
+                &id,
+                &current.save_dir,
+                &current.file_name,
+            )
+            .await
+            {
+                self.abandon_task_edit(session).await;
+                return Err(format!("move: {error}"));
             }
             match self.edit_move_plan(&session.edit).await {
                 Ok(mut plan) => {
@@ -210,7 +224,8 @@ impl DownloadManager {
         } = session;
         let id = edit.updated.task_id.clone();
         let moved = plan.as_ref().map_or(&[][..], |plan| plan.pairs.as_slice());
-        if let Err(error) = self.db.commit_task_edit(&edit, moved).await {
+        let raw_video = plan.as_ref().and_then(|plan| plan.raw_video.as_ref());
+        if let Err(error) = self.db.commit_task_edit(&edit, moved, raw_video).await {
             let mut error = format!("db: {error:#}");
             if let Some(plan) = &plan
                 && let Err(rollback) = plan.rollback(&self.db).await
@@ -443,6 +458,7 @@ impl DownloadManager {
             new_name: new.file_name.clone(),
             pairs,
             created: Vec::new(),
+            raw_video: None,
         })
     }
 

@@ -76,6 +76,7 @@ pub mod geoip;
 pub mod hls_downloader;
 /// 下载请求发送：逐跳跟随重定向，每跳按凭据作用域重建请求头。
 pub(crate) mod http_request;
+mod http_resume;
 pub mod intercept;
 pub mod logger;
 /// 下载来源标记（Windows Zone.Identifier / macOS quarantine）。

@@ -77,6 +77,7 @@ data class Task(
     val seedUploadLimitBps: Long = 0,
     /** 超级做种：完成（做种）后才实际生效。缺省 / 旧快照为 false。 */
     val btSuperSeeding: Boolean = false,
+    val offlineFailureRevision: Long? = null,
     /** 自动按内容去重复用现有文件；任务仍为已完成。 */
     val duplicateDownload: Boolean = false,
     /** 捕获的非 GET 请求方法；空串表示重新下载无需原请求体。 */

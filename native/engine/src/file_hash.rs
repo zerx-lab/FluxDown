@@ -202,6 +202,21 @@ impl VerifiedFile {
         self.version.len()
     }
 
+    pub(crate) fn persistent_version(&self) -> Option<PersistentFileVersion> {
+        #[cfg(unix)]
+        {
+            Some(PersistentFileVersion::unix(&self.version))
+        }
+        #[cfg(windows)]
+        {
+            Some(self.stamp.clone())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    }
+
     fn open(path: &Path, before: &std::fs::Metadata) -> Result<Self, FileHashError> {
         let file = std::fs::File::open(path).map_err(|error| hash_io_error("open", path, error))?;
         let version = file
@@ -304,7 +319,7 @@ impl VerifiedFile {
 
 /// A durable file stamp; replacing a file or editing it in place need not
 /// change either its modification time or length.
-#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum PersistentFileVersion {
     Unix {
         device: u64,
@@ -330,37 +345,93 @@ impl PersistentFileVersion {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::io::AsRawHandle as _;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
-            };
-            let identity = windows_file_identity(file)?;
-            let mut info = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
-            // SAFETY: the file handle is live and the buffer is sized for FileBasicInfo.
-            if unsafe {
-                GetFileInformationByHandleEx(
-                    file.as_raw_handle() as _,
-                    FileBasicInfo,
-                    info.as_mut_ptr().cast(),
-                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
-                )
-            } == 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: the successful query initialized the complete buffer.
-            let info = unsafe { info.assume_init() };
-            Ok(Self::Windows {
-                identity,
-                len: metadata.len(),
-                modified: info.LastWriteTime,
-                changed: info.ChangeTime,
-            })
+            Self::windows(file, metadata.len())
         }
         #[cfg(not(any(unix, windows)))]
         {
             let _ = metadata;
             Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// A rename can change ctime, but cannot change the file's identity or contents.
+    pub(crate) fn same_after_rename(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Unix {
+                    device,
+                    inode,
+                    len,
+                    modified,
+                    ..
+                },
+                Self::Unix {
+                    device: other_device,
+                    inode: other_inode,
+                    len: other_len,
+                    modified: other_modified,
+                    ..
+                },
+            ) => {
+                (device, inode, len, modified)
+                    == (other_device, other_inode, other_len, other_modified)
+            }
+            (
+                Self::Windows {
+                    identity,
+                    len,
+                    modified,
+                    ..
+                },
+                Self::Windows {
+                    identity: other_identity,
+                    len: other_len,
+                    modified: other_modified,
+                    ..
+                },
+            ) => (identity, len, modified) == (other_identity, other_len, other_modified),
+            _ => false,
+        }
+    }
+
+    pub(crate) async fn capture(path: &Path) -> std::io::Result<Option<Self>> {
+        let metadata = match tokio::fs::symlink_metadata(path).await {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        #[cfg(unix)]
+        {
+            Ok(Some(Self::unix(&metadata)))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            let path = path.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let file = match std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(path)
+                {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                let opened = file.metadata()?;
+                if !same_file_version(&metadata, &opened) {
+                    return Ok(None);
+                }
+                Self::windows(&file, opened.len()).map(Some)
+            })
+            .await?
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = metadata;
+            Ok(None)
         }
     }
 
@@ -373,6 +444,42 @@ impl PersistentFileVersion {
             len: metadata.len(),
             modified: (metadata.mtime(), metadata.mtime_nsec()),
             changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+
+    #[cfg(windows)]
+    fn windows(file: &std::fs::File, len: u64) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+        };
+        let identity = handle_file_identity(file)?;
+        let mut info = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
+        // SAFETY: the file handle is live and the buffer is sized for FileBasicInfo.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle() as _,
+                FileBasicInfo,
+                info.as_mut_ptr().cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the successful query initialized the complete buffer.
+        let info = unsafe { info.assume_init() };
+        Ok(Self::Windows {
+            identity,
+            len,
+            modified: info.LastWriteTime,
+            changed: info.ChangeTime,
+        })
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        match self {
+            Self::Unix { len, .. } | Self::Windows { len, .. } => *len,
         }
     }
 }
@@ -416,7 +523,7 @@ pub(crate) fn file_identity(
 }
 
 #[cfg(windows)]
-fn windows_file_identity(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
+fn handle_file_identity(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
     let info = windows_file_info(file)?;
     Ok((
         info.dwVolumeSerialNumber,
@@ -451,7 +558,7 @@ pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result
     }
     #[cfg(windows)]
     {
-        Ok(windows_file_identity(a)? == windows_file_identity(b)?)
+        Ok(handle_file_identity(a)? == handle_file_identity(b)?)
     }
     #[cfg(not(any(unix, windows)))]
     {

@@ -72,6 +72,7 @@ extension TaskDto {
             downloadedBytes: downloadedBytes,
             totalBytes: totalBytes,
             errorMessage: errorMessage,
+            offlineFailureRevision: offlineFailureRevision,
             createdAt: createdAt,
             completedAt: completedAt,
             queueId: queueId,

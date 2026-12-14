@@ -1502,10 +1502,13 @@ pub(crate) async fn replace_dash_raw_track(
     raw: &Path,
 ) -> Result<(), DownloadError> {
     let previous = db.get_config(checkpoint).await?;
-    db.delete_config(checkpoint).await?;
+    db.set_config(checkpoint, Db::DASH_FINALIZED_CHECKPOINT)
+        .await?;
     if let Err(error) = tokio::fs::rename(src, raw).await {
         if let Some(previous) = previous {
             db.set_config(checkpoint, &previous).await?;
+        } else {
+            db.delete_config(checkpoint).await?;
         }
         return Err(error.into());
     }

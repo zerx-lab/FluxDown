@@ -9,6 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::Path;
 
 pub(crate) mod storage;
 
@@ -549,6 +550,7 @@ impl Db {
         &self,
         edit: &PreparedEdit,
         moved: &[(std::path::PathBuf, std::path::PathBuf)],
+        raw_video: Option<&crate::db::DashRawVideo>,
     ) -> Result<(), DbError> {
         let props = serde_json::to_string(&edit.updated.properties)
             .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
@@ -565,6 +567,19 @@ impl Db {
                     && to.strip_suffix(crate::downloader::TEMP_EXT)
                         == Some(edit.updated.file_name.as_str())
             });
+        let audio_paths = if !moved.is_empty() && !edit.original.file_name.is_empty() {
+            let audio = crate::dash_downloader::build_audio_path(
+                &Path::new(&edit.original.save_dir).join(&edit.original.file_name),
+            );
+            let name = crate::output::file_name(&audio)?;
+            let partial = audio.with_file_name(format!("{name}{}", crate::downloader::TEMP_EXT));
+            Some((audio, partial))
+        } else {
+            None
+        };
+        let moved_audio_partial = audio_paths
+            .as_ref()
+            .is_some_and(|(_, partial)| moved.iter().any(|(old, _)| old == partial));
         let mut tx = self.pool().begin().await?;
         // An unchanged field must not overwrite a name concurrently bound by the start prelude.
         // Keep the collision decision on metadata-only edits and keep adopted outputs unowned.
@@ -595,12 +610,34 @@ impl Db {
                     .bind(old_partial)
                     .execute(&mut *tx)
                     .await?;
-            } else {
-                sqlx::query("UPDATE tasks SET http_partial_name = '' WHERE id = $1")
-                    .bind(&edit.updated.task_id)
-                    .execute(&mut *tx)
-                    .await?;
+            } else if !moved_audio_partial {
+                // The checkpoint describes bytes in the old directory, not a file with
+                // the same basename that happens to exist in the new directory.
+                sqlx::query(
+                    "DELETE FROM task_segments WHERE task_id = $1 AND EXISTS (
+                         SELECT 1 FROM tasks WHERE id = $1 AND status <> 3 AND http_resume_identity <> ''
+                     )",
+                )
+                .bind(&edit.updated.task_id)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE tasks SET http_partial_name = '', http_resume_identity = '',
+                         http_single_resume_bytes = 0,
+                         downloaded_bytes = CASE WHEN status = 3 THEN downloaded_bytes ELSE 0 END,
+                         src_cdn_bytes = CASE WHEN status = 3 THEN src_cdn_bytes ELSE 0 END,
+                         src_proxy_bytes = CASE WHEN status = 3 THEN src_proxy_bytes ELSE 0 END,
+                         src_nic_bytes = CASE WHEN status = 3 THEN src_nic_bytes ELSE 0 END
+                     WHERE id = $1 AND
+                         (http_partial_name <> '' OR http_resume_identity <> '' OR http_single_resume_bytes <> 0)",
+                )
+                .bind(&edit.updated.task_id)
+                .execute(&mut *tx)
+                .await?;
             }
+        }
+        if let Some(video) = raw_video {
+            Self::relocate_dash_video_checkpoint(&mut tx, &edit.updated.task_id, video).await?;
         }
         for (old, new) in moved {
             Self::rename_output_registrations(&mut tx, &edit.updated.task_id, old, new).await?;

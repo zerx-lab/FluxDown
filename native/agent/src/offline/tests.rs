@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine as _;
 use fluxdown_protocol::{
@@ -8,10 +8,11 @@ use fluxdown_protocol::{
     OfflineSourceDto, OfflineSourceKind, ResolveSourceResponse, ResolveSourceUnsupported,
 };
 use serde_json::json;
+use tokio::time::Instant;
 
 use super::cloud::{CloudCreated, CloudFile, CloudFileUrl, CloudTask, task_dto};
 use super::paths::{Layout, safe_segment};
-use super::renew::{Attempts, Failure, classify, coalesce};
+use super::renew::{Attempts, Failure, Queue, classify};
 use super::request::SourceContext;
 use super::resolve::{apply, is_segmented_manifest};
 use super::{
@@ -388,20 +389,61 @@ fn renewal_attempts_are_capped_per_window() {
 }
 
 #[test]
-fn renewal_jobs_coalesce_per_task() {
-    let jobs = vec![
-        ("a".to_owned(), Failure::Expired),
-        ("b".to_owned(), Failure::Expired),
-        ("a".to_owned(), Failure::Delivery),
-        ("a".to_owned(), Failure::Expired),
-    ];
-    assert_eq!(
-        coalesce(jobs),
-        vec![
-            ("a".to_owned(), Failure::Delivery),
-            ("b".to_owned(), Failure::Expired)
-        ]
-    );
+fn renewal_jobs_coalesce_by_attempt_while_a_reply_is_in_flight() {
+    let mut queue = Queue::default();
+    queue.failed("a".into(), Some(1));
+    queue.failed("b".into(), None);
+    queue.failed("a".into(), Some(1));
+    queue.failed("a".into(), None);
+    let (first, ended) = queue.next().unwrap();
+    assert_eq!((&*first, ended.revision()), ("a", Some(1)));
+    let (second, pending) = queue.next().unwrap();
+    assert_eq!((&*second, pending.revision()), ("b", None));
+
+    // The original attempt's duplicate must not cause another renewal.
+    queue.failed(first.clone(), Some(1));
+    assert!(queue.next().is_none());
+
+    // The reset/failure frames for the restarted transfer race ahead of the
+    // original RPC reply. Retain the new failure, without renewing in parallel.
+    queue.restarted(&first);
+    assert!(ended.ended.is_cancelled());
+    queue.failed(first.clone(), Some(2));
+    queue.failed(first.clone(), Some(2));
+    assert!(queue.next().is_none());
+    queue.completed(first.clone());
+    let (next, ended) = queue.next().unwrap();
+    assert_eq!((next, ended.revision()), (first.clone(), Some(2)));
+    assert!(!ended.ended.is_cancelled());
+
+    // An acknowledgement alone does not start another attempt.
+    queue.completed(first.clone());
+    // Neither a lost observation nor a duplicate failure proves a new attempt.
+    queue.lagged();
+    queue.failed(first, Some(2));
+    assert!(queue.next().is_none());
+}
+
+#[test]
+fn renewal_gap_requeues_only_work_that_cannot_have_committed() {
+    use std::sync::atomic::Ordering;
+
+    let mut queue = Queue::default();
+    queue.failed("dispatched".into(), Some(1));
+    queue.failed("waiting".into(), Some(1));
+    let (dispatched, rpc) = queue.next().unwrap();
+    let (waiting, queued) = queue.next().unwrap();
+    rpc.commit_possible.store(true, Ordering::Relaxed);
+    queue.lagged();
+    assert!(queued.ended.is_cancelled());
+    queue.completed(dispatched);
+    queue.reconnected("dispatched", Some(1));
+    queue.reconnected("dispatched", None);
+    queue.completed(waiting);
+    let (retry, new_job) = queue.next().unwrap();
+    assert_eq!(&*retry, "waiting");
+    assert!(!new_job.ended.is_cancelled());
+    assert!(queue.next().is_none());
 }
 
 #[test]
@@ -690,6 +732,7 @@ fn bindings_from_older_state_files_are_plain_single_file_bindings() {
         file_idx: 0,
         audio_file_idx: Some(1),
         domain_id: None,
+        audio_domain_id: Some("audio-domain".into()),
     };
     let restored: OfflineBinding =
         serde_json::from_value(serde_json::to_value(&pair).unwrap()).unwrap();

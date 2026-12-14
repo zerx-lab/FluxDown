@@ -1829,8 +1829,7 @@ async fn check_hls_fallback_resume(restart: bool) {
     let partial = fx.dir.join(format!("{name}{}", downloader::TEMP_EXT));
     tokio::time::timeout(Duration::from_secs(10), async {
         prefix_sent.notified().await;
-        // Ensure the worker has written past the resumable boundary even if
-        // its write buffer still holds some of the prefix.
+        // Get past the legacy alignment point, with room for a buffered tail.
         while !std::fs::metadata(&partial).is_ok_and(|metadata| metadata.len() > CHECKPOINT as u64)
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1850,10 +1849,20 @@ async fn check_hls_fallback_resume(restart: bool) {
         .expect("load paused task")
         .expect("paused task");
     assert_eq!(paused.status, 2);
-    // TaskDone follows the worker's flush and DB save, not coalesced progress.
-    let persisted = std::fs::metadata(&partial).expect("paused partial").len() as usize;
-    assert!((CHECKPOINT + 1..=PREFIX).contains(&persisted));
-    assert_eq!(paused.downloaded_bytes, persisted as i64);
+    // TaskDone follows the writer's flush and DB save. The synced byte count
+    // is the resume offset, even when it is beyond the old alignment boundary.
+    let paused_len = std::fs::metadata(&partial)
+        .expect("paused HTTP partial")
+        .len();
+    assert!((CHECKPOINT as u64 + 1..=PREFIX as u64).contains(&paused_len));
+    assert_eq!(paused.downloaded_bytes, paused_len as i64);
+    assert_eq!(
+        fx.db
+            .http_single_resume_bytes(&id)
+            .await
+            .expect("paused HTTP checkpoint"),
+        paused_len as i64
+    );
     if restart {
         fx.mgr.shutdown().await;
         let (selector, _answers) = FakeSelector::new(false);
@@ -1864,9 +1873,8 @@ async fn check_hls_fallback_resume(restart: bool) {
     fx.mgr.resume_task(&id).await;
     fx.pump_until_status(&id, 3).await;
     assert_eq!(
-        requests.try_recv().expect("positive Range offset"),
-        // Interrupted single-stream downloads re-fetch the incomplete block.
-        CHECKPOINT
+        requests.try_recv().expect("positive Range offset") as u64,
+        paused_len
     );
     assert_eq!(fx.name(&id).await, name);
     assert!(!partial.exists());

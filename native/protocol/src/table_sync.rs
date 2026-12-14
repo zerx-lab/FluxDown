@@ -357,6 +357,7 @@ mod tests {
             downloaded_bytes: 0,
             total_bytes: 2048,
             error_message: String::new(),
+            offline_failure_revision: None,
             created_at: "1700000000".to_owned(),
             proxy_url: String::new(),
             queue_id: String::new(),
