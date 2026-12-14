@@ -385,7 +385,7 @@ export async function createFromTorrent(view: DownloadTaskView): Promise<void> {
   try {
     await rpc.daemon.task.createFromTorrent({ taskId: view.taskId })
   } catch (error) {
-    if ((error instanceof TransportError && error.replyLost) ||
+    if ((error instanceof TransportError && error.requestDelivery === 'receiptLost') ||
         (error instanceof RpcError && error.reason === 'rpcReplyLost')) {
       toast.key('torrentImportUnconfirmed', 'warning')
     } else {

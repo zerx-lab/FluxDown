@@ -1325,7 +1325,7 @@ mod tests {
             !state.needs_window_for_system_open(),
             "desktop is already connected"
         );
-        state.ui_disconnected(false).await;
+        state.ui_disconnected().await;
         assert!(state.needs_window_for_system_open());
     }
 

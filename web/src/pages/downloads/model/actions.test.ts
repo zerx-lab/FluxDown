@@ -232,8 +232,8 @@ describe('create from a completed torrent', () => {
   })
 
   const uncertainReplies = [
-    ['a client timeout', transportError('request timed out', 'timeout', METHOD.DAEMON_TASK_CREATE_FROM_TORRENT, true)],
-    ['a client disconnect', transportError('connection closed', 'unavailable', undefined, true)],
+    ['a client timeout', transportError('request timed out', 'timeout', 'receiptLost', METHOD.DAEMON_TASK_CREATE_FROM_TORRENT)],
+    ['a client disconnect', transportError('connection closed', 'unavailable', 'receiptLost')],
     ['a reply lost by the agent', new RpcError({
       code: -32000,
       message: 'daemon disconnected',
@@ -255,7 +255,7 @@ describe('create from a completed torrent', () => {
   }
 
   test('a request rejected before sending does not report an uncertain import', async () => {
-    const error = transportError('not connected', 'unavailable', METHOD.DAEMON_TASK_CREATE_FROM_TORRENT)
+    const error = transportError('not connected', 'unavailable', 'notSent', METHOD.DAEMON_TASK_CREATE_FROM_TORRENT)
     spyOn(rpc.daemon.task, 'createFromTorrent').mockImplementation(async () => { throw error })
 
     await createFromTorrent(torrent)

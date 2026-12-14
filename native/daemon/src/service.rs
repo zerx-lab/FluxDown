@@ -2369,6 +2369,7 @@ impl DaemonService {
             .execute(ActorOperation::CreateTask {
                 request: Box::new(request),
                 torrent_file_bytes: bytes,
+                fresh_download: false,
                 hint_file_size: 0,
                 name_hint: String::new(),
                 name_is_hint: false,

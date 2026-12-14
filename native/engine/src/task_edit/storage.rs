@@ -1866,27 +1866,33 @@ mod regular_tests {
     use std::path::Path;
     use tokio_util::sync::CancellationToken;
 
-    fn move_fixture(root: &Path, name: &str) -> MovePlan {
+    fn move_fixture(root: &Path, name: &str) -> std::io::Result<MovePlan> {
         let from = root.join("from");
         let to = root.join("to");
-        std::fs::create_dir(&from).unwrap();
-        MovePlan {
+        std::fs::create_dir(&from)?;
+        Ok(MovePlan {
             task_id: "ordinary-move".into(),
-            old_dir: from.to_str().unwrap().into(),
-            new_dir: to.to_str().unwrap().into(),
+            old_dir: from.to_string_lossy().into_owned(),
+            new_dir: to.to_string_lossy().into_owned(),
             old_name: name.into(),
             new_name: name.into(),
             pairs: vec![(from.join(name), to.join(name))],
             ..MovePlan::default()
-        }
+        })
     }
 
-    async fn edit_for_move(db: &Db, plan: &MovePlan) -> PreparedEdit {
-        let original = db.load_task_by_id(&plan.task_id).await.unwrap().unwrap();
+    async fn edit_for_move(
+        db: &Db,
+        plan: &MovePlan,
+    ) -> Result<PreparedEdit, Box<dyn std::error::Error>> {
+        let original = db
+            .load_task_by_id(&plan.task_id)
+            .await?
+            .ok_or("missing move fixture")?;
         let mut updated = original.clone();
         updated.save_dir.clone_from(&plan.new_dir);
         updated.file_name.clone_from(&plan.new_name);
-        PreparedEdit {
+        Ok(PreparedEdit {
             original,
             updated,
             cookies: String::new(),
@@ -1895,14 +1901,14 @@ mod regular_tests {
             profile: None,
             reconnect: false,
             relocate: true,
-        }
+        })
     }
 
     #[tokio::test]
     async fn task_edit_registers_only_the_partial_it_published() {
         for publish_partial in [false, true] {
             let root = tempfile::tempdir().unwrap();
-            let mut plan = move_fixture(root.path(), "download.bin");
+            let mut plan = move_fixture(root.path(), "download.bin").unwrap();
             let old_partial = format!("download (1).bin{}", crate::downloader::TEMP_EXT);
             let new_partial = format!("renamed.bin{}", crate::downloader::TEMP_EXT);
             plan.new_name = "renamed.bin".into();
@@ -1947,7 +1953,7 @@ mod regular_tests {
             db.update_segment_progress(&plan.task_id, 0, 7)
                 .await
                 .unwrap();
-            let edit = edit_for_move(&db, &plan).await;
+            let edit = edit_for_move(&db, &plan).await.unwrap();
             plan.publish(&db, &CancellationToken::new()).await.unwrap();
             db.commit_task_edit(&edit, Some(&mut plan)).await.unwrap();
             let stored = db.load_cleanup_task(&plan.task_id).await.unwrap().unwrap();
@@ -1982,7 +1988,7 @@ mod regular_tests {
     async fn raw_video_checkpoint_survives_relocation_recovery() {
         for committed in [false, true] {
             let root = tempfile::tempdir().unwrap();
-            let mut plan = move_fixture(root.path(), "video.mp4");
+            let mut plan = move_fixture(root.path(), "video.mp4").unwrap();
             let (source, target) = plan.pairs[0].clone();
             std::fs::write(&source, b"raw video").unwrap();
             let db = Db::connect("sqlite::memory:").await.unwrap();
@@ -2004,7 +2010,7 @@ mod regular_tests {
             db.record_dash_pair_video_output(&plan.task_id, &source, 9, "")
                 .await
                 .unwrap();
-            let edit = edit_for_move(&db, &plan).await;
+            let edit = edit_for_move(&db, &plan).await.unwrap();
             plan.publish(&db, &CancellationToken::new()).await.unwrap();
             if committed {
                 db.commit_task_edit(&edit, Some(&mut plan)).await.unwrap();
@@ -2033,7 +2039,7 @@ mod regular_tests {
     #[tokio::test]
     async fn task_edit_refuses_a_source_reused_after_planning() {
         let root = tempfile::tempdir().unwrap();
-        let mut plan = move_fixture(root.path(), "data.bin");
+        let mut plan = move_fixture(root.path(), "data.bin").unwrap();
         let (source, target) = plan.pairs[0].clone();
         std::fs::write(&source, b"retained").unwrap();
         let db = Db::connect("sqlite::memory:").await.unwrap();
@@ -2069,7 +2075,7 @@ mod regular_tests {
     async fn ordinary_move_recovery_preserves_the_last_copy() {
         for committed in [false, true] {
             let root = tempfile::tempdir().unwrap();
-            let mut plan = move_fixture(root.path(), "data.bin");
+            let mut plan = move_fixture(root.path(), "data.bin").unwrap();
             let (source, target) = plan.pairs[0].clone();
             std::fs::write(&source, b"download").unwrap();
             let db = Db::connect("sqlite::memory:").await.unwrap();
@@ -2113,7 +2119,7 @@ mod regular_tests {
     #[tokio::test]
     async fn torrent_tree_cleanup_keeps_files_added_after_publication() {
         let root = tempfile::tempdir().unwrap();
-        let mut plan = move_fixture(root.path(), "torrent");
+        let mut plan = move_fixture(root.path(), "torrent").unwrap();
         let (source, target) = plan.pairs[0].clone();
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("payload.bin"), b"torrent").unwrap();

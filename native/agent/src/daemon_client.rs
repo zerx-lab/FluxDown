@@ -702,6 +702,7 @@ impl DaemonClient {
                 commands,
                 connected: Arc::new(AtomicBool::new(true)),
                 settled: Arc::new(AtomicBool::new(true)),
+                torrent_import: watch::Sender::new(false),
                 ready: Arc::new(Notify::new()),
                 cancel: CancellationToken::new(),
             },
