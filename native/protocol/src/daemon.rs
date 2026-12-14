@@ -1847,6 +1847,17 @@ pub enum RequestBody {
     },
 }
 
+/// Browser-observed navigation, independent from the transmitted HTTP Referer.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", default)]
+pub struct BrowserSource {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_url: Option<String>,
+}
+
 /// 外部下载请求载荷（浏览器扩展 / 油猴脚本 / aria2 兼容层）。
 ///
 /// 由宿主的「外部下载」通道消费：缓存请求事务 → 弹出快速下载确认框 →

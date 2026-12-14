@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use fluxdown_protocol::method;
-use fluxdown_ui_downloads::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture};
+use fluxdown_ui_downloads::{
+    BrowserRecoverySource, DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture,
+};
 use serde_json::{Value, json};
 
 use crate::agent_client::AgentClient;
@@ -259,13 +261,24 @@ impl AgentDownloadsPort {
         let client = self.client.clone();
         Box::pin(async move {
             let (method, params) = match command {
-                DownloadsCommand::TaskEditInfo { task_id } => {
+                DownloadsCommand::TaskEditInfo { ref task_id }
+                | DownloadsCommand::TaskRecoverySource { ref task_id } => {
                     let snapshot: fluxdown_protocol::TaskEditSnapshot = client
                         .call(
                             method::DAEMON_TASK_EDIT_INFO,
                             Some(json!({ "taskId": task_id })),
                         )
                         .await?;
+                    if matches!(command, DownloadsCommand::TaskRecoverySource { .. }) {
+                        let source = if snapshot.task_id == *task_id {
+                            snapshot
+                                .browser_source
+                                .and_then(|source| recovery_source(snapshot.url, source))
+                        } else {
+                            None
+                        };
+                        return Ok(DownloadsResult::TaskRecoverySource(source));
+                    }
                     return Ok(DownloadsResult::TaskEditInfo(Box::new(snapshot)));
                 }
                 DownloadsCommand::EditTask(params) => {
@@ -752,6 +765,100 @@ impl AgentDownloadsPort {
                 DownloadsResult::Value(value)
             })
         })
+    }
+}
+
+fn recovery_source(
+    task_url: String,
+    source: fluxdown_protocol::daemon::BrowserSource,
+) -> Option<BrowserRecoverySource> {
+    for (url, first_request) in [(source.page_url, false), (source.first_url, true)] {
+        if let Some(url) = url
+            && let Some(origin) = browser_source_origin(&url)
+        {
+            return Some(BrowserRecoverySource {
+                task_url,
+                url,
+                origin,
+                first_request,
+            });
+        }
+    }
+    None
+}
+
+fn browser_source_origin(url: &str) -> Option<String> {
+    // Reject ambiguous authority/userinfo before the URL parser can normalize it away.
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || authority.is_empty()
+        || authority.contains('@')
+        || url.contains(|c: char| c == '\\' || c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(url).ok()?;
+    Some(parsed.origin().ascii_serialization())
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::recovery_source;
+    use fluxdown_protocol::daemon::BrowserSource;
+
+    #[test]
+    fn only_display_the_canonical_origin_of_the_preferred_page() {
+        let page = "https://BÜCHER.example:8443/secret-path?token=abc#private";
+        let selected = recovery_source(
+            "https://download.example/item".into(),
+            BrowserSource {
+                page_url: Some(page.into()),
+                first_url: Some("https://cdn.example/file".into()),
+            },
+        )
+        .expect("valid browser page");
+        assert!(!selected.first_request);
+        assert_eq!(selected.url, page);
+        assert_eq!(selected.origin, "https://xn--bcher-kva.example:8443");
+    }
+
+    #[test]
+    fn skip_invalid_sources_and_fall_back_to_a_valid_first_request() {
+        for invalid in [
+            "",
+            "javascript:alert(1)",
+            "https:///host",
+            "https://user:password@private.example/",
+            "https://@private.example/",
+            "https://private.example\\@other.example",
+            "https://[invalid]/",
+            "https://private.example:70000/",
+            "https://some.example/\nsecret",
+            "https://invalid.example\0/",
+            "https://999.999.999.999/",
+        ] {
+            let selected = recovery_source(
+                "https://download.example/item".into(),
+                BrowserSource {
+                    page_url: Some(invalid.into()),
+                    first_url: Some("http://[::1]:8080/file?signature=my-token".into()),
+                },
+            )
+            .expect("valid first request");
+            assert!(selected.first_request);
+            assert_eq!(selected.origin, "http://[::1]:8080");
+        }
+        assert!(
+            recovery_source(
+                "https://download.example/item".into(),
+                BrowserSource {
+                    page_url: None,
+                    first_url: Some("file:///private".into()),
+                },
+            )
+            .is_none()
+        );
     }
 }
 

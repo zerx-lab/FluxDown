@@ -9,15 +9,18 @@ use fluxdown_protocol::{MAX_TASK_SEGMENTS, RpcErrorData};
 use fluxdown_ui_components::toast;
 use fluxdown_ui_components::{
     ControlExt as _, DialogIntent, dialog_footer, dialog_title, field_error, field_hint, form,
-    form_field,
+    form_field, tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
 use gpui::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement, Render, SharedString,
-    Styled, Subscription, Window, prelude::FluentBuilder as _, px,
+    App, AppContext as _, ClipboardItem, Context, Div, Entity, InteractiveElement as _,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     WindowExt as _,
+    button::Button,
+    h_flex,
     input::{Input, InputEvent, InputState},
 };
 
@@ -27,7 +30,7 @@ use crate::{
         task_table::{TaskMenuFacts, task_menu_facts_for, url_has_prefix},
         threads_risk::{parse_segments_input, threads_risk_callout},
     },
-    controller::{DownloadsCommand, DownloadsPort},
+    controller::{BrowserRecoverySource, DownloadsCommand, DownloadsPort, DownloadsResult},
     model::{RowKey, TaskState, TaskStore},
     pages::downloads::DownloadView,
     strings::{DownloadStrings, change_url_error_text, error_text, set_segments_error_text},
@@ -185,12 +188,19 @@ enum UrlCheck {
     Invalid,
 }
 
-/// 「更换链接」对话框内容：URL 输入框 + 内联校验错误。
+enum SourceLookup {
+    NotApplicable,
+    Loading,
+    Unavailable,
+    Found(Rc<BrowserRecoverySource>),
+}
+
+/// 「更换链接」对话框内容：浏览器来源、URL 输入框与内联校验错误。
 struct UrlForm {
-    translator: Entity<Translator>,
+    target: Rc<TaskEditTarget>,
+    source: SourceLookup,
     input: Entity<InputState>,
     error: Option<SharedString>,
-    label: SharedString,
     current_url: String,
     /// 输入变化即清错误。
     _watch: Subscription,
@@ -198,16 +208,20 @@ struct UrlForm {
 
 impl UrlForm {
     fn new(
-        strings: &DownloadStrings,
-        translator: Entity<Translator>,
+        target: Rc<TaskEditTarget>,
         current_url: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let http = url_kind(&current_url) == Some(UrlKind::Http);
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(current_url.clone())
-                .placeholder(strings.change_url_placeholder.clone())
+            let input = InputState::new(window, cx)
+                .placeholder(target.strings.change_url_placeholder.clone());
+            if http {
+                input
+            } else {
+                input.default_value(current_url.clone())
+            }
         });
         let watch = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -215,11 +229,35 @@ impl UrlForm {
                 cx.notify();
             }
         });
+        let source = if http {
+            let load = target.port.execute(DownloadsCommand::TaskRecoverySource {
+                task_id: target.key.task_id().to_owned(),
+            });
+            cx.spawn(async move |form, cx| {
+                let source = match load.await {
+                    Ok(DownloadsResult::TaskRecoverySource(Some(source))) => {
+                        SourceLookup::Found(Rc::new(source))
+                    }
+                    Ok(_) | Err(_) => SourceLookup::Unavailable,
+                };
+                let Ok(()) = form.update(cx, |form, cx| {
+                    form.source = source;
+                    cx.notify();
+                }) else {
+                    // The dialog closed before its own lookup completed.
+                    return;
+                };
+            })
+            .detach();
+            SourceLookup::Loading
+        } else {
+            SourceLookup::NotApplicable
+        };
         Self {
-            translator,
+            target,
+            source,
             input,
             error: None,
-            label: strings.change_url_label.clone(),
             current_url,
             _watch: watch,
         }
@@ -230,8 +268,8 @@ impl UrlForm {
             Ok(url) if url == self.current_url => UrlCheck::Unchanged,
             Ok(url) => UrlCheck::Changed(url),
             Err(error) => {
-                let text = self.translator.read(cx).text(error.text_key()).to_owned();
-                self.error = Some(SharedString::from(text));
+                let t = self.target.translator.read(cx);
+                self.error = Some(t.text(error.text_key()).into());
                 cx.notify();
                 UrlCheck::Invalid
             }
@@ -241,17 +279,100 @@ impl UrlForm {
 
 impl Render for UrlForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.target.translator.read(cx);
+        let http = !matches!(self.source, SourceLookup::NotApplicable);
         form(cx)
+            .when(http, |form| {
+                form.child(render_browser_source(&self.source, &self.target, t, cx))
+            })
             .child(form_field(
-                self.label.clone(),
+                self.target.strings.change_url_label.clone(),
                 Input::new(&self.input).control(cx).w_full(),
-                None,
+                http.then(|| t.text("webChangeUrlPasteHint").into()),
                 cx,
             ))
             .when_some(self.error.clone(), |this, error| {
                 this.child(field_error(error, cx))
             })
     }
+}
+
+fn render_browser_source(
+    state: &SourceLookup,
+    target: &Rc<TaskEditTarget>,
+    t: &Translator,
+    cx: &App,
+) -> Div {
+    let source = match state {
+        SourceLookup::Loading => {
+            return field_hint(t.text("webChangeUrlSourceLoading").to_owned(), cx);
+        }
+        SourceLookup::Found(source) if target.matches_source(source) => source,
+        _ => return field_hint(t.text("webChangeUrlNoSource").to_owned(), cx),
+    };
+    let (label, hint, open, copy, copied) = if source.first_request {
+        (
+            "webChangeUrlFirstRequest",
+            "webChangeUrlFirstRequestHint",
+            "webChangeUrlOpenFirstRequest",
+            "webChangeUrlCopyFirstRequest",
+            "webChangeUrlFirstRequestCopied",
+        )
+    } else {
+        (
+            "webChangeUrlBrowserPage",
+            "webChangeUrlBrowserPageHint",
+            "detailOpenSourcePage",
+            "detailCopySourcePage",
+            "detailSourcePageCopied",
+        )
+    };
+    let origin = SharedString::from(source.origin.clone());
+    let copied = SharedString::from(t.text(copied).to_owned());
+    let open_source = Rc::clone(source);
+    let copy_source = Rc::clone(source);
+    let open_target = Rc::clone(target);
+    let copy_target = Rc::clone(target);
+    let actions = h_flex()
+        .flex_wrap()
+        .gap(px(8.))
+        .child(
+            Button::new("change-url-open-source")
+                .outline()
+                .control(cx)
+                .label(t.text(open).to_owned())
+                .on_click(move |_, _, cx| {
+                    if open_target.matches_source(&open_source) {
+                        cx.open_url(&open_source.url);
+                    }
+                }),
+        )
+        .child(
+            Button::new("change-url-copy-source")
+                .outline()
+                .control(cx)
+                .label(t.text(copy).to_owned())
+                .on_click(move |_, window, cx| {
+                    if copy_target.matches_source(&copy_source) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_source.url.clone()));
+                        window.push_notification(toast::success(copied.clone()), cx);
+                    }
+                }),
+        );
+    form_field(
+        t.text(label).to_owned(),
+        div()
+            .id("change-url-source-origin")
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis_middle()
+            .child(origin.clone())
+            .tooltip(move |window, cx| tooltip_view(origin.clone(), window, cx)),
+        Some(t.text(hint).into()),
+        cx,
+    )
+    .child(actions)
 }
 
 /// 打开编辑对话框所需的上下文：下载页（右键 / 应用菜单）、停靠详情面板与独立详情窗口共用。
@@ -267,12 +388,18 @@ pub(crate) struct TaskEditTarget {
 }
 
 impl TaskEditTarget {
+    fn matches_source(&self, source: &BrowserRecoverySource) -> bool {
+        self.store
+            .get(&self.key)
+            .is_some_and(|task| task.share_url() == source.task_url)
+    }
+
     fn allows(&self, allow: fn(&TaskMenuFacts) -> bool) -> bool {
         task_menu_facts_for(&self.store, &self.key).is_some_and(|facts| allow(&facts))
     }
 }
 
-/// 「更换链接」：URL 输入框预填当前地址，确认后下发 `ChangeUrl`。任务不满足条件时无操作。
+/// 「更换链接」：HTTP(S) 可从浏览器来源取回新链接，手动输入不等待来源查询。
 pub(crate) fn open_change_url_dialog(target: TaskEditTarget, window: &mut Window, cx: &mut App) {
     if !target.allows(TaskMenuFacts::can_change_url) {
         return;
@@ -283,11 +410,9 @@ pub(crate) fn open_change_url_dialog(target: TaskEditTarget, window: &mut Window
     let title = target.strings.change_url_title.clone();
     let ok_label = target.strings.confirm.clone();
     let cancel_label = target.strings.cancel.clone();
-    let translator = target.translator.clone();
-    let strings = target.strings.clone();
-    let form_entity = cx.new(|cx| UrlForm::new(&strings, translator, current_url, window, cx));
-    let dialog_form = form_entity.clone();
     let target = Rc::new(target);
+    let form_entity = cx.new(|cx| UrlForm::new(Rc::clone(&target), current_url, window, cx));
+    let dialog_form = form_entity.clone();
     window.open_dialog(cx, move |dialog, _, cx| {
         let content_form = dialog_form.clone();
         let ok_form = dialog_form.clone();
