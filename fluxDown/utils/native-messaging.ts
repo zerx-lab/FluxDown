@@ -133,7 +133,7 @@ export interface ApiResponse {
  * 不承载单次浏览器点击的 nameHints；经 toBatchWireItem 精简后随 batch_download
  * action 一次性发出（含 method/body：与单条协议同构，App 侧按 URL 缓存恢复）。
  */
-export type BatchDownloadItem = DownloadRequest;
+export type BatchDownloadItem = Omit<DownloadRequest, "nameHints">;
 
 /**
  * 任务面板简要信息（action:"tasks" 响应条目，字段与 Rust 端 camelCase 契约一一对应）。
@@ -387,10 +387,19 @@ async function nmhSendBatchDownloadLegacy(
   const results = await Promise.allSettled(
     items.map((item) =>
       nmhSendDownloadRequest({
-        ...item,
+        url: item.url,
+        audioUrl: item.audioUrl,
         filename: item.filename || "",
         browserSource: item.browserSource,
         referrer: item.referrer || "",
+        cookies: item.cookies,
+        headers: item.headers,
+        fileSize: item.fileSize,
+        mimeType: item.mimeType,
+        hlsHint: item.hlsHint,
+        method: item.method,
+        body: item.body,
+        saveDir: item.saveDir,
       }),
     ),
   );

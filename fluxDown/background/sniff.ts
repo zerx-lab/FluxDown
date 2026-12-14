@@ -7,7 +7,9 @@ import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import { parseContentDispositionFilename, readDispositionHeader } from "@/utils/filename";
 import { hostOf } from "@/rules/url";
-import { isDownloadContentType, urlHost } from "./intercept";
+import { browserDownloadSource } from "./browser-download-source";
+import { downloadNameHints } from "./download-name-hints";
+import { isDownloadContentType, isInterceptActive, urlHost } from "./intercept";
 import { extractCapturedAuth, requestDocumentId, requestHeaderCache } from "./request-cache";
 import type { CapturedRequestHeaders, RequestScope } from "./request-record";
 import { recordRuleHit } from "./rule-hits";
@@ -93,10 +95,21 @@ export function playlistContext(url: string, scope: RequestScope): IngestContext
   return requestContext(scope, sent);
 }
 
+function responsePolicyPage(details: Browser.webRequest.OnHeadersReceivedDetails): string | undefined | Promise<string | undefined> {
+  const cached = getTabPageUrl(details.tabId);
+  if (cached) return cached;
+  const { originUrl, initiator } = details as typeof details & { originUrl?: string; initiator?: string };
+  const browserOrigin = originUrl || initiator;
+  return browser.tabs.get(details.tabId).then((tab) => tab.url || browserOrigin, () => browserOrigin);
+}
+
 function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetails): void {
   // 只关注主框架导航（sub_frame、xhr 等交给正常 download 流程处理）
   if (details.type !== "main_frame") return;
-  const activeResponse = isInterceptActive() && details.statusCode >= 200 && details.statusCode < 300;
+  const successful = details.statusCode >= 200 && details.statusCode < 300;
+  const sent = details.tabId >= 0 ? requestHeaderCache.response(details) : undefined;
+  if (!successful && details.statusCode !== 304) return;
+  const activeResponse = successful && isInterceptActive();
   const h = details.responseHeaders ? parseHeaders(details.responseHeaders) : undefined;
   const isAttachment = h?.contentDisposition.toLowerCase().startsWith("attachment") ?? false;
   const downloadResponse = h !== undefined && (isAttachment || isDownloadContentType(h.contentType));
@@ -115,7 +128,6 @@ function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetail
   );
   // 把 main_frame 下载资源加入嗅探面板。
   if (details.tabId < 0 || !sniffAllowed(details.tabId, details.url)) return;
-  const sent = requestHeaderCache.response(details);
   ingestResources(
     details.tabId,
     "",
@@ -135,12 +147,17 @@ function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetail
 }
 
 function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): void {
+  const successful = details.statusCode >= 200 && details.statusCode < 300;
+  if (successful && isInterceptActive() && details.method !== "OPTIONS" &&
+      (details.type === "sub_frame" || details.type === "other")) {
+    browserDownloadSource.observeResponse(details);
+    // Inline and unlisted MIME types can still become downloads. DownloadItem has no request ID.
+    downloadNameHints.observeDownloadResponse(details.requestId, details.tabId, details.url);
+  }
   if (details.tabId < 0) return;
   const sent = requestHeaderCache.response(details);
-  if (!details.responseHeaders) return;
-  // 跳过非成功响应（重定向、客户端/服务器错误）
-  if (details.statusCode < 200 || details.statusCode >= 400) return;
-  if (details.tabId < 0) return;
+  // 重定向不表示已取得资源；304 可补充缓存资源的响应头。
+  if (!details.responseHeaders || (!successful && details.statusCode !== 304)) return;
   const { documentUrl, originUrl } = details as Browser.webRequest.OnHeadersReceivedDetails & {
     documentUrl?: string;
     originUrl?: string;

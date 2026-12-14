@@ -249,6 +249,7 @@ pub(crate) fn routed_create_params(
 ) -> DaemonCreateTaskParams {
     let unattended = request.unattended;
     let hls_hint = request.hls_hint;
+    let name_is_hint = request.name_is_hint;
     let (request, category_route) = routed_request(request, route);
     DaemonCreateTaskParams {
         request,
@@ -598,6 +599,7 @@ mod tests {
             unattended: false,
             offered_save_dir: None,
             hls_hint: false,
+            name_is_hint: false,
         }
     }
 
@@ -722,27 +724,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_task_preserves_browser_and_explicit_name_intent() {
+    async fn create_task_preserves_hls_and_name_intent_independently() {
         let (session, recorder, _link) = ready().await;
         recorder.reply("daemon.task.create", Ok(json!({ "taskId": "new-1" })));
 
-        let mut capture = request("https://example.com/file");
-        capture.file_name = "browser.zip".to_owned();
+        let mut capture = request("https://example.com/play");
+        capture.file_name = "browser.mp4".to_owned();
         capture.name_is_hint = true;
+        capture.hls_hint = true;
         session.create_task(capture).await.expect("create capture");
 
-        let mut explicit = request("https://example.com/file");
-        explicit.file_name = "chosen.zip".to_owned();
+        let mut explicit = request("https://example.com/play");
+        explicit.file_name = "chosen.mp4".to_owned();
+        explicit.hls_hint = true;
         session
             .create_task(explicit)
             .await
             .expect("create with rename");
 
         let calls = recorder.calls();
-        assert_eq!(calls[0].1["request"]["fileName"], "browser.zip");
+        assert_eq!(calls[0].1["request"]["fileName"], "browser.mp4");
         assert_eq!(calls[0].1["nameIsHint"], true);
-        assert_eq!(calls[1].1["request"]["fileName"], "chosen.zip");
+        assert_eq!(calls[0].1["hlsHint"], true);
+        assert_eq!(calls[1].1["request"]["fileName"], "chosen.mp4");
         assert!(calls[1].1.get("nameIsHint").is_none());
+        assert_eq!(calls[1].1["hlsHint"], true);
     }
 
     #[tokio::test]
@@ -1103,6 +1109,7 @@ mod tests {
                     file_name: "one.bin".to_owned(),
                     checksum: "sha256=ab".to_owned(),
                     hls_hint: true,
+                    name_is_hint: true,
                 },
                 ImportItemDto {
                     url: "bad".to_owned(),
@@ -1136,7 +1143,9 @@ mod tests {
         assert_eq!(params["items"][0]["fileName"], "one.bin");
         assert_eq!(params["items"][0]["checksum"], "sha256=ab");
         assert_eq!(params["items"][0]["hlsHint"], true);
+        assert_eq!(params["items"][0]["nameIsHint"], true);
         assert!(params["common"].get("hlsHint").is_none());
+        assert!(params["common"].get("nameIsHint").is_none());
         assert!(params["items"][1].get("hlsHint").is_none());
         assert_eq!(params["items"][1]["url"], "bad");
         assert_eq!(params["items"][1]["fileName"], "chosen.zip");

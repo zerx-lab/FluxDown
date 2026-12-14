@@ -212,8 +212,9 @@ export function ShortcutsPanel(): JSX.Element {
         const keys = shortcutKeys(active ? held.join("+") : row.shortcut, mac);
         const rowError = error?.name === row.name ? error.message : null;
         const text = COMMAND_TEXT[row.name];
-        const customized =
-          shortcutId(row.shortcut, mac) !== shortcutId(defaults[row.name]?.suggested_key?.default ?? "", mac);
+        const suggestedKey = defaults[row.name]?.suggested_key;
+        const defaultShortcut = typeof suggestedKey === "string" ? suggestedKey : suggestedKey?.default ?? "";
+        const customized = shortcutId(row.shortcut, mac) !== shortcutId(defaultShortcut, mac);
         return (
           <SettingRow
             key={row.name}

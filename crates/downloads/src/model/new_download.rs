@@ -823,21 +823,10 @@ pub(crate) struct BuiltRequestItem {
 
 impl BuiltRequests {
     /// 条目还原成完整的单条请求（单条预解析 / 外部捕获确认需要完整请求）。
-    pub(crate) fn request_for(&self, item: &CreateTaskItem) -> CreateTaskRequest {
-        compose_request(&self.common, item.clone())
-    }
-
-    /// 把一条完整请求拆回「共享选项 + 单条」（预解析后沿普通任务路径提交）。
-    pub(crate) fn from_single(mut request: CreateTaskRequest) -> Self {
-        let item = CreateTaskItem {
-            url: std::mem::take(&mut request.url),
-            file_name: std::mem::take(&mut request.file_name),
-            checksum: std::mem::take(&mut request.checksum),
-            hls_hint: false,
-        };
-        Self {
-            common: request,
-            items: vec![item],
+    pub(crate) fn request_for(&self, item: &BuiltRequestItem) -> CreateTaskRequest {
+        let mut request = compose_request(&self.common, item.request.clone());
+        if let Some(choice) = &item.capture_name {
+            request.file_name = choice.name.to_string();
         }
         request
     }
@@ -864,19 +853,24 @@ pub(crate) fn build_requests(entries: &[UrlEntry], options: &DraftOptions) -> Bu
     let rename = if single { options.rename.as_str() } else { "" };
     let items = entries
         .iter()
-        .map(|entry| CreateTaskItem {
-            url: entry.url.clone(),
-            file_name: if single && !options.rename.is_empty() {
-                options.rename.clone()
-            } else {
-                entry.file_name.clone()
-            },
-            checksum: if single && !options.checksum.is_empty() {
-                options.checksum.clone()
-            } else {
-                entry.checksum.clone()
-            },
-            hls_hint: false,
+        .map(|entry| {
+            let (file_name, file_name_explicit) = entry.effective_name(rename);
+            BuiltRequestItem {
+                request: CreateTaskItem {
+                    url: entry.url.clone(),
+                    file_name: file_name.to_owned(),
+                    name_hint: None,
+                    name_is_hint: !file_name_explicit && !file_name.is_empty(),
+                    checksum: if single && !options.checksum.is_empty() {
+                        options.checksum.clone()
+                    } else {
+                        entry.checksum.clone()
+                    },
+                    hls_hint: false,
+                },
+                file_name_explicit,
+                capture_name: None,
+            }
         })
         .collect();
     let common = CreateTaskRequest {
@@ -1724,6 +1718,31 @@ mod tests {
         assert_eq!(batch.common.http_user, "");
         assert!(!batch.common.save_site_auth);
         assert_eq!(batch.common.segments, 8);
+    }
+
+    #[test]
+    fn full_request_applies_capture_name_without_overwriting_the_fallback() {
+        let url = "https://cdn.example.test/play?signature=a%2Fb";
+        let mut built = build_requests(
+            &[UrlEntry {
+                url: url.to_owned(),
+                file_name: "browser.mp4".to_owned(),
+                file_name_prefilled: true,
+                ..UrlEntry::default()
+            }],
+            &DraftOptions::default(),
+        );
+        built.items[0].capture_name = Some(super::CaptureNameChoice {
+            transaction_id: "capture".to_owned(),
+            name: "Selected clip.mp4".into(),
+        });
+
+        let item = &built.items[0];
+        let request = built.request_for(item);
+        assert_eq!(request.url, url);
+        assert_eq!(request.file_name, "Selected clip.mp4");
+        assert_eq!(item.request.file_name, "browser.mp4");
+        assert!(item.request.name_is_hint);
     }
 
     #[test]

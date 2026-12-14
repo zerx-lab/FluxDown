@@ -415,8 +415,9 @@ internal class NewDownloadState(
             val name = renamed.ifEmpty { entryFileName(e) }
             CreateTaskRequest(
                 url = e.url,
-                fileName = renamed.ifEmpty { entryFileName(e) },
+                fileName = name,
                 hlsHint = capture?.hlsHint == true,
+                nameIsHint = entryNameIsHint(e, renamed, name),
                 saveDir = resolvedSaveDir,
                 segments = if (threadsApplicable) segments else 0,
                 queueId = queue,

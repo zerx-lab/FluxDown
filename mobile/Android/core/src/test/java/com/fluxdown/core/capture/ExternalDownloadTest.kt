@@ -24,6 +24,7 @@ class ExternalDownloadTest {
         val plan = SilentCapture.plan(media, state(mapOf(SilentCapture.SILENT_PREF to true)))!!
         assertEquals(url, plan.request.url)
         assertTrue(plan.request.hlsHint)
+        assertTrue(plan.request.nameIsHint)
         assertFalse(ExternalIntake.fromView(url, fileName = "stations.m3u")!!.hlsHint)
         assertFalse(ExternalIntake.fromView(url, hlsHint = "0")!!.hlsHint)
         assertFalse(ExternalIntake.fromView("magnet:?xt=urn:btih:abc", hlsHint = "1")!!.hlsHint)

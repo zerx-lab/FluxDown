@@ -2196,7 +2196,7 @@ impl Db {
             .bind(i32::from(row.bt_sequential))
             .bind(i32::from(row.bt_first_last_pieces_first))
             .bind(i32::from(row.html_only))
-            .bind(row.edit_properties.unwrap_or("{}"))
+            .bind(edit_properties)
             .bind(i32::from(row.hls_hint))
             .execute(&mut *tx)
             .await?;

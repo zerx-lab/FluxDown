@@ -430,7 +430,8 @@ extension CreateTaskRequest {
             saveSiteAuth: saveSiteAuth,
             unattended: false,
             offeredSaveDir: offeredSaveDir,
-            hlsHint: hlsHint
+            hlsHint: hlsHint,
+            nameIsHint: nameIsHint
         )
     }
 }

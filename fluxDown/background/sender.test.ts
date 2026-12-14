@@ -12,7 +12,8 @@ const notification = mock((_options: { message: string }) => {});
 const remoteUrl = "https://handoff.example.com";
 const remoteToken = "connection-for-routing-test";
 const nativeDownloadUrls: string[] = [];
-const nativeBatchItems: DownloadRequest[][] = [];
+const nmhFrames: Record<string, unknown>[] = [];
+let nativeBatchReply: Record<string, unknown> | undefined;
 let nativeDownloadReply: Record<string, unknown> | undefined;
 let heldNativeDownload: { url: string; reply?: () => void } | undefined;
 const availableDownloads = new Map<number, Browser.downloads.DownloadItem>();
@@ -64,12 +65,9 @@ mock.module("wxt/browser", () => ({
           onMessage: { addListener: (listener: typeof onMessage) => { onMessage = listener; } },
           onDisconnect: { addListener: () => {} },
           disconnect: () => { connected = false; },
-          postMessage: ({ action, url, msg_id, items }: { action: string; url?: string; msg_id: number; items?: DownloadRequest[] }) => {
-            if (action === "batch_download" && items) {
-              nativeBatchItems.push(items);
-              queueMicrotask(() => onMessage({ success: true, msg_id }));
-              return;
-            }
+          postMessage: (frame: Record<string, unknown>) => {
+            nmhFrames.push(frame);
+            const { action, url, msg_id } = frame as { action: string; url?: string; msg_id: number };
             if (action === "download" && url) nativeDownloadUrls.push(url);
             // A timeout after the host received the download, and two failed ping attempts.
             const reply = action === "download" ? nativeDownloadReply : action === "batch_download" ? nativeBatchReply : undefined;
@@ -1432,8 +1430,8 @@ describe("HLS 清单的浏览器请求上下文", () => {
     const send = addSendHeaders.mock.calls[0][0];
     const receive = addHeadersReceived.mock.calls.at(-1)![0];
     let id = 0;
-    function start(token: string, scope = frame, url = target) {
-      const req = { ...scope, url, requestId: String(++id), type: "xmlhttprequest", method: "GET", timeStamp: Date.now() };
+    function start(token: string, scope = frame, url = target, requestId = String(++id)) {
+      const req = { ...scope, url, requestId, type: "xmlhttprequest", method: "GET", timeStamp: Date.now() };
       const requestHeaders = token ? [
         { name: "Cookie", value: `session=${token}` }, { name: "X-Playback", value: token },
         { name: "Authorization", value: `Bearer ${token}` }, { name: "Range", value: "bytes=0-4" },
@@ -1474,6 +1472,22 @@ describe("HLS 清单的浏览器请求上下文", () => {
       expect(item).toMatchObject({ url: target, cookies: "session=current", fileSize: 8_200_000, mimeType: "video/mp4" });
       expect(item.hlsHint).toBeUndefined();
     }
+  });
+
+  test("跨源重定向的清单只使用最终签名地址和对应请求的认证信息", async () => {
+    const { start, body, downloadResources } = await setup();
+    const source = "https://site.example/playlist";
+    start("initial", frame, source, "redirect")(302, "application/vnd.apple.mpegurl");
+    expect(tabState.getResources(tabId)).toHaveLength(0);
+    start("final", frame, target, "redirect")();
+
+    const resource = body();
+    expect(resource).toMatchObject({ url: target, headers: { Authorization: "Bearer final" } });
+    await downloadResources(tabId, [resource.id], "local");
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]).toMatchObject({
+      url: target, hlsHint: true, cookies: "session=final", headers: { Authorization: "Bearer final" },
+    });
   });
 
   test("仅正文识别时重复下载与缓存淘汰后均保留过滤后的认证头", async () => {
@@ -1634,15 +1648,29 @@ test("Android 单条和批量交接只标记明确选择的 HLS 媒体", async (
   }
 });
 
-test("本机批量消息按条目保留 HLS 意图，不能用相同 MIME 替代", async () => {
-  nativeBatchItems.length = 0;
+test.each([false, true])("本机批量按条目保留 HLS 意图和来源（旧版回退=%s）", async (legacy) => {
   const mimeType = "audio/x-mpegurl";
+  const browserSource = { pageUrl: "https://radio.example/list", firstUrl: "https://radio.example/file" };
   const items = [
-    { url: "https://radio.example/export", mimeType, fileSize: 20487 },
+    { url: "https://radio.example/export", mimeType, fileSize: 20487, browserSource },
     { url: "https://radio.example/play", mimeType, fileSize: -1, hlsHint: true },
   ];
-  expect((await nativeMessaging.nmhSendBatchDownloadRequest(items)).success).toBe(true);
-  expect(nativeBatchItems).toEqual([items]);
+  nativeDownloadReply = { success: true };
+  nativeBatchReply = legacy ? { success: false, message: "unknown action: batch_download" } : { success: true };
+  try {
+    expect(await nativeMessaging.nmhSendBatchDownloadRequest(items)).toMatchObject({ success: true, acceptedBatchItems: 2 });
+    expect(nmhFrames[0]).toMatchObject({ action: "batch_download", items });
+    const singles = nmhFrames.slice(1);
+    if (legacy) {
+      expect(singles).toEqual(items.map((item) => expect.objectContaining({ action: "download", ...item })));
+      expect(singles[0].hlsHint).toBeUndefined();
+      expect(singles[1].browserSource).toBeUndefined();
+    } else {
+      expect(singles).toHaveLength(0);
+    }
+  } finally {
+    nativeDownloadReply = nativeBatchReply = undefined;
+  }
 });
 
 test("嗅探面板单条和勾选下载保留 M3U 附件，只有确认的媒体按 HLS 发送", async () => {

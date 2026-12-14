@@ -1114,6 +1114,7 @@ fn merge_confirmed_request(
     let CaptureCreate {
         request: base,
         hints,
+        browser_source,
         ..
     } = captured_create_request(captured);
     confirmed.url = base.url;
@@ -2907,7 +2908,11 @@ pub(crate) mod tests {
             assert_eq!(pending_capture_dto(&request).file_size, 20487);
             for spec in [
                 captured_create_request(request.clone()),
-                merge_confirmed_request(request, form(json!({"url": "", "fileName": "music.mp4"}))),
+                merge_confirmed_request(
+                    request,
+                    form(json!({"url": "", "fileName": "music.mp4"})),
+                    true,
+                ),
             ] {
                 assert!(!spec.hints.hls);
                 assert_eq!(spec.hints.file_size, Some(20487));
@@ -2934,6 +2939,7 @@ pub(crate) mod tests {
             merge_confirmed_request(
                 request.clone(),
                 form(json!({"url": "", "fileName": "movie.mp4"})),
+                true,
             ),
         ] {
             assert!(spec.hints.hls);
@@ -2965,6 +2971,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pending_summary_distinguishes_plain_get_from_other_requests() {
+        let mut request = DownloadRequest {
+            referrer: String::new(),
+            cookies: String::new(),
+            headers: None,
+            ..get_capture()
+        };
+        assert!(pending_capture_dto(&request).plain_get);
+        request.method = Some("POST".into());
+        assert!(!pending_capture_dto(&request).plain_get);
+        request.method = Some("get".into());
+        assert!(pending_capture_dto(&request).plain_get);
+        request.body = Some(RequestBody::Urlencoded {
+            raw: "secret=hidden".into(),
+        });
+        let summary = pending_capture_dto(&request);
+        assert!(!summary.plain_get);
+        assert!(
+            !serde_json::to_string(&summary)
+                .unwrap()
+                .contains("secret=hidden")
+        );
+        request.body = None;
+        request.headers = Some(HashMap::from([("Cookie".into(), String::new())]));
+        assert!(!pending_capture_dto(&request).plain_get);
+    }
+
+    #[test]
+    fn pending_summary_keeps_browser_title_and_link_separate_from_server_name() {
+        let request = DownloadRequest {
+            name_hints: Some(fluxdown_protocol::CaptureNameHints {
+                page_title: Some(format!("  {}  ", "公".repeat(300))),
+                link_text: Some("  Notice\u{0000}.pdf  ".into()),
+            }),
+            ..captured()
+        };
+        let public = pending_capture_dto(&request);
+        assert_eq!(public.file_name, "a.bin");
+        let hints = public.name_hints.expect("browser candidates");
+        assert_eq!(hints.link_text.as_deref(), Some("Notice.pdf"));
+        assert_eq!(
+            hints.page_title.as_deref().expect("title").chars().count(),
+            254
+        );
+        assert_eq!(captured_create_request(request).request.file_name, "a.bin");
+    }
+
+    #[test]
     fn declared_file_size_becomes_a_create_hint_only_when_positive() {
         let with_size = |size: Option<i64>| DownloadRequest {
             file_size: size,
@@ -2984,9 +3038,10 @@ pub(crate) mod tests {
             );
         }
         // 表单确认沿用捕获方声明的大小。
-        let merged = merge_confirmed_request(with_size(Some(4096)), form(json!({ "url": "" })));
+        let merged =
+            merge_confirmed_request(with_size(Some(4096)), form(json!({ "url": "" })), false);
         assert_eq!(merged.hints.file_size, Some(4096));
-        let merged = merge_confirmed_request(with_size(None), form(json!({ "url": "" })));
+        let merged = merge_confirmed_request(with_size(None), form(json!({ "url": "" })), false);
         assert_eq!(merged.hints.file_size, None);
     }
 

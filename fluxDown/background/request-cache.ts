@@ -12,6 +12,9 @@ import { getTabPageUrl } from "./tab-state";
 import { RequestRecordCache } from "./request-record";
 import { RequestHeaderCache } from "./request-headers";
 import type { CapturedRequestHeaders, RequestRecord, RequestScope } from "./request-record";
+import { browserDownloadSource } from "./browser-download-source";
+import { downloadNameHints } from "./download-name-hints";
+import { peekCachedSettings } from "./settings-cache";
 
 // 请求头缓存（Cookie / Authorization）；兼作「该 URL 确有网络请求」的证据（见 sawNetworkRequest）。
 export const requestHeaderCache = new RequestHeaderCache();

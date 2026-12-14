@@ -18,9 +18,10 @@ data class ImportItem(
     val fileName: String = "",
     val checksum: String = "",
     val hlsHint: Boolean = false,
+    val nameIsHint: Boolean = false,
 )
 
-/** 共享同一份建任务选项的一组链接；[common] 的 `url` / `fileName` / `checksum` / `hlsHint` 被忽略（由条目决定）。 */
+/** 共享同一份建任务选项的一组链接；链接、文件名、校验值、HLS 与命名提示由各条目决定。 */
 data class ImportBatch(val common: CreateTaskRequest, val items: List<ImportItem>)
 
 /** 等待重发的状态：第 [attempt] / [max] 次，[delaySecs] 秒后。 */
@@ -96,15 +97,21 @@ fun ImportSummary.notice(): ImportNotice {
 }
 
 /**
- * 把逐条构造的建任务请求按「共享选项」分组：`url` / `fileName` / `checksum` / `hlsHint` 之外完全相同的归为一组
+ * 把逐条构造的建任务请求按「共享选项」分组：链接、文件名、校验值、HLS 与命名提示以外相同的归为一组
  * （组按首次出现的顺序，组内保持原序）。绝大多数导入只有一组；外部唤起追加的链接各带独立的
  * Cookie / 来源页 / 请求头时才会多组，分块不跨组。
  */
 fun groupImportBatches(requests: List<CreateTaskRequest>): List<ImportBatch> {
     val groups = LinkedHashMap<CreateTaskRequest, MutableList<ImportItem>>()
     for (request in requests) {
-        val common = request.copy(url = "", fileName = "", checksum = "", hlsHint = false)
-        groups.getOrPut(common) { ArrayList() } += ImportItem(request.url, request.fileName, request.checksum, request.hlsHint)
+        val common = request.copy(url = "", fileName = "", checksum = "", hlsHint = false, nameIsHint = false)
+        groups.getOrPut(common) { ArrayList() } += ImportItem(
+            url = request.url,
+            fileName = request.fileName,
+            checksum = request.checksum,
+            hlsHint = request.hlsHint,
+            nameIsHint = request.nameIsHint,
+        )
     }
     return groups.map { (common, items) -> ImportBatch(common, items) }
 }

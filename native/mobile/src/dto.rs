@@ -974,6 +974,8 @@ pub struct CreateTaskRequestDto {
     pub offered_save_dir: Option<String>,
     /// 单条创建时，浏览器已识别原链接为 HLS 媒体。批量导入只读条目各自的标记。
     pub hls_hint: bool,
+    /// 单条创建时，浏览器给出的建议名，解析器可替换。批量导入只读条目各自的标记。
+    pub name_is_hint: bool,
 }
 
 impl From<CreateTaskRequestDto> for proto::CreateTaskRequest {

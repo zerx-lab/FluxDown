@@ -90,14 +90,15 @@ class NewDownloadStateFilenameTest {
         val hintedUrl = "https://example.com/one"
         val explicitUrl = "https://example.com/two"
         val form = form("")
-        form.addExternal(ExternalDownload(hintedUrl, fileName = "browser-one.zip"))
+        form.addExternal(ExternalDownload(hintedUrl, fileName = "browser-one.mp4", hlsHint = true))
         form.addExternal(ExternalDownload(explicitUrl, fileName = "browser-two.zip"))
         form.urlText += "\n  out=chosen.zip"
 
         val batch = groupImportBatches(form.buildRequests(false, "", "")).single()
         assertEquals(listOf(hintedUrl, explicitUrl), batch.items.map { it.url })
-        val expected = listOf("browser-one.zip" to true, "chosen.zip" to false)
+        val expected = listOf("browser-one.mp4" to true, "chosen.zip" to false)
         assertEquals(expected, batch.items.map { it.fileName to it.nameIsHint })
+        assertEquals(listOf(true, false), batch.items.map { it.hlsHint })
         assertEquals(expected, form.dispatchItems().map { it.fileName to it.nameIsHint })
     }
 }
