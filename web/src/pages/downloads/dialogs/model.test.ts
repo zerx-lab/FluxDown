@@ -1,5 +1,9 @@
 import { describe, expect, test } from 'bun:test'
-import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, captureResolveParams, downloadFileName, editUrlDraft, entryToText, parseEntries, parseManualInput, parseUrlDraft, removeDraftUrls } from './model'
+import {
+  activeRename, appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry,
+  captureNameSuggestions, captureResolveParams, capturedReferrer, checkDraftPreflight, downloadFileName,
+  draftPreflight, editUrlDraft, parseEntries, parseManualInput, parseUrlDraft, preflightFileName, removeDraftUrls,
+} from './model'
 import type { DraftOptions } from './model'
 import type { DaemonPreflightCreateResult } from '../../../lib/rpc'
 import { LOCAL_TARGET } from './target'
@@ -195,6 +199,28 @@ describe('buildRequests', () => {
         fileNameExplicit: explicit, request: { url, fileName: explicit ? fileName : '' },
       })
     }
+  })
+
+  test('preflight uses the same capture name and extension reference as submission', () => {
+    const previous = { transactionId: capture.transactionId, fileName: 'old choice.zip' }
+    const pending = { ...capture, transactionId: 'replacement', fileName: 'current.pdf' }
+    const [entry] = parseUrlDraft(original, [pending]).entries
+    const rename = activeRename(previous, pending) ?? ''
+    expect(preflightFileName(entry, rename, pending.fileName, 'anonymous.zip')).toEqual({ fileName: 'current.pdf' })
+    expect(preflightFileName(entry, rename, '', 'anonymous.zip')).toEqual({ fileName: '' })
+
+    const text = `${url}\n  out=project/公告`
+    const out = editUrlDraft(original, text, text.length, 'project/公告')
+    const [explicit] = parseUrlDraft(out, [pending]).entries
+    const [request] = buildRequests([explicit], { ...options, saveDir: '/chosen' })
+    const params = captureResolveParams(pending.transactionId, explicit, request, '', true)
+    expect(draftPreflight({
+      visible: true, target: LOCAL_TARGET, url, saveDir: request.saveDir ?? '', offeredDir: '/dl',
+      captured: true, route: null, ...preflightFileName(explicit, '', pending.fileName, 'anonymous.zip'),
+    })).toEqual({ url, saveDir: '/chosen', fileName: params.request?.fileName, nameHint: 'current.pdf' })
+    expect(preflightFileName(explicit, 'Notice', pending.fileName, 'anonymous.zip')).toEqual({
+      fileName: 'Notice', nameHint: 'current.pdf',
+    })
   })
 
   test('retiring an earlier capture keeps the next name bound to its transaction', () => {

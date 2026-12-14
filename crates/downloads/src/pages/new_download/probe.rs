@@ -535,6 +535,9 @@ mod tests {
                     default_save_dir: None,
                     path_style: None,
                 };
+                view.context.save_dir = "/downloads".to_owned();
+                view.save_dir
+                    .update(cx, |input, cx| input.set_value("/downloads", window, cx));
                 view.set_targets(vec![target], window, cx);
                 let mut pending = capture(URL, "", 0);
                 pending.suggested_target = Some("cloud:phone".to_owned());
@@ -543,17 +546,64 @@ mod tests {
                     view.target,
                     super::super::DispatchTarget::Cloud("phone".to_owned())
                 );
+                assert!(view.draft_preflight_params(cx).is_none());
                 view.set_targets(Vec::new(), window, cx);
                 assert!(
                     !view.can_submit(cx),
                     "a missing inferred device must not become a local submission"
                 );
+                assert!(view.draft_preflight_params(cx).is_none());
                 view.urls.update(cx, |input, cx| {
                     input.set_value("https://example.com/another.zip", window, cx)
                 });
                 view.refresh_entries(window, cx);
                 assert_eq!(view.target, super::super::DispatchTarget::Local);
                 assert!(view.inferred_capture_target.is_none());
+                assert_eq!(
+                    view.draft_preflight_params(cx).unwrap().url,
+                    "https://example.com/another.zip"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn capture_preflight_uses_the_final_directory_when_intake_routing_is_disabled() {
+        with_download_view(|win, _| {
+            win.update(|view, window, cx| {
+                view.context.save_dir = "/downloads".to_owned();
+                view.context.category_route = Some(CategoryRouteDto {
+                    rules: vec![CategoryRuleDto {
+                        match_mode: "extension".to_owned(),
+                        extensions: vec!["zip".to_owned()],
+                        save_dir: "/downloads/archives".to_owned(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+                let mut pending = capture(URL, "archive.zip", 0);
+                pending.save_dir = "/downloads/archives".to_owned();
+                view.add_captures(vec![pending], window, cx);
+                let automatic = view.draft_preflight_params(cx).unwrap();
+                assert_eq!(automatic.url, URL);
+                assert!(automatic.file_name.is_empty());
+            });
+
+            edit_name(win, "archive.pdf");
+            win.update(|view, window, cx| {
+                let renamed = view.draft_preflight_params(cx).unwrap();
+                assert_eq!(renamed.file_name, "archive.pdf");
+                assert_eq!(renamed.name_hint, "archive.zip");
+                assert_eq!(renamed.save_dir, "/downloads");
+                assert!(renamed.category_route.is_none());
+
+                view.category_dir_manually_edited = true;
+                view.save_dir.update(cx, |input, cx| {
+                    input.set_value("/downloads/archives", window, cx)
+                });
+                let manual = view.draft_preflight_params(cx).unwrap();
+                assert_eq!(manual.save_dir, "/downloads/archives");
+                assert!(manual.category_route.is_none());
             });
         });
     }

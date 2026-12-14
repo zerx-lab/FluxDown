@@ -12,7 +12,7 @@ use gpui::{App, Context, Div, SharedString, Styled, Task, Window};
 use super::NewDownloadView;
 use crate::{
     controller::{DownloadsCommand, DownloadsResult},
-    model::new_download::preflight_params,
+    model::new_download::{capture_task_destination, preflight_params},
 };
 
 const PREFLIGHT_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -57,7 +57,7 @@ impl DraftPreflight {
 }
 
 impl NewDownloadView {
-    fn draft_preflight_params(&self, cx: &App) -> Option<TaskCreatePreflightParams> {
+    pub(super) fn draft_preflight_params(&self, cx: &App) -> Option<TaskCreatePreflightParams> {
         let [entry] = self.entries.as_slice() else {
             return None;
         };
@@ -65,27 +65,53 @@ impl NewDownloadView {
         if self.is_remote() {
             return None;
         }
-        let explicit = self.rename_value(cx);
-        let file_name = if explicit.is_empty() {
-            self.probe.file_name(&self.entries)
-        } else {
-            &explicit
+        let rename = self.rename_value(cx);
+        let (name, explicit) = entry.effective_name(&rename);
+        let capture = self.capture_for(&entry.url);
+        let (file_name, name_hint) = match capture {
+            Some(capture) if explicit => (name, capture.file_name.trim()),
+            Some(capture) => (capture.file_name.trim(), ""),
+            None if name.is_empty() => (self.probe.file_name(&self.entries), ""),
+            None => (
+                name,
+                self.ordinary_name_hint(&entry.url, name, &self.context.queue_id, cx)
+                    .unwrap_or_default(),
+            ),
         };
-        let mut params = if self.use_subfolder
-            && let Some(directory) = self.subfolder_target(cx)
-        {
-            preflight_params(entry, file_name, &directory, &self.context.save_dir, None)?
+        let offered = &self.context.save_dir;
+        let subfolder = self
+            .use_subfolder
+            .then(|| self.subfolder_target(cx))
+            .flatten();
+        let save_dir = self.save_dir.read(cx).value();
+        let directory = subfolder.as_deref().unwrap_or(save_dir.trim());
+        let route = self
+            .context
+            .category_route
+            .as_ref()
+            .filter(|_| subfolder.is_none() && self.routes_by_category(cx));
+        let (directory, route) = if let Some(capture) = capture {
+            let (directory, disable_intake_route) = capture_task_destination(
+                directory,
+                if explicit { name } else { "" },
+                capture,
+                offered,
+                route,
+            );
+            if !disable_intake_route {
+                // The agent may use the capture's intake rules, which the form cannot inspect.
+                return preflight_params(entry, "", "", offered, None);
+            }
+            (directory, None)
         } else {
-            let save_dir = self.save_dir.read(cx).value();
-            let route = self
-                .context
-                .category_route
-                .as_ref()
-                .filter(|_| self.routes_by_category(cx));
-            preflight_params(entry, file_name, &save_dir, &self.context.save_dir, route)?
+            (directory, route)
         };
-        if let Some(capture) = self.capture_for(&entry.url) {
-            params.name_hint = capture.file_name.trim().to_owned();
+        let mut params = preflight_params(entry, file_name, directory, offered, route)?;
+        if save_dir.trim().is_empty() {
+            // A blank directory is not a valid submission. Only ask about the URL.
+            params.file_name.clear();
+        } else {
+            params.name_hint = name_hint.to_owned();
         }
         Some(params)
     }
@@ -103,13 +129,9 @@ impl NewDownloadView {
             return;
         };
         cx.notify();
-        let Some(mut params) = params else {
+        let Some(params) = params else {
             return;
         };
-        if params.save_dir.is_empty() {
-            // A blank directory is not a valid submission in this form. Only ask about the URL.
-            params.file_name.clear();
-        }
         let port = self.port.clone();
         self.preflight.task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(PREFLIGHT_DEBOUNCE).await;
@@ -146,7 +168,7 @@ impl NewDownloadView {
     }
 
     pub(super) fn render_duplicate_warning(&self, cx: &App) -> Option<Div> {
-        (!self.has_duplicate_task() && self.preflight.has_duplicate())
+        (!self.is_remote() && !self.has_duplicate_task() && self.preflight.has_duplicate())
             .then(|| preflight_warning(self.strings.preflight_duplicate.clone(), cx))
     }
 
@@ -159,7 +181,10 @@ impl NewDownloadView {
     pub(super) fn preflight_confirms_file(&self, name: &str, dir: &str) -> bool {
         self.preflight.has_file_conflict()
             && self.preflight.params.as_ref().is_some_and(|params| {
-                params.file_name == name && params.save_dir.trim() == dir.trim()
+                params.category_route.is_none()
+                    && params.name_hint.is_empty()
+                    && params.file_name == name
+                    && params.save_dir.trim() == dir.trim()
             })
     }
 }

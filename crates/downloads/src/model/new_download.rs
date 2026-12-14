@@ -10,7 +10,7 @@ use std::{
 use fluxdown_protocol::file_name::reference_extension;
 use fluxdown_protocol::{
     CategoryRouteDto, CreateTaskItem, CreateTaskRequest, MAX_TASK_SEGMENTS, OfflineHttpRequestDto,
-    PendingCaptureDto,
+    PendingCaptureDto, TaskCreatePreflightParams,
 };
 
 use crate::submission::{OfflineItem, RemoteItem};
@@ -906,27 +906,43 @@ pub(crate) fn capture_task_request(
     follows_category: bool,
 ) -> (CreateTaskRequest, bool) {
     let mut request = compose_request(common, item);
-    if !follows_category || capture.save_dir_explicit {
-        return (request, true);
+    let (save_dir, disable_intake_route) = capture_task_destination(
+        &request.save_dir,
+        &request.file_name,
+        capture,
+        offered_save_dir,
+        category_route.filter(|_| follows_category),
+    );
+    if save_dir != request.save_dir {
+        request.save_dir = save_dir.to_owned();
     }
+    (request, disable_intake_route)
+}
+
+pub(crate) fn capture_task_destination<'a>(
+    directory: &'a str,
+    file_name: &str,
+    capture: &PendingCaptureDto,
+    offered_save_dir: &'a str,
+    category_route: Option<&'a CategoryRouteDto>,
+) -> (&'a str, bool) {
+    let Some(route) = category_route.filter(|_| !capture.save_dir_explicit) else {
+        return (directory, true);
+    };
 
     // The shared field predicts the first row's category. Use the current rules
     // for this row, including URL rules added after the agent captured it.
-    let name = if request.file_name.is_empty() {
+    let name = if file_name.is_empty() {
         &capture.file_name
     } else {
-        &request.file_name
+        file_name
     };
-    let prediction = category_route.and_then(|route| predict_save_dir(route, name, &request.url));
-    let save_dir = prediction.unwrap_or_else(|| offered_save_dir.trim());
-    if save_dir != request.save_dir {
-        save_dir.clone_into(&mut request.save_dir);
-    }
+    let prediction = predict_save_dir(route, name, &capture.url);
 
     // The agent still has the intake route. Let it recheck final filenames only
     // when its original prediction agrees; otherwise keep the form's current choice.
     (
-        request,
+        prediction.unwrap_or_else(|| offered_save_dir.trim()),
         prediction.unwrap_or_default() != capture.save_dir.trim(),
     )
 }
@@ -1117,14 +1133,16 @@ mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
 
     use fluxdown_protocol::{
-        CaptureNameHints, CategoryRouteDto, CreateTaskItem, CreateTaskRequest, PendingCaptureDto,
+        CaptureNameHints, CategoryRouteDto, CategoryRuleDto, CreateTaskItem, CreateTaskRequest,
+        PendingCaptureDto,
     };
 
     use super::{
         DraftOptions, OfflineDraft, ProxyChoice, ThreadChoice, UrlEntry, append_entries,
         build_offline_items, build_requests, capture_entry, capture_name_candidates,
         capture_task_request, captured_referrer, checksum_spec, custom_segments, detect_ua_preset,
-        manual_proxy_url, parse_entries, parse_input, remove_resolved_capture_lines,
+        manual_proxy_url, parse_entries, parse_input, preflight_params,
+        remove_resolved_capture_lines,
     };
 
     #[test]
@@ -1304,7 +1322,7 @@ mod tests {
             "  out=preserved.zip"
         );
         let start = input.find("https://example.test/another").unwrap();
-        let mut prefills = vec![start..input.len()];
+        let mut prefills = std::iter::once(start..input.len()).collect::<Vec<_>>();
         let result = remove_resolved_capture_lines(input, &removed, &mut prefills).unwrap();
         assert_eq!(
             result,

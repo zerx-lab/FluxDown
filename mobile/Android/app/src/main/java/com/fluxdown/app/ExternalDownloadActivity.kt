@@ -267,8 +267,9 @@ class ExternalDownloadActivity : ComponentActivity() {
                 request.autoStart != false && torrents.pending.isEmpty() &&
                 container.session === session && container.host.value == host
             ) {
+                val fileName = request.fileName.takeIf(String::isNotBlank)
                 val summary = Dispatcher.run(
-                    listOf(DispatchItem(UrlEntry(request.url), request.fileName.takeIf(String::isNotBlank))),
+                    listOf(DispatchItem(UrlEntry(request.url), fileName, nameIsHint = fileName != null)),
                     target, null, session, container.store.state,
                     { container.session === session && container.host.value == host },
                 ) {}

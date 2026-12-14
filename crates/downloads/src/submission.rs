@@ -699,13 +699,22 @@ impl SubmissionReport {
     ///（按 `reason`，缺失再按码）。
     #[must_use]
     pub fn notice(&self, translator: &Translator) -> SubmitNotice {
-        if self.delivery_uncertain {
-            return SubmitNotice {
-                ok: false,
-                message: translator.text("dispatchDeliveryUncertain").to_owned(),
-            };
-        }
         let strings = NewDownloadStrings::from_translator(translator);
+        if self.delivery_uncertain {
+            let uncertain = translator.text("dispatchDeliveryUncertain");
+            let message = match &self.remote {
+                Some(remote) if self.summary.succeeded > 0 || self.summary.failed > 0 => {
+                    let summary = strings.format_partial(
+                        self.summary.succeeded,
+                        self.summary.failed,
+                        &remote.device,
+                    );
+                    format!("{summary}\n{uncertain}")
+                }
+                _ => uncertain.to_owned(),
+            };
+            return SubmitNotice { ok: false, message };
+        }
         let summary = &self.summary;
         let reason = summary
             .first_error
@@ -1533,7 +1542,10 @@ mod tests {
         assert!(report.failed());
         assert_eq!(
             report.notice(&translator).message,
-            translator.text("dispatchDeliveryUncertain"),
+            format!(
+                "0 sent to Mac, 1 failed\n{}",
+                translator.text("dispatchDeliveryUncertain")
+            ),
         );
         Ok(())
     }

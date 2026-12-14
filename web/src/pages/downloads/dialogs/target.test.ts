@@ -80,6 +80,7 @@ test('routed captures stay bound to their live paired alias and keep browser con
   const removed = buildRemoteTargets([cloud({ deviceId: 'dev' })], [], { cloud: true, local: true })
   expect(captureAllowsRemote(capture, removed[0]!, removed)).toBe(false)
   expect(captureAllowsRemote(capture, removed[0]!, removed, true)).toBe(true)
+  expect(routedCaptureParams(capture, { url: capture.url }, '', removed[0]!.value).routeTarget).toBe('cloud:dev')
   expect(captureAllowsRemote({ ...capture, hasCookies: true }, target, targets)).toBe(false)
   expect(captureAllowsRemote({ ...capture, headerNames: ['Authorization'] }, target, targets)).toBe(false)
   expect(captureAllowsRemote({ ...capture, routingError: 'captureRoutingContextRequired' }, target, targets)).toBe(false)

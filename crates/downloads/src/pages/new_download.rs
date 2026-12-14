@@ -446,7 +446,7 @@ pub struct NewDownloadView {
     headers: Vec<HeaderRow>,
     header_seq: usize,
     picking: bool,
-    /// 「下载到」当前目标；非本机时必然存在于 `context.targets`（设备消失即回退本机）。
+    /// 「下载到」当前目标。规则推断的设备暂不可用时保留其目标，等待用户选择。
     target: DispatchTarget,
     inferred_capture_target: Option<(DispatchTarget, DispatchTarget)>,
     target_edited: bool,
@@ -1298,7 +1298,7 @@ impl NewDownloadView {
 
     /// 不在本机建任务：下发到其他设备，或交给云端离线下载。
     fn is_remote(&self) -> bool {
-        self.offline || self.target_entry().is_some()
+        self.offline || self.target != DispatchTarget::Local
     }
 
     /// 离线下载时云端接不了的链接数（ftp、ed2k、thunder 等）。
@@ -1331,9 +1331,11 @@ impl NewDownloadView {
         if !self.routed_advanced_options(cx).is_empty() {
             return false;
         }
-        match self.target_entry() {
-            Some(entry) => self.remote_dir_check(entry, cx) != RemoteDirCheck::Invalid,
-            None => !self.save_dir.read(cx).value().trim().is_empty(),
+        if self.target == DispatchTarget::Local {
+            !self.save_dir.read(cx).value().trim().is_empty()
+        } else {
+            self.target_entry()
+                .is_some_and(|entry| self.remote_dir_check(entry, cx) != RemoteDirCheck::Invalid)
         }
     }
 
@@ -1457,9 +1459,7 @@ impl NewDownloadView {
         self.target_edited = true;
         self.inferred_capture_target = None;
         self.target = target;
-        self.sync_preflight(window, cx);
         self.refresh_remote_placeholder(window, cx);
-        self.sync_duplicate_hint(window, cx);
         self.sync_site_auth(window, cx);
         self.sync_probe(window, cx);
         cx.notify();
@@ -1498,6 +1498,7 @@ impl NewDownloadView {
         if self.context.targets == targets {
             return;
         }
+        let was_remote = self.is_remote();
         self.context.targets = targets;
         if let Some((inferred, _)) = &self.inferred_capture_target {
             self.target = resolve_target(inferred.clone(), &self.context.targets)
@@ -1507,8 +1508,10 @@ impl NewDownloadView {
             && !self.has_routed_capture()
         {
             self.target = DispatchTarget::Local;
-            self.sync_preflight(window, cx);
-            self.sync_duplicate_hint(window, cx);
+        }
+        if was_remote != self.is_remote() {
+            self.sync_site_auth(window, cx);
+            self.sync_probe(window, cx);
         }
         self.refresh_remote_placeholder(window, cx);
         cx.notify();
@@ -1644,7 +1647,11 @@ impl NewDownloadView {
             .values
             .get("global_user_agent")
             .map_or("", String::as_str);
-        if self.update_probe_user_agent(user_agent, window, cx) || queues_changed {
+        let user_agent_changed = self.update_probe_user_agent(user_agent, window, cx);
+        if queues_changed && !user_agent_changed {
+            self.sync_preflight(window, cx);
+        }
+        if user_agent_changed || queues_changed {
             cx.notify();
         }
     }
@@ -2267,6 +2274,7 @@ impl NewDownloadView {
                 this.picking = false;
                 if let Some(path) = picked {
                     this.category_dir_manually_edited = true;
+                    this.use_subfolder = false;
                     this.save_dir
                         .update(cx, |input, cx| input.set_value(path, window, cx));
                     this.sync_preflight(window, cx);
@@ -2894,26 +2902,33 @@ impl NewDownloadView {
             );
             return self.save_field(notice, None, cx);
         }
-        if let Some(entry) = self.target_entry() {
-            let invalid = self.remote_dir_check(entry, cx) == RemoteDirCheck::Invalid;
+        if self.target != DispatchTarget::Local {
+            let entry = self.target_entry();
+            let invalid =
+                entry.filter(|entry| self.remote_dir_check(entry, cx) == RemoteDirCheck::Invalid);
             let control = input_with_action(
-                Input::new(&self.remote_save_dir).control(cx).w_full(),
+                Input::new(&self.remote_save_dir)
+                    .control(cx)
+                    .w_full()
+                    .disabled(entry.is_none()),
                 browse.disabled(true),
                 cx,
             );
             let field = self.save_field(
                 control,
-                (!invalid).then(|| self.strings.remote_dir_hint.clone()),
+                entry
+                    .filter(|_| invalid.is_none())
+                    .map(|_| self.strings.remote_dir_hint.clone()),
                 cx,
             );
             return field
-                .when(invalid, |this| {
+                .when_some(invalid, |this, entry| {
                     this.child(field_error(
                         self.strings.path_invalid_text(entry.path_style),
                         cx,
                     ))
                 })
-                .child(field_hint(self.remote_target_hint(entry), cx));
+                .children(entry.map(|entry| field_hint(self.remote_target_hint(entry), cx)));
         }
         let control = input_with_action(
             self.render_save_dir_input(cx),
@@ -3045,6 +3060,7 @@ impl NewDownloadView {
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 let value = dir.clone();
                                 this.category_dir_manually_edited = true;
+                                this.use_subfolder = false;
                                 this.save_dir
                                     .update(cx, |input, cx| input.set_value(value, window, cx));
                                 this.sync_preflight(window, cx);
