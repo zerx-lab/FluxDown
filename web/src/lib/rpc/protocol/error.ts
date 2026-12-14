@@ -135,7 +135,6 @@ export type ErrorReason =
   | 'rpcRequestNotSubmitted'
   | 'storageUnavailable'
   | 'rpcReplyLost'
-  | 'rpcNotDispatched'
   | 'unknown';
 
 /** Safe plugin diagnostics mirrored from `fluxdown_protocol::PluginFailureDetail`. */

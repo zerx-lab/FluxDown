@@ -1369,7 +1369,7 @@ impl OfflineService {
             .inspect_err(|error| {
                 if error.code == ApplicationErrorCode::Unavailable
                     && error.retryable
-                    && error.reason == Some(ErrorReason::RpcNotDispatched)
+                    && error.reason == Some(ErrorReason::RpcRequestNotSubmitted)
                 {
                     job.commit_possible.store(false, Ordering::Relaxed);
                     job.retry_on_reconnect.store(true, Ordering::Relaxed);

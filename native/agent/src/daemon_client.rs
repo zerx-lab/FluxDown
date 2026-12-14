@@ -347,18 +347,15 @@ pub(crate) enum DaemonCallFailure {
 
 impl DaemonCallFailure {
     pub(crate) fn into_object(self) -> RpcErrorObject {
-        match self {
-            Self::Rejected(error) => error,
-            Self::NotSent(error) | Self::Uncertain(error)
-                if !error
-                    .data
-                    .as_ref()
-                    .is_some_and(|data| data.code == ApplicationErrorCode::Unavailable) =>
-            {
-                error
-            }
-            Self::NotSent(_) => not_dispatched_object(),
-            Self::Uncertain(_) => reply_lost_object(),
+        let (mut error, reason) = match self {
+            Self::NotSent(error) => (error, ErrorReason::RpcRequestNotSubmitted),
+            Self::Uncertain(error) => (error, ErrorReason::RpcReplyLost),
+            Self::Rejected(error) => return error,
+        };
+        // Capture consumes application error data while Link and cloud dispatch
+        // use the transport classification directly.
+        if let Some(data) = &mut error.data {
+            data.reason = Some(reason);
         }
         error
     }
@@ -1836,20 +1833,6 @@ fn unavailable_object() -> RpcErrorObject {
     RpcErrorObject::application("daemon unavailable", unavailable_error())
 }
 
-fn not_dispatched_object() -> RpcErrorObject {
-    RpcErrorObject::application(
-        "daemon unavailable",
-        unavailable_error().with_reason(fluxdown_protocol::ErrorReason::RpcNotDispatched),
-    )
-}
-
-fn reply_lost_object() -> RpcErrorObject {
-    RpcErrorObject::application(
-        "daemon reply lost",
-        unavailable_error().with_reason(fluxdown_protocol::ErrorReason::RpcReplyLost),
-    )
-}
-
 fn internal_error() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::Internal, false)
 }
@@ -1902,7 +1885,7 @@ mod tests {
         assert!(error.retryable);
         assert_eq!(
             error.reason,
-            Some(fluxdown_protocol::ErrorReason::RpcNotDispatched)
+            Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted)
         );
     }
 

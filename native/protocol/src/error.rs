@@ -254,8 +254,8 @@ pub enum ErrorReason {
     /// The RPC was sent but the connection closed before a reply arrived.
     /// A mutating request may already have taken effect.
     RpcReplyLost,
-    /// The local transport rejected the RPC before attempting to send it.
-    RpcNotDispatched,
+    /// The peer rejected the RPC before submitting it for execution.
+    RpcRequestNotSubmitted,
     /// 对端发送了本端不认识的原因。
     #[serde(other)]
     Unknown,

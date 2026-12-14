@@ -183,7 +183,7 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::OfflineTaskBusy
         | ErrorReason::OfflineTargetChanged
         | ErrorReason::RpcReplyLost
-        | ErrorReason::RpcNotDispatched
+        | ErrorReason::RpcRequestNotSubmitted
         | ErrorReason::Unknown => return None,
     })
 }
@@ -342,7 +342,7 @@ mod tests {
     #[test]
     fn rpc_not_dispatched_uses_unavailable_fallback() {
         let offline = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
-            .with_reason(ErrorReason::RpcNotDispatched);
+            .with_reason(ErrorReason::RpcRequestNotSubmitted);
         assert_eq!(
             error_key(&offline, ErrorContext::General),
             "localServiceDisconnected"

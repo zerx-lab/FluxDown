@@ -917,6 +917,69 @@ fn normalize_task_url_scheme(url: &mut str) {
     }
 }
 
+/// Check the current host for an active duplicate URL and an occupied draft target.
+///
+/// This does not reserve the target, send requests to the source or alter tasks. A missing
+/// filename or a failed path lookup leaves the disk result unknown.
+pub async fn preflight_create(
+    db: &Db,
+    url: &str,
+    save_dir: &str,
+    file_name: &str,
+    name_hint: &str,
+    route: Option<&crate::category_route::CategoryRoute>,
+) -> Result<(bool, Option<bool>), DbError> {
+    let url = normalize_url_for_dedup(url);
+    if task_url_protocol(url).is_none() {
+        return Ok((false, None));
+    }
+    let active_duplicate = db
+        .active_task_urls()
+        .await?
+        .iter()
+        .any(|(_, existing)| normalize_url_for_dedup(existing) == url);
+    if file_name.trim().is_empty() {
+        return Ok((active_duplicate, None));
+    }
+    let (directory, file_name) = split_relative_file_name(save_dir, file_name.trim());
+    if file_name.is_empty() {
+        return Ok((active_duplicate, None));
+    }
+    let file_name =
+        naming::complete_extension_offline(&file_name, name_hint, url).unwrap_or(file_name);
+    let output = crate::category_route::output_name(&file_name, url);
+    let save_dir = route
+        .filter(|_| directory == save_dir)
+        .and_then(|route| route.save_dir_for(output.as_deref().unwrap_or(&file_name), url, url))
+        .unwrap_or(&directory);
+    let file_name = if hls_downloader::is_hls_url(url) {
+        hls_downloader::force_ts_extension(&file_name)
+    } else if dash_downloader::is_dash_url(url)
+        && let Some((stem, suffix)) = file_name.rsplit_once('.')
+        && suffix.eq_ignore_ascii_case("mpd")
+    {
+        format!("{stem}.mp4")
+    } else {
+        file_name
+    };
+    let path = Path::new(&save_dir).join(naming::sanitize_filename(&file_name));
+    let file_conflict = match tokio::time::timeout(
+        std::time::Duration::from_secs(FILE_SCAN_STAT_TIMEOUT_SECS),
+        tokio::fs::symlink_metadata(path),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Some(true),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Ok(Err(error)) => {
+            tracing::debug!(kind = ?error.kind(), "download preflight could not inspect target");
+            None
+        }
+        Err(_) => None,
+    };
+    Ok((active_duplicate, file_conflict))
+}
+
 /// webhook 载荷的临时文件名：探测前任务还没有 `file_name` 时，从来源 URL 推断。
 /// http(s)/ftp 取路径末段，磁力取 `dn=`；其余协议（本地哨兵等）给不出可靠名字，
 /// 返回空串。ed2k 在建任务时已从链接解析出文件名，不会走到这里。
@@ -18791,7 +18854,7 @@ impl DownloadManager {
         t.properties.name_explicit = true;
         if t.file_clear_state.retains_path_only() {
             self.db
-                .rename_task_outputs(task_id, new_name, None, None, None, None)
+                .rename_task_outputs(&t, new_name, None, None, None, None)
                 .await
                 .map_err(|error| format!("db: {error}"))?;
         } else {
@@ -18977,7 +19040,7 @@ impl DownloadManager {
             };
             self.db
                 .rename_task_outputs(
-                    task_id,
+                    t,
                     new_name,
                     renamed(1),
                     renamed(2),
