@@ -1042,6 +1042,7 @@ pub struct NewTaskRow<'a> {
     pub bt_sequential: bool,
     pub bt_first_last_pieces_first: bool,
     pub(crate) html_only: bool,
+    pub(crate) fresh_download: bool,
     pub(crate) edit_properties: Option<&'a str>,
     pub(crate) inline_credentials: Option<&'a crate::auth::AuthProfile>,
 }
@@ -2146,6 +2147,8 @@ impl Db {
                 })
                 .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
                 task_properties.as_str()
+            } else if let Some(properties) = row.edit_properties {
+                properties
             } else if row.name_explicit {
                 explicit_properties.as_deref().unwrap_or("{}")
             } else {
@@ -2702,6 +2705,23 @@ impl Db {
         if updated == 0 {
             tx.rollback().await?;
             return Ok(false);
+        }
+        let raw: String = sqlx::query_scalar("SELECT edit_properties FROM tasks WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut properties: crate::task_edit::TaskProperties = serde_json::from_str(&raw)
+            .map_err(|error| DbError::InvalidConfig(format!("decode task properties: {error}")))?;
+        if !properties.fresh_download {
+            properties.fresh_download = true;
+            let properties = serde_json::to_string(&properties).map_err(|error| {
+                DbError::InvalidConfig(format!("encode task properties: {error}"))
+            })?;
+            sqlx::query("UPDATE tasks SET edit_properties = $1 WHERE id = $2")
+                .bind(properties)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
         }
         sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
             .bind(id)
@@ -3331,7 +3351,7 @@ impl Db {
         Ok(())
     }
 
-    pub(crate) async fn rename_registered_artifact(
+    pub(crate) async fn rename_output_registrations(
         tx: &mut sqlx::Transaction<'_, Any>,
         task_id: &str,
         old: &Path,
@@ -3342,6 +3362,18 @@ impl Db {
             new.file_name().and_then(|name| name.to_str()),
         ) && old != new
         {
+            sqlx::query(
+                "UPDATE tasks SET
+                     http_partial_name = CASE WHEN http_partial_name = $3 THEN $1 ELSE http_partial_name END,
+                     audio_output_name = CASE WHEN audio_output_name = $3 THEN $1 ELSE audio_output_name END,
+                     audio_partial_name = CASE WHEN audio_partial_name = $3 THEN $1 ELSE audio_partial_name END
+                 WHERE id = $2 AND (http_partial_name = $3 OR audio_output_name = $3 OR audio_partial_name = $3)",
+            )
+            .bind(new)
+            .bind(task_id)
+            .bind(old)
+            .execute(&mut **tx)
+            .await?;
             sqlx::query(
                 "UPDATE task_artifacts SET file_name = $1 WHERE task_id = $2 AND file_name = $3",
             )
@@ -3354,42 +3386,39 @@ impl Db {
         Ok(())
     }
 
+    pub(crate) async fn quarantine_failed_rename(&self, id: &str) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE tasks SET file_missing = CASE WHEN status = 3 THEN 2 ELSE 4 END,
+            exists_decision = '', http_partial_name = '', audio_partial_name = '', audio_output_name = ''
+            WHERE id = $1").bind(id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM task_artifacts WHERE task_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub(crate) async fn rename_task_outputs(
         &self,
         task: &TaskInfo,
         name: &str,
-        partial: Option<(&str, &str)>,
-        audio: Option<(&str, &str)>,
-        audio_partial: Option<(&str, &str)>,
+        moved: &[Option<(&Path, &Path)>],
     ) -> Result<(), DbError> {
         let properties = serde_json::to_string(&task.properties)
             .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
         let task = task.task_id.as_str();
-        let (old_partial, new_partial) = partial.unzip();
-        let (old_audio, new_audio) = audio.unzip();
-        let (old_audio_partial, new_audio_partial) = audio_partial.unzip();
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "UPDATE tasks SET file_name = $1, name_inferred = 0, exists_decision = '',
-                 http_partial_name = CASE WHEN http_partial_name = $2 THEN $3 ELSE http_partial_name END,
-                 audio_output_name = CASE WHEN audio_output_name = $4 THEN $5 ELSE audio_output_name END,
-                 audio_partial_name = CASE WHEN audio_partial_name = $6 THEN $7 ELSE audio_partial_name END,
-                 edit_properties = $8
-             WHERE id = $9",
+            "UPDATE tasks SET file_name = $1, name_inferred = 0, exists_decision = '', edit_properties = $2 WHERE id = $3",
         )
         .bind(name)
-        .bind(old_partial)
-        .bind(new_partial)
-        .bind(old_audio)
-        .bind(new_audio)
-        .bind(old_audio_partial)
-        .bind(new_audio_partial)
         .bind(properties)
         .bind(task)
         .execute(&mut *tx)
         .await?;
-        if let Some((old, new)) = audio {
-            Self::rename_registered_artifact(&mut tx, task, Path::new(old), Path::new(new)).await?;
+        for &(old, new) in moved.iter().flatten() {
+            Self::rename_output_registrations(&mut tx, task, old, new).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -8521,6 +8550,11 @@ mod tests {
         db.set_task_resolver(&mother_id, "test@plugin")
             .await
             .expect("set resolver");
+        sqlx::query("UPDATE tasks SET edit_properties = $1 WHERE id = 'mother'")
+            .bind(r#"{"freshDownload":true,"category":"private-parent-setting"}"#)
+            .execute(db.pool())
+            .await
+            .expect("set mother's download intent");
 
         let spec = FissionSpec {
             group_id: group_id.clone(),
@@ -8581,6 +8615,8 @@ mod tests {
         assert_eq!(sibling.url, "https://pan.example.com/s/x");
         assert!(sibling.ignore_tls_errors);
         assert_eq!(sibling.segments, 2);
+        assert!(sibling.properties.fresh_download);
+        assert!(sibling.properties.category.is_empty());
         assert_eq!(
             sibling.properties,
             crate::task_edit::TaskProperties {

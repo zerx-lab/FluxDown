@@ -97,6 +97,7 @@ nonisolated struct TaskDetailModel: Equatable {
     }
 
     var isTransferring: Bool { task.status == .downloading }
+    var showsMissingFileRedownload: Bool { visual == .missing && task.canRedownload }
 
     /// 英雄图谱的真实字节区间：`Segment.endByte` 为闭区间，图谱的 `endByte` 为开区间（+1）；
     /// 非传输态一律「非活跃」（不呼吸）。无分段 / 无总量 → 空（图谱退化为单条进度）。

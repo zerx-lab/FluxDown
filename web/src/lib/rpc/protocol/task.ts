@@ -20,6 +20,12 @@ export interface TaskEditCapabilities {
   schedule: boolean;
 }
 
+/** `daemon.task.editInfo` with `browserSourceOnly` set. */
+export interface TaskRedownloadInfo {
+  browserSource?: BrowserSource | null;
+  nameExplicit?: boolean | null;
+}
+
 /** Edit snapshot never returns cookie values; secret headers are represented by ********. */
 export interface TaskEditSnapshot {
   taskId: string;

@@ -325,22 +325,26 @@ impl DownloadManager {
                 super::download_temp_path(&old.save_dir, &old.file_name),
                 super::download_temp_path(&new.save_dir, &new.file_name),
             ));
-            if crate::hls_downloader::is_hls_url(&old.url)
-                || crate::dash_downloader::is_dash_url(&old.url)
-                || self
-                    .db
-                    .load_audio_url(&old.task_id)
-                    .await
-                    .map_err(|e| format!("db: {e:#}"))?
-                    .is_some()
+        }
+        // Registrations are relative to save_dir. Skipping a missing source would
+        // transfer ownership to an unrelated file in the destination directory.
+        let mut register = |(source, target)| {
+            if let Some((_, _, required)) =
+                candidates.iter_mut().find(|(path, _, _)| *path == source)
             {
-                let from = crate::dash_downloader::build_audio_path(&old_path);
-                let to = crate::dash_downloader::build_audio_path(&new_path);
-                candidates.push((from.clone(), to.clone()));
-                candidates.push((
-                    PathBuf::from(format!("{}{}", from.display(), crate::downloader::TEMP_EXT)),
-                    PathBuf::from(format!("{}{}", to.display(), crate::downloader::TEMP_EXT)),
-                ));
+                *required = true;
+            } else {
+                candidates.push((source, target, true));
+            }
+        };
+        if !super::is_bt_url(&old.url) {
+            for pair in self
+                .registered_audio_moves(old, &new_dir, &new.file_name)
+                .await?
+                .into_iter()
+                .flatten()
+            {
+                register(pair);
             }
         }
         for name in self
@@ -352,10 +356,7 @@ impl DownloadManager {
             if !is_safe_file_name(&name) {
                 return Err("invalid-artifact-name".into());
             }
-            let pair = (old_dir.join(&name), new_dir.join(&name));
-            if !candidates.iter().any(|(source, _)| source == &pair.0) {
-                candidates.push(pair);
-            }
+            register((old_dir.join(&name), new_dir.join(&name)));
         }
         let mut pairs = Vec::new();
         let resolved_target = resolve_directory(&new_dir).await?;
@@ -369,7 +370,7 @@ impl DownloadManager {
         {
             return Err("target-exists".into());
         }
-        for (source, target) in candidates {
+        for (source, target, required) in candidates {
             if source == target {
                 continue;
             }
@@ -380,26 +381,32 @@ impl DownloadManager {
                     return Err("unsupported-task-file-type".into());
                 }
                 Ok(meta) => {
-                    if super::file_name_claimed_by_others(
-                        &self.db,
-                        &old.save_dir,
-                        source
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .ok_or("invalid-original-name")?,
-                        std::slice::from_ref(&old.task_id),
-                    )
-                    .await
+                    let name =
+                        crate::output::file_name(&source).map_err(|_| "invalid-original-name")?;
+                    let excluded = std::slice::from_ref(&old.task_id);
+                    if super::file_name_claimed_by_others(&self.db, &old.save_dir, name, excluded)
+                        .await
                     {
                         return Err("shared-source-file".into());
                     }
                     if meta.is_dir() {
                         let canonical = tokio::fs::canonicalize(&source)
                             .await
-                            .map_err(|e| format!("move: {e}"))?;
+                            .map_err(task_edit::storage::source_error)?;
                         if resolved_target.starts_with(canonical) {
                             return Err("destination-inside-source".into());
                         }
+                    }
+                    if target != new_path
+                        && super::file_name_claimed_by_others(
+                            &self.db,
+                            &new.save_dir,
+                            crate::output::file_name(&target).map_err(|_| "invalid-name")?,
+                            excluded,
+                        )
+                        .await
+                    {
+                        return Err("target-exists".into());
                     }
                     if tokio::fs::try_exists(&target)
                         .await

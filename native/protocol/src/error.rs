@@ -315,6 +315,13 @@ impl RpcErrorData {
         }
     }
 
+    /// An unavailable RPC known not to have been dispatched.
+    #[must_use]
+    pub const fn not_dispatched() -> Self {
+        Self::new(ApplicationErrorCode::Unavailable, true)
+            .with_reason(ErrorReason::RpcRequestNotSubmitted)
+    }
+
     /// 附加细分失败原因。
     #[must_use]
     pub const fn with_reason(mut self, reason: ErrorReason) -> Self {

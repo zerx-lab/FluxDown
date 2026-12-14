@@ -324,6 +324,53 @@ pub struct DaemonCreateTaskParams {
     pub category_route: Option<crate::agent::CategoryRouteDto>,
 }
 
+/// Outcome of `daemon.task.restartFile` with `recreateIfPresent` enabled.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(try_from = "RestartFileReply")]
+pub enum TaskRestartFileOutcome {
+    RestartedInPlace,
+    Recreate,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RestartFileReply {
+    Recreate(bool),
+    Legacy { ok: bool },
+}
+
+impl TryFrom<RestartFileReply> for TaskRestartFileOutcome {
+    type Error = &'static str;
+
+    fn try_from(reply: RestartFileReply) -> Result<Self, Self::Error> {
+        match reply {
+            RestartFileReply::Recreate(true) => Ok(Self::Recreate),
+            RestartFileReply::Recreate(false) | RestartFileReply::Legacy { ok: true } => {
+                Ok(Self::RestartedInPlace)
+            }
+            RestartFileReply::Legacy { ok: false } => Err("restart not acknowledged"),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn restart_file_receipts_only_allow_recreation_on_true() {
+    use TaskRestartFileOutcome::{Recreate, RestartedInPlace};
+
+    for (wire, outcome) in [
+        ("true", Recreate),
+        ("false", RestartedInPlace),
+        (r#"{"ok":true}"#, RestartedInPlace),
+    ] {
+        assert_eq!(
+            serde_json::from_str::<TaskRestartFileOutcome>(wire).unwrap(),
+            outcome
+        );
+    }
+    assert!(serde_json::from_str::<TaskRestartFileOutcome>(r#"{"ok":false}"#).is_err());
+}
+
 /// Draft-only checks for an ordinary single-link download on the target host.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -175,8 +175,12 @@ private struct TaskDetailPage: View {
             }
         case .missing:
             Section {
-                Banner(text: L("mobileFileMissingRedownload"), tone: .warning, systemImage: "exclamationmark.triangle")
-                    .taskDetailBareRow()
+                Banner(
+                    text: L(model.showsMissingFileRedownload ? "mobileFileMissingRedownload" : "statusFileMissing"),
+                    tone: .warning,
+                    systemImage: "exclamationmark.triangle"
+                )
+                .taskDetailBareRow()
             }
         default:
             EmptyView()
@@ -281,7 +285,7 @@ private struct TaskDetailPage: View {
     }
 
     /// 底栏主按钮（02-downloads §5.8）：下载中 / 排队 / 准备 → 暂停；暂停 → 继续；失败 → 重试；
-    /// 已完成（本机文件在）→ 打开；文件已删除 → 重新下载。远端主机的已完成任务无可用主动作。
+    /// 已完成（本机文件在）→ 打开；文件已删除且可重放 → 重新下载。
     private var primaryAction: BarAction? {
         let id = task.taskId
         switch model.visual {
@@ -305,6 +309,7 @@ private struct TaskDetailPage: View {
             guard actions.hasLocalFile(task) else { return nil }
             return BarAction(title: L("openFile"), systemImage: FluxSymbol.openFile) { actions.open(task) }
         case .missing:
+            guard model.showsMissingFileRedownload else { return nil }
             return BarAction(title: L("redownloadTask"), systemImage: FluxSymbol.retry) { actions.confirmRedownload(task) }
         }
     }

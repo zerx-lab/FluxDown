@@ -9,6 +9,7 @@
 //! - `setSeedLimits`:`daemon.task.setSeedLimits`;
 //! - `setFilePriorities`:`daemon.task.setFilePriorities`。
 
+use fluxdown_protocol::daemon::TaskRestartFileOutcome;
 use fluxdown_protocol::{
     BT_FILE_PRIORITY_HIGH, BT_FILE_PRIORITY_MAXIMUM, BT_FILE_PRIORITY_NORMAL,
     BT_FILE_PRIORITY_SKIP, BtFilePriorityDto, CreateTaskRequest, method,
@@ -347,20 +348,20 @@ pub(super) async fn restart(rpc: &impl ToolRpc, tasks: &[TaskView]) -> Result<Ou
             ));
             continue;
         }
-        let recreate: bool = match rpc_json(
+        let outcome: TaskRestartFileOutcome = match rpc_json(
             rpc,
             method::DAEMON_TASK_RESTART_FILE,
             json!({ "taskId": task.task_id, "recreateIfPresent": true }),
         )
         .await
         {
-            Ok(recreate) => recreate,
+            Ok(outcome) => outcome,
             Err(error) => {
                 out.failed.push(task.describe_with(&soft(error)?));
                 continue;
             }
         };
-        if !recreate {
+        if outcome == TaskRestartFileOutcome::RestartedInPlace {
             out.applied.push(json!({
                 "taskId": task.task_id, "name": task.file_name, "mode": "restarted",
             }));
@@ -734,6 +735,25 @@ mod tests {
         assert_eq!(create[0]["request"]["url"], "https://origin.example/f");
         assert_eq!(create[0]["request"]["checksum"], "sha256=ab");
         assert_eq!(create[0]["request"]["saveDir"], "/dl");
+    }
+
+    #[tokio::test]
+    async fn restart_reports_legacy_success_without_recreating() {
+        let mock = MockRpc::new(|name, _| match name {
+            method::DAEMON_TASK_GET => Ok(task("t1", "https://origin.example/f", 3)),
+            method::DAEMON_TASK_RESTART_FILE => Ok(json!({ "ok": true })),
+            _ => unreachable!(),
+        });
+        let result = manage_tasks_versioned(
+            &mock,
+            json!({ "taskIds": ["t1"], "action": "restart" }),
+            true,
+        )
+        .await
+        .expect("legacy in-place restart");
+        assert_eq!(result["applied"][0]["taskId"], "t1");
+        assert_eq!(result["applied"][0]["mode"], "restarted");
+        assert!(mock.calls_of(method::DAEMON_TASK_CREATE).is_empty());
     }
 
     #[tokio::test]

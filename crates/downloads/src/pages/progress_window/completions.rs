@@ -159,6 +159,9 @@ impl ProgressWindowView {
     }
 
     fn navigate_completed(&mut self, next: bool, cx: &mut Context<Self>) {
+        if self.actions_blocked() {
+            return;
+        }
         if let Some(tasks) = &mut self.completed {
             tasks.navigate(next);
             self.last_error = None;
@@ -196,7 +199,7 @@ impl ProgressWindowView {
                         .outline()
                         .control(cx)
                         .label(self.t(cx, "progressWindowPrevious"))
-                        .disabled(tasks.selected == 0)
+                        .disabled(tasks.selected == 0 || self.actions_blocked())
                         .on_click(cx.listener(|this, _, _, cx| this.navigate_completed(false, cx))),
                 )
                 .child(div().text_size(tokens.typography.xs.size).child(position))
@@ -205,7 +208,7 @@ impl ProgressWindowView {
                         .outline()
                         .control(cx)
                         .label(self.t(cx, "progressWindowNext"))
-                        .disabled(tasks.selected + 1 >= tasks.ids.len())
+                        .disabled(tasks.selected + 1 >= tasks.ids.len() || self.actions_blocked())
                         .on_click(cx.listener(|this, _, _, cx| this.navigate_completed(true, cx))),
                 )
                 .into_any_element(),

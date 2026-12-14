@@ -234,11 +234,15 @@ export async function confirmIgnorePluginRetry(taskId: string): Promise<boolean>
   return ok ? guarded(() => rpc.daemon.plugin.ignoreRetry({ taskId })) : false
 }
 
-/** 可重新下载：本地已完成 / 失败且非 `torrent-file://` 哨兵。 */
+/** Only replayable completed or failed tasks on the connected host can be redownloaded. */
 export function canRedownload(view: DownloadTaskView): boolean {
   return (
     view.source === 'local' &&
     (view.state === 'completed' || view.state === 'failed') &&
+    // Failed tasks require recreation; completion discards the captured request body.
+    view.requestMethod === '' &&
+    !isBrowserOnlyUrl(view.url) &&
+    !isBrowserOnlyUrl(view.originUrl) &&
     !view.url.startsWith('torrent-file://')
   )
 }
