@@ -3,7 +3,7 @@ title: 安装
 description: 在 Windows、macOS 或 Linux 上安装 FluxDown,完成首次启动配置。
 section: getting-started
 order: 1
-sourceHash: "51af74b174e5"
+sourceHash: "616eaf0e94eb"
 ---
 
 FluxDown 为 Windows、macOS、Linux 三大平台提供完整的原生构建,每个安装包内置相同的 Rust 下载引擎与相同的界面——没有"精简版",也不需要注册账号。
@@ -47,7 +47,7 @@ scoop install extras/fluxdown
 
 Linux 全部为 x64 架构,提供五种形式:
 
-- **AppImage** —— `FluxDown-<版本号>-linux-x64.AppImage`。赋予可执行权限(`chmod +x`)后直接运行。近几年发布的发行版可能需要安装 `libfuse2` 才能运行 AppImage。
+- **AppImage** —— `FluxDown-<版本号>-linux-x64.AppImage`。赋予可执行权限(`chmod +x`)后直接运行。首次以图形界面启动时会为当前用户添加应用菜单项；移动后从新位置直接启动一次即可更新路径。已有启动项不会被覆盖。近几年发布的发行版可能需要安装 `libfuse2` 才能运行 AppImage。
 - **deb** —— `FluxDown-<版本号>-linux-x64.deb`,适用于 Debian/Ubuntu 及其衍生版:`sudo apt install ./FluxDown-<版本号>-linux-x64.deb`。
 - **Arch 软件包** —— `FluxDown-<版本号>-linux-x64.pkg.tar.zst`:`sudo pacman -U FluxDown-<版本号>-linux-x64.pkg.tar.zst`。
 - **统信 UOS / deepin** —— `FluxDown-<版本号>-uos-x64.deb`,按应用商店规范打包(安装到 `/opt/apps/com.fluxdown.app`),适用于 UOS V25、deepin V23 及更新版本,只发布正式版。与上面的 deb 二选一安装,更新经应用商店进行。
