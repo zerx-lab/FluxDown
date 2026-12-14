@@ -1666,6 +1666,7 @@ impl RemoteTaskService {
                     request,
                     torrent_blob_id: None,
                     unattended: true,
+                    fresh_download: false,
                     hint_file_size: None,
                     hls_hint: false,
                     name_hint: None,

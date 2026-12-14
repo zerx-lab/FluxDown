@@ -34,6 +34,8 @@ public enum HostMethod {
     public static let daemonTaskPauseAll = "daemon.task.pauseAll"
     public static let daemonTaskResumeAll = "daemon.task.resumeAll"
     public static let daemonTaskRescan = "daemon.task.rescan"
+    /// 由 Rust 会话重新下载流程使用。`recreateIfPresent` 时返回是否需要重建任务。
+    public static let daemonTaskRestartFile = "daemon.task.restartFile"
     public static let daemonTaskSetSeedLimits = "daemon.task.setSeedLimits"
     /// 修改 BT 任务选片方式（`SetTaskPiecePickingParams`，缺省字段不变）；不存在或非 BT 返回 `notFound`。
     public static let daemonTaskSetPiecePicking = "daemon.task.setPiecePicking"

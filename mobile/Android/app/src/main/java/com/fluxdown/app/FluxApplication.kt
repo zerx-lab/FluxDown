@@ -492,6 +492,7 @@ private class UnavailableSession(private val error: HostException) : HostSession
     override fun close() = Unit
 
     override suspend fun createTask(request: CreateTaskRequest): String = throw error
+    override suspend fun redownloadTask(taskId: String, request: CreateTaskRequest): String = throw error
     override suspend fun pause(taskId: String): Unit = throw error
     override suspend fun resume(taskId: String): Unit = throw error
     override suspend fun delete(taskId: String, deleteFiles: Boolean): Unit = throw error
