@@ -1,0 +1,14 @@
+# 根目录是虚拟 workspace。用 cargo hax extract runtime 指定成员和提取范围。
+[scenario.runtime]
+backend = "lean"
+package = "fluxdown_protocol"
+include = ["fluxdown_protocol::event::runtime_retained"]
+output-dir = "../../proofs/runtime"
+
+[tools]
+aeneas = "build-2b9e3ea"
+charon = "nightly-2026.10.31"
+
+[versions]
+lean = "leanprover/lean4:v4.35.0"
+hax-lean-lib = "v0.3.41"
