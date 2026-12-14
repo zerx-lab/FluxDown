@@ -29,7 +29,7 @@
 |**「要加 X 改哪里」全表 —— 动手前先查**|`.omp/knowledge/extension-points.md`|
 |按领域收拢的已验证踩坑 —— **改某领域前先读对应小节**，修复新坑同回合补一条（带坐标）|`.omp/knowledge/pitfalls.md`|
 
-每次开发先按 `lean-verify` 界定并验证改动性质，交付前按 `rule://agent-docs-maintenance` 核对长期决定、契约、已验证的坑与撤销。项目记忆随仓维护，验证入口 `task formal`。
+每次开发先按 `lean-verify` 界定并验证改动性质。生产 Rust 改动在开发验证开始时先跑 `task formal:dev`，逐项核对提取规格或运行时回归依据，再执行相关验证。正式证明入口是 `task formal`。交付前按 `rule://agent-docs-maintenance` 核对长期决定、契约、已验证的坑与撤销。
 
 **单一事实源坐标**（要改契约先来这里）：
 

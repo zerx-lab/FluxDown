@@ -8,6 +8,7 @@ argument-hint: "[crate / 子项目 / 路径，留空 = 自 origin/main 分叉以
 
 1. 定范围：`git status --short` 与 `git diff --stat $(git merge-base HEAD origin/main)`，列出改动落在哪些 crate（`native/*`、`crates/*`）与子项目（`web/`、`fluxDown/`、`packages/plugin-sdk/`、`website-v2/`、`mobile/Android`、`mobile/FluxDown`、`.omp/`、`.github/`）。
 2. Rust 有改动：
+   - 先运行 `task formal:dev`。输出「待核对验证依据」并以非零退出时，对照 `$ARGUMENTS` 逐项审查。为每处行为改动核对提取目标与 Lean 规格，或记录运行时假设和回归用例。补齐依据后继续。
    - `cargo fmt --check`（失败就 `cargo fmt` 后重跑）。
    - `python3 scripts/lint-changed.py`：改动行 0 条「阻断」；每条「提示」逐一读，能证明下标 / 偏移在范围内才保留，否则改成 `get` / `checked_*` / `split_at_checked`。
    - 每个改动 crate：`cargo clippy -p <crate> --all-targets -- -D warnings`（engine 改了插件相关代码再加 `--features plugins,components`）。

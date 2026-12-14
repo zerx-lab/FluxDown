@@ -36,6 +36,14 @@ tasks:
     cmds:
       - bun scripts/formal/guard.ts {{.CLI_ARGS}}
 
+  formal:dev:
+    desc: "开发阶段列出待核对的 Rust 改动，无需提取或构建；可指定 BASE=HEAD"
+    vars:
+      BASE:
+        sh: 'if [ -n {{.BASE | default "" | shellQuote}} ]; then echo {{.BASE | default "" | shellQuote}}; else git merge-base HEAD origin/main; fi'
+    cmds:
+      - bun scripts/formal/main.ts dev {{.BASE | shellQuote}}
+
   formal:coverage:
     desc: "重新提取并检查相对 BASE 的核心变更覆盖，默认 HEAD"
     cmds:

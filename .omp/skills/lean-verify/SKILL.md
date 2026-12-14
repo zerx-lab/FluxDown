@@ -22,6 +22,8 @@ LEAN
 
 ## 开发与记忆
 
+- 开发验证开始时先运行 `task formal:dev`，默认检查相对 `origin/main` 分叉点的生产 Rust 变更。用 `task formal:dev BASE=HEAD` 只检查工作区。输出「待核对验证依据」并以非零退出时，逐项核对改动，即使已调整提取清单。该命令仅用 Git 和 Bun，正式证明由 `task formal` 验收。
+
 - 对照需求和本次变更逐项检查新增、修改、删除及受影响调用方。可提取的 Rust 逻辑用 hax，修复覆盖出错条件，重构保留原规格或证等价。无法提取的并发、FFI、外部依赖等明确假设，证明可抽出的模型，另测实现。纯事实、文案或视觉调整无需证明。未证须说明原因，不得缩小规格、删除证明或用无关定理充数。
 - `hax.toml` 是提取范围的唯一清单。检查 `Extraction/Funs.lean`、`Assumptions/` 和 opaque 项，不手改生成物。在 `<模块>/Spec/` 写 `模块.Spec.性质名 : Prop`，直接引用提取定义并量化完整输入及返回值。在 `Verification/` 或 `Invariants/` 证明同名 `模块.性质名`，根模块导入证明。涉及决定时区分 `proofs/Policy.lean` 的纯模型和实际提取边界。
 - 运行 `task formal` 检查记忆、提取、构建、逐命题验收和变异反例。`task formal:rust -- delivery` 单跑场景。`FORMAL_BASE=HEAD task formal` 同时检查核心 Rust 工作区差异，未提取的调用点需说明测试与未证边界。自动化编排走 Taskfile，复杂逻辑用 Bun + TS。

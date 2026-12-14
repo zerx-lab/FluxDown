@@ -1,13 +1,17 @@
 -- 在已构建的场景后加载。按独立规格逐项验收，不从候选证明反推验收条件。
 open Lean Elab Command
 
-def auditTheorem (decl : Name) : CommandElabM Unit := do
-  let .thmInfo info ← getConstInfo decl | throwError "{decl} is not a theorem"
+def auditDependencies (decl : Name) (report := false) : CommandElabM Unit := do
   let axioms ← collectAxioms decl
   for ax in axioms do
     unless [`propext, `Quot.sound, `Classical.choice].contains ax do
       throwError "{decl} depends on unapproved axiom {ax}"
-  logInfo m!"{decl} : {info.type}\naxioms: {axioms}"
+  if report then logInfo m!"axioms: {axioms}"
+
+def auditTheorem (decl : Name) : CommandElabM Unit := do
+  let .thmInfo info ← getConstInfo decl | throwError "{decl} is not a theorem"
+  logInfo m!"{decl} : {info.type}"
+  auditDependencies decl true
 
 def requireOrigin (decl prefixName : Name) : CommandElabM Unit := do
   let env ← getEnv
@@ -23,8 +27,35 @@ def checkContract (spec proof : Name) : CommandElabM Unit := do
     throwError "contract mismatch: {proof} must prove {spec} : {contract.value}"
   auditTheorem proof
 
+-- 名单只包含补齐的标准库方法。即使本次提取不使用某个方法，也检查它的语义证明。
+def auditModels (root : Name) : CommandElabM Unit := do
+  let env ← getEnv
+  let models := [`CoreModels.core.cmp.Ord.min, `CoreModels.core.cmp.Ord.max, `CoreModels.core.cmp.Ord.clamp]
+  for model in models do
+    requireOrigin model `Foundation.ScalarOrd
+    let .defnInfo _ ← getConstInfo model | throwError "invalid model {model}"
+  for law in [`CoreModels.core.scalar_min, `CoreModels.core.scalar_max, `CoreModels.core.scalar_clamp,
+              `CoreModels.core.signed_min, `CoreModels.core.signed_max, `CoreModels.core.signed_clamp] do
+    requireOrigin law `Foundation.ScalarOrd
+    auditTheorem law
+  for mod in env.header.moduleNames, data in env.header.moduleData do
+    let shared := (`Foundation).isPrefixOf mod
+    let assumed := (root ++ `Assumptions).isPrefixOf mod
+    unless shared || assumed || (root ++ `Extraction).isPrefixOf mod do continue
+    for entry in data.constants do
+      match entry with
+      | .axiomInfo _ | .opaqueInfo _ => throwError "unapproved external declaration {entry.name} in {mod}"
+      | .defnInfo d =>
+        if (shared || assumed) && !models.contains d.name &&
+            !(← liftCoreM (isAutoDeclOrPrivate_Internal d.name)) then
+          throwError "unregistered model {d.name} in {mod}"
+        auditDependencies d.name
+      | .thmInfo thm => auditDependencies thm.name
+      | _ => pure ()
+
 def auditScenario (root : Name) (paths requested : String) : CommandElabM Unit := do
   let env ← getEnv
+  auditModels root
   let targets := (paths.splitOn " ").map String.toName
   for target in targets do
     let .defnInfo _ ← getConstInfo target | throwError "{target} is not a definition"
