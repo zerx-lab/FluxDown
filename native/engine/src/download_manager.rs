@@ -31514,6 +31514,65 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ios_paths_reopen_after_container_move_then_scan_with_auto_delete()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = unique_filetrack_test_dir("ios_container");
+        let apps = root.join("Containers/Data/Application");
+        let old = apps.join(uuid::Uuid::new_v4().to_string());
+        let new = apps.join(uuid::Uuid::new_v4().to_string());
+        let library = "Library/Application Support/fluxdown";
+        let folder = "Documents/视频  2026/Documents/分集";
+        std::fs::create_dir_all(old.join(library))?;
+        std::fs::create_dir_all(old.join(folder))?;
+        std::fs::write(old.join(folder).join("kept.mp4"), b"kept")?;
+        std::fs::write(old.join(folder).join("recover.mp4"), b"recover")?;
+        std::fs::write(old.join(folder).join("cleared.mp4"), b"replacement")?;
+        let db = Db::open(&old.join(library)).await?;
+        let saved = old.join(folder);
+        for id in ["kept", "recover", "gone", "cleared", "paused"] {
+            let status = if id == "paused" { 2 } else { 3 };
+            insert_task_at_status(
+                &db,
+                id,
+                &saved.to_string_lossy(),
+                &format!("{id}.mp4"),
+                status,
+            )
+            .await;
+        }
+        db.update_task_file_missing("recover", true).await?;
+        assert!(db.begin_task_file_clear("cleared").await?);
+        db.finish_task_file_clear("cleared", true).await?;
+        db.close().await;
+
+        std::fs::rename(&old, &new)?;
+        let (db, lease) = Db::open_exclusive(&new.join(library)).await?;
+        for record in db.load_all_tasks().await? {
+            assert_eq!(Path::new(&record.save_dir), new.join(folder));
+        }
+        let (tx, mut rx) = mpsc::channel(8);
+        scan_missing_files(
+            db.clone(),
+            Arc::new(RecordingSink::new()),
+            Arc::new(AtomicBool::new(false)),
+            true,
+            tx,
+        )
+        .await;
+        assert_eq!(rx.try_recv()?, ["gone"]);
+        assert!(rx.try_recv().is_err());
+        for id in ["kept", "recover", "gone", "cleared", "paused"] {
+            let task = db.load_task_by_id(id).await?.ok_or("missing record")?;
+            assert_eq!(task.file_missing, matches!(id, "gone" | "cleared"));
+        }
+        db.close().await;
+        drop(lease);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     /// FluxDown #11 核心契约：completed 任务的目标文件消失后 `file_missing`
     /// 落库为 true 并定向上报 `FileMissingChanged`；文件移回后无棘轮地翻回
     /// false 并再次上报（双向自愈）。文件仍存在时不落库变化、不发事件。

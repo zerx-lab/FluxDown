@@ -338,6 +338,8 @@
 
 另见 AGENTS.md §4：iOS 构建依赖 `third_party/librqbit-dualstack-sockets`、商店 flavor 以 `--no-default-features` 剔除 BT / eD2K。
 
+- **iOS 覆盖安装后必须先迁移旧容器路径，再扫文件**：仅修默认目录或打开时重写 URL，历史任务仍会被引擎误判为缺失，开启自动清理时会删记录。`native/engine/src/db/ios_paths.rs` 只改路径，保留主动清除状态，由正常扫描恢复误标；回归见 `download_manager.rs::ios_paths_reopen_after_container_move_then_scan_with_auto_delete`。
+
 - **iOS 上 Rust mDNS 不可用，局域网发现走 `NWBrowser`，且列表项要先解析成 IPv4 `host:port`**：本机主机（进程内）发现走 `PairingModel.browser`，远端主机才用它的 agent 发现 → `mobile/FluxDown/FluxDown/Features/Devices/DevicesScreen.swift::presentAddDevice`、`mobile/FluxDown/FluxDown/Features/Devices/LanBrowser.swift`。
 - **列表行的滑动删除不得用 `role: .destructive`，用红色 tint**：`List` 会立即动画移除该行而数据源仍有这一行，`UICollectionView` 行数不一致崩溃 → `mobile/FluxDown/FluxDown/Features/Devices/RemoteTaskRow.swift`（`swipeActions` 注释；本地任务行同）。
 - **`.searchable` 的 `placement` 必须恒定**：动态切换会在输入中丢焦点 → `mobile/FluxDown/FluxDown/Features/Downloads/DownloadsListScreen.swift`。

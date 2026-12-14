@@ -32,6 +32,9 @@ use crate::shell::{ShellHost, ShellServices, ShellState, TrayAvailability};
 use crate::state::{AgentState, StateError, StateStore};
 use crate::supervisor::DaemonSupervisor;
 
+#[cfg(any(target_os = "ios", all(test, unix)))]
+mod ios_paths;
+
 /// 等 daemon 首次连上并投影进快照的上限；超时说明宿主提供的 daemon 不可用。
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -120,6 +123,10 @@ pub async fn start_embedded(
     let mut state = store.load().await?;
     // 嵌入式宿主没有对外监听端口：不论持久化状态如何都不是局域网可达。
     state.gateway.lan_active = false;
+    #[cfg(any(target_os = "ios", all(test, unix)))]
+    if ios_paths::rebase_categories(&mut state.preferences, &engine_data_dir) {
+        store.save(&state).await?;
+    }
     let new_device = state.device_id.is_empty();
     if new_device {
         // 状态文件损坏被隔离时先找回旁路保存的身份，云端仍认得这台设备。

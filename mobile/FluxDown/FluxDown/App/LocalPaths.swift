@@ -6,8 +6,7 @@ import Foundation
 /// - 默认保存目录：`Documents/`，配合 Info.plist `UIFileSharingEnabled` 出现在「文件」App 的
 ///   「我的 iPhone › FluxDown」。
 ///
-/// iOS 可能在 App 更新后更换沙盒容器路径（`…/Data/Application/<UUID>/`），库里存的绝对路径随之失效：
-/// `rebased(_:)` 把旧容器下的 `Documents/…` 路径改写到当前容器。
+/// 本机引擎和 agent 启动时按 dataDirectory 确定当前容器，在首个快照前迁移 Documents 路径。
 enum LocalPaths {
     static var documents: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -29,25 +28,14 @@ enum LocalPaths {
         try data.setResourceValues(values)
     }
 
-    /// 旧容器下 `…/Documents[/sub]` → 当前容器的同名相对路径；本就存在或不在 Documents 下则原样返回。
-    static func rebased(_ path: String) -> String {
-        if FileManager.default.fileExists(atPath: path) { return path }
-        guard let range = path.range(of: "/Documents", options: .backwards) else { return path }
-        let tail = path[range.upperBound...]
-        guard tail.isEmpty || tail.hasPrefix("/") else { return path }
-        let current = documents.path + tail
-        return current == path ? path : current
-    }
-
-    /// 已完成任务的本机文件 URL（容器路径变化后自动改写）。
+    /// 已完成任务的本机文件 URL。
     static func fileURL(saveDir: String, fileName: String) -> URL {
-        URL(fileURLWithPath: rebased(saveDir), isDirectory: true).appendingPathComponent(fileName)
+        URL(fileURLWithPath: saveDir, isDirectory: true).appendingPathComponent(fileName)
     }
 
     /// 「文件」App 中显示目录：`shareddocuments://` 打开 App 自己 Documents 下的路径。
     static func filesAppURL(forDirectory path: String) -> URL? {
-        let local = rebased(path)
-        let encoded = local.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? local
+        let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
         return URL(string: "shareddocuments://" + encoded)
     }
 }

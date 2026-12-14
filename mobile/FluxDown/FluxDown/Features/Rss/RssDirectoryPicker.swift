@@ -112,7 +112,7 @@ struct RssDirectoryPicker: View {
             do throws(HostError) {
                 let result: RssDirListing = try await session.call(
                     HostMethod.daemonFsList,
-                    params: RssDirListParams(path: target.map { container.isLocalHost ? LocalPaths.rebased($0) : $0 })
+                    params: RssDirListParams(path: target)
                 )
                 guard id == requestId else { return }
                 listing = result

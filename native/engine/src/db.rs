@@ -17,6 +17,8 @@ use crate::model::{FileClearState, GroupInfo, MAIN_QUEUE_ID, QueueInfo, SourceBy
 use crate::rss::model::{RssItemInfo, RssItemStatus, RssSourceInfo};
 
 mod bt_guard;
+#[cfg(any(target_os = "ios", all(test, unix)))]
+mod ios_paths;
 pub use bt_guard::{
     BT_GUARD_EVENT_RING, BtGuardBatch, BtGuardEntryOp, BtGuardEntryQuery, BtGuardEntryRow,
     BtGuardEventQuery, BtGuardEventRow, BtGuardLedgerRow, BtGuardPrune, BtGuardStrikeRow,
@@ -1667,6 +1669,8 @@ impl Db {
         let url = sqlite_url(&db_path);
         let db = Self::connect_uninitialized(&url).await?;
         db.init_schema().await?;
+        #[cfg(any(target_os = "ios", all(test, unix)))]
+        ios_paths::migrate(&db, dir).await?;
         Ok((db, guard))
     }
 
