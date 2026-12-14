@@ -2671,12 +2671,12 @@ async fn finalize_start_file_name(
     params: &mut DownloadParams,
     reserved: &Arc<Mutex<HashSet<std::path::PathBuf>>>,
     ctx: PreludeCtx,
-    fresh_download: bool,
-    allow_reuse: &mut bool,
+    reuse: (bool, &mut bool),
     active_identity: Option<&ActiveRequestIdentity>,
     hls_root: &mut hls_downloader::RootRequest<'_>,
     completion: (&mpsc::Sender<TaskDone>, u64),
 ) -> StartPrelude {
+    let (fresh_download, allow_reuse) = reuse;
     // Step 1: DB 复读；存储故障不能被当成「尚无名字」继续落盘。
     let is_hls = ctx.protocol == DownloadProtocol::Hls;
     if params.file_name.is_empty() && !is_hls {
@@ -3569,8 +3569,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                     &mut params,
                     &reserved_set,
                     ctx,
-                    fresh_download,
-                    &mut allow_reuse,
+                    (fresh_download, &mut allow_reuse),
                     active_identity.as_deref(),
                     &mut hls_root,
                     (&done_tx, spawn_gen),
