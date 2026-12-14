@@ -756,6 +756,7 @@ impl DaemonService {
                     .execute(ActorOperation::HashTask {
                         task_id: params.task_id,
                         algorithm,
+                        expected_hex: params.expected_hex,
                     })
                     .await
                 {

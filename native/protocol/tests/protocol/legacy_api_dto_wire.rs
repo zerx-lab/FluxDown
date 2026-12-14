@@ -137,6 +137,7 @@ fn task_dto_serializes_camel_case_with_correct_values() {
         ignore_tls_errors: false,
         file_missing: false,
         is_directory: false,
+        duplicate_download: false,
         completed_at: String::new(),
         file_hash: String::new(),
         referrer: String::new(),

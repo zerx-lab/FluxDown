@@ -65,7 +65,7 @@ Desktop RSS only collects history on the first fetch. **Download all eligible** 
 | **Batch TXT Export** | Select tasks or select all in the download list, or use **Export task information (.txt)** from the new-download batch or resolved file list. Available in desktop, Web, Android, and iOS; resolved plugin lists are available in desktop, Web, and full iOS. |
 | **RSS & Automation** | Feed filters, unattended downloads, JavaScript plugins, managed FFmpeg/yt-dlp components and task-event webhooks |
 | **Remote Devices** | Optional FluxCloud account, settings sync and remote task management, plus LAN device pairing and direct connections |
-| **APIs & CLI** | REST/OpenAPI, aria2-compatible JSON-RPC, MCP with 14 tools, and a CLI for scripts or standalone downloads |
+| **APIs & CLI** | REST/OpenAPI, aria2-compatible JSON-RPC, MCP with 15 tools, and a CLI for scripts or standalone downloads |
 
 Download-list exports include selected tasks from the current host and selected FluxCloud remote tasks, even when only remote tasks are selected.
 The URL column for a FluxCloud remote task is available only if its source device shares download URLs.
@@ -170,7 +170,7 @@ FluxDown ships a built-in **MCP server** so AI agents (Claude Desktop, Cursor, C
 - **Auth**: Bearer token (`Authorization: Bearer <token>` or `X-FluxDown-Token`), shared with the management API
 - **Enable**: Settings → API Service → toggle *MCP endpoint* (a token is generated automatically); the headless server enables it by default
 
-### Tools (14)
+### Tools (15)
 
 | Tool | Description |
 |---|---|
@@ -182,6 +182,7 @@ FluxDown ships a built-in **MCP server** so AI agents (Claude Desktop, Cursor, C
 | `download_pause` / `download_resume` | Pause / resume one task |
 | `download_pause_all` / `download_resume_all` | Pause / resume all tasks |
 | `download_remove` | Remove a task, optionally deleting downloaded files |
+| `download_verify` | Compare a completed file with an expected digest |
 | `queue_list` | List named queues and their configuration |
 | `rss_list` | List RSS subscriptions with their configuration and runtime state |
 | `rss_add` | Subscribe to an RSS feed and start polling it on a schedule |

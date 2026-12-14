@@ -33,13 +33,15 @@
 #[cfg(feature = "plugins")]
 mod content;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::downloader::{DownloadError, DownloadParams, claim_final_name};
+use crate::download_manager::content_reuse::ReusePublication;
+use crate::downloader::{DownloadError, DownloadParams, claim_output_name_locked, claim_rename};
 use crate::events::EngineEvent;
 use crate::logger::{log_info, log_warn};
 
@@ -382,7 +384,10 @@ fn percent_decode(input: &str) -> String {
 /// 完成前按最终文件名复核落点（见模块文档第 2 步）；产物已移入分类目录且文件名因目标目录
 /// 占名而改变时返回 `(新文件名, 大小)`，供完成帧上报。任何失败都只记日志与任务活动、产物
 /// 留在原目录，绝不让已下载完成的任务失败。
-pub(crate) async fn relocate_completed(p: &DownloadParams) -> Option<(String, i64)> {
+pub(crate) async fn relocate_completed(
+    p: &DownloadParams,
+    source_lease: Option<Arc<Path>>,
+) -> Option<(String, i64)> {
     let mut route = match p.db.load_task_category_route(&p.task_id).await {
         Ok(text) => CategoryRoute::from_column(&p.task_id, &text)?,
         Err(error) => {
@@ -531,16 +536,18 @@ pub(crate) async fn relocate_completed(p: &DownloadParams) -> Option<(String, i6
         crate::file_exists::OverwritePolicy::Any => crate::file_exists::OverwritePolicy::Any,
         _ => crate::file_exists::OverwritePolicy::Never,
     };
-    let chosen = match move_into(
+    let disk_move = match move_into(
+        &p.db,
         &src,
         target_dir,
         &row.file_name,
         &overwrite,
         &p.cancel_token,
+        source_lease,
     )
     .await
     {
-        Ok(chosen) => chosen,
+        Ok(result) => result,
         Err(error) => {
             log_warn!(
                 "[category-route] task {} could not move into {}: {error:#}",
@@ -555,24 +562,17 @@ pub(crate) async fn relocate_completed(p: &DownloadParams) -> Option<(String, i6
             return None;
         }
     };
-    let moved = target_dir.join(&chosen);
-    if let Err(error) = p.db.set_task_location(&p.task_id, &target, &chosen).await {
-        crate::logger::report_error("category-route", "persist relocated task", &error);
-        // 库里仍是旧位置：把文件移回，保证任务记录与磁盘一致。
-        let never = crate::file_exists::OverwritePolicy::Never;
-        let uncancellable = CancellationToken::new();
-        let restore = move_into(
-            &moved,
-            Path::new(&row.save_dir),
-            &row.file_name,
-            &never,
-            &uncancellable,
-        );
-        if let Err(back) = restore.await {
-            crate::logger::report_error("category-route", "restore relocated file", &back);
+    let chosen = match disk_move
+        .store_location(&p.db, &p.task_id, &src, &target)
+        .await
+    {
+        Ok(chosen) => chosen,
+        Err(error) => {
+            crate::logger::report_error("category-route", "persist relocated task", &error);
+            return None;
         }
-        return None;
-    }
+    };
+    let moved = target_dir.join(&chosen);
     log_info!(
         "[category-route] task {} moved into category dir {}",
         p.task_id,
@@ -817,39 +817,200 @@ pub(crate) async fn same_dir(a: &str, b: &str) -> bool {
     }
 }
 
-/// 把 `src` 移到 `dir/name`（占名冲突按编号改名，`overwrite` 授权时替换同名旧文件），
-/// 返回实际文件名。同卷 rename；跨卷先复制为 `dir` 内的临时文件（保留修改时间，可被
-/// 暂停 / 删除打断）再占名，成功后删除源。
-pub(crate) async fn move_into(
+/// Rename directly or copy to a private file on the destination volume.
+/// Return the publication gate with the result for the location update and rollback.
+pub(crate) async fn move_into<'a>(
+    db: &'a crate::db::Db,
     src: &Path,
     dir: &Path,
     name: &str,
     overwrite: &crate::file_exists::OverwritePolicy,
     cancel: &CancellationToken,
-) -> Result<String, DownloadError> {
+    source_lease: Option<Arc<Path>>,
+) -> Result<CategoryMove<'a>, DownloadError> {
+    let publication = ReusePublication::lock(db).await;
+    // Ignore only our own lease. A reuse search may still hold a snapshot of it.
+    if publication
+        .is_protected_except(src, source_lease.as_ref())
+        .await
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "file is used by another download",
+        )
+        .into());
+    }
     crate::output::ensure_parent(&dir.join(name)).await?;
-    let avoid = std::collections::HashSet::new();
-    match claim_final_name(src, dir, name, overwrite, &avoid).await {
+    match rename_output(&publication, src, dir, name, overwrite).await {
+        Ok(name) => {
+            return Ok(CategoryMove {
+                name,
+                copied: false,
+                _publication: publication,
+            });
+        }
         Err(DownloadError::Io(error)) if error.kind() == std::io::ErrorKind::CrossesDevices => {}
-        result => return result,
+        Err(error) => return Err(error),
     }
-    let staging = dir.join(format!(".{name}.fdmoving"));
-    if let Err(error) = copy_cancellable(src, &staging, cancel).await {
-        remove_staging(&staging).await;
-        return Err(error);
-    }
-    let chosen = match claim_final_name(&staging, dir, name, overwrite, &avoid).await {
-        Ok(chosen) => chosen,
-        Err(error) => {
-            remove_staging(&staging).await;
+    let staged = prepare_cross_volume_copy(db, publication, src, dir, cancel).await?;
+    staged.publish(db, dir, name, overwrite, cancel).await
+}
+
+pub(crate) struct CategoryMove<'a> {
+    name: String,
+    copied: bool,
+    _publication: ReusePublication<'a>,
+}
+
+impl CategoryMove<'_> {
+    pub(crate) async fn store_location(
+        self,
+        db: &crate::db::Db,
+        task_id: &str,
+        src: &Path,
+        target: &str,
+    ) -> Result<String, crate::db::DbError> {
+        if let Err(error) = db.set_task_location(task_id, target, &self.name).await {
+            let moved = Path::new(target).join(&self.name);
+            // A cross-volume move leaves the authoritative source in place
+            // until commit. Roll back by deleting only our copy, not recopying.
+            let restore = if self.copied {
+                tokio::fs::remove_file(&moved).await
+            } else {
+                claim_rename(&moved, src).await
+            };
+            if let Err(back) = restore {
+                crate::logger::report_error("category-route", "restore relocated file", &back);
+            }
             return Err(error);
         }
-    };
-    if let Err(error) = tokio::fs::remove_file(src).await {
-        crate::logger::report_warning("category-route", "remove moved source", &error);
+        if self.copied
+            && let Err(error) = tokio::fs::remove_file(src).await
+        {
+            crate::logger::report_warning("category-route", "remove moved source", &error);
+        }
+        Ok(self.name)
     }
-    Ok(chosen)
 }
+
+impl StagedCopy {
+    async fn publish<'a>(
+        mut self,
+        db: &'a crate::db::Db,
+        dir: &Path,
+        name: &str,
+        overwrite: &crate::file_exists::OverwritePolicy,
+        cancel: &CancellationToken,
+    ) -> Result<CategoryMove<'a>, DownloadError> {
+        let publication = ReusePublication::lock(db).await;
+        if cancel.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        // Hand the staging lease to the short global publication gate.
+        self.staging_lease = None;
+        let chosen = rename_output(&publication, &self.path, dir, name, overwrite).await?;
+        self.published = true;
+        Ok(CategoryMove {
+            name: chosen,
+            copied: true,
+            _publication: publication,
+        })
+    }
+}
+
+async fn rename_output(
+    publication: &ReusePublication<'_>,
+    src: &Path,
+    dir: &Path,
+    name: &str,
+    overwrite: &crate::file_exists::OverwritePolicy,
+) -> Result<String, DownloadError> {
+    let dst = dir.join(name);
+    publication.ensure_not_moving(&dst).await?;
+    if overwrite.permits(name)
+        && tokio::fs::symlink_metadata(&dst)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+        && !publication.is_protected(&dst).await
+    {
+        // Try atomic replacement rather than removing an old destination
+        // before knowing whether this is a cross-volume rename.
+        match tokio::fs::rename(src, &dst).await {
+            Ok(()) => return Ok(name.to_owned()),
+            Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+                return Err(error.into());
+            }
+            Err(_) => {}
+        }
+    }
+    claim_output_name_locked(
+        publication,
+        src,
+        dir,
+        name,
+        &crate::file_exists::OverwritePolicy::Never,
+        &std::collections::HashSet::new(),
+        false,
+    )
+    .await
+}
+
+struct StagedCopy {
+    path: PathBuf,
+    _source_lease: Arc<Path>,
+    staging_lease: Option<Arc<Path>>,
+    published: bool,
+}
+
+impl Drop for StagedCopy {
+    fn drop(&mut self) {
+        if !self.published
+            && let Err(error) = std::fs::remove_file(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::logger::report_warning("category-route", "remove move staging", &error);
+        }
+    }
+}
+
+async fn prepare_cross_volume_copy(
+    db: &crate::db::Db,
+    publication: ReusePublication<'_>,
+    src: &Path,
+    dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<StagedCopy, DownloadError> {
+    db.ensure_no_path_edits(std::iter::once(src))
+        .await
+        .map_err(DownloadError::Other)?;
+    let source = db.moving_outputs.protect(src.to_owned());
+    let staging = dir.join(format!(".{}.fdmoving", uuid::Uuid::new_v4()));
+    let staging_lease = db.moving_outputs.protect(staging.clone());
+    drop(publication);
+
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        if cancel.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        let mut writer = std::fs::File::create_new(&staging)?;
+        // Own both leases in the worker so aborting the awaiting task cannot
+        // expose the source or a half-written staging file to another task.
+        let staged = StagedCopy {
+            path: staging,
+            _source_lease: source,
+            staging_lease: Some(staging_lease),
+            published: false,
+        };
+        let copied = copy_cancellable(&staged._source_lease, &mut writer, &cancel);
+        drop(writer);
+        copied?;
+        Ok(staged)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 async fn ensure_archive_target(archive: &ArchiveRoute) -> std::io::Result<String> {
     let base = if archive.directories.is_empty() {
         Path::new(&archive.category_dir)
@@ -911,51 +1072,36 @@ async fn ensure_archive_target(archive: &ArchiveRoute) -> std::io::Result<String
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// 分块复制并逐块检查取消；完成后同步落盘并带上源文件的修改时间（「使用服务器文件时间」）。
-async fn copy_cancellable(
+/// Copy in cancellable chunks and preserve the download's server mtime.
+fn copy_cancellable(
     src: &Path,
-    dst: &Path,
+    writer: &mut std::fs::File,
     cancel: &CancellationToken,
 ) -> Result<(), DownloadError> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::io::{Read, Write};
 
-    let mut reader = tokio::fs::File::open(src).await?;
-    let modified = reader.metadata().await?.modified().ok();
-    let mut writer = tokio::fs::File::create(dst).await?;
+    let mut reader = std::fs::File::open(src)?;
+    let modified = reader.metadata()?.modified().ok();
     let mut buffer = vec![0u8; COPY_CHUNK_BYTES];
     loop {
         if cancel.is_cancelled() {
             return Err(DownloadError::Cancelled);
         }
-        let read = reader.read(&mut buffer).await?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
-        writer.write_all(&buffer[..read]).await?;
+        writer.write_all(&buffer[..read])?;
     }
-    writer.flush().await?;
-    let file = writer.into_std().await;
-    tokio::task::spawn_blocking(move || {
-        if let Some(modified) = modified {
-            file.set_modified(modified)?;
-        }
-        file.sync_all()
-    })
-    .await
-    .map_err(std::io::Error::other)??;
+    if let Some(modified) = modified {
+        writer.set_modified(modified)?;
+    }
+    writer.sync_all()?;
     Ok(())
 }
 
 /// 跨卷复制的分块大小。
 const COPY_CHUNK_BYTES: usize = 1024 * 1024;
-
-async fn remove_staging(staging: &Path) {
-    if let Err(error) = tokio::fs::remove_file(staging).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        crate::logger::report_warning("category-route", "remove move staging", &error);
-    }
-}
 
 fn creation_date(timestamp: &str) -> String {
     timestamp
@@ -1321,7 +1467,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn move_keeps_existing_files_and_cross_volume_copy_keeps_mtime() {
+    async fn category_move_keeps_existing_files_and_copy_preserves_mtime_and_scope() {
         let root =
             std::env::temp_dir().join(format!("fluxdown_route_move_{}", uuid::Uuid::new_v4()));
         let source_dir = root.join("base");
@@ -1342,9 +1488,26 @@ mod tests {
         let never = crate::file_exists::OverwritePolicy::Never;
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let chosen = super::move_into(&source, &target_dir, "a.jpg", &never, &cancel)
+        let db = crate::db::Db::connect("sqlite::memory:")
             .await
-            .expect("move");
+            .expect("database");
+        let source_lease = super::ReusePublication::lock(&db)
+            .await
+            .protect_intermediate(source.clone());
+        let moved = super::move_into(
+            &db,
+            &source,
+            &target_dir,
+            "a.jpg",
+            &never,
+            &cancel,
+            Some(source_lease),
+        )
+        .await
+        .expect("move");
+        assert!(!moved.copied);
+        let chosen = moved.name.clone();
+        drop(moved);
         assert_eq!(chosen, "a (1).jpg");
         assert_eq!(
             tokio::fs::read(target_dir.join("a.jpg"))
@@ -1360,7 +1523,7 @@ mod tests {
         );
         assert!(!tokio::fs::try_exists(&source).await.expect("stat source"));
 
-        // 跨卷分支：分块复制带上源文件的修改时间；已取消时中止复制。
+        // Exercise the cross-volume phase without requiring another volume.
         let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
         let copy_src = target_dir.join(&chosen);
         std::fs::File::options()
@@ -1368,24 +1531,191 @@ mod tests {
             .open(&copy_src)
             .and_then(|file| file.set_modified(old))
             .expect("set source mtime");
-        let copy_dst = source_dir.join("copy.jpg");
-        super::copy_cancellable(&copy_src, &copy_dst, &cancel)
-            .await
-            .expect("copy");
+        let publication = super::ReusePublication::lock(&db).await;
+        let staged =
+            super::prepare_cross_volume_copy(&db, publication, &copy_src, &source_dir, &cancel)
+                .await
+                .expect("prepare copy");
+        let staging_path = staged.path.clone();
+        let competing = root.join("competing.part");
+        std::fs::write(&competing, b"other download").expect("stage other download");
+        let avoid = std::collections::HashSet::new();
+        let publish = |dir, name| {
+            crate::downloader::claim_final_name(&db, &competing, dir, name, &never, &avoid)
+        };
+        let other_name = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            publish(&source_dir, "other.jpg"),
+        )
+        .await
+        .expect("unrelated publisher must not wait for category copy")
+        .expect("publish other download");
         assert_eq!(
-            tokio::fs::read(&copy_dst).await.expect("copied"),
+            std::fs::read(source_dir.join(other_name)).expect("other output"),
+            b"other download"
+        );
+        assert!(matches!(
+            publish(&target_dir, &chosen).await,
+            Err(super::DownloadError::Io(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert!(matches!(
+            publish(
+                &source_dir,
+                staging_path
+                    .file_name()
+                    .expect("staging name")
+                    .to_str()
+                    .expect("UTF-8 name"),
+            )
+            .await,
+            Err(super::DownloadError::Io(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+
+        let moved = staged
+            .publish(&db, &source_dir, "copy.jpg", &never, &cancel)
+            .await
+            .expect("publish copy");
+        let copy_dst = source_dir.join(&moved.name);
+        assert_eq!(std::fs::read(&copy_dst).expect("copied"), b"payload");
+        let copied = std::fs::metadata(&copy_dst).expect("stat copy");
+        assert_eq!(copied.modified().expect("mtime"), old);
+        assert!(
+            copy_src.exists(),
+            "source remains until the DB update succeeds"
+        );
+        assert!(!staging_path.exists());
+
+        let source_dir_text = source_dir.to_str().expect("UTF-8 source directory");
+        let target_dir_text = target_dir.to_str().expect("UTF-8 target directory");
+        db.insert_task(
+            "copy",
+            "https://example.test/a",
+            &chosen,
+            target_dir_text,
+            1,
+            7,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await
+        .expect("source task");
+        sqlx::query(
+            "CREATE TRIGGER reject_category_move BEFORE UPDATE OF save_dir ON tasks
+             WHEN NEW.id = 'copy' BEGIN SELECT RAISE(FAIL, 'location write rejected'); END",
+        )
+        .execute(db.pool())
+        .await
+        .expect("inject failed location update");
+        assert!(
+            moved
+                .store_location(&db, "copy", &copy_src, source_dir_text)
+                .await
+                .is_err()
+        );
+        let row = db
+            .load_task_by_id("copy")
+            .await
+            .expect("load task")
+            .expect("task");
+        assert_eq!(row.save_dir, target_dir_text);
+        assert_eq!(row.file_name, chosen);
+        assert_eq!(
+            std::fs::read(&copy_src).expect("original payload kept"),
             b"payload"
         );
-        let copied = tokio::fs::metadata(&copy_dst).await.expect("stat copy");
-        assert_eq!(copied.modified().expect("mtime"), old);
+        assert!(!copy_dst.exists(), "uncommitted copy removed");
+
+        let publication = super::ReusePublication::lock(&db).await;
+        let staged =
+            super::prepare_cross_volume_copy(&db, publication, &copy_src, &source_dir, &cancel)
+                .await
+                .expect("prepare second copy");
+        let staging_path = staged.path.clone();
         cancel.cancel();
-        let cancelled =
-            super::copy_cancellable(&copy_src, &source_dir.join("x.jpg"), &cancel).await;
+        let cancelled = staged
+            .publish(&db, &source_dir, "x.jpg", &never, &cancel)
+            .await;
         assert!(matches!(cancelled, Err(super::DownloadError::Cancelled)));
+        assert!(!source_dir.join("x.jpg").exists());
+        assert!(!staging_path.exists());
 
         if let Err(error) = tokio::fs::remove_dir_all(&root).await {
             tracing::warn!(%error, "test directory cleanup failed");
         }
+    }
+
+    #[tokio::test]
+    async fn move_keeps_refined_source_linked_by_another_task() {
+        let root =
+            std::env::temp_dir().join(format!("fluxdown_route_reused_{}", uuid::Uuid::new_v4()));
+        let source_dir = root.join("base");
+        let nested = source_dir.join("nested");
+        tokio::fs::create_dir_all(&nested)
+            .await
+            .expect("source dir");
+        let name = "refined.jpg";
+        let source = source_dir.join(name);
+        tokio::fs::write(&source, b"payload")
+            .await
+            .expect("source file");
+
+        let db = crate::db::Db::connect("sqlite::memory:").await.expect("db");
+        let aliased_dir = nested.join("..");
+        let aliased_dir = aliased_dir.to_str().expect("UTF-8 path");
+        db.insert_task(
+            "other",
+            "https://example.test/asset",
+            "unrelated.bin",
+            aliased_dir,
+            1,
+            7,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await
+        .expect("new task");
+        assert!(
+            db.complete_reused_file(
+                "other",
+                (aliased_dir, name),
+                7,
+                &format!("sha256={}", "0".repeat(64)),
+                crate::file_exists::ExistsDecision::None,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("link refined source")
+        );
+
+        let target = root.join("pictures");
+        let error = super::move_into(
+            &db,
+            &source,
+            &target,
+            name,
+            &crate::file_exists::OverwritePolicy::Any,
+            &tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
+        .err()
+        .expect("reused source may not be moved");
+        assert!(matches!(
+            error,
+            super::DownloadError::Io(error) if error.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert!(!target.join(name).exists());
+        assert_eq!(
+            tokio::fs::read(source).await.expect("kept source"),
+            b"payload"
+        );
+        tokio::fs::remove_dir_all(root).await.expect("cleanup");
     }
 
     #[tokio::test]

@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use fluxdown_engine::bt_config::BtConfig;
 use fluxdown_engine::download_manager::{
-    CreateGroupSpec, GroupCreation, GroupItemSpec, NewTaskSpec,
+    CreateGroupSpec, FileExistsBehavior, GroupCreation, GroupItemSpec, NewTaskSpec, TaskDonePhase,
 };
 use fluxdown_engine::events::{EngineEvent, EventSink};
 use fluxdown_engine::proxy_config::ProxyConfig;
@@ -234,9 +234,13 @@ async fn run_fission_download(
     second_path: &str,
     expected_group_name: &str,
     expected_root: &str,
+    fresh_download: bool,
 ) {
     let work = std::env::temp_dir().join(format!("fluxdown-manifest-it-{}", uuid_like()));
     tokio::fs::create_dir_all(&work).await.expect("mkdir work");
+    // Make a same-content candidate available before either group member starts.
+    let outside_group = work.join("existing.mp4");
+    tokio::fs::write(&outside_group, FILE_BODY).await.unwrap();
     let (port, _srv) = spawn_server();
     let real_url = format!("http://127.0.0.1:{port}/real");
 
@@ -250,6 +254,18 @@ async fn run_fission_download(
     )
     .await
     .expect("engine");
+    let existing_sibling = work.join(second_path).join("b.mp4");
+    if fresh_download {
+        engine
+            .manager
+            .set_file_exists_behavior(FileExistsBehavior::Skip);
+        tokio::fs::create_dir_all(work.join(second_path))
+            .await
+            .expect("mkdir sibling directory");
+        tokio::fs::write(&existing_sibling, b"older unrelated output")
+            .await
+            .expect("create existing sibling output");
+    }
 
     let pm = engine.manager.plugin_manager().expect("pm installed");
     pm.install_from_dir(&plugin_src).await.expect("install");
@@ -273,8 +289,17 @@ async fn run_fission_download(
     let mut resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
     let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
 
-    let save = work.to_string_lossy().into_owned();
-    let mother_tid = create(&mut engine, "http://share.test/album/xyz", &save, "").await;
+    let mother_tid = engine
+        .manager
+        .create_task(NewTaskSpec {
+            url: "http://share.test/album/xyz".into(),
+            save_dir: work.to_string_lossy().into_owned(),
+            segments: 1,
+            fresh_download,
+            ..Default::default()
+        })
+        .await
+        .expect("create task");
 
     // 驱动：初段 resolve(manifest) → on_resolve_ready 触发裂变（内部同步
     // spawn 母任务 + 兄弟任务各自的二段 resolve worker）→ 继续泵 resolve/done
@@ -286,8 +311,9 @@ async fn run_fission_download(
                 engine.manager.on_resolve_ready(out).await;
             }
             Some(done) = done_rx.recv() => {
+                let finished = matches!(&done.phase, TaskDonePhase::Finished);
                 engine.manager.on_task_done(&done).await;
-                done_count += 1;
+                done_count += u32::from(finished);
             }
             _ = tokio::time::sleep(Duration::from_secs(20)) => {
                 panic!("timeout waiting for fission downloads (done_count={done_count})");
@@ -316,10 +342,17 @@ async fn run_fission_download(
         member_ids.contains(&mother_tid),
         "mother task_id must be preserved (in-place rewrite, not a new row)"
     );
-
     // 组名只用于显示：两文件按清单相对路径落盘。
     let a_path = work.join("vids").join("a.mp4");
-    let b_path = work.join(second_path).join("b.mp4");
+    let b_path = if fresh_download {
+        assert_eq!(
+            tokio::fs::read(&existing_sibling).await.unwrap(),
+            b"older unrelated output",
+        );
+        work.join(second_path).join("b (1).mp4")
+    } else {
+        existing_sibling
+    };
     assert_eq!(
         tokio::fs::read(&a_path).await.expect("read a.mp4"),
         FILE_BODY
@@ -328,6 +361,7 @@ async fn run_fission_download(
         tokio::fs::read(&b_path).await.expect("read b.mp4"),
         FILE_BODY
     );
+    assert_eq!(tokio::fs::read(outside_group).await.unwrap(), FILE_BODY);
 
     // 母任务行本身也确实完成了改写（group_id/文件名/落盘目标）。
     let mother = engine
@@ -347,19 +381,19 @@ async fn run_fission_download(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fission_end_to_end_creates_group_and_downloads_members() {
-    run_fission_download("share_bundle", "", "share_bundle", "").await;
+async fn fission_fresh_download_creates_group_and_downloads_members() {
+    run_fission_download("share_bundle", "", "share_bundle", "", true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unnamed_manifest_group_uses_first_member_name_as_display_name() {
-    run_fission_download("", "", "a.mp4", "").await;
+    run_fission_download("", "", "a.mp4", "", false).await;
 }
 
 /// 分享里只有一个文件夹：公共目录成为组根与组名，组内不再重复一层。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fission_shared_folder_becomes_group_root_and_name() {
-    run_fission_download("share_bundle", "vids", "vids", "vids").await;
+    run_fission_download("share_bundle", "vids", "vids", "vids", false).await;
 }
 
 /// 场景 2：`begin_resolve_preview` 只读——命中声明 `multi=true` 的 resolver

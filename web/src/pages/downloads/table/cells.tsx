@@ -90,13 +90,14 @@ function FileName({ t, view, className, conflict }: { t: Translate; view: Downlo
 export function StatusCell({ t, view, density }: { t: Translate; view: DownloadTaskView; density: ViewDensity }) {
   const units = useFileSizeUnits()
   const twoLine = density !== 'compact'
+  const label = statusLabel(t, view, units)
   const detail = statusDetail(t, view, units)
   const failedError = view.state === 'failed' && view.errorMessage.trim() !== ''
   const tooltip = failedError ? localizeTaskError(t, view.errorMessage) : twoLine ? undefined : (detail ?? undefined)
   return (
     <div className="tabular flex min-w-0 flex-col justify-center text-xs" title={tooltip}>
       <div className="flex min-w-0 items-center gap-1.5">
-        <span className={cn('truncate', taskStatusClass(view))}>{statusLabel(t, view, units)}</span>
+        <span className={cn('truncate', taskStatusClass(view))} title={view.duplicateDownload ? label : undefined}>{label}</span>
       </div>
       {twoLine && detail ? <div className="truncate text-xs text-text-tertiary">{detail}</div> : null}
     </div>

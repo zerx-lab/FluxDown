@@ -65,7 +65,8 @@ struct SnapshotMappingTests {
             queueId: "", groupId: "", rssSourceId: "", fileMissing: false, isDirectory: true, autoRoute: "",
             sourceCdn: 0, sourceProxy: 0, sourceNic: 0, uploadedBytes: 0, seedingStatus: 1,
             seedingMessage: "", seedingTimeSecs: 0, btSequential: true, btFirstLastPiecesFirst: false,
-            btDownloadLimitBps: 3_000_000_000, seedUploadLimitBps: 51_200, btSuperSeeding: true, requestMethod: ""
+            btDownloadLimitBps: 3_000_000_000, seedUploadLimitBps: 51_200, btSuperSeeding: true,
+            duplicateDownload: false, requestMethod: ""
         )
         let task = dto.domain
         #expect(task.isDirectory)
@@ -73,6 +74,7 @@ struct SnapshotMappingTests {
         #expect(task.btDownloadLimitBps == 3_000_000_000)
         #expect(task.seedUploadLimitBps == 51_200)
         #expect(task.btSuperSeeding)
+        #expect(task.isDirectory)
         var unlimited = dto
         unlimited.btDownloadLimitBps = 0
         unlimited.seedUploadLimitBps = 0
@@ -81,6 +83,25 @@ struct SnapshotMappingTests {
         let plain = unlimited.domain
         #expect(!plain.isDirectory)
         #expect(plain.btDownloadLimitBps == 0 && plain.seedUploadLimitBps == 0 && !plain.btSuperSeeding)
+    }
+
+    @Test func taskDtoKeepsDuplicateDownloadCompleted() {
+        var dto = TaskDto(
+            taskId: "t", url: "https://example.com/f", originUrl: "", fileName: "f", saveDir: "/d",
+            status: 3, downloadedBytes: 10, totalBytes: 10, errorMessage: "", createdAt: 0, completedAt: 1,
+            queueId: "", groupId: "", rssSourceId: "", fileMissing: false, isDirectory: false, autoRoute: "",
+            sourceCdn: 0, sourceProxy: 0, sourceNic: 0, uploadedBytes: 0, seedingStatus: 0,
+            seedingMessage: "", seedingTimeSecs: 0, btSequential: false, btFirstLastPiecesFirst: false,
+            btDownloadLimitBps: 0, seedUploadLimitBps: 0, btSuperSeeding: false,
+            duplicateDownload: true, requestMethod: ""
+        )
+        #expect(dto.domain.status == .completed)
+        #expect(dto.domain.duplicateDownload)
+        #expect(dto.domain.requestMethod.isEmpty)
+        dto.duplicateDownload = false
+        dto.requestMethod = "POST"
+        #expect(!dto.domain.duplicateDownload)
+        #expect(dto.domain.requestMethod == "POST")
     }
 
     @MainActor

@@ -43,7 +43,15 @@ impl MovePlan {
                 return Err("target-exists".into());
             }
         }
-        self.save(db).await?;
+        {
+            let _publication = db.lock_reuse_publication().await;
+            for (source, target) in &self.pairs {
+                if db.is_bt_move_path(source).await || db.is_bt_move_path(target).await {
+                    return Err("edit-busy".into());
+                }
+            }
+            self.save(db).await?;
+        }
         tokio::fs::create_dir_all(&self.new_dir)
             .await
             .map_err(|e| format!("move: {e}"))?;

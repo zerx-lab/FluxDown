@@ -1,6 +1,7 @@
 // 文件哈希展示与校验和比对（与 GPUI `file_hash.rs` 同一规则）。
 
 import { HASH_ALGORITHMS } from './rpc/protocol/config'
+import type { TaskHashResult } from './rpc/protocol/task'
 
 type HashAlgorithm = (typeof HASH_ALGORITHMS)[number]
 
@@ -15,6 +16,18 @@ const LABELS: Readonly<Record<string, string>> = {
 export const HASH_ALGORITHM_LABELS = LABELS
 
 const ALGORITHMS = new Set<string>(HASH_ALGORITHMS)
+
+const HEX_LENGTH: Record<HashAlgorithm, number> = { md5: 32, sha1: 40, sha256: 64, sha512: 128 }
+
+export function expectedHashLength(algorithm: HashAlgorithm): number {
+  return HEX_LENGTH[algorithm]
+}
+
+/** Preflight only: the host validates the same format and always reads the file. */
+export function isExpectedHash(algorithm: HashAlgorithm, hex: string): boolean {
+  const trimmed = hex.trim()
+  return trimmed.length === expectedHashLength(algorithm) && /^[0-9a-f]+$/i.test(trimmed)
+}
 
 /** 已知算法给出规范名；其余把输入原样大写（不归一化）。 */
 export function hashAlgorithmLabel(algo: string): string {
@@ -52,6 +65,11 @@ export function fileHashMatchesChecksum(fileHash: string, checksum: string): boo
   const right = parseSpec(checksum, true)
   if (left === null || right === null || left.algo !== right.algo) return null
   return left.hex.toLowerCase() === right.hex.toLowerCase()
+}
+
+/** An explicit verdict applies only to the digest the host actually checked. */
+export function fileHashVerificationMatch(displayed: string | null, result?: TaskHashResult): boolean | null {
+  return result && displayed === result.fileHash ? (result.matches ?? null) : null
 }
 
 /** 详情行展示：已知算法用规范名，未知算法把去空白后的前缀大写。无法拆分时返回 null。 */

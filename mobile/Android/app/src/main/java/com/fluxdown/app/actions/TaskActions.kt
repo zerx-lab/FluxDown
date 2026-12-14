@@ -60,7 +60,7 @@ import java.io.File
 /** Re-download uses the connected host. Browser-only and torrent-file URLs cannot be replayed. */
 internal val Task.canRedownload: Boolean
     get() = (status == TaskStatus.Completed || status == TaskStatus.Failed) &&
-        !isBrowserOnlyUrl && !url.startsWith("torrent-file://")
+        requestMethod.isEmpty() && !hasBrowserOnlySource && !url.startsWith("torrent-file://")
 
 /** Recreate from the current source, not the original link retained for sharing. */
 internal fun Task.redownloadRequest(): CreateTaskRequest = CreateTaskRequest(
@@ -284,7 +284,7 @@ class TaskActions(
         onDone()
     }) { if (ids.size == 1) delete(ids[0], withFiles) else deleteMany(ids, withFiles) }
 
-    /** The task's host decides whether to restart in place or recreate. */
+    /** 重新下载需确认；由任务所在主机判断是原地重启还是重建。 */
     fun confirmRedownload(task: Task) {
         if (!guard()) return
         if (!task.canRedownload) {

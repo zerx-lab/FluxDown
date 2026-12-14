@@ -93,14 +93,14 @@ defineInterceptors({
 
 | 字段 | 含义 |
 |---|---|
-| `saveDir` | 绝对路径。本阶段 `flux.ffmpeg` / `flux.ffprobe` 的工作目录（牢笼根），其参数只能用相对路径。 |
-| `video` | 相对 `saveDir`：视频（或唯一）轨文件。 |
-| `audio` | 相对 `saveDir`：独立音轨文件；没有则为 `null`。 |
+| `saveDir` | `flux.ffmpeg`、`flux.ffprobe` 和声明式 `ffmpegArgs` 的独立工作目录（绝对路径），其参数只能用相对路径。任务的下载目录是 `task.saveDir`。 |
+| `video` | 调用媒体工具时暂存的视频（或唯一）轨文件，相对 `saveDir`。 |
+| `audio` | 调用媒体工具时暂存的独立音轨文件，相对 `saveDir`；没有则为 `null`。 |
 | `sourceFormat` | 按文件头嗅探出的 `video` 真实容器：`ts`、`mp4`、`webm`、`mkv` 或 `unknown`。 |
 | `fileName` | FluxDown 改容器之前的最终文件名（HLS 如 `movie.ts`，DASH 如 `movie.mp4`）。 |
 | `totalBytes` | 视频加音频落盘的字节数。 |
 | `ffmpegAvailable` | 宿主 ffmpeg 是否可供 FluxDown 自己封装使用。 |
-| `scratchDir` | 相对 `saveDir` 的空目录，调用前创建，阶段结束（成功、失败或取消）后整体删除。中间文件与成品都建议写在这里。 |
+| `scratchDir` | 相对 `saveDir` 的空目录，调用前创建，阶段结束（成功、失败或取消）后整体删除。把中间文件与成品写在这里。 |
 | `output` | 当前方案 `{ container, format, ffmpegArgs }`：全局设置，再叠加前面插件的声明式覆盖。`container` 是 `auto` / `mp4` / `mkv` / `original`，或显式扩展名（如 `webm`、`mov`、`m4a`、`mp3`）；`format` 是显式扩展名对应的 ffmpeg 复用器（`null` 表示按扩展名推断）；`ffmpegArgs` 在没有插件设置自定义参数时为 `null`。 |
 
 返回值（缺省字段会被忽略；`null` / `undefined` 表示不改动）：
@@ -108,11 +108,11 @@ defineInterceptors({
 | 字段 | 规则 |
 |---|---|
 | `fail` | 以该消息让任务失败，不受 `onFailure` 影响。 |
-| `output` | 相对 `saveDir`：插件自己产出的成品文件。必须是位于 `saveDir` 内的普通文件（不能经符号链接逃逸），且不能是 `video` / `audio` 输入本身。FluxDown 按“不覆盖”语义占用最终文件名并把它改名过去，同时删除 `video` / `audio` 输入。 |
+| `output` | 相对 `saveDir`：插件在 `scratchDir` 内或工作区根目录直接生成的成品，必须是普通文件。FluxDown 按“不覆盖”语义占用最终文件名并把它改名过去，同时删除原始轨道。 |
 | `fileName` | 仅配合 `output`：最终文件名（不含路径分隔符、控制字符，也不能是 `.` / `..`）。缺省为 `ctx.fileName` 的主干加 `output` 的扩展名。 |
 | `container` | 声明式：覆盖 `output.container`。 |
 | `format` | 声明式：ffmpeg 复用器名（`[a-z0-9_]{1,32}`）。`container` 是 FluxDown 不认识的扩展名时必填。 |
-| `ffmpegArgs` | 声明式：替换 FluxDown 默认的 `-map … -c copy`。FluxDown 在 `saveDir` 下执行 `ffmpeg -y -i <video> [-i <audio>] <ffmpegArgs> -f <format> <临时输出>`。流选择与编解码完全由你的参数决定，所以可以转码。最多 512 项，规则与 `flux.ffmpeg` 相同（禁网络协议、绝对路径、`..`、`tee`、从文件读取选项）。需要 `ffmpeg` 权限，否则该字段被拒绝（按 `onFailure` 处理）。没有墙钟上限，只有暂停或删除任务才会取消它。 |
+| `ffmpegArgs` | 声明式：替换 FluxDown 默认的 `-map … -c copy`。FluxDown 在独立工作区执行 `ffmpeg -y -i <video> [-i <audio>] <ffmpegArgs> -f <format> <临时输出>`，只定稿这份临时输出。流选择与编解码完全由你的参数决定，所以可以转码。最多 512 项，规则与 `flux.ffmpeg` 相同（禁网络协议、绝对路径、`..`、`tee`、从文件读取选项）。需要 `ffmpeg` 权限，否则该字段被拒绝（按 `onFailure` 处理）。没有墙钟上限，只有暂停或删除任务才会取消它。 |
 
 认识的扩展名与复用器：`mp4`→`mp4`、`m4v`→`mp4`、`mov`→`mov`、`m4a`→`ipod`、`3gp`→`3gp`、`mkv`→`matroska`、`mka`→`matroska`、`webm`→`webm`、`ts`→`mpegts`、`flv`→`flv`、`avi`→`avi`、`mp3`→`mp3`、`aac`→`adts`、`ogg`→`ogg`、`opus`→`opus`、`flac`→`flac`、`wav`→`wav`。扩展名为 `[a-z0-9]{1,8}`，不区分大小写。
 
@@ -120,10 +120,10 @@ defineInterceptors({
 
 - 多个插件按 identity 升序依次调用。后一个插件看到的 `ctx.output` 已叠加前面插件的声明式覆盖。**第一个返回 `output` 的插件**胜出，之后的插件不再调用。
 - 自定义 `ffmpegArgs` 或显式容器封装失败时，会在活动日志里记一条，并退回全局设置对应的方案。
-- 不合法的 `output`（路径不安全、不在 `saveDir` 内、不是普通文件、或就是输入文件本身）按 `onFailure` 处理。
+- 不合法的 `output`（如暂存的输入轨道、路径不安全或不是普通文件）按 `onFailure` 处理。
 - 带 `ffmpeg` 或 `ytdlp` 权限的插件，在 `remux` 与 `finalize` 一样使用外部工具长预算（墙钟约 30 分钟）；其他插件按 `interceptors.timeoutMs`。
-- `flux.ffmpeg` / `flux.ffprobe`（需 `ffmpeg` 权限）与 `flux.task.recordArtifact` 在 `remux` 可用，牢笼根为 `ctx.saveDir`。
-- `remux` 期间暂停或删除任务会中止插件调用并杀掉它的 ffmpeg 进程；`video` / `audio` 输入保留供下次续传，`scratchDir` 被删除。
+- `flux.ffmpeg` / `flux.ffprobe`（需 `ffmpeg` 权限）在 `ctx.saveDir` 内工作；`flux.task.recordArtifact` 仍登记 `ctx.task.saveDir` 中的文件。
+- `remux` 期间暂停或删除任务会中止插件调用并杀掉它的 ffmpeg 进程。原始轨道保留供下次续传，独立工作目录会被删除。
 
 ## `RequestPatch`
 

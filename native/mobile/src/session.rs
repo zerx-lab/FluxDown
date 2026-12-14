@@ -267,6 +267,7 @@ pub(crate) fn routed_create_params(
     route: Option<&CategoryRouteDto>,
 ) -> DaemonCreateTaskParams {
     let unattended = request.unattended;
+    let fresh_download = request.fresh_download;
     let name_is_hint = request.name_is_hint;
     let (request, category_route) = routed_request(request, route);
     DaemonCreateTaskParams {
@@ -274,7 +275,7 @@ pub(crate) fn routed_create_params(
         torrent_blob_id: None,
         // 交互式：声明了 client.selections，需要选择时请求会推到本 UI；免打扰由调用方声明。
         unattended,
-        fresh_download: false,
+        fresh_download,
         hint_file_size: None,
         name_hint: None,
         name_is_hint,
@@ -651,6 +652,7 @@ mod tests {
             save_site_auth: true,
             unattended: false,
             offered_save_dir: None,
+            fresh_download: false,
             name_is_hint: false,
         }
     }
@@ -769,6 +771,18 @@ mod tests {
         assert!(!routed("", None).unattended);
     }
 
+    #[tokio::test]
+    async fn task_create_forwards_fresh_download_to_the_daemon() {
+        let (session, recorder, _link) = ready().await;
+        recorder.reply("daemon.task.create", Ok(json!({ "taskId": "new-1" })));
+        let mut req = request("https://example.com/a.zip");
+        req.fresh_download = true;
+        session.create_task(req).await.expect("re-download");
+        let calls = recorder.calls();
+        assert_eq!(calls[0].0, "daemon.task.create");
+        assert_eq!(calls[0].1["freshDownload"], true);
+    }
+
     async fn ready() -> (Arc<HostSession>, Arc<Recorder>, LinkHandle) {
         let (session, link) = session_with_recorder().await;
         let recorder = Arc::clone(&link.recorder);
@@ -805,12 +819,13 @@ mod tests {
             DAEMON_TASK_CREATE, DAEMON_TASK_EDIT_INFO, DAEMON_TASK_RESTART_FILE,
         };
 
-        for (reply, recreate, explicit) in [
-            (json!({"ok": true}), false, None),
-            (json!(false), false, Some(false)),
-            (json!(true), true, Some(false)),
-            (json!(true), true, Some(true)),
-            (json!(true), true, None),
+        for (reply, expected_id, explicit) in [
+            (json!({"ok": true}), Some("finished"), None),
+            (json!(false), Some("finished"), Some(false)),
+            (json!({"ok": false}), None, Some(false)),
+            (json!(true), Some("replacement"), Some(false)),
+            (json!(true), Some("replacement"), Some(true)),
+            (json!(true), Some("replacement"), None),
         ] {
             let (session, recorder, _link) = ready().await;
             let browser_source = json!({
@@ -829,9 +844,11 @@ mod tests {
             original.save_dir = "/archive".to_owned();
             let actual = session
                 .redownload_task("finished".to_owned(), original)
-                .await
-                .expect("redownload");
-            assert_eq!(actual, if recreate { "replacement" } else { "finished" });
+                .await;
+            match expected_id {
+                Some(id) => assert_eq!(actual.expect("redownload"), id),
+                None => assert!(actual.is_err(), "refused restart reported success"),
+            }
             let calls = recorder.calls();
             assert_eq!(
                 calls[..2],
@@ -846,6 +863,7 @@ mod tests {
                     ),
                 ],
             );
+            let recreate = expected_id == Some("replacement");
             if recreate {
                 let (method, params) = &calls[2];
                 assert_eq!(method, DAEMON_TASK_CREATE);

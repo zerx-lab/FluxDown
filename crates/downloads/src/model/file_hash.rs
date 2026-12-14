@@ -8,6 +8,23 @@ use fluxdown_protocol::HASH_ALGORITHMS;
 /// 尚未计算、或当前记录的算法无法识别时，算法选择的缺省值。
 pub(crate) const DEFAULT_HASH_ALGORITHM: &str = "sha256";
 
+/// Length of a bare hexadecimal digest for a supported algorithm.
+pub(crate) fn expected_hash_length(algo: &str) -> Option<usize> {
+    match algo {
+        "md5" => Some(32),
+        "sha1" => Some(40),
+        "sha256" => Some(64),
+        "sha512" => Some(128),
+        _ => None,
+    }
+}
+
+/// Preflight only; the host validates the input and reads the file independently.
+pub(crate) fn is_expected_hash(algo: &str, hex: &str) -> bool {
+    let hex = hex.trim();
+    expected_hash_length(algo) == Some(hex.len()) && hex.bytes().all(|ch| ch.is_ascii_hexdigit())
+}
+
 /// 算法展示名。已知算法（[`HASH_ALGORITHMS`]）给出规范名；其余把输入原样大写。
 #[must_use]
 pub(crate) fn hash_algorithm_label(algo: &str) -> String {
@@ -86,7 +103,7 @@ fn canonical_algorithm(algo: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_hash_matches_checksum, hash_algorithm_label};
+    use super::{file_hash_matches_checksum, hash_algorithm_label, is_expected_hash};
 
     const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const HEX_UPPER: &str = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
@@ -135,6 +152,20 @@ mod tests {
             file_hash_matches_checksum(&format!("sha256={HEX}"), "sha256=sha256:"),
             None
         );
+    }
+
+    #[test]
+    fn expected_hash_input_uses_the_chosen_algorithm_and_bare_hex() {
+        assert!(is_expected_hash("sha256", &format!("  {HEX_UPPER}\t")));
+        assert!(is_expected_hash("sha512", &"ab".repeat(64)));
+        assert!(!is_expected_hash("sha1", &"a".repeat(39)));
+        assert!(!is_expected_hash("md5", HEX));
+        assert!(!is_expected_hash("md5", &"０".repeat(32)));
+        assert!(!is_expected_hash("sha256", &format!("sha256:{HEX}")));
+        assert!(!is_expected_hash(
+            "sha256",
+            &format!("{} a", "a".repeat(62))
+        ));
     }
 
     #[test]
