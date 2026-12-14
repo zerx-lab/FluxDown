@@ -15,13 +15,13 @@ use super::error::{LinkError, LinkResult};
 
 /// 出站请求共用的 HTTP 客户端：不走系统代理（回环 / 局域网直连），**不跟随重定向**
 /// （对 POST 的 301/302 静默改成 GET 会把「地址填成 http 而对端要求 https」伪装成别的错误）。
-#[must_use]
-pub fn http_client() -> reqwest::Client {
+pub(crate) fn http_client() -> LinkResult<reqwest::Client> {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .map_err(|error| LinkError::Io(error_chain(&error)))
 }
 
 /// 展开错误的整条 `source()` 链（`error sending request: … : connection refused`），

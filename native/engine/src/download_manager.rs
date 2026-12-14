@@ -992,8 +992,8 @@ async fn directory_has_real_data(path: &Path) -> bool {
     }
 }
 
-/// 文件跟踪：探测单个路径是否已丢失。`Some(true)`=确证不存在、`Some(false)`=
-/// 存在、`None`=不可判定（I/O 错误 / 超时 / 权限）。调用方对 `None` 保持原
+/// 文件跟踪：返回（已丢失，是否为目录），`None` 表示本次无法判断。
+/// 出现 I/O 错误、超时或权限不足时保持原
 /// 标志不变，避免把「临时不可访问」误判为「已删除」（防误报）；掉盘等瞬时
 /// 误报由「双向自愈」（下轮探到存在即翻回）兜底。
 async fn probe_artifact(path: &Path) -> Option<(bool, bool)> {
@@ -23151,7 +23151,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // 文件跟踪（FluxDown #11）：task_target_path / probe_missing / scan_missing_files
+    // 文件跟踪（FluxDown #11）：task_target_path / probe_artifact / scan_missing_files
     // -------------------------------------------------------------------------
 
     /// FluxDown #11：空名与路径穿越/绝对路径必须解析为 `None`——无法安全判定

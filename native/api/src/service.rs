@@ -104,6 +104,55 @@ pub trait ApiHost: Send + Sync {
     /// 直接创建下载任务（不弹确认框），返回新任务 ID。
     async fn create_task(&self, req: CreateTaskRequest) -> Result<String, ApiError>;
 
+    /// 创建任务，`unattended` 为真时由引擎自动选择文件与画质。
+    ///
+    /// ```
+    /// # use fluxdown_api::service::{ApiError, ApiHost};
+    /// # use fluxdown_protocol::CreateTaskRequest;
+    /// # async fn create(host: &dyn ApiHost, request: CreateTaskRequest) -> Result<String, ApiError> {
+    /// host.create_task_unattended(request, true).await
+    /// # }
+    /// ```
+    async fn create_task_unattended(
+        &self,
+        _req: CreateTaskRequest,
+        _unattended: bool,
+    ) -> Result<String, ApiError> {
+        Err(ApiError::Internal(
+            "unattended task creation not supported by this host".to_owned(),
+        ))
+    }
+
+    /// 当前仍在等待答复的选择请求快照。
+    ///
+    /// ```
+    /// # use fluxdown_api::service::ApiHost;
+    /// # fn waiting(host: &dyn ApiHost, task_id: &str) -> bool {
+    /// host.pending_selections().iter().any(|s| s.task_id == task_id)
+    /// # }
+    /// ```
+    fn pending_selections(&self) -> Vec<SelectionRequestDto> {
+        Vec::new()
+    }
+
+    /// 按请求 ID 提交一次选择，过期或已答复的请求由宿主拒绝。
+    ///
+    /// ```
+    /// # use fluxdown_api::service::{ApiError, ApiHost};
+    /// # use fluxdown_protocol::{SelectionRequestDto, SelectionResolutionDto};
+    /// # async fn accept_default(host: &dyn ApiHost, request: SelectionRequestDto) -> Result<(), ApiError> {
+    /// host.resolve_selection(SelectionResolutionDto {
+    ///     request_id: request.request_id,
+    ///     outcome: request.default_choice,
+    /// }).await
+    /// # }
+    /// ```
+    async fn resolve_selection(&self, _resolution: SelectionResolutionDto) -> Result<(), ApiError> {
+        Err(ApiError::Internal(
+            "selection resolution not supported by this host".to_owned(),
+        ))
+    }
+
     /// 删除任务。`delete_files = true` 时同时删除磁盘文件。
     async fn delete_task(&self, task_id: &str, delete_files: bool) -> Result<(), ApiError>;
 

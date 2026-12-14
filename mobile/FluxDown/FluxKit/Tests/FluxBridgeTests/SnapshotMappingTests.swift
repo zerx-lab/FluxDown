@@ -69,6 +69,7 @@ struct SnapshotMappingTests {
             duplicateDownload: false, requestMethod: ""
         )
         let task = dto.domain
+        #expect(task.isDirectory)
         #expect(task.btSequential && !task.btFirstLastPiecesFirst)
         #expect(task.btDownloadLimitBps == 3_000_000_000)
         #expect(task.seedUploadLimitBps == 51_200)
@@ -80,6 +81,7 @@ struct SnapshotMappingTests {
         unlimited.btSuperSeeding = false
         unlimited.isDirectory = false
         let plain = unlimited.domain
+        #expect(!plain.isDirectory)
         #expect(plain.btDownloadLimitBps == 0 && plain.seedUploadLimitBps == 0 && !plain.btSuperSeeding)
         #expect(!plain.isDirectory)
     }

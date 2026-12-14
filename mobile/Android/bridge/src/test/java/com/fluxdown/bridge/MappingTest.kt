@@ -401,6 +401,12 @@ class MappingTest {
         sections = emptyMap(),
     )
 
+    @Test
+    fun taskMappingPreservesDirectoryFlag() {
+        assertFalse(task(status = 3, seeding = 0).toCore().isDirectory)
+        assertTrue(task(status = 3, seeding = 0, isDirectory = true).toCore().isDirectory)
+    }
+
     private fun task(
         status: Int,
         seeding: Int,

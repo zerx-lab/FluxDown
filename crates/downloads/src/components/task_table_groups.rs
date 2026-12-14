@@ -322,6 +322,15 @@ impl DownloadTableDelegate {
         GroupAggregate::of(local.iter().filter(|task| task.group_id == group_id)).counts
     }
 
+    /// 组内至少一个成员可「复制文件」（已完成且产物仍在）：组右键菜单的显示条件。
+    /// 点击只复制这些成员，部分完成的组也能用。
+    pub(super) fn group_has_copyable_member(&self, group_id: &str) -> bool {
+        let local = self.store.local();
+        local
+            .iter()
+            .any(|task| crate::pages::task_copy::group_member_copyable(task, group_id))
+    }
+
     fn group_ix(&self, group_id: &str) -> Option<usize> {
         self.group_rows
             .iter()

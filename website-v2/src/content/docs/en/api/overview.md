@@ -128,15 +128,17 @@ FluxDown speaks [MCP](https://modelcontextprotocol.io) over HTTP, so AI clients 
 
 MCP is JSON-RPC 2.0 over one HTTP endpoint (not REST) — every operation is one POST to `/mcp`, distinguished by the `method` in the body, using the stateless subset of the Streamable HTTP transport: requests get an `application/json` response, notifications get `202 Accepted`, and no session id is tracked. Authenticate with `Authorization: Bearer <token>` (or `X-FluxDown-Token`); the spec permits a static bearer token for internal deployments in place of OAuth 2.1.
 
-### Tools
+### Tools (14)
 
 A client calls `tools/list` to discover these at runtime (each ships a full JSON Schema for its arguments), then `tools/call` to invoke one:
 
 | Tool | What it does | Arguments |
 |---|---|---|
-| `download_add` | Create a download task (HTTP/HTTPS/FTP/magnet/BitTorrent). Returns the new task id. | `url` (required); optional `fileName`, `saveDir`, `segments`, `proxyUrl`, `cookies`, `referrer`, `userAgent`, `queueId`, `checksum` |
+| `download_add` | Create a download task (HTTP/HTTPS/FTP/magnet/BitTorrent). Returns the new task id. | Required `url`. Optional `fileName`, `saveDir`, `segments`, `proxyUrl`, `cookies`, `referrer`, `userAgent`, `queueId`, `checksum`, `autoSelect` (boolean, defaults to `false`) |
 | `download_list` | List tasks, optionally filtered by status. | `status` (optional: `all`/`pending`/`downloading`/`paused`/`completed`/`error`/`preparing`) |
-| `download_get` | Get one task's full detail by id. | `taskId` (required) |
+| `download_get` | Return `{ task, pendingSelection }`. A task with status 5 (Preparing) is waiting for input if `pendingSelection` is non-null. | `taskId` (required) |
+| `download_selection_list` | Return `{ selections, count }` for pending requests. | Optional `taskId` |
+| `download_selection_resolve` | Answer a pending request. Returns `{ resolved: requestId }`. | Required `taskId`, `requestId`. For HLS or variants, supply `optionIndex`. For BT, use `fileIndices` (omit or pass `[]` for all files), optional `saveDir` and `customName`. |
 | `download_pause` | Pause a task. | `taskId` (required) |
 | `download_resume` | Resume a paused task. | `taskId` (required) |
 | `download_pause_all` | Pause all active tasks (pending / downloading / preparing). | none |
@@ -144,6 +146,9 @@ A client calls `tools/list` to discover these at runtime (each ships a full JSON
 | `download_remove` | Delete a task, optionally removing the file on disk. | `taskId` (required); optional `deleteFiles` (bool) |
 | `download_verify` | Compare a completed file with an expected digest; returns `fileHash` and `matches` as described above. A mismatch is not a tool error. | `taskId`, `algorithm`, `expectedHex` (all required) |
 | `queue_list` | List all named queues and their config. | none |
+| `rss_list` | List RSS subscriptions and their current state. | none |
+| `rss_add` | Subscribe to a feed. | Required `url`. Optional `name`, `queueId`, `saveDir`, `intervalMinutes`, `autoDownload`. |
+| `rss_remove` | Remove a subscription and its collected items. | Required `sourceId` |
 
 These tools use the same download host as the management API, so MCP and REST clients see the same tasks and queues.
 

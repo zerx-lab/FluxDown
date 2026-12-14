@@ -141,6 +141,14 @@ impl ApiHost for AgentApiHost {
     }
 
     async fn create_task(&self, request: CreateTaskRequest) -> Result<String, ApiError> {
+        self.create_task_unattended(request, false).await
+    }
+
+    async fn create_task_unattended(
+        &self,
+        request: CreateTaskRequest,
+        unattended: bool,
+    ) -> Result<String, ApiError> {
         let result: Value = self
             .rpc(
                 method::DAEMON_TASK_CREATE,
@@ -160,6 +168,18 @@ impl ApiHost for AgentApiHost {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| ApiError::Internal("daemon returned no taskId".to_owned()))
+    }
+
+    fn pending_selections(&self) -> Vec<SelectionRequestDto> {
+        self.events
+            .inspect(|snapshot| snapshot.daemon.pending_selections.clone())
+    }
+
+    async fn resolve_selection(&self, resolution: SelectionResolutionDto) -> Result<(), ApiError> {
+        let _: Value = self
+            .rpc(method::DAEMON_SELECTION_RESOLVE, resolution)
+            .await?;
+        Ok(())
     }
 
     async fn delete_task(&self, task_id: &str, delete_files: bool) -> Result<(), ApiError> {

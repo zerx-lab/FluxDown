@@ -88,6 +88,14 @@ pub enum LinkError {
     #[error("link io error: {0}")]
     Io(String),
 
+    /// The authenticated receiver confirmed that it did not send the daemon request.
+    #[error("link dispatch did not reach the receiving daemon")]
+    DispatchNotDelivered,
+
+    /// A task request may have reached the peer, but delivery could not be verified.
+    #[error("link dispatch delivery uncertain: {0}")]
+    DispatchDeliveryUncertain(#[source] Box<Self>),
+
     /// 该宿主未启用设备互联能力。
     #[error("device link not available on this host")]
     Unavailable,
