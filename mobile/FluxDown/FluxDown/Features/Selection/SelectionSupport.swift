@@ -162,7 +162,7 @@ struct SelectionTaskRow: View {
     var body: some View {
         if let task {
             HStack(spacing: 12) {
-                KindIcon(kind: task.protocol == .bt ? .torrent : FileKind.from(fileName: task.fileName), size: 36)
+                KindIcon(kind: task.isDirectory ? .directory : task.protocol == .bt ? .torrent : FileKind.from(fileName: task.fileName), size: 36)
                 Text(task.fileName)
                     .font(.subheadline.monospaced())
                     .lineLimit(1)

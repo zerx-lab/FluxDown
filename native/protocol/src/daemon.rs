@@ -1938,6 +1938,9 @@ pub struct TaskDto {
     /// 文件跟踪：completed 任务的目标文件是否已丢失（被删除/移动）。默认 false。
     #[serde(default, skip_serializing_if = "is_false")]
     pub file_missing: bool,
+    /// The completed primary artifact is a directory; never inferred from its name.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_directory: bool,
     /// 任务结束时间，Unix 秒级时间戳（空 = 尚未完成）。
     /// 记录下载真正完成（status→3）的时刻，不含插件 hook 后处理耗时。
     #[serde(default, skip_serializing_if = "String::is_empty")]

@@ -9,6 +9,15 @@ use crate::model::{
 use crate::rss::model::{RssItemInfo, RssSourceInfo};
 use crate::transfer_activity::TaskRuntime;
 
+/// A directory observation for a specific completed artifact, not a task-table upsert.
+#[derive(Debug, Clone)]
+pub struct TaskDirectoryUpdate {
+    pub task_id: String,
+    pub save_dir: String,
+    pub file_name: String,
+    pub is_directory: bool,
+}
+
 /// 引擎运行期间产生的、宿主需要感知的事件。
 ///
 /// `#[non_exhaustive]`:未来新增变体不算破坏性变更,强制所有 match 都带
@@ -164,6 +173,9 @@ pub enum EngineEvent {
     /// false=恢复存在）。仅携带发生变化的任务 `(task_id, missing)`，避免重发
     /// 整表快照导致活跃下载 UI 闪烁。
     FileMissingChanged(Vec<(String, bool)>),
+
+    /// Directory corrections from the detached scan; ignore unknown or renamed tasks.
+    TaskDirectoriesChanged(Vec<TaskDirectoryUpdate>),
 
     /// 插件因连续超时/超内存被自动熔断禁用。宿主据此提示用户
     /// （兼容 WebSocket 事件为 `pluginAutoDisabled`）。

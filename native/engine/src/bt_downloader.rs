@@ -7465,6 +7465,8 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             // 其余登记为产物，「删除任务并删除文件」才能清干净。
                             if all_ok {
                                 shared_bt.clear_verified_staging(&task_id).await;
+                                db.update_task_directory(&task_id, task_owned_container)
+                                    .await?;
                                 for name in &flat_artifact_names {
                                     db.add_task_artifact(&task_id, name).await?;
                                 }
