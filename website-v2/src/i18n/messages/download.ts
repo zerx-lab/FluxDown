@@ -186,7 +186,7 @@ export const download = defineMessages("download", {
       detecting: "正在识别你的平台…",
       downloadFor: (os: string) => `下载 ${os} 版`,
       noBuild: (os: string) => `暂无 ${os} 版本,查看全部平台`,
-      alt: (label: string) => `需要 ${label} 版?`,
+      alt: (label: string) => label.endsWith("版") ? `需要${label}？` : `需要 ${label} 版？`,
       pressD: "按 D 开始下载",
       version: "版本",
       size: "大小",
