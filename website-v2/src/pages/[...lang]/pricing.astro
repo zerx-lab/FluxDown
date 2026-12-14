@@ -84,8 +84,14 @@ const serif = (s: string) => s.replace(/<em>(.*?)<\/em>/g, '<span class="serif">
       background: var(--accent);
     }
     .cells.plan-list {
+      container-type: inline-size;
       display: flex;
       flex-wrap: wrap;
+    }
+    @container (inline-size < calc(60rem + 2px)) {
+      .plan-list > .cell:first-child:nth-last-child(odd) {
+        flex-basis: 100%;
+      }
     }
     .plan-list > .cell {
       flex: 1 1 20rem;

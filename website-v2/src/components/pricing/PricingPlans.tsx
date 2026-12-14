@@ -54,14 +54,12 @@ export default function PricingPlans({ lang, downloadHref, sourceHref }: Props) 
   }, []);
 
   const cells: ReactNode[] = [<AppCell key="app" lang={lang} downloadHref={downloadHref} sourceHref={sourceHref} />];
-  const cards: ReactNode[] = [];
   if (catalog.state === "loading") {
     cells.push(<SkeletonCell key="loading" label={t.loading} />);
   } else if (catalog.state === "ready") {
     for (const plan of catalog.plans) {
       if (plan.code === "free") continue;
-      const group = isCard(plan) ? cards : cells;
-      group.push(<CloudPlanCell key={`cloud-${plan.code}`} plan={plan} lang={lang} autoOpen={plan.code === linkPlan} />);
+      cells.push(<CloudPlanCell key={`cloud-${plan.code}`} plan={plan} lang={lang} autoOpen={plan.code === linkPlan} />);
     }
   } else {
     cells.push(
@@ -78,10 +76,7 @@ export default function PricingPlans({ lang, downloadHref, sourceHref }: Props) 
     );
   }
 
-  const cardT = pricing[lang].cards;
-
   return (
-    <>
     <div className="fig">
       <div className="fig-bar">
         <span>{t.figTag}</span>
@@ -90,18 +85,7 @@ export default function PricingPlans({ lang, downloadHref, sourceHref }: Props) 
       <div className="cells plan-list" aria-busy={catalog.state === "loading"}>
         {cells}
       </div>
-      <p className="border-t border-line px-5 py-3.5 text-center text-[13px] text-muted">{t.freeNote}</p>
     </div>
-    {cards.length > 0 && (
-      <section className="mt-12" aria-label={cardT.title}>
-        <h3 className="h3">{cardT.title}</h3>
-        <p className="mt-2 max-w-2xl text-sm leading-relaxed text-muted">{cardT.lede}</p>
-        <div className="fig mt-5">
-          <div className="cells plan-list">{cards}</div>
-        </div>
-      </section>
-    )}
-    </>
   );
 }
 

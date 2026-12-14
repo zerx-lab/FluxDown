@@ -4,13 +4,7 @@ import type { pricing } from "../../messages/pricing";
 export default {
   meta: {
     title: "Harga — FluxDown",
-    description:
-      "Paket permanen cloud premium FluxDown. Aplikasi desktopnya tetap gratis dan open source.",
-  },
-  cards: {
-    title: "Kartu keanggotaan",
-    lede: "Bayar untuk satu periode, perpanjang secara manual. Tidak ada perpanjangan otomatis dan tidak ada penagihan otomatis; ketika kartu kedaluwarsa, Anda akan kembali ke manfaat dari paket permanen Anda.",
-    period: (n: number) => `per ${n} hari`,
+    description: "Paket permanen cloud premium FluxDown. Aplikasi desktopnya tetap gratis dan open source.",
   },
   hero: {
     eyebrow: "Harga",
@@ -60,7 +54,6 @@ export default {
         "Berfungsi di semua perangkat Anda",
       ],
     },
-    freeNote: "Paket awan permanen hanya mencakup layanan awan — aplikasi FluxDown sendiri gratis dan open source.",
   },
   compare: {
     eyebrow: "Bandingkan",

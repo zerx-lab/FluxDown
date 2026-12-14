@@ -4,13 +4,7 @@ import type { pricing } from "../../messages/pricing";
 export default {
   meta: {
     title: "Preise — FluxDown",
-    description:
-      "FluxDown Premium Cloud Dauerpläne. Die Desktop-App selbst bleibt kostenlos und quelloffen.",
-  },
-  cards: {
-    title: "Mitgliedskarten",
-    lede: "Bezahlen Sie jeweils für einen Zeitraum, Erneuerung manuell. Es gibt keine automatische Verlängerung und keine automatische Abbuchung; nach Ablauf der Karte greifen die Vorteile Ihres Dauerplans wieder.",
-    period: (n: number) => `pro ${n} Tage`,
+    description: "FluxDown Premium Cloud Dauerpläne. Die Desktop-App selbst bleibt kostenlos und quelloffen.",
   },
   hero: {
     eyebrow: "Preise",
@@ -60,7 +54,6 @@ export default {
         "Funktioniert auf all Ihren Geräten",
       ],
     },
-    freeNote: "Permanente Cloud-Pläne decken nur Cloud-Dienste ab – die FluxDown-App selbst ist kostenlos und quelloffen.",
   },
   compare: {
     eyebrow: "Vergleichen",

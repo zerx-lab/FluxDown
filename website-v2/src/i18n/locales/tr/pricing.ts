@@ -4,13 +4,7 @@ import type { pricing } from "../../messages/pricing";
 export default {
   meta: {
     title: "Fiyatlandırma — FluxDown",
-    description:
-      "FluxDown premium bulut kalıcı planları. Masaüstü uygulaması ise ücretsiz ve açık kaynaklı olarak kalmaya devam ediyor.",
-  },
-  cards: {
-    title: "Üyelik kartları",
-    lede: "Her seferinde bir dönem için ödeme yapın, yenilemeyi manuel olarak gerçekleştirin. Otomatik yenileme veya otomatik ücretlendirme yoktur; kartın süresi dolduğunda kalıcı planınızın avantajlarına geri dönüyorsunuz.",
-    period: (n: number) => `her ${n} gün için`,
+    description: "FluxDown premium bulut kalıcı planları. Masaüstü uygulaması ise ücretsiz ve açık kaynaklı olarak kalmaya devam ediyor.",
   },
   hero: {
     eyebrow: "Fiyatlandırma",
@@ -60,7 +54,6 @@ export default {
         "Tüm cihazlarınızda çalışır",
       ],
     },
-    freeNote: "Kalıcı bulut planları yalnızca bulut hizmetlerini kapsar — FluxDown uygulamasının kendisi ücretsiz ve açık kaynaklıdır.",
   },
   compare: {
     eyebrow: "Karşılaştır",

@@ -4,13 +4,7 @@ import type { pricing } from "../../messages/pricing";
 export default {
   meta: {
     title: "Preços — FluxDown",
-    description:
-      "Planos permanentes da nuvem premium do FluxDown. O aplicativo de desktop continua gratuito e de código aberto.",
-  },
-  cards: {
-    title: "Cartões de assinatura",
-    lede: "Pague por um período de cada vez, renove manualmente. Não há renovação automática nem cobrança recorrente; quando o cartão expira, você volta aos benefícios do seu plano permanente.",
-    period: (n: number) => `por ${n} dias`,
+    description: "Planos permanentes da nuvem premium do FluxDown. O aplicativo de desktop continua gratuito e de código aberto.",
   },
   hero: {
     eyebrow: "Preços",
@@ -60,7 +54,6 @@ export default {
         "Funciona em todos os seus dispositivos",
       ],
     },
-    freeNote: "Os planos permanentes de nuvem cobrem apenas os serviços na nuvem — o aplicativo FluxDown em si é gratuito e de código aberto.",
   },
   compare: {
     eyebrow: "Comparar",

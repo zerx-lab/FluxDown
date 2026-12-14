@@ -4,13 +4,7 @@ import type { pricing } from "../../messages/pricing";
 export default {
   meta: {
     title: "Tarification — FluxDown",
-    description:
-      "Plans permanents cloud premium de FluxDown. L’application de bureau reste gratuite et open source.",
-  },
-  cards: {
-    title: "Cartes d’adhésion",
-    lede: "Payez pour une période à la fois, renouvelez manuellement. Il n’y a pas de renouvellement automatique ni de prélèvement automatique ; lorsque la carte expire, vous revenez aux avantages de votre plan permanent.",
-    period: (n: number) => `par ${n} jours`,
+    description: "Plans permanents cloud premium de FluxDown. L’application de bureau reste gratuite et open source.",
   },
   hero: {
     eyebrow: "Tarification",
@@ -60,7 +54,6 @@ export default {
         "Fonctionne sur tous vos appareils",
       ],
     },
-    freeNote: "Les abonnements permanents au cloud ne couvrent que les services cloud — l'application FluxDown elle-même est gratuite et open source.",
   },
   compare: {
     eyebrow: "Comparer",

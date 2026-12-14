@@ -4,13 +4,7 @@ import type { pricing } from "../../messages/pricing";
 export default {
   meta: {
     title: "가격 — FluxDown",
-    description:
-      "FluxDown 프리미엄 클라우드 영구 플랜. 데스크톱 앱 자체는 무료이며 오픈 소스로 유지됩니다.",
-  },
-  cards: {
-    title: "멤버십 카드",
-    lede: "한 번에 한 기간씩 결제하고, 수동으로 갱신하세요. 자동 갱신이나 자동 청구는 없습니다; 멤버십 카드가 만료되면 귀하는 영구 플랜의 혜택으로 돌아갑니다.",
-    period: (n: number) => `${n}일당`,
+    description: "FluxDown 프리미엄 클라우드 영구 플랜. 데스크톱 앱 자체는 무료이며 오픈 소스로 유지됩니다.",
   },
   hero: {
     eyebrow: "가격",
@@ -60,7 +54,6 @@ export default {
         "모든 기기에서 작동",
       ],
     },
-    freeNote: "영구 클라우드 요금제는 클라우드 서비스만을 대상으로 합니다 — FluxDown 앱 자체는 무료이며 오픈 소스입니다.",
   },
   compare: {
     eyebrow: "비교하기",

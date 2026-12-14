@@ -4,13 +4,7 @@ import type { pricing } from "../../messages/pricing";
 export default {
   meta: {
     title: "Prijzen — FluxDown",
-    description:
-      "Permanente cloudabonnementen voor FluxDown Premium. De desktopapp blijft gratis en open source.",
-  },
-  cards: {
-    title: "Lidmaatschapskaarten",
-    lede: "Betaal per periode, verleng handmatig. Er is geen automatische verlenging en geen automatische afschrijving; bij het verstrijken van de kaart val je terug naar de voordelen van je permanente abonnement.",
-    period: (n: number) => `per ${n} dagen`,
+    description: "Permanente cloudabonnementen voor FluxDown Premium. De desktopapp blijft gratis en open source.",
   },
   hero: {
     eyebrow: "Prijzen",
@@ -60,7 +54,6 @@ export default {
         "Werkt op al uw apparaten",
       ],
     },
-    freeNote: "Permanente cloudabonnementen omvatten alleen clouddiensten — de FluxDown-app zelf is gratis en open source.",
   },
   compare: {
     eyebrow: "Vergelijken",

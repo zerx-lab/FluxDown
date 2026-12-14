@@ -5,18 +5,12 @@ export const pricing = defineMessages("pricing", {
   en: {
     meta: {
       title: "Pricing — FluxDown",
-      description:
-        "FluxDown premium cloud permanent plans. The desktop app itself stays free and open source.",
-    },
-    cards: {
-      title: "Membership cards",
-      lede: "Pay for a period at a time, renew manually. There is no auto-renewal and no automatic charge; when the card expires you fall back to your permanent plan's benefits.",
-      period: (n: number) => `per ${n} days`,
+      description: "Compare FluxDown’s free desktop app and fixed-term or lifetime cloud plans.",
     },
     hero: {
       eyebrow: "Pricing",
-      title: "Core cloud: <em>pay once</em>",
-      lede: "The app is free and open source. Core cloud is sold as permanent plans — pay once, unlock on all your devices.",
+      title: "Choose your <em>plan</em>",
+      lede: "The desktop app is free and open source. Choose fixed-term or lifetime access to cloud features across your devices.",
       why: "Why paid plans?",
       vote: "Vote on the price",
     },
@@ -61,7 +55,6 @@ export const pricing = defineMessages("pricing", {
           "Works on all your devices",
         ],
       },
-      freeNote: "Permanent cloud plans only cover cloud services — the FluxDown app itself is free and open source.",
     },
     compare: {
       eyebrow: "Compare",
@@ -92,15 +85,15 @@ export const pricing = defineMessages("pricing", {
           desc: "Sign-in is entirely optional — every core download feature works without an account. An account only powers cloud extras.",
         },
         {
-          title: "Permanent plans",
-          desc: "A permanent plan is bought once in a single payment — no recurring fee, no renewal — and covers account, sync, task dispatch and similar core cloud. Purchased benefits stay on the account.",
+          title: "Plan duration",
+          desc: "Pay once for lifetime access or renew a fixed-term plan manually.",
         },
         {
           title: "Add-ons sold separately",
           desc: "Storage and other features whose cost scales with usage may be billed separately and will be announced beforehand.",
         },
       ],
-      refund: "Every order (permanent plan or membership card) can be fully refunded within 7 days of payment; nothing ever auto-renews.",
+      refund: "You can request a full refund within 7 days of payment. ",
       refundLink: "Billing & refund terms",
     },
     voteCta: {
@@ -212,17 +205,12 @@ export const pricing = defineMessages("pricing", {
   zh: {
     meta: {
       title: "定价 — FluxDown",
-      description: "FluxDown 高级云端永久套餐。桌面应用本体永久免费开源。",
-    },
-    cards: {
-      title: "会员卡",
-      lede: "按周期购买，手动续费，不会自动续费或自动扣款；到期后自动回到永久套餐的权益。",
-      period: (n: number) => `每 ${n} 天`,
+      description: "比较 FluxDown 免费桌面版和云端套餐，选择按期使用或永久买断。",
     },
     hero: {
       eyebrow: "定价",
-      title: "基础云端，<em>一次买断</em>",
-      lede: "应用本体免费开源。基础云端以永久套餐售卖——一次付费，全设备解锁。",
+      title: "选择适合你的<em>套餐</em>",
+      lede: "桌面应用免费开源。云端功能支持按期购买或永久买断，所有设备通用。",
       why: "为什么要收费？",
       vote: "为价格投票",
     },
@@ -262,7 +250,6 @@ export const pricing = defineMessages("pricing", {
         lifetimeDesc: "一次付费，解锁当前基础云端能力。全设备可用。",
         lifetimeFeatures: ["一次付费，永久使用当前基础云端", "包含当前全部基础云端能力", "已购功能持续可用", "所有设备通用"],
       },
-      freeNote: "永久套餐只针对云端服务——FluxDown 应用本体免费开源。",
     },
     compare: {
       eyebrow: "对比",
@@ -293,15 +280,15 @@ export const pricing = defineMessages("pricing", {
           desc: "登录与账户完全可选——全部基础下载功能无需登录即可使用，账户只用于云端增值能力。",
         },
         {
-          title: "永久套餐",
-          desc: "永久套餐一次付清、单笔扣款，无周期费用、无需续费，覆盖账号、同步、任务下发等基础云端；已购权益留在账户上。",
+          title: "套餐期限",
+          desc: "永久套餐一次买断，限期套餐可手动续费。",
         },
         {
           title: "附加另购",
           desc: "像网盘扩容这类跟着用量涨成本的功能，可能会单独收费，并会提前说明。",
         },
       ],
-      refund: "所有订单（永久套餐与会员卡）付款后 7 天内可申请全额退款；任何套餐都不会自动续费。",
+      refund: "付款后 7 天内可申请全额退款。",
       refundLink: "计费与退款条款",
     },
     voteCta: {

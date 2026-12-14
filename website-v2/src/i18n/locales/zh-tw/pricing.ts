@@ -4,13 +4,7 @@ import type { pricing } from "../../messages/pricing";
 export default {
   meta: {
     title: "定價 — FluxDown",
-    description:
-      "FluxDown 高級雲端永久方案。桌面應用程式本身仍為免費且開源。",
-  },
-  cards: {
-    title: "會員卡",
-    lede: "每次支付一段期間，需手動續訂。無自動續訂功能，也不會自動扣款；當會員卡到期時，您將回歸至您的永久方案所享有的權益。",
-    period: (n: number) => `每 ${n} 天`,
+    description: "FluxDown 高級雲端永久方案。桌面應用程式本身仍為免費且開源。",
   },
   hero: {
     eyebrow: "定價",
@@ -60,7 +54,6 @@ export default {
         "適用於您所有的裝置",
       ],
     },
-    freeNote: "永久雲端方案僅涵蓋雲端服務——FluxDown 應用程式本身是免費且開源的。",
   },
   compare: {
     eyebrow: "比較",

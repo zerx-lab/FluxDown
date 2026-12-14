@@ -4,13 +4,7 @@ import type { pricing } from "../../messages/pricing";
 export default {
   meta: {
     title: "Cennik — FluxDown",
-    description:
-      "Stałe plany premium w chmurze FluxDown. Aplikacja na komputer jest nadal darmowa i otwarta.",
-  },
-  cards: {
-    title: "Karty członkowskie",
-    lede: "Płać za jeden okres, odnawiaj ręcznie. Nie ma automatycznego przedłużania ani automatycznych opłat; po wygaśnięciu karty wracasz do korzyści związanym z Twoim stałym planem.",
-    period: (n: number) => `za ${n} dni`,
+    description: "Stałe plany premium w chmurze FluxDown. Aplikacja na komputer jest nadal darmowa i otwarta.",
   },
   hero: {
     eyebrow: "Cennik",
@@ -60,7 +54,6 @@ export default {
         "Działa na wszystkich urządzeniach",
       ],
     },
-    freeNote: "Trwałe plany chmurowe obejmują tylko usługi chmurowe — samo aplikacja FluxDown jest bezpłatna i otwarta.",
   },
   compare: {
     eyebrow: "Porównaj",

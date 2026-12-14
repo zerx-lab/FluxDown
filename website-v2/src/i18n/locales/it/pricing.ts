@@ -4,13 +4,7 @@ import type { pricing } from "../../messages/pricing";
 export default {
   meta: {
     title: "Prezzi — FluxDown",
-    description:
-      "Piani permanenti cloud premium di FluxDown. L'app desktop rimane gratuita e open source.",
-  },
-  cards: {
-    title: "Tessere abbonamento",
-    lede: "Paga per un periodo alla volta, rinnova manualmente. Non c'è rinnovo automatico né addebito ricorrente; quando la tessera scade, torni ai vantaggi del tuo piano permanente.",
-    period: (n: number) => `per ${n} giorni`,
+    description: "Piani permanenti cloud premium di FluxDown. L'app desktop rimane gratuita e open source.",
   },
   hero: {
     eyebrow: "Prezzi",
@@ -60,7 +54,6 @@ export default {
         "Funziona su tutti i tuoi dispositivi",
       ],
     },
-    freeNote: "I piani cloud permanenti coprono solo i servizi cloud: l'app FluxDown è gratuita e open source.",
   },
   compare: {
     eyebrow: "Confronta",

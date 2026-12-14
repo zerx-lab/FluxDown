@@ -4,13 +4,7 @@ import type { pricing } from "../../messages/pricing";
 export default {
   meta: {
     title: "価格 — FluxDown",
-    description:
-      "FluxDownプレミアムクラウドの永久プラン。デスクトップアプリ自体は無料かつオープンソースのままです。",
-  },
-  cards: {
-    title: "メンバーシップカード",
-    lede: "一度に一定期間分を支払い、手動で更新します。自動更新や自動課金はありません。カードの有効期限が切れると、永久プランの特典に戻ります。",
-    period: (n: number) => `${n}日ごと`,
+    description: "FluxDownプレミアムクラウドの永久プラン。デスクトップアプリ自体は無料かつオープンソースのままです。",
   },
   hero: {
     eyebrow: "価格",
@@ -60,7 +54,6 @@ export default {
         "お使いのすべてのデバイスで動作します",
       ],
     },
-    freeNote: "永久クラウドプランはクラウドサービスのみを対象としています — FluxDownアプリ自体は無料かつオープンソースです。",
   },
   compare: {
     eyebrow: "比較する",

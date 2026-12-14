@@ -4,13 +4,7 @@ import type { pricing } from "../../messages/pricing";
 export default {
   meta: {
     title: "Giá cả — FluxDown",
-    description:
-      "Các gói đám mây cao cấp vĩnh viễn của FluxDown. Ứng dụng desktop vẫn miễn phí và mã nguồn mở.",
-  },
-  cards: {
-    title: "Thẻ thành viên",
-    lede: "Thanh toán cho từng khoảng thời gian, gia hạn thủ công. Không có tính năng tự động gia hạn và không tự động trừ tiền; khi thẻ hết hạn, bạn sẽ quay lại với các quyền lợi của gói vĩnh viễn.",
-    period: (n: number) => `mỗi ${n} ngày`,
+    description: "Các gói đám mây cao cấp vĩnh viễn của FluxDown. Ứng dụng desktop vẫn miễn phí và mã nguồn mở.",
   },
   hero: {
     eyebrow: "Giá cả",
@@ -60,7 +54,6 @@ export default {
         "Hoạt động trên tất cả thiết bị của bạn",
       ],
     },
-    freeNote: "Các gói đám mây vĩnh viễn chỉ bao gồm dịch vụ đám mây — ứng dụng FluxDown hoàn toàn miễn phí và mã nguồn mở.",
   },
   compare: {
     eyebrow: "So sánh",
