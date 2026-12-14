@@ -52,12 +52,20 @@ impl LinkAuthReason {
     }
 }
 
-/// Confirmed and uncertain results of a silent external capture, including
-/// the untouched tail when the daemon stopped accepting requests.
+/// Results of a silent external capture, including any pending confirmations
+/// and the untouched tail when the daemon stopped accepting requests.
 #[derive(Debug, Default, serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureReceipt {
-    pub task_ids: Vec<String>,
+    /// One slot per input in input order. An item without a task ID has a null slot.
+    pub task_ids: Vec<Option<String>>,
+    /// Pending confirmations in input order. An item without a transaction ID has a null slot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transaction_ids: Option<Vec<Option<String>>>,
+    pub dispatched_count: usize,
+    pub failed_count: usize,
+    pub uncertain_count: usize,
+    pub pending_count: usize,
     pub accepted: usize,
     pub created_count: usize,
     /// Accepted by an older daemon that did not report whether it inserted a task.
@@ -90,18 +98,24 @@ pub enum ApiError {
     /// 请求参数非法 → 400。
     #[error("{0}")]
     BadRequest(String),
+    /// 接管请求在受理前被拒绝 → 400（`capture_rejected`）。
+    #[error("{0}")]
+    CaptureRejected(String),
     /// 宿主正在关闭（命令通道已断）→ 503。
     #[error("app shutting down")]
     Unavailable,
-    /// A silent capture failed or stopped early; return its receipt with the error.
-    #[error("{message}")]
-    CaptureFailed {
-        message: String,
-        receipt: CaptureReceipt,
-    },
+    /// 接管服务在受理前停止或未能投递 → 503（`capture_not_admitted`）。
+    #[error("app shutting down")]
+    CaptureNotAdmitted,
     /// 整批请求未受理：接管确认队列容量不足 → 503（`queue_full`）。
     #[error("capture confirmation queue is full")]
     CaptureQueueFull,
+    /// 静默接管未全部完成 → 503，附带逐项回执。
+    #[error("{message}")]
+    CaptureFailed {
+        message: String,
+        receipt: Box<CaptureReceipt>,
+    },
     /// 业务状态冲突（如重命名活跃任务）→ 409。消息为稳定错误码字符串，
     /// 原样透传给客户端做 i18n 映射。
     #[error("{0}")]
@@ -226,10 +240,11 @@ pub trait ApiHost: Send + Sync {
     /// 列出全部命名队列。
     async fn list_queues(&self) -> Result<Vec<QueueDto>, ApiError>;
 
-    /// 将一批外部下载请求交给与 NMH 相同的接管流程，返回确认事务 ID 或静默接管收据。
+    /// 将一批外部下载请求交给与 NMH 相同的接管流程，返回按输入顺序排列的确认或静默回执。
+    /// 部分失败时仍保留回执，只有明确拒绝受理时才允许重试整批。
     async fn submit_external(&self, requests: Vec<DownloadRequest>) -> Result<Value, ApiError>;
 
-    /// 按事务 ID 查询接管状态，未知 ID 对应 `unknown`。
+    /// 按事务 ID 查询接管状态，结局不明为 `uncertain`，未知 ID 为 `unknown`。
     async fn capture_statuses(&self, _ids: &[String]) -> Result<Map<String, Value>, ApiError> {
         Err(ApiError::Internal(
             "capture status not supported by this host".to_owned(),

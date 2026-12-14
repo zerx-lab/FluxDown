@@ -116,6 +116,7 @@ describe("download", () => {
       url: "https://cdn.test/v.mp4",
       filename: "v.mp4",
       referrer: PAGE,
+      pageReferrer: true,
       headers: { referer: "https://www.bilibili.com/", "user-agent": "UA", accept: "*/*" },
       tabId: 7,
     });
@@ -125,6 +126,7 @@ describe("download", () => {
     const h = harness();
     await h.call(msg("download", { request: { url: "https://a.test/f", referrer: "https://r.test/" } }));
     expect(h.downloads[0].referrer).toBe("https://r.test/");
+    expect(h.downloads[0].pageReferrer).toBeUndefined();
     expect((await h.call(msg("download", { request: { url: "https://a.test/f", referrer: "javascript:1" } }))).ok).toBe(false);
   });
 

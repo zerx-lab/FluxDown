@@ -24,7 +24,7 @@ import type { ElementState, HooksInfo } from "./protocol";
 import { carriedHlsAction, computeConfidence, hlsResponseEvidence, isWorthShowing } from "./resource-policy";
 import { needsPlaylistEvidence } from "./playlist-attachments";
 import { getEngine } from "./rules-store";
-import { mergeRestoredTab } from "./tab-restore";
+import { mergeRestoredTab, resourceForSession } from "./tab-restore";
 import type { PersistedTab } from "./tab-restore";
 import { logWarn } from "@/utils/error-log";
 import { SNIFF_MAX_RESOURCES_DEFAULT, normalizeSniffMaxResources } from "@/utils/sniff-limit";
@@ -904,21 +904,23 @@ export function findStoredResource(
   const engine = getEngine();
   const key = (u: string) => engine.dedupeKey(u, "");
   const normalized = key(url);
-  return stored.find((resource) => key(resource.url) === normalized);
+  return stored.find((resource) => sameOrigin(resource.url, url) && key(resource.url) === normalized);
 }
 
 export function mergeStoredHeaders(
   primary: Record<string, string> | undefined,
   secondary: Record<string, string> | undefined,
 ): Record<string, string> | undefined {
-  if (!primary && !secondary) return undefined;
-  const merged = { ...(secondary || {}), ...(primary || {}) };
-  return Object.keys(merged).length > 0 ? merged : undefined;
+  if (!primary || !secondary) return primary ?? secondary;
+  const present = new Set(Object.keys(primary).map((name) => name.toLowerCase()));
+  const missing = Object.entries(secondary).filter(([name]) => !present.has(name.toLowerCase()));
+  return missing.length > 0 ? { ...primary, ...Object.fromEntries(missing) } : primary;
 }
 
 export function sameOrigin(firstUrl: string, secondUrl: string): boolean {
   try {
-    return new URL(firstUrl).origin === new URL(secondUrl).origin;
+    const origin = new URL(firstUrl).origin;
+    return origin !== "null" && origin === new URL(secondUrl).origin;
   } catch {
     return false;
   }

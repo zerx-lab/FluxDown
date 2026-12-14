@@ -64,6 +64,11 @@ pub(crate) enum CaptureSubmissionFailure {
     BatchUnknown {
         not_added: usize,
     },
+    Routed {
+        notice: &'static str,
+        not_added: usize,
+        unknown: bool,
+    },
 }
 
 pub(crate) type CaptureSubmission = oneshot::Receiver<Option<CaptureSubmissionFailure>>;
@@ -896,20 +901,29 @@ where
         ErrorReason, RpcErrorData,
         capture_link::{
             system_open_batch_outcome_unknown, system_open_batch_unreported_not_added,
-            system_open_link_count, system_open_single_capture_call,
+            system_open_delivery_notice, system_open_link_count, system_open_single_capture_call,
         },
     };
 
     let mut not_added = 0;
     let mut oversized = 0;
     let mut unknown = false;
+    let mut routing_notice = None;
     let mut record = |method, count, batch_receipt, result: Result<_, RpcErrorData>| match result {
-        Ok(response) if batch_receipt => {
-            not_added += usize::try_from(system_open_batch_unreported_not_added(&response))
-                .unwrap_or_default();
-            unknown |= system_open_batch_outcome_unknown(&response);
+        Ok(response) => {
+            if batch_receipt {
+                not_added += usize::try_from(system_open_batch_unreported_not_added(&response))
+                    .unwrap_or_default();
+                unknown |= system_open_batch_outcome_unknown(&response);
+            }
+            // Batch receipts alias failedCount/uncertainCount to rejected/unknown.
+            if (!batch_receipt || response.get("rejected").is_none())
+                && let Some(notice) = system_open_delivery_notice(&response)
+                && routing_notice != Some("captureRoutingDeliveryUncertain")
+            {
+                routing_notice = Some(notice);
+            }
         }
-        Ok(_) => {}
         Err(error) => {
             log::warn!("failed to submit capture via {method}: {:?}", error.code);
             if capture_rpc_outcome_unknown(&error, !batch_receipt && count > 1) {
@@ -930,7 +944,18 @@ where
         };
         let result = call(method, params, gated).await;
         if !batch {
-            let error = result.into_rpc_result().err()?;
+            let error = match result.into_rpc_result() {
+                Ok(receipt) => {
+                    return system_open_delivery_notice(&receipt).map(|notice| {
+                        CaptureSubmissionFailure::Routed {
+                            notice,
+                            not_added: 0,
+                            unknown: false,
+                        }
+                    });
+                }
+                Err(error) => error,
+            };
             log::warn!("failed to submit capture via {method}: {:?}", error.code);
             return if error.reason == Some(ErrorReason::RpcReplyLost) {
                 // The transport's interruption notice already covers a torrent
@@ -959,7 +984,15 @@ where
             }
         }
     }
-    match (unknown, not_added + oversized) {
+    not_added += oversized;
+    if let Some(notice) = routing_notice {
+        return Some(CaptureSubmissionFailure::Routed {
+            notice,
+            not_added,
+            unknown: unknown && notice != "captureRoutingDeliveryUncertain",
+        });
+    }
+    match (unknown, not_added) {
         (true, not_added) => Some(CaptureSubmissionFailure::BatchUnknown { not_added }),
         (false, 0) => None,
         (false, not_added) => Some(CaptureSubmissionFailure::BatchNotAdded(not_added)),

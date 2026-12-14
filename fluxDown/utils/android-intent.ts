@@ -28,6 +28,7 @@ export const ANDROID_EXTRA = {
   hlsHint: "com.fluxdown.extra.HLS_HINT",
   /** 完整请求头，JSON 对象（`{"名字":"值"}`）。 */
   headers: "com.fluxdown.extra.HEADERS",
+  routingHints: "com.fluxdown.extra.CAPTURE_ROUTING_HINTS",
 } as const;
 
 export type AndroidHandoffRequest = Pick<
@@ -81,5 +82,6 @@ export function buildAndroidIntentUrl(request: AndroidHandoffRequest): string | 
   const userAgent = findHeader(headers, "User-Agent");
   if (userAgent) parts.push(extra(ANDROID_EXTRA.userAgent, userAgent));
   if (Object.keys(headers).length > 0) parts.push(extra(ANDROID_EXTRA.headers, JSON.stringify(headers)));
+  if (request.routingHints) parts.push(extra(ANDROID_EXTRA.routingHints, JSON.stringify(request.routingHints)));
   return `intent:${rest}#Intent;${parts.join(";")};end`;
 }

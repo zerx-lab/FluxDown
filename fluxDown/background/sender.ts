@@ -6,7 +6,7 @@ import type { Browser } from "wxt/browser";
 import { profileFor } from "@/utils/site-profiles";
 import { sendDownloadRequest, warmupNativeHost, isUnreachableFailure } from "@/utils/download-dispatch";
 import type { DispatchTarget } from "@/utils/download-dispatch";
-import { hasQuietCaptureReceipt } from "@/utils/capture-receipts";
+import { captureOutcomeCounts, hasQuietCaptureReceipt, type DeliveryCounts } from "@/utils/capture-receipts";
 import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 import { extractCleanFilename } from "@/utils/filename";
 import { hasHlsExtension } from "@/utils/hls-playlist";
@@ -14,7 +14,7 @@ import { t } from "@/utils/i18n";
 import { allowBypass, claimAppDownNotice, isAppKnownDown, markAppDown, markAppUp, probeAppReachable } from "./breaker";
 import { notify } from "./notify";
 import type { SendResult } from "./protocol";
-import { extractAuthFromCache, extractCapturedAuth, requestHeaderCache, SKIP_HEADERS, withBrowserUserAgent } from "./request-cache";
+import { extractCapturedAuth, SKIP_HEADERS, withBrowserUserAgent } from "./request-cache";
 import { isBodylessGet } from "./request-record";
 import type { CapturedGetRequest, RequestRecord, RequestScope } from "./request-record";
 import { getCachedProfiles, getCachedSettings } from "./settings-cache";
@@ -31,10 +31,95 @@ import { createSendDeduper, interceptDedupeKey } from "./send-dedupe";
  * 补上 request 阶段 headers 规则为该 URL 声明的请求头，只补缺失的名字（浏览器真实请求头优先）。
  * 单条与批量下载共用。
  */
-export function withRuleHeaders(url: string, pageUrl: string, headers: Record<string, string>): Record<string, string> {
+function withRuleHeaders(url: string, pageUrl: string, headers: Record<string, string>): Record<string, string> {
   const present = new Set(Object.keys(headers).map((name) => name.toLowerCase()));
-  const missing = Object.entries(getEngine().requestHeaders(url, pageUrl)).filter(([name]) => !present.has(name));
+  const missing = Object.entries(getEngine().requestHeaders(url, pageUrl)).filter(([name]) => !present.has(name.toLowerCase()));
   return missing.length > 0 ? { ...headers, ...Object.fromEntries(missing) } : headers;
+}
+
+/** Mark only the referrer and UA the extension actually synthesized. */
+export function manualReplayContext(
+  url: string, referrer: string | undefined, headers: Record<string, string>, fromPage?: boolean, contextUnknown?: true,
+): Pick<DownloadRequest, "referrer" | "headers" | "routingHints"> {
+  const ruleHeaders = withRuleHeaders(url, referrer || "", headers);
+  const replayHeaders = withBrowserUserAgent(ruleHeaders);
+  const fallbackUserAgent = replayHeaders !== ruleHeaders;
+  const pageReferrer = Boolean(referrer && fromPage);
+  return {
+    referrer: referrer || "",
+    headers: Object.keys(replayHeaders).length > 0 ? replayHeaders : undefined,
+    routingHints: pageReferrer || fallbackUserAgent || contextUnknown
+      ? { ...(pageReferrer ? { pageReferrer } : {}), ...(fallbackUserAgent ? { fallbackUserAgent } : {}), ...(contextUnknown ? { contextUnknown } : {}) }
+      : undefined,
+  };
+}
+
+/** Fresh requests use the source tab's cookie store; observed captures never substitute credentials. */
+export function browserCookieContext(tabId?: number) {
+  let store: Promise<string> | undefined;
+  return async (url: string, captured?: string, contextUnknown?: boolean): Promise<{ cookies: string; contextUnknown?: true }> => {
+    if (contextUnknown) return { cookies: captured ?? "", contextUnknown: true };
+    if (captured !== undefined) return { cookies: captured };
+    if (!/^https?:/i.test(url)) return { cookies: "" };
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const cookies = await Promise.race([
+        (async () => {
+          if (tabId === undefined || tabId < 0) return browser.cookies.getAll({ url });
+          store ??= browser.cookies.getAllCookieStores().then((stores) => {
+            const match = stores.find(({ tabIds }) => tabIds.includes(tabId));
+            if (!match) throw new Error("no cookie store for source tab");
+            return match.id;
+          });
+          return browser.cookies.getAll({ url, storeId: await store });
+        })(),
+        new Promise<Browser.cookies.Cookie[]>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("cookies timeout")), 500);
+        }),
+      ]);
+      return { cookies: cookies.map((c) => `${c.name}=${c.value}`).join("; ") };
+    } catch (error) {
+      logWarn("[FluxDown] Failed/timeout to extract cookies via API:", error);
+      return { cookies: "", contextUnknown: true };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+/** URL-only protocol handoff cannot carry any real replay context. */
+export function canUseLegacyProtocol(request: DownloadRequest): boolean {
+  const hints = request.routingHints;
+  if (hints?.contextUnknown || request.cookies || request.saveDir || request.method || request.body ||
+      request.nameHints || request.browserSource ||
+      request.audioUrl || request.fileSize || request.mimeType || (request.referrer && !hints?.pageReferrer)) return false;
+  const headers = Object.keys(request.headers ?? {});
+  return headers.length === 0 || (hints?.fallbackUserAgent === true &&
+    headers.length === 1 && headers[0].toLowerCase() === "user-agent");
+}
+
+export function captureDeliveryWarning({
+  failedCount = 0, uncertainCount = 0, pendingCount,
+}: DeliveryCounts): string | undefined {
+  const issues = failedCount || uncertainCount
+    ? t("notify.deliveryReport", { failed: String(failedCount), uncertain: String(uncertainCount) })
+    : undefined;
+  if (!pendingCount) return issues;
+  const waiting = t("notify.deliveryPending", { count: String(pendingCount) });
+  return issues ? `${issues} ${waiting}` : waiting;
+}
+
+/** Main/legacy hosts can report pending confirmations through IDs alone. */
+export function captureOutcomeDetails(response: ApiResponse) {
+  const counts = captureOutcomeCounts(response);
+  const pendingCount = counts.pendingCount ?? 0;
+  let warning = captureDeliveryWarning({ ...counts, pendingCount });
+  if (response.deliveryUncertain && !counts.uncertainCount) {
+    const uncertain = t("notify.deliveryUncertainDetail");
+    warning = warning ? `${warning} ${uncertain}` : uncertain;
+  }
+  return { ...counts, pendingCount, warning };
 }
 
 /** 一次发送请求（单条下载）。 */
@@ -55,6 +140,7 @@ export interface SendInput {
   requestScope?: RequestScope;
   storedCookies?: string;
   storedHeaders?: Record<string, string>;
+  contextUnknown?: boolean;
   /** 离散音视频轨对的音频轨 URL；非空 = 视频轨 + 音频轨配对，引擎分别下载后 mux。 */
   audioUrl?: string;
   /** 显式通道（绕过 remoteMode 路由）。 */
@@ -200,7 +286,7 @@ function isCapturedBrowserDefault(
 
 function browserReplayHeaders(
   extraHeaders: Record<string, string>,
-  captured: ReturnType<typeof extractAuthFromCache>,
+  captured: ReturnType<typeof extractCapturedAuth>,
   tabNavigation = false,
 ): BrowserDownloadHeaders | null {
   const headers = captured.rangeHeaders ?? [];
@@ -213,12 +299,6 @@ function browserReplayHeaders(
     headers.push({ name, value });
   }
   return headers;
-}
-
-function canUseProtocol(capturedRequest: CapturedGetRequest | undefined): boolean {
-  if (!capturedRequest) return true;
-  const auth = extractCapturedAuth(capturedRequest.sentHeaders);
-  return !auth.cookies && browserReplayHeaders(auth.headers ?? {}, auth)?.length === 0;
 }
 
 /** Verify GET identity and required headers before canceling the live browser download. */
@@ -354,6 +434,8 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   // manufacture a Referer, UA, cookies, or rule-derived headers for that request.
   const appHeaders = browserCapture ? extraHeaders : withBrowserUserAgent(withRuleHeaders(url, referrer || "", extraHeaders));
 
+  // A matched browser transaction supplies its own headers; page metadata is
+  // only used for site selection. Manual fresh requests can supply replay hints.
   const request: DownloadRequest = {
     url,
     filename: filename || "",
@@ -367,6 +449,22 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     saveDir: await resolveSaveDir(input),
   };
 
+  let protocolLaunchFailed = false;
+  if (useProtocol && !auth.rangeHeaders && canUseLegacyProtocol(request)) {
+    if (await openProtocolUrl(url, filename)) {
+      await incrementStat("sent");
+      if (await shouldNotifyChannel("local")) {
+        const shownName = filename || extractCleanFilename(undefined, url) || url;
+        notify(t("notify.downloadSent"), t("notify.sentToFluxDown", { name: shownName }));
+      }
+      return { success: true, channel: "local" };
+    }
+    protocolLaunchFailed = true;
+  } else if (input.origin === "magnet" && isAppKnownDown()) {
+    return { success: false };
+  }
+
+  if (useProtocol && !protocolLaunchFailed) warmupNativeHost();
   const response: ApiResponse = protocolLaunchFailed
     ? { success: false, channel: "local" }
     : await sendDownloadRequest(request, target, automatic);
@@ -375,23 +473,29 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
     channel: response.channel,
     data: response.data,
     captureTarget: response.captureTarget,
+    ...(response.taskId ? { taskId: response.taskId } : {}),
+    ...(failedCount !== undefined ? { failedCount } : {}),
+    ...(uncertainCount !== undefined ? { uncertainCount } : {}),
+    ...(pendingCount ? { pendingCount } : {}),
+    ...(warning ? { warning } : {}),
     ...(response.deliveryUncertain ? { message: t("notify.deliveryUncertainDetail") }
       : response.message && !response.success ? { message: response.message } : {}),
-    ...(response.deliveryUncertain ? { deliveryUncertain: response.deliveryUncertain } : {}),
+    ...(response.captureReceipt ? { acceptedBatchItems: response.captureReceipt.accepted } : {}),
+    ...(response.deliveryUncertain || uncertainCount ? { deliveryUncertain: true } : {}),
     ...(response.deliveryNotSent ? { deliveryNotSent: response.deliveryNotSent } : {}),
   };
   // The source page URL is useful to FluxDown/rules, but is not a captured
   // Referer header. Only use headers actually captured or explicitly supplied.
   const tabNavigation = browserCapture && capturedRequest !== undefined && !hasDownloadsApi();
-  const headers = browserReplayHeaders(extraHeaders, authFromCache, tabNavigation);
+  const headers = contextUnknown ? null : browserReplayHeaders(extraHeaders, auth, tabNavigation);
   if (response.data !== undefined) {
     const requiresReplay = Boolean(
       request.cookies || request.audioUrl || headers === null || headers.length,
     );
     for (const observer of sendObservers) observer(input, outcome, requiresReplay);
   }
-  if (response.deliveryUncertain) {
-    notify(t("notify.deliveryUncertain"), t("notify.deliveryUncertainDetail"));
+  if (response.deliveryUncertain || (!response.success && outcome.deliveryUncertain)) {
+    notify(t("notify.deliveryUncertain"), warning ?? t("notify.deliveryUncertainDetail"));
     await incrementStat("failed");
     // 探测自动路由只影响后续拦截，不能作为重发这次请求的依据。
     if (automatic) await refreshAutomaticRoute();
@@ -403,10 +507,13 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   if (response.success) {
     // 发送成功 → 本机 App 在线，立即解除可用性熔断；远程成功不代表本机在线。
     if (response.channel !== "remote") markAppUp();
-    await incrementStat("sent");
-    maybeArmTaskPollForChannel(response.channel);
-    // notify 内置 5s 同文去重，密集拦截同一文件不会弹窗风暴。
-    if (notifyOk) {
+    if (failedCount || uncertainCount) await incrementStat("failed");
+    else await incrementStat("sent");
+    if (!failedCount && !uncertainCount && !pendingCount) maybeArmTaskPollForChannel(response.channel);
+    // Acknowledgment, confirmation and actual device dispatch are distinct.
+    if (!quietReceipt && warning && (notifyOk || failedCount || uncertainCount)) {
+      notify(t("notify.deliveryIssue"), warning);
+    } else if (!warning && notifyOk) {
       const shownName = filename || extractCleanFilename(undefined, url) || url;
       notify(t("notify.downloadSent"), t("notify.sentToFluxDown", { name: shownName }));
     }

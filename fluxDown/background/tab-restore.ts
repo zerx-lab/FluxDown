@@ -14,6 +14,18 @@ import type { DetectedResource } from "@/utils/resource-types";
 import type { ElementState, HooksInfo } from "./protocol";
 import { carriedHlsAction } from "./resource-policy";
 
+/** Keep known-empty cookies, never cookie values. Old captures without either are ambiguous. */
+export function resourceForSession(resource: DetectedResource): DetectedResource {
+  if (resource.cookies === "" ||
+      (resource.cookies === undefined && (resource.contextUnknown === true ||
+        (resource.contextUnknown === undefined && resource.detectedBy !== "webRequest")))) {
+    return resource;
+  }
+  const { cookies: _cookies, ...rest } = resource;
+  rest.contextUnknown = true;
+  return rest;
+}
+
 /** `storage.session` 中每个 tab 的快照。 */
 export interface PersistedTab {
   pageUrl: string;

@@ -206,6 +206,7 @@ function onSendHeadersHandler(
     sourcePageUrl: getTabPageUrl(tabId),
   };
   requestHeaderCache.set(details.url, entry);
+  headersByRequest.set(details.requestId, { url: details.url, headers: entry });
   if (downloadRequest) {
     requestRecordCache.recordHeaders(details.requestId, details.url, details.method, entry, details.timeStamp);
   }
@@ -253,17 +254,6 @@ export const SKIP_HEADERS = new Set([
   "if-range", // 与 Range 配套的条件头，同样不应透传
 ]);
 
-// 仅允许以下协商与 Fetch 元数据请求头跨源回退。
-const CROSS_ORIGIN_FALLBACK_HEADERS = [
-  "accept",
-  "accept-language",
-  "user-agent",
-  "sec-fetch-dest",
-  "sec-fetch-mode",
-  "sec-fetch-site",
-  "sec-fetch-user",
-];
-
 /** 缺少 User-Agent 时为手动发送补上浏览器 UA。 */
 export function withBrowserUserAgent(headers: Record<string, string>): Record<string, string> {
   return Object.keys(headers).some((name) => name.toLowerCase() === "user-agent")
@@ -302,7 +292,6 @@ export function extractAuthFromCache(
 
 export function extractCapturedAuth(
   cached: CapturedRequestHeaders | undefined,
-  crossOriginFallback = false,
 ): {
   cookies: string | undefined;
   headers: Record<string, string> | undefined;
@@ -310,18 +299,14 @@ export function extractCapturedAuth(
 } {
   if (!cached) return { cookies: undefined, headers: undefined };
 
-  const cookies = crossOriginFallback ? undefined : cached.cookies || undefined;
+  const cookies = cached.cookiesHidden ? undefined : cached.cookies;
   const filtered: Record<string, string> = {};
   let rangeHeaders: { name: string; value: string }[] | undefined;
   for (const [name, value] of Object.entries(cached.headers)) {
     const lowerName = name.toLowerCase();
-    if (
-      crossOriginFallback
-        ? CROSS_ORIGIN_FALLBACK_HEADERS.includes(lowerName)
-        : !SKIP_HEADERS.has(lowerName)
-    ) {
+    if (!SKIP_HEADERS.has(lowerName)) {
       filtered[name] = value;
-    } else if (!crossOriginFallback && (lowerName === "range" || lowerName === "if-range")) {
+    } else if (lowerName === "range" || lowerName === "if-range") {
       // FluxDown handles its own ranges; browser recovery needs the original ones.
       (rangeHeaders ??= []).push({ name, value });
     }

@@ -98,6 +98,38 @@ final class NewDownloadForm {
     var probe: ManifestProbe?
     /// 「下载到」所选远端目标的 ``DispatchTarget/id``；nil = 当前主机。
     var targetId: String?
+    let confirmation: CaptureConfirmation?
+    @ObservationIgnored private let capturedSources: [String: (capture: ExternalCapture, canDispatchManually: Bool)]
+    var captureTargetEdited = false
+
+    var captureUnreadableContext: Bool { confirmation?.unsupported == true }
+
+    var inferredCaptureTarget: Bool { hasInferredCaptureTarget(entries) }
+
+    private func hasInferredCaptureTarget(_ entries: [UrlEntry]) -> Bool {
+        guard !captureTargetEdited, targetId != nil, targetId == confirmation?.targetId else { return false }
+        return entries.contains { capturedSources[$0.url] != nil }
+    }
+
+    func mixesInferredTarget(with entries: [UrlEntry]) -> Bool {
+        hasInferredCaptureTarget(entries) && entries.contains { capturedSources[$0.url] == nil }
+    }
+
+    func captureBlocksRemote(_ entries: [UrlEntry]) -> Bool {
+        guard confirmation != nil else { return false }
+        var containsCapturedSource = false
+        for entry in entries {
+            guard let source = capturedSources[entry.url] else { continue }
+            if !source.canDispatchManually { return true }
+            containsCapturedSource = true
+        }
+        return containsCapturedSource && (advanced.saveSiteAuth || entries.contains { !$0.checksum.isEmpty }
+            || !advanced.modified(single: true, singleHttp: true).isEmpty)
+    }
+
+    static func blocksP2PSubmission(_ entries: [UrlEntry]) -> Bool {
+        !P2PLink.supportsSubmission && entries.contains { P2PLink.isP2P($0.url) }
+    }
     /// 远端保存目录（与 `saveDir` 各自保留，来回切换目标不互相覆盖）；空 = 目标设备默认目录。
     var remoteSaveDir = ""
     let advanced = AdvancedState()
@@ -105,11 +137,27 @@ final class NewDownloadForm {
     private(set) var categoryState: SaveDirCategoryState
     /// 第一条链接预测出的分类目录（nil = 未命中）；只用于触发器的「已匹配」文案。
     private(set) var predictedCategoryDir: String?
+    private var captureCategoryOverride = false
+
+    /// An explicit capture directory overrides routing for this form only.
+    var categoryModeToRemember: SaveDirCategoryMode? {
+        captureCategoryOverride ? nil : categoryState.mode
+    }
 
     @ObservationIgnored private let initialSaveDir: String
     @ObservationIgnored private let initialQueueId: String
 
-    init(prefill: String, state: HostState) {
+    init(prefill: String = "", state: HostState, confirmation: CaptureConfirmation? = nil) {
+        self.confirmation = confirmation
+        var sources: [String: (ExternalCapture, Bool)] = [:]
+        if let confirmation {
+            for capture in confirmation.captures {
+                let canDispatch = capture.canDispatchManually
+                for url in capture.sourceURLs { sources[url] = (capture, canDispatch) }
+            }
+        }
+        capturedSources = sources
+        targetId = confirmation?.targetId
         let cfg = state.config
         let queue = cfg["default_queue_id"].flatMap { id in state.queues.contains { $0.queueId == id } ? id : nil }
             ?? state.queues.first { $0.queueId == TaskQueue.main }?.queueId
@@ -117,7 +165,7 @@ final class NewDownloadForm {
             ?? ""
         let dir = (cfg["default_save_dir"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let segments = Int(cfg["default_segments"] ?? "") ?? 0
-        urlText = prefill.trimmingCharacters(in: .whitespacesAndNewlines)
+        urlText = (confirmation?.prefill ?? prefill).trimmingCharacters(in: .whitespacesAndNewlines)
         saveDir = dir
         queueId = queue
         initialSaveDir = dir
@@ -133,6 +181,11 @@ final class NewDownloadForm {
         if let restoredDir = categoryState.select(mode, offered: dir, options: options, predicted: nil) {
             saveDir = restoredDir
         }
+        if let confirmation, !confirmation.saveDir.isEmpty {
+            captureCategoryOverride = true
+            _ = categoryState.select(.noCategory, offered: dir, options: options, predicted: nil)
+            saveDir = confirmation.saveDir
+        }
     }
 
     var manualFilename: String? {
@@ -140,8 +193,13 @@ final class NewDownloadForm {
         return name
     }
 
+    private func capturedFileName(for url: String) -> String? {
+        guard let name = capturedSources[url]?.capture.fileName, !name.isEmpty else { return nil }
+        return name
+    }
+
     func filenameText(for entry: UrlEntry) -> String {
-        renameDraft ?? inferName(entry)
+        renameDraft ?? capturedFileName(for: entry.url) ?? inferName(entry)
     }
 
     func editFilename(_ text: String, for entry: UrlEntry) {
@@ -167,14 +225,17 @@ final class NewDownloadForm {
     /// 分类预测的输入签名（第一条链接的文件名 + 链接）；变化时重新预测并按「自动」规则跟随目录。
     var categoryPredictionKey: String {
         guard let first = entries.first else { return "" }
-        return SaveDirCategoryState.predictionName(rename: renameDraft ?? "", entryFileName: first.fileName) + "\n" + first.url
+        return predictionName(for: first) + "\n" + first.url
+    }
+
+    private func predictionName(for entry: UrlEntry) -> String {
+        SaveDirCategoryState.predictionName(rename: renameDraft ?? "", entryFileName: capturedFileName(for: entry.url) ?? entry.fileName)
     }
 
     /// 预测第一条链接命中的分类目录（Rust `route_save_dir`，与建任务时同一套匹配）。
     private func predictCategoryDir(session: any HostSession) -> String? {
         guard let first = entries.first else { return nil }
-        let name = SaveDirCategoryState.predictionName(rename: renameDraft ?? "", entryFileName: first.fileName)
-        return session.categorySaveDir(fileName: name, url: first.url)
+        return session.categorySaveDir(fileName: predictionName(for: first), url: first.url)
     }
 
     /// 预测输入变化（含打开表单）：重算预测并按「自动」规则决定是否改写目录框。
@@ -188,9 +249,11 @@ final class NewDownloadForm {
 
     /// 用户在下拉里选了新模式：目录框立即改写（切回「自动」按当前输入重算）。
     func selectCategory(_ mode: SaveDirCategoryMode, options: [CustomCategoryDto], session: any HostSession) {
+        let previousMode = categoryState.mode
         let predicted = predictCategoryDir(session: session)
         predictedCategoryDir = predicted
         if let dir = categoryState.select(mode, offered: initialSaveDir, options: options, predicted: predicted) {
+            if categoryState.mode != previousMode { captureCategoryOverride = false }
             saveDir = dir
         }
     }
@@ -220,6 +283,7 @@ final class NewDownloadForm {
     /// 当前选中的远端目标；目标已不在候选里（登出 / 解除配对）时回落到当前主机。
     func target(in targets: [DispatchTarget]) -> DispatchTarget? {
         guard let targetId else { return nil }
+        if !captureTargetEdited, targetId == confirmation?.targetId, !inferredCaptureTarget { return nil }
         return DeviceRules.resolveTarget(id: targetId, in: targets)
     }
 
@@ -229,7 +293,7 @@ final class NewDownloadForm {
         let list = entries
         let renamed = list.count == 1 ? manualFilename : nil
         return list.map { entry in
-            let name = renamed ?? entry.fileName
+            let name = renamed ?? capturedFileName(for: entry.url) ?? entry.fileName
             return DispatchItem(entry: entry, fileName: name.isEmpty ? nil : name)
         }
     }
@@ -254,30 +318,47 @@ final class NewDownloadForm {
 
     /// 为每条链接构造请求。单条：重命名优先于 `out=`、面板校验值优先于 `checksum=`、附带 HTTP 认证。
     func buildRequests(startPaused: Bool, queue: String, manualProxy: String) -> [CreateTaskRequest] {
+        guard !captureUnreadableContext else { return [] }
         let list = entries
         let single = list.count == 1
         let adv = advanced
         let proxy = adv.proxyChoice.wire(manualUrl: manualProxy, customUrl: adv.proxyCustom)
         let headers = adv.headerMap()
+        let editedHeaderNames = confirmation != nil && !headers.isEmpty ? Set(headers.keys.map { $0.lowercased() }) : []
         let panelChecksum = single ? checksumSpec(algorithm: adv.checksumAlgo, hash: adv.checksumHex) : ""
         let authOk = single && Self.isHttpLike(list[0].url)
         let renamed = single ? manualFilename : nil
         let threadsOk = Self.threadsApplicable(list)
         return list.map { e in
-            CreateTaskRequest(
+            let external = capturedSources[e.url]?.capture
+            let effectiveHeaders: [String: String]
+            if let external, !external.headers.isEmpty {
+                if headers.isEmpty {
+                    effectiveHeaders = external.headers
+                } else {
+                    var merged = headers
+                    for (name, value) in external.headers where !editedHeaderNames.contains(name.lowercased()) {
+                        merged[name] = value
+                    }
+                    effectiveHeaders = merged
+                }
+            } else {
+                effectiveHeaders = headers
+            }
+            return CreateTaskRequest(
                 url: e.url,
-                fileName: renamed ?? e.fileName,
+                fileName: renamed ?? capturedFileName(for: e.url) ?? e.fileName,
                 saveDir: saveDir.trimmingCharacters(in: .whitespacesAndNewlines),
                 segments: threadsOk ? Int32(segments) : 0,
                 queueId: queue,
                 startPaused: startPaused,
-                cookies: adv.cookie.trimmingCharacters(in: .whitespacesAndNewlines),
-                referrer: adv.referrer.trimmingCharacters(in: .whitespacesAndNewlines),
+                cookies: adv.cookie.isEmpty ? external?.cookies ?? "" : adv.cookie.trimmingCharacters(in: .whitespacesAndNewlines),
+                referrer: adv.referrer.isEmpty ? external?.referrer ?? "" : adv.referrer.trimmingCharacters(in: .whitespacesAndNewlines),
                 userAgent: adv.userAgent.trimmingCharacters(in: .whitespacesAndNewlines),
                 proxyUrl: proxy,
                 checksum: panelChecksum.isEmpty ? e.checksum : panelChecksum,
                 ignoreTlsErrors: adv.ignoreTls,
-                headers: headers,
+                headers: effectiveHeaders,
                 httpUser: authOk ? adv.httpUser.trimmingCharacters(in: .whitespacesAndNewlines) : "",
                 httpPassword: authOk ? adv.httpPassword : "",
                 saveSiteAuth: authOk && adv.saveSiteAuth,
@@ -285,26 +366,6 @@ final class NewDownloadForm {
             )
         }
     }
-
-    #if FULL_FLAVOR
-    /// 清单（任务组）的组级选项：沿用表单里的线程 / Cookie / UA / 代理 / 请求头 / TLS 设置。
-    func manifestBase(queue: String, manualProxy: String) -> ManifestBaseOptions {
-        let adv = advanced
-        return ManifestBaseOptions(
-            saveDir: saveDir.trimmingCharacters(in: .whitespacesAndNewlines),
-            offeredSaveDir: categoryState.offeredSaveDir(dir: saveDir, initial: initialSaveDir),
-            categoryMode: categoryState.mode,
-            queueId: queue,
-            segments: Int32(segments),
-            cookies: adv.cookie.trimmingCharacters(in: .whitespacesAndNewlines),
-            referrer: adv.referrer.trimmingCharacters(in: .whitespacesAndNewlines),
-            userAgent: adv.userAgent.trimmingCharacters(in: .whitespacesAndNewlines),
-            proxyUrl: adv.proxyChoice.wire(manualUrl: manualProxy, customUrl: adv.proxyCustom),
-            headers: adv.headerMap(),
-            ignoreTls: adv.ignoreTls
-        )
-    }
-    #endif
 
     /// 放弃进行中的清单预解析（用户取消 / 关闭 Sheet）。
     func cancelProbe() {

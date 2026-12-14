@@ -30,11 +30,12 @@ export function hasUnknownCaptureOutcome(data: unknown, receipt?: CaptureReceipt
   if ("outcomeUnknown" in data && data.outcomeUnknown === true) return true;
   // New hosts also mark definite failures as uncertain for older extensions.
   const counts = receipt ?? captureReceipt(data);
+  if ("uncertainCount" in data && isCount(data.uncertainCount) && data.uncertainCount > 0) return true;
   return counts ? counts.unknown > 0 : "deliveryStatus" in data && data.deliveryStatus === "uncertain";
 }
 
 export interface CaptureReceipt {
-  taskIds: string[];
+  taskIds: (string | null)[];
   accepted: number;
   createdCount: number;
   creationUnknown: number;
@@ -52,10 +53,16 @@ function isCaptureReceipt(data: unknown): data is CaptureReceipt {
   if (data === null || typeof data !== "object") return false;
   const value = data as Record<string, unknown>;
   const { taskIds, accepted, createdCount, creationUnknown, rejected, unknown, unattempted, unsafeToReplay } = value;
-  return Array.isArray(taskIds) && taskIds.every((id) => typeof id === "string") &&
-    isCount(accepted) && isCount(createdCount) && isCount(creationUnknown) &&
+  if (!Array.isArray(taskIds) || !isCount(accepted)) return false;
+  let knownTasks = 0;
+  for (const id of taskIds) {
+    if (typeof id === "string") knownTasks++;
+    else if (id !== null) return false;
+  }
+  return knownTasks <= accepted &&
+    isCount(createdCount) && isCount(creationUnknown) &&
     isCount(rejected) && isCount(unknown) && isCount(unattempted) &&
-    taskIds.length <= accepted && createdCount + creationUnknown <= accepted &&
+    createdCount + creationUnknown <= accepted &&
     (unsafeToReplay === undefined || unsafeToReplay === true);
 }
 

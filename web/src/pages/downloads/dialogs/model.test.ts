@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   activeRename, appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry,
   captureNameSuggestions, captureResolveParams, capturedReferrer, checkDraftPreflight, downloadFileName,
-  draftPreflight, editUrlDraft, parseEntries, parseManualInput, parseUrlDraft, preflightFileName,
+  draftPreflight, editUrlDraft, parseEntries, parseManualInput, parseUrlDraft, preflightFileName, removeDraftUrls,
 } from './model'
 import type { DraftOptions } from './model'
 import type { DaemonPreflightCreateResult } from '../../../lib/rpc'
@@ -223,6 +223,18 @@ describe('buildRequests', () => {
     })
   })
 
+  test('retiring an earlier capture keeps the next name bound to its transaction', () => {
+    const first = 'https://example.test/done'
+    const draft = appendLiteralEntries({ text: '', literalUrls: new Set() }, [
+      captureEntry(first, 'done.zip', 'done'),
+      captureEntry(url, fileName, 'original'),
+    ])
+    const retained = removeDraftUrls(draft, new Set([first]))
+    expect(parseUrlDraft(retained, [capture]).entries).toMatchObject([
+      { url, fileName, hintTransactionId: capture.transactionId },
+    ])
+  })
+
   test('unrelated edits, command continuations and retries preserve only untouched browser hints', () => {
     const prefix = 'aria2c -x 2 \\\n  https://example.test/other\n'
     const withCommand = editUrlDraft(original, prefix + original.text, prefix.length, prefix)
@@ -394,6 +406,28 @@ describe('manual HTTP filename ranges', () => {
     ])
     expect(parsed.rangeCount).toBe(2)
     expect(parseEntries(capture.url, false)).toEqual([{ url: capture.url, fileName: '', checksum: '' }])
+  })
+
+  test('retiring a captured URL keeps surviving options and does not bypass the range limit', () => {
+    const retired = 'https://a/[01-02].zip'
+    const remaining = 'https://b/[1-1001].zip'
+    const text = `${retired}\n  out=already-sent.zip\n${remaining}\n  checksum=md5=aa`
+    const next = removeDraftUrls({ text, literalUrls: new Set([retired]) }, new Set([retired]))
+    expect(next.text).toBe(`${remaining}\n  checksum=md5=aa`)
+    expect(parseManualInput(next.text, next.literalUrls).rangeLimitExceeded).toBe(true)
+
+    const literal = removeDraftUrls({ text, literalUrls: new Set([retired, remaining]) }, new Set([retired]))
+    expect(parseManualInput(literal.text, literal.literalUrls).entries).toEqual([
+      { url: remaining, fileName: '', checksum: 'md5=aa' },
+    ])
+
+    const mixed = removeDraftUrls({
+      text: `${retired}\n  out=already-sent.zip\naria2c -U CustomAgent https://b/file.zip`,
+      literalUrls: new Set([retired]),
+    }, new Set([retired]))
+    const parsed = parseManualInput(mixed.text, mixed.literalUrls)
+    expect(parsed.entries.map((entry) => entry.url)).toEqual(['https://b/file.zip'])
+    expect(parsed.hints.userAgent).toBe('CustomAgent')
   })
 
   test('serialized command failures keep their literal meaning when retried', () => {
