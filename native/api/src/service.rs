@@ -18,8 +18,9 @@ use fluxdown_protocol::daemon::{
     LinkPairHelloRequest, LinkPairHelloResponse, LinkPairRevealRequest, LinkPairRevealResponse,
     LinkPingInfo, MarketEntryDto, PluginAuthRequest, PluginAuthResponse, PluginDto, QueueDto,
     ResolvePreviewRequest, ResolvePreviewResponse, RssItemActionRequest, RssItemDto, RssSourceDto,
-    RssValidateRequest, RssValidateResponse, SiteAuthCredentialDto, SiteAuthEntryDto,
-    SiteAuthSaveRequest, TaskDto, VerifyTaskHashRequest, VerifyTaskHashResponse,
+    RssValidateRequest, RssValidateResponse, SelectionRequestDto, SelectionResolutionDto,
+    SiteAuthCredentialDto, SiteAuthEntryDto, SiteAuthSaveRequest, TaskDto, VerifyTaskHashRequest,
+    VerifyTaskHashResponse,
 };
 
 /// 404 fallback 响应的 message —— 请求命中了未注册的路由（例如管理 API 分组

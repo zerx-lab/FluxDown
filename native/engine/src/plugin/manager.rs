@@ -17,7 +17,7 @@ use tokio::sync::RwLock;
 use crate::db::Db;
 #[cfg(feature = "bt")]
 use crate::download_manager::content_reuse::overlaps_protected_paths;
-use crate::download_manager::content_reuse::paths_overlap;
+use crate::download_manager::content_reuse::{canonicalize_lenient, paths_overlap};
 use crate::events::{EngineEvent, EventSink};
 use crate::file_hash::{FileIdentity, file_identity};
 use crate::logger::log_info;
@@ -426,15 +426,16 @@ struct CompletionHookState {
 // walking the user's download tree.
 struct ToolWriteScope {
     work: PathBuf,
-    area: tokio::sync::OnceCell<ToolWriteArea>,
+    area: tokio::sync::OnceCell<Arc<ToolWriteArea>>,
 }
 
 impl ToolWriteScope {
-    async fn inspect(&self) -> io::Result<&ToolWriteArea> {
+    async fn inspect(&self) -> io::Result<&Arc<ToolWriteArea>> {
         self.area
             .get_or_try_init(|| async {
                 let work = self.work.clone();
-                tokio::task::spawn_blocking(move || ToolWriteArea::observe(work)).await?
+                tokio::task::spawn_blocking(move || ToolWriteArea::observe(work).map(Arc::new))
+                    .await?
             })
             .await
     }
@@ -443,16 +444,15 @@ impl ToolWriteScope {
 /// Relative tool arguments and implicit outputs stay under the working
 /// directory. Also account for existing aliases that can write outside it.
 pub(super) struct ToolWriteArea {
-    pub(super) roots: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
     aliases: HashSet<FileIdentity>,
 }
 
 impl ToolWriteArea {
-    pub(super) fn observe(work: PathBuf) -> io::Result<Self> {
-        let mut area = Self {
-            roots: vec![work.clone()],
-            aliases: HashSet::new(),
-        };
+    fn observe(work: PathBuf) -> io::Result<Self> {
+        let work = canonicalize_lenient(&work)?;
+        let mut roots = vec![work.clone()];
+        let mut aliases = HashSet::new();
         let mut directories = vec![work];
         let mut visited = HashSet::new();
         while let Some(dir) = directories.pop() {
@@ -481,8 +481,8 @@ impl ToolWriteArea {
                 // Unresolved aliases cannot be classified safely.
                 let (path, metadata) = if is_alias {
                     let resolved = fs::canonicalize(path)?;
-                    if !resolved.starts_with(&area.roots[0]) && !area.roots.contains(&resolved) {
-                        area.roots.push(resolved.clone());
+                    if !resolved.starts_with(&roots[0]) && !roots.contains(&resolved) {
+                        roots.push(resolved.clone());
                     }
                     let metadata = fs::metadata(&resolved)?;
                     (resolved, metadata)
@@ -492,33 +492,54 @@ impl ToolWriteArea {
                 if metadata.is_dir() {
                     directories.push(path);
                 } else if let Some(identity) = file_identity(&path, &metadata, !is_alias)? {
-                    area.aliases.insert(identity);
+                    aliases.insert(identity);
                 }
             }
         }
-        Ok(area)
+        Ok(Self { roots, aliases })
     }
 
-    pub(super) async fn contains(&self, path: &Path) -> io::Result<bool> {
-        for root in &self.roots {
-            if paths_overlap(root, path).await {
+    pub(super) async fn contains(self: &Arc<Self>, path: &Path) -> io::Result<bool> {
+        self.conflicts(path, false).await
+    }
+
+    pub(super) async fn overlaps(self: &Arc<Self>, path: &Path) -> io::Result<bool> {
+        self.conflicts(path, true).await
+    }
+
+    fn overlaps_root(&self, path: &Path, descendants: bool) -> bool {
+        self.roots
+            .iter()
+            .any(|root| path.starts_with(root) || descendants && root.starts_with(path))
+    }
+
+    async fn conflicts(self: &Arc<Self>, path: &Path, descendants: bool) -> io::Result<bool> {
+        if self.overlaps_root(path, descendants) {
+            return Ok(true);
+        }
+        let area = Arc::clone(self);
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let path = canonicalize_lenient(&path)?;
+            if area.overlaps_root(&path, descendants) {
                 return Ok(true);
             }
-        }
-        if self.aliases.is_empty() {
-            return Ok(false);
-        }
-        let path = path.to_owned();
-        let identity = tokio::task::spawn_blocking(move || {
-            let metadata = fs::metadata(&path)?;
-            file_identity(&path, &metadata, false)
+            if area.aliases.is_empty() {
+                return Ok(false);
+            }
+            let metadata = match fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            if descendants && metadata.is_dir() {
+                let moving = Self::observe(path)?;
+                return Ok(!area.aliases.is_disjoint(&moving.aliases));
+            }
+            Ok(file_identity(&path, &metadata, false)?
+                .is_some_and(|identity| area.aliases.contains(&identity)))
         })
-        .await?;
-        match identity {
-            Ok(identity) => Ok(identity.is_some_and(|identity| self.aliases.contains(&identity))),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
+        .await?
     }
 }
 
@@ -600,11 +621,18 @@ impl CompletionHookOutputs {
             .clone()
     }
 
-    pub(crate) async fn contains(&self, path: &Path) -> bool {
+    async fn hook_contains(&self, path: &Path) -> bool {
         for root in self.live_paths() {
             if paths_overlap(&root, path).await {
                 return true;
             }
+        }
+        false
+    }
+
+    pub(crate) async fn contains(&self, path: &Path) -> bool {
+        if self.hook_contains(path).await {
+            return true;
         }
         for scope in self.live_tools() {
             let Some(area) = scope.area.get() else {
@@ -626,13 +654,8 @@ impl CompletionHookOutputs {
             let Some(area) = scope.area.get() else {
                 return true;
             };
-            if area.contains(path).await.unwrap_or(true) {
+            if area.overlaps(path).await.unwrap_or(true) {
                 return true;
-            }
-            for root in &area.roots {
-                if paths_overlap(path, root).await {
-                    return true;
-                }
             }
         }
         false
@@ -641,11 +664,32 @@ impl CompletionHookOutputs {
     pub(crate) async fn wait_for(&self, path: &Path) {
         loop {
             let finished = self.0.finished.notified();
-            if !self.contains(path).await {
+            if !self.hook_contains(path).await && !self.inspect_tool_conflicts(path).await {
                 return;
             }
             finished.await;
         }
+    }
+
+    // Hashing can inspect a live tool off-actor without taking the publication
+    // gate. An unknown scope must not delay every hash until its tool exits.
+    async fn inspect_tool_conflicts(&self, path: &Path) -> bool {
+        for scope in self.live_tools() {
+            if paths_overlap(&scope.work, path).await {
+                return true;
+            }
+            let area = match scope.inspect().await {
+                Ok(area) => area,
+                Err(error) => {
+                    tracing::debug!(%error, "waiting for uninspectable plugin tool to finish");
+                    return true;
+                }
+            };
+            if area.contains(path).await.unwrap_or(true) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -671,7 +715,7 @@ pub(super) struct ToolWriteLease {
 }
 
 impl ToolWriteLease {
-    pub(super) async fn inspect(&self) -> io::Result<&ToolWriteArea> {
+    pub(super) async fn inspect(&self) -> io::Result<&Arc<ToolWriteArea>> {
         self.scope.inspect().await
     }
 }

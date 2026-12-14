@@ -30,8 +30,11 @@ use std::collections::HashSet;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::service::ApiHost;
-use fluxdown_protocol::daemon::{CreateTaskRequest, RssSourceDto, VerifyTaskHashRequest};
+use crate::service::{ApiError, ApiHost};
+use fluxdown_protocol::daemon::{
+    CreateTaskRequest, RssSourceDto, SelectionKind, SelectionOutcome, SelectionResolutionDto,
+    VerifyTaskHashRequest,
+};
 
 /// 服务端声明支持的 MCP 协议版本（初始化时若客户端未指定则回退到此值）。
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -593,7 +596,9 @@ fn rpc_err(id: &Value, code: i64, message: &str) -> Value {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use fluxdown_protocol::daemon::{DownloadRequest, QueueDto, TaskDto, VerifyTaskHashResponse};
+    use fluxdown_protocol::daemon::{
+        DownloadRequest, QueueDto, SelectionRequestDto, TaskDto, VerifyTaskHashResponse,
+    };
     use std::sync::Mutex;
 
     /// 记录调用的假宿主。
@@ -1035,8 +1040,19 @@ mod tests {
             .await
             .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 13);
-        assert!(tools.iter().any(|t| t["name"] == "download_add"));
+        assert_eq!(tools.len(), 15);
+        let schema = |name: &str| &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+        let list = schema("download_selection_list");
+        assert_eq!(list["properties"]["taskId"]["type"], "string");
+        assert!(list.get("required").is_none());
+        let resolve = schema("download_selection_resolve");
+        assert_eq!(resolve["required"], json!(["taskId", "requestId"]));
+        assert_eq!(resolve["properties"]["optionIndex"]["type"], "integer");
+        assert_eq!(
+            resolve["properties"]["fileIndices"]["items"]["type"],
+            "integer"
+        );
+        assert_eq!(resolve["additionalProperties"], false);
         // 每个工具都必须带 inputSchema。
         assert!(tools.iter().all(|t| t["inputSchema"].is_object()));
         let verify = tools

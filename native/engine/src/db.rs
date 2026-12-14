@@ -2669,7 +2669,7 @@ impl Db {
         let updated = sqlx::query(
             "UPDATE tasks SET status = 0, file_missing = 4, downloaded_bytes = 0, total_bytes = 0,
                  src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
-                 error_message = '', completed_at = '', file_hash = '',
+                 error_message = '', completed_at = '', file_hash = '', is_directory = 0,
                  exists_decision = CASE WHEN $2 = 1 THEN $3 ELSE '' END,
                  orig_etag = '', orig_last_modified = '', range_verified = 1,
                  source_changed = 0, is_directory = 0,

@@ -184,7 +184,7 @@ FluxDown 用 Rust + Tokio 写下载引擎，PC 使用 GPUI，Android/iOS 使用 
 1. 分段策略是 IDM 那套「运行时再切分」，不是常见的 aria2 式固定 -x N 连接，慢节点不拖累整体；
 2. 引擎是零 FFI 的纯 Rust crate（native/engine）；GPUI 经 agent/daemon 链路使用，原生移动端经 UniFFI（native/mobile）复用进程内 agent/daemon 或连接远端主机；
 3. 内置 aria2 JSON-RPC 兼容层，覆盖官方 36 个方法全集、27 个真实实现，AriaNg 和各种「发送到 aria2」油猴脚本可以直接对接；
-4. 内置 MCP server（Streamable HTTP，14 个工具），Claude Desktop / Cursor 这类 AI 客户端能管理下载任务、选择画质和 BT 文件。
+4. 内置 MCP server（Streamable HTTP，15 个工具），Claude Desktop / Cursor 这类 AI 客户端能管理下载任务、选择画质和 BT 文件。
 5. 共享 Rust 核心服务桌面（Win/macOS/Linux）、原生 Android/iOS 与 headless 服务端（fluxdown-agent --server + fluxdownd + Web UI，支持群晖 spk / QNAP qpkg / OpenWrt ipk / Unraid / CasaOS）。
 ```
 
@@ -222,7 +222,7 @@ FluxDown 是一个多协议下载管理器，Rust + Tokio 写引擎，PC 用 GPU
 - **分段是运行时切的**。不是启动时按 `-x 16` 开固定连接，而是在下载过程中把剩余区间继续切开丢给空闲连接 —— 这是 IDM 的做法，效果是单个慢节点不会拖住整条任务的收尾。
 - **协议摊得比较开**：HTTP/HTTPS、FTP、BitTorrent（DHT/磁力）、eD2K/Kad、HLS（含 AES 解密）、DASH，都在同一个任务队列里，不用换软件。
 - **内置 aria2 JSON-RPC 兼容层**。覆盖 aria2 官方 36 个方法全集，其中 27 个是真实映射到引擎的实现（另有 4 个降级返回、5 个明确拒绝，比如 changePosition 和 shutdown）。所以 AriaNg 和各种「发送到 aria2」的油猴脚本可以直接把 FluxDown 当后端用。
-- **内置 MCP server**（Streamable HTTP，`POST /mcp`，14 个工具），Claude Desktop / Cursor 这类 AI 客户端可以管理下载任务、选择画质和 BT 文件。桌面默认只监听 127.0.0.1 并要求管理 token。
+- **内置 MCP server**（Streamable HTTP，`POST /mcp`，15 个工具），Claude Desktop / Cursor 这类 AI 客户端可以管理下载任务、选择画质和 BT 文件。桌面默认只监听 127.0.0.1 并要求管理 token。
 - **断点续传落在 SQLite WAL 上**，进程被杀也不丢进度。
 - 浏览器扩展（Chrome/Edge/Firefox）接管网页下载。
 
@@ -377,7 +377,7 @@ FluxDown 是一个多协议下载管理器，Rust + Tokio 写引擎，PC 用 GPU
 ### 提交时遵守的口径
 
 - 统一写「兼容 aria2 JSON-RPC，可直连 AriaNg」+「36 个方法全集 / 27 个真实实现」，**未出现「完全兼容」**。
-- MCP 共 14 个工具，数量以 `native/api/src/mcp.rs` 的 `tools_list_returns_every_tool` 测试为准。
+- MCP 共 15 个工具，数量以 `native/api/src/mcp.rs` 的 `tools_list_returns_every_tool` 测试为准。
 - 链接统一 `https://fluxdown.com`。
 - 中文清单用中文正文，英文清单用英文正文；无 AI 署名、无 Co-authored-by。
 - Axorax 的 commit message 严格用 `Add: FluxDown`；两条目均追加在各自分类底部，未重排、未动 TOC 与 `filter/`。

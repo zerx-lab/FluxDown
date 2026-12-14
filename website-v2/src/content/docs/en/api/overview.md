@@ -128,7 +128,7 @@ FluxDown speaks [MCP](https://modelcontextprotocol.io) over HTTP, so AI clients 
 
 MCP is JSON-RPC 2.0 over one HTTP endpoint (not REST) — every operation is one POST to `/mcp`, distinguished by the `method` in the body, using the stateless subset of the Streamable HTTP transport: requests get an `application/json` response, notifications get `202 Accepted`, and no session id is tracked. Authenticate with `Authorization: Bearer <token>` (or `X-FluxDown-Token`); the spec permits a static bearer token for internal deployments in place of OAuth 2.1.
 
-### Tools (14)
+### Tools (15)
 
 A client calls `tools/list` to discover these at runtime (each ships a full JSON Schema for its arguments), then `tools/call` to invoke one:
 
@@ -150,7 +150,9 @@ A client calls `tools/list` to discover these at runtime (each ships a full JSON
 | `rss_add` | Subscribe to a feed. | Required `url`. Optional `name`, `queueId`, `saveDir`, `intervalMinutes`, `autoDownload`. |
 | `rss_remove` | Remove a subscription and its collected items. | Required `sourceId` |
 
-These tools use the same download host as the management API, so MCP and REST clients see the same tasks and queues.
+Each request includes `taskId`, `requestId`, `kind`, `defaultChoice` and `deadlineUnixMs`. For `hls` or `variant`, copy the desired `index` from `kind.options` into `optionIndex`. For `bt`, use the indices from `kind.files`. Answer `fileExists` and `plugin` requests in the FluxDown window. If the request expires or another client answers first, refresh the list.
+
+Pending requests appear only when a desktop, web or tray client is listening for selections. Without one, the daemon applies defaults immediately. For unattended downloads, set `autoSelect: true` in `download_add` to skip prompts even with a client connected. FluxDown selects all BT files, the highest-bandwidth HLS stream and plugin defaults.
 
 ### Connecting a client
 

@@ -129,7 +129,7 @@ FluxDown 支持通过 HTTP 提供 [MCP](https://modelcontextprotocol.io) 服务,
 
 MCP 是"JSON-RPC 2.0 over 单 HTTP 端点"(不是 REST)——每个操作都是一次 POST 到 `/mcp`,靠请求体里的 `method` 区分,采用 Streamable HTTP 传输的无状态子集:请求返回 `application/json`,通知返回 `202 Accepted`,不跟踪会话 id。用 `Authorization: Bearer <token>`(或 `X-FluxDown-Token`)鉴权;规范允许内部部署用静态 bearer token 代替 OAuth 2.1。
 
-### 工具列表（14 个）
+### 工具列表（15 个）
 
 客户端先调 `tools/list` 在运行时发现这些工具(每个都自带完整的参数 JSON Schema),再用 `tools/call` 调用其中之一:
 
@@ -151,7 +151,9 @@ MCP 是"JSON-RPC 2.0 over 单 HTTP 端点"(不是 REST)——每个操作都是�
 | `rss_add` | 添加 RSS 订阅。 | 必填 `url`，可选 `name`、`queueId`、`saveDir`、`intervalMinutes`、`autoDownload`。 |
 | `rss_remove` | 删除订阅及其已收集条目。 | 必填 `sourceId` |
 
-这些工具与管理 API 使用相同的下载宿主，因此 MCP 与 REST 客户端看到的是同一批任务和队列。
+每个请求都包含 `taskId`、`requestId`、`kind`、`defaultChoice` 和 `deadlineUnixMs`。`kind.type` 为 `hls` 或 `variant` 时，把 `kind.options` 中目标选项的 `index` 作为 `optionIndex` 提交。选择 BT 文件时使用 `kind.files` 中的索引。`fileExists` 和 `plugin` 请求请在 FluxDown 窗口中处理。请求超时或已被其他客户端答复时，请重新查询列表。
+
+只有桌面端、Web 界面或托盘订阅了选择请求时，才会出现待处理请求。无人订阅时，守护进程会立即采用默认值。无人值守时，在 `download_add` 中设置 `autoSelect: true`，即使有客户端连接也会跳过弹窗，自动选择全部 BT 文件、带宽最高的 HLS 画质和插件默认项。
 
 ### 接入客户端
 

@@ -70,7 +70,7 @@ impl IntermediateOutputs {
             .any(|path| path.strong_count() != 0)
     }
 
-    fn live_paths(&self) -> Vec<Arc<Path>> {
+    pub(crate) fn live_paths(&self) -> Vec<Arc<Path>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

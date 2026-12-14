@@ -1743,22 +1743,22 @@ async fn reserve_tool_writes(
     work: &Path,
 ) -> Result<ToolWriteLease, PluginError> {
     let error = |error: &dyn std::fmt::Display| PluginError::Runtime(format!("{tool}: {error}"));
+    // Check moves that registered first. Later moves see this tool's lease
+    // under the same gate and check for overlap before starting.
     let (lease, moving) = {
         let _publication = db.lock_reuse_publication().await;
         let lease = db.completion_hook_outputs.protect_tool(work.to_owned());
-        (lease, db.moving_outputs.has_live_paths())
+        (lease, db.moving_outputs.live_paths())
     };
     let links = db.reused_file_paths().await.map_err(|err| error(&err))?;
-    if moving || !links.is_empty() {
+    if !moving.is_empty() || !links.is_empty() {
         let area = lease.inspect().await.map_err(|err| error(&err))?;
-        if moving {
-            for root in &area.roots {
-                if db.is_bt_move_path(root).await {
-                    return Err(PluginError::Runtime(format!(
-                        "{tool}: a file move is in progress at {}",
-                        root.display()
-                    )));
-                }
+        for path in moving {
+            if area.overlaps(&path).await.map_err(|err| error(&err))? {
+                return Err(PluginError::Runtime(format!(
+                    "{tool}: a file move is in progress at {}",
+                    path.display()
+                )));
             }
         }
         for (_, dir, name) in links {
@@ -2531,13 +2531,17 @@ mod tests {
     #[tokio::test]
     async fn active_tool_blocks_aliases_but_not_unrelated_bt_publication()
     -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
         let root = std::env::temp_dir().join(format!("fluxdown-tool-bt-{}", uuid::Uuid::new_v4()));
         let work = root.join("work");
         let outside = root.join("outside");
-        let original = root.join("original.bin");
+        let torrent = root.join("torrent");
+        let original = torrent.join("original.bin");
         let unrelated = root.join("unrelated.bin");
         tokio::fs::create_dir_all(&work).await?;
         tokio::fs::create_dir(&outside).await?;
+        tokio::fs::create_dir(&torrent).await?;
         tokio::fs::write(&original, b"shared").await?;
         tokio::fs::write(&unrelated, b"other").await?;
         tokio::fs::hard_link(&original, work.join("alias.bin")).await?;
@@ -2547,14 +2551,57 @@ mod tests {
         let db = &bridge.db;
         let hooks = &db.completion_hook_outputs;
         let lease = super::reserve_tool_writes(db, "ffmpeg", &work).await?;
+        tokio::time::timeout(Duration::from_secs(1), hooks.wait_for(&unrelated)).await?;
         assert!(hooks.contains(&original).await);
+        let alias = work.join("alias.bin");
+        let wait_for_shared = hooks.wait_for(&alias);
+        tokio::pin!(wait_for_shared);
+        assert!(futures_util::poll!(&mut wait_for_shared).is_pending());
         let publication = hooks.lock_for_move(db).await?;
         assert!(!hooks.overlaps(&unrelated).await);
         assert!(hooks.overlaps(&original).await);
         assert!(hooks.overlaps(&outside).await);
+        assert!(hooks.overlaps(&torrent).await);
         drop(publication);
         drop(lease);
+        tokio::time::timeout(Duration::from_secs(1), wait_for_shared).await?;
         assert!(!hooks.overlaps(&original).await);
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tool_reservation_rejects_hard_links_to_active_bt_moves()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root =
+            std::env::temp_dir().join(format!("fluxdown-moving-tool-{}", uuid::Uuid::new_v4()));
+        let work = root.join("work");
+        let torrent = root.join("torrent");
+        let original = torrent.join("nested").join("original.bin");
+        let unrelated = root.join("unrelated.bin");
+        tokio::fs::create_dir_all(&work).await?;
+        tokio::fs::create_dir_all(torrent.join("nested")).await?;
+        tokio::fs::write(&original, b"shared").await?;
+        tokio::fs::write(&unrelated, b"other").await?;
+        tokio::fs::hard_link(&original, work.join("alias.bin")).await?;
+
+        let bridge = test_bridge().await?;
+        let db = &bridge.db;
+        for path in [original, torrent] {
+            let moving = {
+                let _publication = db.lock_reuse_publication().await;
+                db.moving_outputs.protect(path)
+            };
+            match super::reserve_tool_writes(db, "ffmpeg", &work).await {
+                Err(error) => assert!(error.to_string().contains("a file move is in progress")),
+                Ok(_) => panic!("tool could write a hard link to {}", moving.display()),
+            }
+            drop(moving);
+        }
+        let moving = db.moving_outputs.protect(unrelated);
+        let lease = super::reserve_tool_writes(db, "ffmpeg", &work).await?;
+        drop(lease);
+        drop(moving);
         tokio::fs::remove_dir_all(root).await?;
         Ok(())
     }

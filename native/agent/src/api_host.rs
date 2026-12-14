@@ -23,8 +23,9 @@ use fluxdown_protocol::{
     LinkPairRevealRequest, LinkPairRevealResponse, LinkPingInfo, MarketEntryDto,
     MarketInstallRequest, PluginAuthRequest, PluginAuthResponse, PluginDto, QueueDto,
     ResolvePreviewRequest, ResolvePreviewResponse, RpcErrorObject, RssItemActionRequest,
-    RssItemDto, RssSourceDto, RssValidateRequest, RssValidateResponse, SiteAuthCredentialDto,
-    SiteAuthEntryDto, SiteAuthGetParams, SiteAuthSaveRequest, TaskDto, TaskHashResult,
+    RssItemDto, RssSourceDto, RssValidateRequest, RssValidateResponse, SelectionRequestDto,
+    SelectionResolutionDto, SiteAuthCredentialDto, SiteAuthEntryDto, SiteAuthGetParams,
+    SiteAuthSaveRequest, TaskDto, TaskHashResult,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -155,7 +156,7 @@ impl ApiHost for AgentApiHost {
                 DaemonCreateTaskParams {
                     request,
                     torrent_blob_id: None,
-                    unattended: false,
+                    unattended,
                     fresh_download: false,
                     hint_file_size: None,
                     name_hint: None,
