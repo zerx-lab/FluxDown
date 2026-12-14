@@ -81,6 +81,17 @@ tasks:
     cmds:
       - bash scripts/package_gpui_linux.sh {{.CLI_ARGS}}
 
+  check:macos-launch:
+    desc: "在目标 Mac 上验证 ad-hoc 应用加载，参数 -- 应用路径 x86_64|arm64 系统版本"
+    cmds:
+      - bash scripts/macos-compat/launch.sh {{.CLI_ARGS}}
+
+  check:macos-compat:
+    desc: "验证 Mach-O 符号基线、部署目标和打包入口"
+    cmds:
+      - bun test scripts/macos-compat
+      - bash scripts/macos-compat/launch.test.sh
+
   package:macos:
     desc: "封装 macOS GPUI 包"
     cmds:

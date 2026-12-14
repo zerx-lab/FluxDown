@@ -29,8 +29,8 @@ HOST_ID=com.fluxdown.app
 HELPER_ID="$HOST_ID.agent"
 HELPER_NAME=FluxDownAgent.app
 # GPUI 上游最低支持 10.15.7；Apple Silicon 由系统限定为 11.0 起。
-MIN_X86=10.15.7
-MIN_ARM=11.0
+MIN_X86=$(bun scripts/macos-compat/targets.ts x86_64)
+MIN_ARM=$(bun scripts/macos-compat/targets.ts arm64)
 if [ -z "${VERSION:-}" ]; then
   if ! METADATA=$(cargo metadata --no-deps --format-version 1); then
     echo "failed to read cargo metadata for the default VERSION" >&2
@@ -111,23 +111,8 @@ place fluxdownd "$HELPER/Contents/MacOS/fluxdownd"
 # 浏览器扩展中继：agent 在自身可执行文件同目录查找（native/agent/src/nmh.rs::find_nmh_exe）
 place fluxdown_nmh "$HELPER/Contents/MacOS/fluxdown_nmh"
 
-# ── 兼容校验：x86_64 最低支持 macOS 10.15.7，禁止强链接 macOS 11+ 才存在的框架 ──
-case " $ARCHS " in
-  *" x86_64 "*)
-    for bin in \
-      "$APP/Contents/MacOS/fluxdown-desktop" \
-      "$HELPER/Contents/MacOS/fluxdown-agent" \
-      "$HELPER/Contents/MacOS/fluxdownd" \
-      "$HELPER/Contents/MacOS/fluxdown_nmh"; do
-      bad=$(otool -L -arch x86_64 "$bin" | grep -E 'UniformTypeIdentifiers\.framework|ScreenCaptureKit\.framework' | grep -v '(weak)' || true)
-      if [ -n "$bad" ]; then
-        echo "ERROR: $bin (x86_64) hard-links macOS 11+ framework(s), breaking macOS $MIN_X86:" >&2
-        echo "$bad" >&2
-        exit 1
-      fi
-    done
-    ;;
-esac
+# 校验合并后的每个切片，含复用已有构建的路径。任何工具失败必须在签名前中止。
+bun scripts/macos-compat/check.ts "$APP" $ARCHS
 
 # ── 图标 ──
 ICONSET="$WORK/AppIcon.iconset"

@@ -50,6 +50,9 @@ jobs:
               - 'crates/**'
               - 'scripts/desktop-dev/**'
               - 'packaging/uos/**'
+              - 'packaging/macos/**'
+              - 'scripts/package_gpui_macos.sh'
+              - 'scripts/macos-compat/**'
               - 'assets/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -232,6 +235,32 @@ jobs:
       - &linux-desktop-check
         name: release desktop build combination (check)
         run: cargo check --locked -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh --features fluxdown_agent/desktop --bins
+
+  macos-compat:
+    name: macOS deployment targets and imports
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-macos-compat
+      - run: bun test scripts/macos-compat
+      - run: bash scripts/macos-compat/launch.test.sh
+      # 与正式包共用合并和审计入口。CI 不做全量 LTO，正式包签名前仍检查实际交付物。
+      - name: Audit universal app before signing
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+        run: scripts/package_gpui_macos.sh
+      - name: Verify native dyld startup through LC_MAIN
+        run: bash scripts/macos-compat/launch.sh build/gpui-macos/work/dmg_src/FluxDown.app arm64 "$(sw_vers -productVersion)"
 
   linux-arm64:
     name: UOS desktop (ARM64)

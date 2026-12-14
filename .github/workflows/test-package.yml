@@ -226,6 +226,7 @@ jobs:
         with:
           key: gpui-macos-${{ matrix.arch }}
           cache-on-failure: true
+      - uses: oven-sh/setup-bun@v2
       - name: Build and package (ad-hoc signed)
         env:
           ARCHS: ${{ matrix.script_arch }}

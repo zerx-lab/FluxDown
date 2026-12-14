@@ -1196,6 +1196,8 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref_type != 'tag' }}
 
+      - uses: oven-sh/setup-bun@v2
+
       - name: Decode signing and notarization credentials
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}

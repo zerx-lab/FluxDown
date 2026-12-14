@@ -360,6 +360,10 @@
 
 另见 AGENTS.md §4：`profile.release` 不设 `panic="abort"`、headless Web UI 编译期内嵌、iOS 依赖 dualstack-sockets 补丁。
 
+- **macOS 系统导入要按架构核对**。`quickjs-jit-runtime` 的 pthread 写保护与回调分别始于 11.0、11.4，`third_party/patches/quickjs-jit-runtime` 用 Clang 可用性检查，缺回调时拒绝发布机器码。`librqbit` 经 `nix` 强引入的 `pwritev` 始于 11.0，`third_party/patches/nix` 仅在 Intel macOS 将缓冲区汇集为一次 `pwrite`，单个非空切片免复制。
+
+- **部署目标不能阻止旧框架中新符号的强引用**。`gpui-fps` 的 GPU 采样曾强引入 macOS 12 的 `kIOMainPortDefault`，Catalina 在 main 前退出。`third_party/patches/gpui-fps` 按 IOKitLib.h 传默认端口 0。`scripts/package_gpui_macos.sh` 合并后用 `scripts/macos-compat/check.ts` 按架构、库与重导出检查四个程序。离线索引由 `bun scripts/macos-compat/generate.ts <10.15 SDK tar.xz> <11.0 SDK tar.xz>` 按 `targets.ts` 固定的镜像摘要生成。SDK 存根不能验证动态选择器。最低版本的 Mac 上用 `bash scripts/macos-compat/launch.sh <ad-hoc 的 FluxDown.app> <架构> <系统版本>` 验证加载。
+
 - **macOS 签名 / 公证 / 装订、TestFlight 上传对 Apple 侧瞬时错误必须退避重试，且公证拆为提交 / 等待 / 查询**：断网后只续等同一次公证提交，结论以 `notarytool info` 状态为准；TestFlight 只对瞬时错误（如 -19241 "A server error occurred"）重试，其余立即失败，避免掩盖真实签名错误 → `scripts/package_gpui_macos.sh::retry` / `stapler_retry`、`mobile/FluxDown/scripts/testflight.sh`（瞬时错误重试段）。
 - **Windows 安装器判定旧版已移除，看 UI 入口文件是否还在，不依赖 HKLM 卸载键**：对旧版全用户安装的卸载等待因此加固（提交 322a3901）；等待上限 60 秒，卸载器起不来要写日志 → `installer/windows/setup.iss`（`LegacyUninstallTimeoutMs`、「legacy copy counts as removed」注释段）。
 - **macOS 包上贴了 Finder 自定义图标（`Icon\r`）后 `codesign --verify --deep --strict` 必失败**（"resource fork, Finder information, or similar detritus not allowed"；`-dv` 与非 strict 仍可用，2026-10-30 ad-hoc 包实测）：应用图标功能会给已安装的 `FluxDown.app` / 辅助包贴图标，所以只能对**下载的新包**做 strict 校验，对已安装包做 strict 校验或重签名前必须先 `setIcon(nil)` 撤掉 → `native/agent/src/platform/app_icon/macos.rs`、`native/agent/src/update/install/macos.rs::verify`。
