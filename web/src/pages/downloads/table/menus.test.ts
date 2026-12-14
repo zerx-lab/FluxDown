@@ -3,7 +3,10 @@ import { CAPABILITY_AGENT_OPEN_TASK_FILES, CAPABILITY_DAEMON_CREATE_FROM_TORRENT
 import type { DownloadTaskView } from '../model/task'
 import { buildTaskMenu } from './menus'
 
-const view = { key: 'l:t1', source: 'local', taskId: 't1', name: 'a.zip', state: 'completed', protocol: 'http', fileMissing: false, kind: 'other', url: 'https://e.com/a.zip', originUrl: '' } as unknown as DownloadTaskView
+const view = {
+  key: 'l:t1', source: 'local', taskId: 't1', name: 'a.zip', state: 'completed', protocol: 'http',
+  fileMissing: false, kind: 'other', url: 'https://e.com/a.zip', originUrl: '', requestMethod: '',
+} as unknown as DownloadTaskView
 const t = (key: string) => key
 
 describe('buildTaskMenu plugin commands', () => {
@@ -75,6 +78,29 @@ describe('buildTaskMenu essential entries', () => {
   })
 })
 
+describe('re-download action', () => {
+  const offersRedownload = (...views: DownloadTaskView[]) =>
+    buildTaskMenu({ t, views, showDetail: () => undefined }).some((entry) => entry.key === 'redownload')
+  const failed = { ...view, taskId: 'failed', state: 'failed' as const, fileMissing: true }
+
+  test('offers re-download for a selection of replayable completed and failed tasks', () => {
+    expect(offersRedownload(view, failed)).toBe(true)
+  })
+
+  test('hides re-download when any selected task cannot be replayed', () => {
+    for (const patch of [
+      { source: 'remote' as const },
+      { state: 'downloading' as const },
+      { url: 'torrent-file://local' },
+      { url: 'blob:https://e.com/id' },
+      { originUrl: 'data:text/plain,hi' },
+      { requestMethod: 'POST' },
+    ]) {
+      expect(offersRedownload(view, { ...failed, ...patch })).toBe(false)
+    }
+  })
+})
+
 describe('buildTaskMenu seeding labels', () => {
   const label = (views: DownloadTaskView[], key: string) =>
     buildTaskMenu({ t, views, showDetail: () => undefined }).find((entry) => entry.key === key)
@@ -112,7 +138,7 @@ describe('downloaded torrent action', () => {
   })
   afterEach(() => { rpcStore.reset() })
 
-  const torrent = { ...view, name: 'Film.TORRENT', url: 'https://e.com/Film.TORRENT', requestMethod: '' }
+  const torrent = { ...view, name: 'Film.TORRENT', url: 'https://e.com/Film.TORRENT' }
   const keys = (views: DownloadTaskView[]) => buildTaskMenu({
     t, views, showDetail: () => undefined,
   }).map((entry) => entry.key)

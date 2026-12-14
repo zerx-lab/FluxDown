@@ -121,6 +121,9 @@ impl FileHashOutcome {
             () = token.cancelled() => return Err(FileHashError::Cancelled),
             guard = db.lock_reuse_publication() => guard,
         };
+        if db.is_bt_move_path(&path).await {
+            return Err(FileHashError::Stale);
+        }
         // Keep the original file handle alive through the conditional update.
         let _verified = tokio::task::spawn_blocking(move || {
             verified.recheck(&path)?;
@@ -198,6 +201,11 @@ pub(crate) fn hash_verified_file(
 }
 
 impl VerifiedFile {
+    #[cfg(feature = "bt")]
+    pub(crate) fn handle(&self) -> &std::fs::File {
+        &self.file
+    }
+
     pub(crate) fn len(&self) -> u64 {
         self.version.len()
     }
@@ -401,12 +409,10 @@ pub(crate) fn file_identity(
         use std::os::windows::fs::OpenOptionsExt as _;
         let file = std::fs::OpenOptions::new().access_mode(0).open(path)?;
         let info = windows_file_info(&file)?;
-        Ok((!require_hardlinks || info.nNumberOfLinks > 1).then(|| {
-            (
-                u64::from(info.dwVolumeSerialNumber),
-                u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
-            )
-        }))
+        Ok(
+            (!require_hardlinks || info.nNumberOfLinks > 1)
+                .then(|| windows_storage_identity(&info)),
+        )
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -423,6 +429,16 @@ fn windows_file_identity(file: &std::fs::File) -> std::io::Result<(u32, u32, u32
         info.nFileIndexHigh,
         info.nFileIndexLow,
     ))
+}
+
+#[cfg(windows)]
+fn windows_storage_identity(
+    info: &windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+) -> (u64, u64) {
+    (
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    )
 }
 
 #[cfg(windows)]
@@ -445,7 +461,7 @@ fn windows_file_info(
 pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result<bool> {
     #[cfg(any(unix, windows))]
     {
-        Ok(file_identity(a)? == file_identity(b)?)
+        Ok(handle_file_identity(a)? == handle_file_identity(b)?)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -455,7 +471,7 @@ pub(crate) fn same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result
 }
 
 #[cfg(any(unix, windows, feature = "bt"))]
-pub(crate) fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+pub(crate) fn handle_file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -464,22 +480,7 @@ pub(crate) fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)>
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle as _;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
-        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-        // SAFETY: the borrowed handle is live and the output is read only on success.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) } == 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: the API succeeded, so the output struct is initialized.
-        let info = unsafe { info.assume_init() };
-        Ok((
-            u64::from(info.dwVolumeSerialNumber),
-            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        ))
+        Ok(windows_storage_identity(&windows_file_info(file)?))
     }
     #[cfg(not(any(unix, windows)))]
     {

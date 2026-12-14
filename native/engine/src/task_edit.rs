@@ -9,6 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::Path;
 
 pub(crate) mod storage;
 
@@ -627,9 +628,11 @@ impl Db {
             .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
         let headers = serde_json::to_string(&edit.headers)
             .map_err(|_| DbError::InvalidConfig("task headers encoding failed".into()))?;
+        let name_changed = edit.original.file_name != edit.updated.file_name;
+        let dir_changed = edit.original.save_dir != edit.updated.save_dir;
         // An unchanged field must not overwrite a name concurrently bound by the start prelude.
         // Keep the collision decision on metadata-only edits and keep adopted outputs unowned.
-        let result = sqlx::query("UPDATE tasks SET name_inferred = CASE WHEN $11 AND file_name <> $1 THEN 0 ELSE name_inferred END,
+        let old_partial: String = sqlx::query_scalar("UPDATE tasks SET name_inferred = CASE WHEN $11 AND file_name <> $1 THEN 0 ELSE name_inferred END,
             category_route = CASE WHEN $12 AND save_dir <> $2 THEN '' ELSE category_route END,
             file_name = CASE WHEN $11 THEN $1 ELSE file_name END,
             save_dir = CASE WHEN $12 THEN $2 ELSE save_dir END,
@@ -638,19 +641,39 @@ impl Db {
             exists_decision = CASE WHEN NOT ($11 OR $12)
                 OR (status = 3 AND exists_decision IN ($13, $14)) THEN exists_decision ELSE '' END,
             bt_download_limit_bps = $9
-            WHERE id = $10")
+            WHERE id = $10 RETURNING http_partial_name")
             .bind(&edit.updated.file_name).bind(&edit.updated.save_dir).bind(&edit.updated.proxy_url)
             .bind(edit.updated.segments).bind(props).bind(&edit.cookies).bind(&edit.referrer).bind(headers)
             .bind(edit.updated.bt_download_limit_bps).bind(&edit.updated.task_id)
-            .bind(edit.original.file_name != edit.updated.file_name)
-            .bind(edit.original.save_dir != edit.updated.save_dir)
-            .execute(&mut **tx).await?;
-        if result.rows_affected() != 1 {
-            return Err(sqlx::Error::RowNotFound.into());
-        }
+            .bind(name_changed).bind(dir_changed)
+            .bind(ExistsDecision::Skip.as_db()).bind(ExistsDecision::Reuse.as_db())
+            .fetch_one(&mut **tx).await?;
         if let Some(plan) = plan {
             for (old, new) in &plan.pairs {
                 Self::rename_output_registrations(tx, &edit.updated.task_id, old, new).await?;
+            }
+        }
+        if (name_changed || dir_changed) && !old_partial.is_empty() {
+            // A collision-suffixed partial may not match the task's basename.
+            // Only a published pair can carry its registration to the new location.
+            let source = Path::new(&edit.original.save_dir).join(&old_partial);
+            let moved_partial = plan
+                .and_then(|plan| {
+                    plan.pairs.iter().find_map(|(old, new)| {
+                        if old == &source {
+                            new.file_name()?.to_str()
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or_default();
+            if moved_partial != old_partial {
+                sqlx::query("UPDATE tasks SET http_partial_name = $1 WHERE id = $2")
+                    .bind(moved_partial)
+                    .bind(&edit.updated.task_id)
+                    .execute(&mut **tx)
+                    .await?;
             }
         }
         if let Some(profile) = &edit.profile {

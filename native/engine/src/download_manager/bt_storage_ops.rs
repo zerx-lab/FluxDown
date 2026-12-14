@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use super::content_reuse::canonicalize_lenient;
+use super::content_reuse::{canonicalize_lenient, linked_path_in};
 use super::{
     DownloadManager, ReseedStart, SEEDING_STATUS_ACTIVE, SEEDING_STATUS_QUEUED, is_bt_url,
     is_magnet, is_safe_file_name,
@@ -538,6 +538,7 @@ impl DownloadManager {
         let from = PathBuf::from(&task.save_dir);
         let to_path = PathBuf::from(&to);
         let (names, _) = self.bt_move_names(&task, false).await?;
+        check_linked_sources(&self.db, &from, &names).await?;
         self.check_bt_move_target(&from, &to_path, &names).await?;
         // 下载中 / 排队中：先静默暂停，等下载循环退出（它的 TaskDone 结束暂停流程）。
         let queued = self.pending_queue.iter().any(|q| q.task_id == task_id);
@@ -551,6 +552,7 @@ impl DownloadManager {
 
         // 下载循环已退出：此刻的条目才是最终要搬的，再查一遍后建目标目录。
         let (names, track_flat) = self.bt_move_names(&task, true).await?;
+        check_linked_sources(&self.db, &from, &names).await?;
         self.check_bt_move_target(&from, &to_path, &names).await?;
         tokio::task::spawn_blocking(move || {
             #[cfg(windows)]
@@ -740,7 +742,7 @@ impl DownloadManager {
             return Ok(());
         };
         let (result, restore) = match result {
-            Ok(moved) => {
+            Ok((moved, _paths)) => {
                 if let Err(error) = commit_move_journal(&self.db, &task_id, &journal, true).await {
                     drop(guard);
                     return Err(BtTaskOpError::Operation(format!(
@@ -901,9 +903,9 @@ impl DownloadManager {
                 self.drop_move_journal(&key).await;
                 continue;
             };
-            let result = execute_move(&self.db, task_id, &journal, true).await;
+            let result = execute_move(&self.db, task_id, &journal, true, None).await;
             match result {
-                Ok(moved) => {
+                Ok((moved, _paths)) => {
                     if let Err(error) = commit_move_journal(&self.db, task_id, &journal, true).await
                     {
                         crate::logger::report_error("download-manager", "save moved task", &error);
@@ -959,7 +961,8 @@ fn move_job(
     resume: bool,
 ) -> BtMoveJob {
     Box::pin(async move {
-        let result = execute_move(&db, &task_id, &journal, resume).await;
+        let guard = Arc::new(guard);
+        let result = execute_move(&db, &task_id, &journal, resume, Some(Arc::clone(&guard))).await;
         BtMoveOutcome {
             task_id,
             journal,
@@ -1089,7 +1092,8 @@ async fn execute_move(
     task_id: &str,
     journal: &MoveJournal,
     resume: bool,
-) -> Result<usize, MoveError> {
+    job: Option<Arc<TaskJobGuard>>,
+) -> Result<(usize, Vec<Arc<Path>>), MoveError> {
     let flat = if journal.track_flat != Some(false) || journal.names.is_empty() {
         bt_downloader::FlatCompletionPaths::load(db, task_id)
             .await
@@ -1107,7 +1111,7 @@ async fn execute_move(
             .as_ref()
             .is_none_or(|paths| !paths.relocation_pending())
         {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         if journal.track_flat == Some(false) {
             return Err(MoveError::Split(
@@ -1118,12 +1122,24 @@ async fn execute_move(
     let legacy_without_ownership = journal.track_flat.is_none() && flat.is_none();
     let from = PathBuf::from(&journal.from);
     let to = PathBuf::from(&journal.to);
+    let paths = acquire_move_paths(db, &from, &to, &journal.names)
+        .await
+        .map_err(|message| {
+            if resume {
+                MoveError::Split(message)
+            } else {
+                MoveError::RolledBack(message)
+            }
+        })?;
     let stage = bt_downloader::bt_stage_dir(&journal.from, task_id);
     let names = journal.names.clone();
     let db = db.clone();
     let task_id = task_id.to_owned();
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
+        // The disk worker can outlive the awaiting future. Keep the task guard
+        // here, and return the path leases to guard the durable location commit.
+        let _job = job;
         let directories = bt_downloader::FlatMoveDirs::read(&from, &to)
             .map_err(|error| MoveError::Split(format!("check storage directories: {error}")))?;
         let save = |paths: &bt_downloader::FlatCompletionPaths| {
@@ -1155,10 +1171,69 @@ async fn execute_move(
                 "the storage directories changed during the flat move".to_owned(),
             ));
         }
-        Ok(moved)
+        Ok((moved, paths))
     })
     .await
     .map_err(|error| MoveError::Split(format!("move worker failed: {error}")))?
+}
+
+async fn acquire_move_paths(
+    db: &Db,
+    from: &Path,
+    to: &Path,
+    names: &[String],
+) -> Result<Vec<Arc<Path>>, String> {
+    // Lease both endpoints atomically against reuse and other mutators.
+    // Unrelated paths can still publish during the disk move.
+    let _publication = db
+        .lock_bt_publication()
+        .await
+        .map_err(|error| format!("cannot check BT move aliases: {error}"))?;
+    let links = db
+        .reused_file_paths()
+        .await
+        .map_err(|error| format!("cannot check BT move references: {error:#}"))?;
+    let paths: Vec<_> = if names.is_empty() {
+        // Older journals can omit the name of a pending flat relocation.
+        vec![from.to_owned(), to.to_owned()]
+    } else {
+        [from, to]
+            .into_iter()
+            .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+            .collect()
+    };
+    db.ensure_no_path_edits(paths.iter().map(PathBuf::as_path))
+        .await?;
+    for path in &paths {
+        if db.is_bt_move_path(path).await || db.intermediate_outputs.overlaps(path).await {
+            return Err(format!("file operations are busy at {}", path.display()));
+        }
+        #[cfg(feature = "plugins")]
+        if db.completion_hook_outputs.overlaps(path).await {
+            return Err(format!("file operations are busy at {}", path.display()));
+        }
+        if linked_path_in(&links, path, &[]).await {
+            return Err(linked_move_message(path));
+        }
+    }
+    Ok(db.moving_outputs.protect_many(paths))
+}
+
+async fn check_linked_sources(db: &Db, from: &Path, names: &[String]) -> Result<(), BtTaskOpError> {
+    let links = db.reused_file_paths().await?;
+    if !links.is_empty() {
+        for name in names {
+            let path = from.join(name);
+            if linked_path_in(&links, &path, &[]).await {
+                return Err(BtTaskOpError::StateConflict(linked_move_message(&path)));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn linked_move_message(path: &Path) -> String {
+    format!("a completed download references {}", path.display())
 }
 
 /// 目标目录不能落在要搬的条目里面（按规范化路径比较，挡住符号链接 / 大小写别名），也不能是
@@ -1198,6 +1273,157 @@ fn check_move_target(from: &Path, to: &Path, names: &[String]) -> Result<(), BtT
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn resumed_bt_move_preserves_reused_file_and_its_journal() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        let to = root.path().join("to");
+        let name = "tree";
+        std::fs::create_dir_all(from.join(name)).unwrap();
+        std::fs::create_dir(&to).unwrap();
+        let file = from.join(name).join("content.bin");
+        std::fs::write(&file, b"already reused").unwrap();
+
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        db.insert_task(
+            "reuse",
+            "https://example.com/content.bin",
+            "content.bin",
+            file.parent().unwrap().to_str().unwrap(),
+            1,
+            14,
+            "",
+            crate::model::MAIN_QUEUE_ID,
+            "",
+            3,
+        )
+        .await
+        .unwrap();
+        db.set_exists_decision("reuse", crate::file_exists::ExistsDecision::Reuse.as_db())
+            .await
+            .unwrap();
+        let journal = MoveJournal {
+            from: from.to_str().unwrap().into(),
+            to: to.to_str().unwrap().into(),
+            names: vec![name.into()],
+            reseed: false,
+            track_flat: Some(false),
+        };
+        let key = bt_move::journal_key("moving");
+        db.set_config(&key, &journal.encode()).await.unwrap();
+
+        assert!(matches!(
+            execute_move(&db, "moving", &journal, true, None).await,
+            Err(MoveError::Split(message)) if message.contains("completed download references")
+        ));
+        assert_eq!(std::fs::read(&file).unwrap(), b"already reused");
+        assert!(!to.join(name).exists());
+        assert_eq!(db.get_config(&key).await.unwrap(), Some(journal.encode()));
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn bt_move_rejects_hook_writers_on_either_endpoint() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        let to = root.path().join("to");
+        std::fs::create_dir_all(from.join("tree")).unwrap();
+        std::fs::create_dir(&to).unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let names = ["tree".into()];
+        // A source subtree and a destination ancestor both overlap the move.
+        // The destination leaf need not exist for the check to block it.
+        for hook_path in [from.join("tree/working"), to.clone()] {
+            let hook = {
+                let _publication = db.lock_reuse_publication().await;
+                db.completion_hook_outputs.protect(hook_path)
+            };
+            assert!(matches!(
+                acquire_move_paths(&db, &from, &to, &names).await,
+                Err(error) if error.contains("file operations are busy")
+            ));
+            let unrelated =
+                acquire_move_paths(&db, &from, &root.path().join("other"), &["sibling".into()])
+                    .await;
+            assert!(unrelated.is_ok(), "an unrelated move must not be blocked");
+            drop(hook);
+            assert!(acquire_move_paths(&db, &from, &to, &names).await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn bt_move_leases_allow_unrelated_publication_but_protect_both_trees() {
+        use crate::download_manager::content_reuse::ReusePublication;
+
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        let to = root.path().join("to");
+        std::fs::create_dir_all(from.join("tree")).unwrap();
+        std::fs::create_dir_all(to.join("tree")).unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let _paths = acquire_move_paths(&db, &from, &to, &["tree".into()])
+            .await
+            .unwrap();
+        let staged = root.path().join("incoming.part");
+        std::fs::write(&staged, b"worker output").unwrap();
+        let publication = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            ReusePublication::lock(&db),
+        )
+        .await
+        .expect("unrelated publisher must not wait for the disk copy");
+        let overwrite = crate::file_exists::OverwritePolicy::Any;
+        let avoid = std::collections::HashSet::new();
+        for dir in [&from, &to] {
+            assert!(matches!(
+                crate::downloader::claim_output_name_locked(
+                    &publication,
+                    &staged,
+                    &dir.join("tree"),
+                    "result",
+                    &overwrite,
+                    &avoid,
+                    false,
+                )
+                .await,
+                Err(crate::downloader::DownloadError::Io(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let alias = root.path().join("alias");
+            std::os::unix::fs::symlink(&to, &alias).unwrap();
+            assert!(matches!(
+                crate::downloader::claim_output_name_locked(
+                    &publication,
+                    &staged,
+                    &alias.join("tree"),
+                    "result",
+                    &overwrite,
+                    &avoid,
+                    false,
+                )
+                .await,
+                Err(crate::downloader::DownloadError::Io(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+        }
+        let name = crate::downloader::claim_output_name_locked(
+            &publication,
+            &staged,
+            &to,
+            "unrelated",
+            &overwrite,
+            &avoid,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(to.join(name)).unwrap(), b"worker output");
+    }
 
     #[tokio::test]
     async fn interrupted_flat_marker_cleanup_does_not_reopen_committed_move() {
@@ -1257,7 +1483,7 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(
-            execute_move(&db, task_id, &journal, false).await,
+            execute_move(&db, task_id, &journal, false, None).await,
             Err(MoveError::Split(message)) if message.contains("injected per-file intent failure")
         ));
         assert_eq!(std::fs::read(&from_file).unwrap(), b"torrent");
@@ -1266,7 +1492,10 @@ mod tests {
             .execute(db.pool())
             .await
             .unwrap();
-        assert_eq!(execute_move(&db, task_id, &journal, true).await, Ok(1));
+        let (moved, paths) = execute_move(&db, task_id, &journal, true, None)
+            .await
+            .unwrap();
+        assert_eq!(moved, 1);
         let marker = |dir: &Path| {
             std::fs::read_dir(dir)
                 .unwrap()
@@ -1309,6 +1538,7 @@ mod tests {
         commit_move_journal(&db, task_id, &journal, true)
             .await
             .unwrap();
+        drop(paths);
         assert!(!from_marker.exists());
         assert_eq!(std::fs::read(&foreign).unwrap(), b"do not delete");
         assert_eq!(db.get_config(&key).await.unwrap(), None);
@@ -1596,7 +1826,7 @@ mod tests {
         for track_flat in [Some(true), None, Some(false)] {
             journal.track_flat = track_flat;
             assert!(matches!(
-                execute_move(&db, "pending", &journal, true).await,
+                execute_move(&db, "pending", &journal, true, None).await,
                 Err(MoveError::Split(_))
             ));
         }
@@ -1627,7 +1857,7 @@ mod tests {
             "names": {},
             "published_files": {
                 "extra.bin": {
-                    "identity": crate::file_hash::file_identity(&file).unwrap(),
+                    "identity": crate::file_hash::handle_file_identity(&file).unwrap(),
                     "len": meta.len(),
                     "created": meta.created().ok(),
                     "modified": meta.modified().ok()

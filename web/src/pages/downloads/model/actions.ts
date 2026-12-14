@@ -16,7 +16,7 @@ import {
   rpc,
   rpcStore,
 } from '../../../lib/rpc'
-import type { CreateTaskRequest, RemoteCommandParams } from '../../../lib/rpc'
+import type { CreateTaskRequest, RemoteCommandParams, TaskHashResult } from '../../../lib/rpc'
 import { TransportError } from '../../../lib/rpc/error'
 import { confirmDialog, toast } from '../../../ui'
 import { toastRpcError } from '../../../lib/rpcToast'

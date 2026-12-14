@@ -1702,6 +1702,7 @@ mod tests {
             to: to.to_string_lossy().into_owned(),
             names: vec!["torrent".into()],
             reseed: false,
+            track_flat: Some(false),
         };
         let key = journal_key("moving");
         db.set_config(&key, &journal.encode())

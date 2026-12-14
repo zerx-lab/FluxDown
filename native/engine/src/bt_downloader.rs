@@ -4057,6 +4057,139 @@ fn path_has_expected_file_len(path: &Path, expected_len: u64) -> bool {
         .unwrap_or(false)
 }
 
+async fn record_completion_kind(db: &Db, id: &str, path: &Path) -> Result<(), DownloadError> {
+    let kind = tokio::fs::metadata(path).await?;
+    db.update_task_directory(id, kind.is_dir()).await?;
+    Ok(())
+}
+
+async fn completion_path_busy(db: &Db, path: &Path) -> bool {
+    let busy = db.is_bt_move_path(path).await || db.intermediate_outputs.overlaps(path).await;
+    #[cfg(feature = "plugins")]
+    let busy = busy || db.completion_hook_outputs.overlaps(path).await;
+    busy
+}
+
+async fn plan_completion_outputs(
+    db: &Db,
+    input: CompletionLayoutInput<'_>,
+) -> Result<Option<PlannedCompletion>, DownloadError> {
+    use crate::download_manager::content_reuse::linked_path_in;
+
+    let _publication = db.lock_bt_publication().await?;
+    let busy = |path: &Path| {
+        DownloadError::Other(format!("file operations are busy at {}", path.display()))
+    };
+    let linked = |path: &Path| {
+        DownloadError::Other(format!(
+            "cannot replace a file referenced by a completed download: {}",
+            path.display()
+        ))
+    };
+
+    // A lease on the directory itself blocks all numbered alternatives.
+    if db.moving_outputs.contains(input.save_dir).await
+        || db.intermediate_outputs.contains(input.save_dir).await
+    {
+        return Err(busy(input.save_dir));
+    }
+    #[cfg(feature = "plugins")]
+    if db.completion_hook_outputs.contains(input.save_dir).await {
+        return Err(busy(input.save_dir));
+    }
+    if completion_path_busy(db, input.stage_dir).await {
+        return Err(busy(input.stage_dir));
+    }
+
+    let links = db.reused_file_paths().await?;
+    if linked_path_in(&links, input.stage_dir, &[]).await {
+        return Err(linked(input.stage_dir));
+    }
+    let mut claimed = Cow::Borrowed(input.claimed);
+    let mut reuse_top = input.reuse_top;
+    let layout = loop {
+        let Some(layout) = compute_completion_layout(CompletionLayoutInput {
+            claimed: &claimed,
+            reuse_top,
+            ..input
+        })?
+        else {
+            return Ok(None);
+        };
+        if layout.task_owned_container {
+            break layout;
+        }
+        let mut retry = false;
+        for item in &layout.moves {
+            if completion_path_busy(db, &item.dst).await
+                || linked_path_in(&links, &item.dst, &[]).await
+            {
+                if input
+                    .reuse_flat
+                    .is_some_and(|paths| paths.contains_key(&item.src))
+                {
+                    return Err(busy(&item.dst));
+                }
+                let name = output::file_name(&item.dst)?;
+                if !claimed.to_mut().insert(name.to_lowercase()) {
+                    return Err(busy(&item.dst));
+                }
+                retry = true;
+            }
+        }
+        if !retry {
+            break layout;
+        }
+        reuse_top = None;
+    };
+
+    let mut paths = vec![input.stage_dir.to_owned()];
+    let mut overwrite_dsts = HashSet::new();
+    if layout.task_owned_container {
+        let top = input.save_dir.join(&layout.top_level_name);
+        if completion_path_busy(db, &top).await {
+            return Err(busy(&top));
+        }
+        if input.allow_overwrite && top.is_file() {
+            if linked_path_in(&links, &top, &[]).await {
+                return Err(linked(&top));
+            }
+            overwrite_dsts.insert(top.clone());
+        }
+        paths.push(top);
+    } else {
+        paths.extend(layout.moves.iter().map(|item| item.dst.clone()));
+    }
+    for item in &layout.moves {
+        // A previously moved, verified destination can be used when the
+        // source is missing. Never replace a linked child during retry.
+        if item.src.exists() {
+            if layout.task_owned_container
+                && (input.allow_overwrite || input.reuse_top.is_some())
+                && linked_path_in(&links, &item.dst, &[]).await
+            {
+                return Err(linked(&item.dst));
+            }
+            if input.allow_overwrite
+                && item.dst.is_file()
+                && !input
+                    .reuse_flat
+                    .is_some_and(|paths| paths.contains_key(&item.src))
+            {
+                overwrite_dsts.insert(item.dst.clone());
+            }
+        }
+    }
+    db.ensure_no_path_edits(paths.iter().map(PathBuf::as_path))
+        .await
+        .map_err(DownloadError::Other)?;
+    Ok(Some(PlannedCompletion {
+        layout,
+        overwrite_dsts,
+        leases: db.moving_outputs.protect_many(paths),
+    }))
+}
+
 #[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct FlatFileStamp {
     identity: (u64, u64),
@@ -4079,7 +4212,7 @@ impl FlatFileStamp {
 
     pub(crate) fn from_file(file: &std::fs::File) -> std::io::Result<Self> {
         let meta = file.metadata()?;
-        let identity = crate::file_hash::file_identity(file)?;
+        let identity = crate::file_hash::handle_file_identity(file)?;
         Ok(Self {
             identity,
             len: meta.len(),
@@ -4463,7 +4596,10 @@ impl FlatMoveDir {
                     .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
             }
             let dir = options.open(path)?;
-            (crate::file_hash::file_identity(&dir)?, dir.metadata()?)
+            (
+                crate::file_hash::handle_file_identity(&dir)?,
+                dir.metadata()?,
+            )
         };
         if !meta.is_dir() {
             return Err(std::io::ErrorKind::NotADirectory.into());
@@ -4506,7 +4642,7 @@ impl FlatMoveDir {
         if crate::bt_durability::require_local_ntfs(dir).is_ok() {
             let pinned_path = dir.canonicalize()?;
             let pin = crate::bt_durability::pin_stage_parent(&pinned_path)?;
-            if crate::file_hash::file_identity(&pin)? != self.identity
+            if crate::file_hash::handle_file_identity(&pin)? != self.identity
                 || pin.metadata()?.created().ok() != self.created
             {
                 return Err(flat_move_waiting());
@@ -4521,7 +4657,7 @@ impl FlatMoveDir {
             let file = open_empty_flat_move_marker(&marker)?;
             let retired = marker.with_extension(format!("retired-{}", uuid::Uuid::new_v4()));
             crate::bt_durability::rename_open_file(&file, &retired, false)?;
-            if Self::read(&retired)?.identity != crate::file_hash::file_identity(&file)?
+            if Self::read(&retired)?.identity != crate::file_hash::handle_file_identity(&file)?
                 || Self::read(dir)? != *self
             {
                 return Err(flat_move_waiting());
@@ -4688,9 +4824,11 @@ fn create_flat_move_marker(dir: &Path, path: &Path) -> std::io::Result<()> {
 
 pub(crate) fn flat_move_digest(path: &Path, stamp: &FlatFileStamp) -> std::io::Result<String> {
     let (digest, file) =
-        crate::file_hash::hash_open_file(path, crate::file_hash::HashAlgorithm::Sha256, || false)
-            .map_err(std::io::Error::other)?;
-    if !stamp.same_file(&FlatFileStamp::from_file(&file)?)
+        crate::file_hash::hash_verified_file(path, crate::file_hash::HashAlgorithm::Sha256, || {
+            false
+        })
+        .map_err(std::io::Error::other)?;
+    if !stamp.same_file(&FlatFileStamp::from_file(file.handle())?)
         || !FlatFileStamp::read(path)?.is_some_and(|current| stamp.same_file(&current))
     {
         return Err(std::io::ErrorKind::InvalidData.into());
@@ -4785,7 +4923,7 @@ struct FlatStageRetirement {
 impl FlatStageRetirement {
     fn entry(file: &std::fs::File) -> std::io::Result<FlatMoveDir> {
         Ok(FlatMoveDir {
-            identity: crate::file_hash::file_identity(file)?,
+            identity: crate::file_hash::handle_file_identity(file)?,
             created: Some(file.metadata()?.created()?),
         })
     }
@@ -11020,22 +11158,29 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                     let flat_paths = previous_flat.as_ref().map(|paths| {
                         paths.retry_paths(&selected_files, &save_path, &stage_dir, &claimed)
                     });
-                    let layout = compute_completion_layout(CompletionLayoutInput {
-                        save_dir: &save_path,
-                        stage_dir: &stage_dir,
-                        selected_files: &selected_files,
-                        all_selected,
-                        is_multi_file_torrent,
-                        custom_name: &custom_name,
-                        torrent_root_name: &resolved_name,
-                        reuse_top: reuse_top.as_deref(),
-                        reuse_flat: flat_paths.as_ref(),
-                        allow_overwrite,
-                        claimed: &claimed,
-                    })?;
-                    match layout {
-                        None => None,
-                        Some(layout) => {
+                    let plan = plan_completion_outputs(
+                        &db,
+                        CompletionLayoutInput {
+                            save_dir: &save_path,
+                            stage_dir: &stage_dir,
+                            selected_files: &selected_files,
+                            all_selected,
+                            is_multi_file_torrent,
+                            custom_name: &custom_name,
+                            torrent_root_name: &resolved_name,
+                            reuse_top: reuse_top.as_deref(),
+                            reuse_flat: flat_paths.as_ref(),
+                            allow_overwrite,
+                            claimed: &claimed,
+                        },
+                    )
+                    .await;
+                    match plan {
+                        Ok(Some(PlannedCompletion {
+                            layout,
+                            overwrite_dsts,
+                            leases,
+                        })) => {
                             let flat_journal =
                                 if !layout.task_owned_container && layout.moves.len() > 1 {
                                     // Record exact destinations before any file escapes staging. The
@@ -11078,38 +11223,14 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             if reuse_top.as_deref() != Some(layout.top_level_name.as_str()) {
                                 db.set_config(&sentinel_key, &layout.top_level_name).await?;
                             }
-                            // overwrite 模式:锁内快照「规划时点已作为普通文件存在
-                            // 且被保留原名」的 dst(含容器顶层名)。移动阶段只删除
-                            // 这份快照里的路径——规划后才出现的并发产物不在其列,
-                            // 决不误删。`m.src.exists()` 守卫排除重试中「上次已成功
-                            // 移动」的 dst(那是本任务产物,PriorSuccess 逻辑接管)。
-                            let overwrite_dsts: HashSet<PathBuf> = if allow_overwrite {
-                                let mut set = HashSet::new();
-                                let top = save_path.join(&layout.top_level_name);
-                                if layout.task_owned_container && top.is_file() {
-                                    set.insert(top);
-                                }
-                                for m in &layout.moves {
-                                    if m.src.exists()
-                                        && m.dst.is_file()
-                                        && !flat_paths
-                                            .as_ref()
-                                            .is_some_and(|paths| paths.contains_key(&m.src))
-                                    {
-                                        set.insert(m.dst.clone());
-                                    }
-                                }
-                                set
-                            } else {
-                                HashSet::new()
-                            };
-                            Some((
+                            Ok(Some((
                                 layout,
                                 retrying_completion,
                                 overwrite_dsts,
                                 flat_journal,
                                 flat_paths,
-                            ))
+                                leases,
+                            )))
                         }
                         Ok(None) => Ok(None),
                         Err(error) => Err(error),
@@ -11137,13 +11258,14 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                                 Vec::new(),
                             )
                         }
-                        Some((
+                        Ok(Some((
                             layout,
                             retrying_completion,
                             overwrite_dsts,
                             mut flat_journal,
                             flat_paths,
-                        )) => {
+                            leases,
+                        ))) => {
                             let move_count = layout.moves.len();
                             // 前置预检目标父目录：在跑分钟级的全量 SHA1 校验之前先验证
                             // 目标路径合法且可创建，非法路径/只读卷/权限不足等硬错 0 秒失败（#1349）。
@@ -11468,6 +11590,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
                             let tid_for_move = task_id.clone();
                             let db_for_move = db.clone();
                             let runtime = tokio::runtime::Handle::current();
+                            let worker_leases = leases.clone();
                             let move_result = tokio::task::spawn_blocking(move || {
                             let _leases = worker_leases;
                             let mut succeeded = 0usize;
@@ -18000,6 +18123,7 @@ mod tests {
                 custom_name: "",
                 torrent_root_name: "output.bin",
                 reuse_top: None,
+                reuse_flat: None,
                 allow_overwrite: false,
                 claimed: &HashSet::new(),
             },
@@ -18093,6 +18217,7 @@ mod tests {
                 custom_name: "",
                 torrent_root_name: "a.bin",
                 reuse_top: None,
+                reuse_flat: None,
                 allow_overwrite: true,
                 claimed: &HashSet::new(),
             },

@@ -1,12 +1,13 @@
 //! Publish relocated task files without overwriting targets or removing the old copy before commit.
 use crate::db::Db;
+use crate::download_manager::content_reuse::linked_path_in;
 #[cfg(all(feature = "bt", windows))]
 use crate::{
     bt_downloader::reassert_windows_flat_binding,
     bt_durability::{
         open_rename_directory, open_rename_file, rename_open_file, require_local_ntfs,
     },
-    file_hash::file_identity,
+    file_hash::handle_file_identity,
 };
 #[cfg(feature = "bt")]
 use crate::{
@@ -67,7 +68,7 @@ impl EntryStamp {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
         #[cfg(any(unix, windows))]
-        let identity = crate::file_hash::file_identity(file)?;
+        let identity = crate::file_hash::handle_file_identity(file)?;
         #[cfg(not(any(unix, windows)))]
         let identity = (0, 0);
         if identity.1 == 0 {
@@ -480,7 +481,25 @@ impl MovePlan {
                 return Err("target-exists".into());
             }
         }
-        self.save(db).await?;
+        {
+            let _publication = db.lock_reuse_publication().await;
+            let links = db
+                .reused_file_paths()
+                .await
+                .map_err(|error| format!("move: {error:#}"))?;
+            for (source, target) in &self.pairs {
+                if db.is_bt_move_path(source).await || db.is_bt_move_path(target).await {
+                    return Err("edit-busy".into());
+                }
+                if linked_path_in(&links, source, &[]).await {
+                    return Err("shared-source-file".into());
+                }
+                if linked_path_in(&links, target, &[]).await {
+                    return Err("target-exists".into());
+                }
+            }
+            self.save(db).await?;
+        }
         #[cfg(feature = "bt")]
         let tracks_flat_destination = if self
             .pairs
@@ -570,7 +589,7 @@ impl MovePlan {
                     let (handle, private_stamp, identity) = flat_io(move || {
                         let handle = open_rename_file(&private)?;
                         let stamp = FlatFileStamp::from_file(&handle)?;
-                        let identity = file_identity(&handle)?;
+                        let identity = handle_file_identity(&handle)?;
                         Ok((handle, stamp, identity))
                     })
                     .await?;
@@ -1263,14 +1282,14 @@ fn with_windows_move_destination<T>(
         // retrying from that prefix does not skip a deferred ancestor barrier.
         let scratch = tempfile::tempdir_in(&parent)?;
         let original = open_rename_directory(scratch.path())?;
-        let identity = file_identity(&original)?;
+        let identity = handle_file_identity(&original)?;
         let scratch = scratch.keep();
         parent.push(name);
         let result = rename_open_file(&original, &parent, false);
         drop(original);
         if let Err(error) = result {
             if open_windows_flat_directory(&scratch, true)
-                .and_then(|dir| file_identity(&dir))
+                .and_then(|dir| handle_file_identity(&dir))
                 .is_ok_and(|current| current == identity)
                 && let Err(cleanup) = std::fs::remove_dir(&scratch)
             {
@@ -1279,7 +1298,7 @@ fn with_windows_move_destination<T>(
             return Err(error);
         }
         let published = open_windows_flat_directory(&parent, false)?;
-        if file_identity(&published)? != identity {
+        if handle_file_identity(&published)? != identity {
             return Err(flat_directories_changed());
         }
         // Hold each exact ancestor binding until the complete path is proved.
@@ -1409,7 +1428,7 @@ fn remove_windows_flat_copy(
         let Some(publication) = publication else {
             return Ok(false);
         };
-        if file_identity(&file)? != publication.identity {
+        if handle_file_identity(&file)? != publication.identity {
             return Ok(false);
         }
         let mut digest = Sha256::new();
@@ -1760,6 +1779,8 @@ async fn sync_regular_destination(target: &Path) -> Result<(), String> {
 #[cfg(all(test, any(unix, windows)))]
 mod regular_tests {
     use super::{Db, MovePlan, recover};
+    use crate::file_exists::ExistsDecision;
+    use crate::task_edit::PreparedEdit;
     use std::path::Path;
     use tokio_util::sync::CancellationToken;
 
@@ -1776,6 +1797,115 @@ mod regular_tests {
             pairs: vec![(from.join(name), to.join(name))],
             ..MovePlan::default()
         }
+    }
+
+    #[tokio::test]
+    async fn task_edit_registers_only_the_partial_it_published() {
+        for publish_partial in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut plan = move_fixture(root.path(), "download.bin");
+            let old_partial = format!("download (1).bin{}", crate::downloader::TEMP_EXT);
+            let new_partial = format!("renamed.bin{}", crate::downloader::TEMP_EXT);
+            plan.new_name = "renamed.bin".into();
+            plan.pairs.clear();
+            if publish_partial {
+                let source = Path::new(&plan.old_dir).join(&old_partial);
+                std::fs::write(&source, b"partial").unwrap();
+                plan.pairs
+                    .push((source, Path::new(&plan.new_dir).join(&new_partial)));
+            } else {
+                std::fs::create_dir(&plan.new_dir).unwrap();
+                std::fs::write(Path::new(&plan.new_dir).join(&old_partial), b"foreign").unwrap();
+            }
+            let db = Db::connect("sqlite::memory:").await.unwrap();
+            db.seed_builtin_queues().await.unwrap();
+            db.insert_task(
+                &plan.task_id,
+                "https://example.com/download.bin",
+                &plan.old_name,
+                &plan.old_dir,
+                1,
+                7,
+                "",
+                crate::model::MAIN_QUEUE_ID,
+                "",
+                2,
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE tasks SET http_partial_name = $1 WHERE id = $2")
+                .bind(&old_partial)
+                .bind(&plan.task_id)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            let original = db.load_task_by_id(&plan.task_id).await.unwrap().unwrap();
+            let mut updated = original.clone();
+            updated.save_dir.clone_from(&plan.new_dir);
+            updated.file_name.clone_from(&plan.new_name);
+            let edit = PreparedEdit {
+                original,
+                updated,
+                cookies: String::new(),
+                referrer: String::new(),
+                headers: Default::default(),
+                profile: None,
+                reconnect: false,
+                relocate: true,
+            };
+            plan.publish(&db, &CancellationToken::new()).await.unwrap();
+            db.commit_task_edit(&edit, Some(&mut plan)).await.unwrap();
+            let stored = db.load_cleanup_task(&plan.task_id).await.unwrap().unwrap();
+            assert_eq!(stored.save_dir, plan.new_dir);
+            if publish_partial {
+                assert_eq!(stored.http_partial_name, new_partial);
+                assert_eq!(
+                    std::fs::read(Path::new(&plan.new_dir).join(new_partial)).unwrap(),
+                    b"partial",
+                );
+            } else {
+                assert!(stored.http_partial_name.is_empty());
+                assert_eq!(
+                    std::fs::read(Path::new(&plan.new_dir).join(old_partial)).unwrap(),
+                    b"foreign",
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn task_edit_refuses_a_source_reused_after_planning() {
+        let root = tempfile::tempdir().unwrap();
+        let mut plan = move_fixture(root.path(), "data.bin");
+        let (source, target) = plan.pairs[0].clone();
+        std::fs::write(&source, b"retained").unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        db.insert_task(
+            "reuse",
+            "https://example.com/data.bin",
+            &plan.old_name,
+            &plan.old_dir,
+            1,
+            8,
+            "",
+            crate::model::MAIN_QUEUE_ID,
+            "",
+            3,
+        )
+        .await
+        .unwrap();
+        db.set_exists_decision("reuse", ExistsDecision::Reuse.as_db())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            plan.publish(&db, &CancellationToken::new()).await,
+            Err("shared-source-file".into()),
+        );
+        assert_eq!(std::fs::read(source).unwrap(), b"retained");
+        assert!(!target.exists());
+        assert_eq!(db.get_config(&plan.key()).await.unwrap(), None);
     }
 
     #[tokio::test]

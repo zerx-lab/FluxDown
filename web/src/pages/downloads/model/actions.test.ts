@@ -5,6 +5,7 @@ import { CAPABILITY_AGENT_COPY_TASK_FILES, CAPABILITY_AGENT_OPEN_TASK_FILES, CAP
 import type { AgentSnapshot, ServiceHello } from '../../../lib/rpc'
 import { t } from '../../../i18n'
 import { transportError } from '../../../lib/rpc/error'
+import { normalizeTask } from '../../../lib/rpc/normalize'
 import { dismissToast, readToasts } from '../../../ui/toast'
 import { buildTaskMenu } from '../table/menus'
 
@@ -127,6 +128,41 @@ describe('Re-download', () => {
   afterEach(() => {
     jest.restoreAllMocks()
     for (const item of readToasts()) dismissToast(item.id)
+  })
+
+  for (const { receipt, success } of [
+    { receipt: false, success: true },
+    { receipt: { ok: true }, success: true },
+    { receipt: { ok: false }, success: false },
+    { receipt: new Error('restart refused'), success: false },
+  ]) {
+    const label = receipt instanceof Error ? receipt.message : JSON.stringify(receipt)
+    test(`does not recreate after ${label}`, async () => {
+      const calls: unknown[] = []
+      spyOn(rpc.daemon.task, 'redownloadInfo').mockImplementation(async (params) => {
+        calls.push(['info', params])
+        return {}
+      })
+      spyOn(rpc.daemon.task, 'delete').mockImplementation(async () => {
+        calls.push('delete')
+        return { ok: true }
+      })
+      spyOn(rpc.daemon.task, 'create').mockImplementation(async () => {
+        calls.push('create')
+        return { taskId: 'new' }
+      })
+      spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async (params) => {
+        calls.push(['restart', params])
+        if (receipt instanceof Error) throw receipt
+        return receipt
+      })
+
+      expect(await redownloadViews([finished])).toBe(success)
+      expect(calls).toEqual([
+        ['info', { taskId: dto.taskId }],
+        ['restart', { taskId: dto.taskId, recreateIfPresent: true }],
+      ])
+    })
   }
 
   for (const nameExplicit of [false, true, undefined]) {
