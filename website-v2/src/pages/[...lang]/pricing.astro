@@ -83,9 +83,14 @@ const serif = (s: string) => s.replace(/<em>(.*?)<\/em>/g, '<span class="serif">
       height: 2px;
       background: var(--accent);
     }
-    /* Empty grid slots keep the hatched gutter texture instead of a solid line block. */
-    .cells > .plan-fill {
-      background: repeating-linear-gradient(-45deg, var(--hatch) 0 1px, var(--bg) 1px 7px);
+    .cells.plan-list {
+      display: flex;
+      flex-wrap: wrap;
+    }
+    .plan-list > .cell {
+      flex: 1 1 20rem;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
   }
 </style>

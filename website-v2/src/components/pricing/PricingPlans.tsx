@@ -19,15 +19,6 @@ interface Props {
 
 type Catalog = { state: "loading" } | { state: "ready"; plans: CloudPlan[] } | { state: "error" };
 
-/** Column counts per breakpoint for N plan cells (md is always 2). */
-function lgCols(total: number): number {
-  if (total <= 2) return 2;
-  if (total === 4) return 4;
-  return 3;
-}
-
-const LG_GRID: Record<number, string> = { 2: "lg:grid-cols-2", 3: "lg:grid-cols-3", 4: "lg:grid-cols-4" };
-
 /**
  * Plan columns: the always-free desktop app first, then the live FluxCloud catalog.
  * Catalog failures degrade silently to static placeholder cards (price TBD), as before.
@@ -63,13 +54,17 @@ export default function PricingPlans({ lang, downloadHref, sourceHref }: Props) 
   }, []);
 
   const cells: ReactNode[] = [<AppCell key="app" lang={lang} downloadHref={downloadHref} sourceHref={sourceHref} />];
+  const cards: ReactNode[] = [];
   if (catalog.state === "loading") {
-    cells.push(<SkeletonCell key="s1" label={t.loading} />, <SkeletonCell key="s2" label={t.loading} />);
+    cells.push(<SkeletonCell key="loading" label={t.loading} />);
   } else if (catalog.state === "ready") {
-    for (const plan of catalog.plans.filter((p) => !isCard(p))) cells.push(<CloudPlanCell key={plan.code} plan={plan} lang={lang} autoOpen={plan.code === linkPlan} />);
+    for (const plan of catalog.plans) {
+      if (plan.code === "free") continue;
+      const group = isCard(plan) ? cards : cells;
+      group.push(<CloudPlanCell key={`cloud-${plan.code}`} plan={plan} lang={lang} autoOpen={plan.code === linkPlan} />);
+    }
   } else {
     cells.push(
-      <PlanShell key="fb-free" tag={t.cloudTag} name={t.fallback.freeName} price={t.free} desc={t.fallback.freeDesc} />,
       <PlanShell
         key="fb-life"
         tag={t.cloudTag}
@@ -83,12 +78,6 @@ export default function PricingPlans({ lang, downloadHref, sourceHref }: Props) 
     );
   }
 
-  const total = cells.length;
-  const cols = lgCols(total);
-  const mdFill = total % 2;
-  const lgFill = (cols - (total % cols)) % cols;
-
-  const cards = catalog.state === "ready" ? catalog.plans.filter(isCard) : [];
   const cardT = pricing[lang].cards;
 
   return (
@@ -98,14 +87,8 @@ export default function PricingPlans({ lang, downloadHref, sourceHref }: Props) 
         <span>{t.figTag}</span>
         <span>{t.figCaption}</span>
       </div>
-      <div className={`cells grid-cols-1 md:grid-cols-2 ${LG_GRID[cols]}`} aria-busy={catalog.state === "loading"}>
+      <div className="cells plan-list" aria-busy={catalog.state === "loading"}>
         {cells}
-        {Array.from({ length: mdFill }, (_, i) => (
-          <div key={`md${i}`} aria-hidden className="plan-fill hidden md:block lg:hidden" />
-        ))}
-        {Array.from({ length: lgFill }, (_, i) => (
-          <div key={`lg${i}`} aria-hidden className="plan-fill hidden lg:block" />
-        ))}
       </div>
       <p className="border-t border-line px-5 py-3.5 text-center text-[13px] text-muted">{t.freeNote}</p>
     </div>
@@ -114,11 +97,7 @@ export default function PricingPlans({ lang, downloadHref, sourceHref }: Props) 
         <h3 className="h3">{cardT.title}</h3>
         <p className="mt-2 max-w-2xl text-sm leading-relaxed text-muted">{cardT.lede}</p>
         <div className="fig mt-5">
-          <div className="cells grid-cols-1 md:grid-cols-2 lg:grid-cols-3">
-            {cards.map((plan) => (
-              <CloudPlanCell key={plan.code} plan={plan} lang={lang} autoOpen={plan.code === linkPlan} />
-            ))}
-          </div>
+          <div className="cells plan-list">{cards}</div>
         </div>
       </section>
     )}
@@ -242,7 +221,7 @@ function PlanShell(p: ShellProps) {
           ))}
         </ul>
       )}
-      {p.footer && <div className="mt-auto pt-8">{p.footer}</div>}
+      {p.footer && <div className="mt-auto max-w-md pt-8">{p.footer}</div>}
     </article>
   );
 }
