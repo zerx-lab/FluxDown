@@ -3414,12 +3414,9 @@ impl RequestLanes {
 }
 
 fn rejected_request(request: RpcRequest) -> RpcResponse {
-    let mut data = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
-        .with_reason(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted);
+    let mut data = RpcErrorData::not_dispatched();
     if method::dispatch_task_id_pointer(&request.method).is_some() {
         data = data.confirm_dispatch_rejection();
-    } else {
-        data = RpcErrorData::not_dispatched();
     }
     RpcResponse::failure(
         request.id,

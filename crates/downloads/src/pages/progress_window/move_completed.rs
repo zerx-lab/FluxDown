@@ -380,7 +380,8 @@ async fn move_storage(
         // Only a typed pre-dispatch rejection proves that an unavailable
         // transport did not run the edit. A lost reply still guards drag.
         Err(error)
-            if is_uncertain(&error) && error.reason != Some(ErrorReason::RequestNotDispatched) =>
+            if is_uncertain(&error)
+                && error.reason != Some(ErrorReason::RpcRequestNotSubmitted) =>
         {
             Ok(Some(MoveOutcome::Indeterminate(MoveError::Rpc(error))))
         }

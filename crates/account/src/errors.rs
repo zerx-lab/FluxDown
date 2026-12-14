@@ -180,7 +180,6 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::RpcReplyLost
         | ErrorReason::RpcRequestNotSubmitted
         | ErrorReason::Unknown => return None,
-        ErrorReason::RequestNotDispatched => return None,
     })
 }
 

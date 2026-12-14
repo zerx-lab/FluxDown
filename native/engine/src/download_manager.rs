@@ -3420,6 +3420,10 @@ pub struct NewTaskSpec {
     pub name_hint: String,
     /// Explicit re-download bypasses URL deduplication and file adoption.
     pub fresh_download: bool,
+    /// The supplied name was inferred by the capture source, not chosen by the user.
+    pub name_is_hint: bool,
+    /// Browser navigation metadata; not used as a request header.
+    pub browser_source: Option<crate::task_edit::BrowserSource>,
     /// 分段数（<=0 = 自动）。
     pub segments: i32,
     /// 浏览器 cookies（空 = 无）。
@@ -18760,7 +18764,7 @@ impl DownloadManager {
         t.properties.name_explicit = true;
         if t.file_clear_state.retains_path_only() {
             self.db
-                .rename_task_outputs(task_id, new_name, &[])
+                .rename_task_outputs(&t, new_name, &[])
                 .await
                 .map_err(|error| format!("db: {error}"))?;
         } else {
@@ -19026,11 +19030,7 @@ impl DownloadManager {
             }
         }
         let renamed: [_; 4] = std::array::from_fn(|i| moved[i].as_ref().and(paths[i]));
-        if let Err(error) = self
-            .db
-            .rename_task_outputs(task_id, new_name, &renamed)
-            .await
-        {
+        if let Err(error) = self.db.rename_task_outputs(t, new_name, &renamed).await {
             return Err(
                 rollback_rename(&self.db, task_id, &paths, &moved, format!("db: {error}")).await,
             );

@@ -1,7 +1,11 @@
 use std::sync::Arc;
 
 use base64::Engine as _;
-use fluxdown_protocol::{daemon::TaskRestartFileOutcome, method};
+use fluxdown_protocol::{
+    CreateTaskRequest, DaemonCreateTaskParams,
+    daemon::{BrowserSource, TaskRestartFileOutcome},
+    method,
+};
 use fluxdown_ui_downloads::{
     BrowserRecoverySource, DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture,
 };
@@ -22,6 +26,7 @@ impl RedownloadProjection {
             request,
             torrent_blob_id: None,
             unattended: false,
+            fresh_download: true,
             hint_file_size: None,
             name_hint: None,
             // Older daemons only report browserSource; keep their prior behavior.
@@ -619,15 +624,7 @@ impl AgentDownloadsPort {
                     }
                     (
                         method::DAEMON_TASK_CREATE,
-                        serialize(fluxdown_protocol::DaemonCreateTaskParams {
-                            request: *request,
-                            torrent_blob_id: None,
-                            unattended: false,
-                            fresh_download: true,
-                            hint_file_size: None,
-                            name_hint: None,
-                            category_route: None,
-                        })?,
+                        serialize(projection.recreate(*request))?,
                     )
                 }
                 DownloadsCommand::MoveToQueue { task_id, queue_id } => (
@@ -1183,10 +1180,14 @@ mod tests {
             let request = serde_json::from_value(json!({
                 "url": "https://example.test/file",
                 "fileName": "Saved file.zip",
+                "saveDir": "/archive",
             }))
             .expect("saved task request");
             let params = projection.recreate(request);
             assert_eq!(params.request.file_name, "Saved file.zip");
+            assert_eq!(params.request.save_dir, "/archive");
+            assert!(params.fresh_download);
+            assert!(params.category_route.is_none());
             assert_eq!(params.name_is_hint, name_is_hint);
             assert_eq!(
                 params

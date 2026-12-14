@@ -110,31 +110,48 @@ describe('actions task file permissions', () => {
   })
 })
 
-test('re-download never replaces a task on a legacy in-place receipt', async () => {
-  const restarts: Parameters<typeof rpc.daemon.task.restartFile>[0][] = []
-  const creates: Parameters<typeof rpc.daemon.task.create>[0][] = []
-  spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async (params) => {
-    restarts.push(params)
-    return restarts.length === 1 ? { ok: true } : true
+test.each([
+  { receipt: { ok: true }, nameExplicit: undefined, success: true },
+  { receipt: { ok: false }, nameExplicit: undefined, success: false },
+  { receipt: false, nameExplicit: false, success: true },
+  { receipt: true, nameExplicit: false, success: true },
+  { receipt: true, nameExplicit: true, success: true },
+  { receipt: true, nameExplicit: undefined, success: true },
+])('re-download reads metadata before restart ($receipt, explicit name: $nameExplicit)', async ({ receipt, nameExplicit, success }) => {
+  const calls: string[] = []
+  const browserSource = { pageUrl: 'https://example.test/page', firstUrl: 'https://example.test/redirect' }
+  const info = spyOn(rpc.daemon.task, 'redownloadInfo').mockImplementation(async () => {
+    calls.push('info')
+    return { browserSource, nameExplicit }
   })
-  spyOn(rpc.daemon.task, 'create').mockImplementation(async (params) => {
-    creates.push(params)
+  const restart = spyOn(rpc.daemon.task, 'restartFile').mockImplementation(async () => {
+    calls.push('restart')
+    return receipt
+  })
+  const create = spyOn(rpc.daemon.task, 'create').mockImplementation(async () => {
+    calls.push('create')
     return { taskId: 'replacement' }
   })
   try {
     const url = 'https://example.test/report.pdf'
     const dto = { taskId: 't1', url, originUrl: '', fileName: 'report.pdf', saveDir: '/reports' } as NonNullable<DownloadTaskView['dto']>
-    const tasks = [view({ url, dto })]
-    expect(await redownloadViews(tasks)).toBe(true)
-    expect(creates).toHaveLength(0)
-    expect(await redownloadViews(tasks)).toBe(true)
-    const restart = { taskId: 't1', recreateIfPresent: true }
-    expect(restarts).toEqual([restart, restart])
-    expect(creates).toHaveLength(1)
-    expect(creates[0]).toMatchObject({
-      request: { url, fileName: 'report.pdf', saveDir: '/reports' },
+    expect(await redownloadViews([view({ url, dto })])).toBe(success)
+    expect(info).toHaveBeenCalledWith({ taskId: 't1' })
+    expect(restart).toHaveBeenCalledWith({ taskId: 't1', recreateIfPresent: true })
+    if (receipt !== true) {
+      expect(calls).toEqual(['info', 'restart'])
+      expect(create).not.toHaveBeenCalled()
+      return
+    }
+    expect(calls).toEqual(['info', 'restart', 'create'])
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      request: expect.objectContaining({ url, fileName: 'report.pdf', saveDir: '/reports' }),
       freshDownload: true,
-    })
+      browserSource,
+    }))
+    const [params] = create.mock.calls[0]
+    expect(params.categoryRoute).toBeUndefined()
+    expect(params.nameIsHint).toBe(nameExplicit === false ? true : undefined)
   } finally {
     jest.restoreAllMocks()
   }

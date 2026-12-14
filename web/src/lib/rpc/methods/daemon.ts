@@ -150,6 +150,7 @@ import type {
   WebhookTestResponse,
   EditTaskParams,
   TaskEditSnapshot,
+  TaskRedownloadInfo,
 } from '../protocol';
 
 /** 服务端逐源串行拉取镜像（每源 20s），最坏远超默认 30s。 */
@@ -164,6 +165,8 @@ const task = {
   get: async (params: TaskIdParams) =>
     normalizeTask(await call<TaskDtoWire>(METHOD.DAEMON_TASK_GET, params)),
   editInfo: (params: TaskIdParams) => call<TaskEditSnapshot>(METHOD.DAEMON_TASK_EDIT_INFO, params),
+  redownloadInfo: (params: TaskIdParams) =>
+    call<TaskRedownloadInfo>(METHOD.DAEMON_TASK_EDIT_INFO, { ...params, browserSourceOnly: true }),
   /** Unified edit can move data across volumes; match moveStorage's disk-operation timeout. */
   edit: (params: EditTaskParams) =>
     call<OkResult>(METHOD.DAEMON_TASK_EDIT, params, { timeoutMs: SLOW_DISK_TIMEOUT_MS }),

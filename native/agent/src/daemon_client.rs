@@ -347,18 +347,15 @@ pub(crate) enum DaemonCallFailure {
 
 impl DaemonCallFailure {
     pub(crate) fn into_object(self) -> RpcErrorObject {
-        match self {
-            Self::NotSent(mut error) => {
-                if error
-                    .data
-                    .as_ref()
-                    .is_some_and(|data| data.code == ApplicationErrorCode::Unavailable)
-                {
-                    error.data = Some(RpcErrorData::not_dispatched());
-                }
-                error
-            }
-            Self::Rejected(error) | Self::Uncertain(error) => error,
+        let (mut error, reason) = match self {
+            Self::NotSent(error) => (error, ErrorReason::RpcRequestNotSubmitted),
+            Self::Uncertain(error) => (error, ErrorReason::RpcReplyLost),
+            Self::Rejected(error) => return error,
+        };
+        // Capture consumes application error data while Link and cloud dispatch
+        // use the transport classification directly.
+        if let Some(data) = &mut error.data {
+            data.reason = Some(reason);
         }
         error
     }

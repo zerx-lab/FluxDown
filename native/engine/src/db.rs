@@ -2105,19 +2105,29 @@ impl Db {
                     first
                 }
             };
-            let fresh_properties;
-            let properties = if row.fresh_download {
-                let mut properties: crate::task_edit::TaskProperties =
-                    serde_json::from_str(row.edit_properties.unwrap_or("{}")).map_err(|error| {
+            let task_properties;
+            let edit_properties = if row.fresh_download || row.browser_source.is_some() {
+                let mut properties: crate::task_edit::TaskProperties = match row.edit_properties {
+                    Some(value) => serde_json::from_str(value).map_err(|error| {
                         DbError::InvalidConfig(format!("decode task properties: {error}"))
-                    })?;
-                properties.fresh_download = true;
-                fresh_properties = serde_json::to_string(&properties).map_err(|error| {
-                    DbError::InvalidConfig(format!("encode task properties: {error}"))
+                    })?,
+                    None => Default::default(),
+                };
+                properties.name_explicit |= row.name_explicit;
+                properties.fresh_download |= row.fresh_download;
+                if let Some(source) = row.browser_source {
+                    properties.browser_source = Some(source.clone());
+                }
+                task_properties = serde_json::to_string(&properties).map_err(|_| {
+                    DbError::InvalidConfig("task properties encoding failed".into())
                 })?;
-                fresh_properties.as_str()
+                task_properties.as_str()
+            } else if let Some(properties) = row.edit_properties {
+                properties
+            } else if row.name_explicit {
+                explicit_properties.as_deref().unwrap_or("{}")
             } else {
-                row.edit_properties.unwrap_or("{}")
+                "{}"
             };
             sqlx::query(
                 "INSERT INTO tasks (id, url, file_name, name_inferred, save_dir, segments, status, error_message, \
@@ -2158,7 +2168,7 @@ impl Db {
             .bind(i32::from(row.bt_sequential))
             .bind(i32::from(row.bt_first_last_pieces_first))
             .bind(i32::from(row.html_only))
-            .bind(properties)
+            .bind(edit_properties)
             .execute(&mut *tx)
             .await?;
             if let Some(profile) = row.inline_credentials {
@@ -3316,11 +3326,15 @@ impl Db {
         name: &str,
         moved: &[Option<(&Path, &Path)>],
     ) -> Result<(), DbError> {
+        let properties = serde_json::to_string(&task.properties)
+            .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
+        let task = task.task_id.as_str();
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "UPDATE tasks SET file_name = $1, name_inferred = 0, exists_decision = '' WHERE id = $2",
+            "UPDATE tasks SET file_name = $1, name_inferred = 0, exists_decision = '', edit_properties = $2 WHERE id = $3",
         )
         .bind(name)
+        .bind(properties)
         .bind(task)
         .execute(&mut *tx)
         .await?;
@@ -6025,15 +6039,16 @@ impl Db {
         let properties: crate::task_edit::TaskProperties =
             serde_json::from_str(row.try_get::<&str, _>("edit_properties")?)
                 .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
-        // Children inherit the fresh-download intent, not the parent's task overrides.
-        let fresh_properties;
-        let edit_properties = if properties.fresh_download {
-            fresh_properties = serde_json::to_string(&crate::task_edit::TaskProperties {
-                fresh_download: true,
+        // Share fresh-download intent and browser provenance, not task-specific overrides.
+        let sibling_properties;
+        let edit_properties = if properties.fresh_download || properties.browser_source.is_some() {
+            sibling_properties = serde_json::to_string(&crate::task_edit::TaskProperties {
+                fresh_download: properties.fresh_download,
+                browser_source: properties.browser_source,
                 ..Default::default()
             })
-            .map_err(|error| DbError::InvalidConfig(format!("encode task properties: {error}")))?;
-            fresh_properties.as_str()
+            .map_err(|_| DbError::InvalidConfig("task properties encoding failed".into()))?;
+            sibling_properties.as_str()
         } else {
             "{}"
         };

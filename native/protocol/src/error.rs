@@ -44,8 +44,6 @@ pub enum ApplicationErrorCode {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum ErrorReason {
-    /// The RPC was rejected before dispatch; its handler could not have run.
-    RequestNotDispatched,
     /// 无法连接插件市场索引源（网络 / 代理 / DNS）。
     MarketUnreachable,
     /// 插件市场索引内容无法解析或超出体积上限。
@@ -321,7 +319,7 @@ impl RpcErrorData {
     #[must_use]
     pub const fn not_dispatched() -> Self {
         Self::new(ApplicationErrorCode::Unavailable, true)
-            .with_reason(ErrorReason::RequestNotDispatched)
+            .with_reason(ErrorReason::RpcRequestNotSubmitted)
     }
 
     /// 附加细分失败原因。
