@@ -1576,6 +1576,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn system_open_legacy_mixed_batch_keeps_routing_notice_and_local_failure_count() {
+        use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, method};
+        use serde_json::json;
+
+        let captures = capture_calls(
+            [
+                SystemOpenTarget::Link("https://example.test/routed".into()),
+                SystemOpenTarget::Torrent("/tmp/release.torrent".into()),
+            ],
+            true,
+        )
+        .expect("mixed capture");
+        let mut attempts = 0;
+        let failure = submit_capture_calls(captures, |method, mut params, _| {
+            attempts += 1;
+            let reply = match attempts {
+                1 => {
+                    assert_eq!(method, method::AGENT_CAPTURE_SUBMIT);
+                    let serde_json::Value::Array(items) = params["items"].take() else {
+                        panic!("expected a batch before falling back to single requests");
+                    };
+                    CaptureReply::Legacy(items)
+                }
+                2 => {
+                    assert_eq!(method, method::AGENT_CAPTURE_SUBMIT);
+                    CaptureReply::Rpc(Ok(json!({"uncertainCount": 1})))
+                }
+                3 => {
+                    assert_eq!(method, method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE);
+                    CaptureReply::Rpc(Err(RpcErrorData::new(
+                        ApplicationErrorCode::NotFound,
+                        false,
+                    )))
+                }
+                _ => panic!("system-open retried an item"),
+            };
+            std::future::ready(reply)
+        })
+        .await;
+        assert_eq!(
+            failure,
+            Some(CaptureSubmissionFailure::Routed {
+                notice: "captureRoutingDeliveryUncertain",
+                not_added: 1,
+                unknown: false,
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn system_open_single_torrent_lost_reply_uses_only_the_interruption_notice() {
         use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, RpcErrorData};
 

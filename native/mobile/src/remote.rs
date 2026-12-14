@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fluxdown_protocol::method::{
-    DAEMON_TASK_CREATE_FROM_TORRENT, SERVICE_EVENT, SYSTEM_PING, dispatch_task_id_pointer,
+    DAEMON_TASK_CREATE, DAEMON_TASK_CREATE_FROM_TORRENT, SERVICE_EVENT, SYSTEM_PING,
+    dispatch_task_id_pointer,
 };
 use fluxdown_protocol::{
     ApplicationErrorCode, CLOSE_REASON_CAPABILITIES_CHANGED, CLOSE_REASON_SERVICE_QUIT,
@@ -306,7 +307,13 @@ struct RemoteCaller {
 impl RemoteCaller {
     async fn round_trip(&self, request: RpcRequest) -> Result<RpcResponse, FluxError> {
         let dispatch = dispatch_task_id_pointer(&request.method).is_some();
-        let torrent_import = request.method == DAEMON_TASK_CREATE_FROM_TORRENT;
+        let torrent_import = request.method == DAEMON_TASK_CREATE_FROM_TORRENT
+            || (request.method == DAEMON_TASK_CREATE
+                && request
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.pointer("/request/torrentB64"))
+                    .is_some_and(Value::is_string));
         let text = serde_json::to_string(&request)
             .map_err(|error| FluxError::internal(format!("encode request failed: {error}")))?;
         let (tx, rx) = oneshot::channel();
@@ -563,7 +570,7 @@ mod tests {
     use std::time::Duration;
 
     use fluxdown_protocol::method::{
-        AGENT_LINK_DISPATCH, DAEMON_TASK_CREATE_FROM_TORRENT, SYSTEM_PING,
+        AGENT_LINK_DISPATCH, DAEMON_TASK_CREATE, DAEMON_TASK_CREATE_FROM_TORRENT, SYSTEM_PING,
     };
     use futures_util::poll;
     use tokio::sync::mpsc;
@@ -720,40 +727,44 @@ mod tests {
 
     #[tokio::test]
     async fn torrent_create_distinguishes_lost_reply_from_closed_write_queue() {
-        for write_started in [false, true] {
-            let (caller, mut writes) = single_slot_send_queue();
-            let request = caller.call(DAEMON_TASK_CREATE_FROM_TORRENT, None);
-            tokio::pin!(request);
-            assert!(poll!(&mut request).is_pending());
-            if write_started {
-                drop(
-                    writes
-                        .try_recv()
-                        .expect("queued torrent import")
-                        .begin_write(),
-                );
-            }
-            drop(writes);
-            caller.pending.fail_all();
+        for method in [DAEMON_TASK_CREATE_FROM_TORRENT, DAEMON_TASK_CREATE] {
+            for write_started in [false, true] {
+                let (caller, mut writes) = single_slot_send_queue();
+                let params = (method == DAEMON_TASK_CREATE)
+                    .then(|| serde_json::json!({"request":{"torrentB64":"ZGU="}}));
+                let request = caller.call(method, params);
+                tokio::pin!(request);
+                assert!(poll!(&mut request).is_pending());
+                if write_started {
+                    drop(
+                        writes
+                            .try_recv()
+                            .expect("queued torrent import")
+                            .begin_write(),
+                    );
+                }
+                drop(writes);
+                caller.pending.fail_all();
 
-            let result = request.await;
-            if write_started {
+                let result = request.await;
+                if write_started {
+                    assert!(matches!(
+                        result,
+                        Err(FluxError::Rpc {
+                            code: ErrorCodeDto::Unavailable,
+                            reason: Some(reason),
+                            retryable: false,
+                            ..
+                        }) if reason == "rpcReplyLost"
+                    ));
+                } else {
+                    assert!(matches!(result, Err(FluxError::Transport { .. })));
+                }
                 assert!(matches!(
-                    result,
-                    Err(FluxError::Rpc {
-                        code: ErrorCodeDto::Unavailable,
-                        reason: Some(reason),
-                        retryable: false,
-                        ..
-                    }) if reason == "rpcReplyLost"
+                    caller.call(method, None).await,
+                    Err(FluxError::Transport { .. })
                 ));
-            } else {
-                assert!(matches!(result, Err(FluxError::Transport { .. })));
             }
-            assert!(matches!(
-                caller.call(DAEMON_TASK_CREATE_FROM_TORRENT, None).await,
-                Err(FluxError::Transport { .. })
-            ));
         }
     }
 

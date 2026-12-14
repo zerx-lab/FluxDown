@@ -197,12 +197,12 @@ impl CompletedResumes {
     }
 }
 
-/// Sent before the handshake snapshot signal, for captures confirmed on the
-/// previous connection without a receipt that are still pending in this one.
-pub(crate) struct PendingLostCaptureReceipts(pub Vec<String>);
+/// Sent before the handshake snapshot signal so interrupted confirmations
+/// that are still pending can be offered again.
+pub(crate) struct PendingCaptureReoffers(pub Vec<String>);
 
 impl EventEmitter<SessionSignal> for AgentSession {}
-impl EventEmitter<PendingLostCaptureReceipts> for AgentSession {}
+impl EventEmitter<PendingCaptureReoffers> for AgentSession {}
 
 impl AgentSession {
     /// 创建会话并开始启动宽限计时：首个快照在宽限内到达则视图全程不见连接态。
@@ -305,7 +305,10 @@ impl AgentSession {
     pub fn ingest(&mut self, events: Vec<AgentClientEvent>, cx: &mut Context<Self>) {
         for event in events {
             match event {
-                AgentClientEvent::Snapshot(snapshot) => {
+                AgentClientEvent::Snapshot {
+                    snapshot,
+                    pending_capture_reoffers,
+                } => {
                     self.ui_ready = false;
                     self._client
                         .submissions
@@ -322,8 +325,8 @@ impl AgentSession {
                     self.stale = false;
                     self.offline_notified = false;
                     self.offline_generation = self.offline_generation.wrapping_add(1);
-                    if !pending_lost_capture_receipts.is_empty() {
-                        cx.emit(PendingLostCaptureReceipts(pending_lost_capture_receipts));
+                    if !pending_capture_reoffers.is_empty() {
+                        cx.emit(PendingCaptureReoffers(pending_capture_reoffers));
                     }
                     cx.emit(SessionSignal::Snapshot(snapshot));
                 }
@@ -997,7 +1000,10 @@ mod tests {
                     AgentClientEvent::Capabilities(vec![
                         fluxdown_protocol::method::CAPABILITY_CLIENT_UI_READY.to_owned(),
                     ]),
-                    AgentClientEvent::Snapshot(Box::new(completed_task_snapshot(2, 5))),
+                    AgentClientEvent::Snapshot {
+                        snapshot: Box::new(completed_task_snapshot(2, 5)),
+                        pending_capture_reoffers: Vec::new(),
+                    },
                     AgentClientEvent::UiReady(vec![TaskWindowLaunch::CompletedResume(
                         resume_proof(),
                     )]),
@@ -1022,7 +1028,13 @@ mod tests {
             .insert("task".to_owned(), "a:6".to_owned());
         body.daemon = body.daemon.paged_header();
         session.update(cx, |session, cx| {
-            session.ingest(vec![AgentClientEvent::Snapshot(Box::new(reconnect))], cx);
+            session.ingest(
+                vec![AgentClientEvent::Snapshot {
+                    snapshot: Box::new(reconnect),
+                    pending_capture_reoffers: Vec::new(),
+                }],
+                cx,
+            );
         });
         // The first disconnect's timer must not expire a proof still waiting
         // for the replacement connection's task page.

@@ -609,7 +609,7 @@ async fn desktop_accepts_an_old_agents_sequenced_launch_replay_during_initial_pa
                 if ids == &[task_id(0)]),
     ));
 
-    let (ack, _) = oneshot::channel();
+    let (ack, _response) = oneshot::channel();
     client
         .commands
         .send(ClientCommand::new(

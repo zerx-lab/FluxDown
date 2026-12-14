@@ -211,18 +211,6 @@ impl SubmissionGate {
     }
 }
 
-/// 失败后结果不确定时由下载端口暂停的提交。种子文件的捕获回执由传输层处理，
-/// 已有 `batchId` 的 `CreateMany` 则可幂等重发。
-fn is_non_idempotent_submission(command: &DownloadsCommand) -> bool {
-    matches!(
-        command,
-        DownloadsCommand::Create(_)
-            | DownloadsCommand::CreateGroup { .. }
-            | DownloadsCommand::SeedLocal(_)
-            | DownloadsCommand::Redownload(..)
-    )
-}
-
 fn queue_fields(fields: &fluxdown_ui_downloads::QueueFields) -> Value {
     json!({
         "name": fields.name,
@@ -237,17 +225,13 @@ fn queue_fields(fields: &fluxdown_ui_downloads::QueueFields) -> Value {
 
 impl DownloadsPort for AgentDownloadsPort {
     fn execute(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
-        let submission = is_non_idempotent_local_submission(&command);
+        // Capture confirmations pause in transport, even if the caller cancels.
+        // CreateMany can be resent idempotently with the same batchId.
         let torrent = matches!(&command, DownloadsCommand::SubmitTorrentFile { .. });
-        let source = if submission {
-            match &command {
-                DownloadsCommand::Create(params) => Some(params.request.url.clone()),
-                DownloadsCommand::CreateGroup { context, .. } => Some(context.url.clone()),
-                DownloadsCommand::SubmitTorrentFile { path, .. } => Some(path.clone()),
-                DownloadsCommand::SeedLocal(params) => Some(params.path.clone()),
-                DownloadsCommand::Redownload(request, _) => Some(request.url.clone()),
-                _ => None,
-            }
+        let source = match &command {
+            DownloadsCommand::Create(params) => Some(params.request.url.clone()),
+            DownloadsCommand::CreateGroup { context, .. } => Some(context.url.clone()),
+            DownloadsCommand::SubmitTorrentFile { path, .. } => Some(path.clone()),
             DownloadsCommand::SeedLocal(params) => Some(params.path.clone()),
             DownloadsCommand::Redownload(request, _) => Some(request.url.clone()),
             _ => None,
@@ -287,23 +271,27 @@ impl DownloadsPort for AgentDownloadsPort {
                     .submissions
                     .complete_control(revision, resume, result.is_ok());
             }
-            if submission
+            if let Some(source) = source
                 && result.as_ref().is_err_and(|error| match error.reason {
                     Some(
                         fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted
                         | fluxdown_protocol::ErrorReason::RpcCapabilitiesRefreshing,
                     ) => false,
-                    Some(fluxdown_protocol::ErrorReason::RpcReplyLost) => true,
-                    _ => matches!(
-                        error.code,
-                        fluxdown_protocol::ApplicationErrorCode::Unavailable
-                            | fluxdown_protocol::ApplicationErrorCode::Timeout
-                    ),
+                    // Transport already interrupted a torrent file with a lost reply.
+                    Some(fluxdown_protocol::ErrorReason::RpcReplyLost) => !torrent,
+                    _ => {
+                        !error.dispatch_not_delivered
+                            && matches!(
+                                error.code,
+                                fluxdown_protocol::ApplicationErrorCode::Unavailable
+                                    | fluxdown_protocol::ApplicationErrorCode::Timeout
+                            )
+                    }
                 })
             {
                 // The server may have committed this command. Never retry it;
                 // retain the remaining list until explicit ResumeAll after reconnect.
-                client.submissions.interrupt(source);
+                client.submissions.interrupt(Some(source));
             }
             if let Some(done) = done
                 && done.send(()).is_err()

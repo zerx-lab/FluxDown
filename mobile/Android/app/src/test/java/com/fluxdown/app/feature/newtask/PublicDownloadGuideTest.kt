@@ -2,6 +2,7 @@ package com.fluxdown.app.feature.newtask
 
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshots.Snapshot
+import com.fluxdown.app.EXTERNAL_SNAPSHOT_TIMEOUT_MS
 import com.fluxdown.app.ExternalSnapshot
 import com.fluxdown.app.ExternalTorrentGuide
 import com.fluxdown.app.ExternalTorrentQueue
@@ -14,10 +15,14 @@ import com.fluxdown.core.model.TaskStatus
 import com.fluxdown.core.store.Connection
 import com.fluxdown.core.store.HostState
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -76,7 +81,7 @@ class PublicDownloadGuideTest {
         val terminal = HostException(HostErrorCode.ProtocolIncompatible)
         val job = launch(start = CoroutineStart.UNDISPATCHED) {
             suspend fun writable(): HostState? {
-                val result = awaitExternalSnapshot(origin, selected, state) as ExternalSnapshot.Available
+                val result = awaitExternalSnapshot(origin, selected, state, timeoutMs = null) as ExternalSnapshot.Available
                 val failure = result.state.connection as? Connection.Failed ?: return result.state
                 queue.fail(first) { errors.add(failure.error) }
                 return null
@@ -101,17 +106,19 @@ class PublicDownloadGuideTest {
         assertTrue(closed)
     }
 
-    @Test(timeout = 5_000)
-    fun finalWriteGateResumesSameImportAfterReconnect() = runBlocking {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun finalWriteGateResumesSameImportAfterReconnectBeyondBrowserDeadline() = runTest {
         val origin = Any()
         val selected = MutableStateFlow<Any?>(origin)
         val state = MutableStateFlow(ready.copy(connection = Connection.Stale))
         val handoff = async(start = CoroutineStart.UNDISPATCHED) {
-            state.awaitTorrentWrite({ true }, onFailure = { error("Transient disconnect is not terminal") })
+            awaitExternalSnapshot(origin, selected, state, timeoutMs = null)
         }
+        advanceTimeBy(EXTERNAL_SNAPSHOT_TIMEOUT_MS + 1)
+        runCurrent()
         assertFalse(handoff.isCompleted)
         state.value = ready
-        assertSame(ready, (handoff.await() as ExternalSnapshot.Available).state)
+        assertEquals(ExternalSnapshot.Available(origin, ready), handoff.await())
     }
 
     @Test(timeout = 5_000)
@@ -121,16 +128,15 @@ class PublicDownloadGuideTest {
         val queue = ExternalTorrentQueue<Any>({}, {}, {}, { false })
         queue.enqueue(head)
         queue.enqueue(next)
+        val origin = Any()
+        val selected = MutableStateFlow<Any?>(origin)
         val state = MutableStateFlow(ready.copy(snapshotGeneration = 1))
         var attempts = 0
         val submission = async(start = CoroutineStart.UNDISPATCHED) {
             val result = TorrentImport.createAfterSnapshot(
                 beforeCreate = { afterSnapshot ->
-                    state.awaitTorrentWrite(
-                        isCurrent = { queue.pending.firstOrNull() === head },
-                        onFailure = { throw it },
-                        afterSnapshot = afterSnapshot,
-                    )?.snapshotGeneration
+                    val snapshot = awaitExternalSnapshot(origin, selected, state, afterSnapshot, timeoutMs = null)
+                    (snapshot as ExternalSnapshot.Available).state.snapshotGeneration
                 },
                 create = {
                     TorrentImport.createOnce {
@@ -157,6 +163,35 @@ class PublicDownloadGuideTest {
         assertEquals(false, submission.await())
         assertEquals(2, attempts)
         assertEquals(listOf(next), queue.pending.toList())
+    }
+
+    @Test(timeout = 5_000)
+    fun replacementSessionCannotResumeTorrentAfterCapabilityRefresh() = runBlocking {
+        val origin = Any()
+        val selected = MutableStateFlow<Any?>(origin)
+        val state = MutableStateFlow(ready.copy(snapshotGeneration = 1))
+        var attempts = 0
+        val submission = async(start = CoroutineStart.UNDISPATCHED) {
+            TorrentImport.createAfterSnapshot(
+                beforeCreate = { afterSnapshot ->
+                    when (val snapshot = awaitExternalSnapshot(origin, selected, state, afterSnapshot, timeoutMs = null)) {
+                        is ExternalSnapshot.Available -> snapshot.state.snapshotGeneration
+                        ExternalSnapshot.HostChanged -> null
+                        ExternalSnapshot.TimedOut -> error("Torrent wait should not time out")
+                    }
+                },
+                create = {
+                    attempts++
+                    throw HostException(HostErrorCode.Unavailable, reason = "rpcCapabilitiesRefreshing")
+                },
+            )
+        }
+        assertEquals(1, attempts)
+        assertFalse(submission.isCompleted)
+        selected.value = Any()
+        state.value = ready.copy(snapshotGeneration = 2)
+        assertEquals(null, submission.await())
+        assertEquals(1, attempts)
     }
 
     @Test fun partialTaskTableDoesNotSuppressGuide() {
@@ -286,13 +321,15 @@ class PublicDownloadGuideTest {
         val origin = Any()
         val selected = MutableStateFlow<Any?>(origin)
         val state = MutableStateFlow(ready.copy(connection = Connection.Stale))
-        val outcome = async(start = CoroutineStart.UNDISPATCHED) { awaitExternalSnapshot(origin, selected, state) }
+        val outcome = async(start = CoroutineStart.UNDISPATCHED) {
+            awaitExternalSnapshot(origin, selected, state, timeoutMs = null)
+        }
         assertFalse(outcome.isCompleted)
 
         val failed = ready.copy(connection = Connection.Failed(HostException(HostErrorCode.Unauthorized)))
         state.value = failed
         assertSame(failed, (outcome.await() as ExternalSnapshot.Available).state)
-        assertSame(failed, (awaitExternalSnapshot(origin, selected, state) as ExternalSnapshot.Available).state)
+        assertSame(failed, (awaitExternalSnapshot(origin, selected, state, timeoutMs = null) as ExternalSnapshot.Available).state)
     }
 
     @Test(timeout = 5_000)

@@ -102,27 +102,35 @@ internal sealed interface ExternalSnapshot<out S : Any> {
     data object TimedOut : ExternalSnapshot<Nothing>
 }
 
-/** Re-read after resuming: a writable emission can already be stale when the waiter runs. */
-internal suspend fun StateFlow<HostState>.awaitTorrentWrite(
-    isCurrent: () -> Boolean,
-    onFailure: (HostException) -> Unit,
+/** Only Live comes from an actual snapshot; Connecting/Stale cannot stand in for preferences. */
+internal suspend fun <S : Any> awaitExternalSnapshot(
+    origin: S?,
+    selectedOrigin: StateFlow<S?>,
+    states: StateFlow<HostState>,
     afterSnapshot: Long? = null,
-): HostState? {
-    while (isCurrent()) {
-        val latest = value
-        val connection = latest.connection
-        if (connection is Connection.Failed) {
-            onFailure(connection.error)
-            return null
+    timeoutMs: Long? = EXTERNAL_SNAPSHOT_TIMEOUT_MS,
+    matchesHost: (S) -> Boolean = { true },
+): ExternalSnapshot<S> {
+    fun HostState.resolvesWait(): Boolean =
+        connection is Connection.Failed || (!isReadOnly && snapshotGeneration != afterSnapshot)
+
+    suspend fun awaitSnapshot(): ExternalSnapshot<S> {
+        val requested = origin ?: selectedOrigin.filterNotNull().first()
+        if (!matchesHost(requested)) return ExternalSnapshot.HostChanged
+        while (selectedOrigin.value === requested) {
+            // Re-read after resuming: a writable emission can already be stale when the waiter runs.
+            val latest = states.value
+            if (latest.resolvesWait()) return ExternalSnapshot.Available(requested, latest)
+            combine(selectedOrigin, states) { selected, state ->
+                selected !== requested || state.resolvesWait()
+            }.first { it }
         }
-        if (!latest.isReadOnly && latest.snapshotGeneration != afterSnapshot) return latest
-        first {
-            !isCurrent() || it.connection is Connection.Failed ||
-                (!it.isReadOnly && it.snapshotGeneration != afterSnapshot)
-        }
+        return ExternalSnapshot.HostChanged
     }
-    ExternalSnapshot.HostChanged
-} ?: ExternalSnapshot.TimedOut
+
+    return if (timeoutMs == null) awaitSnapshot()
+    else withTimeoutOrNull(timeoutMs) { awaitSnapshot() } ?: ExternalSnapshot.TimedOut
+}
 
 /** Sheet 退场动画（`FluxMotion.snap` 弹簧）走完再结束任务，避免弹窗被直接截断。 */
 private const val SHEET_EXIT_MS = 250L
@@ -422,8 +430,14 @@ class ExternalDownloadActivity : ComponentActivity() {
 }
 
 private class ExternalSource(val host: HostRef, private val origin: SheetRoute.DownloadOrigin?) {
-    suspend fun awaitSnapshot(container: AppContainer): ExternalSnapshot<SheetRoute.DownloadOrigin> =
-        awaitExternalSnapshot(origin, container.downloadOrigin, container.store.state) { it.host == host }
+    suspend fun awaitSnapshot(
+        container: AppContainer,
+        boundOrigin: SheetRoute.DownloadOrigin? = origin,
+        afterSnapshot: Long? = null,
+        timeoutMs: Long? = EXTERNAL_SNAPSHOT_TIMEOUT_MS,
+    ): ExternalSnapshot<SheetRoute.DownloadOrigin> = awaitExternalSnapshot(
+        boundOrigin, container.downloadOrigin, container.store.state, afterSnapshot, timeoutMs,
+    ) { it.host == host }
 }
 
 /** 待导入的种子；按引用区分（同一 URI 连续唤起两次也各处理一次）。 */
@@ -741,7 +755,7 @@ private fun ExternalDownloadStage(
                 ExternalTorrentGuideSheet(
                     guide = activeGuide,
                     state = state.value,
-                    host = host.value,
+                    host = head.source.host,
                     waitingForReconnect = waitingForReconnect,
                     onSkip = {
                         if (activeGuide != null && guide === activeGuide && activeGuide.isCurrent()) {
@@ -783,12 +797,26 @@ private fun ExternalDownloadStage(
                 overlays.toast(message, FluxToastKind.Error)
             }
         }
-        suspend fun awaitWritable(afterSnapshot: Long? = null): HostState? = container.store.state.awaitTorrentWrite(
-            isCurrent = { torrents.pending.firstOrNull() === head },
-            onFailure = ::fail,
-            afterSnapshot = afterSnapshot,
-        )
-        val ready = awaitWritable() ?: return@LaunchedEffect
+        suspend fun awaitWritable(
+            origin: SheetRoute.DownloadOrigin? = null,
+            afterSnapshot: Long? = null,
+        ): ExternalSnapshot.Available<SheetRoute.DownloadOrigin>? {
+            if (torrents.pending.firstOrNull() !== head) return null
+            // The torrent waiting sheet stays cancellable during a reconnect.
+            val latest = if (origin == null) head.source.awaitSnapshot(container, timeoutMs = null)
+                else head.source.awaitSnapshot(container, origin, afterSnapshot, timeoutMs = null)
+            if (torrents.pending.firstOrNull() !== head) return null
+            when (latest) {
+                is ExternalSnapshot.Available -> {
+                    val connection = latest.state.connection
+                    if (connection is Connection.Failed) fail(connection.error) else return latest
+                }
+                ExternalSnapshot.HostChanged -> fail(hostChanged)
+                ExternalSnapshot.TimedOut -> fail(HostException(HostErrorCode.Timeout))
+            }
+            return null
+        }
+        val (origin, ready) = awaitWritable() ?: return@LaunchedEffect
         suspend fun submit(saveDir: String) {
             if (awaitWritable(origin) == null) return
             guide = null
@@ -801,12 +829,13 @@ private fun ExternalDownloadStage(
                 saveDir = saveDir,
                 queueId = "",
                 startPaused = false,
+                session = origin.session,
                 beforeCreate = { afterSnapshot ->
                     if (afterSnapshot != null) {
                         creating = false
                         waitingForReconnect = true
                     }
-                    awaitWritable(afterSnapshot)?.also {
+                    awaitWritable(origin, afterSnapshot)?.state?.also {
                         waitingForReconnect = false
                         creating = true
                     }?.snapshotGeneration

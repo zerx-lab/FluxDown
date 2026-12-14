@@ -578,7 +578,10 @@ fn cancel_dismisses_only_captures_that_have_not_crossed_the_send_boundary() {
 }
 
 #[test]
-fn routed_capture_receipt_loss_is_reconciled_without_pausing_local_creates() {
+fn reconnect_reoffers_pending_captures_after_routed_reply_loss_and_local_refresh_rejection() {
+    use fluxdown_protocol::{CLOSE_REASON_CAPABILITIES_CHANGED, ErrorReason};
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -633,8 +636,35 @@ fn routed_capture_receipt_loss_is_reconciled_without_pausing_local_creates() {
                 ["local"]
             );
 
-            // Lose both receipts without assuming whether either capture committed.
-            drop(peer);
+            let rejected = tokio::spawn(port.execute(confirm_capture("refresh", None)));
+            let sent = request(&mut peer, method::AGENT_CAPTURE_RESOLVE).await;
+            assert_eq!(sent["params"]["transactionId"], "refresh");
+            let refresh = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(ErrorReason::RpcCapabilitiesRefreshing)
+                .confirm_dispatch_rejection();
+            peer.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0", "id": sent["id"],
+                    "error": {"code": -32000, "message": "refresh", "data": refresh},
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("refresh rejection");
+            let Err(error) = rejected.await.expect("confirmation response") else {
+                panic!("refresh rejected the local confirmation");
+            };
+            assert_eq!(error, refresh);
+            assert!(!client.submissions.subscribe().borrow().suspended());
+
+            // Lose both routed receipts without assuming whether either capture committed.
+            peer.close(Some(CloseFrame {
+                code: CloseCode::Away,
+                reason: CLOSE_REASON_CAPABILITIES_CHANGED.into(),
+            }))
+            .await
+            .expect("close for refresh");
             for confirmation in lost {
                 let Err(error) = confirmation.await else {
                     panic!("a lost receipt cannot acknowledge delivery");
@@ -656,6 +686,11 @@ fn routed_capture_receipt_loss_is_reconciled_without_pausing_local_creates() {
                         "createdAtUnixMs": 0,
                     },
                     {
+                        "transactionId": "refresh",
+                        "url": "https://example.test/refresh",
+                        "createdAtUnixMs": 0,
+                    },
+                    {
                         "transactionId": "other",
                         "url": "https://example.test/other",
                         "createdAtUnixMs": 0,
@@ -664,10 +699,9 @@ fn routed_capture_receipt_loss_is_reconciled_without_pausing_local_creates() {
                 .expect("reconnect snapshot captures"),
                 ..Default::default()
             };
-            assert_eq!(
-                transport.reconcile_capture_receipts(&snapshot),
-                ["retained"]
-            );
+            let mut reoffers = transport.reconcile_capture_receipts(&snapshot);
+            reoffers.sort_unstable();
+            assert_eq!(reoffers, ["refresh", "retained"]);
 
             let (socket, mut peer) = connected_pair().await;
             let reconnect = tokio::spawn(async move {
@@ -681,7 +715,7 @@ fn routed_capture_receipt_loss_is_reconciled_without_pausing_local_creates() {
                 )
                 .await
             });
-            // Neither routed RPC is replayed. No additional resume is needed for local work.
+            // No confirmation is replayed, and local work needs no additional resume.
             let next = tokio::spawn(port.execute(create_command("local-after-reconnect")));
             let sent = request(&mut peer, method::DAEMON_TASK_CREATE).await;
             assert_eq!(

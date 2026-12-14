@@ -656,22 +656,7 @@ impl CaptureService {
                     }
                     continue;
                 }
-                Some(false) => {}
-                None => receipt.creation_unknown += 1,
-            }
-        }
-        if allow_windows
-            && single_request
-            && let [task_id] = started.as_slice()
-        {
-            self.shell.announce_task_window(task_id.clone(), false);
-        } else if !started.is_empty() {
-            let event = if started.len() > 1 {
-                AgentEvent::CaptureTasksStarted(started)
-            } else {
-                AgentEvent::CaptureBatchTasksStarted(started)
             };
-
             let created = self.create_one(request, batch).await;
             let mut pending = self.pending.lock().await;
             let stop = match created {

@@ -285,6 +285,19 @@ mod tests {
             "visible UI prevents install"
         );
         shell.ui_disconnected().await;
+        let capture = events.begin_capture().expect("silent capture admitted");
+        assert!(!service.silent_update_allowed(&shell));
+        assert!(!service.background_idle(&shell));
+        let install = events.pause_captures();
+        tokio::pin!(install);
+        assert!(futures_util::poll!(&mut install).is_pending());
+        drop(capture);
+        let install = install.await.expect("capture completed before update");
+        assert!(
+            events.begin_capture().is_none(),
+            "no new capture during replacement"
+        );
+        drop(install);
         assert!(service.silent_update_allowed(&shell));
         for values in [
             serde_json::json!({PREF_SILENT_UPDATE: true, PREF_AUTO_CHECK: false}),

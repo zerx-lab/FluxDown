@@ -27,8 +27,9 @@ use fluxdown_protocol::capture_link::{
 use fluxdown_protocol::error::RSS_IMAGE_PROXY_UNVERIFIABLE_HEADER;
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
-    ApplicationErrorCode, CLOSE_REASON_CAPABILITIES_CHANGED, ClientHello, EventFrame, RpcErrorData,
-    RpcErrorObject, RpcRequest, RpcResponse, ServiceHello, ServiceRole, validate_first_request,
+    ApplicationErrorCode, CLOSE_REASON_CAPABILITIES_CHANGED, ClientHello, ErrorReason, EventFrame,
+    RpcErrorData, RpcErrorObject, RpcRequest, RpcResponse, ServiceHello, ServiceRole,
+    validate_first_request,
 };
 use futures_util::StreamExt;
 use reqwest::Method;
@@ -3445,7 +3446,9 @@ async fn send_close(
 
 fn not_submitted(request: RpcRequest, reason: fluxdown_protocol::ErrorReason) -> RpcResponse {
     let mut data = RpcErrorData::new(ApplicationErrorCode::Unavailable, true).with_reason(reason);
-    if method::dispatch_task_id_pointer(&request.method).is_some() {
+    if method::dispatch_task_id_pointer(&request.method).is_some()
+        || request.method == method::AGENT_CAPTURE_RESOLVE
+    {
         data = data.confirm_dispatch_rejection();
     }
     RpcResponse::failure(
