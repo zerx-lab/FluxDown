@@ -14851,7 +14851,10 @@
       "gameModeResumeAuto": "38ad66fa7bb4",
       "gameModeStatusActiveAutoCpu": "1c4227ed4f25",
       "gameModeStatusActiveAutoMemory": "cfd2c0c2039d",
-      "gameModeStatusActiveManual": "e9c4781303ad"
+      "gameModeStatusActiveManual": "e9c4781303ad",
+      "downloadSortCompletedAt": "b7f18169453a",
+      "taskErrorBrowserOnlyResume": "4396e8c206e4",
+      "taskErrorBrowserHandoffSourceMissing": "eb9aad92b220"
     },
     "es": {
       "languageNativeName": "ba118bf7fc9c",

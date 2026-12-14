@@ -145,6 +145,7 @@ pub struct OfflineView {
     pub(crate) filter: TaskFilter,
     pub(crate) layout: Layout,
     pub(crate) refreshing: bool,
+    refresh_after_creation_pending: bool,
     /// 最近一次发起刷新的时刻（窗口重新可见时据此决定要不要立即补刷）。
     last_refresh: Option<Instant>,
     pub(crate) loading_more: bool,
@@ -241,6 +242,7 @@ impl OfflineView {
             filter: TaskFilter::default(),
             layout: Layout::default(),
             refreshing: false,
+            refresh_after_creation_pending: false,
             last_refresh: None,
             loading_more: false,
             polling: false,
@@ -424,6 +426,7 @@ impl OfflineView {
         self.progress.clear();
         self.selection.clear();
         self.refreshing = false;
+        self.refresh_after_creation_pending = false;
         self.loading_more = false;
         self.creating = false;
         self.deleting.clear();
@@ -475,6 +478,17 @@ impl OfflineView {
         self.start_refresh(Refresh::Manual, cx);
     }
 
+    pub(crate) fn refresh_after_creation(&mut self, uncertain: bool, cx: &mut Context<Self>) {
+        self.refresh_quota(cx);
+        if uncertain {
+            if self.refreshing {
+                self.refresh_after_creation_pending = true;
+            } else if self.gate == Gate::Ready {
+                self.start_refresh(Refresh::Poll, cx);
+            }
+        }
+    }
+
     pub(crate) fn start_refresh(&mut self, kind: Refresh, cx: &mut Context<Self>) {
         if !self.can_request() || !matches!(self.account, Account::SignedIn(_)) || self.refreshing {
             return;
@@ -494,6 +508,11 @@ impl OfflineView {
                 }
                 this.refreshing = false;
                 this.apply_refresh(fetched, &before, kind, cx);
+                if std::mem::take(&mut this.refresh_after_creation_pending)
+                    && this.gate == Gate::Ready
+                {
+                    this.start_refresh(Refresh::Poll, cx);
+                }
             }) else {
                 // 页面已释放，停止回写。
                 return;

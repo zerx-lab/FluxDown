@@ -174,6 +174,36 @@ impl DaemonEventHub {
         self.publish_locked(&mut state, DaemonEvent::RuntimeStatsChanged(stats));
     }
 
+    fn publish_directory_updates(
+        &self,
+        updates: Vec<fluxdown_engine::events::TaskDirectoryUpdate>,
+    ) {
+        // Apply only to the current projection, under the same lock as deletes and moves.
+        // The scan's DB observation must never be a source of task-table inserts.
+        let mut state = lock_or_recover(&self.state);
+        let mut changed = false;
+        for update in updates {
+            changed |= state.snapshot.update_task_directory(
+                &update.task_id,
+                &update.save_dir,
+                &update.file_name,
+                update.is_directory,
+            );
+        }
+        if changed {
+            // A legacy DB can have an entire table's worth of corrections. Keep
+            // the projection intact and have readers fetch the rows in pages.
+            let total = state.snapshot.tasks.len() as u64;
+            self.broadcast_locked(
+                &mut state,
+                DaemonEvent::TablesReloading {
+                    tasks: Some(total),
+                    queue: None,
+                },
+            );
+        }
+    }
+
     fn publish_locked(&self, state: &mut EventState, event: DaemonEvent) -> Arc<EventFrame> {
         let frame = self.publish_locked_at(state, event, Instant::now());
         self.start_expiry(state);
@@ -222,14 +252,16 @@ impl DaemonEventHub {
         if let DaemonEvent::RuntimeStatsChanged(stats) = &mut event {
             stats.clone_from(&state.snapshot.runtime_stats);
         }
+        self.broadcast_locked(state, event.into_wire())
+    }
+
+    fn broadcast_locked(&self, state: &mut EventState, event: DaemonEvent) -> Arc<EventFrame> {
         state.sequence = state.sequence.saturating_add(1);
         let frame = Arc::new(EventFrame {
             epoch: state.epoch.clone(),
             sequence: state.sequence,
             previous: None,
-            // 投影已用完整事件更新；广播 / 线上形态里整表事件换成头或重载宣告，任何一帧
-            // 都不随任务数增长（订阅者经 `system.taskPage` 分页取表）。
-            event: ServiceEvent::Daemon(event.into_wire()),
+            event: ServiceEvent::Daemon(event),
         });
         // 与序号递增处于同一临界区，接收者不会收到乱序帧。
         // 无订阅者是正常空闲状态，不入队也不逐条记录进度日志。
@@ -781,6 +813,10 @@ impl fluxdown_engine::events::EventSink for DaemonEngineEventSink {
                         .map(fluxdown_engine_protocol::task_info_to_dto)
                         .collect(),
                 ));
+                return;
+            }
+            EngineEvent::TaskDirectoriesChanged(updates) => {
+                self.0.publish_directory_updates(updates);
                 return;
             }
             EngineEvent::TasksDeleted(task_ids) => {
@@ -1416,6 +1452,7 @@ mod tests {
             ignore_tls_errors: false,
             file_missing: false,
             file_clear_state: fluxdown_engine::model::FileClearState::None,
+            is_directory: false,
             completed_at: String::new(),
             file_hash: String::new(),
             segments: 0,
@@ -1539,6 +1576,105 @@ mod tests {
             ),
             (0, 1)
         );
+    }
+
+    #[test]
+    fn directory_scan_never_resurrects_deleted_tasks_or_overwrites_moves() {
+        use fluxdown_engine::events::TaskDirectoryUpdate;
+
+        let hub = DaemonEventHub::new(DaemonSnapshot::default(), 8);
+        let sink = DaemonEngineEventSink(hub.clone());
+        let mut moved = engine_task("moved", 3);
+        let mut unchanged_path = engine_task("matching", 3);
+        unchanged_path.queue_id = "new-queue".to_owned();
+        sink.emit(EngineEvent::TasksChanged(vec![
+            engine_task("deleted", 3),
+            moved.clone(),
+            unchanged_path,
+        ]));
+        let observed = |id: &str| TaskDirectoryUpdate {
+            task_id: id.to_owned(),
+            save_dir: "/tmp".to_owned(),
+            file_name: format!("{id}.bin"),
+            is_directory: true,
+        };
+        sink.emit(EngineEvent::TasksDeleted(vec!["deleted".to_owned()]));
+        moved.save_dir = "/moved".to_owned();
+        sink.emit(EngineEvent::TaskChanged(Box::new(moved)));
+        let (mut subscriber, _) = hub.subscribe_and_snapshot();
+        sink.emit(EngineEvent::TaskDirectoriesChanged(vec![
+            observed("deleted"),
+            observed("moved"),
+            observed("matching"),
+        ]));
+
+        hub.inspect(|snapshot| {
+            assert!(snapshot.task("deleted").is_none());
+            let moved = snapshot.task("moved").expect("moved task remains");
+            assert_eq!(moved.save_dir, "/moved");
+            assert!(!moved.is_directory);
+            let matching = snapshot.task("matching").expect("matching task remains");
+            assert!(matching.is_directory);
+            assert_eq!(matching.queue_id, "new-queue");
+        });
+        let frame = subscriber
+            .try_recv()
+            .expect("matching correction published");
+        assert!(matches!(
+            &frame.event,
+            ServiceEvent::Daemon(DaemonEvent::TablesReloading {
+                tasks: Some(2),
+                queue: None,
+            })
+        ));
+    }
+
+    #[test]
+    fn directory_scan_updates_are_paged_without_broadcasting_rows() {
+        use fluxdown_engine::events::TaskDirectoryUpdate;
+        use fluxdown_protocol::{TABLE_INLINE_LIMIT, TablePageParams, TableSection};
+
+        let hub = DaemonEventHub::new(DaemonSnapshot::default(), 8);
+        let sink = DaemonEngineEventSink(hub.clone());
+        let total = TABLE_INLINE_LIMIT + 1;
+        sink.emit(EngineEvent::TasksSnapshot(
+            (0..total).map(|i| engine_task(&i.to_string(), 3)).collect(),
+        ));
+        let mut subscriber = hub.subscribe();
+        sink.emit(EngineEvent::TaskDirectoriesChanged(
+            (0..total)
+                .map(|i| TaskDirectoryUpdate {
+                    task_id: i.to_string(),
+                    save_dir: "/tmp".to_owned(),
+                    file_name: format!("{i}.bin"),
+                    is_directory: true,
+                })
+                .collect(),
+        ));
+        let event = subscriber.try_recv().expect("directory table invalidation");
+        assert!(matches!(
+            &event.event,
+            ServiceEvent::Daemon(DaemonEvent::TablesReloading { tasks: Some(count), queue: None })
+                if *count == total as u64
+        ));
+        assert!(subscriber.try_recv().is_err());
+
+        let mut params = TablePageParams {
+            section: TableSection::Tasks,
+            cursor: None,
+            limit: Some(1_000),
+        };
+        let mut seen = 0;
+        loop {
+            let page = hub.task_page(&params).expect("directory table page");
+            assert!(page.tasks.iter().all(|task| task.is_directory));
+            seen += page.tasks.len();
+            params.cursor = page.next_cursor;
+            if params.cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, total);
     }
 
     #[test]

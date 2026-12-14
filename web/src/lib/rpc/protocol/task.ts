@@ -115,6 +115,8 @@ export interface TaskDto {
   ignoreTlsErrors: boolean;
   /** 已完成任务的目标文件是否已被删除/移动。 */
   fileMissing: boolean;
+  /** True only when the engine has confirmed a directory product; absent on older hosts = false. */
+  isDirectory: boolean;
   /** 下载完成时刻 Unix 秒（字符串，空 = 尚未完成）。 */
   completedAt: string;
   /** 落盘文件哈希，格式 `algo=hex`（小写；空 = 尚未计算）。只对 status=3 有意义。 */

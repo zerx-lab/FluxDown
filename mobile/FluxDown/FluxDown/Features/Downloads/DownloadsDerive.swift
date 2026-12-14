@@ -318,7 +318,7 @@ struct DownloadsDeriver {
         }
 
         let visual = TaskVisual(task, queued: queueOrder != nil)
-        var kind = FileKind.from(fileName: task.fileName)
+        var kind = FileKind.from(fileName: task.fileName, isDirectory: task.isDirectory)
         if kind == .other, task.protocol == .bt { kind = .torrent }
         let built = TaskItem(
             task: task,

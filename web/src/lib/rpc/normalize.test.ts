@@ -33,6 +33,7 @@ const DEFAULTS = {
   checksum: '',
   ignoreTlsErrors: false,
   fileMissing: false,
+  isDirectory: false,
   completedAt: '',
   fileHash: '',
   referrer: '',
@@ -105,6 +106,11 @@ describe('normalizeTask', () => {
     const set = normalizeTask(wire('t', { btDownloadLimitBps: 512_000, btSuperSeeding: true }))
     expect(set.btDownloadLimitBps).toBe(512_000)
     expect(set.btSuperSeeding).toBe(true)
+  })
+
+  test('directory evidence survives normalization; older hosts never infer it from BT or a suffix', () => {
+    expect(normalizeTask(wire('old', { url: 'magnet:?xt=x', fileName: 'Folder' })).isDirectory).toBe(false)
+    expect(normalizeTask(wire('dir', { isDirectory: true, fileName: 'Folder.zip' })).isDirectory).toBe(true)
   })
 
   test('幂等：已补齐的任务再归一化内容不变', () => {
