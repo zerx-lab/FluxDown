@@ -981,13 +981,15 @@ pub(crate) fn build_offline_items(
 mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
 
-    use fluxdown_protocol::{CategoryRouteDto, CategoryRuleDto, PendingCaptureDto};
+    use fluxdown_protocol::{
+        CaptureNameHints, CategoryRouteDto, CategoryRuleDto, PendingCaptureDto,
+    };
 
     use super::{
         DraftOptions, OfflineDraft, ProxyChoice, ThreadChoice, UrlEntry, append_entries,
-        build_offline_items, build_requests, capture_entry, captured_referrer, checksum_spec,
-        custom_segments, detect_ua_preset, manual_proxy_url, parse_entries, parse_input,
-        preflight_params,
+        build_offline_items, build_requests, capture_entry, capture_name_candidates,
+        captured_referrer, checksum_spec, custom_segments, detect_ua_preset, manual_proxy_url,
+        parse_entries, parse_input, preflight_params,
     };
 
     #[test]
@@ -1104,6 +1106,68 @@ mod tests {
             header_names: Vec::new(),
             plain_get: referrer.trim().is_empty(),
         }
+    }
+
+    #[test]
+    fn capture_title_cannot_reorder_the_file_extension() {
+        assert_eq!(
+            super::clean_name_candidate("\u{061c}通知\u{202e}fdp\u{2066}\u{200f}", Some("exe"))
+                .as_deref(),
+            Some("通知fdp.exe")
+        );
+    }
+
+    #[test]
+    fn capture_name_candidates_keep_original_extension_after_dotted_text() {
+        let mut capture = capture("https://a.example/file.txt", "");
+        capture.file_name = "browser.PDF".to_owned();
+        capture.name_hints = Some(CaptureNameHints {
+            page_title: Some("  通知 v2.1 / 学校\u{0085}  ".to_owned()),
+            link_text: Some("报告.pdf".to_owned()),
+        });
+
+        let names = capture_name_candidates(&capture, Some("probe.zip"), true).unwrap();
+        assert_eq!(names.page_title.as_deref(), Some("通知 v2.1 _ 学校.PDF"));
+        assert_eq!(names.link_text.as_deref(), Some("报告.pdf"));
+    }
+
+    #[test]
+    fn capture_name_candidates_skip_unusable_text_and_decode_url_extension() {
+        let mut capture = capture("https://a.example/report%2Epdf?x=1", "");
+        capture.file_name = ".hidden".to_owned();
+        capture.name_hints = Some(CaptureNameHints {
+            page_title: Some(" . \u{0000}. ".to_owned()),
+            link_text: Some(" 结果\\\"?| ".to_owned()),
+        });
+
+        let names = capture_name_candidates(&capture, None, true).unwrap();
+        assert_eq!(names.page_title, None);
+        assert_eq!(names.link_text.as_deref(), Some("结果____.pdf"));
+    }
+
+    #[test]
+    fn capture_name_candidates_use_only_contextual_type_evidence() {
+        let mut capture = capture("https://a.example/download.PHP", "");
+        capture.name_hints = Some(CaptureNameHints {
+            page_title: Some("Source archive".to_owned()),
+            link_text: Some("Actual.Tar.Gz".to_owned()),
+        });
+        let names = capture_name_candidates(&capture, Some("download.php"), true).unwrap();
+        assert_eq!(names.page_title.as_deref(), Some("Source archive"));
+
+        let names = capture_name_candidates(&capture, Some("public.pdf"), true).unwrap();
+        assert_eq!(names.page_title.as_deref(), Some("Source archive.pdf"));
+
+        // A POST (or an older agent that cannot establish the request method)
+        // must not turn an unrelated anonymous probe's filename into an override.
+        capture.plain_get = false;
+        let names = capture_name_candidates(&capture, Some("public.pdf"), true).unwrap();
+        assert_eq!(names.page_title.as_deref(), Some("Source archive"));
+
+        capture.file_name = "browser.tar.gz".to_owned();
+        let names = capture_name_candidates(&capture, Some("public.pdf"), false).unwrap();
+        assert_eq!(names.page_title.as_deref(), Some("Source archive.tar.gz"));
+        assert_eq!(names.link_text.as_deref(), Some("Actual.Tar.Gz"));
     }
 
     #[test]

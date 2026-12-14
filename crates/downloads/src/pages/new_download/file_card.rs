@@ -74,6 +74,7 @@ impl NewDownloadView {
                                     ),
                             )
                             .children(duplicate)
+                            .children(self.render_capture_name_candidates(cx))
                             .children(self.render_duplicate_warning(cx)),
                     ),
             ),
