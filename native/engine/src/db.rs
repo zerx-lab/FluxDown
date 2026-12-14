@@ -11,6 +11,7 @@ use sqlx::pool::PoolConnection;
 use sqlx::{AssertSqlSafe, Row};
 use thiserror::Error;
 
+use crate::events::TaskDirectoryUpdate;
 use crate::model::{FileClearState, GroupInfo, MAIN_QUEUE_ID, QueueInfo, SourceBytes, TaskInfo};
 use crate::rss::model::{RssItemInfo, RssItemStatus, RssSourceInfo};
 
@@ -206,6 +207,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     audio_partial_name TEXT NOT NULL DEFAULT '',
     audio_output_name TEXT NOT NULL DEFAULT '',
     file_missing INTEGER NOT NULL DEFAULT 0,
+    is_directory INTEGER NOT NULL DEFAULT 0,
     file_hash TEXT NOT NULL DEFAULT '',
     range_verified INTEGER NOT NULL DEFAULT 1,
     name_inferred INTEGER NOT NULL DEFAULT 0,
@@ -512,6 +514,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     audio_partial_name TEXT NOT NULL DEFAULT '',
     audio_output_name TEXT NOT NULL DEFAULT '',
     file_missing INTEGER NOT NULL DEFAULT 0,
+    is_directory INTEGER NOT NULL DEFAULT 0,
     file_hash TEXT NOT NULL DEFAULT '',
     range_verified INTEGER NOT NULL DEFAULT 1,
     name_inferred INTEGER NOT NULL DEFAULT 0,
@@ -934,6 +937,7 @@ fn task_from_row(row: &AnyRow) -> Result<TaskInfo, sqlx::Error> {
             4 => FileClearState::RestartPending,
             _ => FileClearState::None,
         },
+        is_directory: row.try_get::<i32, _>("is_directory")? != 0,
         completed_at: row.try_get("completed_at").unwrap_or_default(),
         file_hash: row.try_get("file_hash").unwrap_or_default(),
         segments: row.try_get("segments").unwrap_or(0),
@@ -974,7 +978,7 @@ fn task_from_row(row: &AnyRow) -> Result<TaskInfo, sqlx::Error> {
     })
 }
 
-const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, edit_properties, html_only, request_method";
+const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, is_directory, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, edit_properties, html_only, exists_decision, request_method";
 
 /// 新建任务的完整落库行（[`Db::insert_new_tasks`]）。
 ///
@@ -1045,6 +1049,7 @@ pub struct FileTrackingRow {
     pub file_name: String,
     /// 库中当前的「文件已丢失」标志，用于只上报真正的边沿变化。
     pub file_missing: bool,
+    pub is_directory: bool,
     /// 0/1/5 = 活跃（占用目标路径），3 = 已完成（待探测）。
     pub status: i32,
 }
@@ -1682,6 +1687,8 @@ impl Db {
         self.add_column_if_missing("tasks", "orig_last_modified", "TEXT NOT NULL DEFAULT ''")
             .await?;
         self.add_column_if_missing("tasks", "file_missing", "INTEGER NOT NULL DEFAULT 0")
+            .await?;
+        self.add_column_if_missing("tasks", "is_directory", "INTEGER NOT NULL DEFAULT 0")
             .await?;
         self.add_column_if_missing("tasks", "audio_url", "TEXT NOT NULL DEFAULT ''")
             .await?;
@@ -2411,6 +2418,46 @@ impl Db {
         Ok(())
     }
 
+    /// Persist the observed kind of the primary artifact without probing during rendering.
+    pub async fn update_task_directory(&self, id: &str, is_directory: bool) -> Result<(), DbError> {
+        sqlx::query("UPDATE tasks SET is_directory = $1 WHERE id = $2 AND is_directory <> $1")
+            .bind(i32::from(is_directory))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Refresh directory facts discovered by the existing file scan, guarding the observed path.
+    pub(crate) async fn update_tasks_directory(
+        &self,
+        updates: Vec<TaskDirectoryUpdate>,
+    ) -> Result<Vec<TaskDirectoryUpdate>, DbError> {
+        if updates.is_empty() {
+            return Ok(updates);
+        }
+        let mut tx = self.pool.begin().await?;
+        let mut changed = Vec::new();
+        for update in updates {
+            let result = sqlx::query(
+                "UPDATE tasks SET is_directory = $1 WHERE id = $2 AND status = 3
+                 AND save_dir = $3 AND file_name = $4 AND file_missing IN (0, 1)
+                 AND is_directory <> $1",
+            )
+            .bind(i32::from(update.is_directory))
+            .bind(&update.task_id)
+            .bind(&update.save_dir)
+            .bind(&update.file_name)
+            .execute(&mut *tx)
+            .await?;
+            if result.rows_affected() > 0 {
+                changed.push(update);
+            }
+        }
+        tx.commit().await?;
+        Ok(changed)
+    }
+
     /// 批量更新任务状态（同一状态写入多任务），`error_message` 统一清空；
     /// `completed_at` / `file_hash` 维护规则与 [`Db::update_task_status`] 一致。批量操作
     /// （停止队列/批量暂停/批量恢复排队）专用：N 任务一条（分块）SQL，
@@ -2568,7 +2615,7 @@ impl Db {
         let updated = sqlx::query(
             "UPDATE tasks SET status = 0, file_missing = 4, downloaded_bytes = 0, total_bytes = 0,
                  src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
-                 error_message = '', completed_at = '', file_hash = '', exists_decision = '',
+                 error_message = '', completed_at = '', file_hash = '', exists_decision = '', is_directory = 0,
                  orig_etag = '', orig_last_modified = '', range_verified = 1,
                  http_partial_name = '', audio_partial_name = '', audio_output_name = ''
              WHERE id = $1 AND status = 3 AND file_missing IN (1, 2)",
@@ -3285,12 +3332,12 @@ impl Db {
     }
 
     /// 加载文件跟踪扫描所需的最小投影：活跃（0/1/5，用于目标路径占用判定）
-    /// 与已完成（3，待探测）的任务，只取 5 列且不排序。相对
+    /// 与已完成（3，待探测）的任务，只取必要列且不排序。相对
     /// [`Self::load_all_tasks`] 省掉全表全列反序列化与一次排序——扫描每 5 分钟
     /// （headless）或每次窗口获焦（桌面）跑一遍，几万任务时这是主要开销。
     pub async fn load_file_tracking_rows(&self) -> Result<Vec<FileTrackingRow>, DbError> {
         let rows = sqlx::query(
-            "SELECT id, save_dir, file_name, file_missing, status FROM tasks \
+            "SELECT id, save_dir, file_name, file_missing, is_directory, status FROM tasks \
              WHERE status IN (0, 1, 3, 5) AND file_missing IN (0, 1)",
         )
         .fetch_all(&self.pool)
@@ -3302,6 +3349,7 @@ impl Db {
                 save_dir: row.try_get("save_dir").unwrap_or_default(),
                 file_name: row.try_get("file_name").unwrap_or_default(),
                 file_missing: row.try_get::<i32, _>("file_missing").unwrap_or(0) != 0,
+                is_directory: row.try_get::<i32, _>("is_directory")? != 0,
                 status: row.try_get("status")?,
             });
         }
@@ -10211,6 +10259,54 @@ mod tests {
             .expect("task present");
         assert!(done.file_missing, "completed 行必须写入");
         assert!(!busy.file_missing, "非 completed 行必须原样不动");
+    }
+
+    #[tokio::test]
+    async fn directory_scan_update_is_guarded_by_completed_status_and_observed_path() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        insert_task(&db, "done").await;
+        insert_task(&db, "busy").await;
+        db.update_task_status("done", 3, "").await.unwrap();
+        let update = |id: &str, directory: &str| crate::events::TaskDirectoryUpdate {
+            task_id: id.into(),
+            save_dir: directory.into(),
+            file_name: "file.bin".into(),
+            is_directory: true,
+        };
+        let updates = vec![update("done", "/changed"), update("busy", "/tmp")];
+        assert!(db.update_tasks_directory(updates).await.unwrap().is_empty());
+        let changed = db
+            .update_tasks_directory(vec![update("done", "/tmp")])
+            .await
+            .unwrap();
+        assert_eq!(
+            changed
+                .iter()
+                .map(|update| update.task_id.as_str())
+                .collect::<Vec<_>>(),
+            ["done"]
+        );
+        assert!(
+            db.load_task_by_id("done")
+                .await
+                .unwrap()
+                .unwrap()
+                .is_directory
+        );
+        assert!(
+            db.update_tasks_directory(vec![update("done", "/tmp")])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !db.load_task_by_id("busy")
+                .await
+                .unwrap()
+                .unwrap()
+                .is_directory
+        );
+        db.pool.close().await;
     }
 
     /// 文件跟踪投影只取扫描真正要用的行：活跃（0/1/5，用于目标路径占用判定）
