@@ -61,9 +61,7 @@ async function openIntent(intentUrl: string): Promise<boolean> {
 function prepareIntent(item: DownloadRequest): string | ApiResponse {
   const reason = unsupportedReason(item);
   if (reason) return { success: false, message: reason };
-  const intentUrl = buildAndroidIntentUrl(item);
-  if (!intentUrl) return { success: false, message: "android_scheme_unsupported" };
-  return (await openIntent(intentUrl)) ? { success: true } : { success: false, message: "android_handoff_failed" };
+  return buildAndroidIntentUrl(item) ?? { success: false, message: "android_scheme_unsupported" };
 }
 
 /** 单条下载交给 FluxDown Android App。 */

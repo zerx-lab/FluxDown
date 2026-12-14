@@ -13,10 +13,11 @@ function key(url: string, scope?: RequestScope): string {
   return scope ? `${scope.tabId}:${scope.frameId}:${url}` : url;
 }
 
-/** 两个索引共享同一份头。按 URL 查找仅供没有资源上下文的入口使用。 */
+/** URL 只用于网络证据；认证信息需绑定到请求 ID 或清单来源帧。 */
 export class RequestHeaderCache {
   private readonly entries = new Map<string, Entry>();
   private readonly latest = new Map<string, Entry>();
+  private readonly byRequest = new Map<string, Entry>();
 
   set(url: string, sent: CapturedRequestHeaders): void {
     const source = sent.source;
@@ -29,6 +30,15 @@ export class RequestHeaderCache {
     this.entries.delete(id);
     this.entries.set(id, entry);
     this.latest.set(url, entry);
+    if (source) {
+      this.byRequest.delete(source.requestId);
+      this.byRequest.set(source.requestId, entry);
+    }
+  }
+
+  getForRequest(requestId: string, url: string): CapturedRequestHeaders | undefined {
+    const entry = this.byRequest.get(requestId);
+    if (entry?.url === url && Date.now() - entry.sent.ts <= TTL_MS) return entry.sent;
   }
 
   private lookup(url: string, scope?: RequestScope): Entry | undefined {
@@ -41,12 +51,13 @@ export class RequestHeaderCache {
   }
 
   /** 响应头事件有浏览器请求 ID，乱序到达的旧响应不能借用新请求的头。 */
-  response(details: RequestSource & { url: string; statusCode: number }): CapturedRequestHeaders | undefined {
+  response(details: RequestSource & { url: string; statusCode: number }): boolean {
     const entry = this.lookup(details.url, details);
-    if (!entry?.sent.source || entry.sent.source.requestId !== details.requestId) return;
+    if (!entry) return true;
+    if (entry.sent.source?.requestId !== details.requestId) return false;
     const { statusCode } = details;
     entry.successful = (statusCode >= 200 && statusCode < 300) || statusCode === 304;
-    return entry.successful ? entry.sent : undefined;
+    return true;
   }
 
   get(url: string, scope?: RequestScope): CapturedRequestHeaders | undefined {
@@ -63,6 +74,13 @@ export class RequestHeaderCache {
     if (entry && (!expected || entry.sent === expected)) this.remove(entry);
   }
 
+  deleteForRequest(requestId: string, url: string): void {
+    const entry = this.byRequest.get(requestId);
+    if (entry?.url !== url) return;
+    this.byRequest.delete(requestId);
+    this.delete(url, entry.sent.source, entry.sent);
+  }
+
   private remove(entry: Entry): void {
     this.entries.delete(key(entry.url, entry.sent.source));
     if (this.latest.get(entry.url) === entry) this.latest.delete(entry.url);
@@ -71,12 +89,22 @@ export class RequestHeaderCache {
   clear(): void {
     this.entries.clear();
     this.latest.clear();
+    this.byRequest.clear();
   }
 
   /** 高频请求只更新索引，过期和容量淘汰共用定时清理。 */
   prune(now: number): void {
     for (const entry of this.entries.values()) {
       if (now - entry.sent.ts > TTL_MS) this.remove(entry);
+    }
+    for (const [id, entry] of this.byRequest) {
+      if (now - entry.sent.ts > TTL_MS) this.byRequest.delete(id);
+    }
+    if (this.byRequest.size > 1000) {
+      for (const id of this.byRequest.keys()) {
+        if (this.byRequest.size <= 800) break;
+        this.byRequest.delete(id);
+      }
     }
     if (this.entries.size > 1000) {
       for (const entry of this.entries.values()) {

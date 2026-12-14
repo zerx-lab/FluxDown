@@ -7874,10 +7874,12 @@ v360.m3u8\n\
             .await?;
         assert!(fallback.is_none());
         assert_eq!(terminal, [(0, Some((1, 2))), (4, None)]);
-        assert_eq!(
-            db.get_config("hls_resume_t-vod-failure").await?.as_deref(),
-            Some("1:7:0")
-        );
+        let checkpoint = db
+            .get_config("hls_resume_t-vod-failure")
+            .await?
+            .ok_or("missing failed VOD checkpoint")?;
+        assert_eq!(parse_resume_checkpoint(&checkpoint), (1, 7, Some(0)));
+        assert!(super::resume::checkpoint_tag(&checkpoint).is_some());
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

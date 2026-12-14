@@ -20,9 +20,22 @@ import org.junit.Test
 class ExternalDownloadTest {
     @Test fun onlyExplicitMediaOnTheOriginalHttpUrlReachesSilentCreation() {
         val url = "https://cdn.example/play?sign=a%2Fb+c"
-        val media = ExternalIntake.fromView(url, fileName = "clip.mp4", hlsHint = "1")!!
+        val media = ExternalIntake.fromView(
+            url,
+            fileName = "clip.mp4",
+            userAgent = "Browser",
+            referer = "https://cdn.example/watch",
+            headersJson = """{"User-Agent":"Browser"}""",
+            routingHintsJson = """{"pageReferrer":true,"fallbackUserAgent":true}""",
+            hlsHint = "1",
+        )!!
         val plan = SilentCapture.plan(media, state(mapOf(SilentCapture.SILENT_PREF to true)))!!
         assertEquals(url, plan.request.url)
+        assertEquals("clip.mp4", plan.request.fileName)
+        assertEquals("https://cdn.example/watch", plan.request.referrer)
+        assertEquals(mapOf("User-Agent" to "Browser"), plan.request.headers)
+        assertTrue(media.pageReferrerHint)
+        assertTrue(media.fallbackUserAgentHint)
         assertTrue(plan.request.hlsHint)
         assertTrue(plan.request.nameIsHint)
         assertFalse(ExternalIntake.fromView(url, fileName = "stations.m3u")!!.hlsHint)

@@ -261,8 +261,9 @@ const TRACK_PAIR_FANOUT_CONCURRENCY = 6;
 
 /**
  * 旧版服务端 /download/batch 把整批 URL 共用「首个非空」的 cookies/referrer/headers，
- * 且丢弃 filename/fileSize/mimeType/hlsHint/method/body/audioUrl/browserSource。因此只有上下文完全相同、
- * 且不带这些逐条字段的条目才能安全合并为一次批量 POST；其余逐条 POST /download，
+ * 且丢弃 filename、fileSize、mimeType、hlsHint、nameHints、browserSource、saveDir、
+ * routingHints、method/body 和 audioUrl。只有上下文完全相同且无逐条字段的条目才能合并；
+ * 其余逐条 POST /download，
  * 避免 A 站的 Cookie/Authorization 被发往批内其他主机。
  */
 function batchContextKey(item: BatchDownloadItem): string | null {

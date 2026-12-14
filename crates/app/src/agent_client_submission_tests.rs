@@ -1244,7 +1244,7 @@ fn legacy_system_open_sends_single_items_and_never_replays_an_unknown_torrent() 
             assert_eq!(
                 first["params"],
                 json!({
-                    "silent": true, "association": null,
+                    "silent": true, "association": null, "contextUnknown": true,
                     "request": {"url": "https://example.test/one", "filename": "one.zip"},
                 }),
             );
@@ -1253,7 +1253,7 @@ fn legacy_system_open_sends_single_items_and_never_replays_an_unknown_torrent() 
             assert_eq!(
                 second["params"],
                 json!({
-                    "silent": true, "association": "magnet",
+                    "silent": true, "association": "magnet", "contextUnknown": false,
                     "request": {"url": "magnet:?xt=urn:btih:two", "filename": ""},
                 }),
             );
@@ -1407,7 +1407,7 @@ fn check_system_open_error_receipt(
                 };
                 assert_eq!(
                     first["params"],
-                    json!({"silent": true, "association": null, "request": {"url": expected, "filename": ""}}),
+                    json!({"silent": true, "association": null, "contextUnknown": with_tail, "request": {"url": expected, "filename": ""}}),
                 );
             } else {
                 assert_eq!(first["params"]["path"], "/tmp/uncertain.torrent");

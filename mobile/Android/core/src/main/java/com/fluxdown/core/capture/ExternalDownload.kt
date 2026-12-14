@@ -28,6 +28,12 @@ data class ExternalDownload(
     val saveDir: String? = null,
     val autoStart: Boolean? = null,
     val hlsHint: Boolean = false,
+    val hasUnusableRoutingContext: Boolean = false,
+    val routingTargetId: String? = null,
+    val routingDispatchFailed: Boolean = false,
+    val pageReferrerHint: Boolean = false,
+    val fallbackUserAgentHint: Boolean = false,
+    val contextUnknown: Boolean = false,
 ) {
     /**
      * 命中分类（且该分类配置了目录）的保存目录，规则同 agent `capture.rs::with_category_dir`：
@@ -72,8 +78,8 @@ object ExternalIntake {
     /**
      * VIEW 的 data：`fluxdown://download?url=…&filename=…&cookies=…&referrer=…&headers=<JSON>` 走协议解析；
      * 其余（http(s) 直链 / magnet / ed2k）原样作为链接，X 浏览器等经 extra 附带的 [userAgent] / [cookie] /
-     * [referer] 随之带上；浏览器扩展的 Android Intent 另带 [fileName]、[saveDir] 与完整请求头
-     * [headersJson]（[userAgent] 只在请求头里没有 User-Agent 时补上）。
+     * [referer] 随之带上；浏览器扩展的 Android Intent 另带建议文件名 [fileName]、[saveDir]、媒体标记
+     * [hlsHint]、路由线索 [routingHintsJson] 与完整请求头 [headersJson]（[userAgent] 只在请求头里没有时补上）。
      */
     fun fromView(
         data: String?,
@@ -83,19 +89,48 @@ object ExternalIntake {
         fileName: String? = null,
         headersJson: String? = null,
         hlsHint: String? = null,
+        routingHintsJson: String? = null,
+        saveDir: String? = null,
     ): ExternalDownload? {
         val raw = data?.trim().orEmpty()
         if (raw.isEmpty()) return null
         if (raw.startsWith(PROTOCOL_PREFIX, ignoreCase = true)) {
             val hasViewExtras = userAgent != null || cookie != null || referer != null || fileName != null ||
-                headersJson != null || routingHintsJson != null || saveDir != null
+                headersJson != null || hlsHint != null || routingHintsJson != null || saveDir != null
             return fromProtocol(raw, hasViewExtras)
         }
-        val request = normalize(raw, fileName.orEmpty(), cookie.orEmpty(), referer.orEmpty(), headers) ?: return null
-        // 捕获证据只对完整的原始 HTTP(S) 地址有效，不能转给提取或截短后的链接。
-        return if (hlsHint == "1" && request.url == raw &&
-            (raw.startsWith("https://", true) || raw.startsWith("http://", true))
-        ) request.copy(hlsHint = true) else request
+        val (headers, lossyHeaders) = decodeHeaderEnvelope(headersJson)
+        val headerUa = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+        val ua = userAgent?.trim().orEmpty()
+        val lossyUa = when {
+            userAgent != null && !validHeaderValue(userAgent) -> true
+            ua.isEmpty() -> false
+            headerUa != null -> ua != headerUa
+            headers.size >= MAX_HEADERS -> true
+            else -> {
+                headers["User-Agent"] = ua.take(MAX_HEADER_VALUE_LEN)
+                ua.length > MAX_HEADER_VALUE_LEN
+            }
+        }
+        var duplicateHint = false
+        val hints = Json.parseOrNull(routingHintsJson?.takeIf { it.length <= 128 }) { duplicateHint = true }.objOrNull
+        val validHints = !duplicateHint && hints != null &&
+            hints.all { (key, value) -> key in ROUTING_HINT_FIELDS && value.boolOrNull != null }
+        val request = normalize(
+            raw, fileName.orEmpty(), cookie.orEmpty(), referer.orEmpty(), headers,
+            saveDir = saveDir,
+            lossy = lossyHeaders || lossyUa || (routingHintsJson != null && !validHints) ||
+                (hlsHint != null && hlsHint != "0" && hlsHint != "1"),
+        ) ?: return null
+        return request.copy(
+            // 捕获证据只对完整的原始 HTTP(S) 地址有效，不能转给提取或截短后的链接。
+            hlsHint = hlsHint == "1" && request.url == raw &&
+                (raw.startsWith("https://", true) || raw.startsWith("http://", true)),
+            // A failed browser Cookie lookup is not a damaged payload. Keep local editing available.
+            contextUnknown = validHints && hints?.get("contextUnknown").boolOrNull == true,
+            pageReferrerHint = validHints && hints?.get("pageReferrer").boolOrNull == true,
+            fallbackUserAgentHint = validHints && headerUa != null && hints?.get("fallbackUserAgent").boolOrNull == true,
+        )
     }
 
     /** 从文本中提取首个可下载链接；无匹配返回 null。 */

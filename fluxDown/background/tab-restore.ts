@@ -72,12 +72,12 @@ export function mergeRestoredTab(
   for (const resource of saved.resources ?? []) {
     const live = state.resources.get(resource.id);
     if (!live) {
-      state.resources.set(resource.id, resource);
+      state.resources.set(resource.id, resourceForSession(resource));
     } else if (resource.carried && !state.hlsPlaylists.has(resource.id)) {
       const hasPlaylist = saved.hlsPlaylists?.some((entry) => entry.url === resource.id) ?? false;
       const action = carriedHlsAction(resource, hasPlaylist, live);
       if (action === "replace") superseded.add(resource.id);
-      if (action === "keep") state.resources.set(resource.id, resource);
+      if (action === "keep") state.resources.set(resource.id, resourceForSession(resource));
     }
   }
   for (const entry of saved.manifests ?? []) {

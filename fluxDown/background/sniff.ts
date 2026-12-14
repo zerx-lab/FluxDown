@@ -10,7 +10,7 @@ import { hostOf } from "@/rules/url";
 import { browserDownloadSource } from "./browser-download-source";
 import { downloadNameHints } from "./download-name-hints";
 import { isDownloadContentType, isInterceptActive, urlHost } from "./intercept";
-import { extractCapturedAuth, requestDocumentId, requestHeaderCache } from "./request-cache";
+import { extractAuthFromCache, extractCapturedAuth, requestDocumentId, requestHeaderCache } from "./request-cache";
 import type { CapturedRequestHeaders, RequestScope } from "./request-record";
 import { recordRuleHit } from "./rule-hits";
 import { getEngine } from "./rules-store";
@@ -95,6 +95,15 @@ export function playlistContext(url: string, scope: RequestScope): IngestContext
   return requestContext(scope, sent);
 }
 
+function responseContext(details: Browser.webRequest.OnHeadersReceivedDetails): IngestContext {
+  return {
+    frameId: details.frameId,
+    documentId: requestDocumentId(details),
+    requestPageUrl: requestHeaderCache.getForRequest(details.requestId, details.url)?.sourcePageUrl,
+    auth: extractAuthFromCache(details.requestId, details.url),
+  };
+}
+
 function responsePolicyPage(details: Browser.webRequest.OnHeadersReceivedDetails): string | undefined | Promise<string | undefined> {
   const cached = getTabPageUrl(details.tabId);
   if (cached) return cached;
@@ -107,7 +116,7 @@ function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetail
   // 只关注主框架导航（sub_frame、xhr 等交给正常 download 流程处理）
   if (details.type !== "main_frame") return;
   const successful = details.statusCode >= 200 && details.statusCode < 300;
-  const sent = details.tabId >= 0 ? requestHeaderCache.response(details) : undefined;
+  const current = details.tabId >= 0 && requestHeaderCache.response(details);
   if (!successful && details.statusCode !== 304) return;
   const activeResponse = successful && isInterceptActive();
   const h = details.responseHeaders ? parseHeaders(details.responseHeaders) : undefined;
@@ -127,7 +136,7 @@ function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetail
     { host: urlHost(details.url) },
   );
   // 把 main_frame 下载资源加入嗅探面板。
-  if (details.tabId < 0 || !sniffAllowed(details.tabId, details.url)) return;
+  if (!current || !sniffAllowed(details.tabId, details.url)) return;
   ingestResources(
     details.tabId,
     "",
@@ -142,7 +151,7 @@ function onMainFrameResponse(details: Browser.webRequest.OnHeadersReceivedDetail
         isAttachment,
       },
     ],
-    requestContext(details, sent),
+    responseContext(details),
   );
 }
 
@@ -155,7 +164,7 @@ function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): 
     downloadNameHints.observeDownloadResponse(details.requestId, details.tabId, details.url);
   }
   if (details.tabId < 0) return;
-  const sent = requestHeaderCache.response(details);
+  if (!requestHeaderCache.response(details)) return;
   // 重定向不表示已取得资源；304 可补充缓存资源的响应头。
   if (!details.responseHeaders || (!successful && details.statusCode !== 304)) return;
   const { documentUrl, originUrl } = details as Browser.webRequest.OnHeadersReceivedDetails & {
@@ -183,7 +192,7 @@ function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): 
   if (decision.decision !== "none") recordRuleHit(decision.rule.id);
   if (decision.decision === "ignore") return;
   if (decision.decision === "none" && !isAttachment) {
-    if (sent && details.type === "xmlhttprequest" && details.method === "GET") {
+    if (details.type === "xmlhttprequest" && details.method === "GET") {
       refreshHlsAuth(details.tabId, details.url, () => playlistContext(details.url, details));
     }
     return;
@@ -210,7 +219,7 @@ function onSniffResponse(details: Browser.webRequest.OnHeadersReceivedDetails): 
       },
     ],
     {
-      ...requestContext(details, sent),
+      ...responseContext(details),
       ruleIds: decision.decision === "resource" ? [decision.rule.id] : undefined,
     },
   );

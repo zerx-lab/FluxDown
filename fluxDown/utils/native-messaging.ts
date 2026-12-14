@@ -135,7 +135,7 @@ export interface ApiResponse {
  * 经 toBatchWireItem 精简后随 batch_download action 一次性发出
  *（含 method/body：与单条协议同构，App 侧按 URL 缓存恢复）。
  */
-export type BatchDownloadItem = Omit<DownloadRequest, "nameHints">;
+export type BatchDownloadItem = DownloadRequest;
 
 /**
  * 任务面板简要信息（action:"tasks" 响应条目，字段与 Rust 端 camelCase 契约一一对应）。
@@ -348,25 +348,7 @@ function chunkBatchWireItems(
 async function nmhSendBatchDownloadLegacy(
   items: BatchDownloadItem[],
 ): Promise<ApiResponse> {
-  const results = await Promise.allSettled(
-    items.map((item) =>
-      nmhSendDownloadRequest({
-        url: item.url,
-        audioUrl: item.audioUrl,
-        filename: item.filename || "",
-        browserSource: item.browserSource,
-        referrer: item.referrer || "",
-        cookies: item.cookies,
-        headers: item.headers,
-        fileSize: item.fileSize,
-        mimeType: item.mimeType,
-        hlsHint: item.hlsHint,
-        method: item.method,
-        body: item.body,
-        saveDir: item.saveDir,
-      }),
-    ),
-  );
+  const results = await Promise.allSettled(items.map(nmhSendDownloadRequest));
 
   const receipts = new CaptureReceiptBatch(items.length);
   let quiet = true;

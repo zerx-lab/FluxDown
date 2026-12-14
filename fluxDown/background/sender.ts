@@ -16,7 +16,7 @@ import { notify } from "./notify";
 import type { SendResult } from "./protocol";
 import { extractCapturedAuth, SKIP_HEADERS, withBrowserUserAgent } from "./request-cache";
 import { isBodylessGet } from "./request-record";
-import type { CapturedGetRequest, RequestRecord, RequestScope } from "./request-record";
+import type { CapturedGetRequest, RequestRecord } from "./request-record";
 import { getCachedProfiles, getCachedSettings } from "./settings-cache";
 import { incrementStat } from "./stats";
 import { maybeArmTaskPollForChannel } from "./tasks";
@@ -91,7 +91,7 @@ export function browserCookieContext(tabId?: number) {
 /** URL-only protocol handoff cannot carry any real replay context. */
 export function canUseLegacyProtocol(request: DownloadRequest): boolean {
   const hints = request.routingHints;
-  if (hints?.contextUnknown || request.cookies || request.saveDir || request.method || request.body ||
+  if (hints?.contextUnknown || request.hlsHint || request.cookies || request.saveDir || request.method || request.body ||
       request.nameHints || request.browserSource ||
       request.audioUrl || request.fileSize || request.mimeType || (request.referrer && !hints?.pageReferrer)) return false;
   const headers = Object.keys(request.headers ?? {});
@@ -132,12 +132,11 @@ export interface SendInput {
   fileSize?: number;
   mimeType?: string;
   hlsHint?: boolean;
-  /** 重定向前的 URL：用于回退查找 headers。 */
-  originalUrl?: string;
+  /** The referrer is synthesized source-page metadata, not an actual request header. */
+  pageReferrer?: boolean;
+  tabId?: number;
   /** Download URL's transaction, snapshotted before canceling the browser request. */
   capturedRequest?: CapturedGetRequest;
-  /** 嗅探资源的网络请求范围，禁止退回其他标签页或帧的同址缓存。 */
-  requestScope?: RequestScope;
   storedCookies?: string;
   storedHeaders?: Record<string, string>;
   contextUnknown?: boolean;
@@ -190,11 +189,6 @@ export function downloadHints({ url, audioUrl, mimeType, fileSize, hlsHint }: Do
   return !audioUrl && (hlsHint || hasHlsExtension(url))
     ? { mimeType, fileSize: -1, hlsHint: true }
     : { mimeType, fileSize };
-}
-
-/** fluxdown:// 只有地址和文件名。无后缀清单改走本机消息，避免丢失类型或切换到远端。 */
-export function needsHlsHint(item: DownloadSource): boolean {
-  return !item.audioUrl && item.hlsHint === true && !hasHlsExtension(item.url);
 }
 
 /**
@@ -354,96 +348,38 @@ export function sendToFluxDown(input: SendInput): Promise<SendOutcome> {
   return promise;
 }
 
-/** 单条与批量投递使用同一份凭据优先级。自动接管只能重放原始事务。 */
-export async function resolveDownloadAuth(input: SendInput) {
-  const { url, originalUrl, capturedRequest, requestScope, storedCookies, storedHeaders } = input;
-  const browserCapture = input.origin === "intercept";
-  const authFromCache = capturedRequest
-    ? extractCapturedAuth(capturedRequest.sentHeaders)
-    : extractAuthFromCache(url, originalUrl, requestScope);
-  let cookieString = authFromCache.cookies || "";
-  if (!capturedRequest && (authFromCache.cookies || authFromCache.headers || authFromCache.rangeHeaders)) {
-    requestHeaderCache.delete(url, requestScope);
-    if (originalUrl && originalUrl !== url) requestHeaderCache.delete(originalUrl, requestScope);
-  }
-
-  // 策略 2：chrome.cookies API（兜底），500ms 超时保护。
-  if (!capturedRequest && !browserCapture && !cookieString) {
-    try {
-      const cookiesResult = await Promise.race([
-        browser.cookies.getAll({ url }),
-        new Promise<Browser.cookies.Cookie[]>((_, reject) =>
-          setTimeout(() => reject(new Error("cookies timeout")), 500),
-        ),
-      ]);
-      cookieString = cookiesResult.map((c) => `${c.name}=${c.value}`).join("; ");
-    } catch (e) {
-      logWarn("[FluxDown] Failed/timeout to extract cookies via API:", e);
-    }
-  }
-
-  return {
-    authFromCache,
-    cookieString: cookieString || storedCookies || "",
-    extraHeaders: authFromCache.headers ?? storedHeaders ?? {},
-  };
-}
-
 async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
-  const { url, referrer, filename, audioUrl, channel, capturedRequest } = input;
-  let target = channel;
+  const { url, referrer, filename, storedCookies, storedHeaders, audioUrl, channel, capturedRequest } = input;
   const automatic = input.origin !== undefined && !channel;
   const browserCapture = input.origin === "intercept";
-  let protocolLaunchFailed = false;
-  // === fluxdown:// 自定义协议模式 ===
-  // 开启后跳过 NMH/远端投递，经协议 URL 唤起 FluxDown 客户端。
-  // 限制：不经过 NMH，Cookie/Headers/method/body 无法携带，适用于公开文件。仅桌面：Android 由 Intent 交接（可携带 Cookie / 请求头）取代。
-  {
-    const protocolSettings = await getCachedSettings();
-    // fluxdown:// 只承载单 URL；音视频分轨对必须继续走 NMH/远程，
-    // 否则音频轨会被静默丢弃，最终得到无声视频。
-    const protocolMode = protocolSettings.enableFluxdownProtocol && !audioUrl && !channel && !(await isAndroidPlatform());
-    if (protocolMode && needsHlsHint(input)) {
-      target = "local";
-    } else if (protocolMode && canUseProtocol(capturedRequest)) {
-      const ok = await openProtocolUrl(url, filename);
-      if (ok) {
-        await incrementStat("sent");
-        if (await shouldNotifyChannel("local")) {
-          const shownName = filename || extractCleanFilename(undefined, url) || url;
-          notify(t("notify.downloadSent"), t("notify.sentToFluxDown", { name: shownName }));
-        }
-        return { success: true, channel: "local" };
-      }
-      // The browser declined navigation; nothing was submitted to the app.
-      protocolLaunchFailed = true;
-    } else if (input.origin === "magnet" && isAppKnownDown()) {
-      // Only NMH/HTTP routing is covered by the breaker. A refused magnet
-      // handoff lets the content script delegate to the system handler.
-      return { success: false };
-    }
-  }
+  const boundCapture = browserCapture || capturedRequest !== undefined;
+  const settings = await getCachedSettings();
+  // The legacy protocol cannot carry a separate audio track or any replay metadata.
+  const useProtocol = settings.enableFluxdownProtocol && !audioUrl && !channel && !(await isAndroidPlatform());
+  if (!useProtocol && (!channel || channel === "local")) warmupNativeHost(automatic);
 
-  // === 预热 NMH 链路（fire-and-forget） ===
-  // App 冷启动 ~0.7-1s，下方 cookie/认证收集最多 ~500ms。先发 warmup 让两者并行。
-  if (!protocolLaunchFailed && (!channel || channel === "local")) warmupNativeHost(automatic);
-
-  const { authFromCache, cookieString, extraHeaders } = await resolveDownloadAuth(input);
-
-  // For a browser takeover, the page URL is only for site selection. Do not
-  // manufacture a Referer, UA, cookies, or rule-derived headers for that request.
-  const appHeaders = browserCapture ? extraHeaders : withBrowserUserAgent(withRuleHeaders(url, referrer || "", extraHeaders));
+  const captured = capturedRequest?.sentHeaders;
+  const auth = extractCapturedAuth(captured);
+  const extraHeaders = (boundCapture ? auth.headers : storedHeaders) ?? {};
+  const { cookies, contextUnknown: unknownCookies } = boundCapture
+    ? { cookies: auth.cookies ?? "", contextUnknown: auth.contextUnknown }
+    : await browserCookieContext(input.tabId)(url, storedCookies, input.contextUnknown);
+  const contextUnknown = input.contextUnknown || unknownCookies ? true : undefined;
 
   // A matched browser transaction supplies its own headers; page metadata is
   // only used for site selection. Manual fresh requests can supply replay hints.
   const request: DownloadRequest = {
     url,
     filename: filename || "",
-    ...(input.origin === "intercept" && input.nameHints ? { nameHints: input.nameHints } : {}),
-    ...(input.origin === "intercept" && input.browserSource ? { browserSource: input.browserSource } : {}),
-    referrer: browserCapture ? capturedRequest?.sentHeaders?.referrer ?? "" : referrer || "",
-    cookies: cookieString,
-    headers: Object.keys(appHeaders).length ? appHeaders : undefined,
+    ...(browserCapture && input.nameHints ? { nameHints: input.nameHints } : {}),
+    ...(browserCapture && input.browserSource ? { browserSource: input.browserSource } : {}),
+    cookies,
+    ...(browserCapture ? {
+      referrer: captured?.referrer ?? "",
+      headers: auth.headers,
+      routingHints: contextUnknown ? { contextUnknown } : undefined,
+    } : manualReplayContext(url, captured?.referrer ?? referrer, extraHeaders,
+      !captured?.referrer && input.pageReferrer, contextUnknown)),
     ...downloadHints(input),
     audioUrl: audioUrl || undefined,
     saveDir: await resolveSaveDir(input),
@@ -467,7 +403,8 @@ async function deliverToFluxDown(input: SendInput): Promise<SendOutcome> {
   if (useProtocol && !protocolLaunchFailed) warmupNativeHost();
   const response: ApiResponse = protocolLaunchFailed
     ? { success: false, channel: "local" }
-    : await sendDownloadRequest(request, target, automatic);
+    : await sendDownloadRequest(request, useProtocol ? "local" : channel, automatic);
+  const { failedCount, uncertainCount, pendingCount, warning } = captureOutcomeDetails(response);
   const outcome: SendOutcome = {
     success: response.success,
     channel: response.channel,

@@ -936,7 +936,7 @@ pub async fn preflight_create(
     }
     let file_name =
         naming::complete_extension_offline(&file_name, name_hint, url).unwrap_or(file_name);
-    let output = crate::category_route::output_name(&file_name, url);
+    let output = crate::category_route::output_name(&file_name, url, false);
     let save_dir = route
         .filter(|_| directory == save_dir)
         .and_then(|route| route.save_dir_for(output.as_deref().unwrap_or(&file_name), url, url))

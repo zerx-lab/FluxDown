@@ -1,6 +1,6 @@
 /**
  * 第一层：webRequest 缓存。
- * - 嗅探资源按标签页、帧和原始 URL 匹配请求头。
+ * - 嗅探响应匹配请求 ID 和原始 URL；没有响应 ID 的清单正文按标签页、帧和文档匹配。
  * - 自动接管使用同一请求 ID 的 method、正文标记和实际请求头；不保存请求正文。
  */
 import { browser } from "wxt/browser";
@@ -169,7 +169,7 @@ function onSendHeadersHandler(
   if (details.method === "OPTIONS") return;
   const downloadRequest = downloadRequestTypes.has(details.type);
   if (!details.requestHeaders) {
-    requestHeaderCache.delete(details.url, details);
+    requestHeaderCache.deleteForRequest(details.requestId, details.url);
     if (downloadRequest) {
       const previous = requestRecordCache.getForRequest(details.url, details.requestId);
       if (previous) forgetRequestHeaders(previous);
@@ -206,7 +206,6 @@ function onSendHeadersHandler(
     sourcePageUrl: getTabPageUrl(tabId),
   };
   requestHeaderCache.set(details.url, entry);
-  headersByRequest.set(details.requestId, { url: details.url, headers: entry });
   if (downloadRequest) {
     requestRecordCache.recordHeaders(details.requestId, details.url, details.method, entry, details.timeStamp);
   }
@@ -261,33 +260,9 @@ export function withBrowserUserAgent(headers: Record<string, string>): Record<st
     : { ...headers, "User-Agent": navigator.userAgent };
 }
 
-/**
- * 从 requestHeaderCache 提取认证信息（Cookie + 自定义头）。
- * 不会删除缓存条目——调用方按需自行清理。
- */
-export function extractAuthFromCache(
-  url: string,
-  fallbackUrl?: string,
-  scope?: RequestScope,
-) {
-  let cached = requestHeaderCache.get(url, scope);
-  let crossOriginFallback = false;
-  if (!cached && fallbackUrl && fallbackUrl !== url) {
-    try {
-      const target = new URL(url);
-      const source = new URL(fallbackUrl);
-      if (
-        (target.protocol === "http:" || target.protocol === "https:") &&
-        (source.protocol === "http:" || source.protocol === "https:")
-      ) {
-        cached = requestHeaderCache.get(fallbackUrl, scope);
-        crossOriginFallback = target.origin !== source.origin;
-      }
-    } catch {
-      // 无效 URL 不参与回退。
-    }
-  }
-  return extractCapturedAuth(cached, crossOriginFallback);
+/** 嗅探响应只能读取同一事务的最终请求头。 */
+export function extractAuthFromCache(requestId: string, url: string) {
+  return extractCapturedAuth(requestHeaderCache.getForRequest(requestId, url));
 }
 
 export function extractCapturedAuth(
@@ -295,9 +270,10 @@ export function extractCapturedAuth(
 ): {
   cookies: string | undefined;
   headers: Record<string, string> | undefined;
+  contextUnknown: boolean;
   rangeHeaders?: { name: string; value: string }[];
 } {
-  if (!cached) return { cookies: undefined, headers: undefined };
+  if (!cached || cached.navigationPreload) return { cookies: undefined, headers: undefined, contextUnknown: true };
 
   const cookies = cached.cookiesHidden ? undefined : cached.cookies;
   const filtered: Record<string, string> = {};
@@ -312,7 +288,8 @@ export function extractCapturedAuth(
     }
   }
   const headers = Object.keys(filtered).length > 0 ? filtered : undefined;
-  return { cookies, headers, ...(rangeHeaders ? { rangeHeaders } : {}) };
+  return { cookies, headers, contextUnknown: Boolean(cached.cookiesHidden || cached.incomplete),
+    ...(rangeHeaders ? { rangeHeaders } : {}) };
 }
 
 /** 同步注册 webRequest 监听与周期清理；由 startBackground 调用一次。 */

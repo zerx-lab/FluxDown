@@ -385,7 +385,7 @@ export interface IngestContext {
   documentId?: string;
   ruleIds?: string[];
   /** 缺省表示没有请求证据。空快照表示浏览器发出了不带凭据的请求。 */
-  auth?: Pick<DetectedResource, "cookies" | "headers">;
+  auth?: Pick<DetectedResource, "cookies" | "headers" | "contextUnknown">;
 }
 
 function hasExtension(name: string): boolean {
@@ -489,13 +489,16 @@ function sameHeaders(a?: Record<string, string>, b?: Record<string, string>): bo
 
 /** 一次请求的 Cookie 和过滤后的头一起替换，避免新旧签名混用。 */
 function replaceAuth(resource: DetectedResource, ctx: IngestContext): boolean {
-  const { cookies, headers } = ctx.auth ?? {};
+  const { cookies, headers, contextUnknown } = ctx.auth ?? {};
+  const unknown = contextUnknown ?? (ctx.auth === undefined ? true : undefined);
   if (resource.frameId === ctx.frameId && resource.documentId === ctx.documentId &&
-      resource.cookies === cookies && sameHeaders(resource.headers, headers)) return false;
+      resource.cookies === cookies && resource.contextUnknown === unknown &&
+      sameHeaders(resource.headers, headers)) return false;
   resource.frameId = ctx.frameId;
   resource.documentId = ctx.documentId;
   resource.cookies = cookies;
   resource.headers = headers;
+  resource.contextUnknown = unknown;
   return true;
 }
 
@@ -657,6 +660,9 @@ function createResource(
     isAttachment: payload.isAttachment,
     cookies: ctx.auth?.cookies,
     headers: ctx.auth?.headers,
+    contextUnknown: ctx.auth?.contextUnknown ?? (payload.detectedBy === "webRequest" ||
+      ((payload.detectedBy === "xhr-intercept" || payload.detectedBy === "fetch-intercept") && isHlsMime(payload.mimeType))
+      ? true : undefined),
     documentId: ctx.documentId,
     ruleIds: ctx.ruleIds && ctx.ruleIds.length > 0 ? [...ctx.ruleIds] : undefined,
     frameId: ctx.frameId,
@@ -983,7 +989,7 @@ function snapshotOf(tabId: number): PersistedTab | null {
   if (!state) return null;
   const resources = getResources(tabId)
     .slice(0, Math.min(MAX_PERSISTED_RESOURCES, Math.max(MIN_PERSISTED_RESOURCES, sniffLimit)))
-    .map(({ cookies: _cookies, ...rest }) => rest);
+    .map(resourceForSession);
   return {
     pageUrl: state.pageUrl,
     resources,

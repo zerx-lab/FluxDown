@@ -408,7 +408,10 @@ fn parse_input_impl(
         }
         // Preserve complete capture URLs before looking for schemes embedded in prose.
         if !loose && leading_url(trimmed) == Some(trimmed) {
-            current = Some(UrlEntry::with_url(trimmed));
+            current = Some(UrlEntry {
+                file_name_prefilled: is_prefilled_line(row),
+                ..UrlEntry::with_url(trimmed)
+            });
             current_manual = literal_urls.is_some_and(|urls| !urls.contains(trimmed));
             continue;
         }

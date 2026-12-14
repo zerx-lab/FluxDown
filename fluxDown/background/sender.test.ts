@@ -95,7 +95,10 @@ mock.module("wxt/browser", () => ({
         };
       },
     },
-    cookies: { getAll: async () => [] },
+    cookies: {
+      getAll: async (): Promise<Browser.cookies.Cookie[]> => [],
+      getAllCookieStores: async () => [{ id: "test-store", tabIds: [11, 1293, 18201] }],
+    },
     tabs: {
       query: async () => [{ id: 1, url: "https://site.example/watch" }],
       create: async () => { throw new Error("Browser refused protocol navigation"); },
@@ -1531,7 +1534,7 @@ describe("HLS 清单的浏览器请求上下文", () => {
     expect(resource.headers).toEqual({ "X-Playback": "A", Authorization: "Bearer A" });
     const [row] = allRows(await buildTabView(tabId, { withHandoff: false }));
     await downloadCandidate(tabId, row.candidate.id, undefined, "local");
-    expect(sawNetworkRequest(target)).toBe(false);
+    expect(sawNetworkRequest(target)).toBe(true);
     await downloadCandidate(tabId, row.candidate.id, undefined, "local");
     start("B")(); // 清单正文不变，页面钩子不会重复上报。
     requestHeaderCache.prune(Date.now() + 90_000);
@@ -1551,13 +1554,13 @@ describe("HLS 清单的浏览器请求上下文", () => {
     try {
       const own = start("A");
       start("other-frame", { ...frame, frameId: 8 })();
-      start("other-tab", { ...frame, tabId: tabId + 1 })();
+      start("other-tab", { ...frame, tabId: tabId + 1 }, target, "other-tab")();
       own();
       const resource = body(frame, "xhr");
       expect(resource.headers?.["X-Playback"]).toBe("A");
       await downloadResources(tabId, [resource.id], "local");
       expect(dispatched[0].headers?.["X-Playback"]).toBe("A");
-      expect(extractAuthFromCache(target).headers?.["X-Playback"]).toBe("other-tab");
+      expect(extractAuthFromCache("other-tab", target).headers?.["X-Playback"]).toBe("other-tab");
       tabState.ingestResources(tabId, page, [{
         url: "https://cdn.example/file.mp4", type: "video", detectedBy: "webRequest", size: 1_000_000,
       }]);
@@ -1614,7 +1617,8 @@ describe("HLS 清单的浏览器请求上下文", () => {
     expect(resource.headers?.["X-Playback"]).toBe("A");
     start("")();
     expect(resource.headers).toBeUndefined();
-    expect(resource.cookies).toBeUndefined();
+    expect(resource.cookies).toBe("");
+    expect(resource.contextUnknown).toBe(false);
   });
 });
 
@@ -1631,6 +1635,8 @@ test("无后缀 HLS 的自动档、指定画质和资源行均保留签名、类
   settings.enableFluxdownProtocol = true;
   const { browser } = await import("wxt/browser");
   const navigate = spyOn(browser.tabs, "create").mockResolvedValue({} as Browser.tabs.Tab);
+  const cookies = spyOn(browser.cookies, "getAll").mockImplementation(async ({ url }) =>
+    url === hd ? [{ name: "session", value: "hd-only" } as Browser.cookies.Cookie] : []);
   tabState.syncTabPageUrl(tab, page, "document");
   try {
     tabState.ingestResources(tab, page, [{
@@ -1648,13 +1654,16 @@ test("无后缀 HLS 的自动档、指定画质和资源行均保留签名、类
     expect(navigate).not.toHaveBeenCalled();
     expect(dispatched.map((request) => request.url)).toEqual([master, hd, master]);
     for (const request of dispatched) {
-      expect(request).toMatchObject({ hlsHint: true, fileSize: -1, mimeType: "application/vnd.apple.mpegurl", cookies: "session=test" });
+      expect(request).toMatchObject({ hlsHint: true, fileSize: -1, mimeType: "application/vnd.apple.mpegurl" });
     }
+    expect(dispatched.map((request) => request.cookies)).toEqual(["session=test", "session=hd-only", "session=test"]);
+    expect(cookies).toHaveBeenCalledWith({ url: hd, storeId: "test-store" });
     expect(sendDownloadRequest.mock.calls.map(([, channel]) => channel)).toEqual(["local", "local", "local"]);
     await downloadCandidate(tab, id, variants[2].id, "remote");
     expect(sendDownloadRequest.mock.calls.at(-1)?.[1]).toBe("remote");
-    expect(dispatched.at(-1)).toMatchObject({ url: sd, hlsHint: true });
+    expect(dispatched.at(-1)).toMatchObject({ url: sd, hlsHint: true, cookies: "" });
   } finally {
+    cookies.mockRestore();
     navigate.mockRestore();
     tabState.removeTab(tab);
   }
@@ -1664,7 +1673,10 @@ test("Android 单条和批量交接只标记明确选择的 HLS 媒体", async (
   const { androidSendDownloadRequest, androidSendBatchDownloadRequest } = await import("./android-handoff");
   const { browser } = await import("wxt/browser");
   const navigate = spyOn(browser.scripting, "executeScript");
-  const media = { url: "https://cdn.example/play?sign=a%2Fb", filename: "clip.mp4", hlsHint: true };
+  const media = {
+    url: "https://cdn.example/play?sign=a%2Fb", filename: "clip.mp4", hlsHint: true,
+    saveDir: "/media/剧集", routingHints: { contextUnknown: true },
+  };
   const file = { url: "https://cdn.example/export", filename: "stations.m3u", mimeType: "audio/x-mpegurl" };
   try {
     expect((await androidSendDownloadRequest(media)).success).toBe(true);
@@ -1672,6 +1684,8 @@ test("Android 单条和批量交接只标记明确选择的 HLS 媒体", async (
     const intents = navigate.mock.calls.map(([call]) => call.args?.[0] as string);
     expect(intents[0]).toContain("intent://cdn.example/play?sign=a%2Fb#Intent;");
     expect(intents[0]).toContain(";S.com.fluxdown.extra.HLS_HINT=1;");
+    expect(intents[0]).toContain(`;S.com.fluxdown.extra.SAVE_DIR=${encodeURIComponent(media.saveDir)};`);
+    expect(intents[0]).toContain(`;S.com.fluxdown.extra.CAPTURE_ROUTING_HINTS=${encodeURIComponent(JSON.stringify(media.routingHints))};`);
     expect(intents[1]).not.toContain("HLS_HINT");
     expect(intents[2]).toBe(intents[0]);
   } finally {
@@ -1683,8 +1697,8 @@ test.each([false, true])("本机批量按条目保留 HLS 意图和来源（旧�
   const mimeType = "audio/x-mpegurl";
   const browserSource = { pageUrl: "https://radio.example/list", firstUrl: "https://radio.example/file" };
   const items = [
-    { url: "https://radio.example/export", mimeType, fileSize: 20487, browserSource },
-    { url: "https://radio.example/play", mimeType, fileSize: -1, hlsHint: true },
+    { url: "https://radio.example/export", mimeType, fileSize: 20487, browserSource, nameHints: { linkText: "Stations" } },
+    { url: "https://radio.example/play", mimeType, fileSize: -1, hlsHint: true, routingHints: { contextUnknown: true } },
   ];
   nativeDownloadReply = { success: true };
   nativeBatchReply = legacy ? { success: false, message: "unknown action: batch_download" } : { success: true };
@@ -1939,6 +1953,40 @@ test("a POST-to-GET redirect can be taken over using only the final request's ow
   expect(dispatched[0].body).toBeUndefined();
 });
 
+test("request header cache prefers the exact URL and restricts cross-origin fallback", () => {
+  const { onSendHeaders } = listenForRequests();
+  const sameOrigin = "https://oa.example.com/start";
+  const otherOrigin = "https://oa.example.com:8443/start";
+  const event = { method: "GET", type: "xmlhttprequest", tabId: 11,
+    frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
+  for (const [requestId, location, token] of [
+    ["same", sameOrigin, "same"],
+    ["other", otherOrigin, "other"],
+    ["other", url, "final"],
+  ] as const) {
+    onSendHeaders({ ...event, url: location, requestId, requestHeaders: [
+      { name: "Cookie", value: `session=${token}` }, { name: "Authorization", value: `Bearer ${token}` },
+    ] });
+  }
+  expect(extractAuthFromCache("same", url)).toMatchObject({ contextUnknown: true, cookies: undefined });
+  expect(extractAuthFromCache("other", otherOrigin)).toMatchObject({ contextUnknown: true, headers: undefined });
+  expect(extractAuthFromCache("other", url)).toMatchObject({
+    contextUnknown: false, cookies: "session=final", headers: { Authorization: "Bearer final" },
+  });
+});
+
+test("an empty exact cache record still wins, and an invalid or non-HTTP(S) hop cannot supply fallback", () => {
+  const { onSendHeaders } = listenForRequests();
+  const event = { method: "GET", type: "xmlhttprequest", tabId: 11,
+    frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
+  for (const source of [`blob:${url}`, "not-a-url"]) {
+    onSendHeaders({ ...event, url: source, requestId: "redirect", requestHeaders: [{ name: "Authorization", value: "Bearer old" }] });
+    onSendHeaders({ ...event, url, requestId: "redirect", requestHeaders: [] });
+    expect(extractAuthFromCache("redirect", url)).toEqual({ cookies: "", headers: undefined, contextUnknown: false });
+    expect(extractAuthFromCache("redirect", source)).toMatchObject({ contextUnknown: true, headers: undefined });
+  }
+});
+
 test("sniffing reads only the headers for the exact request and URL", () => {
   const { onSendHeaders } = listenForRequests();
   const event = { url, method: "GET", type: "media", tabId: 11,
@@ -2013,7 +2061,7 @@ test("restored observed resources keep cookie provenance in single and batch rem
     for (const [target, captured] of [[bareUrl, ""], [privateUrl, "session=do-not-persist"]]) {
       tabState.ingestResources(tabId, pageUrl, [{
         url: target, type: "archive", detectedBy: "webRequest", isAttachment: true,
-      }], { cookies: captured, contextUnknown: false });
+      }], { auth: { cookies: captured, contextUnknown: false } });
     }
     vi.advanceTimersByTime(1_000);
     await flushBrowserEvents();

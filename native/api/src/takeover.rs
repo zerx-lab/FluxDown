@@ -28,31 +28,27 @@ pub(crate) fn parse_batch(body: &[u8]) -> Result<Vec<DownloadRequest>, String> {
         if joined.is_empty() {
             return Err("urls is empty".to_string());
         }
-        let headers = v
-            .get("headers")
-            .and_then(|h| h.as_object())
-            .map(|obj| {
-                obj.iter()
-                    .filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect::<HashMap<String, String>>()
-            })
-            .filter(|m| !m.is_empty());
-        return Ok(vec![DownloadRequest {
-            url: joined,
-            filename: String::new(),
-            name_hints: None,
-            browser_source: None,
-            save_dir: str_field(&v, "saveDir"),
-            referrer: str_field(&v, "referrer"),
-            cookies: str_field(&v, "cookies"),
-            headers,
-            file_size: v.get("fileSize").and_then(|f| f.as_i64()),
-            mime_type: None,
-            hls_hint: false,
-            method: None,
-            body: None,
-            audio_url: None,
-        }]);
+        v["url"] = Value::String(joined);
+        let mut request: DownloadRequest = serde_json::from_value(v)
+            .map_err(|error| format!("invalid shared download fields: {error}"))?;
+        if !request.allows_url_split() {
+            return Err(
+                "shared URLs cannot carry a non-GET method, body or audio track".to_owned(),
+            );
+        }
+        request.filename.clear();
+        request.name_hints = None;
+        request.browser_source = None;
+        request.mime_type = None;
+        request.hls_hint = false;
+        request.routing_hints = request
+            .routing_hints
+            .filter(|hints| hints.context_unknown)
+            .map(|_| CaptureRoutingHints {
+                context_unknown: true,
+                ..CaptureRoutingHints::default()
+            });
+        return Ok(vec![request]);
     }
 
     if let Some(items) = v.get_mut("items").filter(|items| items.is_array()) {

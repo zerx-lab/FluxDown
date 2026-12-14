@@ -1398,24 +1398,69 @@ fn split_batch(
         out.push(request);
         return Ok(());
     }
-    batch_urls(&request.url)
-        .map(|url| DownloadRequest {
-            url: url.to_owned(),
-            filename: String::new(),
-            name_hints: None,
-            browser_source: None,
-            save_dir: request.save_dir.clone(),
-            referrer: request.referrer.clone(),
-            cookies: request.cookies.clone(),
-            headers: request.headers.clone(),
-            file_size: None,
-            mime_type: None,
-            hls_hint: false,
-            method: None,
-            body: None,
-            audio_url: None,
-        })
-        .collect()
+    if !request.allows_url_split() {
+        return Err(CaptureError::InvalidBatchContext);
+    }
+    out.extend(batch_urls(url).map(|url| DownloadRequest {
+        url: url.to_owned(),
+        filename: String::new(),
+        name_hints: None,
+        browser_source: None,
+        save_dir: request.save_dir.clone(),
+        referrer: request.referrer.clone(),
+        cookies: request.cookies.clone(),
+        headers: request.headers.clone(),
+        file_size: None,
+        mime_type: None,
+        hls_hint: false,
+        method: None,
+        body: None,
+        audio_url: None,
+        routing_hints: request.routing_hints,
+    }));
+    Ok(())
+}
+
+struct SilentCapture {
+    origin: CaptureOrigin,
+    policy: ExternalPolicy,
+    route: Option<CategoryRouteDto>,
+    deadline: Instant,
+    allow_windows: bool,
+}
+
+fn record_created(
+    receipt: &mut CaptureReceipt,
+    index: usize,
+    result: Value,
+    started: &mut Vec<String>,
+) {
+    receipt.accepted += 1;
+    let task_id = result["taskId"].as_str();
+    match result["created"].as_bool() {
+        Some(true) => {
+            receipt.created_count += 1;
+            if let Some(id) = task_id {
+                started.push(id.to_owned());
+            }
+        }
+        Some(false) => {}
+        None => receipt.creation_unknown += 1,
+    }
+    receipt.task_ids[index] = task_id.map(str::to_owned);
+}
+
+fn finalize_receipt(receipt: &mut CaptureReceipt) {
+    receipt.failed_count = receipt.rejected;
+    receipt.uncertain_count = receipt.unknown;
+    receipt.outcome_unknown = receipt.unknown != 0;
+    receipt.unsafe_to_replay = receipt.accepted != 0
+        || receipt.dispatched_count != 0
+        || receipt.outcome_unknown
+        || receipt
+            .transaction_ids
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(Option::is_some));
 }
 
 /// 建任务请求 + 不在 `CreateTaskRequest` 内的捕获附加信息（大小提示、参照文件名、分类路由）。
@@ -2779,7 +2824,16 @@ pub(crate) mod tests {
         let mut batch = captured();
         batch.url = "https://example.com/a.bin\n\n  https://example.com/b.bin  \n".to_owned();
         batch.hls_hint = true;
-        let split = split_batch(batch);
+        let mut split = Vec::new();
+        assert!(matches!(
+            split_batch(batch.clone(), &mut split),
+            Err(CaptureError::InvalidBatchContext)
+        ));
+        assert!(split.is_empty());
+        batch.method = None;
+        batch.body = None;
+        batch.audio_url = None;
+        split_batch(batch, &mut split).expect("split GET batch");
         assert_eq!(split.len(), 2);
         assert_eq!(split[0].url, "https://example.com/a.bin");
         assert_eq!(split[1].url, "https://example.com/b.bin");
