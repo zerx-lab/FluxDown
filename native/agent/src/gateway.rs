@@ -3016,17 +3016,6 @@ async fn send_close(out: &tokio::sync::mpsc::Sender<Message>, code: u16, reason:
     }
 }
 
-fn not_submitted(id: fluxdown_protocol::RequestId) -> RpcResponse {
-    RpcResponse::failure(
-        id,
-        RpcErrorObject::application(
-            "agent RPC request not submitted",
-            RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
-                .with_reason(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted),
-        ),
-    )
-}
-
 async fn receive_response(
     receiver: &mut Option<tokio::sync::mpsc::Receiver<RpcResponse>>,
 ) -> Option<RpcResponse> {
@@ -3419,20 +3408,21 @@ impl RequestLanes {
             Ok(()) => None,
             Err(error) => {
                 tracing::warn!(error = %error, "RPC request lane rejected a request");
-                Some(not_submitted(id))
+                Some(rejected_request(error.into_inner()))
             }
         }
     }
 }
 
 fn rejected_request(request: RpcRequest) -> RpcResponse {
-    let mut data = RpcErrorData::new(ApplicationErrorCode::Unavailable, true);
+    let mut data = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+        .with_reason(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted);
     if method::dispatch_task_id_pointer(&request.method).is_some() {
         data = data.confirm_dispatch_rejection();
     }
     RpcResponse::failure(
         request.id,
-        RpcErrorObject::application("agent RPC failed", data),
+        RpcErrorObject::application("agent RPC request not submitted", data),
     )
 }
 
@@ -6415,6 +6405,39 @@ mod tests {
             .inspect(|snapshot| snapshot.gateway.clone());
         assert!(published.lan_active);
         lan.finish().await;
+    }
+
+    #[test]
+    fn full_request_lane_proves_capture_and_dispatch_were_not_submitted() {
+        use fluxdown_protocol::{ErrorReason, method};
+
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let lanes = super::RequestLanes {
+            cloud: sender.clone(),
+            daemon: sender.clone(),
+            daemon_slow: sender.clone(),
+            local: sender.clone(),
+            icon: sender.clone(),
+            slow: sender.clone(),
+            repair: sender,
+            tasks: tokio::task::JoinSet::new(),
+        };
+        let request = |id, method| RpcRequest::new(RequestId::Integer(id), method, None);
+        assert!(lanes.submit(request(1, method::SYSTEM_PING)).is_none());
+        for (id, name) in [
+            (2, method::AGENT_CAPTURE_SUBMIT),
+            (3, method::AGENT_LINK_DISPATCH),
+        ] {
+            let Some(RpcResponse::Failure(reply)) = lanes.submit(request(id, name)) else {
+                panic!("full lane must reject {name}");
+            };
+            assert_eq!(reply.id, Some(RequestId::Integer(id)));
+            let error = reply.error.data.expect("application error");
+            assert_eq!(error.reason, Some(ErrorReason::RpcRequestNotSubmitted));
+            if name == method::AGENT_LINK_DISPATCH {
+                assert!(!error.is_dispatch_delivery_uncertain());
+            }
+        }
     }
 
     #[test]

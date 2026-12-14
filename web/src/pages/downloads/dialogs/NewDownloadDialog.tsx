@@ -541,11 +541,14 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     remoteAbort.current = controller
     setCancelling(false)
     setProgress({ total: entries.length, done: 0, failed: 0, retry: null })
-    const summary = await dispatchSequentially(entries, (entry) => {
+    const summary = await dispatchSequentially(entries, async (entry) => {
       const input = dispatchInput(entry, rename)
-      return route.via === 'cloud'
-        ? rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
-        : rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir))
+      if (route.via === 'cloud') {
+        const reply = await rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
+        return reply?.task?.id
+      }
+      const reply = await rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir))
+      return reply?.taskId
     }, controller.signal, (done, failed) => {
       if (remoteAbort.current === controller) setProgress({ total: entries.length, done, failed, retry: null })
     })

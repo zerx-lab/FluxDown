@@ -106,7 +106,10 @@ pub(crate) fn capture_name_candidates(
 fn clean_name_candidate(hint: &str, extension: Option<&str>) -> Option<String> {
     let cleaned: String = hint
         .chars()
-        .filter(|ch| !ch.is_control())
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(*ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
         .map(|ch| if "/\\:*?\"<>|".contains(ch) { '_' } else { ch })
         .collect();
     let stem = cleaned.trim();
@@ -345,7 +348,7 @@ fn parse_input_impl(
             let trimmed = line.trim();
             if let Some(name) = trimmed.strip_prefix("out=") {
                 entry.file_name = name.to_owned();
-                entry.file_name_prefilled = is_prefilled_line(row);
+                entry.file_name_prefilled = entry.file_name_prefilled && is_prefilled_line(row);
             } else if let Some(checksum) = trimmed.strip_prefix("checksum=") {
                 entry.checksum = checksum.to_owned();
             }
@@ -386,6 +389,9 @@ fn parse_input_impl(
         } else if let Some(url) = leading_manual_url(trimmed) {
             current = Some(UrlEntry::with_url(url));
             current_manual = literal_urls.is_some_and(|urls| !urls.contains(url));
+        }
+        if let Some(entry) = current.as_mut() {
+            entry.file_name_prefilled = is_prefilled_line(row);
         }
     }
     if let Some(entry) = current {
@@ -480,7 +486,7 @@ fn trim_url_tail(url: &str) -> &str {
     trimmed
 }
 
-/// Append external entries without marking any of their options as capture prefills.
+/// Append external entries without marking them as capture prefills.
 pub(crate) fn append_entries(
     existing_text: &str,
     entries: impl IntoIterator<Item = UrlEntry>,
@@ -508,15 +514,14 @@ pub(crate) fn append_entries_tracking_prefills(
         if !text.is_empty() {
             text.push('\n');
         }
+        let start = text.len();
         text.push_str(&entry.url);
         if !entry.file_name.is_empty() {
-            text.push('\n');
-            let start = text.len();
-            text.push_str("  out=");
+            text.push_str("\n  out=");
             text.push_str(&entry.file_name);
-            if let Some(prefills) = prefills.as_deref_mut() {
-                prefills.push(start..text.len());
-            }
+        }
+        if let Some(prefills) = prefills.as_deref_mut() {
+            prefills.push(start..text.len());
         }
         if !entry.checksum.is_empty() {
             text.push_str("\n  checksum=");
@@ -1068,6 +1073,15 @@ mod tests {
             header_names: Vec::new(),
             plain_get: referrer.trim().is_empty(),
         }
+    }
+
+    #[test]
+    fn capture_title_cannot_reorder_the_file_extension() {
+        assert_eq!(
+            super::clean_name_candidate("\u{061c}通知\u{202e}fdp\u{2066}\u{200f}", Some("exe"))
+                .as_deref(),
+            Some("通知fdp.exe")
+        );
     }
 
     #[test]

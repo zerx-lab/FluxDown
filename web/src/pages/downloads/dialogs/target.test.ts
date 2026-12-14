@@ -11,7 +11,7 @@ import {
   resolveTargetValue,
 } from './target'
 import { mergeDevices } from '../model/devices'
-import { appendLiteralEntries, captureEntry, dispatchInput, parseUrlDraft } from './model'
+import { appendLiteralEntries, captureEntry, dispatchInput, editUrlDraft, parseUrlDraft } from './model'
 
 function link(over: Partial<LinkDeviceInfo>): LinkDeviceInfo {
   return { fingerprint: 'fp', name: 'Phone', online: true, pairedAt: 0, lastSeenAt: 0, revoked: false, ...over }
@@ -69,6 +69,34 @@ describe('下发参数', () => {
         expect(remoteDispatchParams('device', input, '')).toEqual({ toDevice: 'device', ...expected })
         expect(linkDispatchParams('fp', input, '')).toEqual({ fingerprint: 'fp', ...expected })
       }
+    }
+  })
+
+  for (const fileName of ['', 'report.zip']) test(`same-URL replacement dispatches its hint for an untouched URL with initial name "${fileName}"`, () => {
+    const url = 'https://example.test/report.zip'
+    const original = captureEntry(url, fileName, 'original')
+    const replacement = { transactionId: 'replacement', url, fileName: 'new.pdf' }
+    const empty = { text: '', literalUrls: new Set<string>() }
+    const generated = appendLiteralEntries(empty, [original])
+    expect(generated.text).toBe(url)
+
+    const urlEdited = editUrlDraft(generated, url, url.length, url)
+    const withOutput = (out: string) => {
+      const suffix = `\n  out=${out}`
+      return editUrlDraft(generated, url + suffix, url.length + suffix.length, suffix)
+    }
+    for (const [draft, expectedName] of [
+      [generated, { fileName: 'new.pdf', nameIsHint: true }],
+      [urlEdited, {}],
+      [withOutput(''), {}],
+      [withOutput('manual.pdf'), { fileName: 'manual.pdf' }],
+      [{ ...empty, text: url }, {}],
+    ] as const) {
+      const appended = appendLiteralEntries(draft, [captureEntry(url, replacement.fileName, replacement.transactionId)])
+      const [entry] = parseUrlDraft(appended, [replacement]).entries
+      const input = dispatchInput(entry, '')
+      expect(remoteDispatchParams('device', input, '')).toEqual({ toDevice: 'device', url, ...expectedName })
+      expect(linkDispatchParams('fp', input, '')).toEqual({ fingerprint: 'fp', url, ...expectedName })
     }
   })
 

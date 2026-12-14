@@ -18,10 +18,10 @@ use fluxdown_protocol::handshake::{
 use fluxdown_protocol::local_service::{DAEMON_ENDPOINT_FILE, LocalEndpoint};
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
-    ApplicationErrorCode, CancelRequestParams, DaemonEvent, DaemonSnapshot, EventFrame,
-    FrameVerdict, METHOD_NOT_FOUND_CODE, RequestId, RpcErrorData, RpcErrorObject, RpcNotification,
-    RpcRequest, RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot, SnapshotBody,
-    TablePage, TableSync, WsServerMsg, judge_frame,
+    ApplicationErrorCode, CancelRequestParams, DaemonEvent, DaemonSnapshot, ErrorReason,
+    EventFrame, FrameVerdict, METHOD_NOT_FOUND_CODE, RequestId, RpcErrorData, RpcErrorObject,
+    RpcNotification, RpcRequest, RpcResponse, ServiceEvent, ServiceHello, ServiceRole, Snapshot,
+    SnapshotBody, TablePage, TableSync, WsServerMsg, judge_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -347,9 +347,17 @@ pub(crate) enum DaemonCallFailure {
 
 impl DaemonCallFailure {
     pub(crate) fn into_object(self) -> RpcErrorObject {
-        match self {
-            Self::NotSent(error) | Self::Rejected(error) | Self::Uncertain(error) => error,
+        let (mut error, reason) = match self {
+            Self::NotSent(error) => (error, ErrorReason::RpcRequestNotSubmitted),
+            Self::Uncertain(error) => (error, ErrorReason::RpcReplyLost),
+            Self::Rejected(error) => return error,
+        };
+        // Capture consumes application error data while Link and cloud dispatch
+        // use the transport classification directly.
+        if let Some(data) = &mut error.data {
+            data.reason = Some(reason);
         }
+        error
     }
 }
 
@@ -974,14 +982,9 @@ async fn relaunch_or_poll(
 
 fn fail_queued_commands(commands: &mut mpsc::Receiver<ClientCommand>) {
     while let Ok(command) = commands.try_recv() {
-        let error =
-            unavailable_error().with_reason(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted);
         if command
             .ack
-            .send(Err(RpcErrorObject::application(
-                "daemon unavailable",
-                error,
-            )))
+            .send(Err(DaemonCallFailure::NotSent(unavailable_object())))
             .is_err()
         {
             tracing::trace!("queued daemon caller dropped its response receiver");
@@ -1320,9 +1323,8 @@ async fn run_connected(
     };
     let outcome = drive_link(&mut socket, commands, events, &mut link).await;
     for (id, ack) in link.pending {
-        let error = unavailable_error().with_reason(fluxdown_protocol::ErrorReason::RpcReplyLost);
         if ack
-            .send(Err(RpcErrorObject::application("daemon reply lost", error)))
+            .send(Err(DaemonCallFailure::Uncertain(unavailable_object())))
             .is_err()
         {
             tracing::trace!(
@@ -1933,6 +1935,49 @@ mod tests {
             error.reason,
             Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted)
         );
+    }
+
+    #[tokio::test]
+    async fn delivery_marker_survives_cancellation_only_after_enqueue() {
+        let (client, mut commands, settle) = pending_client();
+        client
+            .connected
+            .store(true, std::sync::atomic::Ordering::Release);
+        settle.settle();
+
+        let mut enqueued = false;
+        {
+            let call = std::pin::pin!(client.call_with_delivery::<(), serde_json::Value>(
+                method::DAEMON_TASK_CREATE,
+                None,
+                Some(&mut enqueued),
+            ));
+            assert!(futures_util::poll!(call).is_pending(), "waiting for reply");
+        }
+        assert!(
+            enqueued,
+            "cancellation must not permit fallback after enqueue"
+        );
+
+        let mut waiting = false;
+        {
+            let call = std::pin::pin!(client.call_with_delivery::<(), serde_json::Value>(
+                method::DAEMON_TASK_CREATE,
+                None,
+                Some(&mut waiting),
+            ));
+            assert!(
+                futures_util::poll!(call).is_pending(),
+                "waiting for queue space"
+            );
+        }
+        assert!(!waiting, "cancellation before enqueue must permit fallback");
+
+        commands.try_recv().expect("first call was enqueued");
+        assert!(matches!(
+            commands.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]

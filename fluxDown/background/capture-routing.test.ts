@@ -716,6 +716,31 @@ if (process.env[isolated] !== "1") {
     },
   );
 
+  test.each(paths.flatMap((path) => [false, true].map((excludeZip) => [path, excludeZip] as const)))(
+    "the final redirect suffix is checked on an always-intercept host (%s, exclude zip: %s)",
+    async (path, excludeZip) => {
+      sync.data.settings = { ...sync.data.settings as object, interceptMode: "smart", excludeExtensions: excludeZip ? [".zip"] : [] };
+      local.data[profilesKey] = { "cdn.test": { intercept: "always" } };
+      await currentPolicy();
+      await loadServiceWorkerScopes();
+
+      const first = `https://mirror.test/download?case=${seq}`;
+      const last = `https://cdn.test/report.zip?case=${seq}`;
+      const id = `report-${seq}`;
+      const now = Date.now();
+      requestRecordCache.record(id, first, "GET", undefined, now);
+      requestRecordCache.redirect(id, first, last, "GET", 302, now);
+      requestRecordCache.record(id, last, "GET", undefined, now);
+      requestRecordCache.recordHeaders(id, last, "GET", { cookies: "", headers: {}, ts: now, navigationPreload: false });
+      requestRecordCache.recordResponse(id, last, "GET", now, undefined, now);
+      const item = { ...download(first, last), filename: "report.txt" };
+      await decideDownload(item, path);
+
+      expect(cancelled).toEqual(excludeZip ? [] : [item.id]);
+      expect(sent.map(({ url, filename }) => ({ url, filename }))).toEqual(excludeZip ? [] : [{ url: last, filename: "report.txt" }]);
+    },
+  );
+
   const longAttachmentPaths = process.env.FIREFOX ? ["onCreated"] as const : paths;
   test.each(longAttachmentPaths)(
     `${process.env.FIREFOX ? "Firefox" : "Chromium"} keeps Never intercept for a long attachment redirect without Referer (%s)`,

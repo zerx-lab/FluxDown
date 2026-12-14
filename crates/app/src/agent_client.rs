@@ -224,6 +224,7 @@ impl SubmissionTransport {
 
 struct PendingCommand {
     ack: oneshot::Sender<CaptureReply>,
+    dispatch: bool,
     legacy_capture_receipt: bool,
     unreceipted_wrapper: bool,
     admission: Option<SubmissionAdmission>,
@@ -373,28 +374,16 @@ impl AgentClient {
         let method_name = method_name.to_owned();
         Box::pin(async move {
             let receipt = method::dispatch_task_id_pointer(&method_name);
-            let not_sent = |error: RpcErrorData| {
+            let params = params.map(serde_json::to_value).transpose().map_err(|_| {
+                let error = internal_error();
                 if receipt.is_some() {
                     error.confirm_dispatch_rejection()
                 } else {
                     error
                 }
-            };
-            let uncertain = |error: RpcErrorData| {
-                if receipt.is_some() && error.is_dispatch_delivery_uncertain() {
-                    RpcErrorData::dispatch_delivery_uncertain()
-                } else {
-                    error
-                }
-            };
-            let params = params
-                .map(serde_json::to_value)
-                .transpose()
-                .map_err(|_| internal_error())?;
-            let value = enqueue_command(commands, method_name, params, false)
-                .await
-                .into_rpc_result()?;
-            serde_json::from_value(value).map_err(|_| internal_error())
+            })?;
+            let reply = enqueue_command(commands, method_name, params, false).await;
+            decode_reply(reply, receipt)
         })
     }
 
@@ -501,14 +490,44 @@ async fn enqueue_command(
         // All chunks and legacy fallbacks of a mixed open share the same gate.
         command.submission = SubmissionKind::InterruptOnUnknown;
     }
-    if commands.send(command).await.is_err() {
-        return CaptureReply::Rpc(Err(
-            unavailable_error().with_reason(ErrorReason::RpcRequestNotSubmitted)
-        ));
+    if let Err(closed) = commands.send(command).await {
+        let mut error = unavailable_error().with_reason(ErrorReason::RpcRequestNotSubmitted);
+        if method::dispatch_task_id_pointer(&closed.0.method).is_some() {
+            error = error.confirm_dispatch_rejection();
+        }
+        return CaptureReply::Rpc(Err(error));
     }
     response
         .await
         .unwrap_or_else(|_| CaptureReply::Rpc(Err(unavailable_error())))
+}
+
+fn decode_reply<R: DeserializeOwned>(
+    reply: CaptureReply,
+    receipt: Option<&str>,
+) -> Result<R, RpcErrorData> {
+    let value = reply.into_rpc_result().map_err(|error| {
+        if receipt.is_some() && error.is_dispatch_delivery_uncertain() {
+            RpcErrorData::dispatch_delivery_uncertain()
+        } else {
+            error
+        }
+    })?;
+    if let Some(pointer) = receipt
+        && !value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+    {
+        return Err(RpcErrorData::dispatch_delivery_uncertain());
+    }
+    serde_json::from_value(value).map_err(|_| {
+        if receipt.is_some() {
+            RpcErrorData::dispatch_delivery_uncertain()
+        } else {
+            internal_error()
+        }
+    })
 }
 
 async fn fetch_rss_image(
@@ -1413,6 +1432,11 @@ async fn run_connected(
             }
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(SessionEnd::ClientDropped); };
+                if command.ack.is_closed()
+                    && method::dispatch_task_id_pointer(&command.method).is_some()
+                {
+                    continue;
+                }
                 if command.submission != SubmissionKind::Ungated {
                     submissions.unsent.push_back(command);
                     continue;
@@ -1510,7 +1534,12 @@ async fn run_connected(
                             }
                             preference_writes.settle(id, None);
                             if let Some(command) = pending.remove(&id) {
-                                command.finish(Err(failure.error.data.unwrap_or_else(internal_error)));
+                                let error = if command.dispatch {
+                                    dispatch_rpc_error(failure.error)
+                                } else {
+                                    failure.error.data.unwrap_or_else(internal_error)
+                                };
+                                command.finish(Err(error));
                             }
                         }
                     }
@@ -1552,19 +1581,28 @@ async fn send_command(
                     .as_str()
                     .is_some_and(|url| batch_urls(url).nth(1).is_some())
         });
+    let dispatch = method::dispatch_task_id_pointer(&command.method).is_some();
     let request = RpcRequest::new(RequestId::Integer(id), command.method, command.params);
-    let text = serde_json::to_string(&request).map_err(|error| {
-        log::error!("could not encode agent command: {error}");
-    })?;
-    pending.insert(
-        id,
-        PendingCommand {
-            ack: command.ack,
-            legacy_capture_receipt,
-            unreceipted_wrapper,
-            admission,
-        },
-    );
+    let command = PendingCommand {
+        ack: command.ack,
+        dispatch,
+        legacy_capture_receipt,
+        unreceipted_wrapper,
+        admission,
+    };
+    let text = match serde_json::to_string(&request) {
+        Ok(text) => text,
+        Err(error) => {
+            log::error!("could not encode agent command: {error}");
+            let mut data = internal_error().with_reason(ErrorReason::RpcRequestNotSubmitted);
+            if dispatch {
+                data = data.confirm_dispatch_rejection();
+            }
+            command.finish(Err(data));
+            return Err(());
+        }
+    };
+    pending.insert(id, command);
     socket
         .send(Message::Text(text.into()))
         .await
@@ -1861,6 +1899,33 @@ pub enum AgentClientError {
     Configuration(String),
     #[error("could not create agent client runtime: {0}")]
     Runtime(std::io::Error),
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use serde_json::{Value, json};
+
+    use super::{CaptureReply, decode_reply, method, reply_lost_error};
+
+    #[test]
+    fn dispatch_requires_a_usable_task_receipt() {
+        let receipt = method::dispatch_task_id_pointer(method::AGENT_REMOTE_DISPATCH);
+        for value in [json!({"task": {}}), json!({"task": {"id": " "}})] {
+            let error = decode_reply::<Value>(CaptureReply::Rpc(Ok(value)), receipt)
+                .expect_err("missing or empty task ID");
+            assert!(error.is_dispatch_delivery_uncertain());
+        }
+        let value = json!({"task": {"id": "r1"}});
+        let error = decode_reply::<String>(CaptureReply::Rpc(Ok(value)), receipt)
+            .expect_err("invalid reply shape");
+        assert!(error.is_dispatch_delivery_uncertain());
+        let error = decode_reply::<Value>(CaptureReply::Rpc(Err(reply_lost_error())), receipt)
+            .expect_err("lost dispatch reply");
+        assert_eq!(
+            error.reason,
+            Some(fluxdown_protocol::ErrorReason::DispatchDeliveryUncertain)
+        );
+    }
 }
 
 #[cfg(test)]

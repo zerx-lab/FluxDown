@@ -404,7 +404,7 @@ pub struct NewDownloadView {
     ranges: UrlRangeExpansion,
     /// 可能被误识别成模板的外部链接（捕获、TXT 或拖入），只按字面提交。
     literal_urls: HashSet<String>,
-    /// Byte ranges of untouched capture-generated `out=` lines in the URL editor.
+    /// Byte ranges of untouched capture-generated URLs and their optional `out=` lines.
     capture_name_prefills: Vec<Range<usize>>,
     /// 尚未确认 / 忽略的外部捕获；按 URL 与链接行对应。
     captures: Vec<PendingCaptureDto>,
@@ -835,19 +835,19 @@ impl NewDownloadView {
             self.capture_name_prefills.retain_mut(|range| {
                 if range.end > edit.start_byte {
                     if range.start < edit.old_end_byte {
-                        // An edit to the option makes it user-authored even if its text is identical.
+                        // An edit to the URL or its generated name makes the entry user-authored.
                         return false;
                     }
                     let start = edit.new_end_byte + (range.start - edit.old_end_byte);
                     *range = start..start + range.len();
                 }
-                Self::capture_prefill_spans_line(snapshot, range)
+                Self::capture_prefill_spans_rows(snapshot, range)
             });
         }
         self.refresh_entries_from(text, window, cx);
     }
 
-    fn capture_prefill_spans_line(text: &Rope, range: &Range<usize>) -> bool {
+    fn capture_prefill_spans_rows(text: &Rope, range: &Range<usize>) -> bool {
         if range.end > text.len()
             || (range.start != 0 && text.chars_at(range.start).reversed().next() != Some('\n'))
         {
@@ -864,25 +864,32 @@ impl NewDownloadView {
     fn refresh_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.urls.read(cx).text().clone();
         self.capture_name_prefills
-            .retain(|range| Self::capture_prefill_spans_line(&text, range));
+            .retain(|range| Self::capture_prefill_spans_rows(&text, range));
         self.refresh_entries_from(&text, window, cx);
     }
 
     fn refresh_entries_from(&mut self, text: &Rope, window: &mut Window, cx: &mut Context<Self>) {
         let value = text.to_string();
         retain_literal_urls(&value, &mut self.literal_urls);
-        let mut prefilled_lines = self
+        let mut prefilled_rows = self
             .capture_name_prefills
             .iter()
-            .map(|range| text.offset_to_point(range.start).row)
+            .map(|range| {
+                (
+                    text.offset_to_point(range.start).row,
+                    text.offset_to_point(range.end).row,
+                )
+            })
             .peekable();
         let parsed = parse_manual_input(&value, &self.literal_urls, |row| {
-            while prefilled_lines.next_if(|&line| line < row).is_some() {}
-            prefilled_lines.next_if_eq(&row).is_some()
+            while prefilled_rows.next_if(|&(_, end)| end < row).is_some() {}
+            prefilled_rows
+                .peek()
+                .is_some_and(|&(start, _)| start <= row)
         });
         self.entries = parsed.entries;
-        // Duplicate URLs share one editor row. Its generated out= can outlive the
-        // transaction that inserted it; only the first pending transaction owns it now.
+        // Duplicate captures share one editor entry. Use the first pending
+        // transaction's name, even if the original entry had no generated out=.
         // Without a pending capture the original name remains an ordinary task hint.
         if !self.capture_name_prefills.is_empty() && !self.captures.is_empty() {
             let mut names = HashMap::with_capacity(self.captures.len());

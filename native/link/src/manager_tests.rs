@@ -861,7 +861,7 @@ async fn dispatch_to_legacy_v2_peer_does_not_pin_browser_filename() {
 }
 
 #[tokio::test]
-async fn a_reply_that_cannot_be_opened_is_an_auth_failure_and_never_promotes_the_hint() {
+async fn unverifiable_dispatch_receipts_are_uncertain_and_never_promote_the_hint() {
     let secret = vec![7u8; 32];
     let storage = Arc::new(MemoryLinkStorage::default());
 
@@ -946,7 +946,8 @@ async fn dispatch_does_not_replay_after_a_gateway_times_out() {
     .await;
 
     assert!(matches!(
-        mgr.dispatch(&fp, "https://example.com/f", None, None).await,
+        mgr.dispatch(&fp, "https://example.com/f", None, None, false)
+            .await,
         Err(LinkError::DispatchDeliveryUncertain(_))
     ));
     assert_eq!(peer.posts().len(), 1);
@@ -968,7 +969,9 @@ async fn an_unsealed_validation_error_does_not_prove_non_delivery() {
         vec![peer.candidate()],
     )
     .await;
-    let result = mgr.dispatch(&fp, "https://example.com/f", None, None).await;
+    let result = mgr
+        .dispatch(&fp, "https://example.com/f", None, None, false)
+        .await;
     assert!(matches!(
         result,
         Err(LinkError::DispatchDeliveryUncertain(_))
@@ -991,7 +994,8 @@ async fn an_unsigned_daemon_refusal_is_uncertain() {
     )
     .await;
     assert!(matches!(
-        mgr.dispatch(&fp, "https://example.com/f", None, None).await,
+        mgr.dispatch(&fp, "https://example.com/f", None, None, false)
+            .await,
         Err(LinkError::DispatchDeliveryUncertain(_))
     ));
     assert_eq!(peer.posts().len(), 1);

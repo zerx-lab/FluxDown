@@ -690,7 +690,7 @@ mod tests {
                             assert_name(view, cx, TYPED, TYPED);
                         } else {
                             let automatic = if same_url { "replacement.pdf" } else { "" };
-                            assert_name(view, cx, automatic, "");
+                            assert_name(view, cx, automatic, automatic);
                         }
                     });
                 });
@@ -1152,6 +1152,117 @@ mod tests {
                 });
                 assert_eq!(submitted.take(), Some((Some(expected.to_owned()), hint)));
             });
+        }
+    }
+
+    #[test]
+    fn same_url_replacement_dispatches_hint_only_for_untouched_capture_rows() {
+        use crate::model::devices::{DeviceEntry, DeviceKind};
+
+        const NEXT: &str = "Replacement.pdf";
+        for original_name in ["", "download.zip"] {
+            for (manual, edit_url, output, kind, expected) in [
+                (false, false, None, DeviceKind::Cloud, (Some(NEXT), true)),
+                (false, false, None, DeviceKind::Paired, (Some(NEXT), true)),
+                (true, false, None, DeviceKind::Cloud, (None, false)),
+                (false, true, None, DeviceKind::Cloud, (None, false)),
+                (false, false, Some(""), DeviceKind::Cloud, (None, false)),
+                (
+                    false,
+                    false,
+                    Some("Manual.pdf"),
+                    DeviceKind::Paired,
+                    (Some("Manual.pdf"), false),
+                ),
+            ] {
+                with_download_view(|win, app| {
+                    win.update(|view, window, cx| {
+                        if manual {
+                            view.urls
+                                .update(cx, |input, cx| input.set_value(URL, window, cx));
+                        }
+                        view.add_captures(vec![capture(URL, original_name, 0)], window, cx);
+                        assert_eq!(&*view.urls.read(cx).value(), URL);
+                        if edit_url {
+                            view.urls.update(cx, |input, cx| {
+                                input.replace_all(URL.to_owned(), window, cx);
+                            });
+                        }
+                        if let Some(output) = output {
+                            view.urls.update(cx, |input, cx| {
+                                input.set_cursor_position(Position::new(0, u32::MAX), window, cx);
+                                input.insert(format!("\n  out={output}"), window, cx);
+                            });
+                        }
+                    });
+                    let dispatched = Rc::new(RefCell::new(Vec::new()));
+                    win.update(|view, window, cx| {
+                        view.retain_captures(&[], window, cx);
+                        let mut replacement = capture(URL, NEXT, 0);
+                        replacement.transaction_id = "replacement".to_owned();
+                        view.add_captures(vec![replacement], window, cx);
+                        let dispatched = dispatched.clone();
+                        view.on_submit = Rc::new(move |submission, _, cx| {
+                            let dispatched = dispatched.clone();
+                            cx.spawn(async move |_| {
+                                let report = run_submission(
+                                    submission,
+                                    |command| {
+                                        let payload = match command {
+                                            DownloadsCommand::RemoteDispatch(params) => Some((
+                                                DeviceKind::Cloud,
+                                                params.url,
+                                                params.file_name,
+                                                params.name_is_hint,
+                                            )),
+                                            DownloadsCommand::LinkDispatch(params) => Some((
+                                                DeviceKind::Paired,
+                                                params.url,
+                                                params.file_name,
+                                                params.name_is_hint,
+                                            )),
+                                            _ => None,
+                                        };
+                                        if let Some(payload) = payload {
+                                            dispatched.borrow_mut().push(payload);
+                                        }
+                                        Box::pin(ready(Ok(DownloadsResult::Unit)))
+                                    },
+                                    SubmissionHooks::new(|_| ready(())),
+                                )
+                                .await;
+                                assert!(!report.failed());
+                            })
+                            .detach();
+                        });
+                        view.submit_remote(
+                            &DeviceEntry {
+                                id: "remote".to_owned(),
+                                kind,
+                                link_fingerprint: None,
+                                link_online: None,
+                                label: "Remote".to_owned(),
+                                online: Some(true),
+                                default_save_dir: None,
+                                path_style: None,
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                    app.run_until_parked();
+                    assert_eq!(
+                        dispatched.take(),
+                        [(
+                            kind,
+                            URL.to_owned(),
+                            expected.0.map(str::to_owned),
+                            expected.1,
+                        )],
+                        "initial name {original_name:?}, manual {manual}, edited {edit_url}, out {output:?}",
+                    );
+                });
+            }
         }
     }
 

@@ -598,11 +598,11 @@ export function downloadInterceptionDecision(
     if (requestPolicy.exact && intercept === "always") forceIntercept = true;
   }
 
-  // 检查排除扩展名（#177）：优先级高于 customExtensions/BUILTIN_EXTENSIONS
-  // 及 smart 模式下的 MIME/大小正向匹配——命中即不拦截。
+  // 检查排除扩展名（#177）：文件名、首个 URL 或最终 URL 命中即不拦截。
   if (
     settings.excludeExtensions.length > 0 &&
-    matchByExtension(url, filename, settings.excludeExtensions)
+    (matchByExtension(url, filename, settings.excludeExtensions) ||
+      (finalUrl && matchByExtension(finalUrl, undefined, settings.excludeExtensions)))
   ) {
     return "release";
   }

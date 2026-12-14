@@ -2123,9 +2123,39 @@ impl RemoteTaskService {
         if let Some(name) = file_name_hint {
             body["fileNameHint"] = json!(name);
         }
-        let value = self.cloud.at_epoch(epoch).dispatch_remote(&body).await?;
-        let task_value = value.get("task").cloned().unwrap_or(value);
-        let task = serde_json::from_value::<RemoteTaskDto>(task_value)?;
+        let value = self
+            .cloud
+            .at_epoch(epoch)
+            .dispatch_remote(body)
+            .await
+            .map_err(|failure| match failure {
+                CloudRequestFailure::NotDelivered(error) => RemoteError::Cloud(error),
+                CloudRequestFailure::Uncertain(error) => {
+                    RemoteError::Cloud(error).with_uncertain_delivery()
+                }
+            })?;
+        let task_value = match value {
+            Value::Object(mut object) => object.remove("task").unwrap_or(Value::Object(object)),
+            value => value,
+        };
+        let task = serde_json::from_value::<RemoteTaskDto>(task_value)
+            .map_err(|error| RemoteError::Json(error).with_uncertain_delivery())?;
+        if task.id.trim().is_empty() {
+            return Err(
+                RemoteError::Protocol("empty task ID in dispatch receipt".to_owned())
+                    .with_uncertain_delivery(),
+            );
+        }
+        // Older cloud builds may omit these fields, but a contradictory receipt
+        // does not confirm this dispatch.
+        if (!task.to_device.is_empty() && task.to_device != params.to_device)
+            || (!task.from_device.is_empty() && task.from_device != local_device)
+        {
+            return Err(
+                RemoteError::Protocol("device mismatch in dispatch receipt".to_owned())
+                    .with_uncertain_delivery(),
+            );
+        }
         // 立即进入投影：UI 不必等云端推送。
         match self.upsert_task(task.clone(), epoch).await {
             Ok(()) => {}
@@ -2778,9 +2808,10 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        BoundedIds, IncomingCommand, MISSING_GRACE_ROUNDS, RemoteError, RemoteTaskService, SseEnd,
-        UNCONFIRMED_LOCAL_CREATION, accept_save_dir, apply_progress_items, local_status,
-        parse_task_list, progress_item, validate_target_save_dir,
+        BoundedIds, CreateFailure, IncomingCommand, MISSING_GRACE_ROUNDS, RemoteError,
+        RemoteTaskService, SseEnd, UNCONFIRMED_LOCAL_CREATION, accept_save_dir,
+        apply_progress_items, local_status, parse_task_list, progress_item,
+        validate_target_save_dir,
     };
     use crate::state::{AgentState, CloudCredentials, StateStore};
 
@@ -5891,13 +5922,13 @@ mod tests {
                 .await
                 .expect("dispatch download");
             // The recording daemon replies without a task ID after capturing create parameters.
-            assert!(
+            assert!(matches!(
                 harness
                     .service
-                    .create_local_task(&dispatched.task, None, epoch)
-                    .await
-                    .is_err()
-            );
+                    .create_local_task(&dispatched.task, None, epoch, || {})
+                    .await,
+                Err(CreateFailure::Uncertain)
+            ));
         }
         let calls = harness.daemon_calls.lock().await;
         let names = calls
@@ -6045,6 +6076,7 @@ mod tests {
                     to_device: target.to_owned(),
                     url: "https://example.test/file".to_owned(),
                     file_name: None,
+                    name_is_hint: false,
                     save_dir: None,
                 })
                 .await
@@ -6059,6 +6091,7 @@ mod tests {
                 to_device: "confirmed".to_owned(),
                 url: "https://example.test/file".to_owned(),
                 file_name: None,
+                name_is_hint: false,
                 save_dir: None,
             })
             .await

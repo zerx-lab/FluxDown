@@ -1690,15 +1690,21 @@ impl LinkService {
         if !valid_save_dir(&task.save_dir) {
             return Ok(request.seal_task_refusal(LinkTaskRefusal::InvalidSaveDir));
         }
-        let task_id = self
+        match self
             .create_local_task(
                 url,
                 file_name,
                 resolve_receive_dir(&task.save_dir),
                 name_is_hint,
             )
-            .await?;
-        Ok(request.seal_response(json!({ "taskId": task_id }).to_string().as_bytes()))
+            .await
+        {
+            Ok(task_id) => {
+                Ok(request.seal_response(json!({ "taskId": task_id }).to_string().as_bytes()))
+            }
+            Err(LinkTaskCreateError::Refused(refusal)) => Ok(request.seal_task_refusal(refusal)),
+            Err(LinkTaskCreateError::Unconfirmed(error)) => Err(error),
+        }
     }
 
     /// 接单一次；没有可信回执时不能换目录重发，daemon 可能已经建了任务。
@@ -1708,7 +1714,7 @@ impl LinkService {
         file_name: &str,
         save_dir: Option<String>,
         name_is_hint: bool,
-    ) -> Result<String, ApiError> {
+    ) -> Result<String, LinkTaskCreateError> {
         let route = if save_dir.is_none() {
             self.events.inspect(|snapshot| {
                 crate::category_dir::category_route(&snapshot.preferences.values)
@@ -1716,31 +1722,11 @@ impl LinkService {
         } else {
             None
         };
-        let first = build_task_request(url, file_name, save_dir.as_deref().unwrap_or_default())?;
-        match self
-            .tasks
-            .create_task_with_route(first, name_is_hint, route)
+        let request = build_task_request(url, file_name, save_dir.as_deref().unwrap_or_default())
+            .map_err(LinkTaskCreateError::Unconfirmed)?;
+        self.tasks
+            .create_task_with_route(request, name_is_hint, route)
             .await
-        {
-            Ok(task_id) => Ok(task_id),
-            Err(error) if save_dir.is_some() => {
-                tracing::warn!(
-                    error = %error,
-                    "link task rejected with the requested directory; retrying with the default directory"
-                );
-                let route = self.events.inspect(|snapshot| {
-                    crate::category_dir::category_route(&snapshot.preferences.values)
-                });
-                self.tasks
-                    .create_task_with_route(
-                        build_task_request(url, file_name, "")?,
-                        name_is_hint,
-                        route,
-                    )
-                    .await
-            }
-            Err(error) => Err(error),
-        }
     }
 
     /// `POST /api/v1/link/info`：双向交换设备信息（数据面 v2，请求 / 响应均为密文）。请求方的

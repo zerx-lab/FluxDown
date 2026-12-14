@@ -1041,3 +1041,13 @@ pub const CLIENT_CAPABILITIES: &[&str] = &[
     CAPABILITY_CLIENT_SELECTIONS,
     CAPABILITY_CLIENT_CAPTURE_BATCH_NOTICES,
 ];
+
+/// Location of the required task ID in a successful cross-device or cloud creation reply.
+#[must_use]
+pub fn dispatch_task_id_pointer(method: &str) -> Option<&'static str> {
+    match method {
+        AGENT_LINK_DISPATCH => Some("/taskId"),
+        AGENT_REMOTE_DISPATCH | AGENT_OFFLINE_CREATE => Some("/task/id"),
+        _ => None,
+    }
+}

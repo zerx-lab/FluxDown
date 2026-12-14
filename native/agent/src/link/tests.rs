@@ -739,21 +739,72 @@ async fn receiver_uses_default_for_foreign_paths_but_never_replays_after_uncerta
     let attempts = responder.attempts();
     assert_eq!(attempts.len(), 2, "exactly one call for each request");
     assert_eq!(attempts[1].save_dir, dir);
-    assert_eq!(attempts[2].save_dir, "");
-    assert_eq!(attempts[2].file_name, "browser.bin");
+    assert_eq!(attempts[1].file_name, "browser.bin");
     assert_eq!(
         *responder.tasks.names_are_hints.lock().unwrap(),
-        [false, true, true]
+        [false, true]
     );
     let routes = responder.tasks.routes.lock().unwrap();
     assert!(
         routes[1].is_none(),
         "explicit usable directory disables routing"
     );
-    assert!(
-        routes[2].is_some(),
-        "unavailable directory fallback enables routing"
-    );
+}
+
+#[tokio::test]
+async fn authenticated_link_validation_refusal_proves_no_task_was_created() {
+    let responder = Node::start("nas").await;
+    let initiator = Node::start("laptop").await;
+    pair(&responder, &initiator).await;
+    let target = responder.fingerprint();
+    // Bypass the sender's checks to exercise the authenticated receiving validator.
+    let error = initiator
+        .service
+        .manager()
+        .unwrap()
+        .dispatch(
+            &target,
+            "https://example.com/a.bin",
+            None,
+            Some("../invalid"),
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, LinkError::BadPayload(message) if message == "invalid fileName"));
+    assert!(responder.attempts().is_empty());
+}
+
+#[tokio::test]
+async fn paired_receiver_seals_a_disconnected_daemon_refusal() {
+    let daemon = Arc::new(crate::daemon_client::DaemonClient::disconnected());
+    let responder = Node::start_with_tasks(
+        "nas",
+        false,
+        Vec::new(),
+        Arc::new(DaemonTaskCreator::new(daemon)),
+    )
+    .await;
+    let initiator = Node::start("laptop").await;
+    pair(&responder, &initiator).await;
+    let error = initiator
+        .service
+        .dispatch(
+            &responder.fingerprint(),
+            "https://example.com/a.bin",
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        &error,
+        LinkOpError::Link(LinkError::DispatchNotDelivered)
+    ));
+    let data = rpc_error(&error, ErrorContext::Peer);
+    assert_eq!(data.code, ApplicationErrorCode::Unavailable);
+    assert!(!data.is_dispatch_delivery_uncertain());
 }
 
 #[tokio::test]
