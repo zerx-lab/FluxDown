@@ -9,6 +9,7 @@ mod category;
 mod duplicate;
 mod file_card;
 mod hints;
+mod names;
 mod preview;
 mod probe;
 mod url_rule;
@@ -22,6 +23,7 @@ use probe::{LinkProbe, RenameEdit};
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
+    ops::Range,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -82,7 +84,9 @@ use gpui_component::{
     Disableable as _, Icon, Sizable as _, Size, ThemeStyled as _, WindowExt as _,
     button::{Button, ButtonVariants as _, DropdownButton},
     h_flex,
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{
+        Input, InputEditsEvent, InputEvent, InputState, Rope, RopeExt as _, Textarea, TextareaState,
+    },
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
     switch::Switch,
@@ -101,6 +105,17 @@ const SAVE_DIR_MENU_MAX_HEIGHT: f32 = 320.;
 pub struct NewDownloadQueue {
     pub id: String,
     pub name: String,
+    pub default_user_agent: String,
+}
+
+impl From<&QueueDto> for NewDownloadQueue {
+    fn from(queue: &QueueDto) -> Self {
+        Self {
+            id: queue.queue_id.clone(),
+            name: queue.name.clone(),
+            default_user_agent: queue.default_user_agent.clone(),
+        }
+    }
 }
 
 /// 表单打开时的环境快照：默认值与下拉候选，由宿主从 daemon 快照 / 偏好投影。
@@ -118,6 +133,8 @@ pub struct NewDownloadContext {
     pub segments: i32,
     /// 队列清单（快照顺序）。
     pub queues: Vec<NewDownloadQueue>,
+    /// User-Agent used by the daemon's link probe, which does not select a queue.
+    pub global_user_agent: String,
     /// 全局手动代理 URL；空 = 未配置（对应下拉项置灰）。
     pub manual_proxy_url: String,
     /// 预填链接（拖放）。
@@ -259,13 +276,8 @@ pub(crate) fn build_new_download_context(
         category_save_dir_history,
         queue_id: queue_id.to_owned(),
         segments,
-        queues: queues
-            .iter()
-            .map(|queue| NewDownloadQueue {
-                id: queue.queue_id.clone(),
-                name: queue.name.clone(),
-            })
-            .collect(),
+        queues: queues.iter().map(NewDownloadQueue::from).collect(),
+        global_user_agent: config.get("global_user_agent").cloned().unwrap_or_default(),
         manual_proxy_url: manual_proxy_url(config),
         category_route: fluxdown_protocol::CategoryRouteDto::from_categories(&categories),
         category_options: category_options.clone(),
@@ -355,6 +367,20 @@ struct AuthAutofill {
     dirty: bool,
     /// 当前回填目标链接（单条 http(s) 且不沿用浏览器认证时才有）。
     target: Option<String>,
+    /// Matches the current target even after the user changes the autofilled fields.
+    /// None means the request context is still unknown.
+    has_saved_credential: Option<bool>,
+}
+
+enum CaptureLookup {
+    ByUrl,
+    // Preview already chose an exact capture, or explicitly had none.
+    Preview(Option<String>),
+}
+
+struct SubfolderDestination {
+    path: String,
+    category_mode: CategoryMode,
 }
 
 /// 独立窗口承载的「新建下载」表单。
@@ -367,7 +393,7 @@ pub struct NewDownloadView {
     strings: NewDownloadStrings,
     translator: Entity<Translator>,
     preview_gate: crate::model::preview::PreviewGate,
-    preview_request: Option<(fluxdown_protocol::CreateTaskRequest, Option<String>)>,
+    preview_request: Option<preview::PendingPreview>,
     manifest: Option<Entity<crate::pages::manifest::ManifestView>>,
     context: NewDownloadContext,
     port: Arc<dyn DownloadsPort>,
@@ -377,8 +403,12 @@ pub struct NewDownloadView {
     ranges: UrlRangeExpansion,
     /// 可能被误识别成模板的外部链接（捕获、TXT 或拖入），只按字面提交。
     literal_urls: HashSet<String>,
+    /// Byte ranges of untouched capture-generated URLs and their optional `out=` lines.
+    capture_name_prefills: Vec<Range<usize>>,
     /// 尚未确认 / 忽略的外部捕获；按 URL 与链接行对应。
     captures: Vec<PendingCaptureDto>,
+    /// Rows discarded after a manifest submission; the host still releases their transactions.
+    discarded_captures: Vec<PendingCaptureDto>,
     save_dir: Entity<InputState>,
     use_subfolder: bool,
     checking_subfolder: bool,
@@ -386,6 +416,7 @@ pub struct NewDownloadView {
     custom_threads: Entity<InputState>,
     rename: Entity<InputState>,
     rename_edit: RenameEdit,
+    capture_names: HashMap<String, SharedString>,
     advanced_open: bool,
     http_user: Entity<InputState>,
     http_password: Entity<InputState>,
@@ -516,6 +547,7 @@ impl NewDownloadView {
             threads: ThreadChoice::from_segments(context.segments),
             rename,
             rename_edit: RenameEdit::Automatic(SharedString::default()),
+            capture_names: HashMap::new(),
             http_user: Self::input(strings.http_auth_user.clone(), window, cx),
             referrer: Self::input(strings.referrer_placeholder.clone(), window, cx),
             referrer_filled: None,
@@ -537,7 +569,9 @@ impl NewDownloadView {
             entries: Vec::new(),
             ranges: UrlRangeExpansion::default(),
             literal_urls,
+            capture_name_prefills: Vec::new(),
             captures: Vec::new(),
+            discarded_captures: Vec::new(),
             save_dir,
             use_subfolder: false,
             checking_subfolder: false,
@@ -637,12 +671,21 @@ impl NewDownloadView {
         cx.subscribe_in(
             &self.urls,
             window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => this.refresh_entries(window, cx),
-                InputEvent::PressEnter {
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter {
                     secondary: true, ..
-                } => this.submit(false, None, window, cx),
-                _ => {}
+                } = event
+                {
+                    this.submit(false, None, window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &self.urls,
+            window,
+            |this, _, event: &InputEditsEvent, window, cx| {
+                this.urls_edited(event, window, cx);
             },
         )
         .detach();
@@ -665,6 +708,26 @@ impl NewDownloadView {
             )
             .detach();
         }
+        cx.subscribe_in(
+            &self.referrer,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::Change = event {
+                    this.sync_category(window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &self.cookie,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::Change = event {
+                    this.sync_category(window, cx);
+                }
+            },
+        )
+        .detach();
         cx.subscribe_in(
             &self.save_dir,
             window,
@@ -689,29 +752,35 @@ impl NewDownloadView {
             },
         )
         .detach();
-        cx.subscribe(&self.user_agent, |this, input, event: &InputEvent, cx| {
-            if let InputEvent::Change = event {
-                let value = input.read(cx).value();
-                let detected = this
-                    .context
-                    .user_agent_presets
-                    .iter()
-                    .position(|preset| preset.value == value.as_ref())
-                    .map_or_else(
-                        || detect_ua_preset(&value).to_owned(),
-                        |index| format!("saved:{index}"),
-                    );
-                this.ua_preset = detected;
-                cx.notify();
-            }
-        })
+        cx.subscribe_in(
+            &self.user_agent,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if let InputEvent::Change = event {
+                    let value = input.read(cx).value();
+                    let detected = this
+                        .context
+                        .user_agent_presets
+                        .iter()
+                        .position(|preset| preset.value == value.as_ref())
+                        .map_or_else(
+                            || detect_ua_preset(&value).to_owned(),
+                            |index| format!("saved:{index}"),
+                        );
+                    this.ua_preset = detected;
+                    this.sync_category(window, cx);
+                    cx.notify();
+                }
+            },
+        )
         .detach();
         // `set_value`（自动回填）不发 Change：这里只会收到用户手动编辑。
         for input in [&self.http_user, &self.http_password] {
-            cx.subscribe(input, |this, _, event: &InputEvent, _| {
+            cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::Change = event {
                     this.auth_autofill.dirty = true;
                     this.auth_autofill.filled = false;
+                    this.sync_category(window, cx);
                 }
             })
             .detach();
@@ -755,11 +824,94 @@ impl NewDownloadView {
         self.refresh_remote_placeholder(window, cx);
     }
 
+    fn urls_edited(
+        &mut self,
+        event: &InputEditsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, text)) = event.edits().last() else {
+            return;
+        };
+        for (edit, snapshot) in event.edits() {
+            if self.capture_name_prefills.is_empty() {
+                break;
+            }
+            self.capture_name_prefills.retain_mut(|range| {
+                if range.end > edit.start_byte {
+                    if range.start < edit.old_end_byte {
+                        // An edit to the URL or its generated name makes the entry user-authored.
+                        return false;
+                    }
+                    let start = edit.new_end_byte + (range.start - edit.old_end_byte);
+                    *range = start..start + range.len();
+                }
+                Self::capture_prefill_spans_rows(snapshot, range)
+            });
+        }
+        self.refresh_entries_from(text, window, cx);
+    }
+
+    fn capture_prefill_spans_rows(text: &Rope, range: &Range<usize>) -> bool {
+        if range.end > text.len()
+            || (range.start != 0 && text.chars_at(range.start).reversed().next() != Some('\n'))
+        {
+            return false;
+        }
+        let mut after = text.chars_at(range.end);
+        match after.next() {
+            None | Some('\n') => true,
+            Some('\r') => after.next() == Some('\n'),
+            _ => false,
+        }
+    }
+
     fn refresh_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let value = self.urls.read(cx).value();
+        let text = self.urls.read(cx).text().clone();
+        self.capture_name_prefills
+            .retain(|range| Self::capture_prefill_spans_rows(&text, range));
+        self.refresh_entries_from(&text, window, cx);
+    }
+
+    fn refresh_entries_from(&mut self, text: &Rope, window: &mut Window, cx: &mut Context<Self>) {
+        let value = text.to_string();
         retain_literal_urls(&value, &mut self.literal_urls);
-        let parsed = parse_manual_input(&value, &self.literal_urls);
+        let mut prefilled_rows = self
+            .capture_name_prefills
+            .iter()
+            .map(|range| {
+                (
+                    text.offset_to_point(range.start).row,
+                    text.offset_to_point(range.end).row,
+                )
+            })
+            .peekable();
+        let parsed = parse_manual_input(&value, &self.literal_urls, |row| {
+            while prefilled_rows.next_if(|&(_, end)| end < row).is_some() {}
+            prefilled_rows
+                .peek()
+                .is_some_and(|&(start, _)| start <= row)
+        });
         self.entries = parsed.entries;
+        // Duplicate captures share one editor entry. Use the first pending
+        // transaction's name, even if the original entry had no generated out=.
+        // Without a pending capture the original name remains an ordinary task hint.
+        if !self.capture_name_prefills.is_empty() && !self.captures.is_empty() {
+            let mut names = HashMap::with_capacity(self.captures.len());
+            for capture in &self.captures {
+                names
+                    .entry(capture.url.as_str())
+                    .or_insert_with(|| capture.file_name.trim());
+            }
+            for entry in &mut self.entries {
+                if entry.file_name_prefilled
+                    && let Some(&name) = names.get(entry.url.as_str())
+                    && entry.file_name != name
+                {
+                    name.clone_into(&mut entry.file_name);
+                }
+            }
+        }
         self.ranges = parsed.ranges;
         if let Some(previous) = restore_removed_capture_target(
             &mut self.inferred_capture_target,
@@ -791,6 +943,7 @@ impl NewDownloadView {
                 !self
                     .captures
                     .iter()
+                    .chain(&self.discarded_captures)
                     .any(|known| known.transaction_id == capture.transaction_id)
             })
             .collect::<Vec<_>>();
@@ -850,12 +1003,13 @@ impl NewDownloadView {
                 .filter(|capture| capture.url.contains('['))
                 .map(|capture| capture.url.clone()),
         );
-        let text = append_entries(
+        let text = append_entries_tracking_prefills(
             &current,
             fresh
                 .iter()
                 .map(|capture| capture_entry(&capture.url, &capture.file_name)),
             &mut self.literal_urls,
+            Some(&mut self.capture_name_prefills),
         );
         self.urls
             .update(cx, |input, cx| input.set_value(text, window, cx));
@@ -922,6 +1076,13 @@ impl NewDownloadView {
         self.captures.iter().find(|capture| capture.url == url)
     }
 
+    fn single_capture(&self) -> Option<&PendingCaptureDto> {
+        let [entry] = self.entries.as_slice() else {
+            return None;
+        };
+        self.capture_for(&entry.url)
+    }
+
     /// 「来源页」框只有这一份回填记录：aria2c 命令带 `--referer` / `Referer` 头时用命令的值，
     /// 否则单条捕获链接取捕获的来源页（规则同 aria2c 头部回填：只在框为空 / 仍是上次带入值时
     /// 写，用户填过的绝不覆盖；两者都没有时清掉带入值，批量各捕获由 agent 沿用自己的来源页）。
@@ -980,22 +1141,19 @@ impl NewDownloadView {
         let [entry] = self.entries.as_slice() else {
             return None;
         };
-        let lower = entry.url.to_ascii_lowercase();
-        let http = lower.starts_with("http://") || lower.starts_with("https://");
-        (http && !self.uses_browser_auth()).then(|| entry.url.clone())
+        (is_http_link(&entry.url) && !self.uses_browser_auth()).then_some(entry.url.as_str())
     }
 
     /// 链接变化后按站点键查已保存凭据并回填 / 更新 / 清空认证两框（用户手动编辑过则不动）。
     /// 查询去抖；结果回来时目标已变则丢弃。
     fn sync_site_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.auth_autofill.dirty {
-            return;
-        }
         let target = self.site_auth_target();
-        if target == self.auth_autofill.target {
+        if target == self.auth_autofill.target.as_deref() {
             return;
         }
+        let target = target.map(str::to_owned);
         self.auth_autofill.target.clone_from(&target);
+        self.auth_autofill.has_saved_credential = None;
         let Some(url) = target else {
             self.clear_autofilled_auth(window, cx);
             return;
@@ -1018,30 +1176,32 @@ impl NewDownloadView {
                 .await
             {
                 Ok(DownloadsResult::Value(value)) => {
-                    serde_json::from_value::<Option<SiteAuthCredentialDto>>(value)
-                        .ok()
-                        .flatten()
+                    serde_json::from_value::<Option<SiteAuthCredentialDto>>(value).ok()
                 }
                 _ => None,
             };
 
             let Ok(()) = this.update_in(cx, |this, window, cx| {
-                if this.auth_autofill.dirty
-                    || this.auth_autofill.target.as_deref() != Some(url.as_str())
-                {
+                if this.auth_autofill.target.as_deref() != Some(url.as_str()) {
                     return;
                 }
-                match credential {
-                    Some(credential) => {
-                        this.http_user
-                            .update(cx, |input, cx| input.set_value(credential.user, window, cx));
-                        this.http_password
-                            .update(cx, |input, cx| input.set_value(credential.pass, window, cx));
-                        this.auth_autofill.filled = true;
-                        cx.notify();
+                this.auth_autofill.has_saved_credential = credential.as_ref().map(Option::is_some);
+                if !this.auth_autofill.dirty {
+                    match credential.flatten() {
+                        Some(credential) => {
+                            this.http_user.update(cx, |input, cx| {
+                                input.set_value(credential.user, window, cx)
+                            });
+                            this.http_password.update(cx, |input, cx| {
+                                input.set_value(credential.pass, window, cx)
+                            });
+                            this.auth_autofill.filled = true;
+                        }
+                        None => this.clear_autofilled_auth(window, cx),
                     }
-                    None => this.clear_autofilled_auth(window, cx),
                 }
+                this.sync_category(window, cx);
+                cx.notify();
             }) else {
                 // 表单或窗口已释放，不再回写异步结果。
                 return;
@@ -1064,6 +1224,7 @@ impl NewDownloadView {
     /// 取走仍未确认的外部捕获（宿主在视图释放时忽略它们，agent 不留悬挂事务）。已随下发或
     /// 云端离线下载处理的捕获已从表单摘出，不在其中。
     pub fn take_captures(&mut self) -> Vec<PendingCaptureDto> {
+        self.captures.append(&mut self.discarded_captures);
         std::mem::take(&mut self.captures)
     }
 
@@ -1326,6 +1487,7 @@ impl NewDownloadView {
             queue_id,
             segments,
             queues,
+            global_user_agent,
             category_route,
             category_options,
             user_agent_presets,
@@ -1403,8 +1565,59 @@ impl NewDownloadView {
             self.category_mode = CategoryMode::Auto;
         }
         self.context.manual_proxy_url = manual_proxy_url;
-        self.sync_category(window, cx);
+        if !self.update_probe_user_agent(&global_user_agent, window, cx) {
+            self.sync_category(window, cx);
+        }
         cx.notify();
+    }
+
+    /// An open form uses current queue defaults when deciding if a link probe
+    /// observed the same request as the one about to be submitted.
+    pub fn refresh_probe_settings(
+        &mut self,
+        snapshot: &AgentSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let queues = &snapshot.daemon.queues;
+        let queues_changed = self.context.queues.len() != queues.len()
+            || self
+                .context
+                .queues
+                .iter()
+                .zip(queues)
+                .any(|(current, queue)| {
+                    current.id != queue.queue_id
+                        || current.name != queue.name
+                        || current.default_user_agent != queue.default_user_agent
+                });
+        if queues_changed {
+            self.context.queues = queues.iter().map(NewDownloadQueue::from).collect();
+        }
+        let user_agent = snapshot
+            .daemon
+            .config
+            .values
+            .get("global_user_agent")
+            .map_or("", String::as_str);
+        if self.update_probe_user_agent(user_agent, window, cx) || queues_changed {
+            cx.notify();
+        }
+    }
+
+    fn update_probe_user_agent(
+        &mut self,
+        user_agent: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.context.global_user_agent == user_agent {
+            return false;
+        }
+        user_agent.clone_into(&mut self.context.global_user_agent);
+        self.probe.invalidate();
+        self.sync_probe(window, cx);
+        true
     }
 
     /// 把一次本机提交的保存目录记入历史（偏好关闭时不记）；目录是用户手动选的且表单当前
@@ -1507,7 +1720,7 @@ impl NewDownloadView {
             ignore_tls_errors: self.ignore_tls_errors,
             headers: self.header_map(cx),
             start_paused: later,
-            rename: self.rename_value(cx),
+            rename: self.manual_rename(cx),
             http_user: self.http_user.read(cx).value().trim().to_owned(),
             http_password: self.http_password.read(cx).value().to_string(),
             save_site_auth: self.save_site_auth,
@@ -1554,38 +1767,35 @@ impl NewDownloadView {
                 built.request_for(item)
             };
             if crate::model::preview::previewable(&request) {
-                self.start_preview(request, window, cx);
+                self.start_preview(built, request, subfolder, window, cx);
                 return;
             }
         }
-        self.submit_requests(built, window, cx);
+        self.submit_requests(built, CaptureLookup::ByUrl, subfolder, window, cx);
     }
 
     fn submit_requests(
         &mut self,
         built: BuiltRequests,
+        capture_lookup: CaptureLookup,
+        subfolder: Option<SubfolderDestination>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self
-            .use_subfolder
-            .then(|| self.subfolder_target(cx))
-            .flatten()
-            .filter(|_| self.save_dir.read(cx).value().trim() == built.common.save_dir);
-        let Some(target) = target else {
-            self.dispatch_requests(built, None, window, cx);
+        let Some(subfolder) = subfolder else {
+            self.dispatch_requests(built, capture_lookup, None, window, cx);
             return;
         };
         self.checking_subfolder = true;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let path = std::path::PathBuf::from(&target);
+            let path = std::path::PathBuf::from(&subfolder.path);
             let result = cx
                 .background_executor()
                 .spawn(async move { check_subfolder(&path) })
                 .await;
             let Ok(()) = this.update_in(cx, |this, window, cx| {
-                this.finish_subfolder_check(built, target, result, window, cx);
+                this.finish_subfolder_check(built, capture_lookup, subfolder, result, window, cx);
             }) else {
                 // The window was closed during the filesystem check.
                 return;
@@ -1597,31 +1807,34 @@ impl NewDownloadView {
     fn finish_subfolder_check(
         &mut self,
         mut built: BuiltRequests,
-        target: String,
+        capture_lookup: CaptureLookup,
+        subfolder: SubfolderDestination,
         result: Result<(), SubfolderError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.checking_subfolder = false;
         cx.notify();
-        let same_item =
-            self.entries
-                .first()
-                .zip(built.items.first())
-                .is_some_and(|(entry, item)| {
-                    let rename = self.rename_value(cx);
-                    let name = if rename.is_empty() {
-                        entry.file_name.as_str()
-                    } else {
-                        rename.as_str()
-                    };
-                    entry.url == item.url && item.file_name == name
-                });
+        let same_item = match (self.entries.as_slice(), built.items.as_slice()) {
+            ([entry], [item]) => {
+                let rename = self.rename_value(cx);
+                let (name, explicit) = entry.effective_name(&rename);
+                let (submitted_name, submitted_explicit) = item.capture_name.as_ref().map_or(
+                    (item.request.file_name.as_str(), item.file_name_explicit),
+                    |choice| (choice.name.as_str(), true),
+                );
+                entry.url == item.request.url
+                    && submitted_name == name
+                    && submitted_explicit == explicit
+            }
+            _ => false,
+        };
         if !self.can_submit(cx)
             || !same_item
             || !self.use_subfolder
-            || self.save_dir.read(cx).value().trim() != built.common.save_dir
-            || self.subfolder_target(cx).as_deref() != Some(&target)
+            || self.is_remote()
+            || !self.save_dir_untouched(cx)
+            || self.category_mode != subfolder.category_mode
         {
             let message = self
                 .translator
@@ -1645,13 +1858,16 @@ impl NewDownloadView {
             window.push_notification(toast::error(SharedString::from(message)), cx);
             return;
         }
-        let base = std::mem::replace(&mut built.common.save_dir, target);
-        self.dispatch_requests(built, Some(base), window, cx);
+        // Dispatch the exact destination the user chose and the filesystem checked.
+        // A background name probe can change the form's prediction in the meantime.
+        let base = std::mem::replace(&mut built.common.save_dir, subfolder.path);
+        self.dispatch_requests(built, capture_lookup, Some(base), window, cx);
     }
 
     fn dispatch_requests(
         &mut self,
         built: BuiltRequests,
+        capture_lookup: CaptureLookup,
         subfolder_base: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1660,7 +1876,18 @@ impl NewDownloadView {
         let follows_category = subfolder_base.is_none() && self.routes_by_category(cx);
         let mut tasks = Vec::with_capacity(items.len());
         let mut captures = Vec::new();
+        let single = items.len() == 1;
         for item in items {
+            let mut file_name_explicit = item.file_name_explicit;
+            let choice = item.capture_name;
+            let mut item = item.request;
+            // Preview and the subfolder check can outlive the settings used by the probe.
+            if item.name_hint.is_some()
+                && item.name_hint.as_deref()
+                    != self.ordinary_name_hint(&item.url, &item.file_name, &common.queue_id, cx)
+            {
+                item.name_hint = None;
+            }
             match self
                 .captures
                 .iter()
@@ -1878,7 +2105,18 @@ impl NewDownloadView {
             return;
         };
         let draft = self.offline_draft(cx);
-        let items = build_offline_items(&self.entries, &mut self.captures, &draft);
+        let mut items = build_offline_items(&self.entries, &mut self.captures, &draft);
+        if draft.rename.is_empty() {
+            for item in &mut items {
+                if let Some(name) = item
+                    .capture_id
+                    .as_ref()
+                    .and_then(|id| self.capture_names.get(id))
+                {
+                    item.file_name = Some(name.to_string());
+                }
+            }
+        }
         on_offline_submit(items, window, cx);
         window.remove_window();
     }
@@ -1892,7 +2130,7 @@ impl NewDownloadView {
             headers: self.header_map(cx).into_iter().collect(),
             http_user: self.http_user.read(cx).value().trim().to_owned(),
             http_password: self.http_password.read(cx).value().to_string(),
-            rename: self.rename_value(cx),
+            rename: self.manual_rename(cx),
         }
     }
 
@@ -1933,17 +2171,42 @@ impl NewDownloadView {
     }
 
     fn add_header_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.push_header_row("", "", window, cx);
+        cx.notify();
+    }
+
+    fn push_header_row(
+        &mut self,
+        name: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         self.header_seq += 1;
         let key_hint = self.strings.header_name.clone();
         let value_hint = self.strings.header_value.clone();
-        let key = cx.new(|cx| InputState::new(window, cx).placeholder(key_hint));
-        let value = cx.new(|cx| InputState::new(window, cx).placeholder(value_hint));
+        let key = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(key_hint)
+                .default_value(name.to_owned())
+        });
+        let value = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(value_hint)
+                .default_value(value.to_owned())
+        });
+        cx.subscribe_in(&key, window, |this, _, event: &InputEvent, window, cx| {
+            if let InputEvent::Change = event {
+                this.sync_category(window, cx);
+            }
+        })
+        .detach();
         self.headers.push(HeaderRow {
             id: self.header_seq,
             key,
             value,
         });
-        cx.notify();
+        self.header_seq
     }
 
     fn set_threads(&mut self, choice: ThreadChoice, window: &mut Window, cx: &mut Context<Self>) {
@@ -1980,6 +2243,7 @@ impl NewDownloadView {
         if let Some(value) = value {
             self.user_agent
                 .update(cx, |input, cx| input.set_value(value, window, cx));
+            self.sync_category(window, cx);
         }
         cx.notify();
     }

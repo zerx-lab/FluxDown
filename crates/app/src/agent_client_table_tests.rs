@@ -152,6 +152,7 @@ fn start(
                 cursor: (EPOCH.to_owned(), cursor),
                 buffered,
                 tables,
+                capture_batch: false,
             },
             PreferenceWrites::new(0),
             &mut transport,
@@ -354,7 +355,7 @@ async fn reload_in_the_connection_loop_routes_command_replies_and_defers_later_f
         .expect("first ack in time")
         .expect("ack sender alive");
     assert!(
-        first_ack.is_ok(),
+        first_ack.into_rpc_result().is_ok(),
         "in-flight command reply must still be routed"
     );
 
@@ -377,7 +378,7 @@ async fn reload_in_the_connection_loop_routes_command_replies_and_defers_later_f
         .await
         .expect("second ack in time")
         .expect("ack sender alive");
-    assert!(second_ack.is_ok());
+    assert!(second_ack.into_rpc_result().is_ok());
 
     // 载入期间的事件：必须等表装入后才出现。
     let during = server.mutate(DaemonEvent::TaskChanged(task(&task_id(3), 3)));

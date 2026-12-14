@@ -9,6 +9,8 @@ export async function sendNmhBatch<T>(
   const total = chunks.reduce((count, chunk) => count + chunk.length, 0);
   const receipts = new CaptureReceiptBatch(total);
   let sentItems = 0;
+  let acceptedItems = 0;
+  let quiet = true;
   let deliveryUncertain: true | undefined;
   for (let sentChunks = 0; sentChunks < chunks.length; sentChunks++) {
     const chunk = chunks[sentChunks];
@@ -35,9 +37,25 @@ export async function sendNmhBatch<T>(
       )) {
         return sendLegacy();
       }
-      return result;
+      let skipped = result.deliveryNotSent ? chunk.length : receipt?.unattempted ?? 0;
+      for (let i = sentChunks + 1; i < chunks.length; i++) skipped += chunks[i].length;
+      if (!partial && !skipped) return result;
+      return {
+        ...result,
+        deliveryNotSent: partial ? undefined : result.deliveryNotSent,
+        ...(deliveryUncertain ? { deliveryUncertain } : {}),
+        ...(partial ? { unsafeToReplay: true } : {}),
+        acceptedBatchItems: accepted || undefined,
+        skippedBatchItems: skipped || undefined,
+        message: sentChunks > 0 && !receipt
+          ? `partial batch: ${sentChunks}/${chunks.length} chunks sent, then: ${result.message}`
+          : result.message,
+        data: captureReceiptData(receipts, hasQuietCaptureReceipt(result.data)) ?? result.data,
+      };
     }
     sentItems += chunk.length;
+    acceptedItems += result.captureReceipt?.accepted ?? chunk.length;
+    quiet &&= hasQuietCaptureReceipt(result.data);
   }
   return {
     success: true,

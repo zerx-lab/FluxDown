@@ -309,6 +309,11 @@ pub struct DaemonCreateTaskParams {
     /// 主名不变；缺省 / 空串 = 无参照。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_hint: Option<String>,
+    /// The request name came from browser detection, not an explicit form edit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub name_is_hint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_source: Option<BrowserSource>,
     /// 分类目录路由：调用方未替用户选定保存目录时（外部捕获）携带，引擎据此按初始名与
     /// 下载完成时的最终文件名把产物放进命中分类的目录；`request.saveDir` 为路由未命中时
     /// 的基准目录（空 = daemon 默认）。缺省 = 保存目录即最终目录。
@@ -1668,6 +1673,12 @@ pub struct CreateTaskItem {
     /// 空 = 从 URL / Content-Disposition 推断；允许 `子目录/文件名`。
     #[serde(default)]
     pub file_name: String,
+    /// See [`DaemonCreateTaskParams::name_hint`]; used only to complete the given name's extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_hint: Option<String>,
+    /// See [`DaemonCreateTaskParams::name_is_hint`]; detected names may be replaced by the resolver.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub name_is_hint: bool,
     /// Checksum spec，格式 `algo=hexhash`（空 = 跳过校验）。
     #[serde(default)]
     pub checksum: String,
@@ -1873,6 +1884,15 @@ pub struct DownloadRequest {
     pub url: String,
     #[serde(default)]
     pub filename: String,
+    /// Optional names observed by the browser. Never substitutes for `filename`.
+    #[serde(rename = "nameHints", default, skip_serializing_if = "Option::is_none")]
+    pub name_hints: Option<CaptureNameHints>,
+    #[serde(
+        rename = "browserSource",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub browser_source: Option<BrowserSource>,
     /// 保存目录（aria2 `dir` 选项 / 接管请求 `saveDir` 字段）。
     /// 空 = 由宿主按分类匹配 / 默认目录决定。
     #[serde(rename = "saveDir")]
@@ -1929,6 +1949,17 @@ impl DownloadRequest {
             && self.body.is_none()
             && self.audio_url.as_deref().is_none_or(str::is_empty)
     }
+}
+
+/// Display-only naming candidates for the download confirmation form.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureNameHints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_text: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3108,6 +3139,9 @@ pub struct CreateGroupRequest {
     /// Classification routing, omitted for callers using an explicit save directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category_route: Option<crate::agent::CategoryRouteDto>,
+    /// Browser-observed navigation shared by all selected members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_source: Option<BrowserSource>,
     /// 组成员清单（不可为空，见本类型文档）。
     #[serde(default)]
     pub items: Vec<GroupItemRequest>,
@@ -3429,6 +3463,9 @@ pub struct LinkTaskRequest {
     pub save_dir: String,
     #[serde(default)]
     pub file_name: String,
+    /// Advisory name used only when `file_name` is empty. Older peers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name_hint: Option<String>,
 }
 
 /// 数据面链路 HMAC 鉴权凭据（从 `X-FluxLink-*` 请求头提取，非 wire body）。
@@ -3649,6 +3686,9 @@ pub struct LinkDeviceTaskRequest {
     pub save_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
+    /// Omitted or false means an explicitly provided `file_name`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub name_is_hint: bool,
 }
 
 /// 通用 `{"ok":true}` 应答（发现开关 / 解除配对）。与 [`ResultMessage`] 的

@@ -12,6 +12,7 @@
 #[cfg(feature = "desktop")]
 pub mod host;
 mod prompt_launch;
+pub(crate) mod quiet_batches;
 mod show_window;
 #[cfg(feature = "desktop")]
 mod tray_model;
@@ -56,6 +57,7 @@ pub enum TrayAvailability {
 pub enum TrayAction {
     ShowWindow,
     ShowSettings,
+    ShowFailedDownloads,
     /// 全局快捷键「新建下载」：拉起桌面程序并要求打开新建下载窗口。
     NewDownload,
     PauseAll,
@@ -85,6 +87,8 @@ pub(crate) enum DownloadDot {
 pub struct TrayModel {
     pub visible: bool,
     pub show_window: String,
+    pub downloads_status: String,
+    pub failed_downloads: String,
     pub settings: String,
     pub pause_all: String,
     pub resume_all: String,
@@ -221,6 +225,7 @@ pub struct ShellState {
     daemon: Arc<DaemonClient>,
     events: AgentEventHub,
     changed: Arc<Notify>,
+    quiet_batches: Option<Arc<quiet_batches::QuietBatches>>,
     /// 「最后一个官方 UI 已断开」的代数，每次断开 +1；应用图标服务记录待办时的代数，等更大的代数再重试
     /// （不用 `Notify`：它会在无人等待时存下许可，让之后才出现的待办立刻误重试）。
     ui_left: tokio::sync::watch::Sender<u64>,
@@ -246,8 +251,32 @@ impl ShellState {
             daemon,
             events,
             changed: Arc::new(Notify::new()),
+            quiet_batches: (cfg!(feature = "desktop")
+                && availability == TrayAvailability::Available)
+                .then(|| Arc::new(quiet_batches::QuietBatches::default())),
             ui_left: tokio::sync::watch::channel(0).0,
         })
+    }
+
+    /// Claim the intake receipt only when we can show it in the tray. System
+    /// notifications are optional and never report an isolated intake.
+    pub(crate) fn record_quiet_batch(&self, requested: usize, accepted: usize) -> bool {
+        let Some(receipts) = &self.quiet_batches else {
+            return false;
+        };
+        if requested == 0
+            || !self
+                .events
+                .inspect(|snapshot| preference_bool(&snapshot.preferences, CLOSE_TO_TRAY_KEY, true))
+        {
+            return false;
+        }
+        receipts.record(requested, accepted);
+        true
+    }
+
+    pub(crate) fn quiet_batches(&self) -> Option<Arc<quiet_batches::QuietBatches>> {
+        self.quiet_batches.clone()
     }
 
     #[must_use]
@@ -258,6 +287,15 @@ impl ShellState {
     #[must_use]
     pub fn ui_clients(&self) -> usize {
         self.ui_clients.load(Ordering::Acquire)
+    }
+
+    /// A system open must leave a way to reach the downloads on a desktop.
+    fn needs_window_for_system_open(&self) -> bool {
+        has_desktop_session(self.availability)
+            && self.ui_clients() == 0
+            && !self
+                .events
+                .inspect(|snapshot| shell_status(self.availability, &snapshot.preferences).resident)
     }
 
     /// 当前「最后一个官方 UI 已断开」的代数。
@@ -571,7 +609,7 @@ pub async fn run_controller(
     }
     #[cfg(feature = "desktop")]
     {
-        tray.update(&events);
+        tray.update(&events, state.quiet_batches.as_deref());
         hotkeys.sync(&events);
     }
 
@@ -617,7 +655,7 @@ pub async fn run_controller(
         }
         #[cfg(feature = "desktop")]
         {
-            tray.update(&events);
+            tray.update(&events, state.quiet_batches.as_deref());
             hotkeys.sync(&events);
         }
     }
@@ -688,6 +726,11 @@ async fn handle_action(
                 tracing::warn!(error = %error, "could not launch desktop settings");
             }
         }
+        TrayAction::ShowFailedDownloads => {
+            if let Err(error) = crate::platform::launch_desktop(&["--failed-downloads"]) {
+                tracing::warn!(%error, "could not show failed downloads");
+            }
+        }
         TrayAction::NewDownload => {
             if let Err(error) = crate::platform::launch_desktop(&["--new-download"]) {
                 tracing::warn!(error = %error, "could not launch desktop new-download window");
@@ -702,8 +745,14 @@ async fn handle_action(
         TrayAction::Quit | TrayAction::SessionEnd => lifecycle.request_quit(),
         TrayAction::Restart => restart_agent(lifecycle),
         TrayAction::OpenUrls(urls) => {
-            submit_opened_urls(gateway, urls).await;
-            if !state.resident() && state.ui_clients() == 0 {
+            let (not_added, unknown) = submit_opened_urls(urls, |method, params| {
+                gateway.dispatch_local(method, params)
+            })
+            .await;
+            if has_desktop_session(state.availability) && (not_added != 0 || unknown) {
+                gateway.notify_system_open_batch_issues(not_added, unknown);
+            }
+            if state.needs_window_for_system_open() {
                 state.show_window();
             }
         }
@@ -773,6 +822,17 @@ async fn submit_opened_urls(gateway: &crate::gateway::GatewayService, urls: Vec<
             Err(error) => tracing::warn!(code = ?error.code, "could not submit opened link"),
         }
     }
+    (not_added, unknown)
+}
+
+fn opened_capture_item(url: String) -> Option<fluxdown_protocol::capture_link::SystemOpenTarget> {
+    use fluxdown_protocol::capture_link::{SystemOpenTarget, is_capture_url, torrent_file_path};
+
+    if let Some(path) = torrent_file_path(&url) {
+        Some(SystemOpenTarget::Torrent(path))
+    } else {
+        is_capture_url(&url).then_some(SystemOpenTarget::Link(url))
+    }
 }
 
 /// 开机自启：托盘可见（可用且驻留）时只驻留托盘，用户随时可从托盘打开窗口；托盘不可见时
@@ -841,6 +901,129 @@ mod tests {
                 .map(|(key, value)| ((*key).to_owned(), value.clone()))
                 .collect::<BTreeMap<_, _>>(),
         }
+    }
+
+    #[tokio::test]
+    async fn opened_urls_report_only_unclaimed_not_added_urls_and_unknown_outcomes() {
+        use serde_json::json;
+
+        for (receipt, expected) in [
+            (
+                json!({"rejected": 2, "unreportedRejected": 0, "quiet": true}),
+                (0, false),
+            ),
+            (
+                json!({
+                    "rejected": 3, "unreportedRejected": 1, "unknown": 1,
+                    "unattempted": 5, "unreportedUnattempted": 2,
+                }),
+                (3, true),
+            ),
+            (
+                json!({"rejected": 0, "unreportedRejected": 0, "unknown": 1}),
+                (0, true),
+            ),
+        ] {
+            let urls = (0..1_001)
+                .map(|id| format!("https://example.test/download/{id}"))
+                .collect();
+            let mut replies = [
+                receipt,
+                json!({"unattempted": 1, "unreportedUnattempted": 0}),
+            ]
+            .into_iter();
+            let reported = submit_opened_urls(urls, |_, _| {
+                std::future::ready(Ok(replies.next().expect("two capture calls")))
+            })
+            .await;
+            assert_eq!(reported, expected);
+            assert!(replies.next().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn opened_urls_count_multiline_links_and_torrents_at_the_batch_boundary() {
+        use fluxdown_protocol::{
+            ApplicationErrorCode, ErrorReason, RpcErrorData,
+            capture_link::{SYSTEM_OPEN_BATCH_LIMIT, batch_urls},
+        };
+
+        let limit = SYSTEM_OPEN_BATCH_LIMIT;
+        let wrapper = (0..limit)
+            .map(|id| format!("%20https://example.test/{id}%20%0D%0A%20%0A"))
+            .collect::<String>();
+        let urls = vec![
+            format!("fluxdown://download?url={wrapper}"),
+            "/tmp/last.torrent".to_owned(),
+        ];
+        let mut sizes = Vec::new();
+        let mut next_url = 0;
+        let reported = submit_opened_urls(urls, |method_name, params| {
+            assert_eq!(method_name, method::AGENT_CAPTURE_SUBMIT);
+            let items = params["items"].as_array().expect("batch items");
+            sizes.push(items.len());
+            for item in items {
+                if let Some(urls) = item["request"]["url"].as_str() {
+                    for url in batch_urls(urls) {
+                        assert_eq!(url, format!("https://example.test/{next_url}"));
+                        next_url += 1;
+                    }
+                } else {
+                    assert_eq!(next_url, limit);
+                    assert_eq!(item["path"], "/tmp/last.torrent");
+                    assert_eq!(item["association"], "torrent");
+                    next_url += 1;
+                }
+            }
+            let mut error = RpcErrorData::new(ApplicationErrorCode::Unavailable, true);
+            if sizes.len() == 2 {
+                error = error.with_reason(ErrorReason::RpcReplyLost);
+            }
+            std::future::ready(Err(error))
+        })
+        .await;
+
+        assert_eq!(sizes, [1, 1]);
+        assert_eq!(next_url, limit + 1);
+        assert_eq!(reported, (limit as u64, true));
+    }
+
+    #[tokio::test]
+    async fn silent_system_open_needs_a_window_only_without_a_tray_or_ui() {
+        let availability = TrayAvailability::Available;
+        let preferences = preferences(&[(crate::capture::SILENT_DOWNLOAD_PREF, Value::Bool(true))]);
+        let events = AgentEventHub::new(AgentSnapshot {
+            shell: shell_status(availability, &preferences),
+            preferences,
+            ..AgentSnapshot::default()
+        });
+        let state = ShellState::new(
+            availability,
+            Arc::new(DaemonClient::disconnected()),
+            events.clone(),
+        );
+        assert!(
+            !state.needs_window_for_system_open(),
+            "resident tray is reachable"
+        );
+
+        let mut preferences = events.inspect(|snapshot| snapshot.preferences.clone());
+        preferences
+            .values
+            .insert(CLOSE_TO_TRAY_KEY.to_owned(), Value::Bool(false));
+        events.publish(AgentEvent::PreferencesChanged(preferences));
+        assert!(
+            state.needs_window_for_system_open(),
+            "no tray or desktop window"
+        );
+
+        state.ui_connected().await;
+        assert!(
+            !state.needs_window_for_system_open(),
+            "desktop is already connected"
+        );
+        state.ui_disconnected(false).await;
+        assert!(state.needs_window_for_system_open());
     }
 
     #[test]

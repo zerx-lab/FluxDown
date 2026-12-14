@@ -26,12 +26,12 @@ pub(crate) fn page(ctx: &SectionContext, _cx: &mut App) -> SettingsPage {
             .title(ctx.t("notifyGroupSystem"))
             .row(ctx.item(
                 "notifyOnComplete",
-                Some("notifyOnCompleteDesc"),
+                Some("notifyOnCompleteDesktopDesc"),
                 ctx.pref_switch("download.notify_on_complete", true),
             ))
             .row(ctx.item(
                 "notifyOnFailure",
-                Some("notifyOnFailureDesc"),
+                Some("notifyOnFailureDesktopDesc"),
                 ctx.pref_switch(NOTIFY_ON_FAIL_PREF, true),
             )),
         super::sound::section(ctx),

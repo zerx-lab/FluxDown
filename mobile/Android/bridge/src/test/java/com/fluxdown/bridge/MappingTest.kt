@@ -277,7 +277,7 @@ class MappingTest {
     @Test
     fun importBatchMapsCommonAndItemsToTheWire() {
         val common = CreateTaskRequest(url = "", saveDir = "/d", segments = 4, queueId = "q", startPaused = true, headers = mapOf("X" to "1"), offeredSaveDir = "/o", unattended = true)
-        val dto = ImportBatch(common, listOf(ImportItem("https://a/1", "one.bin", "sha256=ab"), ImportItem("https://a/2"))).toDto()
+        val dto = ImportBatch(common, listOf(ImportItem("https://a/1", "one.bin", "sha256=ab", nameIsHint = true), ImportItem("https://a/2"))).toDto()
         assertEquals("/d", dto.common.saveDir)
         assertEquals("/o", dto.common.offeredSaveDir)
         assertTrue(dto.common.unattended)
@@ -286,7 +286,7 @@ class MappingTest {
         assertTrue(dto.common.startPaused)
         assertEquals(mapOf("X" to "1"), dto.common.headers)
         assertEquals(
-            listOf(ImportItemDto("https://a/1", "one.bin", "sha256=ab"), ImportItemDto("https://a/2", "", "")),
+            listOf(ImportItemDto("https://a/1", "one.bin", "sha256=ab", true), ImportItemDto("https://a/2", "", "", false)),
             dto.items,
         )
     }

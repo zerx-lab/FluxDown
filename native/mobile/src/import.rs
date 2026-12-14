@@ -50,10 +50,11 @@ pub struct ImportItemDto {
     pub file_name: String,
     /// `algo=hexhash`，空 = 跳过校验。
     pub checksum: String,
+    pub name_is_hint: bool,
 }
 
-/// 共享同一份建任务选项的一组链接。`common` 里的 `url` / `file_name` / `checksum` 被忽略
-/// （由条目决定）；分块不会跨组，一次导入可含多组（条目各带独立 Cookie / 请求头时按选项分组）。
+/// 共享同一份建任务选项的一组链接。链接、文件名、命名意图和校验值由条目决定；
+/// 分块不会跨组，一次导入可含多组（条目各带独立 Cookie / 请求头时按选项分组）。
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct ImportBatchDto {
     pub common: CreateTaskRequestDto,
@@ -210,6 +211,8 @@ impl ImportBatch {
                 .map(|item| CreateTaskItem {
                     url: item.url,
                     file_name: item.file_name,
+                    name_hint: None,
+                    name_is_hint: item.name_is_hint,
                     checksum: item.checksum,
                 })
                 .collect(),
@@ -604,6 +607,7 @@ mod tests {
             save_site_auth: false,
             unattended: false,
             offered_save_dir: None,
+            name_is_hint: false,
         }
     }
 
@@ -619,6 +623,7 @@ mod tests {
                     url: format!("https://x/{prefix}{index}"),
                     file_name: String::new(),
                     checksum: String::new(),
+                    name_is_hint: false,
                 })
                 .collect(),
         }

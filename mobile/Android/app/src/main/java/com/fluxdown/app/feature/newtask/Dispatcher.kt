@@ -17,7 +17,7 @@ import com.fluxdown.core.store.HostState
 import kotlinx.coroutines.flow.StateFlow
 
 /** 下发的一条链接；[fileName] 为 null 时由目标设备按 URL 推断。 */
-internal data class DispatchItem(val entry: UrlEntry, val fileName: String?)
+internal data class DispatchItem(val entry: UrlEntry, val fileName: String?, val nameIsHint: Boolean)
 
 /** 一次下发（可能多条链接）的结果汇总（对齐 GPUI `DispatchSummary` / iOS `DispatchSummary`）。 */
 internal data class DispatchSummary(
@@ -84,7 +84,7 @@ internal object Dispatcher {
         // 独立直连条目 / 挂接且直连在线的云条目走局域网（一次性投递），其余走云
         val fingerprint = target.linkRouteFingerprint
         if (fingerprint != null) {
-            session.callUnit(HostMethod.agentLinkDispatch, LinkDispatchParams(fingerprint, url, item.fileName, saveDir).toJson())
+            session.callUnit(HostMethod.agentLinkDispatch, LinkDispatchParams(fingerprint, url, item.fileName, saveDir, item.nameIsHint).toJson())
         } else {
             val params = RemoteDispatchParams(target.deviceId, url, item.fileName, saveDir)
             session.callUnit(HostMethod.agentRemoteDispatch, params.toJson())

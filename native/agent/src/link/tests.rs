@@ -38,6 +38,7 @@ use crate::state::{AgentState, CloudCredentials, StateStore};
 #[derive(Default)]
 struct RecordingTasks {
     attempts: StdMutex<Vec<CreateTaskRequest>>,
+    names_are_hints: StdMutex<Vec<bool>>,
     routes: StdMutex<Vec<Option<fluxdown_protocol::CategoryRouteDto>>>,
     reject_with_dir: std::sync::atomic::AtomicBool,
 }
@@ -47,6 +48,7 @@ impl LinkTaskCreator for RecordingTasks {
     async fn create_task_with_route(
         &self,
         request: CreateTaskRequest,
+        name_is_hint: bool,
         category_route: Option<fluxdown_protocol::CategoryRouteDto>,
     ) -> Result<String, LinkTaskCreateError> {
         let mut attempts = self.attempts.lock().unwrap();
@@ -55,6 +57,7 @@ impl LinkTaskCreator for RecordingTasks {
             .load(std::sync::atomic::Ordering::Relaxed)
             && !request.save_dir.is_empty();
         attempts.push(request);
+        self.names_are_hints.lock().unwrap().push(name_is_hint);
         self.routes.lock().unwrap().push(category_route);
         if reject {
             return Err(LinkTaskCreateError::Unconfirmed(ApiError::Unavailable));
@@ -615,26 +618,42 @@ async fn pairs_over_real_http_exchanges_info_and_dispatches() {
     let dir = local_abs_dir("incoming");
     let task_id = initiator
         .service
-        .dispatch(
-            &target,
-            "https://example.com/big.iso",
-            Some("big.iso"),
-            Some(&dir),
+        .rpc(
+            fluxdown_protocol::method::AGENT_LINK_DISPATCH,
+            Some(serde_json::json!({
+                "fingerprint": target,
+                "url": "https://example.com/big.iso",
+                "fileName": "big.iso",
+                "saveDir": dir,
+                "nameIsHint": true,
+            })),
         )
         .await
         .unwrap();
-    assert_eq!(task_id, "task-1");
+    assert_eq!(task_id["taskId"], "task-1");
     let default_dir_id = initiator
         .service
-        .dispatch(&target, "https://example.com/other.bin", None, None)
+        .rpc(
+            fluxdown_protocol::method::AGENT_LINK_DISPATCH,
+            Some(serde_json::json!({
+                "fingerprint": target,
+                "url": "https://example.com/other.bin",
+                "fileName": "chosen.bin",
+            })),
+        )
         .await
         .unwrap();
-    assert_eq!(default_dir_id, "task-2");
+    assert_eq!(default_dir_id["taskId"], "task-2");
     let attempts = responder.attempts();
     assert_eq!(attempts[0].url, "https://example.com/big.iso");
     assert_eq!(attempts[0].file_name, "big.iso");
     assert_eq!(attempts[0].save_dir, dir);
     assert_eq!(attempts[1].save_dir, "");
+    assert_eq!(attempts[1].file_name, "chosen.bin");
+    assert_eq!(
+        *responder.tasks.names_are_hints.lock().unwrap(),
+        [true, false]
+    );
 
     // 发起端按对端上报的路径风格校验目录：外来风格路径在发送前就被拒绝。
     let error = initiator
@@ -644,6 +663,7 @@ async fn pairs_over_real_http_exchanges_info_and_dispatches() {
             "https://example.com/x",
             None,
             Some(&foreign_abs_dir("x")),
+            false,
         )
         .await
         .unwrap_err();
@@ -681,6 +701,7 @@ async fn receiver_uses_default_for_foreign_paths_but_never_replays_after_uncerta
             "https://example.com/a.bin",
             Some(&foreign_abs_dir("nope")),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -702,7 +723,13 @@ async fn receiver_uses_default_for_foreign_paths_but_never_replays_after_uncerta
     let dir = local_abs_dir("readonly");
     let error = initiator
         .service
-        .dispatch(&target, "https://example.com/b.bin", None, Some(&dir))
+        .dispatch(
+            &target,
+            "https://example.com/b.bin",
+            Some("browser.bin"),
+            Some(&dir),
+            true,
+        )
         .await
         .unwrap_err();
     assert_eq!(
@@ -712,6 +739,16 @@ async fn receiver_uses_default_for_foreign_paths_but_never_replays_after_uncerta
     let attempts = responder.attempts();
     assert_eq!(attempts.len(), 2, "exactly one call for each request");
     assert_eq!(attempts[1].save_dir, dir);
+    assert_eq!(attempts[1].file_name, "browser.bin");
+    assert_eq!(
+        *responder.tasks.names_are_hints.lock().unwrap(),
+        [false, true]
+    );
+    let routes = responder.tasks.routes.lock().unwrap();
+    assert!(
+        routes[1].is_none(),
+        "explicit usable directory disables routing"
+    );
 }
 
 #[tokio::test]
@@ -720,7 +757,7 @@ async fn authenticated_link_validation_refusal_proves_no_task_was_created() {
     let initiator = Node::start("laptop").await;
     pair(&responder, &initiator).await;
     let target = responder.fingerprint();
-    // Bypass the sender's own checks so the authenticated receiving validator is exercised.
+    // Bypass the sender's checks to exercise the authenticated receiving validator.
     let error = initiator
         .service
         .manager()
@@ -730,6 +767,7 @@ async fn authenticated_link_validation_refusal_proves_no_task_was_created() {
             "https://example.com/a.bin",
             None,
             Some("../invalid"),
+            true,
         )
         .await
         .unwrap_err();
@@ -1327,7 +1365,7 @@ async fn peers_with_an_older_data_plane_surface_as_peer_outdated() {
 
     let error = initiator
         .service
-        .dispatch(&target, "https://example.com/x", None, None)
+        .dispatch(&target, "https://example.com/x", None, None, false)
         .await
         .unwrap_err();
     assert!(
@@ -1452,14 +1490,14 @@ async fn two_devices_pair_dispatch_follow_identity_changes_and_unpair() {
     // 下发（双向）：alpha 配对时自报了回连地址，所以 bravo 也能反向下发。
     let id = alpha
         .service
-        .dispatch(&bravo_fp, "https://example.com/a.bin", None, None)
+        .dispatch(&bravo_fp, "https://example.com/a.bin", None, None, false)
         .await
         .unwrap();
     assert_eq!(id, "task-1");
     assert_eq!(bravo.attempts()[0].url, "https://example.com/a.bin");
     let id = bravo
         .service
-        .dispatch(&alpha_fp, "https://example.com/b.bin", None, None)
+        .dispatch(&alpha_fp, "https://example.com/b.bin", None, None, false)
         .await
         .unwrap();
     assert_eq!(id, "task-1");
@@ -1528,7 +1566,7 @@ async fn two_devices_pair_dispatch_follow_identity_changes_and_unpair() {
     // 新地址没人监听：拨号先失败再回退到旧地址，下发照常成功。
     bravo
         .service
-        .dispatch(&alpha_fp, "https://example.com/c.bin", None, None)
+        .dispatch(&alpha_fp, "https://example.com/c.bin", None, None, false)
         .await
         .unwrap();
 
@@ -1570,7 +1608,7 @@ async fn two_devices_pair_dispatch_follow_identity_changes_and_unpair() {
     let before = alpha.attempts().len();
     let error = bravo
         .service
-        .dispatch(&alpha_fp, "https://example.com/d.bin", None, None)
+        .dispatch(&alpha_fp, "https://example.com/d.bin", None, None, false)
         .await
         .unwrap_err();
     assert_eq!(
@@ -1598,7 +1636,7 @@ async fn two_devices_pair_dispatch_follow_identity_changes_and_unpair() {
     .await;
     bravo
         .service
-        .dispatch(&alpha_fp, "https://example.com/e.bin", None, None)
+        .dispatch(&alpha_fp, "https://example.com/e.bin", None, None, false)
         .await
         .unwrap();
 }

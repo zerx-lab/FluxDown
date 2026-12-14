@@ -5,7 +5,7 @@ import type { JsonValue } from './common';
 import type { ErrorReason } from './error';
 import type { MarketEntryDto } from './plugin';
 import type { CreateGroupRequest } from './queue';
-import type { CreateTaskRequest } from './task';
+import type { CaptureNameHints, CreateTaskRequest } from './task';
 
 // ── 账号 ──
 
@@ -318,6 +318,7 @@ export interface RemoteTaskDto {
   url: string;
   saveDir: string | null;
   fileName: string;
+  fileNameHint?: string | null;
   status: RemoteTaskStatus;
   totalBytes: number | null;
   downloadedBytes: number;
@@ -697,6 +698,7 @@ export interface PendingCaptureDto {
   transactionId: string;
   url: string;
   fileName: string;
+  nameHints?: CaptureNameHints | null;
   createdAtUnixMs: number;
   /** 捕获方声明的文件大小（字节，0 = 未知）。 */
   fileSize: number;

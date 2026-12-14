@@ -190,6 +190,41 @@ impl PipeResponse {
             ..Self::ok(msg_id, message)
         }
     }
+
+    fn capture(
+        msg_id: u64,
+        message: impl Into<String>,
+        submission: crate::capture::CaptureSubmission,
+    ) -> Self {
+        use crate::capture::CaptureSubmission;
+        match submission {
+            CaptureSubmission::Prompt(Ok(value)) => Self::ok_data(msg_id, message, value),
+            CaptureSubmission::Prompt(Err(error)) => Self::error(msg_id, error.to_string()),
+            CaptureSubmission::Quiet {
+                receipt,
+                error,
+                quiet,
+            } => {
+                let mut data = serde_json::json!(receipt);
+                if quiet {
+                    data["quiet"] = Value::Bool(true);
+                }
+                match error {
+                    None => Self::ok_data(msg_id, message, data),
+                    Some(error) => {
+                        // Older extensions use this guard even when they cannot read the receipt.
+                        data["deliveryStatus"] = Value::from("uncertain");
+                        let message = if receipt.outcome_unknown {
+                            crate::notification::english_text("captureBatchResultUnknown", None)
+                        } else {
+                            error.to_string()
+                        };
+                        Self::error_with_data(msg_id, message, data)
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -280,14 +315,13 @@ impl NmhService {
         match message.action.as_str() {
             "ping" => PipeResponse::ok(message.msg_id, "pong"),
             "download" => match serde_json::from_value::<DownloadRequest>(message.payload) {
-                Ok(request) => match self
-                    .capture
-                    .submit(request, crate::capture::CaptureOrigin::External)
-                    .await
-                {
-                    Ok(value) => PipeResponse::ok_data(message.msg_id, "download accepted", value),
-                    Err(error) => PipeResponse::capture_error(message.msg_id, error),
-                },
+                Ok(request) => PipeResponse::capture(
+                    message.msg_id,
+                    "download accepted",
+                    self.capture
+                        .submit_with_receipt(vec![request], crate::capture::CaptureOrigin::External)
+                        .await,
+                ),
                 Err(error) => PipeResponse::error(message.msg_id, error.to_string()),
             },
             "batch_download" => self.batch_download(message.msg_id, message.payload).await,
@@ -348,16 +382,13 @@ impl NmhService {
             Err(error) => return PipeResponse::error(msg_id, error.to_string()),
         };
         let count = batch.items.len();
-        match self
-            .capture
-            .submit_many(batch.items, crate::capture::CaptureOrigin::External)
-            .await
-        {
-            Ok(value) => {
-                PipeResponse::ok_data(msg_id, format!("batch accepted ({count} items)"), value)
-            }
-            Err(error) => PipeResponse::capture_error(msg_id, error),
-        }
+        PipeResponse::capture(
+            msg_id,
+            format!("batch accepted ({count} items)"),
+            self.capture
+                .submit_with_receipt(batch.items, crate::capture::CaptureOrigin::External)
+                .await,
+        )
     }
 
     /// plugin 层嗅探规则包；daemon 不支持（未编入插件）或查询失败时按「无插件规则」降级。
@@ -3451,7 +3482,7 @@ mod tests {
         assert_eq!(status["data"]["statuses"]["missing"], "unknown");
 
         capture
-            .resolve(&id, false, false, false, None)
+            .resolve(&id, false, false, false, false, None)
             .await
             .expect("reject");
         let status = exchange(
@@ -3497,6 +3528,9 @@ mod tests {
         .await;
         assert_eq!(reply["success"], false);
         assert_eq!(reply["data"]["deliveryStatus"], "uncertain");
+        assert_eq!(reply["data"]["outcomeUnknown"], true);
+        assert_eq!(reply["data"]["unknown"], 1);
+        assert_eq!(reply["data"]["rejected"], 0);
         drop(client);
         server_task.await.expect("join").expect("serve response");
     }

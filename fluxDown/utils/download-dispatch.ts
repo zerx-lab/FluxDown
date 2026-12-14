@@ -93,7 +93,7 @@ async function localAvailable(withRetry: boolean): Promise<boolean> {
 
 /** fallback 模式下本机结果是否应改投远程：本机不可达，或 Android Intent 承载不了该请求。 */
 function shouldTryRemote(response: ApiResponse): boolean {
-  return !response.success && !response.deliveryUncertain && (
+  return !response.success && !response.deliveryUncertain && !response.unsafeToReplay && (
     response.deliveryNotSent === true ||
     (response.message !== undefined && ANDROID_UNSUPPORTED_MESSAGES.has(response.message))
   );
@@ -115,7 +115,7 @@ const NMH_UNREACHABLE_MESSAGES = new Set<string>([
 
 function isNmhUnreachable(response: ApiResponse): boolean {
   return (
-    !response.success &&
+    !response.success && !response.deliveryUncertain && !response.unsafeToReplay &&
     typeof response.message === "string" &&
     NMH_UNREACHABLE_MESSAGES.has(response.message)
   );
@@ -268,6 +268,7 @@ const TRACK_PAIR_FANOUT_CONCURRENCY = 6;
 function batchContextKey(item: BatchDownloadItem): string | null {
   if (
     item.audioUrl ||
+    item.browserSource ||
     item.filename ||
     item.mimeType ||
     item.method ||
@@ -323,12 +324,8 @@ async function remoteSendBatchPreservingAudio(
   // 整批只有一个请求时原样返回，保留 remote_auth_failed 等稳定 message 前缀。
   if (results.length === 1) return results[0];
 
-  // 部分成功聚合语义对齐 NMH legacy 路径的 "x/y items sent (z failed)"：
-  // 任一条目失败都不能让已经建好的任务被上层判定为「整批失败」进而重试
-  // （background.ts 收到 success:false 后 incrementStat("failed") + 失败
-  // 通知，用户手动重试会把已接受的条目重复创建）。批量 POST 是单个 HTTP
-  // 调用，拿不到内部逐条结果，只能按该次调用的成败整体计数。
   let succeeded = 0;
+  let unattempted = 0;
   let deliveryUncertain: true | undefined;
   const receipts = new CaptureReceiptBatch(items.length);
   results.forEach((result, i) => {
@@ -347,11 +344,11 @@ async function remoteSendBatchPreservingAudio(
   if (succeeded === 0) {
     const firstFailureMessage =
       results.find((result) => !result.success)?.message ?? "All items failed";
-    return { success: false, message: `Batch failed: ${firstFailureMessage}`, deliveryUncertain, data };
+    return { success: false, message: `Batch failed: ${firstFailureMessage}`, data };
   }
   return {
     success: true,
-    deliveryUncertain,
+    acceptedBatchItems: succeeded,
     data,
     message: failed > 0
       ? `${succeeded}/${total} items sent (${failed} failed)`

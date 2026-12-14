@@ -7,6 +7,7 @@ import type { DispatchTarget } from "@/utils/download-dispatch";
 import { extractCleanFilename } from "@/utils/filename";
 import { t } from "@/utils/i18n";
 import { candidateFilename, defaultCandidateVariant } from "@/utils/media-candidates";
+import { hasQuietCaptureReceipt } from "@/utils/capture-receipts";
 import type { BatchDownloadItem } from "@/utils/native-messaging";
 import { isAndroidPlatform } from "@/utils/platform";
 import { trackCaptureResponse } from "./capture-tracker";
@@ -146,6 +147,8 @@ async function sendBatch(
   tabId: number | undefined,
   channel: DispatchTarget | undefined,
   pageHost: string | undefined,
+  remaining = 0,
+  acceptedBefore = 0,
 ): Promise<SendResult> {
   // 相同视频轨 + 音频轨只允许创建一个任务；不同清晰度/编码的 URL 保留。
   const seen = new Set<string>();
@@ -295,6 +298,8 @@ async function sendUrlChunk(
   pageUrl: string | undefined,
   tabId: number | undefined,
   channel: DispatchTarget | undefined,
+  remaining = 0,
+  acceptedBefore = 0,
   origin?: "magnet",
 ): Promise<SendResult> {
   const scoped = tabId !== undefined && tabId >= 0;
@@ -316,6 +321,8 @@ async function sendUrlChunk(
     tabId,
     channel,
     pageHost,
+    remaining,
+    acceptedBefore,
   );
 }
 
@@ -333,7 +340,7 @@ export function downloadInterceptedMagnet(
   referrer: string,
   tabId: number | undefined,
 ): Promise<SendResult> {
-  return sendUrlChunk([url.trim()], referrer, tabId, undefined, "magnet");
+  return sendUrlChunk([url.trim()], referrer, tabId, undefined, 0, 0, "magnet");
 }
 
 /** 把页面 URL 交给桌面端；命中解析插件时由桌面端选择清晰度。 */

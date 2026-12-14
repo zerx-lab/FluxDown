@@ -35,7 +35,7 @@ use crate::jsonrpc::handle_jsonrpc;
 use crate::jsonrpc_ws::run_session;
 use crate::mcp::handle_mcp;
 use crate::routes;
-use crate::service::{ApiError, ApiHost, LinkAuthReason, UNKNOWN_ENDPOINT_MESSAGE};
+use crate::service::{ApiError, ApiHost, CaptureReceipt, LinkAuthReason, UNKNOWN_ENDPOINT_MESSAGE};
 use crate::takeover::parse_batch;
 use fluxdown_protocol::daemon::{
     CreateGroupRequest, CreateGroupResponse, CreateTaskRequest, CreatedTask, DownloadRequest,
@@ -780,6 +780,7 @@ impl IntoResponse for ApiError {
             }
             ApiError::Unavailable => {
                 tracing::warn!(error = %self, "local API host unavailable");
+                StatusCode::SERVICE_UNAVAILABLE
             }
             ApiError::NotFound
             | ApiError::BadRequest(_)
@@ -1448,6 +1449,7 @@ pub(crate) async fn api_link_device_tasks(
             &req.url,
             req.save_dir.as_deref(),
             req.file_name.as_deref(),
+            req.name_is_hint,
         )
         .await
     {
@@ -1611,7 +1613,7 @@ fn takeover_response(message: &'static str, data: Value) -> Response {
 
 /// 查询接管事务状态
 ///
-/// 与 NMH `capture_status` 一致，未知事务 ID 返回 `unknown`。
+/// 与 NMH `capture_status` 一致：结局不明返回 `uncertain`，未知事务 ID 返回 `unknown`。
 /// 鉴权方式与 `/download` 相同。
 #[utoipa::path(post, path = "/download/status", tag = "takeover",
     request_body = CaptureStatusRequest,

@@ -48,6 +48,8 @@ const CANCEL_GRACE: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug)]
 pub struct CapturedTask {
     pub transaction_id: String,
+    /// The user picked a name in the single-download form, even if it matches the browser name.
+    pub file_name_explicit: bool,
     pub request: CreateTaskRequest,
     /// The form's current prediction differs from the agent's intake prediction.
     pub disable_intake_category_route: bool,
@@ -1392,6 +1394,30 @@ mod tests {
     }
 
     #[test]
+    fn remote_submission_preserves_name_intent_for_both_routes() {
+        for target in [
+            DispatchTarget::Cloud("dev-b".to_owned()),
+            DispatchTarget::Paired("fp1".to_owned()),
+        ] {
+            let mut submission = remote(target, &["https://a/1", "https://a/2"], None);
+            submission.items[0].file_name = Some("browser.zip".to_owned());
+            submission.items[0].name_is_hint = true;
+            submission.items[1].file_name = Some("explicit.zip".to_owned());
+            let plan = NewDownloadSubmission::Remote(submission).plan();
+            let names = plan.commands.iter().map(|command| match command {
+                DownloadsCommand::RemoteDispatch(params) => {
+                    (params.file_name.as_deref(), params.name_is_hint)
+                }
+                DownloadsCommand::LinkDispatch(params) => {
+                    (params.file_name.as_deref(), params.name_is_hint)
+                }
+                _ => panic!("expected a dispatch command"),
+            });
+            assert!(names.eq([(Some("browser.zip"), true), (Some("explicit.zip"), false)]));
+        }
+    }
+
+    #[test]
     fn dispatch_summary_reports_partial_failure_and_never_yields_local_task_ids()
     -> Result<(), I18nError> {
         let catalog = I18nCatalog::load_embedded()?;
@@ -1664,6 +1690,7 @@ mod tests {
                 url: "https://a/x".to_owned(),
                 file_name: "ignored.bin".to_owned(),
                 checksum: "md5=ff".to_owned(),
+                ..UrlEntry::default()
             }],
             &DraftOptions {
                 rename: "renamed.bin".to_owned(),
@@ -1676,7 +1703,7 @@ mod tests {
         );
         let submission = NewDownloadSubmission::Tasks {
             common: Box::new(built.common),
-            items: built.items,
+            items: built.items.into_iter().map(|item| item.request).collect(),
             captures: Vec::new(),
             category_route: None,
             last_category_mode: "auto".to_owned(),
@@ -2002,7 +2029,7 @@ mod tests {
             offered_save_dir: String::new(),
             subfolder_base: None,
         };
-        let resolved = RefCell::new(Vec::<(String, bool)>::new());
+        let resolved = RefCell::new(Vec::new());
         let category_preferences = RefCell::new(Vec::new());
         let report = block_on(run_submission(
             submission,
@@ -2023,7 +2050,7 @@ mod tests {
         ));
         assert!(report.cancelled());
         assert_eq!(report.not_submitted(), 1);
-        assert_eq!(resolved.into_inner(), [("cap-1".to_owned(), false)]);
+        assert_eq!(resolved.into_inner(), [("cap-1".to_owned(), false, false)]);
         assert!(category_preferences.into_inner().is_empty());
     }
 
@@ -2210,7 +2237,7 @@ mod tests {
             let Some(DownloadsCommand::CaptureResolve(params, _)) = plan.commands.first() else {
                 panic!("capture confirmation command");
             };
-            params.disable_category_route
+            params
         }
 
         assert!(!disable_flag(Some(route()), "/downloads", false));

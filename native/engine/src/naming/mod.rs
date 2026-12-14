@@ -15,17 +15,21 @@
 
 mod charset;
 mod disposition;
+#[path = "../../../file_name.rs"]
+mod file_name;
 mod mime;
 mod sanitize;
 mod sniff;
 
 pub use charset::decode_legacy_bytes;
 pub use disposition::disposition_filename;
-pub use mime::{has_plausible_extension, is_script_endpoint_name, mime_to_ext};
+pub use file_name::{has_plausible_extension, is_script_endpoint_name, needs_type_extension};
+pub use mime::mime_to_ext;
 pub use sanitize::{is_dot_directory_component, is_safe_filename_component, sanitize_filename};
 pub use sniff::sniff_extension;
 
 use charset::percent_decode_bytes;
+use file_name::{append_type_extension, reference_extension};
 
 /// 解码所需的上下文先验。
 #[derive(Debug, Default, Clone, Copy)]
@@ -203,57 +207,10 @@ fn with_type_extension(name: &str, ext: &str) -> Option<String> {
     None
 }
 
-/// 名字末尾是否已有「类型」扩展名：像样（见 [`has_plausible_extension`]）且至少含一个
-/// ASCII 字母。纯数字尾巴（`Ubuntu 24.04`、`周报 2024.10`）是版本号 / 日期，不是扩展名。
-fn has_typed_extension(name: &str) -> bool {
-    has_plausible_extension(name)
-        && name
-            .rsplit('.')
-            .next()
-            .is_some_and(|ext| ext.bytes().any(|b| b.is_ascii_alphabetic()))
-}
-
-/// 显式名（用户改名 / API `out=`）是否缺类型扩展名，需要按证据补上。
-pub fn needs_type_extension(name: &str) -> bool {
-    !name.trim().is_empty() && !has_typed_extension(name)
-}
-
-/// 参照名（引擎按 CD / URL / `Content-Type` 得出的完整名）里可借给显式名的扩展名：须是
-/// 类型扩展名，且不是脚本端点扩展名（`download.php` 描述的是生成方式，不是内容）。
-/// 压缩 tar（`x.tar.gz`）整体返回 `tar.gz`。
-fn reference_extension(name: &str) -> Option<&str> {
-    let name = name.trim();
-    if !has_typed_extension(name) || is_script_endpoint_name(name) {
-        return None;
-    }
-    let dot = name.rfind('.')?;
-    let stem = &name.as_bytes()[..dot];
-    if stem.len() > 4 && stem[stem.len() - 4..].eq_ignore_ascii_case(b".tar") {
-        return Some(&name[dot - 3..]);
-    }
-    Some(&name[dot + 1..])
-}
-
 /// 给缺类型扩展名的 `name` 追加 `ext`；名字已含该扩展名段（`foo.7z.001` 之于 `7z`）、
 /// 或 `ext` 是网页扩展名（与 [`with_type_extension`] 同理）时返回 `None`。
 fn append_extension(name: &str, ext: &str) -> Option<String> {
-    if !needs_type_extension(name)
-        || ext.is_empty()
-        || ext.eq_ignore_ascii_case("html")
-        || ext.eq_ignore_ascii_case("htm")
-    {
-        return None;
-    }
-    let lower = name.to_ascii_lowercase();
-    let ext_lower = ext.to_ascii_lowercase();
-    if lower.ends_with(&format!(".{ext_lower}")) || lower.contains(&format!(".{ext_lower}.")) {
-        return None;
-    }
-    let base = name.trim().trim_end_matches('.');
-    if base.is_empty() {
-        return None;
-    }
-    let completed = sanitize_filename(&format!("{base}.{ext}"));
+    let completed = sanitize_filename(&append_type_extension(name, ext)?);
     (completed != name).then_some(completed)
 }
 
@@ -971,6 +928,10 @@ mod tests {
             complete("kernel", "linux-6.1.tar.gz").as_deref(),
             Some("kernel.tar.gz")
         );
+        assert_eq!(
+            complete("kernel", "镜像.TAR.GZ").as_deref(),
+            Some("kernel.TAR.GZ")
+        );
         assert_eq!(complete("foo.", "a.zip").as_deref(), Some("foo.zip"));
         // 探测已按 Content-Type 把脚本端点名换成真扩展名时照借。
         assert_eq!(complete("包", "download.zip").as_deref(), Some("包.zip"));
@@ -981,6 +942,8 @@ mod tests {
         // 参照名没有可信扩展名：脚本端点、网页、无扩展名 CDN 对象、版本号小数点。
         for reference in [
             "download.php",
+            "download.ASPX",
+            ".hidden",
             "page.html",
             "8a7b6c",
             "v1.2",

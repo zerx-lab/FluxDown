@@ -26,7 +26,8 @@ use crate::aria2;
 use crate::routes;
 use crate::server::{self, ApiRuntimeSwitches, ApiServerConfig};
 use crate::service::{
-    ApiError, ApiHost, LiveSpeed, TaskEvent, TaskEventKind, UNKNOWN_ENDPOINT_MESSAGE,
+    ApiError, ApiHost, CaptureReceipt, LiveSpeed, TaskEvent, TaskEventKind,
+    UNKNOWN_ENDPOINT_MESSAGE,
 };
 use fluxdown_protocol::daemon::{
     BtGuardEntriesAddParams, BtGuardEntriesListDto, BtGuardEntriesListParams, BtGuardEntryDto,
@@ -960,6 +961,8 @@ async fn download_batch_preserves_each_items_context_and_admission_order() {
         {
             "url": "https://a/1.zip",
             "filename": "one.zip",
+            "nameHints": { "pageTitle": "First report" },
+            "browserSource": { "pageUrl": "https://a/read", "firstUrl": "https://a/start" },
             "saveDir": "/first",
             "referrer": "https://a/",
             "cookies": "one=first",

@@ -21,14 +21,14 @@ use fluxdown_ui_downloads::{
     OfflineItem, SubmissionHooks, SubmitNotice, new_download_context_from_snapshot,
     new_download_targets, run_submission,
 };
-use fluxdown_ui_i18n::keys;
+use fluxdown_ui_i18n::{Translator, keys};
 use fluxdown_ui_offline::OfflineLink;
 use fluxdown_ui_shell::{AuxiliaryWindowView, auxiliary_window_options};
 use gpui::{App, AppContext as _, Global, WeakEntity, WindowBounds, px, size};
 use gpui_component::{Root, WindowExt as _};
 
 use crate::{
-    app::Desktop,
+    app::{CaptureSubmissionFailure, Desktop},
     downloads_port::AgentDownloadsPort,
     lifecycle,
     session::{PendingLostCaptureReceipts, SessionSignal, agent_body},
@@ -228,13 +228,34 @@ fn install_capture_failure_notices(cx: &mut App) {
                 break;
             }
         }
-    })
-    .detach();
+        CaptureSubmissionFailure::BatchUnknown { not_added: count } => {
+            let unknown = translator.text("captureBatchResultUnknown");
+            format!("{}\n{unknown}", not_added(count))
+        }
+    }
+}
+
+pub(super) fn post_capture_failure_toast(
+    target: gpui::AnyWindowHandle,
+    message: String,
+    cx: &mut App,
+) {
+    if let Err(error) = target.update(cx, |_, window, cx| {
+        let mut toast = toast::error(message);
+        if !window.is_visible() {
+            // Foreground requests can be denied by the window manager; don't expire
+            // the only feedback before the user can see it.
+            toast = toast.autohide(false);
+        }
+        super::bring_to_front(window, cx);
+        window.push_notification(toast, cx);
+    }) {
+        log::error!("could not display capture failure: {error:#}");
+    }
 }
 
 /// 订阅会话：待确认捕获出现 → 追加进新建下载表单（必要时打开）；启动时回放快照。
 pub fn install_captures(cx: &mut App) {
-    install_capture_failure_notices(cx);
     cx.set_global(CaptureDispatch::default());
     let mut interruptions = Desktop::global(cx)
         .client
@@ -243,35 +264,41 @@ pub fn install_captures(cx: &mut App) {
         .subscribe();
     cx.spawn(async move |cx| {
         loop {
+            let interruption = interruptions.borrow_and_update().clone();
+            if let Some(interruption) = interruption {
+                cx.update(|cx| {
+                    crate::windows::main::reveal(cx);
+                    let Some(main) = WindowRegistry::handle(cx, &WindowKey::Main) else {
+                        return;
+                    };
+                    let translator = Desktop::global(cx).translator.read(cx);
+                    let message = translator.text("downloadImportInterrupted");
+                    let notification = if let Some(url) = interruption.url {
+                        let copy_label = translator.text("copyUrl").to_owned();
+                        toast::error(format!("{message}\n{url}")).action(move |_, _, _| {
+                            let url = url.clone();
+                            gpui_component::button::Button::new("copy-interrupted-download")
+                                .label(copy_label.clone())
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        url.clone(),
+                                    ));
+                                })
+                        })
+                    } else {
+                        toast::error(message.to_owned())
+                    };
+                    if let Err(error) = main.update(cx, |_, window, cx| {
+                        window.push_notification(notification, cx);
+                    }) {
+                        log::error!("could not display download import interruption: {error:#}");
+                    }
+                });
+            }
             if interruptions.changed().await.is_err() {
                 log::debug!("download import notification channel closed");
                 break;
             }
-            let Some(source) = interruptions.borrow_and_update().clone() else {
-                continue;
-            };
-            cx.update(|cx| {
-                crate::windows::main::reveal(cx);
-                let Some(main) = WindowRegistry::handle(cx, &WindowKey::Main) else {
-                    return;
-                };
-                let translator = Desktop::global(cx).translator.read(cx);
-                let message = format!("{}\n{source}", translator.text("downloadImportInterrupted"));
-                let copy_label = translator.text("copyUrl").to_owned();
-                let notification = toast::error(message).action(move |_, _, _| {
-                    let source = source.clone();
-                    gpui_component::button::Button::new("copy-interrupted-download")
-                        .label(copy_label.clone())
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(source.clone()));
-                        })
-                });
-                if let Err(error) = main.update(cx, |_, window, cx| {
-                    window.push_notification(notification, cx);
-                }) {
-                    log::error!("could not display download import interruption: {error:#}");
-                }
-            });
         }
     })
     .detach();
@@ -309,7 +336,7 @@ pub fn install_captures(cx: &mut App) {
                 );
                 sync_targets(cx);
                 sync_categories(cx, body);
-                refresh_provisional_context(cx, body);
+                refresh_dialog_context(cx, body);
                 sync_duplicate_hint(cx, None);
                 sync_captures(cx, &body.pending_captures);
             }
@@ -318,10 +345,7 @@ pub fn install_captures(cx: &mut App) {
             // agent 先替换 daemon 快照再发布已连接，此时会话快照已带 daemon 数据。
             ServiceEvent::Agent(AgentEvent::DaemonConnectionChanged(connected)) => {
                 if *connected {
-                    let latest = Desktop::global(cx).session.read(cx).latest().cloned();
-                    if let Some(body) = latest.as_deref().and_then(agent_body) {
-                        refresh_provisional_context(cx, body);
-                    }
+                    refresh_latest_dialog_context(cx);
                 }
                 sync_duplicate_hint(cx, None);
             }
@@ -358,9 +382,16 @@ pub fn install_captures(cx: &mut App) {
                 sync_targets(cx);
             }
             ServiceEvent::Agent(AgentEvent::DaemonSnapshotReplaced(_)) => {
+                refresh_latest_dialog_context(cx);
                 sync_duplicate_hint(cx, None);
             }
             ServiceEvent::Agent(AgentEvent::Daemon(event)) => {
+                if matches!(
+                    event,
+                    DaemonEvent::ConfigChanged(_) | DaemonEvent::QueuesChanged(_)
+                ) {
+                    refresh_latest_dialog_context(cx);
+                }
                 sync_duplicate_hint(cx, Some(event));
             }
             _ => {}
@@ -504,28 +535,38 @@ pub(crate) fn sync_targets(cx: &mut App) {
     }
 }
 
-/// 表单按空环境打开后 daemon 已连上：以最新快照补投影保存目录 / 队列 / 线程数 / 代理等
-/// 默认值（只覆盖用户未改动的初值），之后不再跟随。
-fn refresh_provisional_context(cx: &mut App, snapshot: &AgentSnapshot) {
+fn refresh_latest_dialog_context(cx: &mut App) {
+    let latest = Desktop::global(cx).session.read(cx).latest().cloned();
+    if let Some(body) = latest.as_deref().and_then(agent_body) {
+        refresh_dialog_context(cx, body);
+    }
+}
+
+/// Fill all defaults once for a provisional form. After connecting, follow
+/// only the queue and User-Agent settings needed to validate link probes.
+fn refresh_dialog_context(cx: &mut App, snapshot: &AgentSnapshot) {
     if !snapshot.daemon_connected {
         return;
     }
-    let form = {
-        let dispatch = cx.global::<CaptureDispatch>();
-        if !dispatch.provisional {
-            return;
-        }
-        dispatch.form.as_ref().and_then(WeakEntity::upgrade)
-    };
+    let dispatch = cx.global::<CaptureDispatch>();
+    let provisional = dispatch.provisional;
+    let form = dispatch.form.as_ref().and_then(WeakEntity::upgrade);
     let (Some(form), Some(handle)) = (form, WindowRegistry::handle(cx, &WindowKey::NewDownload))
     else {
         return;
     };
-    let context = new_download_context_from_snapshot(snapshot);
+    let context = provisional.then(|| new_download_context_from_snapshot(snapshot));
     match handle.update(cx, |_, window, cx| {
-        form.update(cx, |form, cx| form.refresh_context(context, window, cx));
+        form.update(cx, |form, cx| {
+            if let Some(context) = context {
+                form.refresh_context(context, window, cx);
+            } else {
+                form.refresh_probe_settings(snapshot, window, cx);
+            }
+        });
     }) {
-        Ok(()) => cx.global_mut::<CaptureDispatch>().provisional = false,
+        Ok(()) if provisional => cx.global_mut::<CaptureDispatch>().provisional = false,
+        Ok(()) => {}
         Err(error) => log::debug!("view or window released before lifecycle update: {error:#}"),
     }
 }

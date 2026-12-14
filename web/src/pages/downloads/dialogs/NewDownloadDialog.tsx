@@ -129,7 +129,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const categoryHistoryValue = useAgent((snapshot) => snapshot.preferences.values[CATEGORY_SAVE_DIR_HISTORY_PREF], undefined)
   const categoryHistory = useMemo(() => readCategorySaveDirHistory(categoryHistoryValue), [categoryHistoryValue])
 
-  const [{ text, literalUrls }, setUrlDraft] = useState<UrlDraft>(() => ({
+  const [urlDraft, setUrlDraft] = useState<UrlDraft>(() => ({
     text: session.initialUrls.join('\n'),
     literalUrls: new Set(session.initialUrls),
   }))
@@ -417,7 +417,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         }
       }
       setUrlDraft((current) => {
-        const draft = appendLiteralEntries(current, fresh.map((capture) => captureEntry(capture.url, capture.fileName)))
+        const draft = appendLiteralEntries(current, fresh.map((capture) => captureEntry(capture.url, capture.fileName, capture.transactionId)))
         // An existing URL line can also be used to confirm this newly arrived capture.
         const literalUrls = new Set(draft.literalUrls)
         for (const capture of fresh) {
@@ -605,10 +605,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       setRenameDraft(null)
       setChecksum('')
     }
-    setUrlDraft({
-      text: retained.map(entryToText).join('\n'),
-      literalUrls: new Set(retained.map((entry) => entry.url)),
-    })
+    setUrlDraft(appendLiteralEntries({ text: '', literalUrls: new Set() }, retained))
   }
 
   const recordCaptureDelivery = (id: string, evidence?: CaptureDeliveryEvidence) => {
@@ -1113,13 +1110,18 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               spellCheck={false}
               autoFocus
               placeholder={t('newDownloadUrlPlaceholder')}
+              onInput={(event) => {
+                // React skips onChange when a selection is replaced with identical text.
+                if (event.currentTarget.value === text && urlDraft.prefills?.size) {
+                  const caret = event.currentTarget.selectionStart
+                  const inserted = (event.nativeEvent as InputEvent).data
+                  setUrlDraft((current) => editUrlDraft(current, text, caret, inserted))
+                }
+              }}
               onChange={(event) => {
-                const value = event.target.value
-                setUrlDraft((current) => {
-                  if (current.literalUrls.size === 0) return { ...current, text: value }
-                  const present = new Set(parseEntries(value, false).map((item) => item.url))
-                  return { text: value, literalUrls: new Set([...current.literalUrls].filter((url) => present.has(url))) }
-                })
+                const { value, selectionStart } = event.currentTarget
+                const inserted = (event.nativeEvent as InputEvent).data
+                setUrlDraft((current) => editUrlDraft(current, value, selectionStart, inserted))
               }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
@@ -1288,6 +1290,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                 autoCorrect="off"
                 autoCapitalize="none"
                 spellCheck={false}
+                onInput={(event) => {
+                  if (event.currentTarget.value === fileNameValue) setRenameDraft(fileNameValue)
+                }}
                 onChange={(event) => setRenameDraft(event.target.value)}
                 onBlur={(event) => {
                   // Keep the field blank while the user replaces its contents.

@@ -3737,7 +3737,7 @@
           "takeover"
         ],
         "summary": "查询接管事务状态",
-        "description": "与 NMH `capture_status` 一致，未知事务 ID 返回 `unknown`。\n鉴权方式与 `/download` 相同。",
+        "description": "与 NMH `capture_status` 一致：结局不明返回 `uncertain`，未知事务 ID 返回 `unknown`。\n鉴权方式与 `/download` 相同。",
         "operationId": "takeover_status",
         "requestBody": {
           "content": {
@@ -3933,6 +3933,26 @@
           "seriesTitle": {
             "type": "string",
             "default": ""
+          }
+        }
+      },
+      "BrowserSource": {
+        "type": "object",
+        "description": "Browser-observed navigation, independent from the transmitted HTTP Referer.",
+        "properties": {
+          "firstUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "pageUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
           }
         }
       },
@@ -4382,6 +4402,76 @@
           }
         }
       },
+      "CaptureNameHints": {
+        "type": "object",
+        "description": "Display-only naming candidates for the download confirmation form.",
+        "properties": {
+          "linkText": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pageTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CaptureReceipt": {
+        "type": "object",
+        "description": "Confirmed and uncertain results of a silent external capture, including\nthe untouched tail when the daemon stopped accepting requests.",
+        "required": [
+          "taskIds",
+          "accepted",
+          "createdCount",
+          "creationUnknown",
+          "rejected",
+          "unknown",
+          "unattempted"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "createdCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "creationUnknown": {
+            "type": "integer",
+            "description": "Accepted by an older daemon that did not report whether it inserted a task.",
+            "minimum": 0
+          },
+          "outcomeUnknown": {
+            "type": "boolean"
+          },
+          "rejected": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "taskIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "unattempted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unknown": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unsafeToReplay": {
+            "type": "boolean"
+          }
+        }
+      },
       "CaptureRefusal": {
         "type": "object",
         "required": [
@@ -4515,6 +4605,17 @@
               {
                 "$ref": "#/components/schemas/ArchiveMetadataDto",
                 "description": "Root metadata shared by all selected members, never per item."
+              }
+            ]
+          },
+          "browserSource": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BrowserSource",
+                "description": "Browser-observed navigation shared by all selected members."
               }
             ]
           },
@@ -4764,6 +4865,16 @@
               }
             ]
           },
+          "browserSource": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BrowserSource"
+              }
+            ]
+          },
           "cookies": {
             "type": "string"
           },
@@ -4802,6 +4913,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "nameHints": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CaptureNameHints",
+                "description": "Optional names observed by the browser. Never substitutes for `filename`."
+              }
             ]
           },
           "referrer": {
@@ -5035,6 +5157,10 @@
               "string",
               "null"
             ]
+          },
+          "nameIsHint": {
+            "type": "boolean",
+            "description": "Omitted or false means an explicitly provided `file_name`."
           },
           "saveDir": {
             "type": [

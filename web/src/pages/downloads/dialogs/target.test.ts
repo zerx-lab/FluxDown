@@ -24,6 +24,7 @@ import {
 } from './target'
 import type { CaptureDeliveryEvidence } from './target'
 import { mergeDevices } from '../model/devices'
+import { appendLiteralEntries, captureEntry, dispatchInput, editUrlDraft, parseUrlDraft } from './model'
 
 function link(over: Partial<LinkDeviceInfo>): LinkDeviceInfo {
   return { fingerprint: 'fp', name: 'Phone', online: true, pairedAt: 0, lastSeenAt: 0, revoked: false, ...over }
@@ -228,6 +229,51 @@ describe('远端保存目录校验', () => {
 })
 
 describe('下发参数', () => {
+  test('cloud and paired dispatch preserve browser intent across same-URL replacement and explicit rename', () => {
+    const url = 'https://example.test/file'
+    const fileName = 'browser.zip'
+    const original = { transactionId: 'first', url, fileName }
+    const replacement = { transactionId: 'second', url, fileName: 'new.pdf' }
+    const draft = appendLiteralEntries({ text: '', literalUrls: new Set() }, [captureEntry(url, fileName, original.transactionId)])
+    for (const pending of [original, replacement]) {
+      const [entry] = parseUrlDraft(draft, [pending]).entries
+      for (const rename of ['', pending.fileName]) {
+        const input = dispatchInput(entry, rename)
+        const expected = { url, fileName: pending.fileName, ...(rename ? {} : { nameIsHint: true }) }
+        expect(remoteDispatchParams('device', input, '')).toEqual({ toDevice: 'device', ...expected })
+        expect(linkDispatchParams('fp', input, '')).toEqual({ fingerprint: 'fp', ...expected })
+      }
+    }
+  })
+
+  for (const fileName of ['', 'report.zip']) test(`same-URL replacement dispatches its hint for an untouched URL with initial name "${fileName}"`, () => {
+    const url = 'https://example.test/report.zip'
+    const original = captureEntry(url, fileName, 'original')
+    const replacement = { transactionId: 'replacement', url, fileName: 'new.pdf' }
+    const empty = { text: '', literalUrls: new Set<string>() }
+    const generated = appendLiteralEntries(empty, [original])
+    expect(generated.text).toBe(url)
+
+    const urlEdited = editUrlDraft(generated, url, url.length, url)
+    const withOutput = (out: string) => {
+      const suffix = `\n  out=${out}`
+      return editUrlDraft(generated, url + suffix, url.length + suffix.length, suffix)
+    }
+    for (const [draft, expectedName] of [
+      [generated, { fileName: 'new.pdf', nameIsHint: true }],
+      [urlEdited, {}],
+      [withOutput(''), {}],
+      [withOutput('manual.pdf'), { fileName: 'manual.pdf' }],
+      [{ ...empty, text: url }, {}],
+    ] as const) {
+      const appended = appendLiteralEntries(draft, [captureEntry(url, replacement.fileName, replacement.transactionId)])
+      const [entry] = parseUrlDraft(appended, [replacement]).entries
+      const input = dispatchInput(entry, '')
+      expect(remoteDispatchParams('device', input, '')).toEqual({ toDevice: 'device', url, ...expectedName })
+      expect(linkDispatchParams('fp', input, '')).toEqual({ fingerprint: 'fp', url, ...expectedName })
+    }
+  })
+
   test('空目录省略 saveDir；空文件名省略 fileName', () => {
     expect(remoteDispatchParams('d', { url: 'http://x/a', fileName: ' ' }, '')).toEqual({ toDevice: 'd', url: 'http://x/a' })
     expect(remoteDispatchParams('d', { url: 'u', fileName: 'a.bin' }, ' /dl ')).toEqual({

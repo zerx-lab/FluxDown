@@ -52,6 +52,25 @@ impl LinkAuthReason {
     }
 }
 
+/// Confirmed and uncertain results of a silent external capture, including
+/// the untouched tail when the daemon stopped accepting requests.
+#[derive(Debug, Default, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureReceipt {
+    pub task_ids: Vec<String>,
+    pub accepted: usize,
+    pub created_count: usize,
+    /// Accepted by an older daemon that did not report whether it inserted a task.
+    pub creation_unknown: usize,
+    pub rejected: usize,
+    pub unknown: usize,
+    pub unattempted: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outcome_unknown: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unsafe_to_replay: bool,
+}
+
 /// API 操作错误。由 HTTP 层映射为响应状态码。
 ///
 /// # Examples
@@ -679,8 +698,9 @@ pub trait ApiHost: Send + Sync {
         url: &str,
         save_dir: Option<&str>,
         file_name: Option<&str>,
+        name_is_hint: bool,
     ) -> Result<String, ApiError> {
-        let _ = (fingerprint, url, save_dir, file_name);
+        let _ = (fingerprint, url, save_dir, file_name, name_is_hint);
         Err(link_unsupported())
     }
 }

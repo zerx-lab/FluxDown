@@ -511,6 +511,7 @@ export interface RemoteDispatchParams {
   toDevice: string;
   url: string;
   fileName?: string;
+  nameIsHint?: boolean;
   /** 省略 = 目标设备默认目录；给出时须为目标路径风格的绝对路径。 */
   saveDir?: string;
 }
@@ -637,6 +638,7 @@ export interface LinkDispatchParams {
   fingerprint: string;
   url: string;
   fileName?: string;
+  nameIsHint?: boolean;
   /** 省略 = 目标设备默认目录。 */
   saveDir?: string;
 }

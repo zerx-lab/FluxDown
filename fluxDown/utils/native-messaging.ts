@@ -23,8 +23,9 @@
 import { browser } from "wxt/browser";
 import { CaptureReceiptBatch } from "./capture-receipts";
 import { recordConnectionDiagnostic } from "./connection-diagnostics";
+import type { DownloadNameHints } from "./download-name-hints";
 import type { NmhPortLike } from "./nmh-dedicated";
-import { createSharedChannel } from "./nmh-shared";
+import { captureReceipt, createSharedChannel, hasUnknownCaptureOutcome, type CaptureReceipt as CaptureCounts } from "./nmh-shared";
 import { sendNmhBatch } from "./nmh-download-batch";
 
 export const NMH_NAME = "com.fluxdown.nmh";
@@ -55,9 +56,18 @@ export type RequestBody =
   | { kind: "formData"; fields: Record<string, string[]> }
   | { kind: "raw"; bytesB64: string; contentType?: string };
 
+/** Provenance from the browser's download flow; not HTTP referrer or replay inputs. */
+export interface BrowserDownloadSource {
+  pageUrl?: string;
+  firstUrl?: string;
+}
+
 export interface DownloadRequest {
   url: string;
   filename?: string;
+  /** Optional alternatives collected from the same browser interaction; never override filename. */
+  nameHints?: DownloadNameHints;
+  browserSource?: BrowserDownloadSource;
   referrer?: string;
   cookies?: string;
   headers?: Record<string, string>;
@@ -89,6 +99,13 @@ export interface RemoteCaptureTarget {
 
 export interface ApiResponse {
   success: boolean;
+  /** Known partial acceptance also prohibits replay, without implying lost replies. */
+  unsafeToReplay?: true;
+  captureReceipt?: CaptureCounts;
+  /** Confirmed acceptance across a batch, including any earlier chunks. */
+  acceptedBatchItems?: number;
+  /** Number of requests that never reached the daemon, including later chunks. */
+  skippedBatchItems?: number;
   message?: string;
   taskId?: string;
   /**
@@ -112,8 +129,8 @@ export interface ApiResponse {
 }
 
 /**
- * 批量下载条目——nmhSendBatchDownloadRequest 的入参形状，字段名与单条
- * DownloadRequest 完全一致，经 toBatchWireItem 精简后随 batch_download
+ * 批量下载条目——nmhSendBatchDownloadRequest 的入参形状，沿用单条字段名，
+ * 不承载单次浏览器点击的 nameHints；经 toBatchWireItem 精简后随 batch_download
  * action 一次性发出（含 method/body：与单条协议同构，App 侧按 URL 缓存恢复）。
  */
 export type BatchDownloadItem = DownloadRequest;
@@ -168,12 +185,14 @@ async function sendMessage(
   timeoutMs: number = REQUEST_TIMEOUT_MS,
 ): Promise<ApiResponse> {
   const reply = await shared.send(action, payload, timeoutMs);
+  const receipt = captureReceipt(reply.data);
   const malformedDownload =
     (action === "download" || action === "batch_download") && typeof reply.success !== "boolean";
-  const uncertain = reply.data && typeof reply.data === "object" &&
-    "deliveryStatus" in reply.data && reply.data.deliveryStatus === "uncertain";
+  const uncertain = malformedDownload || hasUnknownCaptureOutcome(reply.data, receipt);
   return {
     success: reply.success === true,
+    unsafeToReplay: receipt?.unsafeToReplay,
+    captureReceipt: receipt,
     message: typeof reply.message === "string" ? reply.message : undefined,
     taskId: typeof reply.taskId === "string" ? reply.taskId : undefined,
     tasks: Array.isArray(reply.tasks) ? (reply.tasks as TaskBrief[]) : undefined,
@@ -211,7 +230,7 @@ async function sendDownloadAction(
     recordConnectionDiagnostic({ event: "native.retry", action, detail: result.message });
     result = await sendMessage(action, payload, DOWNLOAD_RECEIPT_TIMEOUT_MS);
   }
-  if (!result.success && !result.deliveryNotSent && (
+  if (!result.success && !result.deliveryNotSent && !result.captureReceipt && (
     result.message === undefined ||
     result.message === "port disconnected" ||
     result.message === "timeout" ||
@@ -265,6 +284,7 @@ function toBatchWireItem(item: BatchDownloadItem): Record<string, any> {
   const wire: Record<string, any> = { url: item.url };
   if (item.audioUrl) wire.audioUrl = item.audioUrl;
   if (item.filename) wire.filename = item.filename;
+  if (item.browserSource) wire.browserSource = item.browserSource;
   const referrer = sanitizeReferrer(item.referrer);
   if (referrer) wire.referrer = referrer;
   if (item.cookies) wire.cookies = item.cookies;
@@ -333,6 +353,7 @@ async function nmhSendBatchDownloadLegacy(
   const failed = results.length - succeeded;
   const receipts = new CaptureReceiptBatch(items.length);
   let deliveryUncertain: true | undefined;
+  let unsafeToReplay: true | undefined;
   results.forEach((result, itemIndex) => {
     if (result.status !== "fulfilled") {
       deliveryUncertain = true;
@@ -346,7 +367,7 @@ async function nmhSendBatchDownloadLegacy(
   });
   const data = receipts.data();
 
-  if (succeeded === 0) {
+  if (deliveryUncertain || unsafeToReplay || succeeded === 0) {
     const firstError = results.find(
       (r) =>
         (r.status === "fulfilled" && !r.value.success) ||
@@ -358,13 +379,18 @@ async function nmhSendBatchDownloadLegacy(
         : firstError?.status === "rejected"
           ? String(firstError.reason)
           : "All items failed";
-    return { success: false, message: `Batch failed: ${message}`, data, deliveryUncertain };
+    return {
+      success: false, message: `Batch failed: ${message}`, data, deliveryUncertain,
+      unsafeToReplay: succeeded > 0 ? true : unsafeToReplay,
+      acceptedBatchItems: succeeded || undefined,
+      skippedBatchItems: unattempted || undefined,
+    };
   }
 
   return {
     success: true,
+    acceptedBatchItems: succeeded,
     data,
-    deliveryUncertain,
     message:
       failed > 0
         ? `${succeeded}/${results.length} items sent (${failed} failed)`
