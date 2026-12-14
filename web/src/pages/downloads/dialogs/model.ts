@@ -3,8 +3,10 @@
 
 import { emptyHints, joinContinuations, parseCommand, rustTrim, startsWithLink } from './aria2c'
 import type { ParsedInput, RequestHints } from './aria2c'
-import type { CaptureResolveParams, CreateTaskItem, CreateTaskRequest, PendingCaptureDto } from '../../../lib/rpc'
+import type { CaptureResolveParams, CategoryRouteDto, CreateTaskItem, CreateTaskRequest, DaemonPreflightCreateParams, DaemonPreflightCreateResult, PendingCaptureDto } from '../../../lib/rpc'
 import { MAX_TASK_SEGMENTS } from '../../../lib/threadsRisk'
+import { routeBaseDir } from '../../../lib/categoryRoute'
+import { LOCAL_TARGET } from './target'
 
 /** 一条解析出的下载条目（aria2 风格：URL + 可选 `out=` / `checksum=` 选项行）。 */
 export interface UrlEntry {
@@ -143,6 +145,54 @@ export function captureNameSuggestions(
     suggestions.push({ label, fileName, extension: extension ? fileName.slice(-extension.length) : referenceExtension(fileName) })
   }
   return suggestions
+}
+
+/** Match capture.resolve name precedence. An anonymous probe does not identify a captured response. */
+export function preflightFileName(
+  entry: UrlEntry | undefined, rename: string, capturedName: string | undefined, probeName: string,
+): Pick<DaemonPreflightCreateParams, 'fileName' | 'nameHint'> {
+  if (!entry) return { fileName: '' }
+  const fileName = rename || entry.fileName
+  if (capturedName === undefined) return { fileName: fileName || probeName }
+  return explicitCaptureName(entry, fileName, rename)
+    ? { fileName, nameHint: capturedName }
+    : { fileName: capturedName }
+}
+
+/** Advisory lookups are only available on the server the web UI controls. */
+export function draftPreflight({
+  visible, target, url, fileName, saveDir, offeredDir, route, nameHint, captured = false,
+}: {
+  visible: boolean
+  target: string
+  url: string
+  fileName: string
+  saveDir: string
+  offeredDir: string
+  route: CategoryRouteDto | null
+  nameHint?: string
+  captured?: boolean
+}): DaemonPreflightCreateParams | null {
+  if (!visible || target !== LOCAL_TARGET || !(isHttpUrl(url) || asciiLower(url.slice(0, 6)) === 'ftp://')) return null
+  // The agent owns the route snapshot for each capture. Auto can change its destination.
+  if (captured && route) return { url, fileName: '', saveDir: '' }
+  const base = route ? routeBaseDir(route, saveDir, offeredDir) : saveDir.trim()
+  return {
+    url, fileName: base ? fileName : '', saveDir: base,
+    ...(base && fileName && nameHint && { nameHint }),
+    ...(route && { categoryRoute: route }),
+  }
+}
+
+export async function checkDraftPreflight(
+  params: DaemonPreflightCreateParams,
+  check: (params: DaemonPreflightCreateParams) => Promise<DaemonPreflightCreateResult>,
+  signal: AbortSignal,
+  publish: (result: DaemonPreflightCreateResult) => void,
+): Promise<void> {
+  // An older host may not implement the advisory RPC.
+  const result = await check(params).catch(() => null)
+  if (result && !signal.aborted) publish(result)
 }
 
 const LEADING_URL = /^(?:https?|ftp):\/\/\S+/i
@@ -584,10 +634,14 @@ export function dispatchInput(entry: UrlEntry, rename: string) {
     : { url: entry.url, fileName, nameIsHint: true }
 }
 
+function explicitCaptureName(entry: UrlEntry, fileName: string, rename: string): boolean {
+  return !!rustTrim(fileName) && (!!rename || !entry.hintTransactionId)
+}
+
 export function captureResolveParams(
   transactionId: string, entry: UrlEntry, request: CreateTaskRequest, rename: string, disableCategoryRoute: boolean,
 ): CaptureResolveParams {
-  const fileNameExplicit = !!request.fileName && (!!rename || !entry.hintTransactionId)
+  const fileNameExplicit = explicitCaptureName(entry, request.fileName ?? '', rename)
   return {
     transactionId, accepted: true, disableCategoryRoute, fileNameExplicit,
     // The agent supplies the original name for this transaction, never a stale prefill.

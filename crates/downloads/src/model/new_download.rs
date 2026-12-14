@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fluxdown_protocol::{
-    CreateTaskItem, CreateTaskRequest, MAX_TASK_SEGMENTS, OfflineHttpRequestDto, PendingCaptureDto,
+    CategoryRouteDto, CreateTaskItem, CreateTaskRequest, MAX_TASK_SEGMENTS, OfflineHttpRequestDto,
+    PendingCaptureDto, TaskCreatePreflightParams,
 };
 
 use crate::submission::OfflineItem;
@@ -51,6 +52,36 @@ pub(crate) fn capture_entry(url: &str, file_name: &str) -> UrlEntry {
         },
         checksum: String::new(),
     }
+}
+
+/// Send the submission base and let the host route the completed filename.
+/// An empty name or directory still permits the daemon to check for an active duplicate.
+pub(crate) fn preflight_params(
+    entry: &UrlEntry,
+    file_name: &str,
+    directory: &str,
+    offered_directory: &str,
+    route: Option<&CategoryRouteDto>,
+) -> Option<TaskCreatePreflightParams> {
+    let (scheme, _) = entry.url.split_once("://")?;
+    if !["http", "https", "ftp"]
+        .into_iter()
+        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+    {
+        return None;
+    }
+    let route = route.filter(|route| route.follows(directory, offered_directory));
+    let save_dir = route.map_or_else(
+        || directory.trim().to_owned(),
+        |route| route.base_dir(directory, offered_directory),
+    );
+    Some(TaskCreatePreflightParams {
+        url: entry.url.clone(),
+        file_name: file_name.to_owned(),
+        save_dir,
+        name_hint: String::new(),
+        category_route: route.cloned(),
+    })
 }
 
 /// 百分号解码为字节；非法 `%` 序列按字面保留。
@@ -844,12 +875,13 @@ pub(crate) fn build_offline_items(
 mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
 
-    use fluxdown_protocol::PendingCaptureDto;
+    use fluxdown_protocol::{CategoryRouteDto, CategoryRuleDto, PendingCaptureDto};
 
     use super::{
         DraftOptions, OfflineDraft, ProxyChoice, ThreadChoice, UrlEntry, append_entries,
         build_offline_items, build_requests, capture_entry, captured_referrer, checksum_spec,
         custom_segments, detect_ua_preset, manual_proxy_url, parse_entries, parse_input,
+        preflight_params,
     };
 
     #[test]
@@ -964,6 +996,34 @@ mod tests {
             has_cookies: false,
             header_names: Vec::new(),
         }
+    }
+
+    #[test]
+    fn preflight_uses_the_current_routed_or_manually_chosen_directory() {
+        let route = CategoryRouteDto {
+            rules: vec![CategoryRuleDto {
+                match_mode: "extension".to_owned(),
+                extensions: vec!["pdf".to_owned()],
+                save_dir: "/projects".to_owned(),
+                ..CategoryRuleDto::default()
+            }],
+            ..CategoryRouteDto::default()
+        };
+        let entry = entry_of("https://a.example/get?id=123");
+        let routed =
+            preflight_params(&entry, "公告.pdf", "/downloads", "/downloads", Some(&route)).unwrap();
+        assert_eq!(routed.save_dir, "/downloads");
+        assert_eq!(routed.category_route.as_ref(), Some(&route));
+
+        // A formerly routed directory no longer applies after an edit changes the extension.
+        let changed =
+            preflight_params(&entry, "公告.txt", "/projects", "/downloads", Some(&route)).unwrap();
+        assert_eq!(changed.save_dir, "/downloads");
+
+        // Selecting a directory manually must be honored even if it is a routing destination.
+        let manual =
+            preflight_params(&entry, "公告.txt", " /projects ", "/downloads", None).unwrap();
+        assert_eq!(manual.save_dir, "/projects");
     }
 
     fn entry_of(url: &str) -> UrlEntry {

@@ -1,7 +1,7 @@
 // 各方法的 params / 非 DTO 结果类型（按 wire 名归类）。
 // daemon 端的 id 参数在服务端带别名（`id` / `taskId` / `queueId` / `groupId` 等价），这里统一用语义名。
 
-import type { PowerAction, PowerLowSpeedCondition, RemoteTaskDto, SyncAcceptAction, SyncCollectionPolicyDto } from './agent';
+import type { CategoryRouteDto, PowerAction, PowerLowSpeedCondition, RemoteTaskDto, SyncAcceptAction, SyncCollectionPolicyDto } from './agent';
 import type { JsonValue } from './common';
 import type { RpcErrorData } from './error';
 import type { ComponentKind, ComponentStatusDto } from './plugin';
@@ -12,6 +12,20 @@ import type { CreateTaskRequest, DownloadRequest } from './task';
 
 export interface TaskIdParams {
   taskId: string;
+}
+
+export interface DaemonPreflightCreateParams {
+  url: string;
+  fileName: string;
+  saveDir: string;
+  nameHint?: string;
+  categoryRoute?: CategoryRouteDto;
+}
+
+export interface DaemonPreflightCreateResult {
+  activeDuplicate: boolean;
+  /** Null or omitted when the daemon cannot check the destination. */
+  fileConflict?: boolean | null;
 }
 
 /** `daemon.task.seedLocal`：把守护进程所在机器上已有的文件 / 目录登记为已完成 BT 任务并做种。 */

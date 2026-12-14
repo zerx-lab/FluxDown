@@ -1,6 +1,12 @@
 import { describe, expect, test } from 'bun:test'
-import { activeRename, appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, captureNameSuggestions, capturedReferrer, captureResolveParams, downloadFileName, editUrlDraft, parseEntries, parseManualInput, parseUrlDraft } from './model'
+import {
+  activeRename, appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry,
+  captureNameSuggestions, captureResolveParams, capturedReferrer, checkDraftPreflight, downloadFileName,
+  draftPreflight, editUrlDraft, parseEntries, parseManualInput, parseUrlDraft, preflightFileName,
+} from './model'
 import type { DraftOptions } from './model'
+import type { DaemonPreflightCreateResult } from '../../../lib/rpc'
+import { LOCAL_TARGET } from './target'
 
 describe('captureEntry', () => {
   test('省略与 URL 末段（含百分号解码后）相同的 out=', () => {
@@ -61,6 +67,68 @@ describe('captureNameSuggestions', () => {
     expect(captureNameSuggestions({ ...capture, fileName: '', nameHints })).toEqual([
       { label: 'downloadNameFromLinkText', fileName: 'تقرير gpj.exe', extension: '.exe' },
     ])
+  })
+})
+
+describe('draft preflight', () => {
+  const draft = {
+    visible: true,
+    target: LOCAL_TARGET,
+    url: 'https://example.test/fetch',
+    fileName: 'Notice.pdf',
+    saveDir: '/downloads',
+    offeredDir: '/downloads',
+    route: null,
+  }
+
+  test('uses the routed destination but respects explicit directories', () => {
+    const route = { rules: [{ matchMode: 'extension', extensions: ['pdf'], saveDir: '\\\\nas\\team\\  公告' }] }
+    expect(draftPreflight({ ...draft, route, fileName: 'project/公告.pdf' })).toEqual({
+      url: draft.url, saveDir: '/downloads', fileName: 'project/公告.pdf', categoryRoute: route,
+    })
+    expect(draftPreflight({ ...draft, route, fileName: '公告', nameHint: 'scan.pdf' })).toEqual({
+      url: draft.url, saveDir: '/downloads', fileName: '公告', nameHint: 'scan.pdf', categoryRoute: route,
+    })
+    expect(draftPreflight({ ...draft, route, fileName: 'Notice.txt', saveDir: '\\\\nas\\team\\  公告' })?.saveDir).toBe('/downloads')
+    expect(draftPreflight({ ...draft, saveDir: ' /chosen path ' })?.saveDir).toBe('/chosen path')
+    expect(draftPreflight({ ...draft, saveDir: '  ', nameHint: 'scan.pdf' })).toEqual({ url: draft.url, fileName: '', saveDir: '' })
+  })
+
+  test('checks a capture only for duplicate URLs when the agent can still route it', () => {
+    const route = { rules: [{ matchMode: 'extension', extensions: ['pdf'], saveDir: '/papers' }] }
+    const captureDraft = { ...draft, captured: true, saveDir: '/papers', nameHint: 'scan.pdf' }
+    expect(draftPreflight({ ...captureDraft, route })).toEqual({ url: draft.url, fileName: '', saveDir: '' })
+    expect(draftPreflight({ ...captureDraft, route: null })).toEqual({
+      url: draft.url, fileName: draft.fileName, saveDir: '/papers', nameHint: 'scan.pdf',
+    })
+  })
+
+  test('does not probe while hidden, in a batch, or targeting a dispatch-only device', () => {
+    expect(draftPreflight({ ...draft, visible: false })).toBeNull()
+    expect(draftPreflight({ ...draft, url: '' })).toBeNull()
+    expect(draftPreflight({ ...draft, url: 'magnet:?xt=urn:btih:123' })).toBeNull()
+    expect(draftPreflight({ ...draft, target: 'cloud:device' })).toBeNull()
+    expect(draftPreflight({ ...draft, target: 'link:device' })).toBeNull()
+  })
+
+  test('ignores an old in-flight reply after an edit and stays silent on old hosts', async () => {
+    const params = { url: draft.url, fileName: 'Old name.pdf', saveDir: '/old' }
+    let resolveOld!: (result: DaemonPreflightCreateResult) => void
+    const old = new Promise<DaemonPreflightCreateResult>((resolve) => {
+      resolveOld = resolve
+    })
+    const cancel = new AbortController()
+    const shown: DaemonPreflightCreateResult[] = []
+    const show = (result: DaemonPreflightCreateResult) => shown.push(result)
+    const pending = checkDraftPreflight(params, () => old, cancel.signal, show)
+    cancel.abort()
+    const current = { url: draft.url, fileName: draft.fileName, saveDir: '/projects' }
+    const { signal } = new AbortController()
+    await checkDraftPreflight(current, async () => ({ activeDuplicate: true }), signal, show)
+    resolveOld({ activeDuplicate: false, fileConflict: true })
+    await pending
+    await checkDraftPreflight(current, async () => { throw new Error('Method not found') }, signal, show)
+    expect(shown).toEqual([{ activeDuplicate: true }])
   })
 })
 
@@ -131,6 +199,28 @@ describe('buildRequests', () => {
         fileNameExplicit: explicit, request: { url, fileName: explicit ? fileName : '' },
       })
     }
+  })
+
+  test('preflight uses the same capture name and extension reference as submission', () => {
+    const previous = { transactionId: capture.transactionId, fileName: 'old choice.zip' }
+    const pending = { ...capture, transactionId: 'replacement', fileName: 'current.pdf' }
+    const [entry] = parseUrlDraft(original, [pending]).entries
+    const rename = activeRename(previous, pending) ?? ''
+    expect(preflightFileName(entry, rename, pending.fileName, 'anonymous.zip')).toEqual({ fileName: 'current.pdf' })
+    expect(preflightFileName(entry, rename, '', 'anonymous.zip')).toEqual({ fileName: '' })
+
+    const text = `${url}\n  out=project/公告`
+    const out = editUrlDraft(original, text, text.length, 'project/公告')
+    const [explicit] = parseUrlDraft(out, [pending]).entries
+    const [request] = buildRequests([explicit], { ...options, saveDir: '/chosen' })
+    const params = captureResolveParams(pending.transactionId, explicit, request, '', true)
+    expect(draftPreflight({
+      visible: true, target: LOCAL_TARGET, url, saveDir: request.saveDir ?? '', offeredDir: '/dl',
+      captured: true, route: null, ...preflightFileName(explicit, '', pending.fileName, 'anonymous.zip'),
+    })).toEqual({ url, saveDir: '/chosen', fileName: params.request?.fileName, nameHint: 'current.pdf' })
+    expect(preflightFileName(explicit, 'Notice', pending.fileName, 'anonymous.zip')).toEqual({
+      fileName: 'Notice', nameHint: 'current.pdf',
+    })
   })
 
   test('unrelated edits, command continuations and retries preserve only untouched browser hints', () => {

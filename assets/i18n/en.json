@@ -148,6 +148,8 @@
   "installAndRestart": "Install & Restart",
   "newDownload": "New Download",
   "newTask": "New Task",
+  "downloadPreflightDuplicate": "This link is already in an unfinished download.",
+  "downloadPreflightFileExists": "An item with this name already exists in the save folder.",
   "downloadSortCompletedAt": "Completion time",
   "searchPlaceholder": "Search tasks or settings...",
   "searchTasksPlaceholder": "Search tasks...",
