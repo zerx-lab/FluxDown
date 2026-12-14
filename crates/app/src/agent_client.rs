@@ -372,6 +372,21 @@ impl AgentClient {
         let commands = self.commands.clone();
         let method_name = method_name.to_owned();
         Box::pin(async move {
+            let receipt = method::dispatch_task_id_pointer(&method_name);
+            let not_sent = |error: RpcErrorData| {
+                if receipt.is_some() {
+                    error.confirm_dispatch_rejection()
+                } else {
+                    error
+                }
+            };
+            let uncertain = |error: RpcErrorData| {
+                if receipt.is_some() && error.is_dispatch_delivery_uncertain() {
+                    RpcErrorData::dispatch_delivery_uncertain()
+                } else {
+                    error
+                }
+            };
             let params = params
                 .map(serde_json::to_value)
                 .transpose()
@@ -1823,6 +1838,17 @@ fn reply_lost_error() -> RpcErrorData {
 
 fn internal_error() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::Internal, false)
+}
+
+fn dispatch_rpc_error(error: fluxdown_protocol::RpcErrorObject) -> RpcErrorData {
+    if error.is_dispatch_delivery_uncertain() {
+        RpcErrorData::dispatch_delivery_uncertain()
+    } else {
+        error.data.unwrap_or_else(|| {
+            RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
+                .confirm_dispatch_rejection()
+        })
+    }
 }
 
 fn protocol_error() -> RpcErrorData {

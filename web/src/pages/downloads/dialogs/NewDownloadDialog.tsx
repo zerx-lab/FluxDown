@@ -530,7 +530,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setUrlDraft(appendLiteralEntries({ text: '', literalUrls: new Set() }, retained))
   }
 
-  /** 逐条下发到云账号设备 / 已配对设备；成功的从文本框移除，失败的保留并逐条显示原因。 */
+  /** Keep only proven refusals and unsent entries available to retry. */
   const submitRemote = async (remote: RemoteTarget) => {
     setNotice(null)
     setFailureOverflow(0)
@@ -552,6 +552,13 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     if (remoteAbort.current !== controller) return
     remoteAbort.current = null
     setProgress(null)
+    if (summary.uncertain > 0) {
+      toast.key('dispatchDeliveryUncertain', 'warning')
+      if (!summary.failed.length && !summary.unsent.length) {
+        closeNewDownload()
+        return
+      }
+    }
     if (summary.unsent.length > 0) {
       setNotice(t('importCancelled', { added: summary.ok.toLocaleString(), total: entries.length.toLocaleString() }))
     }
@@ -562,7 +569,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       return
     }
     const failed = summary.failed.map(({ item, reason }) => ({ entry: item, key: accountErrorKey(reason) }))
-    if (summary.unsent.length === 0 && summary.ok > 0) {
+    if (summary.uncertain === 0 && summary.unsent.length === 0 && summary.ok > 0) {
       toast.key('downloadToPartial', 'warning', { ok: summary.ok, failed: failed.length, device: remote.name })
     }
     retryEntries([...failed.map((item) => item.entry), ...summary.unsent])

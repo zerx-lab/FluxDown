@@ -1,11 +1,27 @@
 package com.fluxdown.app.ui
 
 import com.fluxdown.core.model.Category
+import com.fluxdown.core.model.Task
+import com.fluxdown.core.model.TaskStatus
 import com.fluxdown.fluxui.icons.FluxIcons
 import org.junit.Assert.assertSame
 import org.junit.Test
 
 class TaskVisualsTest {
+    @Test
+    fun directoryOverridesMisleadingExtensionAndMagnetFallback() {
+        val task = Task(
+            taskId = "t", url = "magnet:?xt=urn:btih:1", originUrl = "", fileName = "Season.mkv", saveDir = "/d",
+            status = TaskStatus.Completed, downloadedBytes = 1, totalBytes = 1,
+        )
+        val video = builtin("video")
+        val directory = task.copy(isDirectory = true)
+        assertSame(FluxIcons.Film, video.tileIcon(task))
+        assertSame(FluxIcons.Folder, video.tileIcon(directory))
+        assertSame(FluxIcons.Magnet, null.tileIcon(task.copy(fileName = "seed.torrent")))
+        assertSame(FluxIcons.Folder, null.tileIcon(directory.copy(fileName = "seed.torrent")))
+    }
+
     private fun builtin(type: String) = Category.BUILTIN.first { it.builtinType == type }
 
     @Test

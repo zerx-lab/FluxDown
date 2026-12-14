@@ -4,7 +4,7 @@
 //! - **响应端**：兼容 API 的 `/ping`（`linkFingerprint` / `linkProtocol`）、`pair/hello`、
 //!   `pair/reveal`、`pair/confirm`、数据面 `link/tasks` / `link/info` / `link/unpair`（v2：请求与
 //!   响应都封装）；入站配对请求（揭示被受理后）进快照 / 事件，由 `agent.link.approve` 决定；
-//!   接单时按契约做目录回退（非本机风格绝对路径 → 本机默认目录；带目录建任务失败 → 去掉目录重试）。
+//!   非本机风格的接收目录回退到本机默认目录；每个接收请求只尝试创建一次。
 //! - **发起端**：mDNS 发现（`LinkDiscoveredChanged`）、手动地址探测、配对（SAS 由 UI 核对）、
 //!   解除配对（尽力通知在线对端）、重命名、在线探测（`LinkDeviceInfo.online` 真实值）、下发任务、
 //!   经已认证链路与对端双向交换设备信息（名称 / 回连地址 / 云设备 ID / 目录 / 路径风格）。
@@ -30,8 +30,8 @@ use fluxdown_api::service::{ApiError, LinkAuthReason, link_unsupported};
 use fluxdown_link::pairing::{CODE_TTL_SECS, DECISION_WINDOW_SECS};
 use fluxdown_link::{
     DiscoveredPeer, DiscoveryKind, LINK_CONTROL_VERSION, LINK_PROTOCOL_VERSION, LinkEngineEvent,
-    LinkError, LinkManager, LinkOptions, LinkResult, PairConfirmOutcome, PeerAddress, PeerInfo,
-    SelfInfo, WireHello, WireReveal,
+    LinkError, LinkManager, LinkOptions, LinkResult, LinkTaskRefusal, PairConfirmOutcome,
+    PeerAddress, PeerInfo, SelfInfo, WireHello, WireReveal,
 };
 use fluxdown_protocol::{
     AgentEvent, ApplicationErrorCode, CreateTaskRequest, DaemonCreateTaskParams, ErrorReason,
@@ -49,7 +49,7 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::storage::{AgentLinkStorage, devices_with_online, local_path_style_text};
-use crate::daemon_client::DaemonClient;
+use crate::daemon_client::{DaemonCallFailure, DaemonClient};
 use crate::event_hub::AgentEventHub;
 use crate::state::{AgentState, StateStore};
 
@@ -87,6 +87,32 @@ pub(crate) fn refresh_request_ttls(requests: &mut [LinkPairingRequestDto]) {
     }
 }
 
+pub enum LinkTaskCreateError {
+    /// The receiver can prove that no task was created.
+    Refused(LinkTaskRefusal),
+    /// The receiver cannot prove that no task was created.
+    Unconfirmed(ApiError),
+}
+
+impl From<DaemonCallFailure> for LinkTaskCreateError {
+    fn from(error: DaemonCallFailure) -> Self {
+        match error {
+            DaemonCallFailure::NotSent(_) => Self::Refused(LinkTaskRefusal::DaemonNotSent),
+            // For daemon.task.create, InvalidArgument comes from validation before
+            // the engine attempts to create a task. Other replies are not proof.
+            DaemonCallFailure::Rejected(error)
+                if error
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data.code == ApplicationErrorCode::InvalidArgument) =>
+            {
+                Self::Refused(LinkTaskRefusal::DaemonValidation)
+            }
+            other => Self::Unconfirmed(crate::api_host::object_error(other.into_object())),
+        }
+    }
+}
+
 /// 本机建下载任务的入口（生产实现走 daemon；测试注入记录型实现）。
 #[async_trait]
 pub trait LinkTaskCreator: Send + Sync {
@@ -96,7 +122,7 @@ pub trait LinkTaskCreator: Send + Sync {
         request: CreateTaskRequest,
         name_is_hint: bool,
         category_route: Option<fluxdown_protocol::CategoryRouteDto>,
-    ) -> Result<String, ApiError>;
+    ) -> Result<String, LinkTaskCreateError>;
 }
 
 /// 经 daemon JSON-RPC 创建任务。
@@ -118,10 +144,10 @@ impl LinkTaskCreator for DaemonTaskCreator {
         request: CreateTaskRequest,
         name_is_hint: bool,
         category_route: Option<fluxdown_protocol::CategoryRouteDto>,
-    ) -> Result<String, ApiError> {
+    ) -> Result<String, LinkTaskCreateError> {
         let created: Value = self
             .daemon
-            .call_detailed(
+            .call_classified(
                 method::DAEMON_TASK_CREATE,
                 Some(DaemonCreateTaskParams {
                     request,
@@ -136,12 +162,17 @@ impl LinkTaskCreator for DaemonTaskCreator {
                 }),
             )
             .await
-            .map_err(crate::api_host::object_error)?;
+            .map_err(LinkTaskCreateError::from)?;
         created
             .get("taskId")
             .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
             .map(str::to_owned)
-            .ok_or_else(|| ApiError::Internal("daemon returned no taskId".to_owned()))
+            .ok_or_else(|| {
+                LinkTaskCreateError::Unconfirmed(ApiError::Internal(
+                    "daemon returned no taskId".to_owned(),
+                ))
+            })
     }
 }
 
@@ -293,6 +324,14 @@ pub fn rpc_error(error: &LinkOpError, context: ErrorContext) -> RpcErrorData {
             LinkError::Unreachable | LinkError::Io(_) => {
                 (Code::Unavailable, true, unreachable_reason)
             }
+            LinkError::DispatchNotDelivered => {
+                return RpcErrorData::new(Code::Unavailable, true).confirm_dispatch_rejection();
+            }
+            LinkError::DispatchDeliveryUncertain(_) => (
+                Code::Unavailable,
+                false,
+                Some(ErrorReason::DispatchDeliveryUncertain),
+            ),
             LinkError::BadPayload(_) => (Code::InvalidArgument, false, None),
             LinkError::Store(_) => (Code::Internal, false, None),
             // 本机直连服务没有启动（初始化失败 / 宿主不支持）：与「对端不可达」明确区分。
@@ -341,8 +380,12 @@ fn api_error(error: LinkError) -> ApiError {
         | LinkError::UnsupportedVersion
         | LinkError::PeerOutdated
         | LinkError::NotFluxDown(_) => ApiError::BadRequest(error.to_string()),
-        LinkError::Unreachable | LinkError::Unavailable => ApiError::Unavailable,
-        LinkError::Io(_) | LinkError::Store(_) => ApiError::Internal(error.to_string()),
+        LinkError::Unreachable | LinkError::Unavailable | LinkError::DispatchNotDelivered => {
+            ApiError::Unavailable
+        }
+        LinkError::Io(_) | LinkError::Store(_) | LinkError::DispatchDeliveryUncertain(_) => {
+            ApiError::Internal(error.to_string())
+        }
     }
 }
 
@@ -1493,7 +1536,8 @@ impl LinkService {
                 )
             }
             method::AGENT_LINK_DISPATCH => {
-                let params: LinkDispatchParams = parse(params)?;
+                let params: LinkDispatchParams =
+                    parse(params).map_err(RpcErrorData::confirm_dispatch_rejection)?;
                 rpc_value(
                     self.dispatch(
                         &params.fingerprint,
@@ -1506,6 +1550,7 @@ impl LinkService {
                     .map(|task_id| LinkDispatchResult { task_id }),
                     ErrorContext::Peer,
                 )
+                .map_err(RpcErrorData::confirm_dispatch_rejection)
             }
             _ => Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false)),
         }
@@ -1618,19 +1663,19 @@ impl LinkService {
             .map_err(data_plane_error)
     }
 
-    /// 已配对设备下发下载任务（数据面 v2，链路 MAC 鉴权 + AEAD 解密）。成功返回封装好的
-    /// `{"taskId":…}`——发起方只在响应解封成功后才认为对端确实是那台已配对设备。
+    /// 已配对设备下发下载任务。成功与已证实未投递的拒绝均用链路密钥封装。
     pub async fn api_create_task(
         &self,
         auth: LinkAuth,
         body: Vec<u8>,
     ) -> Result<Vec<u8>, ApiError> {
         let request = self.authorize_link(API_LINK_TASKS, &auth, &body).await?;
-        let task: LinkTaskRequest = serde_json::from_slice(&request.body)
-            .map_err(|error| ApiError::BadRequest(format!("invalid link task payload: {error}")))?;
+        let Ok(task) = serde_json::from_slice::<LinkTaskRequest>(&request.body) else {
+            return Ok(request.seal_task_refusal(LinkTaskRefusal::InvalidPayload));
+        };
         let url = task.url.trim();
         if !valid_url(url) {
-            return Err(ApiError::BadRequest("invalid url".to_owned()));
+            return Ok(request.seal_task_refusal(LinkTaskRefusal::InvalidUrl));
         }
         let explicit_name = task.file_name.trim();
         let (file_name, name_is_hint) = if explicit_name.is_empty() {
@@ -1640,10 +1685,10 @@ impl LinkService {
             (explicit_name, false)
         };
         if !file_name.is_empty() && !valid_file_name(file_name) {
-            return Err(ApiError::BadRequest("invalid fileName".to_owned()));
+            return Ok(request.seal_task_refusal(LinkTaskRefusal::InvalidFileName));
         }
         if !valid_save_dir(&task.save_dir) {
-            return Err(ApiError::BadRequest("invalid saveDir".to_owned()));
+            return Ok(request.seal_task_refusal(LinkTaskRefusal::InvalidSaveDir));
         }
         let task_id = self
             .create_local_task(
@@ -1656,7 +1701,7 @@ impl LinkService {
         Ok(request.seal_response(json!({ "taskId": task_id }).to_string().as_bytes()))
     }
 
-    /// 接单建任务：带目录失败 → 去掉目录（使用本机默认目录）重试一次。
+    /// 接单一次；没有可信回执时不能换目录重发，daemon 可能已经建了任务。
     async fn create_local_task(
         &self,
         url: &str,
@@ -1815,9 +1860,31 @@ impl LinkService {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use fluxdown_protocol::{AgentSessionDto, CloudDevice};
+    use fluxdown_protocol::{AgentSessionDto, CloudDevice, RpcErrorObject};
 
     use super::*;
+
+    #[test]
+    fn only_authentic_daemon_validation_replies_prove_refusal() {
+        let rejection = |code| {
+            RpcErrorObject::application("task creation failed", RpcErrorData::new(code, false))
+        };
+        let validation = rejection(ApplicationErrorCode::InvalidArgument);
+        assert!(matches!(
+            LinkTaskCreateError::from(DaemonCallFailure::Rejected(validation.clone())),
+            LinkTaskCreateError::Refused(LinkTaskRefusal::DaemonValidation)
+        ));
+        for error in [
+            DaemonCallFailure::Uncertain(validation),
+            DaemonCallFailure::Rejected(rejection(ApplicationErrorCode::Internal)),
+            DaemonCallFailure::Rejected(rejection(ApplicationErrorCode::Unavailable)),
+        ] {
+            assert!(matches!(
+                LinkTaskCreateError::from(error),
+                LinkTaskCreateError::Unconfirmed(_)
+            ));
+        }
+    }
 
     #[test]
     fn advertise_override_entries_get_the_gateway_port_only_when_they_lack_one() {
