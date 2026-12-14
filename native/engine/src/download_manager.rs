@@ -14649,6 +14649,22 @@ impl DownloadManager {
             );
             return;
         }
+        // A failed rollback can outlive the move job. Recovery must settle the paths first.
+        match self
+            .db
+            .get_config(&crate::task_edit::storage::MovePlan::journal_key(task_id))
+            .await
+        {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                log_info!("[manager] resume {task_id} blocked by unfinished storage move");
+                return;
+            }
+            Err(error) => {
+                crate::logger::report_error("download-manager", "check move before resume", &error);
+                return;
+            }
+        }
         // 排程中的自动重试已落地（或被手动恢复抢先），解除队列占用标记。
         self.retry_unschedule(task_id);
         if let Some(pending) = self.pending_pauses.get_mut(task_id) {
@@ -30555,6 +30571,26 @@ mod tests {
         ));
         assert_eq!(db.load_task_by_id("done").await.unwrap().unwrap().status, 3);
         assert_eq!(std::fs::read(output).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn moving_task_with_unresolved_journal_blocks_manual_resume() {
+        let dir = FiletrackTestDir::new("unresolved_move");
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let mut manager = sched_manager(&db, 1);
+        insert_task_at_status(&db, "paused", dir.0.to_str().unwrap(), "partial.bin", 2).await;
+        let key = crate::task_edit::storage::MovePlan::journal_key("paused");
+        db.set_config(&key, "unresolved").await.unwrap();
+        manager.resume_task_inner("paused").await;
+        assert!(!manager.active_tasks.contains_key("paused"));
+        assert_eq!(
+            db.load_task_by_id("paused").await.unwrap().unwrap().status,
+            2
+        );
+        assert_eq!(
+            db.get_config(&key).await.unwrap().as_deref(),
+            Some("unresolved")
+        );
     }
 
     #[tokio::test]

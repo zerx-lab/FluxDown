@@ -346,6 +346,7 @@ fn edit_rpc_distinguishes_pre_dispatch_rejection_from_lost_reply() {
             assert_eq!(
                 lost,
                 RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                    .with_reason(fluxdown_protocol::ErrorReason::RpcReplyLost)
             );
             assert!(connection.await.expect("connection task").is_err());
             assert_eq!(

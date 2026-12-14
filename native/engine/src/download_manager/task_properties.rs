@@ -43,6 +43,7 @@ pub struct TaskEditOutcome {
 pub struct SettledTaskEdit {
     session: TaskEditSession,
     result: Result<(), String>,
+    recovery_pending: bool,
 }
 
 impl DownloadManager {
@@ -186,8 +187,12 @@ impl DownloadManager {
                 .commit_task_edit(&session.edit, None)
                 .await
                 .map_err(|error| format!("db: {error:#}"));
-            self.complete_task_edit(SettledTaskEdit { session, result })
-                .await?;
+            self.complete_task_edit(SettledTaskEdit {
+                session,
+                result,
+                recovery_pending: false,
+            })
+            .await?;
             Ok(TaskEditStep::Applied)
         }
     }
@@ -225,14 +230,33 @@ impl DownloadManager {
         }
         let db = self.db.clone();
         Ok(async move {
-            if let Err(error) = &mut result {
-                if let Err(rollback) = plan.rollback(&db).await {
-                    error.push_str(&format!("; {rollback}"));
+            let recovery_pending = if let Err(error) = &mut result {
+                match plan.rollback(&db).await {
+                    Ok(()) => false,
+                    Err(rollback) => {
+                        crate::log_warn!(
+                            "[task-edit] rollback failed (journal retained): {rollback}"
+                        );
+                        error.push_str(&format!("; {rollback}"));
+                        true
+                    }
                 }
-            } else if let Err(error) = plan.clean_sources(&db).await {
-                crate::log_warn!("[task-edit] source cleanup failed (journal retained): {error}");
+            } else {
+                match plan.clean_sources(&db).await {
+                    Ok(()) => false,
+                    Err(error) => {
+                        crate::log_warn!(
+                            "[task-edit] source cleanup failed (journal retained): {error}"
+                        );
+                        true
+                    }
+                }
+            };
+            SettledTaskEdit {
+                session,
+                result,
+                recovery_pending,
             }
-            SettledTaskEdit { session, result }
         })
     }
 
@@ -259,9 +283,18 @@ impl DownloadManager {
 
     /// Release the edit guard and apply the result once storage work has finished.
     pub async fn complete_task_edit(&mut self, settled: SettledTaskEdit) -> Result<(), String> {
-        let SettledTaskEdit { session, result } = settled;
+        let SettledTaskEdit {
+            session,
+            result,
+            recovery_pending,
+        } = settled;
         if let Err(error) = result {
-            self.abandon_task_edit(session).await;
+            if recovery_pending {
+                drop(session);
+                self.send_tasks_snapshot().await;
+            } else {
+                self.abandon_task_edit(session).await;
+            }
             return Err(error);
         }
         let TaskEditSession {
@@ -303,11 +336,11 @@ impl DownloadManager {
         drop(guard);
         if cancelled || scheduled > crate::auth::now_unix() {
             self.pause_task_silent(&id).await;
-        } else if resume_after {
+        } else if resume_after && !recovery_pending {
             self.resume_task(&id).await;
         }
         #[cfg(feature = "bt")]
-        if reseed && !cancelled {
+        if reseed && !cancelled && !recovery_pending {
             self.restore_after_move(&id, true, false).await;
         }
         self.send_tasks_snapshot().await;
@@ -340,29 +373,35 @@ impl DownloadManager {
         let new_dir = PathBuf::from(&new.save_dir);
         let old_path = old_dir.join(&old.file_name);
         let new_path = new_dir.join(&new.file_name);
-        // A registered audio track starts after the primary video was published.
-        // Its segment progress never establishes ownership of a video partial.
-        let require_primary = old.status == 3
-            || (!super::is_bt_url(&old.url)
-                && self
-                    .db
+        let is_bt = super::is_bt_url(&old.url);
+        let owned = if is_bt {
+            None
+        } else {
+            Some(
+                self.db
                     .load_cleanup_task(&old.task_id)
                     .await
                     .map_err(|e| format!("db: {e:#}"))?
-                    .is_some_and(|task| {
-                        !task.audio_partial_name.is_empty() || !task.audio_output_name.is_empty()
-                    }));
-        if require_primary && old.file_name.is_empty() {
-            return Err("missing-source-file".into());
-        }
+                    .ok_or("not-found")?,
+            )
+        };
+        // A registered audio track starts after the primary video was published.
+        // Its segment progress never establishes ownership of a video partial.
+        let require_primary = old.status == 3
+            || owned.as_ref().is_some_and(|task| {
+                !task.audio_partial_name.is_empty() || !task.audio_output_name.is_empty()
+            });
         let mut candidates = Vec::new();
-        if !old.file_name.is_empty() && (require_primary || !super::is_bt_url(&old.url)) {
-            candidates.push((old_path, new_path.clone(), require_primary));
+        if require_primary {
+            if old.file_name.is_empty() {
+                return Err("missing-source-file".into());
+            }
+            candidates.push((old_path, new_path.clone()));
         }
         #[cfg(feature = "bt")]
         let mut flat_names = std::collections::HashSet::new();
         #[cfg(feature = "bt")]
-        if super::is_bt_url(&old.url) {
+        if is_bt {
             let (names, track_flat) = self
                 .bt_move_names(old, _settled)
                 .await
@@ -373,29 +412,42 @@ impl DownloadManager {
                 if track_flat && name != stage {
                     flat_names.insert(name.clone());
                 }
-                candidates.push((old_dir.join(&name), new_dir.join(name)));
+                if !require_primary || name != old.file_name {
+                    // bt_move_names already observed this entry on disk.
+                    candidates.push((old_dir.join(&name), new_dir.join(name)));
+                }
             }
         }
-        // A completed task no longer owns an inferred video partial.
-        if !super::is_bt_url(&old.url) && !require_primary && !old.file_name.is_empty() {
-            candidates.push((
-                super::download_temp_path(&old.save_dir, &old.file_name),
-                super::download_temp_path(&new.save_dir, &new.file_name),
-                false,
-            ));
+        if let Some(owned) = &owned
+            && !require_primary
+            && !old.file_name.is_empty()
+        {
+            let partial = &owned.http_partial_name;
+            if !partial.is_empty() && !is_safe_file_name(partial) {
+                return Err("invalid-artifact-name".into());
+            }
+            if !partial.is_empty() || super::owns_main_partial(owned, None) {
+                let source = if partial.is_empty() {
+                    super::download_temp_path(&old.save_dir, &old.file_name)
+                } else {
+                    old_dir.join(partial)
+                };
+                let target = if partial.is_empty() || old.file_name != new.file_name {
+                    super::download_temp_path(&new.save_dir, &new.file_name)
+                } else {
+                    new_dir.join(partial)
+                };
+                candidates.push((source, target));
+            }
         }
         // Registrations are relative to save_dir. Skipping a missing source would
         // transfer ownership to an unrelated file in the destination directory.
         let mut register = |(source, target)| {
-            if let Some((_, _, required)) =
-                candidates.iter_mut().find(|(path, _, _)| *path == source)
-            {
-                *required = true;
-            } else {
-                candidates.push((source, target, true));
+            if !candidates.iter().any(|(path, _)| *path == source) {
+                candidates.push((source, target));
             }
         };
-        if !super::is_bt_url(&old.url) {
+        if !is_bt {
             for pair in self
                 .registered_audio_moves(old, &new_dir, &new.file_name)
                 .await?
@@ -428,14 +480,12 @@ impl DownloadManager {
         {
             return Err("target-exists".into());
         }
-        for (source, target, required) in candidates {
+        for (source, target) in candidates {
             if source == target {
                 continue;
             }
             match tokio::fs::symlink_metadata(&source).await {
-                Ok(meta)
-                    if meta.file_type().is_symlink() || (!meta.is_file() && !meta.is_dir()) =>
-                {
+                Ok(meta) if !(meta.is_file() || is_bt && meta.is_dir()) => {
                     return Err("unsupported-task-file-type".into());
                 }
                 Ok(meta) => {
@@ -474,37 +524,16 @@ impl DownloadManager {
                     }
                     pairs.push((source, target));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if required {
-                        return Err("missing-source-file".into());
-                    }
-                    // A paused task can own the video partial even before its first byte.
-                    if !super::is_bt_url(&old.url) && target != new_path {
-                        let owned = self
-                            .db
-                            .load_cleanup_task(&old.task_id)
-                            .await
-                            .map_err(|e| format!("db: {e:#}"))?
-                            .ok_or("not-found")?;
-                        if super::owns_main_partial(&owned, None) {
-                            return Err("missing-source-file".into());
-                        }
-                    }
-                }
-                Err(e) => return Err(format!("move: {e}")),
+                Err(e) => return Err(task_edit::storage::source_error(e)),
             }
         }
-        Ok(MovePlan {
-            task_id: old.task_id.clone(),
-            old_dir: old.save_dir.clone(),
-            old_name: old.file_name.clone(),
-            new_dir: new.save_dir.clone(),
-            new_name: new.file_name.clone(),
+        Ok(MovePlan::new(
+            old,
+            new,
             pairs,
-            created: Vec::new(),
             #[cfg(feature = "bt")]
-            flat: task_edit::storage::FlatEditCopies::new(flat_names),
-        })
+            task_edit::storage::FlatEditCopies::new(flat_names),
+        ))
     }
 
     /// Reuse the host's existing scheduler tick, with no filesystem reads while unscheduled.
@@ -537,6 +566,18 @@ impl DownloadManager {
                 .is_some_and(|q| !q.is_running)
             {
                 continue;
+            }
+            match self.db.get_config(&MovePlan::journal_key(&id)).await {
+                Ok(None) => {}
+                Ok(Some(_)) => continue,
+                Err(error) => {
+                    crate::logger::report_error(
+                        "task-edit",
+                        "check scheduled task relocation",
+                        &error,
+                    );
+                    continue;
+                }
             }
             if let Err(error) = self.clear_task_schedule(&id).await {
                 crate::logger::report_error("task-edit", "consume one-shot schedule", &error);

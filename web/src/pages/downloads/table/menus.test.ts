@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { CAPABILITY_DAEMON_CREATE_FROM_TORRENT, PROTOCOL_VERSION, rpcStore } from '../../../lib/rpc'
+import { CAPABILITY_AGENT_OPEN_TASK_FILES, CAPABILITY_DAEMON_CREATE_FROM_TORRENT, PROTOCOL_VERSION, rpcStore } from '../../../lib/rpc'
 import type { DownloadTaskView } from '../model/task'
 import { buildTaskMenu } from './menus'
 
@@ -106,13 +106,13 @@ describe('downloaded torrent action', () => {
       hello: {
         role: 'agent', serviceName: 'fluxdown-agent', serviceVersion: '0.1.0',
         protocolVersion: PROTOCOL_VERSION, instanceId: 'test',
-        capabilities: [CAPABILITY_DAEMON_CREATE_FROM_TORRENT],
+        capabilities: [CAPABILITY_AGENT_OPEN_TASK_FILES, CAPABILITY_DAEMON_CREATE_FROM_TORRENT],
       },
     }), true)
   })
   afterEach(() => { rpcStore.reset() })
 
-  const torrent = { ...view, name: 'Film.TORRENT' }
+  const torrent = { ...view, name: 'Film.TORRENT', url: 'https://e.com/Film.TORRENT', requestMethod: '' }
   const keys = (views: DownloadTaskView[]) => buildTaskMenu({
     t, views, showDetail: () => undefined,
   }).map((entry) => entry.key)
@@ -123,7 +123,17 @@ describe('downloaded torrent action', () => {
       { source: 'remote' as const }, { state: 'downloading' as const },
       { fileMissing: true }, { protocol: 'bt' as const },
       { name: 'Film.torrent.zip' }, { name: 'README' }, { name: 'sub/Film.torrent' },
+      { name: 'sub\\Film.torrent' }, { name: 'Film\0.torrent' },
     ]) expect(keys([{ ...torrent, ...patch }]).includes('create-from-torrent')).toBe(false)
     expect(keys([torrent, { ...torrent, taskId: 'second' }]).includes('create-from-torrent')).toBe(false)
+  })
+
+  test('torrent import and completion operations coexist', () => {
+    const completionActions = ['download-file', 'create-from-torrent', 'open-file', 'reveal-file', 'redownload']
+    expect(keys([torrent]).filter((key) => completionActions.includes(key))).toEqual(completionActions)
+    const missing = keys([{ ...torrent, fileMissing: true }])
+    expect(missing.includes('redownload')).toBe(true)
+    expect(missing.includes('create-from-torrent')).toBe(false)
+    expect(missing.includes('open-file')).toBe(false)
   })
 })

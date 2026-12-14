@@ -14,11 +14,11 @@ use crate::{
     bt_durability::sync_dir,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 #[cfg(feature = "bt")]
+use std::collections::HashSet;
 use std::{
-    collections::{BTreeMap, HashSet},
-    path::Path,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
 };
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
@@ -37,9 +37,61 @@ pub(crate) struct MovePlan {
     pub new_name: String,
     pub pairs: Vec<(PathBuf, PathBuf)>,
     pub created: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    regular: BTreeMap<PathBuf, RegularCopy>,
     #[cfg(feature = "bt")]
     #[serde(default, skip_serializing_if = "FlatEditCopies::is_empty")]
     pub flat: FlatEditCopies,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RegularCopy {
+    source_path: PathBuf,
+    source: EntryStamp,
+    target: EntryStamp,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EntryStamp {
+    identity: (u64, u64),
+    directory: bool,
+    len: u64,
+    created: Option<std::time::SystemTime>,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl EntryStamp {
+    fn from_file(file: &std::fs::File) -> std::io::Result<Self> {
+        let meta = file.metadata()?;
+        if !meta.is_dir() && !meta.is_file() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        #[cfg(any(unix, windows))]
+        let identity = crate::file_hash::file_identity(file)?;
+        #[cfg(not(any(unix, windows)))]
+        let identity = (0, 0);
+        if identity.1 == 0 {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        Ok(Self {
+            identity,
+            directory: meta.is_dir(),
+            len: meta.len(),
+            created: meta.created().ok(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    fn same_owner(&self, observed: &Self) -> bool {
+        self.identity == observed.identity
+            && self.directory == observed.directory
+            && self.created == observed.created
+    }
+
+    fn same_version(&self, observed: &Self) -> bool {
+        self.same_owner(observed)
+            && (self.directory || (self.len == observed.len && self.modified == observed.modified))
+    }
 }
 
 #[cfg(feature = "bt")]
@@ -349,6 +401,25 @@ impl FlatEditCopies {
 }
 
 impl MovePlan {
+    pub(crate) fn new(
+        old: &crate::model::TaskInfo,
+        new: &crate::model::TaskInfo,
+        pairs: Vec<(PathBuf, PathBuf)>,
+        #[cfg(feature = "bt")] flat: FlatEditCopies,
+    ) -> Self {
+        Self {
+            task_id: old.task_id.clone(),
+            old_dir: old.save_dir.clone(),
+            old_name: old.file_name.clone(),
+            new_dir: new.save_dir.clone(),
+            new_name: new.file_name.clone(),
+            pairs,
+            #[cfg(feature = "bt")]
+            flat,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn journal_key(task_id: &str) -> String {
         format!("{JOURNAL_PREFIX}{task_id}")
     }
@@ -543,27 +614,23 @@ impl MovePlan {
                 }
                 continue;
             }
-            let meta = tokio::fs::symlink_metadata(source)
-                .await
-                .map_err(source_error)?;
-            if meta.is_dir() {
-                tokio::fs::create_dir(target)
-                    .await
-                    .map_err(|e| format!("move: {e}"))?;
-                self.created.push(target.clone());
-                self.save(db).await?;
-                copy_directory(source, target, cancel).await?;
-            } else {
-                let output = create_destination(source, target).await?;
-                self.created.push(target.clone());
-                self.save(db).await?;
-                if let Some(output) = output {
-                    tokio::select! {
-                        () = cancel.cancelled() => return Err("edit-cancelled".into()),
-                        result = copy_file(source, output) => result?,
-                    }
+            if let Err(error) = copy_regular_tree(
+                db,
+                &self.task_id,
+                source,
+                target,
+                cancel,
+                &mut self.regular,
+                &mut self.created,
+            )
+            .await
+            {
+                if let Err(journal) = self.save(db).await {
+                    return Err(format!("{error}; preserve rollback journal: {journal}"));
                 }
+                return Err(error);
             }
+            self.save(db).await?;
         }
         #[cfg(feature = "bt")]
         if tracks_flat_destination {
@@ -589,17 +656,35 @@ impl MovePlan {
         let key = self.key();
         #[cfg(all(feature = "bt", not(windows)))]
         let sync_flat_target = !self.flat.is_empty();
+        remove_regular_entries(db, &self.task_id, &self.regular, false).await?;
+        for target in self.created.iter().rev() {
+            if self.regular.contains_key(target) {
+                continue;
+            }
+            #[cfg(feature = "bt")]
+            if self.flat.files.contains_key(target) {
+                continue;
+            }
+            require_unbound(target).await?;
+        }
         #[cfg(all(feature = "bt", windows))]
         let mut flat_files = self.flat.files;
-        for target in self.created.into_iter().rev() {
-            #[cfg(all(feature = "bt", windows))]
-            let file = flat_files.remove(&target);
-            #[cfg(all(feature = "bt", not(windows)))]
-            let file = self.flat.files.get(&target);
-            #[cfg(feature = "bt")]
+        #[cfg(feature = "bt")]
+        for (source, target) in self.pairs.iter().rev() {
+            #[cfg(windows)]
+            let file = flat_files.remove(target);
+            #[cfg(not(windows))]
+            let file = self.flat.files.get(target);
             if let Some(file) = file {
+                if path_claimed(db, &self.task_id, &self.new_dir, target).await? {
+                    return Err("move rollback: target now belongs to another task".into());
+                }
+                if owned_stamp(source, &file.source).await?.as_ref() != Some(&file.source) {
+                    return Err("move rollback: original flat file changed or missing".into());
+                }
                 #[cfg(windows)]
                 if let Some(windows) = file.windows {
+                    let target = target.clone();
                     flat_io(move || {
                         let private = windows.sibling(&target, "copy");
                         let publication = windows.publication.as_ref();
@@ -618,14 +703,9 @@ impl MovePlan {
                     .await?;
                     continue;
                 }
-                if owned_stamp(&target, &file.target).await?.is_none() {
-                    continue;
+                if owned_stamp(target, &file.target).await?.is_some() {
+                    remove_known_entry(target, false).await?;
                 }
-            }
-            match remove_entry(&target).await {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("move rollback: {e}")),
             }
         }
         #[cfg(all(feature = "bt", not(windows)))]
@@ -669,6 +749,13 @@ impl MovePlan {
         let plan = self;
         #[cfg(feature = "bt")]
         if !plan.flat.is_empty() {
+            for (source, target) in &plan.pairs {
+                if plan.flat.files.contains_key(target)
+                    && path_claimed(db, &plan.task_id, &plan.old_dir, source).await?
+                {
+                    return Err("move cleanup: source now belongs to another task".into());
+                }
+            }
             let legacy = plan.flat.directories.is_none();
             if legacy {
                 plan = flat_io(move || {
@@ -700,17 +787,16 @@ impl MovePlan {
                 plan = plan.clean_windows_flat_sources(db, sync_directory).await?;
             }
         }
-        for (source, _target) in &plan.pairs {
+        for (source, target) in &plan.pairs {
             #[cfg(feature = "bt")]
-            if plan.flat.files.contains_key(_target) {
+            if plan.flat.files.contains_key(target) {
                 continue;
             }
-            match remove_entry(source).await {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("move source cleanup: {e}")),
+            if !plan.regular.contains_key(target) {
+                require_unbound(source).await?;
             }
         }
+        remove_regular_entries(db, &plan.task_id, &plan.regular, true).await?;
         db.delete_config(&plan.key())
             .await
             .map_err(|e| format!("move cleanup journal: {e:#}"))
@@ -951,9 +1037,12 @@ pub(crate) async fn recover_with(
             let task = db
                 .load_task_by_id(&plan.task_id)
                 .await
-                .map_err(|e| format!("move recovery: {e:#}"))?;
-            let committed =
-                task.is_some_and(|t| t.save_dir == plan.new_dir && t.file_name == plan.new_name);
+                .map_err(|e| format!("move recovery: {e:#}"))?
+                .ok_or("move recovery: task no longer exists")?;
+            let committed = task.save_dir == plan.new_dir && task.file_name == plan.new_name;
+            if !committed && (task.save_dir != plan.old_dir || task.file_name != plan.old_name) {
+                return Err("move recovery: task no longer matches either journal location".into());
+            }
             #[cfg(feature = "bt")]
             if plan.flat.cleanup_armed && !committed {
                 return Err("armed task relocation has no matching committed task".into());
@@ -979,13 +1068,112 @@ pub(crate) async fn recover_with(
     first_error.map_or(Ok(()), Err)
 }
 
-async fn remove_entry(path: &std::path::Path) -> Result<(), std::io::Error> {
-    let meta = tokio::fs::symlink_metadata(path).await?;
-    if meta.is_dir() {
-        tokio::fs::remove_dir_all(path).await
+async fn open_entry(path: &Path) -> std::io::Result<Option<(tokio::fs::File, EntryStamp)>> {
+    let meta = match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(std::io::Error::other("unsupported task file type"));
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    options.custom_flags(
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS
+            | windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
+    let file = options.open(path).await?;
+    let file = file.into_std().await;
+    let stamp = EntryStamp::from_file(&file)?;
+    Ok(Some((tokio::fs::File::from_std(file), stamp)))
+}
+
+async fn require_entry(path: &Path) -> std::io::Result<(tokio::fs::File, EntryStamp)> {
+    open_entry(path)
+        .await?
+        .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+}
+
+async fn require_unbound(path: &Path) -> Result<(), String> {
+    match tokio::fs::symlink_metadata(path).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("move recovery: {error}")),
+        Ok(_) => Err("move recovery: journal has no ownership proof".into()),
+    }
+}
+
+async fn remove_known_entry(path: &Path, directory: bool) -> Result<(), String> {
+    let result = if directory {
+        // Only remove a directory once its recorded children are gone.
+        tokio::fs::remove_dir(path).await
     } else {
         tokio::fs::remove_file(path).await
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("move cleanup: {error}")),
     }
+}
+
+fn parent_dir(path: &Path) -> Result<&str, String> {
+    path.parent()
+        .and_then(Path::to_str)
+        .ok_or_else(|| "move: invalid parent path".into())
+}
+
+async fn path_claimed(db: &Db, id: &str, dir: &str, path: &Path) -> Result<bool, String> {
+    let name = crate::output::file_name(path).map_err(|e| format!("move cleanup: {e}"))?;
+    Ok(db
+        .list_task_ids_by_file(dir, name)
+        .await
+        .map_err(|e| format!("move cleanup: {e:#}"))?
+        .iter()
+        .any(|owner| owner != id))
+}
+
+async fn remove_regular_entries(
+    db: &Db,
+    task_id: &str,
+    copies: &BTreeMap<PathBuf, RegularCopy>,
+    committed: bool,
+) -> Result<(), String> {
+    // Child names sort after their parents. Remove only recorded entries.
+    for (target, copy) in copies.iter().rev() {
+        let (keep, keep_stamp, remove, remove_stamp) = if committed {
+            (target, &copy.target, &copy.source_path, &copy.source)
+        } else {
+            (&copy.source_path, &copy.source, target, &copy.target)
+        };
+        if path_claimed(db, task_id, parent_dir(remove)?, remove).await? {
+            return Err("move cleanup: path now belongs to another task".into());
+        }
+        let observed = open_entry(remove)
+            .await
+            .map_err(|e| format!("move cleanup: {e}"))?;
+        let (_, retained) = require_entry(keep)
+            .await
+            .map_err(|error| format!("move recovery: retained copy unavailable: {error}"))?;
+        if !keep_stamp.same_version(&retained) {
+            return Err("move recovery: retained copy changed".into());
+        }
+        let Some((_, observed)) = observed else {
+            continue;
+        };
+        if !(if committed {
+            remove_stamp.same_version(&observed)
+        } else {
+            remove_stamp.same_owner(&observed)
+        }) {
+            return Err("move cleanup: copy changed".into());
+        }
+        remove_known_entry(remove, remove_stamp.directory).await?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "bt")]
@@ -1316,6 +1504,14 @@ async fn create_flat_destination(
     .await
 }
 
+pub(crate) fn source_error(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        "missing-source-file".into()
+    } else {
+        format!("move: {error}")
+    }
+}
+
 fn hard_link_can_copy(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -1326,11 +1522,14 @@ fn hard_link_can_copy(error: &std::io::Error) -> bool {
 }
 
 async fn create_destination(
-    source: &std::path::Path,
-    target: &std::path::Path,
+    source: &Path,
+    target: &Path,
 ) -> Result<Option<tokio::fs::File>, String> {
     match tokio::fs::hard_link(source, target).await {
         Ok(()) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err("target-exists".into())
+        }
         Err(error) if hard_link_can_copy(&error) => tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1338,25 +1537,25 @@ async fn create_destination(
             .await
             .map(Some)
             .map_err(|e| format!("move: {e}")),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && matches!(tokio::fs::symlink_metadata(source).await, Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Err(source_error(error))
+        }
         Err(error) => Err(format!("move: {error}")),
     }
-}
-
-async fn copy_file(source: &std::path::Path, output: tokio::fs::File) -> Result<(), String> {
-    let input = tokio::fs::File::open(source)
-        .await
-        .map_err(|e| format!("move: {e}"))?;
-    copy_open_file(input, output).await
 }
 
 async fn copy_open_file(
     mut input: tokio::fs::File,
     mut output: tokio::fs::File,
-) -> Result<(), String> {
+) -> Result<EntryStamp, String> {
     tokio::io::copy(&mut input, &mut output)
         .await
         .map_err(|e| format!("move: {e}"))?;
-    finish_copy(&input, &mut output).await
+    finish_copy(&input, &mut output).await?;
+    EntryStamp::from_file(&output.into_std().await).map_err(|e| format!("move: {e}"))
 }
 
 #[cfg(feature = "bt")]
@@ -1415,53 +1614,233 @@ async fn finish_copy(input: &tokio::fs::File, output: &mut tokio::fs::File) -> R
     Ok(())
 }
 
-async fn copy_directory(
-    source: &std::path::Path,
-    target: &std::path::Path,
+async fn copy_regular_tree(
+    db: &Db,
+    task_id: &str,
+    source: &Path,
+    target: &Path,
     cancel: &CancellationToken,
+    copies: &mut BTreeMap<PathBuf, RegularCopy>,
+    created: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let mut pending = vec![(source.to_owned(), target.to_owned())];
-    while let Some((source, target)) = pending.pop() {
-        let mut entries = tokio::fs::read_dir(&source)
-            .await
-            .map_err(|e| format!("move: {e}"))?;
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .map_err(|e| format!("move: {e}"))?
-        {
-            if cancel.is_cancelled() {
-                return Err("edit-cancelled".into());
+    let mut directories = Vec::new();
+    while let Some((from, to)) = pending.pop() {
+        if cancel.is_cancelled() {
+            return Err("edit-cancelled".into());
+        }
+        if from.as_path() != source {
+            if path_claimed(db, task_id, parent_dir(&from)?, &from).await? {
+                return Err("shared-source-file".into());
             }
-            let kind = entry.file_type().await.map_err(|e| format!("move: {e}"))?;
-            let destination = target.join(entry.file_name());
-            if kind.is_symlink() || (!kind.is_dir() && !kind.is_file()) {
-                return Err("unsupported-task-file-type".into());
-            }
-            if kind.is_dir() {
-                tokio::fs::create_dir(&destination)
-                    .await
-                    .map_err(|e| format!("move: {e}"))?;
-                pending.push((entry.path(), destination));
-            } else if let Some(output) = create_destination(&entry.path(), &destination).await? {
-                let source = entry.path();
-                tokio::select! {
-                    () = cancel.cancelled() => return Err("edit-cancelled".into()),
-                    result = copy_file(&source, output) => result?,
-                }
+            if path_claimed(db, task_id, parent_dir(&to)?, &to).await? {
+                return Err("target-exists".into());
             }
         }
-        tokio::fs::set_permissions(
-            &target,
-            tokio::fs::metadata(&source)
+        let (source, target) = (from, to);
+        let (input, source_stamp) = require_entry(&source).await.map_err(source_error)?;
+        let directory = source_stamp.directory;
+        let output = if directory {
+            tokio::fs::create_dir(&target)
+                .await
+                .map_err(|e| format!("move: {e}"))?;
+            None
+        } else {
+            create_destination(&source, &target).await?
+        };
+        created.push(target.clone());
+        let (published, target_stamp) = require_entry(&target)
+            .await
+            .map_err(|e| format!("move: {e}"))?;
+        let output = if let Some(output) = output {
+            let output = output.into_std().await;
+            let stamp = EntryStamp::from_file(&output).map_err(|e| format!("move: {e}"))?;
+            if !target_stamp.same_owner(&stamp) {
+                return Err("move: target binding changed during publication".into());
+            }
+            Some(tokio::fs::File::from_std(output))
+        } else {
+            None
+        };
+        if !directory && output.is_none() && !source_stamp.same_version(&target_stamp) {
+            return Err("move: source binding changed during publication".into());
+        }
+        let copy = RegularCopy {
+            source_path: source.clone(),
+            source: source_stamp,
+            target: target_stamp,
+        };
+        let copy = copies.entry(target.clone()).or_insert(copy);
+        if directory {
+            let permissions = input.metadata().await.map_err(source_error)?.permissions();
+            directories.push((target.clone(), permissions));
+            let mut entries = tokio::fs::read_dir(&source).await.map_err(source_error)?;
+            while let Some(entry) = entries
+                .next_entry()
                 .await
                 .map_err(|e| format!("move: {e}"))?
-                .permissions(),
-        )
+            {
+                pending.push((entry.path(), target.join(entry.file_name())));
+            }
+        } else if let Some(output) = output {
+            let written = tokio::select! {
+                () = cancel.cancelled() => return Err("edit-cancelled".into()),
+                result = copy_open_file(input, output) => result?,
+            };
+            let (_, observed) = require_entry(&target)
+                .await
+                .map_err(|e| format!("move: {e}"))?;
+            copy.target = written;
+            if !copy.target.same_version(&observed) || copy.source.len != observed.len {
+                return Err("move: target binding changed during publication".into());
+            }
+            let (_, observed) = require_entry(&source).await.map_err(source_error)?;
+            if !copy.source.same_version(&observed) {
+                return Err("move: source changed during publication".into());
+            }
+        } else {
+            #[cfg(unix)]
+            published
+                .sync_all()
+                .await
+                .map_err(|e| format!("move: {e}"))?;
+            #[cfg(not(unix))]
+            drop(published);
+        }
+    }
+    for (path, permissions) in directories.into_iter().rev() {
+        let (directory, observed) = require_entry(&path)
+            .await
+            .map_err(|e| format!("move: {e}"))?;
+        if !copies[&path].target.same_owner(&observed) {
+            return Err("move: target directory changed during publication".into());
+        }
+        #[cfg(unix)]
+        {
+            directory
+                .set_permissions(permissions)
+                .await
+                .map_err(|e| format!("move: {e}"))?;
+            directory
+                .sync_all()
+                .await
+                .map_err(|e| format!("move: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        tokio::fs::set_permissions(&path, permissions)
+            .await
+            .map_err(|e| format!("move: {e}"))?;
+        #[cfg(not(unix))]
+        drop(directory);
+    }
+    #[cfg(unix)]
+    sync_regular_destination(target).await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn sync_regular_destination(target: &Path) -> Result<(), String> {
+    let target = tokio::fs::canonicalize(target)
         .await
         .map_err(|e| format!("move: {e}"))?;
+    let (_, stamp) = require_entry(&target).await.map_err(source_error)?;
+    for parent in target.ancestors().skip(1) {
+        let (directory, parent_stamp) = require_entry(parent).await.map_err(source_error)?;
+        if stamp.identity.0 != parent_stamp.identity.0 {
+            break;
+        }
+        directory
+            .sync_all()
+            .await
+            .map_err(|e| format!("move: {e}"))?;
     }
     Ok(())
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod regular_tests {
+    use super::{Db, MovePlan, recover};
+    use std::path::Path;
+    use tokio_util::sync::CancellationToken;
+
+    fn move_fixture(root: &Path, name: &str) -> MovePlan {
+        let from = root.join("from");
+        let to = root.join("to");
+        std::fs::create_dir(&from).unwrap();
+        MovePlan {
+            task_id: "ordinary-move".into(),
+            old_dir: from.to_str().unwrap().into(),
+            new_dir: to.to_str().unwrap().into(),
+            old_name: name.into(),
+            new_name: name.into(),
+            pairs: vec![(from.join(name), to.join(name))],
+            ..MovePlan::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_move_recovery_preserves_the_last_copy() {
+        for committed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut plan = move_fixture(root.path(), "data.bin");
+            let (source, target) = plan.pairs[0].clone();
+            std::fs::write(&source, b"download").unwrap();
+            let db = Db::connect("sqlite::memory:").await.unwrap();
+            db.seed_builtin_queues().await.unwrap();
+            let stored_dir = if committed {
+                &plan.new_dir
+            } else {
+                &plan.old_dir
+            };
+            db.insert_task(
+                &plan.task_id,
+                "https://example.com/data.bin",
+                &plan.old_name,
+                stored_dir,
+                1,
+                8,
+                "",
+                crate::model::MAIN_QUEUE_ID,
+                "",
+                3,
+            )
+            .await
+            .unwrap();
+            plan.publish(&db, &CancellationToken::new()).await.unwrap();
+            let key = plan.key();
+            drop(plan);
+            let retained = if committed {
+                std::fs::remove_file(target).unwrap();
+                source
+            } else {
+                std::fs::remove_file(source).unwrap();
+                target
+            };
+            assert!(recover(&db).await.is_err());
+            assert_eq!(std::fs::read(retained).unwrap(), b"download");
+            assert!(db.get_config(&key).await.unwrap().is_some());
+        }
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn torrent_tree_cleanup_keeps_files_added_after_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let mut plan = move_fixture(root.path(), "torrent");
+        let (source, target) = plan.pairs[0].clone();
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("payload.bin"), b"torrent").unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        plan.publish(&db, &CancellationToken::new()).await.unwrap();
+        let unrelated = source.join("other.bin");
+        std::fs::write(&unrelated, b"other download").unwrap();
+        assert!(plan.clean_sources(&db).await.is_err());
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"other download");
+        assert_eq!(
+            std::fs::read(target.join("payload.bin")).unwrap(),
+            b"torrent"
+        );
+    }
 }
 
 #[cfg(all(test, feature = "bt", any(unix, windows)))]
@@ -1499,6 +1878,19 @@ mod tests {
         plan.publish_with(&db, &CancellationToken::new(), true, sync_dir)
             .await?;
         Ok((db, plan))
+    }
+
+    #[tokio::test]
+    async fn flat_copy_rollback_keeps_target_when_source_disappears() {
+        let root = tempfile::tempdir().unwrap();
+        let (db, plan) = publish_flat_copy(root.path()).await.unwrap();
+        let (source, target) = plan.pairs[0].clone();
+        let key = plan.key();
+        std::fs::remove_file(source).unwrap();
+
+        assert!(plan.rollback(&db).await.is_err());
+        assert_eq!(std::fs::read(target).unwrap(), CONTENTS);
+        assert!(db.get_config(&key).await.unwrap().is_some());
     }
 
     fn change_contents_preserving_stamp(path: &Path, contents: &[u8]) -> std::io::Result<()> {

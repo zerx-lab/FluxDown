@@ -376,7 +376,7 @@ export function canCreateFromTorrent(view: DownloadTaskView): boolean {
   return hello?.capabilities.includes(CAPABILITY_DAEMON_CREATE_FROM_TORRENT) === true &&
     snapshot?.daemonConnected !== false && snapshot?.daemon.config.values.bt_enabled !== 'false' &&
     view.source === 'local' && view.state === 'completed' && !view.fileMissing &&
-    view.protocol !== 'bt' && /^[^/\\\0]+\.torrent$/i.test(view.name)
+    view.protocol !== 'bt' && /^[^/\\]+\.torrent$/i.test(view.name) && !view.name.includes('\0')
 }
 
 /** PendingSelections brings the new task into the existing SelectionHost flow. */

@@ -557,45 +557,52 @@ impl Db {
         edit: &PreparedEdit,
         plan: Option<&mut storage::MovePlan>,
     ) -> Result<(), TaskEditCommitError> {
-        #[cfg(feature = "bt")]
-        let mut plan = plan;
-        #[cfg(feature = "bt")]
-        if let Some(plan) = plan.as_deref_mut()
-            && let Some((key, old, new)) = plan
+        if let Some(plan) = plan.filter(|plan| !plan.pairs.is_empty()) {
+            #[cfg(feature = "bt")]
+            let flat_handoff = if let Some((key, old, new)) = plan
                 .flat
                 .replacement(self, &edit.updated.task_id, &plan.old_dir, &plan.new_dir)
                 .await
                 .map_err(DbError::InvalidConfig)?
-        {
-            let cleanup = plan
-                .arm_flat_cleanup()
-                .map_err(|e| DbError::InvalidConfig(format!("move journal: {e}")))?;
+            {
+                let cleanup = plan
+                    .arm_flat_cleanup()
+                    .map_err(|e| DbError::InvalidConfig(format!("move journal: {e}")))?;
+                Some((key, old, new, cleanup))
+            } else {
+                None
+            };
             let mut write = self.durable_storage_write().await?;
             let result = async {
                 let mut tx = write.begin().await.map_err(DbError::from)?;
-                Self::apply_task_edit(&mut tx, edit, Some(&*plan)).await?;
-                let updated =
-                    sqlx::query("UPDATE config SET value = $1 WHERE key = $2 AND value = $3")
-                        .bind(new)
-                        .bind(key)
-                        .bind(old)
+                Self::apply_task_edit(&mut tx, edit, Some(plan)).await?;
+                #[cfg(feature = "bt")]
+                if let Some((key, old, new, cleanup)) = flat_handoff {
+                    let updated =
+                        sqlx::query("UPDATE config SET value = $1 WHERE key = $2 AND value = $3")
+                            .bind(new)
+                            .bind(key)
+                            .bind(old)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(DbError::from)?;
+                    if updated.rows_affected() != 1 {
+                        return Err(DbError::InvalidConfig(
+                            "flat torrent ownership journal changed during task edit".into(),
+                        )
+                        .into());
+                    }
+                    let armed = sqlx::query("UPDATE config SET value = $1 WHERE key = $2")
+                        .bind(cleanup)
+                        .bind(plan.key())
                         .execute(&mut *tx)
                         .await
                         .map_err(DbError::from)?;
-                if updated.rows_affected() != 1 {
-                    return Err(DbError::InvalidConfig(
-                        "flat torrent ownership journal changed during task edit".into(),
-                    )
-                    .into());
-                }
-                let armed = sqlx::query("UPDATE config SET value = $1 WHERE key = $2")
-                    .bind(cleanup)
-                    .bind(plan.key())
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(DbError::from)?;
-                if armed.rows_affected() != 1 {
-                    return Err(DbError::InvalidConfig("missing task edit journal".into()).into());
+                    if armed.rows_affected() != 1 {
+                        return Err(
+                            DbError::InvalidConfig("missing task edit journal".into()).into()
+                        );
+                    }
                 }
                 tx.commit().await.map_err(TaskEditCommitError::Unconfirmed)
             }
@@ -606,7 +613,7 @@ impl Db {
         }
 
         let mut tx = self.pool().begin().await.map_err(DbError::from)?;
-        Self::apply_task_edit(&mut tx, edit, plan.as_deref()).await?;
+        Self::apply_task_edit(&mut tx, edit, None).await?;
         tx.commit().await.map_err(TaskEditCommitError::Unconfirmed)
     }
 
@@ -640,7 +647,7 @@ impl Db {
         }
         if let Some(plan) = plan {
             for (old, new) in &plan.pairs {
-                Self::rename_registered_artifact(tx, &edit.updated.task_id, old, new).await?;
+                Self::rename_output_registrations(tx, &edit.updated.task_id, old, new).await?;
             }
         }
         if let Some(profile) = &edit.profile {

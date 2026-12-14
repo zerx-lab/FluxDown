@@ -66,8 +66,10 @@ internal fun HostState.canCreateFromTorrent(task: Task): Boolean =
         config["bt_enabled"] != "false" &&
         task.canCreateFromTorrent
 
-internal enum class LocalFileAvailability {
-    Pending, RegularFile, Unavailable;
+/** Re-download uses the connected host. Browser-only and torrent-file URLs cannot be replayed. */
+internal val Task.canRedownload: Boolean
+    get() = (status == TaskStatus.Completed || status == TaskStatus.Failed) &&
+        !isBrowserOnlyUrl && !url.startsWith("torrent-file://")
 
 /** Recreate from the current source, not the original link retained for sharing. */
 internal fun Task.redownloadRequest(): CreateTaskRequest = CreateTaskRequest(
@@ -503,7 +505,7 @@ class TaskActions(
             addAll(items)
         }
         if (canCreateFromTorrent(task)) add(FluxMenuItem.Action(s(R.string.createFromTorrentAction), { createFromTorrent(task) }, FluxIcons.Magnet))
-        if (canRedownload(task)) add(FluxMenuItem.Action(s(R.string.redownloadTask), { confirmRedownload(task) }, FluxIcons.RotateCw))
+        if (task.canRedownload) add(FluxMenuItem.Action(s(R.string.redownloadTask), { confirmRedownload(task) }, FluxIcons.RotateCw))
         add(FluxMenuItem.Action(s(R.string.copyUrl), { copyLink(task) }, FluxIcons.Copy))
         add(FluxMenuItem.Action(s(R.string.mobileShareLink), { shareLink(task) }, FluxIcons.Share2))
         if (st != TaskStatus.Completed) add(FluxMenuItem.Action(s(R.string.moveToQueueAction), { moveToQueue(listOf(task.taskId)) }, FluxIcons.Rows3))

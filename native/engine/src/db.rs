@@ -27,14 +27,12 @@ const CONFIG_UPSERT: &str = "INSERT INTO config (key, value) VALUES ($1, $2)
 
 // A cancelled durable write must not return a differently configured SQLite
 // connection to the pool.
-#[cfg(feature = "bt")]
 pub(crate) struct DurableStorageWrite {
     connection: PoolConnection<Any>,
     backend: Backend,
     restored: bool,
 }
 
-#[cfg(feature = "bt")]
 impl Drop for DurableStorageWrite {
     fn drop(&mut self) {
         if !self.restored {
@@ -43,7 +41,6 @@ impl Drop for DurableStorageWrite {
     }
 }
 
-#[cfg(feature = "bt")]
 impl DurableStorageWrite {
     pub(crate) async fn begin(&mut self) -> Result<sqlx::Transaction<'_, Any>, sqlx::Error> {
         use sqlx::Connection as _;
@@ -4301,7 +4298,6 @@ impl Db {
         Ok(())
     }
 
-    #[cfg(feature = "bt")]
     pub(crate) async fn durable_storage_write(&self) -> Result<DurableStorageWrite, DbError> {
         let mut write = DurableStorageWrite {
             connection: self.pool.acquire().await?,
