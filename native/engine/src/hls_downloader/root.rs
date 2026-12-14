@@ -21,6 +21,7 @@ pub(crate) enum RootRequest<'a> {
     Prepared {
         elapsed: Duration,
         result: Result<Box<PreparedRoot>, DownloadError>,
+        replacing: bool,
     },
 }
 
@@ -35,10 +36,10 @@ impl RootRequest<'_> {
         match response {
             Replacement::Playlist(response) => {
                 let root = prepared(p, spec, response).map_err(super::reject_not_hls)?;
-                p.db.confirm_hls_source(&p.task_id).await?;
                 Ok(Some(Self::Prepared {
                     elapsed: started.elapsed(),
                     result: Ok(root),
+                    replacing: true,
                 }))
             }
             Replacement::File(resp, prefix) => {
@@ -59,6 +60,7 @@ impl RootRequest<'_> {
             *self = Self::Prepared {
                 elapsed: started.elapsed(),
                 result,
+                replacing: false,
             };
         }
         match self {
@@ -69,6 +71,16 @@ impl RootRequest<'_> {
         }
     }
 
+    pub(super) fn is_replacement(&self) -> bool {
+        matches!(
+            self,
+            Self::Prepared {
+                replacing: true,
+                ..
+            }
+        )
+    }
+
     pub(super) async fn resolve(
         self,
         p: &mut DownloadParams,
@@ -76,7 +88,9 @@ impl RootRequest<'_> {
         // 只累加提前获取根清单的耗时，排除冲突询问和检查 ffmpeg 的等待时间。
         match self {
             Self::Fetch(identity) => (Duration::ZERO, prepare_root(p, identity).await),
-            Self::Prepared { elapsed, result } => (elapsed, result),
+            Self::Prepared {
+                elapsed, result, ..
+            } => (elapsed, result),
         }
     }
 }
@@ -161,7 +175,6 @@ enum Replacement {
 // 只有识别出清单头才收集完整正文。普通文件最多预读一个嗅探窗口及其最后一个网络块。
 async fn inspect_replacement(mut resp: reqwest::Response) -> Result<Replacement, DownloadError> {
     const PREFIX: usize = 4096;
-    const MAX_PLAYLIST: usize = 16 * 1024 * 1024;
     let invalid = || {
         DownloadError::Other(
             "replacement URL did not return an HLS playlist or a recognizable file".into(),
@@ -177,12 +190,7 @@ async fn inspect_replacement(mut resp: reqwest::Response) -> Result<Replacement,
     let mut bytes = bytes::BytesMut::new();
     let mut playlist = false;
     while let Some(chunk) = resp.chunk().await? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_PLAYLIST {
-            return Err(DownloadError::Other(
-                "replacement HLS playlist exceeds 16 MiB".into(),
-            ));
-        }
-        bytes.extend_from_slice(&chunk);
+        super::append_small_chunk(&mut bytes, &chunk)?;
         if playlist {
             continue;
         }
@@ -207,9 +215,8 @@ async fn inspect_replacement(mut resp: reqwest::Response) -> Result<Replacement,
     if !playlist || !bytes.as_ref().split(|b| *b == b'\n').any(has_hls_tag) {
         return Err(invalid());
     }
-    Ok(Replacement::Playlist(super::SmallResponse {
-        final_url: resp.url().to_string(),
-        headers: std::mem::take(resp.headers_mut()),
-        body: bytes.freeze(),
-    }))
+    Ok(Replacement::Playlist(super::SmallResponse::new(
+        &mut resp,
+        bytes.freeze(),
+    )))
 }

@@ -308,23 +308,32 @@ impl DownloadManager {
                     crate::downloader::TEMP_EXT
                 )),
             ));
-            if old.hls_hint
-                || crate::hls_downloader::is_hls_url(&old.url)
-                || crate::dash_downloader::is_dash_url(&old.url)
-                || self
-                    .db
-                    .load_audio_url(&old.task_id)
-                    .await
-                    .map_err(|e| format!("db: {e:#}"))?
-                    .is_some()
-            {
-                let from = crate::dash_downloader::build_audio_path(&old_path);
-                let to = crate::dash_downloader::build_audio_path(&new_path);
-                candidates.push((from.clone(), to.clone()));
-                candidates.push((
-                    PathBuf::from(format!("{}{}", from.display(), crate::downloader::TEMP_EXT)),
-                    PathBuf::from(format!("{}{}", to.display(), crate::downloader::TEMP_EXT)),
-                ));
+            let owned = self
+                .db
+                .load_cleanup_task(&old.task_id)
+                .await
+                .map_err(|e| format!("db: {e:#}"))?
+                .ok_or("not-found")?;
+            for (name, partial) in [
+                (owned.audio_output_name, false),
+                (owned.audio_partial_name, true),
+            ] {
+                if name.is_empty() {
+                    continue;
+                }
+                if !is_safe_file_name(&name) {
+                    return Err("invalid-artifact-name".into());
+                }
+                let target = if old.file_name == new.file_name {
+                    new_dir.join(&name)
+                } else {
+                    let mut target = crate::dash_downloader::build_audio_path(&new_path);
+                    if partial {
+                        target.as_mut_os_string().push(crate::downloader::TEMP_EXT);
+                    }
+                    target
+                };
+                candidates.push((old_dir.join(name), target));
             }
         }
         for name in self

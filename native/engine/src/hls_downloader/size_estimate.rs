@@ -545,6 +545,7 @@ mod tests {
             discontinuity: false,
             map: None,
             sequence: 0,
+            timing: Default::default(),
         }
     }
 

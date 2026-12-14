@@ -109,6 +109,35 @@ async fn paused(
         .unwrap()
 }
 
+#[tokio::test]
+async fn single_track_hint_never_moves_unregistered_audio() {
+    let dir = FiletrackTestDir::new("single_track_hint");
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let mut manager = sched_manager(&db, 1);
+    let id = paused(&mut manager, &dir, "https://example.com", true).await;
+    let audio = crate::dash_downloader::build_audio_path(&dir.0.join("clip.mp4"));
+    let partial = std::path::PathBuf::from(format!("{}{TEMP_EXT}", audio.display()));
+    for file in [&audio, &partial] {
+        std::fs::write(file, b"foreign").unwrap();
+    }
+    let to = dir.0.join("destination");
+    let patch = crate::task_edit::storage_move(&db, &id, to.to_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let crate::download_manager::TaskEditStep::Started(job) =
+        manager.begin_task_edit(patch).await.unwrap()
+    else {
+        panic!("directory move must publish");
+    };
+    manager.finish_task_edit(job.await).await.unwrap();
+    for file in [&audio, &partial] {
+        assert_eq!(std::fs::read(file).unwrap(), b"foreign");
+        assert!(!to.join(file.file_name().unwrap()).exists());
+    }
+    manager.rename_task(&id, "renamed.mp4").await.unwrap();
+}
+
 async fn check_replacement(captured: bool, partial: bool, direct: bool) {
     let dir = FiletrackTestDir::new("hls_change");
     let db = Db::connect("sqlite::memory:").await.unwrap();
@@ -181,9 +210,7 @@ async fn check_replacement(captured: bool, partial: bool, direct: bool) {
     ];
     if !direct {
         expected.push("GET /init.mp4 HTTP/1.1".into());
-        if !partial {
-            expected.push("GET /first HTTP/1.1".into());
-        }
+        expected.push("GET /first HTTP/1.1".into());
         expected.push("GET /last HTTP/1.1".into());
     }
     let mut observed = requests;
@@ -251,7 +278,7 @@ async fn renewed_signed_hls_survives_restart_before_first_fragment() {
 }
 
 #[tokio::test]
-async fn checkpoint_alone_keeps_hls_and_reuses_completed_prefix() {
+async fn legacy_checkpoint_keeps_hls_but_restarts_unverified_prefix() {
     check_replacement(false, true, false).await;
 }
 

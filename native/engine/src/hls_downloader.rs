@@ -68,11 +68,13 @@ use crate::output;
 use crate::selection::SelectionOutcome;
 use crate::transfer_activity::{TaskRuntime, TransferTracker};
 
+mod resume;
 mod root;
 mod size_estimate;
 
 pub(crate) use root::RootRequest;
 
+use resume::{ResumeTrack, VodResume, format_vod_checkpoint};
 use size_estimate::{TaskProgress, TrackProgress, VariantBitrate};
 
 fn hls_runtime(
@@ -232,6 +234,14 @@ struct SmallResponse {
 }
 
 impl SmallResponse {
+    fn new(resp: &mut reqwest::Response, body: bytes::Bytes) -> Self {
+        Self {
+            final_url: resp.url().to_string(),
+            headers: std::mem::take(resp.headers_mut()),
+            body,
+        }
+    }
+
     fn playlist(&self) -> Result<FetchedPlaylist, DownloadError> {
         // 相对 URI 必须以重定向后的实际清单 URL 为基准。
         Ok(FetchedPlaylist {
@@ -241,12 +251,32 @@ impl SmallResponse {
     }
 }
 
+const MAX_SMALL_RESPONSE: usize = 16 * 1024 * 1024;
+
+fn oversized_small_response() -> DownloadError {
+    DownloadError::Other("HLS playlist or key exceeds 16 MiB".into())
+}
+
+fn append_small_chunk(body: &mut bytes::BytesMut, chunk: &[u8]) -> Result<(), DownloadError> {
+    if chunk.len() > MAX_SMALL_RESPONSE - body.len() {
+        return Err(oversized_small_response());
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
 async fn read_small(mut resp: reqwest::Response) -> Result<SmallResponse, DownloadError> {
-    Ok(SmallResponse {
-        final_url: resp.url().to_string(),
-        headers: std::mem::take(resp.headers_mut()),
-        body: resp.bytes().await?,
-    })
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_SMALL_RESPONSE as u64)
+    {
+        return Err(oversized_small_response());
+    }
+    let mut body = bytes::BytesMut::new();
+    while let Some(chunk) = resp.chunk().await? {
+        append_small_chunk(&mut body, &chunk)?;
+    }
+    Ok(SmallResponse::new(&mut resp, body.freeze()))
 }
 
 // 仅对播放列表和密钥设超时，不影响共享 client 上的长下载。
@@ -538,6 +568,7 @@ pub struct HlsSegment {
     /// 绝对 media sequence(播放列表 `MEDIA-SEQUENCE` + 位置);过滤分片后仍保持
     /// 原值,AES-128 隐式 IV 与直播游标都依赖它。
     pub sequence: u64,
+    timing: resume::SegmentTiming,
 }
 
 /// Encryption key info for a segment.
@@ -706,6 +737,9 @@ fn parse_m3u8_bytes(base_url: &str, bytes: &[u8]) -> Result<M3u8Content, Downloa
             let live = !media.end_list
                 && !matches!(media.playlist_type, Some(m3u8_rs::MediaPlaylistType::Vod));
             let mut total_duration: f32 = 0.0;
+            let mut start = 0.0;
+            let mut program_date_time = None;
+            let mut discontinuity_sequence = media.discontinuity_sequence;
             let mut current_key: Option<HlsKey> = None;
             // EXT-X-MAP(fMP4/CMAF 初始化段,#682)按 RFC 8216 §4.3.2.4 对其后
             // 所有段粘性生效,直到下一个 EXT-X-MAP 或播放列表结束。m3u8_rs 的
@@ -829,6 +863,13 @@ fn parse_m3u8_bytes(base_url: &str, bytes: &[u8]) -> Result<M3u8Content, Downloa
                     None => None,
                 };
 
+                if seg.discontinuity {
+                    discontinuity_sequence = discontinuity_sequence.saturating_add(1);
+                }
+                if let Some(time) = seg.program_date_time {
+                    program_date_time =
+                        Some((time.timestamp(), time.timestamp_subsec_nanos(), start));
+                }
                 segments.push(HlsSegment {
                     uri: resolved_uri,
                     duration: seg.duration,
@@ -838,7 +879,13 @@ fn parse_m3u8_bytes(base_url: &str, bytes: &[u8]) -> Result<M3u8Content, Downloa
                     discontinuity: seg.discontinuity,
                     map: current_map.clone(),
                     sequence: media_sequence.saturating_add(segments.len() as u64),
+                    timing: resume::SegmentTiming {
+                        start,
+                        discontinuity_sequence,
+                        program_date_time,
+                    },
                 });
+                start += f64::from(seg.duration);
             }
 
             if segments.is_empty() {
@@ -1123,7 +1170,7 @@ fn parse_resume_checkpoint(s: &str) -> (usize, i64, Option<u64>) {
 
 /// 检查点里的所选变体;旧格式(无第四段)返回 `None`。
 fn parse_checkpoint_variant(s: &str) -> Option<VariantId> {
-    VariantId::decode(s.splitn(4, ':').nth(3)?)
+    VariantId::decode(resume::checkpoint_tag(s)?)
 }
 
 /// 是否可以沿用磁盘上的前缀续传。`saved_idx` 超过新播放列表段数说明列表
@@ -1138,8 +1185,8 @@ fn resume_is_usable(
 ) -> bool {
     saved_idx > 0
         && saved_idx <= segment_count
-        && file_size > 0
         && saved_bytes > 0
+        && file_size >= saved_bytes
         && !media_seq_changed
         && !abandon
 }
@@ -1584,16 +1631,16 @@ async fn run_hls_download_with_ffmpeg(
     } else {
         None
     };
-    let (saved_idx, saved_bytes, saved_media_seq) = saved_checkpoint
+    let saved_idx = saved_checkpoint
         .as_deref()
-        .map(parse_resume_checkpoint)
-        .unwrap_or((0, 0, None));
+        .map_or(0, |checkpoint| parse_resume_checkpoint(checkpoint).0);
     let saved_variant = saved_checkpoint
         .as_deref()
         .and_then(parse_checkpoint_variant);
     // 无后缀的捕获任务由播放器明确识别为 HLS。签名过期后若拿到错误页，
     // 不能再当普通文件重放一次并把错误内容发布为成功。
-    let confirmed_hls = saved_checkpoint.is_some() || !is_hls_url(&p.url);
+    let replacing = root.is_replacement();
+    let confirmed_hls = replacing || saved_checkpoint.is_some() || !is_hls_url(&p.url);
     let playlist_started = std::time::Instant::now();
     let (prefetch_time, prepared) = root.resolve(p).await;
     let playlist_elapsed = || (prefetch_time + playlist_started.elapsed()).as_millis() as u64;
@@ -1849,6 +1896,7 @@ async fn run_hls_download_with_ffmpeg(
     // 隐式 IV 依赖它)。指纹随任务持久化,续传时过滤结果变化则放弃续传全量重下。
     let mut segments = segments;
     let mut is_fmp4 = is_fmp4;
+    let mut video_filter = String::new();
     if live.is_none() {
         let (kept, fingerprint) = filter_vod_track(
             p,
@@ -1863,21 +1911,7 @@ async fn run_hls_download_with_ffmpeg(
         )
         .await?;
         segments = kept;
-        if sync_filter_fingerprint(
-            &p.db,
-            &format!("hls_filter_{}", p.task_id),
-            p.is_resume,
-            &fingerprint,
-        )
-        .await?
-        {
-            log_info!(
-                "[hls-download] task {} plugin segment filter changed across resume, \
-                 re-downloading from scratch",
-                p.task_id
-            );
-            abandon_resume = true;
-        }
+        video_filter = fingerprint;
         is_fmp4 = segments.iter().any(|s| s.map.is_some());
     }
 
@@ -1891,6 +1925,17 @@ async fn run_hls_download_with_ffmpeg(
             .map_err(RequestFailure::into_error)
             .map_err(reject_not_hls)?
         {
+            FetchedPlaylist {
+                content:
+                    M3u8Content::Media {
+                        target_duration: 0, ..
+                    },
+                ..
+            } if replacing => {
+                return Err(DownloadError::Other(
+                    "replacement HLS audio playlist is missing EXT-X-TARGETDURATION".into(),
+                ));
+            }
             FetchedPlaylist {
                 content:
                     M3u8Content::Media {
@@ -1919,7 +1964,7 @@ async fn run_hls_download_with_ffmpeg(
                 }
                 _ => {
                     let mut audio_segments = audio_segments;
-                    let mut filter_changed = false;
+                    let mut filter = String::new();
                     if !audio_live {
                         let (kept, fingerprint) = filter_vod_track(
                             p,
@@ -1934,13 +1979,7 @@ async fn run_hls_download_with_ffmpeg(
                         )
                         .await?;
                         audio_segments = kept;
-                        filter_changed = sync_filter_fingerprint(
-                            &p.db,
-                            &format!("hls_audio_filter_{}", p.task_id),
-                            p.is_resume,
-                            &fingerprint,
-                        )
-                        .await?;
+                        filter = fingerprint;
                     }
                     Some(AudioPlaylist {
                         uri,
@@ -1948,7 +1987,7 @@ async fn run_hls_download_with_ffmpeg(
                         media_sequence: audio_sequence,
                         live_target: audio_live.then_some(audio_target_duration),
                         raw: audio_raw,
-                        filter_changed,
+                        filter,
                     })
                 }
             },
@@ -1964,6 +2003,14 @@ async fn run_hls_download_with_ffmpeg(
         None => None,
     };
 
+    if audio_playlist
+        .as_ref()
+        .is_some_and(|audio| audio.segments.is_empty())
+    {
+        return Err(DownloadError::Other(
+            "HLS audio playlist has no segments".into(),
+        ));
+    }
     let segment_count = segments.len();
     log_info!(
         "[hls-download] task {} found {} segments, media_sequence={}",
@@ -1975,6 +2022,11 @@ async fn run_hls_download_with_ffmpeg(
     if segment_count == 0 {
         return Err(DownloadError::Other(
             "HLS playlist has no segments".to_string(),
+        ));
+    }
+    if replacing && target_duration == 0 {
+        return Err(DownloadError::Other(
+            "replacement HLS media playlist is missing EXT-X-TARGETDURATION".into(),
         ));
     }
 
@@ -1995,36 +2047,6 @@ async fn run_hls_download_with_ffmpeg(
     // p.file_name 即可，仅当为空时（兜底）使用 URL 解析结果。
     let actual_name = auto_name.clone();
 
-    // total_bytes is unknown for HLS until we download all segments
-    p.db.update_task_file_info(&p.task_id, &actual_name, 0)
-        .await?;
-
-    // 早期取消检查：probe/解析完成后、创建文件之前检测 pause/delete，
-    // 防止已取消的任务仍然在磁盘上创建临时文件。
-    if p.cancel_token.is_cancelled() {
-        return Err(DownloadError::Cancelled);
-    }
-
-    p.db.update_task_status(&p.task_id, 1, "").await?;
-
-    // Notify the host: downloading started with file name
-    if p.progress_tx
-        .send(ProgressUpdate {
-            task_id: p.task_id.clone(),
-            downloaded_bytes: 0,
-            total_bytes: 0,
-            status: 1,
-            error_message: String::new(),
-            file_name: actual_name.clone(),
-            segment_details: None,
-            ..Default::default()
-        })
-        .await
-        .is_err()
-    {
-        tracing::debug!("download progress receiver closed");
-    }
-
     let dest_path = save_dir.join(&actual_name);
     let temp_path = PathBuf::from(format!("{}{}", dest_path.display(), TEMP_EXT));
 
@@ -2037,7 +2059,8 @@ async fn run_hls_download_with_ffmpeg(
         media_sequence: audio.media_sequence,
         live_target: audio.live_target,
         raw: audio.raw,
-        filter_changed: audio.filter_changed,
+        filter: audio.filter,
+        filter_key: format!("hls_audio_filter_{}", p.task_id),
         temp_path: PathBuf::from(format!(
             "{}{}",
             build_audio_path(&dest_path).display(),
@@ -2047,7 +2070,9 @@ async fn run_hls_download_with_ffmpeg(
     });
     let audio_temp_path = audio_track.as_ref().map(|t| t.temp_path.clone());
 
-    // Ensure parent directory exists
+    if p.cancel_token.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
     output::ensure_parent(&temp_path).await?;
     let _audio_lease = if let Some(track) = &audio_track {
         let legacy_checkpoint = p.is_resume && p.db.get_config(&track.resume_key).await?.is_some();
@@ -2072,6 +2097,7 @@ async fn run_hls_download_with_ffmpeg(
                 playlist_raw: media_raw,
                 variant_tag: chosen_variant.as_ref().map(VariantId::encode),
                 abandon_resume,
+                replacing,
                 audio: audio_track,
                 ffmpeg,
                 temp_path,
@@ -2086,125 +2112,104 @@ async fn run_hls_download_with_ffmpeg(
         .await;
     }
 
-    // --- HLS resume support ---
-    // On resume, check if we have a saved segment index from a previous run.
-    // If so, skip already-downloaded segments and open the temp file in append mode.
-    let (mut file, skip_segments, mut downloaded_bytes) = if p.is_resume {
-        // 检查点(saved_*)已在解析前读出。当前格式
-        // "idx:byte_offset:media_sequence[:variant]";向后兼容旧格式
-        // "idx:byte_offset"(缺 media_sequence 视为未知)与更早的 "idx"
-        // (缺 byte_offset 视为 0,不截断)。
-        //
-        // IV 计算(无显式 IV 的加密段)依赖 media_sequence。若服务器在两次
-        // 抓取之间重写了 EXT-X-MEDIA-SEQUENCE(VOD 被 CDN 重新生成等),已
-        // 跳过的段与新解析的 media_sequence 组合会让续传段用错 IV,解密出
-        // 垃圾数据。检测到不一致时放弃 resume,走全量重下保证 IV 与首次一致。
-        // 旧格式 checkpoint(saved_media_seq=None)无法判断服务器是否改写了
-        // EXT-X-MEDIA-SEQUENCE。仅当播放列表确实含"AES-128 且无显式 IV"的段
-        // (其 IV=compute_default_iv(media_sequence,idx),依赖 media_sequence)时,
-        // media_sequence 漂移才会导致解密错位;此时对旧 checkpoint 保守放弃 resume
-        // 全量重下。明文 / 显式 IV / 常量 media_sequence(VOD 通常恒为 0)等常见场景
-        // 不受影响,继续 resume 以保留有效进度。
-        let uses_computed_iv = segments.iter().any(|s| {
-            s.key
-                .as_ref()
-                .is_some_and(|k| k.method == HlsKeyMethod::Aes128 && k.iv.is_none())
-        });
-        let media_seq_changed = match saved_media_seq {
-            Some(prev) => prev != media_sequence,
-            None => uses_computed_iv,
+    let variant_tag = chosen_variant.as_ref().map(VariantId::encode);
+    let video_filter_key = format!("hls_filter_{}", p.task_id);
+    let video_track = ResumeTrack {
+        segments: &segments,
+        media_sequence,
+        path: &temp_path,
+        resume_key: &resume_seg_key,
+        tag: variant_tag.as_deref(),
+        filter_key: &video_filter_key,
+        filter: &video_filter,
+    };
+    let meter = SegmentMeter::new(p.speed_limiter.clone());
+    let key_cache: KeyCache = Arc::new(Mutex::new(HashMap::new()));
+    let video_progress = Arc::new(TrackProgress::new(&segments));
+    let shared = Arc::new(SegmentShared {
+        client: p.client.clone(),
+        spec: Arc::clone(&spec),
+        playlist_url: media_playlist_url.clone(),
+        header_origin_url: p.url.clone(),
+        cancel: p.cancel_token.clone(),
+        task_id: p.task_id.clone(),
+        key_cache: Arc::clone(&key_cache),
+        meter: meter.clone(),
+        db: p.db.clone(),
+        sink: p.sink.clone(),
+        progress: Some(Arc::clone(&video_progress)),
+    });
+    let mut video_resume = VodResume::validate(
+        &shared,
+        &video_track,
+        saved_checkpoint.as_deref(),
+        replacing,
+        abandon_resume,
+    )
+    .await?;
+    let audio_progress = audio_track
+        .as_ref()
+        .map(|track| Arc::new(TrackProgress::new(&track.segments)));
+    let prepared_audio = if let Some((track, written)) = audio_track.zip(audio_progress.clone()) {
+        let run = AudioRun {
+            shared: Arc::new(SegmentShared {
+                client: p.client.clone(),
+                spec: Arc::clone(&spec),
+                playlist_url: track.playlist_url.clone(),
+                header_origin_url: p.url.clone(),
+                cancel: p.cancel_token.child_token(),
+                task_id: p.task_id.clone(),
+                db: p.db.clone(),
+                sink: p.sink.clone(),
+                key_cache,
+                meter: meter.clone(),
+                progress: Some(Arc::clone(&written)),
+            }),
+            track,
+            written,
+            segment_limit: p.segment_count,
+            connection_cap: p.connection_cap,
         };
-        if media_seq_changed {
-            log_info!(
-                "[hls] task {} media_sequence changed across resume (saved={:?}, now={}), \
-                 abandoning resume and re-downloading from scratch to keep IV consistent",
-                p.task_id,
-                saved_media_seq,
-                media_sequence
-            );
+        let mut resume = prepare_audio_track(&run, p.is_resume, replacing).await?;
+        if replacing {
+            prefetch_init_segments(&run.shared, &run.track.segments, &mut resume.maps).await?;
         }
-        if saved_idx > segment_count {
-            log_info!(
-                "[hls] task {} saved segment index {} exceeds playlist length {}, \
-                 abandoning resume and re-downloading from scratch",
-                p.task_id,
-                saved_idx,
-                segment_count
-            );
-        }
-
-        let file_size = tokio::fs::metadata(&temp_path)
-            .await
-            .map(|m| m.len() as i64)
-            .unwrap_or(0);
-        // 续传要求 saved_bytes > 0(三字段 checkpoint 记录的已完整落盘字节数)。
-        // 早期版本只写 "idx"(无字节数)的旧 checkpoint 解析出 saved_bytes=0,此时
-        // 无法确认磁盘上第 saved_idx 段是否完整——若上次硬崩在 write_all 中途,
-        // file_size 会含残字节;旧逻辑用 file_size 当 safe_size 不截断,会把残字节当
-        // 有效数据、后续段追加其后导致输出损坏。故对无字节偏移的旧 checkpoint 保守
-        // 放弃 resume、全量重下(仅影响从早期版本升级、且恰好硬崩在段中途的遗留任务)。
-        if resume_is_usable(
-            saved_idx,
-            saved_bytes,
-            file_size,
-            segment_count,
-            media_seq_changed,
-            abandon_resume,
-        ) {
-            // Truncate to the exact byte offset of the last fully-completed segment.
-            // This removes any partially-written data from a crashed segment.
-            let safe_size = saved_bytes.min(file_size);
-            if safe_size < file_size {
-                log_info!(
-                    "[hls] task {} truncating temp file {} -> {} bytes (removing partial segment data)",
-                    p.task_id,
-                    file_size,
-                    safe_size
-                );
-                let truncate_file = tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&temp_path)
-                    .await?;
-                truncate_file.set_len(safe_size as u64).await?;
-                drop(truncate_file);
-            }
-            log_info!(
-                "[hls] task {} resuming from segment {} (file size: {} bytes, safe: {} bytes)",
-                p.task_id,
-                saved_idx,
-                file_size,
-                safe_size
-            );
-            let f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&temp_path)
-                .await?;
-            (f, saved_idx, safe_size)
-        } else {
-            (File::create(&temp_path).await?, 0, 0i64)
-        }
+        Some((run, resume))
     } else {
-        // Clean up any stale resume marker from a previous run
-        p.db.delete_config(&resume_seg_key).await?;
-        (File::create(&temp_path).await?, 0, 0i64)
+        None
     };
 
-    // 所选变体随检查点一起持久化(与 hls_resume_<id> 同生命周期,任务删除时
-    // 一并清理)。从头下载时先写一个零进度检查点,使首段落盘前的自动重试
-    // 也能沿用同一画质而不是再次弹窗。
-    let variant_tag: Option<String> = chosen_variant.as_ref().map(VariantId::encode);
-    if skip_segments == 0
-        && let Some(tag) = variant_tag.as_deref()
-    {
-        p.db.set_config(
-            &resume_seg_key,
-            &format_resume_checkpoint(0, 0, media_sequence, Some(tag)),
-        )
-        .await?;
+    if replacing {
+        prefetch_init_segments(&shared, &segments, &mut video_resume.maps).await?;
     }
 
-    let key_cache: KeyCache = Arc::new(Mutex::new(HashMap::new()));
+    // Validate both renditions before replacing either file or checkpoint.
+    if p.cancel_token.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+    let mut file = video_resume.open(&p.db, &video_track).await?;
+    let prepared_audio = if let Some((run, mut resume)) = prepared_audio {
+        let file = resume.open(&p.db, &run.track.resume_spec()).await?;
+        run.written.resume(resume.bytes, resume.first_idx);
+        Some((run, resume, file))
+    } else {
+        None
+    };
+    let skip_segments = video_resume.first_idx;
+    let mut downloaded_bytes = video_resume.bytes;
+    video_progress.resume(downloaded_bytes, skip_segments);
+    let retained = downloaded_bytes
+        + prepared_audio
+            .as_ref()
+            .map_or(0, |(_, resume, _)| resume.bytes);
+    begin_hls_transfer(
+        p,
+        &actual_name,
+        replacing,
+        retained,
+        prepared_audio.is_some(),
+    )
+    .await?;
     let transfer_started = std::time::Instant::now();
     let mut last_report = transfer_started;
 
@@ -2252,44 +2257,12 @@ async fn run_hls_download_with_ffmpeg(
     // 的每个不同 init 段字节,缓存进 `map_bytes`;写入时机与去重判断见下方
     // writer 循环里的 `should_write_init`。
     //
-    // 只预取剩余段用到的 map(而非整份播放列表的所有 map):已经落盘的前缀
-    // 段对应的 init 段字节已经在磁盘上,无需重新下载。
+    // 前缀验证已经缓存的 init 段可直接用于剩余分片，无需再次拉取。
     //
     // 复用 `download_segment_with_retry`(与媒体段完全相同的重试/退避/
     // Range 请求路径),`seg_idx` 传 `usize::MAX` 仅用于失败时的日志诊断,
     // 不代表真实段序号。
-    let meter = SegmentMeter::new(p.speed_limiter.clone());
     // Sample independently of media writes, including during init prefetch.
-    // 视频与独立音轨的分段大小证据(在途响应头 / 已下载待写盘 / 已写盘 / 续传前缀)汇总为
-    // 任务进度,并据此估算总大小。
-    let video_progress = Arc::new(TrackProgress::new(&segments));
-    video_progress.resume(downloaded_bytes, skip_segments);
-    let audio_progress: Option<Arc<TrackProgress>> = audio_track
-        .as_ref()
-        .map(|track| Arc::new(TrackProgress::new(&track.segments)));
-    // Validate both resume prefixes before the sampler or either writer starts.
-    let prepared_audio = if let Some((track, written)) = audio_track.zip(audio_progress.clone()) {
-        let run = AudioRun {
-            track,
-            client: p.client.clone(),
-            spec: Arc::clone(&spec),
-            header_origin_url: p.url.clone(),
-            cancel: p.cancel_token.child_token(),
-            task_id: p.task_id.clone(),
-            db: p.db.clone(),
-            sink: p.sink.clone(),
-            key_cache: key_cache.clone(),
-            meter: meter.clone(),
-            written,
-            segment_limit: p.segment_count,
-            connection_cap: p.connection_cap,
-            is_resume: p.is_resume,
-        };
-        let (file, first_idx, bytes) = prepare_audio_track(&run).await?;
-        Some((run, file, first_idx, bytes))
-    } else {
-        None
-    };
     let progress = Arc::new(TaskProgress::new(
         Arc::clone(&video_progress),
         audio_progress,
@@ -2302,40 +2275,18 @@ async fn run_hls_download_with_ffmpeg(
         ProgressSource::Vod(Arc::clone(&progress)),
         concurrency as u32,
     );
-    let seg_ctx = HlsRequestCtx {
-        spec: &spec,
-        header_origin_url: &p.url,
-    };
-    let map_bytes: HashMap<MapKey, Vec<u8>> = if is_fmp4 {
-        match prefetch_init_segments(
-            &p.client,
-            &segments,
-            first_idx,
-            &seg_ctx,
-            &p.cancel_token,
-            &p.task_id,
-            &meter,
-            &p.db,
-            p.sink.as_ref(),
-        )
-        .await
-        {
-            Ok(maps) => maps,
-            Err(e) => {
-                sampler.abort();
-                return Err(e);
-            }
-        }
-    } else {
-        HashMap::new()
-    };
+    if !replacing {
+        prefetch_init_segments(&shared, &segments[first_idx..], &mut video_resume.maps).await?;
+    }
+    let mut prefix_proof = video_resume.proof;
+    let map_bytes = video_resume.maps;
 
     // 独立音轨与视频并行下载。音轨出现真实错误时取消整个任务(视频 writer 随之
     // 以取消退出,收尾处用音轨的错误替换);用户取消/暂停时两边都以取消结束。
-    let audio_handle = prepared_audio.map(|(run, file, first_idx, bytes)| {
+    let audio_handle = prepared_audio.map(|(run, resume, file)| {
         let parent = p.cancel_token.clone();
         tokio::spawn(async move {
-            let result = run_audio_track(run, file, first_idx, bytes).await;
+            let result = run_audio_track(run, resume, file).await;
             if let Err(e) = &result
                 && !matches!(e, DownloadError::Cancelled)
             {
@@ -2350,20 +2301,7 @@ async fn run_hls_download_with_ffmpeg(
     // 已派发未写盘的段数不超过窗口段数上限,结果入队从不阻塞。
     let (result_tx, mut result_rx) = mpsc::channel::<SegmentOutcome>(window.max_ahead);
 
-    let jobs: Vec<SegmentJob> = segment_jobs(&segments, first_idx);
-    let shared = Arc::new(SegmentShared {
-        client: p.client.clone(),
-        spec: Arc::clone(&spec),
-        playlist_url: media_playlist_url.clone(),
-        header_origin_url: p.url.clone(),
-        cancel: p.cancel_token.clone(),
-        task_id: p.task_id.clone(),
-        key_cache: key_cache.clone(),
-        meter: meter.clone(),
-        db: p.db.clone(),
-        sink: p.sink.clone(),
-        progress: Some(Arc::clone(&video_progress)),
-    });
+    let jobs = segment_jobs(&segments, first_idx);
     // dispatcher 持有唯一的发送端;它与其子任务全部结束后 channel 关闭,
     // writer 的 recv 循环才不会在末尾挂起。
     let dispatcher = tokio::spawn(dispatch_segments(
@@ -2383,12 +2321,8 @@ async fn run_hls_download_with_ffmpeg(
     let mut last_checkpoint = std::time::Instant::now();
     let mut fatal_error: Option<DownloadError> = None;
     // EXT-X-MAP(#682):跟踪"磁盘上最后一次写入的 init 段"(uri, byte_range)。
-    // 全新下载(first_idx==0)时磁盘上还没有任何 init 段 → `None`。断点续传
-    // (first_idx>0)时没有把"历史 init 段身份"持久化进 checkpoint(见上方
-    // 预取处的说明,故意不引入新持久化状态)——保守假设"上一个已完整落盘的
-    // 段(segments[first_idx-1])的 map 就是磁盘上最后写入的 init 段"。这是
-    // 稳妥的:map 字段在解析期已按 RFC 8216 粘性传播(parse_m3u8_bytes),同一
-    // map 的连续段只在其首次出现时触发写入,与首次下载时 writer 的行为一致。
+    // 续传后，已验证前缀的最后一段带有磁盘上最后写入的 init 段。解析时已
+    // 按 RFC 8216 粘性传播 map，同一 map 的连续分片无需重复写入。
     let mut last_written_map: Option<MapKey> = if first_idx == 0 {
         None
     } else {
@@ -2538,23 +2472,18 @@ async fn run_hls_download_with_ffmpeg(
             video_progress.wrote(seg_idx, written_len, downloaded_bytes);
             window.written(next_to_write, output_data.len());
 
-            // Save resume checkpoint for HLS resume support.
-            // Format: "next_seg_idx:total_bytes_written:media_sequence" — on resume
-            // we truncate to this byte offset to discard any partially-written
-            // segment data,并比对 media_sequence 以保证续传段的 IV 计算与首次一致。
-            // 因为按 seg_idx 顺序写盘,next_to_write 即"已完整落盘的连续前缀
-            // 长度",检查点始终对应一段完整、可安全续传的字节边界。按
-            // CHECKPOINT_INTERVAL 节流(落后只让续传多截掉几段重下),退出时补写。
+            // 检查点记录已完整落盘的连续前缀及兼容证据。按间隔节流，退出时补写。
             if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
                 if let Err(error) = save_checkpoint(
                     &mut file,
                     &p.db,
                     &resume_seg_key,
-                    &format_resume_checkpoint(
+                    &format_vod_checkpoint(
+                        &mut prefix_proof,
+                        &video_track,
+                        &map_bytes,
                         next_to_write,
                         downloaded_bytes,
-                        media_sequence,
-                        variant_tag.as_deref(),
                     ),
                 )
                 .await
@@ -2695,17 +2624,20 @@ async fn run_hls_download_with_ffmpeg(
         "HLS VOD transfer finished"
     );
 
-    let checkpoint = format_resume_checkpoint(
-        next_to_write,
-        downloaded_bytes,
-        media_sequence,
-        variant_tag.as_deref(),
-    );
+    let checkpoint = (next_to_write > checkpointed).then(|| {
+        format_vod_checkpoint(
+            &mut prefix_proof,
+            &video_track,
+            &map_bytes,
+            next_to_write,
+            downloaded_bytes,
+        )
+    });
     if finish_checkpoint(
         &mut file,
         &p.db,
         &resume_seg_key,
-        (next_to_write > checkpointed).then_some(checkpoint.as_str()),
+        checkpoint.as_deref(),
         &mut fatal_error,
     )
     .await
@@ -2782,6 +2714,38 @@ async fn run_hls_download_with_ffmpeg(
         &p.cancel_token,
     )
     .await
+}
+
+async fn begin_hls_transfer(
+    p: &DownloadParams,
+    actual_name: &str,
+    replacing: bool,
+    retained: i64,
+    has_audio: bool,
+) -> Result<(), DownloadError> {
+    if replacing {
+        if !has_audio {
+            p.db.delete_config(&audio_resume_key(&p.task_id)).await?;
+        }
+        p.db.confirm_hls_source(&p.task_id, retained).await?;
+    }
+    p.db.update_task_file_info(&p.task_id, actual_name, 0)
+        .await?;
+    p.db.update_task_status(&p.task_id, 1, "").await?;
+    if p.progress_tx
+        .send(ProgressUpdate {
+            task_id: p.task_id.clone(),
+            downloaded_bytes: retained,
+            status: 1,
+            file_name: actual_name.to_owned(),
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    {
+        tracing::debug!("download progress receiver closed");
+    }
+    Ok(())
 }
 
 /// [`finalize_recording`] 的输入:录制阶段结束后落盘产物的全部事实。
@@ -3488,75 +3452,39 @@ async fn filter_vod_track(
     Ok((kept, fingerprint))
 }
 
-/// 与已持久化的过滤指纹对账:不同则写入(`fingerprint` 为空则删除)。返回
-/// `is_resume && 有变化`——续传前缀与新过滤结果无法对齐,调用方应放弃续传。
-async fn sync_filter_fingerprint(
-    db: &crate::db::Db,
-    key: &str,
-    is_resume: bool,
-    fingerprint: &str,
-) -> Result<bool, DownloadError> {
-    let stored = db.get_config(key).await?.unwrap_or_default();
-    if stored == fingerprint {
-        return Ok(false);
-    }
-    if fingerprint.is_empty() {
-        db.delete_config(key).await?;
-    } else {
-        db.set_config(key, fingerprint).await?;
-    }
-    Ok(is_resume)
-}
-
-/// 顺序预取 `first_idx..` 剩余段用到的每个不同 EXT-X-MAP 初始化段字节。
-///
-/// 已落盘前缀对应的 init 段字节已经在磁盘上,无需重新下载。复用
-/// `download_segment_with_retry`(与媒体段相同的重试/退避/Range 路径),`seg_idx`
-/// 传 `usize::MAX` 仅用于失败时的日志诊断。
-#[allow(clippy::too_many_arguments)]
+/// 顺序预取切片用到的初始化段。验证与下载共用缓存，同一初始化段最多拉取一次。
 async fn prefetch_init_segments(
-    client: &Client,
+    shared: &SegmentShared,
     segments: &[HlsSegment],
-    first_idx: usize,
-    ctx: &HlsRequestCtx<'_>,
-    cancel: &tokio_util::sync::CancellationToken,
-    task_id: &str,
-    meter: &SegmentMeter,
-    db: &crate::db::Db,
-    sink: &dyn EventSink,
-) -> Result<HashMap<MapKey, Vec<u8>>, DownloadError> {
-    let mut map_bytes: HashMap<MapKey, Vec<u8>> = HashMap::new();
-    for seg in segments.iter().skip(first_idx) {
+    map_bytes: &mut HashMap<MapKey, Vec<u8>>,
+) -> Result<(), DownloadError> {
+    let ctx = shared.ctx();
+    for seg in segments {
         let Some(m) = &seg.map else { continue };
         let map_key = (m.uri.clone(), m.byte_range);
         if map_bytes.contains_key(&map_key) {
             continue;
         }
         let init_data = download_segment_with_retry(
-            client,
+            &shared.client,
             &m.uri,
             m.byte_range,
-            ctx,
-            cancel,
-            task_id,
+            &ctx,
+            &shared.cancel,
+            &shared.task_id,
             usize::MAX,
-            meter,
-            db,
-            sink,
+            &shared.meter,
+            &shared.db,
+            shared.sink.as_ref(),
             // init 段不是媒体段,大小随写盘计入所属分段。
             None,
         )
         .await
         .map_err(RequestFailure::into_error)?;
-        log_info!(
-            "[hls-download] task {} fetched init segment {} ({} bytes)",
-            task_id,
-            m.uri,
-            init_data.len()
-        );
+        tracing::debug!(task_id = %shared.task_id, bytes = init_data.len(), "HLS init segment fetched");
         map_bytes.insert(map_key, init_data);
     }
-    Ok(map_bytes)
+    Ok(())
 }
 
 /// 解析完成、待下载的独立音轨。
@@ -3571,106 +3499,58 @@ struct AudioTrack {
     tag: String,
     /// 播放列表原文(直播音轨的 `liveSegments` 上下文用)。
     raw: bytes::Bytes,
-    /// 点播分片过滤指纹相对上次运行是否变化(变化则放弃音轨续传)。
-    filter_changed: bool,
+    filter: String,
+    filter_key: String,
+}
+
+impl AudioTrack {
+    fn resume_spec(&self) -> ResumeTrack<'_> {
+        ResumeTrack {
+            segments: &self.segments,
+            media_sequence: self.media_sequence,
+            path: &self.temp_path,
+            resume_key: &self.resume_key,
+            tag: Some(&self.tag),
+            filter_key: &self.filter_key,
+            filter: &self.filter,
+        }
+    }
 }
 
 /// 音轨下载所需的全部句柄(拥有所有权,供 `tokio::spawn`)。
 struct AudioRun {
     track: AudioTrack,
-    client: Client,
-    /// 与视频共享的运行级请求身份(含凭据刷新)。
-    spec: Arc<DownloadSpec>,
-    /// 用户提交的清单 URL:凭据类请求头只属于它的源站。
-    header_origin_url: String,
-    /// 任务取消令牌的子令牌:音轨自身失败时只停音轨,由调用方决定是否升级为任务取消。
-    cancel: tokio_util::sync::CancellationToken,
-    task_id: String,
-    db: crate::db::Db,
-    sink: Arc<dyn EventSink>,
-    key_cache: KeyCache,
-    /// 与视频共享的传输计量(测速与限速)。
-    meter: SegmentMeter,
+    shared: Arc<SegmentShared>,
     /// 音轨已落盘前缀(含续传前缀),调用方据此汇总任务进度与总大小估算。
     written: Arc<TrackProgress>,
     segment_limit: i32,
     /// 插件给出的连接上限(0 = 不限);独立音轨与视频轨各自受它约束。
     connection_cap: i32,
-    is_resume: bool,
 }
 
-async fn prepare_audio_track(run: &AudioRun) -> Result<(File, usize, i64), DownloadError> {
+async fn prepare_audio_track(
+    run: &AudioRun,
+    is_resume: bool,
+    replacing: bool,
+) -> Result<VodResume, DownloadError> {
     let track = &run.track;
-    let db = &run.db;
-    let saved = if run.is_resume {
-        db.get_config(&track.resume_key).await?
+    let saved = if is_resume {
+        run.shared.db.get_config(&track.resume_key).await?
     } else {
-        db.delete_config(&track.resume_key).await?;
         None
     };
-    let (saved_idx, saved_bytes, saved_seq) = saved
-        .as_deref()
-        .map(parse_resume_checkpoint)
-        .unwrap_or((0, 0, None));
     let same_rendition = saved
         .as_deref()
-        .and_then(parse_checkpoint_variant)
-        .is_some_and(|v| v.encode() == track.tag);
-    // 与视频相同:无显式 IV 的加密段其 IV 依赖 media_sequence,漂移则放弃续传。
-    let uses_computed_iv = track.segments.iter().any(|s| {
-        s.key
-            .as_ref()
-            .is_some_and(|k| k.method == HlsKeyMethod::Aes128 && k.iv.is_none())
-    });
-    let media_seq_changed = match saved_seq {
-        Some(prev) => prev != track.media_sequence,
-        None => uses_computed_iv,
-    };
-    output::ensure_parent(&track.temp_path).await?;
-    let file_size = tokio::fs::metadata(&track.temp_path)
-        .await
-        .map(|m| m.len() as i64)
-        .unwrap_or(0);
-    let (file, first_idx, written_bytes) = if resume_is_usable(
-        saved_idx,
-        saved_bytes,
-        file_size,
-        track.segments.len(),
-        media_seq_changed,
-        !same_rendition || track.filter_changed,
-    ) {
-        let safe_size = saved_bytes.min(file_size);
-        if safe_size < file_size {
-            let truncate_file = OpenOptions::new()
-                .write(true)
-                .open(&track.temp_path)
-                .await?;
-            truncate_file.set_len(safe_size as u64).await?;
-        }
-        log_info!(
-            "[hls-download] task {} resuming audio track from segment {} ({} bytes)",
-            run.task_id,
-            saved_idx,
-            safe_size
-        );
-        let f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&track.temp_path)
-            .await?;
-        (f, saved_idx, safe_size)
-    } else {
-        (File::create(&track.temp_path).await?, 0usize, 0i64)
-    };
-    if first_idx == 0 {
-        db.set_config(
-            &track.resume_key,
-            &format_resume_checkpoint(0, 0, track.media_sequence, Some(&track.tag)),
-        )
-        .await?;
-    }
-    run.written.resume(written_bytes, first_idx);
-    Ok((file, first_idx, written_bytes))
+        .and_then(resume::checkpoint_tag)
+        .is_some_and(|tag| tag == track.tag);
+    VodResume::validate(
+        &run.shared,
+        &track.resume_spec(),
+        saved.as_deref(),
+        replacing,
+        !same_rendition,
+    )
+    .await
 }
 
 /// 下载并落盘一条独立音轨,返回音轨总字节数。
@@ -3679,27 +3559,26 @@ async fn prepare_audio_track(run: &AudioRun) -> Result<(File, usize, i64), Downl
 /// 检查点按已完整落盘的连续前缀推进,因此暂停 / 重启后可从同一字节边界续传。
 async fn run_audio_track(
     run: AudioRun,
+    mut resume: VodResume,
     mut file: File,
-    first_idx: usize,
-    mut written_bytes: i64,
 ) -> Result<i64, DownloadError> {
     let AudioRun {
         track,
-        client,
-        spec,
-        header_origin_url,
-        cancel,
-        task_id,
-        db,
-        sink,
-        key_cache,
-        meter,
+        shared,
         written,
         segment_limit,
         connection_cap,
-        ..
     } = run;
+    let resume_track = track.resume_spec();
+    let first_idx = resume.first_idx;
+    let mut written_bytes = resume.bytes;
     let segment_count = track.segments.len();
+    let SegmentShared {
+        cancel,
+        task_id,
+        db,
+        ..
+    } = shared.as_ref();
 
     let remaining = segment_count.saturating_sub(first_idx);
     if remaining == 0 {
@@ -3717,42 +3596,15 @@ async fn run_audio_track(
         concurrency
     );
 
-    let seg_ctx = HlsRequestCtx {
-        spec: &spec,
-        header_origin_url: &header_origin_url,
-    };
-    let map_bytes = prefetch_init_segments(
-        &client,
-        &track.segments,
-        first_idx,
-        &seg_ctx,
-        &cancel,
-        &task_id,
-        &meter,
-        &db,
-        sink.as_ref(),
-    )
-    .await?;
-
+    prefetch_init_segments(&shared, &track.segments[first_idx..], &mut resume.maps).await?;
+    let map_bytes = resume.maps;
+    let mut prefix_proof = resume.proof;
     let semaphore = Arc::new(Semaphore::new(concurrency));
     let window = Arc::new(ReorderWindow::new(first_idx, concurrency));
     let (result_tx, mut result_rx) = mpsc::channel::<SegmentOutcome>(window.max_ahead);
-    let shared = Arc::new(SegmentShared {
-        client: client.clone(),
-        spec: Arc::clone(&spec),
-        playlist_url: track.playlist_url.clone(),
-        header_origin_url: header_origin_url.clone(),
-        cancel: cancel.clone(),
-        task_id: task_id.clone(),
-        key_cache,
-        meter,
-        db: db.clone(),
-        sink: sink.clone(),
-        progress: Some(Arc::clone(&written)),
-    });
     let dispatcher = tokio::spawn(dispatch_segments(
         segment_jobs(&track.segments, first_idx),
-        shared,
+        Arc::clone(&shared),
         semaphore,
         Arc::clone(&window),
         result_tx,
@@ -3874,13 +3726,14 @@ async fn run_audio_track(
             if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
                 if let Err(error) = save_checkpoint(
                     &mut file,
-                    &db,
+                    db,
                     &track.resume_key,
-                    &format_resume_checkpoint(
+                    &format_vod_checkpoint(
+                        &mut prefix_proof,
+                        &resume_track,
+                        &map_bytes,
                         next_to_write,
                         written_bytes,
-                        track.media_sequence,
-                        Some(&track.tag),
                     ),
                 )
                 .await
@@ -3923,17 +3776,20 @@ async fn run_audio_track(
             }
         }
     }
-    let checkpoint = format_resume_checkpoint(
-        next_to_write,
-        written_bytes,
-        track.media_sequence,
-        Some(&track.tag),
-    );
+    let checkpoint = (next_to_write > checkpointed).then(|| {
+        format_vod_checkpoint(
+            &mut prefix_proof,
+            &resume_track,
+            &map_bytes,
+            next_to_write,
+            written_bytes,
+        )
+    });
     if finish_checkpoint(
         &mut file,
-        &db,
+        db,
         &track.resume_key,
-        (next_to_write > checkpointed).then_some(checkpoint.as_str()),
+        checkpoint.as_deref(),
         &mut fatal,
     )
     .await
@@ -4061,8 +3917,7 @@ struct AudioPlaylist {
     live_target: Option<u64>,
     /// 播放列表原文。
     raw: bytes::Bytes,
-    /// 点播分片过滤指纹相对上次运行是否变化。
-    filter_changed: bool,
+    filter: String,
 }
 
 /// 某一时刻拉到的媒体播放列表快照。
@@ -4216,6 +4071,7 @@ async fn open_live_temp(
         .map(|m| m.len() as i64)
         .unwrap_or(0);
     let resume_seq = if !spec.abandon
+        && !saved.as_deref().is_some_and(resume::has_vod_proof)
         && tag_matches
         && saved_idx > 0
         && saved_bytes > 0
@@ -4245,16 +4101,13 @@ async fn open_live_temp(
             })
         }
         None => {
-            let file = File::create(spec.temp_path).await?;
-            if spec.tag.is_some() {
-                db.set_config(
-                    spec.resume_key,
-                    &format_resume_checkpoint(0, 0, spec.first_sequence, spec.tag),
-                )
-                .await?;
-            }
+            db.set_config(
+                spec.resume_key,
+                &format_resume_checkpoint(0, 0, spec.first_sequence, spec.tag),
+            )
+            .await?;
             Ok(LiveTemp {
-                file,
+                file: File::create(spec.temp_path).await?,
                 bytes: 0,
                 recorded: 0,
                 next_seq: None,
@@ -4818,6 +4671,7 @@ struct LiveRecording {
     playlist_raw: bytes::Bytes,
     variant_tag: Option<String>,
     abandon_resume: bool,
+    replacing: bool,
     audio: Option<AudioTrack>,
     ffmpeg: Option<PathBuf>,
     temp_path: PathBuf,
@@ -4857,6 +4711,7 @@ async fn run_live_recording(
         playlist_raw,
         variant_tag,
         abandon_resume,
+        replacing,
         audio,
         ffmpeg,
         temp_path,
@@ -4887,7 +4742,8 @@ async fn run_live_recording(
             resume_key: &resume_key,
             tag: variant_tag.as_deref(),
             strict_tag: false,
-            abandon: abandon_resume,
+            // A rolling playlist cannot attest to the already recorded window.
+            abandon: abandon_resume || replacing,
             first_sequence: media_sequence,
         },
     )
@@ -4902,7 +4758,7 @@ async fn run_live_recording(
                     resume_key: &track.resume_key,
                     tag: Some(&track.tag),
                     strict_tag: true,
-                    abandon: false,
+                    abandon: replacing,
                     first_sequence: track.media_sequence,
                 },
             )
@@ -4912,6 +4768,8 @@ async fn run_live_recording(
         None => None,
     };
     let audio_temp_path = audio_parts.as_ref().map(|(t, _)| t.temp_path.clone());
+    let retained = video_temp.bytes + audio_parts.as_ref().map_or(0, |(_, temp)| temp.bytes);
+    begin_hls_transfer(p, &actual_name, replacing, retained, audio_parts.is_some()).await?;
 
     let key_cache: KeyCache = Arc::new(Mutex::new(HashMap::new()));
     let meter = SegmentMeter::new(p.speed_limiter.clone());
@@ -6065,6 +5923,51 @@ mod tests {
         assert_eq!(parse_resume_checkpoint("5:1024:42"), (5, 1024, Some(42)));
     }
 
+    #[tokio::test]
+    async fn initial_playlist_read_aborts_oversize_chunked_body_before_eof()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let (release, held_open) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = [0u8; 1024];
+            let _count = socket.read(&mut request).await?;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await?;
+            const CHUNK_SIZE: usize = 64 * 1024;
+            let mut chunk = format!("{CHUNK_SIZE:x}\r\n").into_bytes();
+            chunk.resize(chunk.len() + CHUNK_SIZE, b' ');
+            chunk.extend_from_slice(b"\r\n");
+            for _ in 0..super::MAX_SMALL_RESPONSE / CHUNK_SIZE {
+                socket.write_all(&chunk).await?;
+            }
+            socket.write_all(b"1\r\nx\r\n").await?;
+            held_open.await.map_err(std::io::Error::other)
+        });
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let response = client
+            .get(format!("http://{address}/large.m3u8"))
+            .send()
+            .await?;
+        assert_eq!(response.content_length(), None);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::read_small(response),
+        )
+        .await;
+        release
+            .send(())
+            .map_err(|()| "oversized playlist fixture exited early")?;
+        server.await??;
+        assert!(
+            matches!(result?, Err(DownloadError::Other(message)) if message.contains("exceeds 16 MiB"))
+        );
+        Ok(())
+    }
+
     #[test]
     fn test_parse_resume_checkpoint_two_fields_legacy() {
         // 旧格式无 media_sequence -> None。
@@ -6345,6 +6248,7 @@ mod tests {
         assert!(!resume_is_usable(0, 100, 120, 10, false, false));
         assert!(!resume_is_usable(3, 0, 120, 10, false, false));
         assert!(!resume_is_usable(3, 100, 0, 10, false, false));
+        assert!(!resume_is_usable(3, 100, 99, 10, false, false));
         assert!(!resume_is_usable(3, 100, 120, 10, true, false));
         assert!(!resume_is_usable(3, 100, 120, 10, false, true));
     }
@@ -6666,6 +6570,7 @@ v360.m3u8\n\
                 discontinuity: false,
                 map: None,
                 sequence: i as u64,
+                timing: super::resume::SegmentTiming::default(),
             })
             .collect();
         let written = std::sync::Arc::new(super::TrackProgress::new(&segments));
@@ -6675,32 +6580,38 @@ v360.m3u8\n\
                 media_sequence: 0,
                 live_target: None,
                 raw: bytes::Bytes::new(),
-                filter_changed: false,
+                filter: String::new(),
+                filter_key: "hls_audio_filter_t-audio".into(),
                 playlist_url: playlist_url.clone(),
                 temp_path: temp_path.to_path_buf(),
                 resume_key: super::audio_resume_key("t-audio"),
                 tag: super::audio_track_tag(&playlist_url),
             },
-            client: reqwest::Client::builder().no_proxy().build()?,
-            spec: std::sync::Arc::new(crate::downloader::DownloadSpec::new(
-                crate::downloader::RequestSpec::empty_get(),
-            )),
-            header_origin_url: playlist_url,
-            cancel: tokio_util::sync::CancellationToken::new(),
-            task_id: "t-audio".to_owned(),
-            db: db.clone(),
-            sink: std::sync::Arc::new(crate::NoopSink),
-            key_cache: std::sync::Arc::new(tokio::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
-            meter: super::SegmentMeter::new(crate::speed_limiter::SpeedLimiter::new(0)),
+            shared: std::sync::Arc::new(super::SegmentShared {
+                client: reqwest::Client::builder().no_proxy().build()?,
+                spec: std::sync::Arc::new(crate::downloader::DownloadSpec::new(
+                    crate::downloader::RequestSpec::empty_get(),
+                )),
+                playlist_url: playlist_url.clone(),
+                header_origin_url: playlist_url,
+                cancel: tokio_util::sync::CancellationToken::new(),
+                task_id: "t-audio".to_owned(),
+                db: db.clone(),
+                sink: std::sync::Arc::new(crate::NoopSink),
+                key_cache: std::sync::Arc::new(tokio::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
+                meter: super::SegmentMeter::new(crate::speed_limiter::SpeedLimiter::new(0)),
+                progress: Some(std::sync::Arc::clone(&written)),
+            }),
             written: std::sync::Arc::clone(&written),
             segment_limit: 2,
             connection_cap: 0,
-            is_resume,
         };
-        let (file, first_idx, bytes) = super::prepare_audio_track(&run).await?;
-        let total = super::run_audio_track(run, file, first_idx, bytes).await?;
+        let mut resume = super::prepare_audio_track(&run, is_resume, false).await?;
+        let file = resume.open(db, &run.track.resume_spec()).await?;
+        written.resume(resume.bytes, resume.first_idx);
+        let total = super::run_audio_track(run, resume, file).await?;
         Ok((total, written.written()))
     }
 
@@ -7191,6 +7102,7 @@ v360.m3u8\n\
                 discontinuity: false,
                 map: None,
                 sequence: 1000 + i as u64,
+                timing: super::resume::SegmentTiming::default(),
             })
             .collect();
         // 插件过滤掉中间一段后,剩余分片仍保留原绝对序号(隐式 IV 依赖它)。
@@ -7676,6 +7588,159 @@ v360.m3u8\n\
             ffmpeg_path: None,
             cdn: crate::cdn::CdnTaskInput::default(),
         })
+    }
+
+    #[tokio::test]
+    async fn replacement_vod_reuses_only_verified_prefix() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for (tag, first_duration, new_init, expected_first_request) in [
+            ("signed", 4, b"old-init".as_slice(), false),
+            ("resliced", 3, b"old-init".as_slice(), true),
+            ("new_init", 4, b"new-init".as_slice(), true),
+        ] {
+            let (stall, release) = stalling_server(true).await?;
+            let original = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"init.mp4?sig=old\"\n\
+                 #EXTINF:4,\ns0.m4s?sig=old\n#EXTINF:4,\nhttp://{stall}/s1.m4s\n#EXT-X-ENDLIST\n"
+            );
+            let replacement = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MAP:URI=\"init.mp4?sig=new\"\n\
+                 #EXTINF:{first_duration},\ns0.m4s?sig=new\n#EXTINF:{},\ns1.m4s?sig=new\n#EXT-X-ENDLIST\n",
+                8 - first_duration
+            );
+            let (address, requests) = static_server(vec![
+                ("/old.m3u8", original.into_bytes()),
+                ("/new.m3u8", replacement.into_bytes()),
+                (
+                    "/broken.m3u8",
+                    b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nradio.m3u\n".to_vec(),
+                ),
+                (
+                    "/radio.m3u",
+                    b"#EXTM3U\n#EXTINF:-1,Radio\nstation\n".to_vec(),
+                ),
+                ("/init.mp4?sig=old", b"old-init".to_vec()),
+                ("/init.mp4?sig=new", new_init.to_vec()),
+                ("/s0.m4s?sig=old", b"old-first".to_vec()),
+                (
+                    "/s0.m4s?sig=new",
+                    if expected_first_request {
+                        b"new-first".to_vec()
+                    } else {
+                        b"old-first".to_vec()
+                    },
+                ),
+                ("/s1.m4s?sig=new", b"last".to_vec()),
+            ])
+            .await?;
+            let dir = scratch_dir(tag);
+            let db = crate::db::Db::connect("sqlite::memory:").await?;
+            let old_url = format!("http://{address}/old.m3u8");
+            db.insert_task(
+                tag,
+                &old_url,
+                "v.ts",
+                &dir.to_string_lossy(),
+                0,
+                0,
+                "",
+                "",
+                "",
+                0,
+            )
+            .await?;
+            let discard = tokio_util::sync::CancellationToken::new();
+            let mut first = vod_params(tag, &old_url, &dir, &db, crate::intercept::noop())?;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            first.progress_tx = tx;
+            let cancel = first.cancel_token.clone();
+            let checkpoint_ready = async {
+                while let Some(update) = rx.recv().await {
+                    if update.downloaded_bytes == 17
+                        && update
+                            .runtime
+                            .is_some_and(|runtime| runtime.active_transfers == Some(1))
+                    {
+                        cancel.cancel();
+                        return;
+                    }
+                }
+            };
+            let download = super::run_hls_download_with_ffmpeg(
+                &mut first,
+                None,
+                &discard,
+                super::RootRequest::Fetch(None),
+            );
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(download, checkpoint_ready)
+            })
+            .await;
+            release
+                .send(())
+                .map_err(|()| "stalled playlist fixture exited early")?;
+            assert!(matches!(outcome?.0, Err(DownloadError::Cancelled)));
+            let temp = dir.join(format!("v.ts{}", super::TEMP_EXT));
+            let key = format!("hls_resume_{tag}");
+            let old_checkpoint = db.get_config(&key).await?.ok_or("missing VOD checkpoint")?;
+            assert_eq!(parse_resume_checkpoint(&old_checkpoint), (1, 17, Some(0)));
+            assert_eq!(std::fs::read(&temp)?, b"old-initold-first");
+
+            let broken_url = format!("http://{address}/broken.m3u8");
+            db.update_task_url(tag, &broken_url).await?;
+            let mut broken = vod_params(tag, &broken_url, &dir, &db, crate::intercept::noop())?;
+            broken.is_resume = true;
+            let root = super::RootRequest::replacement(&mut broken, None)
+                .await?
+                .ok_or("expected HLS master response")?;
+            assert!(
+                super::run_hls_download_with_ffmpeg(&mut broken, None, &discard, root)
+                    .await
+                    .is_err()
+            );
+            assert!(db.task_source_changed(tag).await?);
+            assert_eq!(
+                db.get_config(&key).await?.as_deref(),
+                Some(old_checkpoint.as_str())
+            );
+            assert_eq!(std::fs::read(&temp)?, b"old-initold-first");
+
+            let new_url = format!("http://{address}/new.m3u8");
+            db.update_task_url(tag, &new_url).await?;
+            let mut next = vod_params(tag, &new_url, &dir, &db, crate::intercept::noop())?;
+            next.is_resume = true;
+            let root = super::RootRequest::replacement(&mut next, None)
+                .await?
+                .ok_or("expected HLS media response")?;
+            super::run_hls_download_with_ffmpeg(&mut next, None, &discard, root).await?;
+            let task = db.load_task_by_id(tag).await?.ok_or("missing task")?;
+            let first_bytes = if expected_first_request {
+                b"new-first"
+            } else {
+                b"old-first"
+            };
+            assert_eq!(
+                std::fs::read(dir.join(task.file_name))?,
+                [new_init, first_bytes, b"last"].concat(),
+                "{tag}"
+            );
+            assert!(!db.task_source_changed(tag).await?);
+            let requests = requests.lock().expect("request log");
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|path| *path == "/init.mp4?sig=new")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                requests.iter().any(|path| path == "/s0.m4s?sig=new"),
+                expected_first_request,
+                "{tag}"
+            );
+            std::fs::remove_dir_all(dir)?;
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -8185,22 +8250,9 @@ v360.m3u8\n\
     }
 
     #[tokio::test]
-    async fn filter_fingerprint_change_abandons_resume() -> Result<(), Box<dyn std::error::Error>> {
+    async fn filter_fingerprint_tracks_removed_sequence_numbers()
+    -> Result<(), Box<dyn std::error::Error>> {
         let db = crate::db::Db::connect("sqlite::memory:").await?;
-        let key = "hls_filter_t-fp";
-        // 首次运行:写入指纹,但不是续传,不放弃。
-        assert!(!super::sync_filter_fingerprint(&db, key, false, "aaa").await?);
-        assert_eq!(db.get_config(key).await?.as_deref(), Some("aaa"));
-        // 续传且指纹不变:沿用进度。
-        assert!(!super::sync_filter_fingerprint(&db, key, true, "aaa").await?);
-        // 续传且指纹变化:放弃续传并更新。
-        assert!(super::sync_filter_fingerprint(&db, key, true, "bbb").await?);
-        assert_eq!(db.get_config(key).await?.as_deref(), Some("bbb"));
-        // 续传时插件不再丢弃任何分片:放弃续传并清掉指纹。
-        assert!(super::sync_filter_fingerprint(&db, key, true, "").await?);
-        assert_eq!(db.get_config(key).await?, None);
-        // 从未过滤过且仍不过滤:无变化。
-        assert!(!super::sync_filter_fingerprint(&db, key, true, "").await?);
 
         // 指纹 = hex(sha256(被丢弃序号以 "," 连接)),与具体插件无关。
         let segments: Vec<super::HlsSegment> = (3..6)
@@ -8213,6 +8265,7 @@ v360.m3u8\n\
                 discontinuity: false,
                 map: None,
                 sequence: n,
+                timing: super::resume::SegmentTiming::default(),
             })
             .collect();
         let dir = scratch_dir("filter_fp");
@@ -8314,7 +8367,7 @@ v360.m3u8\n\
     }
 
     #[tokio::test]
-    async fn rewrite_signature_change_keeps_fingerprint_and_resume()
+    async fn rewrite_signature_change_keeps_filter_fingerprint()
     -> Result<(), Box<dyn std::error::Error>> {
         // 同样的丢弃集合、不同的逐片签名:指纹相同,续传不被放弃;保留分片带着本次的改写地址。
         let segments = || -> Vec<super::HlsSegment> {
@@ -8328,6 +8381,7 @@ v360.m3u8\n\
                     discontinuity: false,
                     map: None,
                     sequence: n,
+                    timing: super::resume::SegmentTiming::default(),
                 })
                 .collect()
         };
@@ -8387,10 +8441,6 @@ v360.m3u8\n\
                 "http://127.0.0.1:9/signed/s5.ts?sig=B"
             ]
         );
-        // 首跑落指纹,续传时(换了签名)指纹一致 → 不放弃续传。
-        let key = "hls_filter_t-rwfp";
-        assert!(!super::sync_filter_fingerprint(&db, key, false, fp_a).await?);
-        assert!(!super::sync_filter_fingerprint(&db, key, true, fp_b).await?);
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
