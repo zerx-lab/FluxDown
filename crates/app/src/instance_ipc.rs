@@ -50,6 +50,9 @@ pub struct ActivateMessage {
     /// 打开新建下载窗口（`--new-download`）。
     #[serde(default)]
     pub new_download: bool,
+    /// 在已有主实例打开下载页的「失败」过滤器。
+    #[serde(default)]
+    pub failed_downloads: bool,
     /// Task-window launch hint; only a legacy agent needs the CLI ID to arm the task.
     #[serde(default)]
     pub progress_task: Option<String>,

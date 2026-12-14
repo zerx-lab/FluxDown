@@ -32,7 +32,11 @@ fn canonical_capability_literals_are_exact_and_unique() {
         "agent.copyTaskFiles",
         "agent.offline",
     ];
-    let client = &["client.selections", "client.uiReady"];
+    let client = &[
+        "client.selections",
+        "client.uiReady",
+        "client.captureBatchNotices",
+    ];
     assert_eq!(DAEMON_CAPABILITIES, daemon);
     assert_eq!(AGENT_CAPABILITIES, agent);
     assert_eq!(CLIENT_CAPABILITIES, client);

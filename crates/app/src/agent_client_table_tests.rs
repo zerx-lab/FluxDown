@@ -155,6 +155,7 @@ fn start(
                 tables,
                 create_from_torrent: false,
                 acknowledge_ui_ready,
+                capture_batch: false,
             },
             PreferenceWrites::new(0),
             &mut transport,
@@ -333,11 +334,11 @@ async fn capture_launches_are_claimed_after_paging_and_survive_the_following_clo
     let (ack, received) = oneshot::channel();
     client
         .commands
-        .send(ClientCommand {
-            method: method::SYSTEM_PING.to_owned(),
-            params: None,
+        .send(ClientCommand::new(
+            method::SYSTEM_PING.to_owned(),
+            None,
             ack,
-        })
+        ))
         .await
         .expect("ping during paging");
     let ping = next_request(&mut peer).await;
@@ -352,6 +353,7 @@ async fn capture_launches_are_claimed_after_paging_and_survive_the_following_clo
             .await
             .expect("ping reply in time")
             .expect("ping reply")
+            .into_rpc_result()
             .is_ok()
     );
 
@@ -610,11 +612,11 @@ async fn desktop_accepts_an_old_agents_sequenced_launch_replay_during_initial_pa
     let (ack, _) = oneshot::channel();
     client
         .commands
-        .send(ClientCommand {
-            method: method::SYSTEM_PING.to_owned(),
-            params: None,
+        .send(ClientCommand::new(
+            method::SYSTEM_PING.to_owned(),
+            None,
             ack,
-        })
+        ))
         .await
         .expect("ordinary ping after old-agent bootstrap");
     let ping = next_request(&mut peer).await;

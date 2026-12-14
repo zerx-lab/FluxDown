@@ -365,6 +365,7 @@ impl DaemonService {
                     ))
                 }
             }
+            method::DAEMON_TASK_PREFLIGHT_CREATE => self.preflight_create(params).await,
             method::DAEMON_TASK_BROWSER_START => {
                 let params =
                     parse_params::<fluxdown_protocol::DaemonBrowserDownloadStartParams>(params)?;
@@ -2328,15 +2329,49 @@ impl DaemonService {
                 torrent_file_bytes: bytes,
                 hint_file_size: 0,
                 name_hint: String::new(),
+                name_is_hint: false,
+                browser_source: None,
                 unattended: false,
                 category_route: None,
             })
             .await
         {
-            Ok(ActorResult::Created(task_id)) => Ok(json!({ "taskId": task_id })),
+            Ok(ActorResult::Created(task_id) | ActorResult::ExistingTask(task_id)) => {
+                Ok(json!({ "taskId": task_id }))
+            }
             Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
             Err(error) => Err(actor_error(error)),
         }
+    }
+
+    async fn preflight_create(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {
+        self.demo_forbid("download preflight")?;
+        let params = parse_params::<fluxdown_protocol::TaskCreatePreflightParams>(params)?;
+        let save_dir = if params.file_name.trim().is_empty() {
+            params.save_dir
+        } else {
+            crate::actor::resolve_save_dir(&self.db, params.save_dir)
+                .await
+                .map_err(|error| internal_error(format!("{error:#}")))?
+        };
+        let route = params
+            .category_route
+            .map(fluxdown_engine_protocol::category_route_to_engine);
+        let (active_duplicate, file_conflict) =
+            fluxdown_engine::download_manager::preflight_create(
+                &self.db,
+                &params.url,
+                &save_dir,
+                &params.file_name,
+                &params.name_hint,
+                route.as_ref(),
+            )
+            .await
+            .map_err(|error| internal_error(format!("{error:#}")))?;
+        to_value(fluxdown_protocol::TaskCreatePreflightResult {
+            active_duplicate,
+            file_conflict,
+        })
     }
 
     async fn create_task(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {

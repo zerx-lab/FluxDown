@@ -361,61 +361,63 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
                 crate::menus::apply_menu_bar_visibility(shell, &preferences, cx);
             });
 
-        let settings_for_categories = settings_store.clone();
-        let translator_for_categories = translator.clone();
-        let shutdown_status = crate::power::status(cx);
-        let shutdown_port = crate::power::shutdown_port(cx);
-        let game_mode_status = crate::game_mode::status(cx);
-        let game_mode_port = crate::game_mode::port(cx);
-        downloads.update(cx, |downloads, _| {
-            let host = DownloadHostActions {
-                open_new_download: Some(Rc::new(|context, _, cx| {
-                    crate::windows::new_download::open(cx, context);
-                })),
-                open_task_window: Some(Rc::new(|task_id, _, cx| {
-                    crate::windows::task_detail::open(cx, task_id);
-                })),
-                open_group_window: Some(Rc::new(|group_id, _, cx| {
-                    crate::windows::group_detail::open(cx, group_id);
-                })),
-                open_queue_manager: Some(Rc::new(|_, cx| {
-                    crate::windows::queue_manager::open(cx);
-                })),
-                open_add_device: Some(Rc::new(crate::account_host::open_add_device_dialog)),
-                rename_linked_device: Some(Rc::new(crate::account_host::open_link_rename_dialog)),
-                unpair_linked_device: Some(Rc::new(crate::account_host::confirm_link_unpair)),
-                open_file_conflicts: Some(Rc::new(|window, cx| {
-                    crate::windows::file_conflict::open_from_window(window, cx);
-                })),
-                open_category_editor: Some(Rc::new(move |id, window, cx| {
-                    let translator = translator_for_categories.read(cx).clone();
-                    fluxdown_ui_settings::open_category_editor(
-                        settings_for_categories.clone(),
-                        &translator,
-                        id,
-                        window,
-                        cx,
-                    );
-                })),
-                shutdown_status,
-                shutdown: shutdown_port,
-                game_mode_status,
-                game_mode: game_mode_port,
-                on_user_started: Some(Rc::new(crate::progress_windows::user_started)),
-                supports_create_from_torrent: Some(Rc::new(|cx| {
-                    let session = Desktop::global(cx).session.read(cx);
-                    session
-                        .current_agent_snapshot()
-                        .is_some_and(|snapshot| snapshot.daemon_connected)
-                        && session.supports(
-                            fluxdown_protocol::method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT,
-                        )
-                })),
-                run_plugin_command: Some(crate::plugin_contributions::command_runner()),
-                plugin_tab_view: Some(crate::plugin_contributions::tab_view_factory()),
-            };
-            downloads.set_host_actions(host);
-        });
+            let settings_for_categories = settings_store.clone();
+            let translator_for_categories = translator.clone();
+            let shutdown_status = crate::power::status(cx);
+            let shutdown_port = crate::power::shutdown_port(cx);
+            let game_mode_status = crate::game_mode::status(cx);
+            let game_mode_port = crate::game_mode::port(cx);
+            downloads.update(cx, |downloads, _| {
+                let host = DownloadHostActions {
+                    open_new_download: Some(Rc::new(|context, _, cx| {
+                        crate::windows::new_download::open(cx, context);
+                    })),
+                    open_task_window: Some(Rc::new(|task_id, _, cx| {
+                        crate::windows::task_detail::open(cx, task_id);
+                    })),
+                    open_group_window: Some(Rc::new(|group_id, _, cx| {
+                        crate::windows::group_detail::open(cx, group_id);
+                    })),
+                    open_queue_manager: Some(Rc::new(|_, cx| {
+                        crate::windows::queue_manager::open(cx);
+                    })),
+                    open_add_device: Some(Rc::new(crate::account_host::open_add_device_dialog)),
+                    rename_linked_device: Some(Rc::new(
+                        crate::account_host::open_link_rename_dialog,
+                    )),
+                    unpair_linked_device: Some(Rc::new(crate::account_host::confirm_link_unpair)),
+                    open_file_conflicts: Some(Rc::new(|window, cx| {
+                        crate::windows::file_conflict::open_from_window(window, cx);
+                    })),
+                    open_category_editor: Some(Rc::new(move |id, window, cx| {
+                        let translator = translator_for_categories.read(cx).clone();
+                        fluxdown_ui_settings::open_category_editor(
+                            settings_for_categories.clone(),
+                            &translator,
+                            id,
+                            window,
+                            cx,
+                        );
+                    })),
+                    shutdown_status,
+                    shutdown: shutdown_port,
+                    game_mode_status,
+                    game_mode: game_mode_port,
+                    on_user_started: Some(Rc::new(crate::progress_windows::user_started)),
+                    supports_create_from_torrent: Some(Rc::new(|cx| {
+                        let session = Desktop::global(cx).session.read(cx);
+                        session
+                            .current_agent_snapshot()
+                            .is_some_and(|snapshot| snapshot.daemon_connected)
+                            && session.supports(
+                                fluxdown_protocol::method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT,
+                            )
+                    })),
+                    run_plugin_command: Some(crate::plugin_contributions::command_runner()),
+                    plugin_tab_view: Some(crate::plugin_contributions::tab_view_factory()),
+                };
+                downloads.set_host_actions(host);
+            });
 
             attach(&session, &downloads, cx);
             attach(&session, &rss, cx);

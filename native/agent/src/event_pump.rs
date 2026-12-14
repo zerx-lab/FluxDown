@@ -698,7 +698,7 @@ mod tests {
                 .is_ok(),
                 "capability close queued before event pump runs"
             );
-            pump.attach(receiver, MAX_PENDING_FRAMES);
+            pump.attach(receiver, MAX_PENDING_FRAMES, true);
 
             let mut frames = Vec::new();
             let sink = futures_util::sink::unfold(&mut frames, |frames, message: Message| {
@@ -856,7 +856,7 @@ mod tests {
                 hub.clone(),
             );
             let mut pump = EventPump::new();
-            pump.attach(hub.subscribe(), MAX_PENDING_FRAMES);
+            pump.attach(hub.subscribe(), MAX_PENDING_FRAMES, true);
             let (owner, _) = shell.ui_bootstrap_ready(None);
             hub.apply_daemon_event(DaemonEvent::TablesReloading {
                 tasks: Some(1),

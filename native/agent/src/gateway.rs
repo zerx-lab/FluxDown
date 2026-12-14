@@ -3004,6 +3004,8 @@ async fn run_socket(
                         Ok(hello) => {
                             ready = true;
                             ui_client = declares_selection_ui(&hello);
+                            let batch_notices = hello.capabilities.iter().any(|capability|
+                                capability == method::CAPABILITY_CLIENT_CAPTURE_BATCH_NOTICES);
                             ui_acknowledges_bootstrap = session.allow_local_platform && ui_client
                                 && hello.capabilities.iter()
                                     .any(|capability| capability == method::CAPABILITY_CLIENT_UI_READY);
@@ -3034,7 +3036,7 @@ async fn run_socket(
                                     pending: service.local.shell.pending_task_windows(),
                                 }).await.is_err() { break; }
                             } else if send_json(&out, &response).await.is_err() { break; }
-                            events.attach(receiver, MAX_PENDING_FRAMES);
+                            events.attach(receiver, MAX_PENDING_FRAMES, batch_notices);
                         }
                         Err(data) => {
                             let response = RpcResponse::failure(id, RpcErrorObject::application("hello rejected", data));
@@ -3421,6 +3423,11 @@ impl GatewayService {
             hello
                 .capabilities
                 .push(method::CAPABILITY_DAEMON_CREATE_FROM_TORRENT.to_owned());
+        }
+        if self.permits_system_open_batch(allow_local_platform) {
+            hello
+                .capabilities
+                .push(method::CAPABILITY_AGENT_SYSTEM_OPEN_BATCH.to_owned());
         }
         if allow_local_platform && crate::platform::LAUNCHES_PATHS {
             hello

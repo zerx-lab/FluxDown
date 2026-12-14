@@ -178,6 +178,8 @@ const task = {
   /** A client deadline stops waiting, not importing. Callers must not retry automatically. */
   createFromTorrent: (params: DaemonCreateFromTorrentParams) =>
     call<CreatedTask>(METHOD.DAEMON_TASK_CREATE_FROM_TORRENT, params),
+  preflightCreate: (params: DaemonPreflightCreateParams) =>
+    call<DaemonPreflightCreateResult>(METHOD.DAEMON_TASK_PREFLIGHT_CREATE, params),
   /** 批量建任务：一块（≤512 条）共享同一份选项，整块一个事务，按 `batchId` 幂等。 */
   createMany: (params: DaemonCreateTasksParams) =>
     call<DaemonCreateTasksResult>(METHOD.DAEMON_TASK_CREATE_MANY, params),

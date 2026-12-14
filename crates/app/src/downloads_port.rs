@@ -206,14 +206,13 @@ impl SubmissionGate {
     }
 }
 
-/// 失败后结果不确定的提交：服务端可能已落库，重发会造成重复，所以结果不确定时暂停整条导入。
-/// `CreateMany` 按 `batchId` 幂等，调用方可原样重发，不属于此类。
+/// 失败后结果不确定时由下载端口暂停的提交。种子文件的捕获回执由传输层处理，
+/// 已有 `batchId` 的 `CreateMany` 则可幂等重发。
 fn is_non_idempotent_submission(command: &DownloadsCommand) -> bool {
     matches!(
         command,
         DownloadsCommand::Create(_)
             | DownloadsCommand::CreateGroup { .. }
-            | DownloadsCommand::SubmitTorrentFile { .. }
             | DownloadsCommand::SeedLocal(_)
             | DownloadsCommand::Redownload(..)
     ) || matches!(command, DownloadsCommand::CaptureResolve(params) if params.accepted)
@@ -240,7 +239,6 @@ impl DownloadsPort for AgentDownloadsPort {
             DownloadsCommand::CaptureResolve(params) => {
                 params.request.as_ref().map(|request| request.url.clone())
             }
-            DownloadsCommand::SubmitTorrentFile { path, .. } => Some(path.clone()),
             DownloadsCommand::SeedLocal(params) => Some(params.path.clone()),
             DownloadsCommand::Redownload(request, _) => Some(request.url.clone()),
             _ => None,

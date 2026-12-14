@@ -27,10 +27,8 @@ pub struct LaunchOptions {
     pub failed_downloads: bool,
     /// 仅唤起已有 UI；绝不新建 UI 或启动本机后台服务。
     pub activate_existing: bool,
-    /// 需要交给 agent 的外部链接。
-    pub urls: Vec<String>,
-    /// 需要经 agent 上传后建任务的本机 `.torrent` 文件。
-    pub torrent_files: Vec<PathBuf>,
+    /// 需要按原顺序交给 agent 的外部链接和本机 `.torrent` 文件。
+    pub targets: Vec<SystemOpenTarget>,
     /// Agent task-window launch; the ID is a fallback for agents without a readiness claim.
     pub progress_task: Option<String>,
     /// 应用内更新完成后由 agent / 安装器拉起：旧桌面进程仍在退出，需等其释放单实例锁，

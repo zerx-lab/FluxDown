@@ -618,6 +618,8 @@ pub const CAPABILITY_CLIENT_SELECTIONS: &str = "client.selections";
 /// Desktop acknowledges completed bootstrap paging with [`SYSTEM_PING`].
 /// The gateway echoes this capability only when it negotiated the acknowledgement.
 pub const CAPABILITY_CLIENT_UI_READY: &str = "client.uiReady";
+/// Client understands the notice-only event for a batch with one confirmed creation.
+pub const CAPABILITY_CLIENT_CAPTURE_BATCH_NOTICES: &str = "client.captureBatchNotices";
 
 /// 规范ALL_METHODS。
 pub const ALL_METHODS: &[&str] = &[
@@ -632,6 +634,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_TASK_SPEED_HISTORY,
     DAEMON_TASK_CREATE,
     DAEMON_TASK_CREATE_FROM_TORRENT,
+    DAEMON_TASK_PREFLIGHT_CREATE,
     DAEMON_TASK_CREATE_MANY,
     DAEMON_TASK_SAVE_HTML,
     DAEMON_TASK_PAUSE,
@@ -988,6 +991,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_TASK_RESTART_FILE,
     DAEMON_TASK_EDIT,
     DAEMON_TASK_CREATE_FROM_TORRENT,
+    DAEMON_TASK_PREFLIGHT_CREATE,
     DAEMON_EGRESS_PLAN,
     DAEMON_NET_INTERFACES,
     DAEMON_NET_MEASURE_ROUTES,
@@ -1050,8 +1054,11 @@ pub const AGENT_CAPABILITIES: &[&str] = &[
 ];
 
 /// 规范CLIENT_CAPABILITIES。
-pub const CLIENT_CAPABILITIES: &[&str] =
-    &[CAPABILITY_CLIENT_SELECTIONS, CAPABILITY_CLIENT_UI_READY];
+pub const CLIENT_CAPABILITIES: &[&str] = &[
+    CAPABILITY_CLIENT_SELECTIONS,
+    CAPABILITY_CLIENT_UI_READY,
+    CAPABILITY_CLIENT_CAPTURE_BATCH_NOTICES,
+];
 
 /// Location of the required task ID in a successful cross-device or cloud creation reply.
 #[must_use]

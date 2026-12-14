@@ -22,6 +22,7 @@ export const METHOD = {
   DAEMON_TASK_ED2K_STATUS: 'daemon.task.ed2kStatus',
   DAEMON_TASK_CREATE: 'daemon.task.create',
   DAEMON_TASK_CREATE_FROM_TORRENT: 'daemon.task.createFromTorrent',
+  DAEMON_TASK_PREFLIGHT_CREATE: 'daemon.task.preflightCreate',
   /** 批量建任务（`DaemonCreateTasksParams`）：整块一个事务、一次 `tasksChanged` 事件，按 `batchId` 幂等。 */
   DAEMON_TASK_CREATE_MANY: 'daemon.task.createMany',
   DAEMON_TASK_SAVE_HTML: 'daemon.task.saveHtml',

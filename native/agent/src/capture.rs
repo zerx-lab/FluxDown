@@ -414,11 +414,16 @@ impl CaptureService {
         fallback_save_dir: Option<&str>,
         unattended: bool,
         route: Option<&CategoryRouteDto>,
-    ) -> Result<Value, CaptureError> {
-        let single_request = requests.len() == 1;
-        let mut task_ids = Vec::with_capacity(requests.len());
-        let mut started = Vec::with_capacity(if single_request { 0 } else { requests.len() });
-        let mut outcome = Ok(());
+        allow_windows: bool,
+    ) -> CreatedCaptures {
+        let requested = requests.len();
+        let single_request = requested == 1;
+        let mut receipt = CaptureReceipt {
+            task_ids: Vec::with_capacity(requested),
+            ..Default::default()
+        };
+        let mut started = Vec::new();
+        let mut error = None;
         for request in requests {
             let plan = CategoryPlan::of(&request, route);
             let mut create = captured_create_request(request);
@@ -446,19 +451,34 @@ impl CaptureService {
                     break;
                 }
             };
-            let task_id = created.get("taskId").cloned().unwrap_or(Value::Null);
-            if !single_request && let Some(id) = task_id.as_str() {
-                started.push(id.to_owned());
+            receipt.accepted += 1;
+            let task_id = created["taskId"].as_str();
+            if let Some(id) = task_id {
+                receipt.task_ids.push(id.to_owned());
+            }
+            match created["created"].as_bool() {
+                Some(true) => {
+                    receipt.created_count += 1;
+                    if let Some(id) = task_id {
+                        started.push(id.to_owned());
+                    }
+                }
+                Some(false) => {}
+                None => receipt.creation_unknown += 1,
             }
         }
-        // 批量只成功首项后失败，也不能被 UI 误认为单任务用户意图。
-        if single_request {
-            if let Some(task_id) = task_ids.first().and_then(Value::as_str) {
-                self.shell.announce_task_window(task_id.to_owned(), false);
-            }
-        } else if started.len() > 1 {
-            self.events
-                .publish(AgentEvent::CaptureTasksStarted(started));
+        if allow_windows
+            && single_request
+            && let [task_id] = started.as_slice()
+        {
+            self.shell.announce_task_window(task_id.clone(), false);
+        } else if !started.is_empty() {
+            let event = if started.len() > 1 {
+                AgentEvent::CaptureTasksStarted(started)
+            } else {
+                AgentEvent::CaptureBatchTasksStarted(started)
+            };
+            self.events.publish(event);
         }
         CreatedCaptures { receipt, error }
     }

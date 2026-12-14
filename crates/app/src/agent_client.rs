@@ -14,6 +14,7 @@ use fluxdown_protocol::{
     CompletedTaskWindowResume, ErrorReason, EventFrame, FrameVerdict, QueueOrderEntryDto,
     RequestId, RpcErrorData, RpcNotification, RpcRequest, RpcResponse, ServiceEvent, ServiceHello,
     ServiceRole, Snapshot, SnapshotBody, TablePage, TableSync, TaskDto, TaskWindowLaunch,
+    capture_link::{batch_urls, system_open_batch_outcome_unknown},
     judge_frame,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -133,8 +134,11 @@ impl CaptureReply {
 pub(crate) fn capture_rpc_outcome_unknown(error: &RpcErrorData, unreceipted_wrapper: bool) -> bool {
     // A single-request wrapper may have already created earlier URLs when a
     // later one fails; this RPC has no receipt for the URLs preceding the error.
-    error.reason == Some(ErrorReason::RpcReplyLost)
-        || (unreceipted_wrapper && error.reason != Some(ErrorReason::RpcRequestNotSubmitted))
+    match error.reason {
+        Some(ErrorReason::RpcReplyLost) => true,
+        Some(ErrorReason::RpcRequestNotSubmitted | ErrorReason::RpcCapabilitiesRefreshing) => false,
+        _ => unreceipted_wrapper,
+    }
 }
 
 struct ClientCommand {
@@ -189,11 +193,22 @@ impl SubmissionKind {
             | method::DAEMON_TASK_SEED_LOCAL
             | method::DAEMON_GROUP_CREATE
             | method::AGENT_CAPTURE_CREATE_GROUP
-            | method::DAEMON_TASK_CREATE_FROM_TORRENT
-            | method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE => true,
-            method::AGENT_CAPTURE_RESOLVE => {
-                self.params
-                    .as_ref()
+            | method::DAEMON_TASK_CREATE_FROM_TORRENT => Self::Gated,
+            method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE => Self::InterruptOnUnknown,
+            method::AGENT_CAPTURE_SUBMIT
+                if params
+                    .and_then(|params| params.get("items"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item.get("path").is_some_and(Value::is_string))
+                    }) =>
+            {
+                Self::InterruptOnUnknown
+            }
+            method::AGENT_CAPTURE_RESOLVE
+                if params
                     .and_then(|params| params.get("accepted"))
                     .and_then(Value::as_bool)
                     == Some(true) =>
@@ -224,7 +239,73 @@ struct PendingCommand {
     ack: oneshot::Sender<CaptureReply>,
     dispatch: bool,
     torrent_import: bool,
-    _admission: Option<tokio::sync::OwnedMutexGuard<()>>,
+    legacy_capture_receipt: bool,
+    unreceipted_wrapper: bool,
+    admission: Option<SubmissionAdmission>,
+}
+
+impl PendingCommand {
+    fn finish(mut self, mut result: Result<Value, RpcErrorData>) {
+        // Older agents used the same untagged error for an unavailable daemon
+        // and a lost daemon reply after submitting a URL or torrent.
+        if self.legacy_capture_receipt
+            && let Err(error) = &mut result
+            && error.code == ApplicationErrorCode::Unavailable
+            && error.retryable
+            && error.reason.is_none()
+        {
+            error.reason = Some(ErrorReason::RpcReplyLost);
+        }
+        if let Some(admission) = &mut self.admission
+            && admission.interrupt_on_drop.is_some()
+        {
+            let unknown = match &result {
+                Ok(response) => system_open_batch_outcome_unknown(response),
+                Err(error) => capture_rpc_outcome_unknown(error, self.unreceipted_wrapper),
+            };
+            if unknown {
+                drop(self.admission.take());
+            } else {
+                admission.interrupt_on_drop = None;
+            }
+        }
+        if self.ack.send(CaptureReply::Rpc(result)).is_err() {
+            log::trace!("agent request response receiver already released");
+        }
+    }
+
+    fn disconnected(self) {
+        let error = if self.dispatch {
+            RpcErrorData::dispatch_delivery_uncertain()
+        } else {
+            let mut error = reply_lost_error();
+            if self.torrent_import {
+                error.retryable = false;
+            }
+            error
+        };
+        self.finish(Err(error));
+    }
+}
+
+struct SubmissionAdmission {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    interrupt_on_drop: Option<SubmissionInterruption>,
+}
+
+struct SubmissionInterruption {
+    gate: Arc<crate::downloads_port::SubmissionGate>,
+    path: Option<String>,
+}
+
+impl Drop for SubmissionAdmission {
+    fn drop(&mut self) {
+        if let Some(SubmissionInterruption { gate, path }) = self.interrupt_on_drop.take() {
+            // Pause before releasing admission, even if the caller was cancelled
+            // or the connection exited without an RPC response.
+            gate.interrupt(path);
+        }
+    }
 }
 
 pub struct AgentClient {
@@ -732,6 +813,9 @@ async fn run_client(
                 let acknowledge_ui_ready = capabilities
                     .iter()
                     .any(|capability| capability == method::CAPABILITY_CLIENT_UI_READY);
+                let capture_batch = capabilities
+                    .iter()
+                    .any(|capability| capability == method::CAPABILITY_AGENT_SYSTEM_OPEN_BATCH);
                 if events
                     .send(AgentClientEvent::Capabilities(capabilities))
                     .await
@@ -756,6 +840,7 @@ async fn run_client(
                         tables,
                         create_from_torrent,
                         acknowledge_ui_ready,
+                        capture_batch,
                     },
                     PreferenceWrites::new(preferences_revision),
                     &mut submission_transport,
@@ -1289,6 +1374,7 @@ struct Bootstrap {
     tables: Option<TableSync>,
     create_from_torrent: bool,
     acknowledge_ui_ready: bool,
+    capture_batch: bool,
 }
 
 impl Bootstrap {
@@ -1301,6 +1387,7 @@ impl Bootstrap {
             tables: None,
             create_from_torrent: false,
             acknowledge_ui_ready: false,
+            capture_batch: false,
         }
     }
 }
@@ -1319,6 +1406,7 @@ async fn run_connected(
         tables,
         create_from_torrent,
         mut acknowledge_ui_ready,
+        capture_batch,
     } = bootstrap;
     let mut next_id = 10_i64;
     let mut pending = HashMap::<i64, PendingCommand>::new();
@@ -1381,11 +1469,13 @@ async fn run_connected(
                     continue;
                 }
                 if command.method == method::DAEMON_TASK_CREATE_FROM_TORRENT && !create_from_torrent {
-                    drop(command.ack.send(Err(RpcErrorData::new(
-                        ApplicationErrorCode::Unsupported, false,
-                    ))));
+                    let error = RpcErrorData::new(ApplicationErrorCode::Unsupported, false);
+                    if command.ack.send(CaptureReply::Rpc(Err(error))).is_err() {
+                        log::trace!("torrent import response receiver already released");
+                    }
                     continue;
                 }
+                let Some(command) = command.for_connection(capture_batch) else { continue; };
                 let id = next_id;
                 next_id = next_id.saturating_add(1);
                 let torrent_file = command.method == method::AGENT_CAPTURE_SUBMIT_TORRENT_FILE;
@@ -1596,10 +1686,7 @@ async fn run_connected(
         recover_capture_launches(active.sync, &mut cursor, events).await;
     }
     for (_, command) in pending {
-        let error = interrupted_command(&command);
-        if command.ack.send(Err(error)).is_err() {
-            log::trace!("agent request response receiver already released");
-        }
+        command.disconnected();
     }
     end
 }
@@ -1673,18 +1760,27 @@ async fn send_command(
     let dispatch = method::dispatch_task_id_pointer(&command.method).is_some();
     let torrent_import = command.method == method::DAEMON_TASK_CREATE_FROM_TORRENT;
     let request = RpcRequest::new(RequestId::Integer(id), command.method, command.params);
-    let text = serde_json::to_string(&request).map_err(|error| {
-        log::error!("could not encode agent command: {error}");
-    })?;
-    pending.insert(
-        id,
-        PendingCommand {
-            ack: command.ack,
-            dispatch,
-            torrent_import,
-            _admission: admission,
-        },
-    );
+    let command = PendingCommand {
+        ack: command.ack,
+        dispatch,
+        torrent_import,
+        legacy_capture_receipt,
+        unreceipted_wrapper,
+        admission,
+    };
+    let text = match serde_json::to_string(&request) {
+        Ok(text) => text,
+        Err(error) => {
+            log::error!("could not encode agent command: {error}");
+            let mut data = internal_error().with_reason(ErrorReason::RpcRequestNotSubmitted);
+            if dispatch {
+                data = data.confirm_dispatch_rejection();
+            }
+            command.finish(Err(data));
+            return Err(());
+        }
+    };
+    pending.insert(id, command);
     socket
         .send(Message::Text(text.into()))
         .await
@@ -1934,15 +2030,8 @@ fn unavailable_error() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
 }
 
-fn interrupted_command(command: &PendingCommand) -> RpcErrorData {
-    if command.dispatch {
-        RpcErrorData::dispatch_delivery_uncertain()
-    } else if command.torrent_import {
-        RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
-            .with_reason(ErrorReason::RpcReplyLost)
-    } else {
-        unavailable_error()
-    }
+fn reply_lost_error() -> RpcErrorData {
+    unavailable_error().with_reason(ErrorReason::RpcReplyLost)
 }
 
 fn internal_error() -> RpcErrorData {
