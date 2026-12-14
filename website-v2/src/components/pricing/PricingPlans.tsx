@@ -5,7 +5,7 @@ import { pricing } from "@/i18n/messages/pricing";
 import { BrandIcon } from "@/components/icons/brand";
 import { formatMinor } from "@/components/pay/money";
 import { PlanBadge, PlanRibbon } from "./PlanBadge";
-import { isCard, planBrief } from "./plans";
+import { formatCardPeriod, isCard, planBrief } from "./plans";
 import WebPurchase from "./WebPurchase";
 import type { CloudPlan } from "./types";
 import { readReferralLink } from "./referralLink";
@@ -148,7 +148,7 @@ function CloudPlanCell({ plan, lang, autoOpen }: { plan: CloudPlan; lang: Lang; 
       ribbon={<PlanRibbon plan={plan} />}
       price={priceMinor === 0 ? t.free : formatMinor(priceMinor, plan.currency, lang)}
       strike={c != null && c.effectivePriceMinor < plan.priceMinor ? formatMinor(plan.priceMinor, plan.currency, lang) : undefined}
-      period={priceMinor > 0 ? (isCard(plan) ? pricing[lang].cards.period(plan.billingPeriodDays ?? 0) : t.oneTime) : undefined}
+      period={isCard(plan) ? formatCardPeriod(plan.billingPeriodDays ?? 0, lang) : paid ? t.oneTime : undefined}
       campaign={
         c && (
           <div className="mb-5 mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 border border-accent/30 bg-accent-soft px-3 py-2 text-xs">

@@ -11,7 +11,7 @@ import { withBase } from "@/lib/base";
 import { LoadFailed, Skeleton } from "@/components/account/dashboard/ui";
 import type { Guard } from "@/components/account/dashboard/resource";
 import { formatMinor } from "@/components/pay/money";
-import { effectivePrice, isBuyablePlan, isCard, planBrief } from "@/components/pricing/plans";
+import { effectivePrice, formatCardPeriod, isBuyablePlan, isCard, planBrief } from "@/components/pricing/plans";
 import type { CloudPlan } from "@/components/pricing/types";
 import WebPurchase, { signedInFromMe } from "@/components/pricing/WebPurchase";
 
@@ -102,7 +102,7 @@ export default function MembershipCard({ lang, t, guard }: { lang: Lang; t: Assi
                       <p className="num text-[12.5px] text-muted">
                         {formatMinor(effectivePrice(plan), plan.currency, lang)}
                         {" · "}
-                        {isCard(plan) ? tp.cards.period(plan.billingPeriodDays ?? 0) : tp.plans.oneTime}
+                        {isCard(plan) ? formatCardPeriod(plan.billingPeriodDays ?? 0, lang) : tp.plans.oneTime}
                       </p>
                     </div>
                     <div className="w-28 shrink-0">

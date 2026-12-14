@@ -2,7 +2,7 @@ import { useEffect, useMemo } from "react";
 import { Check, Zap } from "lucide-react";
 import { PlanBadge } from "@/components/pricing/PlanBadge";
 import WebPurchase, { signedInFromMe, type SignedInAccount } from "@/components/pricing/WebPurchase";
-import { effectivePrice, isBuyablePlan, isCard, planBrief } from "@/components/pricing/plans";
+import { effectivePrice, formatCardPeriod, isBuyablePlan, isCard, planBrief } from "@/components/pricing/plans";
 import type { CloudPlan } from "@/components/pricing/types";
 import { formatMinor } from "@/components/pay/money";
 import { pricing } from "@/i18n/messages/pricing";
@@ -90,7 +90,7 @@ function PlanCard({
           <span className="num text-sm text-subtle line-through">{formatMinor(plan.priceMinor, plan.currency, lang)}</span>
         )}
         <span className="text-[13px] text-muted">
-          {isCard(plan) ? tp.cards.period(plan.billingPeriodDays ?? 0) : tp.plans.oneTime}
+          {isCard(plan) ? formatCardPeriod(plan.billingPeriodDays ?? 0, lang) : tp.plans.oneTime}
         </span>
       </p>
       {campaign && (
