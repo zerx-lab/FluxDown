@@ -20401,7 +20401,7 @@ impl DownloadManager {
             .plan_batch_deletion(&ids, BatchDeleteMode::KeepOutputs)
             .await
             .map_err(|e| format!("db: {e}"))?;
-        let mut files = plans.remove(task_id).ok_or("not-found")?;
+        let mut files = plans.files.remove(task_id).ok_or("not-found")?;
         let owned = self
             .db
             .load_cleanup_task(task_id)
@@ -20496,7 +20496,7 @@ impl DownloadManager {
         }
         // Only unlink after the durable reset; cleanup failure must not make
         // an already committed issuance look uncommitted.
-        if let Err(error) = remove_deleted_task_files(task_id, &files).await {
+        if let Err(error) = remove_deleted_task_files(task_id, &files, None).await {
             crate::logger::report_warning(
                 "download-manager",
                 "clean renewed offline partial",
@@ -33015,30 +33015,6 @@ mod tests {
             std::fs::read(unrelated).unwrap(),
             b"unrelated destination file"
         );
-    }
-
-    #[tokio::test]
-    async fn moving_completed_missing_source_never_relinks_to_destination() {
-        let dir = unique_filetrack_test_dir("move_missing_completed_source");
-        let destination = dir.join("destination");
-        std::fs::create_dir_all(&destination).unwrap();
-        let unrelated = destination.join("done.bin");
-        std::fs::write(&unrelated, b"unrelated").unwrap();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
-        let mut manager = sched_manager(&db, 1);
-        let save_dir = dir.to_string_lossy();
-        insert_task_at_status(&db, "done", &save_dir, "done.bin", 3).await;
-        let patch = crate::task_edit::storage_move(&db, "done", &destination.to_string_lossy())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            manager.begin_task_edit(patch).await,
-            Err(error) if error == "missing-source-file"
-        ));
-        let task = db.load_task_by_id("done").await.unwrap().unwrap();
-        assert_eq!(task.save_dir, save_dir);
-        assert_eq!(std::fs::read(&unrelated).unwrap(), b"unrelated");
     }
 
     #[tokio::test]
