@@ -5,7 +5,8 @@
 module
 public import Aeneas
 public import CoreModels
-public import Runtime.Extraction.Types
+public import Foundation.ScalarOrd
+public import Delivery.Extraction.Types
 @[expose] public section
 open CoreModels Aeneas
 open Aeneas.Std hiding namespace core alloc

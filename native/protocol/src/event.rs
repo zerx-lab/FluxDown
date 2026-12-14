@@ -766,8 +766,14 @@ impl EventFrame {
     /// 本帧覆盖区间的左开端点：`previous`，缺省 `sequence - 1`。
     #[must_use]
     pub fn covers_from(&self) -> u64 {
-        self.previous
-            .unwrap_or_else(|| self.sequence.saturating_sub(1))
+        coverage_start(self.sequence, self.previous)
+    }
+}
+
+fn coverage_start(sequence: u64, previous: Option<u64>) -> u64 {
+    match previous {
+        Some(start) => start,
+        None => sequence.saturating_sub(1),
     }
 }
 
@@ -789,13 +795,22 @@ pub enum FrameVerdict {
 /// 前帧」的事件之间，重放一遍结果不变。
 #[must_use]
 pub fn judge_frame(epoch: &str, cursor: u64, frame: &EventFrame) -> FrameVerdict {
-    if frame.epoch != epoch {
+    classify_frame(
+        frame.epoch == epoch,
+        cursor,
+        frame.sequence,
+        frame.covers_from(),
+    )
+}
+
+fn classify_frame(same_epoch: bool, cursor: u64, sequence: u64, previous: u64) -> FrameVerdict {
+    if !same_epoch {
         return FrameVerdict::Resync;
     }
-    if frame.sequence <= cursor {
+    if sequence <= cursor {
         return FrameVerdict::Skip;
     }
-    if frame.covers_from() <= cursor {
+    if previous <= cursor {
         FrameVerdict::Accept
     } else {
         FrameVerdict::Resync
@@ -927,6 +942,10 @@ pub const fn runtime_retained(status: i32) -> bool {
     status != 3
 }
 
+fn sample_is_stale(previous: u64, incoming: u64) -> bool {
+    previous != 0 && incoming <= previous
+}
+
 /// 若任务存在、未完成且采样没有落后于已投影的源端序号，返回任务状态。
 #[must_use]
 pub fn accepted_runtime_status(
@@ -936,9 +955,7 @@ pub fn accepted_runtime_status(
     if snapshot
         .task_runtime
         .get(&runtime.task_id)
-        .is_some_and(|previous| {
-            previous.sample_sequence != 0 && runtime.sample_sequence <= previous.sample_sequence
-        })
+        .is_some_and(|previous| sample_is_stale(previous.sample_sequence, runtime.sample_sequence))
     {
         return None;
     }

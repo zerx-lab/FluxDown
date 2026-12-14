@@ -1,7 +1,7 @@
 ---
 name: build-verifier
 description: >-
-  只读构建验证员。对指定 crate/子项目运行编译检查、lint 与精准测试并汇总结果，不修改任何文件。在多文件改动完成后派发它做终验。 在 Cursor 中：多文件改动完成后派只读子代理终验时使用本 skill。
+  只读构建验证员。对指定 crate/子项目运行编译检查、lint 与精准测试并汇总结果，不修改任何文件。在多文件改动完成后派发它做终验。
 ---
 
 # build-verifier（Cursor 薄适配）

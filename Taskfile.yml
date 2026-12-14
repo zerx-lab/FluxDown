@@ -5,6 +5,79 @@ version: "3"
 dotenv: [".env"]
 
 tasks:
+  formal:
+    desc: "验证项目记忆、政策模型、Rust 契约与变异测试"
+    cmds:
+      - task: formal:test
+      - bun scripts/formal/main.ts all
+
+  formal:setup:
+    desc: "按锁文件准备 hax 和共享 Lean 缓存"
+    cmds:
+      - bun scripts/formal/main.ts setup
+
+  formal:memory:
+    desc: "检查项目决定、索引、策略与场景配对"
+    cmds:
+      - bun scripts/formal/main.ts memory
+
+  formal:rust:
+    desc: "重新提取并验收契约，可指定 -- 场景 [模块 定理]"
+    cmds:
+      - bun scripts/formal/main.ts rust {{.CLI_ARGS}}
+
+  formal:mutate:
+    desc: "重新提取、验收并对规格注入错误"
+    cmds:
+      - bun scripts/formal/main.ts mutate
+
+  formal:guard:
+    desc: "比较两个提交的受保护规格，参数 -- BASE HEAD"
+    cmds:
+      - bun scripts/formal/guard.ts {{.CLI_ARGS}}
+
+  formal:coverage:
+    desc: "重新提取并检查相对 BASE 的核心变更覆盖，默认 HEAD"
+    cmds:
+      - bun scripts/formal/main.ts coverage {{.BASE | default "HEAD" | shellQuote}}
+
+  formal:test:
+    desc: "离线测试审批、基线和变更覆盖"
+    cmds:
+      - bun test scripts/formal
+
+  formal:core:
+    desc: "从 stdin 核验 Lean 定理 answer"
+    silent: true
+    cmds:
+      - bun scripts/formal/main.ts core
+
+  formal:math:
+    desc: "从 stdin 核验依赖 Mathlib 的定理 answer"
+    silent: true
+    cmds:
+      - bun scripts/formal/main.ts math
+
+  check:ci-paths:
+    desc: "检查构建路径过滤器，需要 Python 3.11+"
+    cmds:
+      - bun scripts/check-ci-paths.ts
+
+  check:changed:
+    desc: "运行变更行 lint"
+    cmds:
+      - python3 scripts/lint-changed.py
+
+  package:linux:
+    desc: "封装 Linux GPUI 包"
+    cmds:
+      - bash scripts/package_gpui_linux.sh {{.CLI_ARGS}}
+
+  package:macos:
+    desc: "封装 macOS GPUI 包"
+    cmds:
+      - bash scripts/package_gpui_macos.sh {{.CLI_ARGS}}
+
   i18n:mt:
     desc: "qwen-mt 翻译并写回文件。TARGET=all|app|extension|website|docs，额外参数放 -- 之后（如 -- --locales es,zh-tw --limit 50）"
     vars:

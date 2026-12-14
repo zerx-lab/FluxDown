@@ -36,6 +36,10 @@ struct Hit {
     probe_pieces: Option<Vec<u32>>,
 }
 
+fn evidence_allowed(enabled: bool, private: bool, cloud_rule: bool) -> bool {
+    enabled && !private && !cloud_rule
+}
+
 impl Hit {
     fn new(rule: Rule, detail: String) -> Self {
         Self {
@@ -711,7 +715,7 @@ impl BtGuard {
         hit: &Hit,
         now: i64,
     ) {
-        if !cfg.report_enabled || ctx.private || hit.rule == Rule::Cloud {
+        if !evidence_allowed(cfg.report_enabled, ctx.private, hit.rule == Rule::Cloud) {
             return;
         }
         if !st.reported.insert((conn.group, hit.rule, ctx.info_hash)) {

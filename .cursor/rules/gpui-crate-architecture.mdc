@@ -1,6 +1,6 @@
 ---
 description: GPUI 客户端 crate 边界、目录归属、依赖方向、本机参考源码与新增 capability 的判定规则
-globs: crates/**
+globs: '**/crates/**'
 alwaysApply: false
 ---
 

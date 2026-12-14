@@ -1,9 +1,41 @@
-# 根目录是虚拟 workspace。用 cargo hax extract runtime 指定成员和提取范围。
-[scenario.runtime]
+# 每个业务场景只提取一次。共享模型单独放在 proofs/foundation。
+
+[scenario.delivery]
 backend = "lean"
 package = "fluxdown_protocol"
-include = ["fluxdown_protocol::event::runtime_retained"]
-output-dir = "../../proofs/runtime"
+include = [
+    "fluxdown_protocol::event::classify_frame",
+    "fluxdown_protocol::event::coverage_start",
+    "fluxdown_protocol::event::sample_is_stale",
+    "fluxdown_protocol::event::runtime_retained",
+    "fluxdown_protocol::rpc::common_protocol",
+]
+output-dir = "../../proofs/delivery"
+
+[scenario.engine]
+backend = "lean"
+package = "fluxdown_engine"
+include = [
+    "fluxdown_engine::download_manager::task_owns_final_file",
+    "fluxdown_engine::download_manager::normalize_retention_days",
+    "fluxdown_engine::segment_coordinator::beneficial_hint_scale",
+    "fluxdown_engine::segment_coordinator::buf_writer_capacity_for_segment",
+    "fluxdown_engine::segment_coordinator::freeze_verdict_next_state",
+    "fluxdown_engine::segment_coordinator::sustained_shrink_next_state",
+    "fluxdown_engine::segment_coordinator::soft_probe_ready",
+    "fluxdown_engine::segment_coordinator::soft_probe_eval_transition",
+    "fluxdown_engine::segment_coordinator::sys_fast_release",
+    "fluxdown_engine::segment_coordinator::segment_retry_budget",
+    "fluxdown_engine::intercept::cap_connections",
+    "fluxdown_engine::hls_downloader::hls_concurrency",
+    "fluxdown_engine::ed2k::ed2k_concurrency",
+    "fluxdown_engine::ed2k::remaining_disk_bytes",
+    "fluxdown_engine::ed2k::hash::part_span",
+    "fluxdown_engine::ed2k::hash::is_single_block",
+    "fluxdown_engine::cdn::auto_max_nodes",
+    "fluxdown_engine::bt_guard::events::evidence_allowed",
+]
+output-dir = "../../proofs/engine"
 
 [tools]
 aeneas = "build-2b9e3ea"

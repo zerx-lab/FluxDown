@@ -1,6 +1,9 @@
 ---
 description: GPUI 客户端 crate 边界、目录归属、依赖方向、本机参考源码与新增 capability 的判定规则
-condition: crates/**
+condition: '[\s\S]'
+scope: "tool:edit, tool:write"
+globs:
+  - '**/crates/**'
 interruptMode: never
 ---
 

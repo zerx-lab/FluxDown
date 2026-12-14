@@ -1,10 +1,12 @@
 ---
 description: FluxDown 多语言以英文 + 简体中文为开发基线；assets/i18n 的其余语言（zh-TW 等）、扩展 ru/zh-TW、官网界面文案与文档的 zh-tw/es/ru/tr（及文档 zh）由 GitHub Actions「i18n MT」（qwen-mt）自动翻译，开发中只补基线
-condition:
-  - 'assets/i18n/*.json'
-  - 'web/src/i18n/*'
-  - 'website-v2/src/i18n/messages/*'
-  - 'fluxDown/utils/locales/*'
+condition: '[\s\S]'
+scope: "tool:edit, tool:write"
+globs:
+  - '**/assets/i18n/*.json'
+  - '**/web/src/i18n/**'
+  - '**/website-v2/src/i18n/messages/**'
+  - '**/fluxDown/utils/locales/**'
 interruptMode: never
 ---
 

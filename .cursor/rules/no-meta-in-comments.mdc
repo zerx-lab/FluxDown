@@ -1,6 +1,6 @@
 ---
 description: 注释禁止引用 issue/PR 编号与「对标/参考/借鉴」类过程性描述
-globs: native/**/*.rs,web/src/**/*.ts,web/src/**/*.tsx,fluxDown/**/*.ts,(//|///|/\*|#|<!--).*(对标|参考|借鉴|照抄|抄自)
+globs: native/**/*.rs,web/src/**/*.ts,web/src/**/*.tsx,fluxDown/**/*.ts
 alwaysApply: false
 ---
 

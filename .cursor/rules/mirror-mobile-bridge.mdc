@@ -1,6 +1,6 @@
 ---
 description: UniFFI DTO / 通用分区 / reducer / 内置分类基线改动须同步 Android 与 iOS 映射层
-globs: **/native/mobile/src/**,**/native/protocol/src/agent.rs,**/native/protocol/src/event.rs,**/native/protocol/src/method.rs,**/native/protocol/src/settings.rs,**/native/protocol/src/daemon_config.rs,**/mobile/Android/core/src/main/java/com/fluxdown/core/model/**,**/mobile/Android/core/src/main/java/com/fluxdown/core/host/**,**/mobile/Android/core/src/main/java/com/fluxdown/core/store/**,**/mobile/Android/core/src/main/java/com/fluxdown/core/protocol/**,**/mobile/Android/bridge/src/**,**/mobile/FluxDown/FluxKit/Sources/FluxDomain/**,**/mobile/FluxDown/FluxKit/Sources/FluxBridge/**
+globs: '**/native/mobile/src/**,**/native/protocol/src/agent.rs,**/native/protocol/src/event.rs,**/native/protocol/src/method.rs,**/native/protocol/src/settings.rs,**/native/protocol/src/daemon_config.rs,**/mobile/Android/core/src/main/java/com/fluxdown/core/model/**,**/mobile/Android/core/src/main/java/com/fluxdown/core/host/**,**/mobile/Android/core/src/main/java/com/fluxdown/core/store/**,**/mobile/Android/core/src/main/java/com/fluxdown/core/protocol/**,**/mobile/Android/bridge/src/**,**/mobile/FluxDown/FluxKit/Sources/FluxDomain/**,**/mobile/FluxDown/FluxKit/Sources/FluxBridge/**'
 alwaysApply: false
 ---
 

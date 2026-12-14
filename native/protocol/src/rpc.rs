@@ -180,15 +180,17 @@ impl ServiceHello {
 
 /// 协商客户端与服务端共同支持的最高协议版本。
 pub fn negotiate_protocol(hello: &ClientHello) -> Result<u32, RpcErrorData> {
-    let minimum = hello.min_protocol_version.max(MIN_PROTOCOL_VERSION);
-    let maximum = hello.max_protocol_version.min(PROTOCOL_VERSION);
+    common_protocol(hello.min_protocol_version, hello.max_protocol_version)
+        .ok_or_else(|| RpcErrorData::new(ApplicationErrorCode::ProtocolIncompatible, false))
+}
+
+fn common_protocol(client_min: u32, client_max: u32) -> Option<u32> {
+    let minimum = client_min.max(MIN_PROTOCOL_VERSION);
+    let maximum = client_max.min(PROTOCOL_VERSION);
     if minimum <= maximum {
-        Ok(maximum)
+        Some(maximum)
     } else {
-        Err(RpcErrorData::new(
-            ApplicationErrorCode::ProtocolIncompatible,
-            false,
-        ))
+        None
     }
 }
 

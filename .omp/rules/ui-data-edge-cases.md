@@ -1,11 +1,13 @@
 ---
 description: 四端 UI 展示用户/主机数据（路径、文件名、URL、设备名、数字）时，必须按真实数据形态与平台差异自查边界情况
-condition:
-  - 'crates/*/src/**/*.rs'
-  - 'web/src/**/*.tsx'
-  - 'mobile/Android/app/src/main/**/*.kt'
-  - 'mobile/Android/fluxui/src/main/**/*.kt'
-  - 'mobile/FluxDown/FluxDown/**/*.swift'
+condition: '[\s\S]'
+scope: "tool:edit, tool:write"
+globs:
+  - '**/crates/*/src/**/*.rs'
+  - '**/web/src/**/*.tsx'
+  - '**/mobile/Android/app/src/main/**/*.kt'
+  - '**/mobile/Android/fluxui/src/main/**/*.kt'
+  - '**/mobile/FluxDown/FluxDown/**/*.swift'
 interruptMode: never
 ---
 

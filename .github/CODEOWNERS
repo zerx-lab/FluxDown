@@ -1,0 +1,13 @@
+# Require review for the trust boundary, including changes to this file.
+/.github/CODEOWNERS @zerx-lab
+/.github/workflows/ci.yml @zerx-lab
+/.github/workflows/formal-baseline.yml @zerx-lab
+/.github/scripts/check_memory.ts @zerx-lab
+/scripts/formal/ @zerx-lab
+/Taskfile.yml @zerx-lab
+/hax.toml @zerx-lab
+/proofs/ @zerx-lab
+/.omp/RULES.md @zerx-lab
+/.omp/knowledge/README.md @zerx-lab
+/.omp/skills/lean-verify/ @zerx-lab
+/.omp/rules/agent-docs-maintenance.md @zerx-lab

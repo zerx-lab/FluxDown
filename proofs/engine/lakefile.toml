@@ -1,0 +1,11 @@
+name = "Engine"
+version = "0.1.0"
+defaultTargets = ["Engine"]
+packagesDir = "../foundation/.lake/packages"
+
+[[lean_lib]]
+name = "Engine"
+
+[[require]]
+name = "Foundation"
+path = "../foundation"

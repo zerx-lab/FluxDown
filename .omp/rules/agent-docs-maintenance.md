@@ -1,5 +1,5 @@
 ---
-description: 改 AGENTS.md / .omp/** / .cursor/** 时的分层归属、维护约定与同改矩阵（新知识该落在哪一层）
+description: 改 AGENTS.md / .omp/** / .cursor/** 时维护项目记忆，核对保留、替换、遗忘、索引与双向映射
 condition: '[\s\S]'
 scope: "tool:edit, tool:write"
 globs:
@@ -36,9 +36,16 @@ interruptMode: never
 |知识附录|`.omp/knowledge/*.md`|按需 `read`|枚举细节、子系统说明、踩坑（`pitfalls.md`，带代码坐标）|
 |Cursor 薄适配|`.cursor/rules|hooks|skills|commands`|Cursor 会话|仅 frontmatter / globs / hook 协议 / skill 触发 description；正文一律指向 `.omp/`（见 `.cursor/README.md`）|
 
-- 不依赖 omp memory 后端存项目知识：它在本机 agent 目录、不随仓分发（当前 `memory.backend` 为 off）。项目知识一律进上面这几层，随仓分发、可审查。
-- 新知识归属：用户拍板的产品 / 交互决定 → `RULES.md`（带日期）；有代码坐标的坑 → `pitfalls.md` 对应领域小节；跨端「改 A 必须改 B」→ 对应 `mirror-*` 规则（没有合适的就按路径新建一条）；其余事实 → 对应 knowledge 附录。**不要把契约正文写进 `.cursor/`。**
+- 不依赖本机 `memory.backend`。有代码坐标的坑归 `pitfalls.md` 对应领域小节，跨端「改 A 必须改 B」归 `mirror-*`，其他已验证事实归领域附录。新增或撤销附录同步根索引和 `.omp/knowledge/README.md` 的附录索引。
 - 路径规则的 `globs` 一律写 `'**/<仓库相对路径>'`（相对 / 绝对路径都能命中）；只写具体路径不带通配符的 `condition` 会被当成正则匹配内容，**不会**按路径触发。兜底条件用 `'[\s\S]'` 而不是 `'.*'`。新增或改 glob 后用 `omp ttsr test --rule <规则> --source tool --tool edit --path <文件> 'x'` 正反例各验一次；Cursor 侧同步更新 `.cursor/rules/<名>.mdc` 的 `globs`。
+
+## 每次交付前的记忆核对
+
+1. 只记跨会话仍有用且有依据的事实。产品取舍以用户明确决定为准，实现现状以源码和验证结果为准。二者冲突时说明差异，不能用当前实现撤销用户决定。临时排查、会话进度、猜测、凭据、个人数据不入库。
+2. 先按主题查原条目、旧名称、引用与适配器。新增决定在 `.omp/RULES.md` 的「决定」下写 `- **主题** 日期 约束`，在 `.omp/knowledge/README.md` 的「决定细则」下用 `### 主题` 保留原意、范围、例外与依据。修订时原位替换，保留仍有效的限制和日期。不要叠加相互矛盾的版本。
+3. 仅在用户明确撤销、被明确新决定取代、或有证据证明实现说明失效时移除对应内容。撤销整个主题同时清理摘要、细则、索引、旧引用和镜像。部分撤销只改相应范围。未涉及的主题保持原样，不按年龄或最近使用频率淘汰。范围不清先核实。删除当前条目不会清除版本历史。
+4. 形式化验证只保留可重跑的规格、假设和证据坐标。范围读 `hax.toml`，命题读 `proofs/`，流程读 `.omp/skills/lean-verify/SKILL.md`。不要另存通过状态、覆盖数字、函数清单或一次性问答。实现、规格、依赖或假设变化即重验，不能沿用历史结论。迁移时先接上新证明。撤销时清理对应场景、证明和引用，仍有效的性质不能随函数改名丢失。
+5. 对照本次变化核对「应新增、应替换、应移除、应保留」，无变化不写。运行 `task formal:memory`，涉及实现或证明时跑 `task formal`。`task formal:guard -- BASE HEAD` 比较提交间的决定正文与受保护规格，不能代替核对用户决定的原意。
 
 ## 维护约定
 

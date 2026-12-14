@@ -1,6 +1,6 @@
 ---
 description: 改动 fluxdown_api 后需要重新生成 OpenAPI 规范
-globs: native/api/src/**
+globs: '**/native/api/src/**'
 alwaysApply: false
 ---
 

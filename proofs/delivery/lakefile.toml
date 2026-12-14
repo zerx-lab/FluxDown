@@ -1,0 +1,11 @@
+name = "Delivery"
+version = "0.1.0"
+defaultTargets = ["Delivery"]
+packagesDir = "../foundation/.lake/packages"
+
+[[lean_lib]]
+name = "Delivery"
+
+[[require]]
+name = "Foundation"
+path = "../foundation"

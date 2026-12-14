@@ -137,7 +137,44 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: python3 .github/scripts/check_ci_paths.py
+      - uses: oven-sh/setup-bun@v2
+      - uses: go-task/setup-task@v1
+      - run: task check:ci-paths
+
+  # 每次从当前提交重新提取。只缓存工具与第三方依赖，不复用项目证明结果。
+  formal:
+    name: Lean memory and hax proofs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: go-task/setup-task@v1
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Lean toolchain manager
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y elan
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            ~/.cargo/bin/cargo-hax
+            proofs/foundation/.lake/packages
+          key: formal-${{ runner.os }}-hax-0.5.0-${{ hashFiles('hax.toml', 'proofs/*/lean-toolchain', 'proofs/*/lake-manifest.json') }}
+      - run: task formal:setup
+      - run: task formal
+        env:
+          FORMAL_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          GH_TOKEN: ${{ github.token }}
 
   rust-lint:
     name: Rust fmt + clippy

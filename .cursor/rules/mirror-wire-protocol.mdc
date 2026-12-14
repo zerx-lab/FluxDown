@@ -1,6 +1,6 @@
 ---
 description: protocol 事件/帧判定/队列增量/任务表分页/DTO 改动须同步 agent、GPUI、移动端与 Web 的手写镜像
-globs: **/native/protocol/src/**,**/web/src/lib/rpc/**,**/native/agent/src/daemon_client.rs,**/native/agent/src/event_hub.rs,**/native/agent/src/event_pump.rs,**/native/daemon/src/event_hub.rs,**/native/daemon/src/event_pump.rs,**/crates/app/src/agent_client.rs,**/crates/app/src/session.rs,**/native/mobile/src/projection.rs,**/native/mobile/src/driver.rs,**/mobile/Android/core/src/main/java/com/fluxdown/core/store/HostStore.kt,**/mobile/Android/core/src/main/java/com/fluxdown/core/model/QueueOrder.kt,**/mobile/FluxDown/FluxKit/Sources/FluxDomain/Store/**
+globs: '**/native/protocol/src/**,**/web/src/lib/rpc/**,**/native/agent/src/daemon_client.rs,**/native/agent/src/event_hub.rs,**/native/agent/src/event_pump.rs,**/native/daemon/src/event_hub.rs,**/native/daemon/src/event_pump.rs,**/crates/app/src/agent_client.rs,**/crates/app/src/session.rs,**/native/mobile/src/projection.rs,**/native/mobile/src/driver.rs,**/mobile/Android/core/src/main/java/com/fluxdown/core/store/HostStore.kt,**/mobile/Android/core/src/main/java/com/fluxdown/core/model/QueueOrder.kt,**/mobile/FluxDown/FluxKit/Sources/FluxDomain/Store/**'
 alwaysApply: false
 ---
 

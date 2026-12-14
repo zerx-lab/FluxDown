@@ -1,6 +1,9 @@
 ---
 description: web 与桌面 App 的 UI 信息架构必须对齐（基准 = 桌面）
-condition: web/src/pages/settings/**
+condition: '[\s\S]'
+scope: "tool:edit, tool:write"
+globs:
+  - '**/web/src/pages/settings/**'
 interruptMode: never
 ---
 

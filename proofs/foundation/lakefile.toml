@@ -1,9 +1,9 @@
-name = "Runtime"
+name = "Foundation"
 version = "0.1.0"
-defaultTargets = ["Runtime"]
+defaultTargets = ["Foundation"]
 
 [[lean_lib]]
-name = "Runtime"
+name = "Foundation"
 
 [[require]]
 name = "aeneas"

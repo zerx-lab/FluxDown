@@ -1,6 +1,6 @@
 ---
 description: web 与桌面 App 的 UI 信息架构必须对齐（基准 = 桌面）
-globs: web/src/pages/settings/**
+globs: '**/web/src/pages/settings/**'
 alwaysApply: false
 ---
 

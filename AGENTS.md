@@ -20,7 +20,8 @@
 
 |要查什么|读哪个|
 |---|---|
-|架构全图、顶层目录树、版本来源|`.omp/knowledge/README.md`|
+|用户决定细则、架构全图、顶层目录树、版本来源|`.omp/knowledge/README.md`|
+|桌面原生通知、开发包身份、激活与验证边界|`.omp/knowledge/desktop-notifications.md`|
 |状态码 / DB 表与字段语义、6 种协议、引擎子系统、插件系统、受管组件|`.omp/knowledge/engine.md`|
 |HTTP API 路由与鉴权、agent / cli / nmh / updater、headless env 与路由、本机端口、空闲静默|`.omp/knowledge/hosts-and-api.md`|
 |GPUI、原生 Android / iOS、主题兼容、云同步、扩展、用户脚本、Web SPA、官网|`.omp/knowledge/clients.md`|
@@ -28,7 +29,7 @@
 |**「要加 X 改哪里」全表 —— 动手前先查**|`.omp/knowledge/extension-points.md`|
 |按领域收拢的已验证踩坑 —— **改某领域前先读对应小节**，修复新坑同回合补一条（带坐标）|`.omp/knowledge/pitfalls.md`|
 
-改本文件、`.omp/**` 或 `.cursor/**` 时 `rule://agent-docs-maintenance` 自动注入（分层归属、维护约定、同改矩阵）。项目知识只进上述各层（随仓分发），不依赖本机 omp memory 后端；Cursor 侧契约仍以 `.omp/` 为唯一事实源。
+每次开发先按 `lean-verify` 界定并验证改动性质，交付前按 `rule://agent-docs-maintenance` 核对长期决定、契约、已验证的坑与撤销。项目记忆随仓维护，验证入口 `task formal`。
 
 **单一事实源坐标**（要改契约先来这里）：
 
@@ -36,7 +37,7 @@
 |---|---|
 |设置键|`native/protocol/src/{daemon_config,settings}.rs` 的规范目录；下载设置存引擎 `db.rs` 的 `config` 表，客户端偏好由 agent 管理|
 |DB schema|`native/engine/src/db.rs`：`SQLITE_SCHEMA` + `POSTGRES_SCHEMA` + `add_column_if_missing`|
-|HTTP 契约|`native/api/src/types.rs`（wire，camelCase）+ `routes.rs`；规范文件 `website-v2/public/openapi.json`|
+|HTTP 契约|`native/protocol/src/`（wire，camelCase）+ `native/api/src/routes.rs`；规范文件 `website-v2/public/openapi.json`|
 |本机服务协议 / daemon 双向鉴权|`native/protocol/src/{rpc,handshake}.rs`：角色、版本、挑战应答与会话 HTTP 凭据；daemon 保留旧 agent 静态 Bearer 兼容，新 agent 不发送长期密钥|
 |本机端点 / 启动失败记录|`native/protocol/src/local_service.rs`：`gateway-endpoint.json`、`daemon-endpoint.json`（各与对应 token 同目录）、`agent-startup-failure.json`|
 |慢方法调度|`fluxdown_protocol::method::SLOW_DAEMON_METHODS`：daemon 并发调度与 agent 独立通道共用，禁止另立清单|
@@ -55,6 +56,8 @@
 ---
 
 ## 2. 命令速查
+
+项目自动化优先在根 `Taskfile.yml` 编排。需要分支、解析、跨平台处理或错误聚合时用 Bun + TypeScript，不新增 JS 脚本。仅当 Shell 最适合目标环境（如安装包运行时无 Bun）才使用 Shell，并说明理由。
 
 ```bash
 # ── 构建 / 静态检查 ──
@@ -187,4 +190,4 @@ cd mobile/FluxDown && xcodebuild build -project FluxDown.xcodeproj -scheme FluxD
 - **一个 crate 只有一个集成测试二进制**：`tests/<名>/main.rs` + 按领域分模块，不新建 `tests/*.rs`；feature 门控模块文件头写 `#![cfg(feature = "…")]`。
 - **并行子代理**：子代理只跑自己改动 crate 的精准命令（`cargo check|clippy|nextest run -p <crate>`）；全量 clippy、无 `-p` 的构建 / 测试、gradlew / xcodebuild / `build-core.sh` 由主会话或 `build-verifier` 串行跑一次（`guard.ts` 强制），子代理在报告里写明需要跑的命令。
 - **高风险路径（主会话实现，不派 `task` 任务）**：`native/engine/src/{download_manager,bt_downloader,downloader,db}.rs`、`native/{protocol,daemon}/**`、`native/agent/src/{server_mode,egress}.rs` 与鉴权 / 凭据代码、`installer/**`。
-- 查文档：`cargo path <crate>` 本地源码 > docs.rs > web 搜索。新增 / 改 public API、trait、error 类型、unsafe / FFI / 性能关键路径、新增 crate、写 doc comment 前先读 `rust-router` skill。
+- 查文档：`cargo path <crate>` 本地源码 > docs.rs > web 搜索。新增 / 改 public API、trait、error 类型、unsafe / FFI / 性能关键路径、新增 crate、写 doc comment 前先读 `rust-router` skill；本机未安装时按本节、§4、`rule://dependency-policy` 和 `rule://no-unsafe-in-rust` 核对。

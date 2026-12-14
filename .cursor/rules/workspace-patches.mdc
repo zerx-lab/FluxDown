@@ -1,6 +1,6 @@
 ---
 description: 根 Cargo.toml 的 GPUI / gpui-kit / quickjs-jit 版本对齐、[patch.crates-io]（librqbit 系）与 release profile 的编译期陷阱
-globs: **/Cargo.toml,**/Cargo.lock,**/third_party/**
+globs: '**/Cargo.toml,**/Cargo.lock,**/third_party/**'
 alwaysApply: false
 ---
 

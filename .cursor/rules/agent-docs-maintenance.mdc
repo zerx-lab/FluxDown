@@ -1,6 +1,6 @@
 ---
-description: 改 AGENTS.md / .omp/** / .cursor/** 时的分层归属、维护约定与同改矩阵（新知识该落在哪一层）；omp↔Cursor 双向同改
-globs: **/AGENTS.md,**/.omp/**,**/.cursor/**
+description: 改 AGENTS.md / .omp/** / .cursor/** 时维护项目记忆，核对保留、替换、遗忘、索引与双向映射
+globs: '**/AGENTS.md,**/.omp/**,**/.cursor/**'
 alwaysApply: false
 ---
 
@@ -10,8 +10,4 @@ alwaysApply: false
 
 编辑命中本规则路径时：**必须先 Read 该文件并遵守全文**；本适配器不复制正文。omp TTSR 流式打断在 Cursor 侧不可用，硬拦截见 `.cursor/hooks`（`forbidden-commands` / git 红线）。
 
-## 硬不变式（适配器摘要；细则以 omp 正文为准）
-
-- **`.omp/` = 契约正文唯一事实源**；`.cursor/` = 薄适配。禁止只在 Cursor 侧发明新契约。
-- **改映射面任一端，同回合必须更新另一端**（rules / skills / commands / hooks 协议面 / sticky 跨仓根）；只改自己 = 未完成。
-- 交付前：`git status` 不应只出现单侧映射文件（TTSR / advisor 等刻意不对齐除外，见 omp 正文）。
+交付前执行源规则「每次交付前的记忆核对」，包括验证范围变化与旧证据清理。

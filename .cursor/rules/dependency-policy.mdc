@@ -1,6 +1,6 @@
 ---
 description: 依赖清单变更需遵守项目依赖政策
-globs: **/Cargo.toml,**/package.json
+globs: '**/Cargo.toml,**/package.json'
 alwaysApply: false
 ---
 

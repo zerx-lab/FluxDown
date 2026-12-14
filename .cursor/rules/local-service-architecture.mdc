@@ -1,6 +1,6 @@
 ---
 description: FluxDown 下一代 daemon/agent/protocol 本机服务边界、状态所有权、JSON-RPC 契约与旧宿主迁移规则
-globs: native/**
+globs: '**/native/**'
 alwaysApply: false
 ---
 

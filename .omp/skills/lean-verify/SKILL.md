@@ -1,7 +1,7 @@
 ---
 name: lean-verify
 description: >-
-  项目内用 Lean 4 验证问答与实现。数学逻辑推理、算法设计或实现、业务规则与状态机不变量、边界计算、Rust 功能正确性和重构等价性可形式化时主动使用，也响应 /lean-verify、Lean、hax、Aeneas。纯事实查询、文案或视觉调整无需证明。
+  每次开发界定证明范围。算法、业务规则、边界、重构、项目记忆与数学推理用 Lean 4，Rust 实现用 hax。响应 /lean-verify、Lean、Aeneas。
 ---
 
 # Lean 验证
@@ -13,19 +13,19 @@ description: >-
 从仓库根目录走 CLI，无需启动 MCP 或后台服务。普通推理使用 `core`，标准输入写顶层定理 `answer`，脚本已导入 `Lean`。例如：
 
 ```bash
-bash scripts/lean-verify.sh core <<'LEAN'
+task formal:core <<'LEAN'
 theorem answer (n : Nat) : n / 2 + (n - n / 2) = n := by omega
 LEAN
 ```
 
-需要 Mathlib 时换成 `math`，在输入开头按需 `import Mathlib.Tactic` 等。复用 `proofs/runtime` 的 Lake 依赖。初次使用先 `(cd proofs/runtime && lake exe cache get)`。根据 Lean 诊断和剩余目标修正证明，可用 `#check`、`#print`、`trace_state` 查看定义和目标。只执行已审查的代码，Lean 可运行任意 IO。
+需要 Mathlib 时换成 `task formal:math`，在输入开头按需 `import Mathlib.Tactic` 等。初次运行 `task formal:setup` 准备 `proofs/foundation` 共享依赖。根据 Lean 诊断修正证明，可用 `#check`、`#print`、`trace_state` 查看目标。只执行已审查的代码，Lean 可运行任意 IO。
 
-## Rust 实现
+## 开发与记忆
 
-- 从根目录运行 `bash scripts/lean-verify.sh rust`。默认覆盖 `fluxdown_protocol::event::runtime_retained`。该命令重新提取、构建并检查 `runtime_retained_spec`。不能用它替代其他函数的证明。
-- 新目标按根 `hax.toml` 的 `[scenario.runtime]` 建独立场景，`package` 填 Cargo 成员名，`include` 使用定义处完整路径，`output-dir` 从成员目录指向根 `proofs/<场景名>`。按需指定 features。根是虚拟 workspace，直接 `cargo hax into lean` 没有根包。运行 `cargo hax extract --locked <场景名>`，无需引入 `hax-lib`。
-- 查看生成的 `<模块>/Extraction/Funs.lean`，确认被证明的是本次实际提取的函数，检查 `Assumptions/` 和 opaque 外部项。手写证明放 `<模块>/Verification/ProofObligations.lean` 并导入提取模块。保证根模块导入证明，按 `proofs/runtime/.gitignore` 排除可再生提取物。不要编辑提取结果。新场景首次可在包目录用 `lake exe cache get` 获取缓存。
-- 最后运行 `bash scripts/lean-verify.sh rust <场景名> <模块> <完整定理名>`，修改 Rust 后重新运行。重构需证明原规格或前后提取结果等价。若依赖、并发、FFI 等无法提取，说明限制。可以验证抽象模型，仍需运行项目规定的实现测试。
+- 对照需求和本次变更逐项检查新增、修改、删除及受影响调用方。可提取的 Rust 逻辑用 hax，修复覆盖出错条件，重构保留原规格或证等价。无法提取的并发、FFI、外部依赖等明确假设，证明可抽出的模型，另测实现。纯事实、文案或视觉调整无需证明。未证须说明原因，不得缩小规格、删除证明或用无关定理充数。
+- `hax.toml` 是提取范围的唯一清单。检查 `Extraction/Funs.lean`、`Assumptions/` 和 opaque 项，不手改生成物。在 `<模块>/Spec/` 写 `模块.Spec.性质名 : Prop`，直接引用提取定义并量化完整输入及返回值。在 `Verification/` 或 `Invariants/` 证明同名 `模块.性质名`，根模块导入证明。涉及决定时区分 `proofs/Policy.lean` 的纯模型和实际提取边界。
+- 运行 `task formal` 检查记忆、提取、构建、逐命题验收和变异反例。`task formal:rust -- delivery` 单跑场景。`FORMAL_BASE=HEAD task formal` 同时检查核心 Rust 工作区差异，未提取的调用点需说明测试与未证边界。自动化编排走 Taskfile，复杂逻辑用 Bun + TS。
+- `task formal:guard -- BASE HEAD` 检查受保护路径与决定。PR 由基准提交的独立工作流读取 Git 对象，普通改动沿用原规格。变更规格、工具、假设、决定或有未覆盖核心改动时，核对依据，独立维护者在 GitHub 批准当前提交后重跑。删除或弱化保证须有用户决定。同步撤销见 `rule://agent-docs-maintenance`。
 
 ## 验收
 
