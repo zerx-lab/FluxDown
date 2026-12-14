@@ -36,6 +36,8 @@ pub struct TaskProperties {
     /// Explicit re-download must not adopt an existing artifact, even after restart.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) fresh_download: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_source: Option<BrowserSource>,
 }
 
 /// A validated partial update; omitted fields retain their existing values.

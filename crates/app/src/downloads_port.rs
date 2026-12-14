@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use fluxdown_protocol::{daemon::TaskRestartFileOutcome, method};
-use fluxdown_ui_downloads::{DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture};
+use fluxdown_ui_downloads::{
+    BrowserRecoverySource, DownloadsCommand, DownloadsPort, DownloadsResult, PortFuture,
+};
 use serde_json::{Value, json};
 
 use crate::agent_client::AgentClient;
@@ -292,7 +294,8 @@ impl AgentDownloadsPort {
                     let task = persisted_task(&client, task_id).await?;
                     return Ok(DownloadsResult::PersistedTask(Box::new(task)));
                 }
-                DownloadsCommand::TaskEditInfo { task_id } => {
+                DownloadsCommand::TaskEditInfo { ref task_id }
+                | DownloadsCommand::TaskRecoverySource { ref task_id } => {
                     let snapshot: fluxdown_protocol::TaskEditSnapshot = client
                         .call(
                             method::DAEMON_TASK_EDIT_INFO,
