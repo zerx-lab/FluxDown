@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use fluxdown_api::service::LiveSpeed;
-use fluxdown_protocol::{ApplicationErrorCode, DownloadRequest, PluginDto, TaskDto};
+use fluxdown_protocol::{
+    ApplicationErrorCode, DownloadRequest, PluginDto, ResolvePreviewRequest, TaskDto,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -44,6 +46,7 @@ const SUPPORTED_ACTIONS: &[&str] = &[
     "page_scripts",
     "page_script_source",
     "plugin_invoke",
+    "resolve_preview",
     "browser_download_start",
     "browser_download_progress",
     "browser_download_complete",
@@ -346,6 +349,7 @@ impl NmhService {
                     .await
             }
             "plugin_invoke" => self.plugin_invoke(message.msg_id, message.payload).await,
+            "resolve_preview" => self.resolve_preview(message.msg_id, message.payload).await,
             "sniff_rules" => self.sniff_rules(message.msg_id, message.payload).await,
             "sniff_rule_share" => self.sniff_rule_share(message.msg_id, message.payload).await,
             "sniff_rule_shares" => self.sniff_rule_shares(message.msg_id).await,
@@ -478,6 +482,38 @@ impl NmhService {
         match serde_json::to_vec(&data) {
             Ok(bytes) if bytes.len() > SNIFF_REPLY_BUDGET => {
                 PipeResponse::error(msg_id, "page script too large")
+            }
+            Ok(_) => PipeResponse::ok_data(msg_id, "ok", data),
+            Err(error) => PipeResponse::error(msg_id, error.to_string()),
+        }
+    }
+
+    // 只请求清单，不进入捕获队列；沿用浏览器标签页的 Cookie / Referer / UA 解析登录态。
+    async fn resolve_preview(&self, msg_id: u64, payload: Value) -> PipeResponse {
+        let request = match serde_json::from_value::<ResolvePreviewRequest>(payload) {
+            Ok(request) => request,
+            Err(error) => return PipeResponse::error(msg_id, error.to_string()),
+        };
+        if !request.url.starts_with("https://") || request.url.len() > 8192 {
+            return PipeResponse::error(msg_id, "invalid preview url");
+        }
+        let params = match serde_json::to_value(&request) {
+            Ok(params) => params,
+            Err(error) => return PipeResponse::error(msg_id, error.to_string()),
+        };
+        let data = match self
+            .forward_page_call(
+                fluxdown_protocol::method::DAEMON_GROUP_RESOLVE_PREVIEW,
+                Some(params),
+            )
+            .await
+        {
+            Ok(data) => data,
+            Err(message) => return PipeResponse::error(msg_id, message),
+        };
+        match serde_json::to_vec(&data) {
+            Ok(bytes) if bytes.len() > SNIFF_REPLY_BUDGET => {
+                PipeResponse::error(msg_id, "preview too large")
             }
             Ok(_) => PipeResponse::ok_data(msg_id, "ok", data),
             Err(error) => PipeResponse::error(msg_id, error.to_string()),
@@ -3798,7 +3834,12 @@ mod tests {
         assert_eq!(reply["data"]["pageScriptsSequence"], 5);
         assert_eq!(reply["data"]["pageScriptsEpoch"], "p1");
         let actions = reply["data"]["actions"].as_array().expect("actions");
-        for action in ["page_scripts", "page_script_source", "plugin_invoke"] {
+        for action in [
+            "page_scripts",
+            "page_script_source",
+            "plugin_invoke",
+            "resolve_preview",
+        ] {
             assert!(actions.contains(&json!(action)), "{action}");
         }
 
@@ -3835,6 +3876,67 @@ mod tests {
         let reply = exchange(&mut client, json!({"action": "capabilities", "msg_id": 1})).await;
         assert!(reply["data"]["pageScriptsSequence"].is_null());
         assert!(reply["data"]["pageScriptsEpoch"].is_null());
+    }
+
+    #[tokio::test]
+    async fn resolve_preview_forwards_browser_context_and_never_submits_a_capture() {
+        let (daemon, calls) = crate::daemon_client::DaemonClient::recording();
+        let (service, _) = service_with(Arc::new(daemon));
+        let (mut client, server) = tokio::io::duplex(65536);
+        tokio::spawn(handle_stream(server, service));
+        let url = "https://www.youtube.com/watch?v=abcdefghijk&fluxdown_quality=preview";
+        let rejected = exchange(
+            &mut client,
+            json!({"action":"resolve_preview", "msg_id":1, "url":"file:///tmp/a"}),
+        )
+        .await;
+        assert_eq!(rejected["success"], false);
+        let reply = exchange(
+            &mut client,
+            json!({
+                "action":"resolve_preview", "msg_id":2, "url":url,
+                "cookies":"LOGIN_INFO=login; SAPISID=secret",
+                "referrer":url, "userAgent":"Browser/1",
+                "extraHeaders":{"X-Test":"value"}, "taskId":"unexpected"
+            }),
+        )
+        .await;
+        assert_eq!(reply["success"], true);
+        let calls = calls.lock().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].0,
+            fluxdown_protocol::method::DAEMON_GROUP_RESOLVE_PREVIEW
+        );
+        assert_eq!(
+            calls[0].1,
+            Some(json!({
+                "url":url,
+                "cookies":"LOGIN_INFO=login; SAPISID=secret",
+                "referrer":url,
+                "userAgent":"Browser/1",
+                "extraHeaders":{"X-Test":"value"}
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_preview_rejects_oversized_manifests() {
+        let daemon = crate::daemon_client::DaemonClient::answering(|_| {
+            Ok(json!({"name":"x".repeat(SNIFF_REPLY_BUDGET)}))
+        });
+        let (service, _) = service_with(Arc::new(daemon));
+        let (mut client, server) = tokio::io::duplex(65536);
+        tokio::spawn(handle_stream(server, service));
+        let reply = exchange(
+            &mut client,
+            json!({
+                "action":"resolve_preview", "msg_id":1, "url":"https://example.org/video"
+            }),
+        )
+        .await;
+        assert_eq!(reply["success"], false);
+        assert_eq!(reply["message"], "preview too large");
     }
 
     #[tokio::test]

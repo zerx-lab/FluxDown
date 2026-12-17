@@ -8,8 +8,17 @@ const connections: Array<{ name: string; port: NmhPortLike & { sent: Array<Recor
 let sharedReply: { success: boolean; message?: string; data?: unknown } = { success: true };
 
 let restoreNmhCall: () => void;
+let onSent: (() => void) | undefined;
 mock.module("wxt/browser", () => ({
-  browser: { storage: { local: createStorageArea(), sync: createStorageArea() }, runtime: {} },
+  browser: {
+    storage: { local: createStorageArea(), sync: createStorageArea() }, runtime: {},
+    cookies: {
+      getAllCookieStores: async () => [{ id: "0", tabIds: [7] }],
+      getAll: async ({ url }: { url: string }) => url.includes("youtube.com")
+        ? [{ name: "LOGIN_INFO", value: "login" }, { name: "SAPISID", value: "secret" }]
+        : [],
+    },
+  },
 }));
 
 function connectNative(name: string) {
@@ -18,6 +27,7 @@ function connectNative(name: string) {
     sent: [] as Array<Record<string, unknown>>,
     postMessage(message: unknown) {
       port.sent.push(message as Record<string, unknown>);
+      onSent?.();
     },
     disconnect() {},
     onMessage: { addListener: (l: (m: unknown) => void) => void messageListeners.push(l) },
@@ -33,6 +43,7 @@ function connectNative(name: string) {
 
 const { browser } = await import("wxt/browser");
 const host = await import("./host");
+const { YoutubePreviewCache } = await import("./youtube-preview");
 const nativeMessaging = await import("@/utils/native-messaging");
 let restoreConnectNative: () => void;
 
@@ -55,6 +66,111 @@ beforeEach(() => {
 afterEach(() => {
   restoreNmhCall();
   restoreConnectNative();
+});
+
+test("an old app never receives a download; supported previews use a dedicated port", async () => {
+  const previous = browser.runtime.getPlatformInfo;
+  Object.assign(browser.runtime, { getPlatformInfo: async () => ({ os: "mac" }) });
+  const url = "https://www.youtube.com/watch?v=abcdefghijk&fluxdown_quality=preview";
+  try {
+    sharedReply = { success: true, data: { protocol: 2, actions: [] } };
+    expect(await host.resolvePreview(7, url)).toEqual({ ok: false, reason: "unsupported" });
+    const caps = { protocol: 2, actions: ["resolve_preview"] };
+    sharedReply = { success: true, data: { ...caps, resolvers: [] } };
+    expect(await host.resolvePreview(7, url)).toEqual({ ok: false, reason: "plugin" });
+    expect(connections).toHaveLength(0);
+    const resolver = { identity: "fluxdown@youtube-down", enabled: true, loaded: true };
+    sharedReply = { success: true, data: { ...caps, resolvers: [resolver] } };
+    const sent = Promise.withResolvers<void>();
+    onSent = sent.resolve;
+    const pending = host.resolvePreview(7, url);
+    await Promise.race([sent.promise, pending]);
+    expect(sharedCalls.map(call => call.action)).toEqual(["capabilities", "capabilities", "capabilities"]);
+    const port = connections[0].port;
+    expect(port.sent).toEqual([{
+      action: "resolve_preview", msg_id: expect.any(Number), url,
+      cookies: "LOGIN_INFO=login; SAPISID=secret", referrer: url, userAgent: expect.any(String),
+    }]);
+    const variants = [{ id: "720", label: "720p", size: 1200 }];
+    port.reply({ pluginId: resolver.identity, name: "Video", items: [{ id: "abcdefghijk", variants }] });
+    const result = { ok: true, preview: { videoId: "abcdefghijk", title: "Video", variants } };
+    expect(await pending).toEqual(result);
+    // 刷新会换元素和页面参数，画质仍属于同一视频，但插件停用后不可再读。
+    expect(await host.resolvePreview(7, "https://www.youtube.com/watch?v=abcdefghijk&t=3")).toEqual(result);
+    expect(port.sent).toHaveLength(1);
+    resolver.enabled = false;
+    expect(await host.resolvePreview(7, url)).toEqual({ ok: false, reason: "plugin" });
+  } finally {
+    onSent = undefined;
+    Object.assign(browser.runtime, { getPlatformInfo: previous });
+  }
+});
+
+describe("YouTube preview across reloads", () => {
+  const id = "abcdefghijk";
+  const scope = "local:test:1";
+  const video = { id: "1080", label: "1080p", size: 3000 };
+  const manifest = {
+    name: "Video", pluginId: "fluxdown@youtube-down", sourceUrl: "private",
+    items: [{ id, variants: [{ ...video, url: "private" }] }],
+  };
+  const success = { ok: true, preview: { videoId: id, title: "Video", variants: [video] } };
+
+  test("refresh joins an active request; a restarted worker restores only display data without extending its TTL", async () => {
+    let now = 1000;
+    const session = createStorageArea();
+    const cache = new YoutubePreviewCache(session, () => now);
+    const load = mock(async () => manifest);
+    const first = cache.get(7, scope, id, load);
+    const reload = cache.get(7, scope, id, load);
+    expect(await Promise.all([first, reload])).toEqual([success, success]);
+    expect(JSON.stringify(session.data)).not.toContain("private");
+    const restarted = new YoutubePreviewCache(session, () => now);
+    now += 299_999;
+    expect(await restarted.get(7, scope, id, load)).toEqual(success);
+    expect(load).toHaveBeenCalledTimes(1);
+    now++;
+    const denied = async () => ({ error: "YouTube 要求验证「不是机器人」 private" });
+    expect(await restarted.get(7, scope, id, denied)).toEqual({ ok: false, reason: "verification" });
+    expect(await restarted.get(7, scope, id, load)).toEqual(success);
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  test("another tab, video or host never receives the previous options", async () => {
+    const cache = new YoutubePreviewCache(createStorageArea());
+    expect(await cache.get(7, scope, id, async () => manifest)).toEqual(success);
+    const failed = async () => ({ error: "视频受限" });
+    const restricted = { ok: false, reason: "restricted" };
+    expect(await cache.get(8, scope, id, failed)).toEqual(restricted);
+    expect(await cache.get(7, scope, "12345678901", failed)).toEqual(restricted);
+    expect(await cache.get(7, "remote:other", id, async () => null)).toEqual({ ok: false, reason: "remote" });
+    expect(await cache.get(7, "local:test:2", id, failed)).toEqual(restricted);
+  });
+
+  test("closing the tab does not cache or recreate a late result", async () => {
+    const session = createStorageArea();
+    const cache = new YoutubePreviewCache(session);
+    const response = Promise.withResolvers<unknown>();
+    const started = Promise.withResolvers<void>();
+    const pending = cache.get(7, scope, id, () => {
+      started.resolve();
+      return response.promise;
+    });
+    await started.promise;
+    cache.forget(7);
+    response.resolve(manifest);
+    expect(await pending).toEqual(success);
+    expect(session.data).toEqual({});
+  });
+
+  test("a transport failure or invalid reply never blocks a real retry without session storage", async () => {
+    const cache = new YoutubePreviewCache(undefined);
+    const failed = { ok: false, reason: "failed" };
+    expect(await cache.get(7, scope, id, async () => { throw new Error("private"); })).toEqual(failed);
+    expect(await cache.get(7, scope, id, async () => ({ ...manifest, items: [null] }))).toEqual(failed);
+    expect(await cache.get(7, scope, id, async () => manifest)).toEqual(success);
+    expect(await cache.get(7, scope, id, async () => null)).toEqual(success);
+  });
 });
 
 describe("plugin invoke", () => {

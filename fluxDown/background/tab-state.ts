@@ -25,6 +25,7 @@ import { carriedHlsAction, computeConfidence, hlsResponseEvidence, isWorthShowin
 import { needsPlaylistEvidence } from "./playlist-attachments";
 import { getEngine } from "./rules-store";
 import { mergeRestoredTab, resourceForSession } from "./tab-restore";
+import { youtubePreviews } from "./youtube-preview";
 import type { PersistedTab } from "./tab-restore";
 import { logWarn } from "@/utils/error-log";
 import { SNIFF_MAX_RESOURCES_DEFAULT, normalizeSniffMaxResources } from "@/utils/sniff-limit";
@@ -238,7 +239,8 @@ export function removeTab(tabId: number): void {
   persistTimers.delete(tabId);
   const index = persistedOrder.indexOf(tabId);
   if (index >= 0) persistedOrder.splice(index, 1);
-  void browser.storage.session?.remove(`${SESSION_KEY_PREFIX}${tabId}`).catch(() => {});
+  youtubePreviews.forget(tabId);
+  void browser.storage.session?.remove([`${SESSION_KEY_PREFIX}${tabId}`, youtubePreviews.storageKey(tabId)]).catch(() => {});
 }
 
 // ===== 帧 / sensor 会话 =====

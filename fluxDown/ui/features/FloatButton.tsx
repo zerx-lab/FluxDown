@@ -19,10 +19,18 @@ import { Icon } from "@/ui/components/Icon";
 import { ToastHost, showToast } from "@/ui/components/Toast";
 import { useT } from "@/ui/i18n";
 import { useThemeAttr } from "@/ui/theme";
-import { initI18n } from "@/utils/i18n";
+import { initI18n, type MessageKey } from "@/utils/i18n";
 import { clamp, placePopover, type PopRect } from "@/utils/popover-position";
 import { floatInsetFor, insetFloatTop } from "@/utils/float-inset";
 import { sendAction } from "@/utils/messaging";
+import {
+  youtubeCandidate,
+  youtubeQualityRow,
+  youtubeQualityUrl,
+  youtubeVideoId,
+  type YoutubePreview,
+  type YoutubePreviewFailure,
+} from "@/utils/youtube-quality";
 import { QualityPicker } from "./QualityPicker";
 import { variantLabel } from "./labels";
 import "@/ui/theme/tokens.css";
@@ -110,6 +118,40 @@ interface FloatRootProps {
   host: HTMLElement;
 }
 
+interface YoutubePreviewState {
+  identity: string;
+  key: string;
+  videoId: string;
+  status: "loading" | "ready" | "error";
+  preview?: YoutubePreview;
+  failure?: YoutubePreviewFailure;
+}
+
+function ytIdentityFor(key: string, videoId: string, candidateId: string): string {
+  return `${key}\u0000${videoId}\u0000${candidateId}`;
+}
+
+const YOUTUBE_FAILURE_KEYS: Record<YoutubePreviewFailure, MessageKey> = {
+  changed: "float.youtubeChanged",
+  disconnected: "handoff.unavailable.disconnected",
+  unsupported: "handoff.unavailable.old-app",
+  plugin: "float.youtubeFailedPlugin",
+  verification: "float.youtubeFailedVerification",
+  restricted: "float.youtubeFailedRestricted",
+  unavailable: "float.youtubeFailedUnavailable",
+  solver: "float.youtubeFailedSolver",
+  failed: "float.youtubeFailedGeneric",
+  remote: "float.youtubeFailedRemote",
+};
+
+/** Missing or malformed replies degrade to the generic failure reason. */
+function youtubeFailureReasonOf(reply: unknown): YoutubePreviewFailure {
+  const reason = reply && typeof reply === "object" && "reason" in reply ? reply.reason : undefined;
+  return typeof reason === "string" && Object.prototype.hasOwnProperty.call(YOUTUBE_FAILURE_KEYS, reason)
+    ? reason as YoutubePreviewFailure
+    : "failed";
+}
+
 function FloatRoot(props: FloatRootProps): JSX.Element {
   const { tracker, config, host } = props;
   const t = useT();
@@ -123,6 +165,13 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
   const [, setTick] = useState(0);
   /** 用户在菜单里选了「本页隐藏」/「本站不再显示」。 */
   const [hidden, setHidden] = useState(false);
+  // sensor 收到 SPA 导航后重新下发配置；换片时即使复用 video 元素也要重取绑定。
+  const pageHref = location.href;
+  const ytVideo = youtubeVideoId(pageHref);
+  const [yt, setYt] = useState<YoutubePreviewState | null>(null);
+  const [handoffBusy, setHandoffBusy] = useState(false);
+  const ytSeqRef = useRef(0);
+  const ytIdentityRef = useRef<string | null>(null);
 
   const menuOpenRef = useRef(false);
   menuOpenRef.current = menuOpen;
@@ -268,7 +317,8 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
   const rowsCacheRef = useRef(new Map<string, CandidateRow[]>());
   const targetKey = target?.key ?? null;
   useEffect(() => {
-    setRows(targetKey ? rowsCacheRef.current.get(targetKey) ?? [] : []);
+    const cached = targetKey ? rowsCacheRef.current.get(targetKey) : undefined;
+    setRows(cached && (!ytVideo || youtubeCandidate(cached, location.href)) ? cached : []);
     if (!targetKey) return;
     let alive = true;
     let debounce: number | undefined;
@@ -276,13 +326,19 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
       try {
         const res = await sendAction({ action: "getElementCandidates", elementKey: targetKey });
         if (!alive) return;
-        const next = res?.rows ?? [];
+        const incoming = res?.rows ?? [];
+        // SPA 换片时后台绑定可能晚一轮到达，不能把上一个播放页当普通视频列出。
+        const next = ytVideo ? incoming.filter(({ candidate }) => candidate.variants.every(({ videoUrl }) => {
+          const id = youtubeVideoId(videoUrl);
+          return !id || id === ytVideo;
+        })) : incoming;
         rowsCacheRef.current.set(targetKey, next);
         setRows(next);
       } catch {
         /* 扩展失效 / 后台唤醒中：下一轮重试 */
       }
     };
+    if (ytVideo) void load();
     // 绑定晚于播放到达：元素状态变化后重取；无行时周期轮询
     const unsubscribe = tracker.subscribe(() => {
       setTick((n) => n + 1);
@@ -298,7 +354,28 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
       window.clearInterval(poll);
       window.clearTimeout(debounce);
     };
-  }, [tracker, targetKey]);
+  }, [tracker, targetKey, ytVideo]);
+
+  // ===== YouTube 画质预览（只对同一视频、同一元素生效） =====
+  const ytRow = ytVideo ? youtubeCandidate(rows, pageHref) : undefined;
+  const ytIdentity = ytRow && targetKey && ytVideo ? ytIdentityFor(targetKey, ytVideo, ytRow.candidate.id) : null;
+  const ytView = yt && ytIdentity && yt.identity === ytIdentity ? yt : null;
+  const ytLoading = !!ytView && ytView.status === "loading";
+  const ytPreview = ytView && ytView.status === "ready" ? ytView.preview : undefined;
+  const video = target?.tag === "video" ? target.el as HTMLVideoElement : null;
+  const ytQualityRow = menuOpen && ytRow && ytPreview
+    ? youtubeQualityRow(ytRow, ytPreview, video ? Math.min(video.videoWidth, video.videoHeight) : undefined)
+    : null;
+
+  // 换片 / 换元素 / 换候选：作废旧回包并收起菜单。
+  useLayoutEffect(() => {
+    if (ytIdentityRef.current === ytIdentity) return;
+    ytIdentityRef.current = ytIdentity;
+    ytSeqRef.current++;
+    setYt(null);
+    setMenuOpen(false);
+    setHandoffBusy(false);
+  }, [ytIdentity]);
 
   // ===== 显示判定 =====
   const el = target?.el ?? null;
@@ -389,12 +466,14 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
   // ===== 标签：有分辨率的播放档 > 元素实际高度 > 播放档（自动 / 原始）> 默认文案 =====
   const playingRow = rows.find((r) => r.playingVariantId);
   const playingVariant = playingRow?.candidate.variants.find((v) => v.id === playingRow.playingVariantId);
-  const height = target.tag === "video" ? (target.el as HTMLVideoElement).videoHeight : 0;
+  const height = video?.videoHeight ?? 0;
   // 「自动」「原始」不说明画质；此时元素正在播放的实际高度更有用。
   const genericVariant = !playingVariant || playingVariant.label === "auto" || playingVariant.label === "original";
   // 档位标签走与清晰度菜单相同的本地化（auto / original 等内部值不直接外露）
   const label = blocked
     ? t(anyProtected ? "float.protected" : "float.browserOnly")
+    : ytLoading ? t("float.youtubeResolving")
+    : ytRow && !ytPreview ? t("float.youtubeResolve")
     : !genericVariant && playingVariant
       ? variantLabel(t, playingVariant)
       : height > 0
@@ -431,10 +510,51 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
     }
   };
 
+  const startYoutubePreview = async (row: CandidateRow, key: string, videoId: string, pageUrl: string): Promise<void> => {
+    const identity = ytIdentityFor(key, videoId, row.candidate.id);
+    ytIdentityRef.current = identity;
+    const seq = ++ytSeqRef.current;
+    setYt({ identity, key, videoId, status: "loading" });
+    const stillValid = (): boolean =>
+      ytSeqRef.current === seq && ytIdentityRef.current === identity && !!tracker.get(key) &&
+      youtubeVideoId(location.href) === videoId;
+    try {
+      const res = await sendAction({ action: "previewYoutube", videoId, pageUrl });
+      if (!stillValid()) return;
+      if (res?.ok && res.preview) setYt({ identity, key, videoId, status: "ready", preview: res.preview });
+      else setYt({ identity, key, videoId, status: "error", failure: youtubeFailureReasonOf(res) });
+    } catch {
+      if (stillValid()) setYt({ identity, key, videoId, status: "error", failure: "failed" });
+    }
+  };
+
   const onClick = (): void => {
     if (state === "busy") return;
+    if (ytLoading && menuOpen) return;
+    const href = location.href;
+    const videoId = youtubeVideoId(href);
+    if (videoId !== ytVideo) {
+      setMenuOpen(false);
+      setTick(n => n + 1);
+      return;
+    }
+    if (videoId) {
+      const row = youtubeCandidate(rows, href);
+      if (row) {
+        if (menuOpen) {
+          setMenuOpen(false);
+          return;
+        }
+        const identity = ytIdentityFor(target.key, videoId, row.candidate.id);
+        setMenuOpen(true);
+        const existing = yt && yt.identity === identity ? yt : null;
+        if (existing && (existing.status === "loading" || existing.status === "ready")) return;
+        void startYoutubePreview(row, target.key, videoId, href);
+        return;
+      }
+    }
     const only = rows.length === 1 ? rows[0] : null;
-    if (!blocked && only && only.candidate.variants.length === 1 && only.candidate.downloadable) {
+    if (!videoId && !blocked && only && only.candidate.variants.length === 1 && only.candidate.downloadable) {
       void send(() =>
         sendAction({
           action: "downloadCandidate",
@@ -444,11 +564,61 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
       );
       return;
     }
-    if (rows.length === 0 && directSrc) {
+    if (!videoId && rows.length === 0 && directSrc) {
       void send(() => sendAction({ action: "downloadUrls", urls: [directSrc], pageUrl: location.href }));
       return;
     }
     setMenuOpen((open) => !open);
+  };
+
+  /** 选定档位：再次严格确认仍是同一视频、同一元素，再带选档标记投递。 */
+  const deliverYoutube = async (candidateId: string, variantId: string): Promise<SendResult | undefined> => {
+    const expected = ytView;
+    const href = location.href;
+    const current = tracker.get(target.key);
+    const invalid =
+      !expected || !ytRow || !ytQualityRow || expected.key !== target.key ||
+      expected.videoId !== youtubeVideoId(href) || ytIdentityRef.current !== expected.identity ||
+      !current || current.key !== target.key || candidateId !== ytQualityRow.candidate.id;
+    if (invalid) {
+      setMenuOpen(false);
+      return { success: false, message: t("float.youtubeChanged") };
+    }
+    return sendAction({
+      action: "downloadUrls",
+      urls: [youtubeQualityUrl(href, variantId)],
+      pageUrl: href,
+    });
+  };
+
+  const retryYoutube = (): void => {
+    const href = location.href;
+    const videoId = youtubeVideoId(href);
+    if (!videoId) return;
+    const row = youtubeCandidate(rows, href);
+    if (!row) return;
+    if (videoId !== ytVideo || !tracker.get(target.key)) return;
+    void startYoutubePreview(row, target.key, videoId, href);
+  };
+
+  /** 兼容旧版 / 无插件 / 远程：用户明确点击，把原候选与原档位交给桌面端解析。 */
+  const handoffOriginal = (): void => {
+    if (handoffBusy || state === "busy" || !ytRow) return;
+    if (youtubeVideoId(location.href) !== ytVideo || !tracker.get(target.key)) {
+      setMenuOpen(false);
+      showToast(t("float.youtubeChanged"), "error");
+      return;
+    }
+    const variantId = ytRow.playingVariantId ?? ytRow.candidate.variants[0]?.id;
+    setMenuOpen(false);
+    setHandoffBusy(true);
+    void send(() =>
+      sendAction({
+        action: "downloadCandidate",
+        candidateId: ytRow.candidate.id,
+        variantId,
+      }),
+    ).finally(() => setHandoffBusy(false));
   };
 
   /** 当前要复制的链接：正在播放的档，否则第一个可下载档；音视频分离时两条都复制。 */
@@ -483,6 +653,123 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
   };
 
   const stop = (e: Event): void => e.stopPropagation();
+  const btnBusy = state === "busy" || ytLoading;
+
+  const extras = (
+    <>
+      <button
+        type="button"
+        class="fd-qp-extra"
+        onClick={() => {
+          setMenuOpen(false);
+          void copyLink();
+        }}
+      >
+        {t("float.copyLink")}
+      </button>
+      <button
+        type="button"
+        class="fd-qp-extra"
+        onClick={() => {
+          setMenuOpen(false);
+          void sendAction({ action: "openPanel" }).catch(() => {});
+        }}
+      >
+        {t("float.openPanel")}
+      </button>
+      <button
+        type="button"
+        class="fd-qp-extra"
+        onClick={() => {
+          setMenuOpen(false);
+          setHidden(true);
+        }}
+      >
+        {t("float.hideOnPage")}
+      </button>
+      <button
+        type="button"
+        class="fd-qp-extra"
+        onClick={() => {
+          setMenuOpen(false);
+          void disableForSite();
+        }}
+      >
+        {t("float.disableForSite")}
+      </button>
+    </>
+  );
+
+  let menuBody: JSX.Element;
+  if (ytIdentity && ytRow) {
+    if (ytView?.status === "error") {
+      menuBody = (
+        <div class="fd-qp" role="menu">
+          <div class="fd-qp-group">
+            <div class="fd-qp-title">{t("float.youtubeFailed")}</div>
+            <div class="fd-qp-note" role="status">
+              {t(YOUTUBE_FAILURE_KEYS[ytView.failure ?? "failed"])}
+            </div>
+            <button
+              type="button"
+              class="fd-qp-item"
+              role="menuitem"
+              disabled={state === "busy"}
+              onClick={retryYoutube}
+            >
+              <span class="fd-qp-label">{t("float.youtubeRetry")}</span>
+            </button>
+            <button
+              type="button"
+              class="fd-qp-item"
+              role="menuitem"
+              disabled={handoffBusy || state === "busy"}
+              onClick={handoffOriginal}
+            >
+              <span class="fd-qp-label">
+                {handoffBusy ? t("handoff.resolvingButton") : t("float.youtubeHandoff")}
+              </span>
+            </button>
+          </div>
+        </div>
+      );
+    } else if (ytQualityRow) {
+      menuBody = (
+        <QualityPicker
+          rows={[ytQualityRow]}
+          deliver={deliverYoutube}
+          onDone={() => {
+            if (ytIdentityRef.current !== ytIdentity || youtubeVideoId(location.href) !== ytVideo) return;
+            setMenuOpen(false);
+            flash("done");
+          }}
+        >
+          {extras}
+        </QualityPicker>
+      );
+    } else {
+      menuBody = (
+        <div class="fd-qp" role="menu" aria-busy="true">
+          <div class="fd-qp-group">
+            <div class="fd-qp-title">{ytRow.candidate.title}</div>
+            <div class="fd-qp-note">{t("float.youtubeResolving")}</div>
+          </div>
+        </div>
+      );
+    }
+  } else {
+    menuBody = (
+      <QualityPicker
+        rows={rows}
+        onDone={() => {
+          setMenuOpen(false);
+          flash("done");
+        }}
+      >
+        {extras}
+      </QualityPicker>
+    );
+  }
 
   return (
     <>
@@ -500,8 +787,11 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
         <button
           type="button"
           class="fd-float-btn"
-          data-state={state}
+          data-state={btnBusy ? "busy" : state}
           title={titleText}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          aria-busy={btnBusy}
           onClick={(e) => {
             e.stopPropagation();
             onClick();
@@ -512,54 +802,7 @@ function FloatRoot(props: FloatRootProps): JSX.Element {
         </button>
         {menuOpen ? (
           <div ref={popRef} class="fd-float-pop" onClick={stop}>
-            <QualityPicker
-              rows={rows}
-              onDone={() => {
-                setMenuOpen(false);
-                flash("done");
-              }}
-            >
-              <button
-                type="button"
-                class="fd-qp-extra"
-                onClick={() => {
-                  setMenuOpen(false);
-                  void copyLink();
-                }}
-              >
-                {t("float.copyLink")}
-              </button>
-              <button
-                type="button"
-                class="fd-qp-extra"
-                onClick={() => {
-                  setMenuOpen(false);
-                  void sendAction({ action: "openPanel" }).catch(() => {});
-                }}
-              >
-                {t("float.openPanel")}
-              </button>
-              <button
-                type="button"
-                class="fd-qp-extra"
-                onClick={() => {
-                  setMenuOpen(false);
-                  setHidden(true);
-                }}
-              >
-                {t("float.hideOnPage")}
-              </button>
-              <button
-                type="button"
-                class="fd-qp-extra"
-                onClick={() => {
-                  setMenuOpen(false);
-                  void disableForSite();
-                }}
-              >
-                {t("float.disableForSite")}
-              </button>
-            </QualityPicker>
+            {menuBody}
           </div>
         ) : null}
       </div>

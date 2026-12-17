@@ -24,6 +24,7 @@ import {
 import { parseDashJson } from "@/utils/dash-manifest";
 import { normalizeHlsPlaylist } from "@/utils/hls-playlist";
 import { buildMediaCandidates } from "@/utils/media-candidates";
+import { youtubeVideoId } from "@/utils/youtube-quality";
 import { buildResourceDebugLog } from "@/utils/resource-debug-log";
 import { loadManualServers, MANUAL_SERVERS_KEY } from "@/utils/manual-servers";
 import { profileFor } from "@/utils/site-profiles";
@@ -44,7 +45,7 @@ import { showBrowserDownload } from "./browser-downloads";
 import { browserDownloadSource } from "./browser-download-source";
 import { setRecent } from "./download-join-cache";
 import { downloadNameHints } from "./download-name-hints";
-import { getCapabilities, listSniffShares, shareSniffRule, withdrawSniffShare } from "./host";
+import { getCapabilities, listSniffShares, resolvePreview, shareSniffRule, withdrawSniffShare } from "./host";
 import { isInterceptActive, markPreempted } from "./intercept";
 import { rememberServiceWorkerScope } from "./sw-scopes";
 import { refusedShare } from "./sniff-share";
@@ -480,6 +481,15 @@ const handlers: { [A in MessageAction]: Handler<A> } = {
     const tabId = senderTabId(sender);
     if (tabId === undefined) return { rows: [] };
     return { rows: rowsForElement(await buildTabView(tabId, { withHandoff: false }), req.elementKey) };
+  },
+
+  async previewYoutube(req, sender) {
+    const tabId = senderTabId(sender);
+    // 页面切换时 sender.url 与嗅探投影可能仍停在上一页；以发送帧刚读取的页地址为准。
+    if (tabId === undefined || !req.videoId || youtubeVideoId(req.pageUrl) !== req.videoId) {
+      return { ok: false, reason: "changed" };
+    }
+    return resolvePreview(tabId, req.pageUrl);
   },
 
   async getTabView(req, sender) {

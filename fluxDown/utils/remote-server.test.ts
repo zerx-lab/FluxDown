@@ -4,12 +4,36 @@ import {
   remoteCaptureStatus,
   remoteListTasks,
   remoteRemoveTask,
+  remoteResolvePreview,
   remoteSendBatchDownloadRequest,
   remoteSendDownloadRequest,
   remoteVerify,
 } from "./remote-server";
 
 const config = { remoteUrl: "https://fluxdown.invalid/proxy", remoteToken: "example-key" };
+
+test("remote preview sends the browser context to the management endpoint without a download", async () => {
+  const url = "https://www.youtube.com/watch?v=abcdefghijk&fluxdown_quality=preview";
+  const request = {
+    url, cookies: "LOGIN_INFO=login; SAPISID=secret", referrer: url, userAgent: "Browser/1",
+    extraHeaders: { "Accept-Language": "zh-CN" },
+  };
+  const manifest = { pluginId: "fluxdown@youtube-down", items: [{ id: "abcdefghijk" }] };
+  const fetch = spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json(manifest))
+    .mockResolvedValueOnce(new Response(null, { status: 404 }));
+  try {
+    expect(await remoteResolvePreview(request, config, 130_000)).toEqual(manifest);
+    const [target, init] = fetch.mock.calls[0]!;
+    expect(target).toBe(`${config.remoteUrl}/api/v1/resolve/preview`);
+    expect(init).toMatchObject({ method: "POST", redirect: "error", credentials: "omit" });
+    expect(JSON.parse(String(init?.body))).toEqual(request);
+    expect(await remoteResolvePreview(request, config, 130_000)).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  } finally {
+    fetch.mockRestore();
+  }
+});
 
 test("remote admission preserves receipts for single and structured batch requests", async () => {
   const item = { url: "https://downloads.invalid/report", method: "POST", headers: { "X-Report": "one" },

@@ -38,6 +38,13 @@ import {
 } from "./sniff-share";
 import { logWarn } from "@/utils/error-log";
 import { isAndroidPlatform } from "@/utils/platform";
+import { remoteResolvePreview } from "@/utils/remote-server";
+import type { ResolvePreviewRequest } from "@/utils/native-messaging";
+import { browserCookieContext } from "./sender";
+import { ensureRemoteSettingsVerified } from "@/utils/settings";
+import { getCachedSettings } from "./settings-cache";
+import { YOUTUBE_PLUGIN, youtubeQualityUrl, youtubeVideoId, type YoutubePreviewResult } from "@/utils/youtube-quality";
+import { youtubePreviews } from "./youtube-preview";
 
 const CAPABILITIES_TTL_MS = 60_000;
 /** 未连接时的结果只缓存很短时间，App 一启动就能被感知。 */
@@ -266,6 +273,38 @@ const invokePool: DedicatedPool = createDedicatedPool({
     return port as NmhPortLike;
   },
 });
+
+/** Read-only user request. Do not launch the app or submit a capture. Uses the source tab's cookies for authentication. */
+export async function resolvePreview(tabId: number, pageUrl: string): Promise<YoutubePreviewResult> {
+  const videoId = youtubeVideoId(pageUrl);
+  if (!videoId) return { ok: false, reason: "changed" };
+  const previewUrl = youtubeQualityUrl(pageUrl, "preview");
+  const request = async (): Promise<ResolvePreviewRequest> => {
+    const { cookies } = await browserCookieContext(tabId)(previewUrl);
+    return { url: previewUrl, cookies, referrer: pageUrl, userAgent: navigator.userAgent };
+  };
+  const settings = await ensureRemoteSettingsVerified(await getCachedSettings());
+  const mode = settings.remoteVerified && settings.remoteUrl.trim() ? settings.remoteMode : "off";
+  // The resolver may use its full 120 s budget on a cold player.
+  const timeout = 130_000;
+  if (mode !== "always" && !(await isAndroidPlatform())) {
+    const caps = await getCapabilities(true);
+    if (caps.connected) {
+      if (!caps.actions.includes("resolve_preview")) return { ok: false, reason: "unsupported" };
+      if (!caps.resolvers.some(r => r.identity === YOUTUBE_PLUGIN && r.enabled && r.loaded)) {
+        return { ok: false, reason: "plugin" };
+      }
+      const scope = `local:${caps.pluginRulesEpoch}:${caps.pluginRulesSequence}`;
+      return youtubePreviews.get(tabId, scope, videoId, async () => {
+        const reply = await invokePool.call("resolve-preview", "resolve_preview", await request(), timeout);
+        return reply.success ? reply.data : null;
+      });
+    }
+  }
+  if (mode === "off") return { ok: false, reason: "disconnected" };
+  return youtubePreviews.get(tabId, `remote:${settings.remoteVerified}`, videoId, async () =>
+    remoteResolvePreview(await request(), settings, timeout));
+}
 
 export type InvokeReply = { ok: true; value: unknown } | { ok: false; message: string };
 

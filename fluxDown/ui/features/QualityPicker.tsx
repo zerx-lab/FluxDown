@@ -4,7 +4,7 @@
  */
 import type { ComponentChildren, JSX } from "preact";
 import { useState } from "preact/hooks";
-import type { CandidateRow } from "@/background/protocol";
+import type { CandidateRow, SendResult } from "@/background/protocol";
 import { sendAction } from "@/utils/messaging";
 import { useT } from "@/ui/i18n";
 import { formatBytes } from "@/ui/format";
@@ -15,6 +15,8 @@ import "./features.css";
 interface QualityPickerProps {
   rows: CandidateRow[];
   tabId?: number;
+  /** 自定义投递：省略时沿用 downloadCandidate（普通媒体不变）。 */
+  deliver?: (candidateId: string, variantId: string) => Promise<SendResult | undefined>;
   onDone?: () => void;
   children?: ComponentChildren;
 }
@@ -27,12 +29,14 @@ export function QualityPicker(props: QualityPickerProps): JSX.Element {
     if (busy) return;
     setBusy(true);
     try {
-      const res = await sendAction<"downloadCandidate">({
-        action: "downloadCandidate",
-        tabId: props.tabId,
-        candidateId,
-        variantId,
-      });
+      const res = await (props.deliver
+        ? props.deliver(candidateId, variantId)
+        : sendAction<"downloadCandidate">({
+            action: "downloadCandidate",
+            tabId: props.tabId,
+            candidateId,
+            variantId,
+          }));
       if (res?.cancelled) {
         showToast(t("remote.manualCancelled"));
       } else if (res?.success) {
@@ -51,7 +55,7 @@ export function QualityPicker(props: QualityPickerProps): JSX.Element {
   };
 
   return (
-    <div class="fd-qp" role="menu">
+    <div class="fd-qp" role="menu" aria-busy={busy}>
       {props.rows.map((row) => (
         <div class="fd-qp-group" key={row.candidate.id}>
           {/* 标题单行截断，悬停显示完整名称 */}

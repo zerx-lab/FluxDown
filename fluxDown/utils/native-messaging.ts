@@ -94,6 +94,15 @@ export interface DownloadRequest {
   saveDir?: string;
 }
 
+/** 前置预解析请求：复用当前标签页的登录态与浏览器上下文。 */
+export interface ResolvePreviewRequest {
+  url: string;
+  cookies?: string;
+  referrer?: string;
+  userAgent?: string;
+  extraHeaders?: Record<string, string>;
+}
+
 export interface RemoteCaptureTarget {
   remoteUrl: string;
   manualServerId?: string;

@@ -17,6 +17,7 @@ import type { DashManifest } from "@/utils/dash-manifest";
 import type { DownloadNameHints } from "@/utils/download-name-hints";
 import type { HlsPlaylistInfo } from "@/utils/hls-playlist";
 import type { MediaCandidate } from "@/utils/media-candidates";
+import type { YoutubePreviewResult } from "@/utils/youtube-quality";
 import type { ManualServerChange } from "@/utils/manual-servers";
 import type { ResourceDebugLog } from "@/utils/resource-debug-log";
 import type {
@@ -368,6 +369,10 @@ export interface MessageMap {
   reloadTab: { req: { tabId?: number }; res: { ok: boolean } };
   contextTarget: { req: { elementKey: string | null }; res: { ok: boolean } };
   getElementCandidates: { req: { elementKey: string }; res: ElementCandidates };
+  previewYoutube: {
+    req: { videoId: string; pageUrl: string };
+    res: YoutubePreviewResult;
+  };
   getTabView: { req: { tabId?: number }; res: TabView | null };
   downloadCandidate: {
     req: { tabId?: number; candidateId: string; variantId?: string; channel?: SendChannel };

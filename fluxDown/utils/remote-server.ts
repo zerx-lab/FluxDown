@@ -20,6 +20,7 @@ import type {
   ApiResponse,
   DownloadRequest,
   BatchDownloadItem,
+  ResolvePreviewRequest,
 } from "./native-messaging";
 import { captureReceipt, hasUnknownCaptureOutcome } from "./nmh-shared";
 
@@ -165,6 +166,19 @@ export async function remoteCaptureStatus(
   cfg: RemoteServerConfig,
 ): Promise<ApiResponse> {
   return postJson(`${cfg.remoteUrl}/download/status`, cfg, { transactionIds });
+}
+
+/** Management API preview returns a manifest, not a download receipt. */
+export async function remoteResolvePreview(req: ResolvePreviewRequest, cfg: RemoteServerConfig, timeoutMs: number): Promise<unknown> {
+  const response = await fetch(`${cfg.remoteUrl.trim()}/api/v1/resolve/preview`, {
+    method: "POST",
+    headers: buildHeaders(cfg),
+    body: JSON.stringify(req),
+    redirect: "error",
+    credentials: "omit",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  return response.ok ? response.json() : null;
 }
 
 type RemoteTask = Omit<import("./native-messaging").TaskBrief, "speed">;
