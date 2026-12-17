@@ -1,16 +1,21 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { urlParam } from "../src/query.js";
+import { isQualityId, parseItem } from "../src/target.js";
 import { type FetchRequest, type Route, type SolverRecord, host, installFlux, installSolver } from "./flux-shim.ts";
 import "../src/main.js";
 
 type Ctx = { taskId?: string; url?: string; resolverItem?: string; cookies?: string };
+type Variant = { id?: string; label: string; size?: number };
+type PreviewItem = { id: string; name: string; kind: string; variants?: Variant[] };
+type PreviewResult = { manifest: { name?: string; items: PreviewItem[] } };
 type Result = {
   url: string;
   audioUrl: string;
   fileName: string;
   ephemeral: boolean;
   rangeSupported: boolean;
-  variants?: { label: string }[];
+  variants?: Variant[];
+  manifest?: PreviewResult["manifest"];
 };
 async function resolve(ctx: Ctx): Promise<Result | null> {
   // 入口按插件契约返回 ResolveResult 或 null（本插件自己的输出，形状由下面的断言核对）。
@@ -174,5 +179,126 @@ describe("video resolve", () => {
     const shim = installFlux([]);
     expect(await resolve({ taskId: "", url: `https://youtu.be/${VIDEO}` })).toBeNull();
     expect(shim.requests).toEqual([]);
+  });
+
+  test("preview exposes real options as manifest metadata without direct links or signatures", async () => {
+    const with720 = {
+      ...okResponse,
+      streamingData: {
+        adaptiveFormats: [
+          ...okResponse.streamingData.adaptiveFormats,
+          {
+            itag: 136,
+            mimeType: 'video/mp4; codecs="avc1.4d401f"',
+            width: 1280,
+            height: 720,
+            bitrate: 2e6,
+            contentLength: "700",
+            approxDurationMs: "200000",
+            url: gv(136, "nA"),
+          },
+        ],
+      },
+    };
+    installFlux(fakeYouTube({ player: "abcd1234", byClient: { TVHTML5: with720 } }), { quality: "480" });
+    const out = (await host.resolve({
+      taskId: "",
+      url: `https://www.youtube.com/watch?v=${VIDEO}&list=PL123&fluxdown_quality=preview`,
+    })) as PreviewResult;
+
+    expect(out).toEqual({
+      manifest: {
+        name: "Never Gonna Give",
+        items: [
+          {
+            id: VIDEO,
+            name: "Never Gonna Give.mp4",
+            kind: "file",
+            variants: [
+              { id: "1080", label: "1080p · H.264", size: 1500 },
+              { id: "720", label: "720p · H.264", size: 1200 },
+              { id: "audio", label: "仅音频 · AAC · M4A", size: 500 },
+            ],
+          },
+        ],
+        archiveMetadata: { platform: "youtube", mediaKind: "post", creatorId: "UCfixture", creatorName: "Fixture Artist" },
+      },
+    });
+    expect(JSON.stringify(out)).not.toContain("googlevideo");
+    expect(JSON.stringify(out)).not.toContain("SIG1");
+  });
+
+  test("no-task single videos stay null even with a selected quality", async () => {
+    const shim = installFlux([], { quality: "best" });
+    expect(await host.resolve({ taskId: "", url: `https://youtu.be/${VIDEO}?fluxdown_quality=1080` })).toBeNull();
+    expect(await host.resolve({ taskId: "", url: `https://youtu.be/${VIDEO}?fluxdown_quality=audio` })).toBeNull();
+    expect(await host.resolve({ taskId: "", url: `https://youtu.be/${VIDEO}?fluxdown_quality=PREVIEW` })).toBeNull();
+    expect(shim.requests).toEqual([]);
+  });
+
+  test("an existing task ignores preview and resolves normally", async () => {
+    installFlux(fakeYouTube({ player: "abcd1234", byClient: { TVHTML5: okResponse } }), { quality: "best" });
+    const out = await resolve({ url: `https://youtu.be/${VIDEO}?fluxdown_quality=preview` });
+    expect(out!.manifest).toBeUndefined();
+    expect(urlParam(out!.url, "itag")).toBe("137");
+  });
+
+  test("a selected quality matches exactly, ignores defaults, and never prompts", async () => {
+    const with720 = {
+      ...okResponse,
+      streamingData: {
+        adaptiveFormats: [
+          ...okResponse.streamingData.adaptiveFormats,
+          {
+            itag: 136,
+            mimeType: 'video/mp4; codecs="avc1.4d401f"',
+            width: 1280,
+            height: 720,
+            bitrate: 2e6,
+            contentLength: "700",
+            approxDurationMs: "200000",
+            url: gv(136, "nA"),
+          },
+        ],
+      },
+    };
+    installFlux(fakeYouTube({ player: "abcd1234", byClient: { TVHTML5: with720 } }), { quality: "720" });
+    const picked = await resolve({ url: `https://www.youtube.com/watch?v=${VIDEO}&fluxdown_quality=1080` });
+    expect(urlParam(picked!.url, "itag")).toBe("137");
+    expect(picked!.variants).toBeUndefined();
+
+    installFlux(fakeYouTube({ player: "abcd1234", byClient: { TVHTML5: with720 } }), { quality: "ask" });
+    const audio = await resolve({ url: `https://youtu.be/${VIDEO}?fluxdown_quality=audio` });
+    expect(audio!.fileName).toBe("Never Gonna Give.m4a");
+    expect(audio!.audioUrl).toBe("");
+    expect(urlParam(audio!.url, "itag")).toBe("140");
+    expect(audio!.variants).toBeUndefined();
+  });
+
+  test("a missing exact quality errors instead of falling back", async () => {
+    installFlux(fakeYouTube({ player: "abcd1234", byClient: { TVHTML5: okResponse } }), { quality: "ask" });
+    await expect(resolve({ url: `https://youtu.be/${VIDEO}?fluxdown_quality=720` })).rejects.toThrow("该视频没有 720p 档位");
+    await expect(resolve({ url: `https://youtu.be/${VIDEO}?fluxdown_quality=99999` })).rejects.toThrow("该视频没有 99999p 档位");
+    await expect(resolve({ url: `https://youtu.be/${VIDEO}?fluxdown_quality=1` })).rejects.toThrow("该视频没有 1p 档位");
+  });
+
+  test("invalid quality markers are ignored as before", async () => {
+    installFlux(fakeYouTube({ player: "abcd1234", byClient: { TVHTML5: okResponse } }), { quality: "best" });
+    for (const marker of ["0", "01080", "123456", "-1080", "1080p", "audio%20", "1.5"]) {
+      const out = await resolve({ url: `https://youtu.be/${VIDEO}?fluxdown_quality=${marker}` });
+      expect(urlParam(out!.url, "itag")).toBe("137");
+      expect(out!.variants).toBeUndefined();
+    }
+  });
+
+  test("exact video choices do not expand playlist presets", () => {
+    expect(isQualityId("1")).toBe(true);
+    expect(isQualityId("99999")).toBe(true);
+    expect(isQualityId("audio")).toBe(true);
+    for (const bad of ["0", "0123", "100000", "123456", "-1", "1.5", "preview", "", null]) {
+      expect(isQualityId(bad)).toBe(false);
+    }
+    expect(parseItem(`${VIDEO}@144`)).toEqual({ videoId: VIDEO, preset: "best" });
+    expect(parseItem(`${VIDEO}@bogus`)).toEqual({ videoId: VIDEO, preset: "best" });
   });
 });

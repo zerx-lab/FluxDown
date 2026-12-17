@@ -12,7 +12,11 @@ import { Session } from "./innertube.js";
 import { denialOf, friendlyDenial, isAgeGated, isUnplayable, videoInfo } from "./playability.js";
 import { Player, SolverError } from "./player.js";
 import { fetchPlaylist } from "./playlist.js";
-import { PRESETS, parseItem, parseTarget } from "./target.js";
+import { urlParam } from "./query.js";
+import { PRESETS, isQualityId, parseItem, parseTarget } from "./target.js";
+
+/** URL 查询参数：浏览器扩展用 `preview` 预览档位，用档位 id 精确选择画质。 */
+const QUALITY_QUERY = "fluxdown_quality";
 
 /** 播放列表条目的可选规格；首项为引擎自动全选时使用的默认规格。 */
 const ITEM_PRESETS = [
@@ -110,26 +114,62 @@ async function extract(ctx, videoId, fresh) {
   return { info, formats: finalizeStreams(streams, solved) };
 }
 
-async function resolveVideo(ctx, videoId, preset, interactive) {
-  let extracted;
+function archiveMetadataFor(info) {
+  const metadata = { platform: "youtube", mediaKind: "post" };
+  if (info.creatorId) metadata.creatorId = String(info.creatorId);
+  if (info.creatorName) metadata.creatorName = String(info.creatorName);
+  return metadata;
+}
+
+async function extractVideo(ctx, videoId) {
   try {
-    extracted = await extract(ctx, videoId, false);
+    return await extract(ctx, videoId, false);
   } catch (e) {
     // 缓存的播放器失效 / 被并发淘汰：丢掉这份缓存，换当前播放器冷启动重来一次。
     if (!(e instanceof SolverError) || !e.cached) throw e;
     flux.logger.warn("[youtube-down] 缓存播放器求解失败，改用当前播放器重试:", e.message);
     await Player.forget(e.playerId);
-    extracted = await extract(ctx, videoId, true);
+    return extract(ctx, videoId, true);
   }
-  const { info, formats } = extracted;
+}
+
+async function videoOptions(ctx, videoId) {
+  const { info, formats } = await extractVideo(ctx, videoId);
   const base = sanitizeFileName(info.title, videoId);
-  const archiveMetadata = { platform: "youtube", mediaKind: "post" };
-  if (info.creatorId) archiveMetadata.creatorId = String(info.creatorId);
-  if (info.creatorName) archiveMetadata.creatorName = String(info.creatorName);
   const options = buildOptions(formats, String(flux.settings.codec || "compat"), base);
   if (options.length === 0) throw new Error("没有可直接下载的格式（可能被风控或需要登录 Cookie）");
+  return { info, base, options };
+}
 
-  const chosen = pickOption(options, preset);
+/** 精确档位：必须存在同名 option.preset，缺档直接报错，不退回邻近或默认档位。 */
+function requireOption(options, preset) {
+  const option = options.find((o) => o.preset === preset);
+  if (option) return option;
+  const wanted = preset === "audio" ? "仅音频" : `${preset}p`;
+  const available = options.map((o) => (o.preset === "audio" ? "仅音频" : `${o.preset}p`)).join("、");
+  throw new Error(`该视频没有 ${wanted} 档位（可选：${available}）`);
+}
+
+/** 无任务的单视频预览：只返回清单与档位元数据，不包含直链或签名信息。 */
+async function previewVideo(ctx, videoId) {
+  const { info, base, options } = await videoOptions(ctx, videoId);
+  const variants = options.map((option) => {
+    const variant = toVariant(option);
+    return { id: option.preset, label: option.label, size: variant.totalBytes };
+  });
+  return {
+    manifest: {
+      name: base,
+      items: [{ id: videoId, name: options[0].fileName, kind: "file", variants }],
+      archiveMetadata: archiveMetadataFor(info),
+    },
+  };
+}
+
+async function resolveVideo(ctx, videoId, preset, interactive, exact = false) {
+  const { info, base, options } = await videoOptions(ctx, videoId);
+  const archiveMetadata = archiveMetadataFor(info);
+  const chosen = exact ? requireOption(options, preset) : pickOption(options, preset);
   const top = toVariant(chosen);
   flux.logger.info("[youtube-down]", videoId, preset, "→", chosen.label, `(${chosen.video.client})`);
   const result = {
@@ -187,8 +227,14 @@ globalThis.resolve = async (ctx) => {
   const target = parseTarget(ctx.url);
   if (!target) throw new Error(`不是可下载的 YouTube 视频或播放列表链接：${ctx.url}`);
   if (target.playlistId) return listPlaylist(ctx, target.playlistId);
-  // 新建下载对话框的前置预解析（还没有任务）只关心播放列表清单；单个视频不必白跑一次解析。
-  if (!ctx.taskId) return null;
+  const requested = urlParam(ctx.url, QUALITY_QUERY);
+  // 新建下载对话框的前置预解析（还没有任务）只关心播放列表清单；单视频仅在扩展请求预览时解析档位。
+  if (!ctx.taskId) {
+    if (requested === "preview") return previewVideo(ctx, target.videoId);
+    return null;
+  }
+  // 扩展已选定画质：忽略设置里的默认清晰度，精确匹配档位且不再弹框。
+  if (requested && isQualityId(requested)) return resolveVideo(ctx, target.videoId, requested, false, true);
   const quality = String(flux.settings.quality || "ask");
   return resolveVideo(ctx, target.videoId, PRESETS.includes(quality) || quality === "ask" ? quality : "ask", true);
 };

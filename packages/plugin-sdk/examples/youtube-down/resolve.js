@@ -1046,6 +1046,9 @@ return jsc;
   var VIDEO_ID_RE2 = /^[A-Za-z0-9_-]{11}$/;
   var LIST_ID_RE = /^[A-Za-z0-9_-]{2,64}$/;
   var PRESETS = ["best", "2160", "1440", "1080", "720", "480", "360", "audio"];
+  function isQualityId(value) {
+    return value === "audio" || /^[1-9][0-9]{0,4}$/.test(String(value ?? ""));
+  }
   function parseTarget(url) {
     const m = /^https?:\/\/([^/?#]+)([^?#]*)(?:\?([^#]*))?/i.exec(url || "");
     if (!m) return null;
@@ -1072,6 +1075,7 @@ return jsc;
   }
 
   // examples/youtube-down/src/main.js
+  var QUALITY_QUERY = "fluxdown_quality";
   var ITEM_PRESETS = [
     { id: "best", label: "最高画质" },
     { id: "1080", label: "≤ 1080p" },
@@ -1148,24 +1152,54 @@ return jsc;
     flux.logger.info("[youtube-down]", videoId, "player", player.id, "clients", responses.map((r) => r.client).join(","), "streams", streams.length, "ms", timings.join(" "));
     return { info, formats: finalizeStreams(streams, solved) };
   }
-  async function resolveVideo(ctx, videoId, preset, interactive) {
-    let extracted;
+  function archiveMetadataFor(info) {
+    const metadata = { platform: "youtube", mediaKind: "post" };
+    if (info.creatorId) metadata.creatorId = String(info.creatorId);
+    if (info.creatorName) metadata.creatorName = String(info.creatorName);
+    return metadata;
+  }
+  async function extractVideo(ctx, videoId) {
     try {
-      extracted = await extract(ctx, videoId, false);
+      return await extract(ctx, videoId, false);
     } catch (e) {
       if (!(e instanceof SolverError) || !e.cached) throw e;
       flux.logger.warn("[youtube-down] 缓存播放器求解失败，改用当前播放器重试:", e.message);
       await Player.forget(e.playerId);
-      extracted = await extract(ctx, videoId, true);
+      return extract(ctx, videoId, true);
     }
-    const { info, formats } = extracted;
+  }
+  async function videoOptions(ctx, videoId) {
+    const { info, formats } = await extractVideo(ctx, videoId);
     const base = sanitizeFileName(info.title, videoId);
-    const archiveMetadata = { platform: "youtube", mediaKind: "post" };
-    if (info.creatorId) archiveMetadata.creatorId = String(info.creatorId);
-    if (info.creatorName) archiveMetadata.creatorName = String(info.creatorName);
     const options = buildOptions(formats, String(flux.settings.codec || "compat"), base);
     if (options.length === 0) throw new Error("没有可直接下载的格式（可能被风控或需要登录 Cookie）");
-    const chosen = pickOption(options, preset);
+    return { info, base, options };
+  }
+  function requireOption(options, preset) {
+    const option = options.find((o) => o.preset === preset);
+    if (option) return option;
+    const wanted = preset === "audio" ? "仅音频" : `${preset}p`;
+    const available = options.map((o) => o.preset === "audio" ? "仅音频" : `${o.preset}p`).join("、");
+    throw new Error(`该视频没有 ${wanted} 档位（可选：${available}）`);
+  }
+  async function previewVideo(ctx, videoId) {
+    const { info, base, options } = await videoOptions(ctx, videoId);
+    const variants = options.map((option) => {
+      const variant = toVariant(option);
+      return { id: option.preset, label: option.label, size: variant.totalBytes };
+    });
+    return {
+      manifest: {
+        name: base,
+        items: [{ id: videoId, name: options[0].fileName, kind: "file", variants }],
+        archiveMetadata: archiveMetadataFor(info)
+      }
+    };
+  }
+  async function resolveVideo(ctx, videoId, preset, interactive, exact = false) {
+    const { info, base, options } = await videoOptions(ctx, videoId);
+    const archiveMetadata = archiveMetadataFor(info);
+    const chosen = exact ? requireOption(options, preset) : pickOption(options, preset);
     const top = toVariant(chosen);
     flux.logger.info("[youtube-down]", videoId, preset, "→", chosen.label, `(${chosen.video.client})`);
     const result = {
@@ -1217,7 +1251,12 @@ return jsc;
     const target = parseTarget(ctx.url);
     if (!target) throw new Error(`不是可下载的 YouTube 视频或播放列表链接：${ctx.url}`);
     if (target.playlistId) return listPlaylist(ctx, target.playlistId);
-    if (!ctx.taskId) return null;
+    const requested = urlParam(ctx.url, QUALITY_QUERY);
+    if (!ctx.taskId) {
+      if (requested === "preview") return previewVideo(ctx, target.videoId);
+      return null;
+    }
+    if (requested && isQualityId(requested)) return resolveVideo(ctx, target.videoId, requested, false, true);
     const quality = String(flux.settings.quality || "ask");
     return resolveVideo(ctx, target.videoId, PRESETS.includes(quality) || quality === "ask" ? quality : "ask", true);
   };

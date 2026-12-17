@@ -5,6 +5,11 @@ export const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const LIST_ID_RE = /^[A-Za-z0-9_-]{2,64}$/;
 export const PRESETS = ["best", "2160", "1440", "1080", "720", "480", "360", "audio"];
 
+/** 精确档位 id：数字短边像素（正十进制、最多 5 位）或 audio。 */
+export function isQualityId(value) {
+  return value === "audio" || /^[1-9][0-9]{0,4}$/.test(String(value ?? ""));
+}
+
 /**
  * 解析 YouTube 链接：返回 `{ videoId }`、`{ playlistId }` 或 null。
  * `watch?v=…&list=…` 视为单个视频（用户正在看的那一个）；只有 `/playlist?list=…` 才是整个列表。
