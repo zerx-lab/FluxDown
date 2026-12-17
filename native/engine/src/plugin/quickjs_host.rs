@@ -19,7 +19,7 @@ use rquickjs::prelude::Async;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Function, Object, Promise};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::quickjs::{FLUX_PRELUDE, info_json, inject_bridge, set_json_global};
+use super::quickjs::{FLUX_PRELUDE, QUICKJS_STACK_SIZE, info_json, inject_bridge, set_json_global};
 use super::runtime::{
     HostCall, HostContext, HostEvents, HostFuture, HostReply, PluginBridge, PluginError,
     PluginHost, PluginScript, PluginTaskPort, StartedTasks, WallPause,
@@ -126,6 +126,7 @@ pub(super) async fn start(
     events: Arc<dyn HostEvents>,
 ) -> Result<Arc<dyn PluginHost>, PluginError> {
     let rt = AsyncRuntime::new().map_err(|e| PluginError::Runtime(e.to_string()))?;
+    rt.set_max_stack_size(QUICKJS_STACK_SIZE).await;
     rt.set_memory_limit(HOST_MEMORY_LIMIT).await;
     let budget = Arc::new(Budget::new());
     rt.set_interrupt_handler(Some(budget.handler())).await;

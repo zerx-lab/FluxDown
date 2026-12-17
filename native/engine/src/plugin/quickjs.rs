@@ -58,6 +58,14 @@ const SYNC_EVAL_MEMORY: usize = 32 * 1024 * 1024;
 /// 灾难性回溯 RegExp 冻结 actor。
 const SYNC_EVAL_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// QuickJS 执行栈上限：默认 1 MiB 会被 yt-dlp-ejs（meriyah）解析约 3 MB 的 YouTube
+/// 播放器 JS 打爆（`Maximum call stack size exceeded`），冷解析实测需约 1.9 MiB，
+/// 留出后续构建增长的余量取 4 MiB。必须小于插件 runtime worker 的原生线程栈，
+/// 否则 QuickJS 来不及在原生栈耗尽前抛错。
+pub(super) const QUICKJS_STACK_SIZE: usize = 4 * 1024 * 1024;
+/// 插件专用 runtime worker 线程原生栈：QuickJS 栈上限之上再留 Rust/tokio 帧余量。
+const PLUGIN_WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 /// v1 QuickJS 运行时实现。
 pub struct QuickJsScriptRuntime {
     /// 专用 multi_thread runtime。`Option` 以便在 [`Drop`] 中 `shutdown_background`
@@ -107,6 +115,7 @@ impl QuickJsScriptRuntime {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
             .thread_name("plugin-runtime")
+            .thread_stack_size(PLUGIN_WORKER_STACK_SIZE)
             .enable_all()
             .build()?;
         let handle = runtime.handle().clone();
@@ -173,6 +182,7 @@ impl QuickJsScriptRuntime {
         let budget = Self::clamp(budget);
 
         let rt = AsyncRuntime::new().map_err(|e| PluginError::Runtime(e.to_string()))?;
+        rt.set_max_stack_size(QUICKJS_STACK_SIZE).await;
         rt.set_memory_limit(budget.memory_limit_bytes).await;
         // 中断（CPU）预算与墙钟预算解耦：interrupt handler 掐忙循环，用相对基准 +
         // 可累加的纳秒截止；`flux.ffmpeg.run` 完成后把挂起时长补进截止（见
@@ -1958,5 +1968,55 @@ mod tests {
                 "test@archive warn {\"n\":1}".to_string(),
             ]
         );
+    }
+
+    /// 回归：YouTube 插件冷解析约 3 MB 播放器 JS 时 meriyah 递归约需 1.9 MiB；
+    /// 默认 1 MiB 栈会抛 `Maximum call stack size exceeded`。150 层 JS 递归在
+    /// 1 MiB 栈下必溢出，放宽后的栈须能跑完。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_stack_limit_allows_deep_js_recursion() {
+        let rt = Arc::new(QuickJsScriptRuntime::new(1).expect("runtime"));
+        let slot = Arc::clone(&rt);
+        let result = rt
+            .spawn_handle()
+            .spawn(async move {
+                let script = PluginScript {
+                    identity: "test@stack".to_string(),
+                    source: "globalThis.resolve = async () => { \
+                             function f(n) { return n === 0 ? 1 : 1 + f(n - 1); } \
+                             return { url: String(f(150)) }; };"
+                        .to_string(),
+                    entry_fn_hint: PluginEntryKind::Resolve,
+                    version: "1.0.0".to_string(),
+                    app_version: "0.0.0".to_string(),
+                };
+                let req = ResolveRequest {
+                    task_id: "t1".to_string(),
+                    url: "http://example.com/".to_string(),
+                    auth_ref: String::new(),
+                    cookies: String::new(),
+                    referrer: String::new(),
+                    user_agent: String::new(),
+                    extra_headers: Default::default(),
+                    resolver_item: String::new(),
+                };
+                slot.invoke_resolve(
+                    &script,
+                    req,
+                    "{}".to_string(),
+                    Arc::new(NullBridge),
+                    ExecutionBudget {
+                        timeout: Duration::from_secs(5),
+                        memory_limit_bytes: 16 * 1024 * 1024,
+                    },
+                    HostContext::default(),
+                )
+                .await
+            })
+            .await
+            .expect("join")
+            .expect("resolve")
+            .expect("result");
+        assert_eq!(result.url, "151");
     }
 }
