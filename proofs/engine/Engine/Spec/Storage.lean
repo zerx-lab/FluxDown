@@ -6,11 +6,6 @@ open fluxdown_engine
 
 namespace Engine.Spec
 
--- 只有排空写者且已存在媒体的自然结束或显式保存才有资格发布。
-def recording_seal_spec : Prop := ∀ (phase : recording.Phase) (busy media : Bool),
-  recording.decide_seal phase busy media = .ok recording.Decision.Publish ↔
-    (phase = .Running ∨ phase = .Save) ∧ busy = false ∧ media = true
-
 -- 仅已完成任务可认领成品。
 def ownership_spec : Prop := ∀ s : I32,
   download_manager.task_owns_final_file s = .ok (decide (s.val = 3))
