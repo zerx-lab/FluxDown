@@ -250,9 +250,8 @@ fn parked(mgr: &DownloadManager, id: &str) -> bool {
 #[tokio::test]
 async fn recording_flv_explicit_intent_survives_queue_without_probing_or_adoption()
 -> Result<(), Box<dyn std::error::Error>> {
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     let (selector, _answers) = FakeSelector::new(false);
-    let mut fx = fixture("flv", 1, selector, FileExistsBehavior::Rename).await;
+    let mut fx = fixture("flv", 1, selector.clone(), FileExistsBehavior::Rename).await;
     fx.write_existing("live.flv", b"foreign");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut spec = fx.spec("live");
@@ -298,7 +297,56 @@ async fn recording_flv_explicit_intent_survives_queue_without_probing_or_adoptio
         0
     );
     fx.mgr.resume_task(&id).await;
+    assert_flv_conflict_result(fx, id, listener, &selector).await
+}
+
+#[tokio::test]
+async fn recording_flv_renames_without_asking_or_overwriting()
+-> Result<(), Box<dyn std::error::Error>> {
+    for behavior in [FileExistsBehavior::Ask, FileExistsBehavior::Overwrite] {
+        for start_paused in [false, true] {
+            let (selector, _answers) = FakeSelector::new(true);
+            let mut fx = fixture("flv_conflict", 1, selector.clone(), behavior).await;
+            fx.write_existing("live.flv", b"foreign");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let mut spec = fx.spec("live.flv");
+            spec.url = format!("http://{}/feed.mpd", listener.local_addr()?);
+            spec.record_flv = true;
+            spec.start_paused = start_paused;
+            let id = fx.mgr.create_task(spec).await.ok_or("create recording")?;
+            if start_paused {
+                fx.mgr.resume_task(&id).await;
+            }
+            assert_flv_conflict_result(fx, id, listener, &selector).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn assert_flv_conflict_result(
+    mut fx: Fixture,
+    id: String,
+    listener: tokio::net::TcpListener,
+    selector: &FakeSelector,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    #[cfg(windows)]
+    if crate::recording::fixtures::barrier_denied(&fx.dir).await {
+        // The recording opens its durable track before issuing the GET.
+        fx.pump_until_status(&id, 4).await;
+        assert_eq!(selector.asked_count(), 0);
+        assert_eq!(fx.name(&id).await, "live (1).flv");
+        assert_eq!(std::fs::read(fx.dir.join("live.flv"))?, b"foreign");
+        assert!(!fx.dir.join("live (1).flv").try_exists()?);
+        assert!(fx.db.recording_journal(&id).await?.is_none());
+        fx.mgr.shutdown().await;
+        std::fs::remove_dir_all(&fx.dir)?;
+        return Ok(());
+    }
+
     let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
+    assert_eq!(fx.name(&id).await, "live (1).flv");
     let mut reader = BufReader::new(socket);
     let mut line = String::new();
     reader.read_line(&mut line).await?;
@@ -328,7 +376,9 @@ async fn recording_flv_explicit_intent_survives_queue_without_probing_or_adoptio
     reader.get_mut().write_all(media).await?;
     drop(reader);
     fx.pump_until_status(&id, 3).await;
+    assert_eq!(selector.asked_count(), 0);
     let name = fx.name(&id).await;
+    assert_eq!(name, "live (1).flv");
     assert_eq!(std::fs::read(fx.dir.join(name))?, media);
     assert_eq!(std::fs::read(fx.dir.join("live.flv"))?, b"foreign");
     assert!(fx.mgr.try_restart_missing_task_file(&id).await.is_err());

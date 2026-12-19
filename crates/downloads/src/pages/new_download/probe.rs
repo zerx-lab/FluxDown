@@ -679,6 +679,11 @@ mod tests {
                 for invalid in [
                     "rtmp://example.test/live",
                     "https:///no-host",
+                    "https://[bad",
+                    "https://[not-ipv6]/live",
+                    "http://example.test:99999/live",
+                    "http://example.test:port/live",
+                    "https://example.test\\live",
                     "https://a.test\nhttps://a.test",
                     "https://a.test\n out=other.flv",
                     "aria2c https://a.test",
@@ -693,17 +698,23 @@ mod tests {
                     });
                     win.update(|view, window, cx| {
                         assert!(!view.can_submit(cx));
-                        view.submit(false, None, window, cx);
+                        view.submit(later, None, window, cx);
                         assert!(submitted.borrow().is_none());
+                        let draft = view.recording_url.as_ref().unwrap().read(cx).value();
+                        assert_eq!(&*draft, invalid);
                     });
                 }
-                const LIVE: &str = "https://[::1]/live[1-3]?sig=a%20b&token=2";
+                let live = if later {
+                    "http://example.test:65535/live[1-3]?sig=a%20b&token=2"
+                } else {
+                    "https://[::1]:8443/live[1-3]?sig=a%20b&token=2"
+                };
                 win.update(|view, window, cx| {
                     view.recording_url
                         .as_ref()
                         .unwrap()
                         .update(cx, |input, cx| {
-                            input.replace_all(LIVE, window, cx);
+                            input.replace_all(live, window, cx);
                         });
                 });
                 app.run_until_parked();
@@ -731,7 +742,7 @@ mod tests {
                 let NewDownloadSubmission::RecordFlv { request, .. } = submission else {
                     panic!("unexpected ordinary or batch submission");
                 };
-                assert_eq!(request.url, LIVE);
+                assert_eq!(request.url, live);
                 assert_eq!(request.queue_id, "stream-queue");
                 assert_eq!(request.proxy_url, "http://proxy.test:8080");
                 assert_eq!(request.save_dir, "/downloads");

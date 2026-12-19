@@ -192,6 +192,52 @@ async fn setup(tag: &str, url: &str) -> (std::path::PathBuf, Db) {
     (work_dir, db)
 }
 
+// Integration tests cannot call the private recording fixture. Require both
+// the public task's exact Windows error and a denied writable volume handle.
+#[cfg(windows)]
+async fn barrier_denied(db: &Db, id: &str, dir: &std::path::Path) -> bool {
+    use fluxdown_engine::downloader::DownloadError;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    let task = db.load_task_by_id(id).await.unwrap().unwrap();
+    let denied = std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+    if task.status != 4 || task.error_message != DownloadError::Io(denied).to_string() {
+        return false;
+    }
+    let path = dir.canonicalize().unwrap();
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        panic!("missing volume prefix: {path:?}");
+    };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+        panic!("expected a local test volume: {path:?}");
+    };
+    let error = std::fs::OpenOptions::new()
+        .write(true)
+        .open(format!(r"\\.\{}:", char::from(drive)))
+        .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+    assert_eq!(task.downloaded_bytes, 0);
+    for key in [format!("hls_resume_{id}"), format!("recording_seal_{id}")] {
+        assert!(db.get_config(&key).await.unwrap().is_none());
+    }
+    for name in ["live.ts", "live.ts.fdownloading"] {
+        assert!(!dir.join(name).try_exists().unwrap());
+    }
+    eprintln!("verified recording refusal: volume write permission denied");
+    true
+}
+
+#[cfg(windows)]
+async fn refused_recording(db: &Db, dir: &std::path::Path) -> bool {
+    if !barrier_denied(db, "tlive", dir).await {
+        return false;
+    }
+    db.close().await;
+    tokio::fs::remove_dir_all(dir).await.unwrap();
+    true
+}
+
 /// 断言任务以"完成"收尾,返回输出文件字节。
 async fn completed_output(db: &Db, work_dir: &std::path::Path) -> Vec<u8> {
     let task = db.load_task_by_id("tlive").await.unwrap().unwrap();
@@ -245,6 +291,10 @@ async fn hls_live_recording_runs_until_endlist() {
         fallback.is_none(),
         "live playlist is not a plain-HTTP fallback"
     );
+    #[cfg(windows)]
+    if refused_recording(&db, &work_dir).await {
+        return;
+    }
     assert_eq!(
         completed_output(&db, &work_dir).await,
         concat_segments(&[0, 1, 2, 3])
@@ -286,6 +336,11 @@ async fn hls_live_waits_for_parents_and_never_fetches_gap_parts_or_hints() {
     .await
     .unwrap();
     assert!(fallback.is_none());
+    #[cfg(windows)]
+    if refused_recording(&db, &work_dir).await {
+        assert_eq!(requests.lock().unwrap().as_slice(), ["/live/index.m3u8"]);
+        return;
+    }
     assert_eq!(
         completed_output(&db, &work_dir).await,
         concat_segments(&[7, 9])
@@ -324,6 +379,11 @@ async fn hls_live_invalid_delta_preserves_prefix_then_endlist_resumes_only_new_m
         .unwrap();
         assert!(fallback.is_none());
         if !resume {
+            #[cfg(windows)]
+            if refused_recording(&db, &work_dir).await {
+                assert_eq!(requests.lock().unwrap().as_slice(), ["/live/index.m3u8"]);
+                return;
+            }
             assert_eq!(
                 db.load_task_by_id("tlive").await.unwrap().unwrap().status,
                 4
@@ -420,6 +480,11 @@ async fn hls_live_gap_only_stop_does_not_publish_an_empty_file() {
     .await
     .unwrap();
     assert!(fallback.is_none());
+    #[cfg(windows)]
+    if refused_recording(&db, &work_dir).await {
+        assert_eq!(requests.lock().unwrap().as_slice(), ["/live/index.m3u8"]);
+        return;
+    }
     assert!(stop.is_cancelled());
     assert_ne!(
         db.load_task_by_id("tlive").await.unwrap().unwrap().status,
@@ -461,6 +526,10 @@ async fn hls_live_user_stop_finalizes_recorded_content() {
     collector.await.unwrap();
 
     assert!(fallback.is_none());
+    #[cfg(windows)]
+    if refused_recording(&db, &work_dir).await {
+        return;
+    }
     assert_eq!(
         completed_output(&db, &work_dir).await,
         concat_segments(&[0, 1])
@@ -523,16 +592,30 @@ async fn assert_live_delete(delete_files: bool, fail_plan: bool) {
         .await
         .expect("start recording");
     let recorded = concat_segments(&[0, 1]);
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let failure = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while let Some(update) = progress.recv().await {
+            if update.status == 4 {
+                return Some(update.error_message);
+            }
             if update.status == 1 && update.downloaded_bytes == recorded.len() as i64 {
-                return;
+                return None;
             }
         }
         panic!("progress channel closed before recording any content");
     })
     .await
     .expect("recorded both segments");
+    if let Some(error) = failure {
+        manager.shutdown().await;
+        drop(manager);
+        #[cfg(windows)]
+        if barrier_denied(&db, &id, &work_dir).await {
+            db.close().await;
+            tokio::fs::remove_dir_all(&work_dir).await.unwrap();
+            return;
+        }
+        panic!("recording failed before deletion: {error}");
+    }
 
     if fail_plan {
         let raw = sqlx::any::AnyPoolOptions::new()

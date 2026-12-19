@@ -2602,7 +2602,8 @@ enum StartOrigin {
 struct PreludeCtx {
     global: FileExistsBehavior,
     protocol: DownloadProtocol,
-    html_only: bool,
+    // HTML snapshots and explicit FLV recordings never replace or adopt an existing file.
+    dedup_only: bool,
     origin: StartOrigin,
 }
 
@@ -2986,12 +2987,12 @@ async fn finalize_start_file_name(
     let save_path = std::path::PathBuf::from(&params.save_dir);
     // Overwrite authorizes the primary output, not an existing audio companion.
     // A manifest can declare separate audio even when audio_url is absent.
-    let companion_audio = !ctx.html_only && (params.audio_url.is_some() || is_hls || is_dash);
+    let companion_audio = !ctx.dedup_only && (params.audio_url.is_some() || is_hls || is_dash);
     let support = ask_support(ctx.protocol, params);
     let mut clear_skip = false;
-    if !ctx.html_only
-        && let Some(candidate) = task_target_path(&params.save_dir, &params.file_name)
-    {
+    if ctx.dedup_only {
+        params.overwrite = crate::file_exists::OverwritePolicy::Never;
+    } else if let Some(candidate) = task_target_path(&params.save_dir, &params.file_name) {
         let existing = match tokio::fs::metadata(&candidate).await {
             Ok(metadata) if metadata.is_file() => Some(metadata),
             Ok(_) => None,
@@ -14674,7 +14675,7 @@ impl DownloadManager {
                     prelude: Some(PreludeCtx {
                         global: self.file_exists_behavior,
                         protocol,
-                        html_only: false,
+                        dedup_only: record_flv,
                         origin: StartOrigin::New,
                     }),
                     reserved_set,
@@ -16832,7 +16833,7 @@ impl DownloadManager {
                     prelude: fresh.then_some(PreludeCtx {
                         global: self.file_exists_behavior,
                         protocol,
-                        html_only,
+                        dedup_only: html_only || task.record_flv,
                         origin: if restart_missing {
                             StartOrigin::RestartMissing
                         } else {
@@ -17593,7 +17594,14 @@ impl DownloadManager {
             mode
         );
         let mut timed_out = self.stop_batch_downloads(task_ids).await;
-        for (key, _) in self.db.list_config_with_prefix("recording_seal_").await? {
+        let seals = match self.db.list_config_with_prefix("recording_seal_").await {
+            Ok(seals) => seals,
+            Err(error) => {
+                self.rollback_batch_deletion(task_ids).await;
+                return Err(error);
+            }
+        };
+        for (key, _) in seals {
             if let Some(id) = key.strip_prefix("recording_seal_")
                 && let Some(requested) = task_ids.iter().find(|t| t.as_str() == id)
             {
@@ -17652,25 +17660,8 @@ impl DownloadManager {
         let (mut plans, claims) = match plan.await {
             Ok(plan) => plan,
             Err(error) => {
-                for task_id in task_ids {
-                    if !self.active_tasks.contains_key(task_id) {
-                        continue;
-                    }
-                    match self.db.load_task_by_id(task_id).await {
-                        Ok(Some(task)) if matches!(task.status, 0 | 1 | 5) => {
-                            Box::pin(self.pause_task_inner(task_id, false, false, false)).await;
-                            self.task_limiters.remove(task_id);
-                        }
-                        Ok(_) => {}
-                        Err(error) => crate::logger::report_error(
-                            "download-manager",
-                            "load stopped task after batch delete planning failed",
-                            &error,
-                        ),
-                    }
-                }
                 drop(publication);
-                self.finish_batch_deletion().await;
+                self.rollback_batch_deletion(task_ids).await;
                 return Err(error);
             }
         };
@@ -17979,6 +17970,28 @@ impl DownloadManager {
         if let Some(pending) = self.pending_pauses.get_mut(task_id) {
             pending.stop = PendingStop::PauseAfterCancel;
         }
+    }
+
+    // Workers have already been cancelled. Preserve completed rows awaiting TaskDone.
+    async fn rollback_batch_deletion(&mut self, task_ids: &[String]) {
+        for task_id in task_ids {
+            if !self.active_tasks.contains_key(task_id) {
+                continue;
+            }
+            match self.db.load_task_by_id(task_id).await {
+                Ok(Some(task)) if matches!(task.status, 0 | 1 | 5) => {
+                    self.park_undeleted_worker(task_id, false).await;
+                    self.task_limiters.remove(task_id);
+                }
+                Ok(_) => {}
+                Err(error) => crate::logger::report_error(
+                    "download-manager",
+                    "load stopped task after batch delete planning failed",
+                    &error,
+                ),
+            }
+        }
+        self.finish_batch_deletion().await;
     }
 
     /// 批量删除收尾：腾出的并发槽只在最后统一调度一次。
@@ -29125,6 +29138,40 @@ mod tests {
         assert!(
             !partial.exists(),
             "the stopped overwrite task owned this partial"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_delete_seal_read_failure_parks_stopped_workers() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let dir = FiletrackTestDir::new("batch_seal_failure");
+        let mut manager = sched_manager(&db, 2);
+        for (id, status) in [("running", 1), ("finished", 3)] {
+            insert_task_at_status(&db, id, dir.0.to_str().unwrap(), id, status).await;
+            occupy_slot(&mut manager, id, 1, "", false);
+        }
+        // Only the post-stop seal query encounters this non-text value.
+        sqlx::query("INSERT INTO config (key, value) VALUES ('recording_seal_running', X'FF')")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        manager
+            .delete_tasks_batch(&["running".into(), "finished".into()], false)
+            .await
+            .expect_err("invalid seal must abort deletion");
+        assert!(!manager.active_tasks.contains_key("running"));
+        assert_eq!(
+            db.load_task_by_id("running").await.unwrap().unwrap().status,
+            2
+        );
+        assert!(manager.active_tasks.contains_key("finished"));
+        assert_eq!(
+            db.load_task_by_id("finished")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            3
         );
     }
 

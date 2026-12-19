@@ -7333,6 +7333,16 @@ v360.m3u8\n\
         })
     }
 
+    async fn live_scratch_dir(tag: &str) -> std::io::Result<Option<std::path::PathBuf>> {
+        let dir = scratch_dir(tag);
+        #[cfg(windows)]
+        if crate::recording::fixtures::barrier_denied(&dir).await {
+            std::fs::remove_dir_all(dir)?;
+            return Ok(None);
+        }
+        Ok(Some(dir))
+    }
+
     async fn fresh_live_temp(
         db: &crate::db::Db,
         path: &std::path::Path,
@@ -7369,7 +7379,9 @@ v360.m3u8\n\
             ],
         ));
         let address = sequenced_server(routes).await?;
-        let dir = scratch_dir("live_append");
+        let Some(dir) = live_scratch_dir("live_append").await? else {
+            return Ok(());
+        };
         let temp = dir.join("live.ts.fdownloading");
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let written = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
@@ -7423,7 +7435,9 @@ v360.m3u8\n\
             vec![live_playlist_body(5, 2, true)],
         ));
         let address = sequenced_server(routes).await?;
-        let dir = scratch_dir("live_gap");
+        let Some(dir) = live_scratch_dir("live_gap").await? else {
+            return Ok(());
+        };
         let temp = dir.join("live.ts.fdownloading");
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let run = live_run_fixture(
@@ -7479,13 +7493,10 @@ v360.m3u8\n\
             ("/live/s5.ts", live_segment_body(5)),
         ])
         .await?;
-        let dir = scratch_dir("live_parent");
-        #[cfg(windows)]
-        if crate::recording::fixtures::barrier_denied(&dir).await {
-            std::fs::remove_dir_all(dir)?;
+        let Some(dir) = live_scratch_dir("live_parent").await? else {
             assert!(hits.lock().map_err(|e| e.to_string())?.is_empty());
             return Ok(());
-        }
+        };
         let path = dir.join("live.ts.fdownloading");
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let run = live_run_fixture(
@@ -7523,7 +7534,9 @@ v360.m3u8\n\
         let mut responses = vec![None; super::MAX_RETRIES as usize];
         responses.push(Some(live_segment_body(5)));
         let address = sequenced_server(vec![("/live/s5.ts".into(), responses)]).await?;
-        let dir = scratch_dir("live_failed_tail");
+        let Some(dir) = live_scratch_dir("live_failed_tail").await? else {
+            return Ok(());
+        };
         let path = dir.join("live.ts.fdownloading");
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let playlist = format!(
@@ -7569,7 +7582,9 @@ v360.m3u8\n\
         let mut routes = live_segment_routes(5..7);
         routes.push(("/live/key.bin".into(), vec![Some(Vec::new())]));
         let address = sequenced_server(routes).await?;
-        let dir = scratch_dir("live_bad_key");
+        let Some(dir) = live_scratch_dir("live_bad_key").await? else {
+            return Ok(());
+        };
         let path = dir.join("live.ts.fdownloading");
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let playlist = format!(
@@ -7602,7 +7617,9 @@ v360.m3u8\n\
             vec![live_playlist_body(0, 2, false)],
         ));
         let address = sequenced_server(routes).await?;
-        let dir = scratch_dir("live_stop");
+        let Some(dir) = live_scratch_dir("live_stop").await? else {
+            return Ok(());
+        };
         let temp = dir.join("live.ts.fdownloading");
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -7642,7 +7659,9 @@ v360.m3u8\n\
         let mut routes = live_segment_routes(0..2);
         routes.push(("/live/index.m3u8".to_owned(), vec![None]));
         let address = sequenced_server(routes).await?;
-        let dir = scratch_dir("live_give_up");
+        let Some(dir) = live_scratch_dir("live_give_up").await? else {
+            return Ok(());
+        };
         let temp = dir.join("live.ts.fdownloading");
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let run = live_run_fixture(
@@ -7689,7 +7708,9 @@ v360.m3u8\n\
             routes
         })
         .await?;
-        let dir = scratch_dir("live_resume");
+        let Some(dir) = live_scratch_dir("live_resume").await? else {
+            return Ok(());
+        };
         let temp = dir.join("live.ts.fdownloading");
         let prefix = concat_segments(&[3, 4]);
         let db = crate::db::Db::connect("sqlite::memory:").await?;
@@ -7900,13 +7921,10 @@ v360.m3u8\n\
             ("/audio.ts", b"audio".to_vec()),
         ])
         .await?;
-        let dir = scratch_dir("live_audio_preserve");
-        #[cfg(windows)]
-        if crate::recording::fixtures::barrier_denied(&dir).await {
-            std::fs::remove_dir_all(dir)?;
+        let Some(dir) = live_scratch_dir("live_audio_preserve").await? else {
             assert!(hits.lock().map_err(|e| e.to_string())?.is_empty());
             return Ok(());
-        }
+        };
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let id = "live-pair";
         let url = format!("http://{address}/master.m3u8");
@@ -7991,7 +8009,9 @@ v360.m3u8\n\
             ("/s4.ts", b"video".to_vec()),
         ])
         .await?;
-        let dir = scratch_dir("live_finalize");
+        let Some(dir) = live_scratch_dir("live_finalize").await? else {
+            return Ok(());
+        };
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let id = "live-finish";
         let url = format!("http://{address}/live.m3u8");
@@ -8079,7 +8099,9 @@ v360.m3u8\n\
             ("/s5.ts", b"suffix".to_vec()),
         ])
         .await?;
-        let dir = scratch_dir("live_replace");
+        let Some(dir) = live_scratch_dir("live_replace").await? else {
+            return Ok(());
+        };
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let id = "live-replace";
         let old = format!("http://{address}/v.m3u8?id=main&sig=old");
@@ -9322,7 +9344,9 @@ v360.m3u8\n\
             vec![live_playlist_body(7, 2, true)],
         ));
         let address = sequenced_server(routes).await?;
-        let dir = scratch_dir("live_filter");
+        let Some(dir) = live_scratch_dir("live_filter").await? else {
+            return Ok(());
+        };
         let temp = dir.join("live.ts.fdownloading");
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let mut run = live_run_fixture(
@@ -9370,7 +9394,9 @@ v360.m3u8\n\
         routes.retain(|(path, _)| path != "/live/s6.ts");
         routes.push(("/signed/s6.ts".to_owned(), vec![Some(live_segment_body(6))]));
         let address = sequenced_server(routes).await?;
-        let dir = scratch_dir("live_rewrite");
+        let Some(dir) = live_scratch_dir("live_rewrite").await? else {
+            return Ok(());
+        };
         let temp = dir.join("live.ts.fdownloading");
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let mut run = live_run_fixture(

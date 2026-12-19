@@ -17,9 +17,13 @@ use super::{NewDownloadSubmission, NewDownloadView, category_mode_preference, is
 use crate::model::{new_download::common_request, url_host};
 
 pub(super) fn valid_url(url: &str) -> bool {
+    // Reject missing authorities and backslashes before WHATWG normalization.
     is_http_link(url)
         && !url_host(url).is_empty()
-        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !url
+            .chars()
+            .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
+        && gpui::http_client::Url::parse(url).is_ok()
 }
 
 /// Predict the engine's output without turning its default into an explicit override.
