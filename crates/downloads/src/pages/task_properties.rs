@@ -4,13 +4,15 @@ use std::{collections::HashMap, rc::Rc};
 
 use crate::{
     controller::{DownloadsCommand, DownloadsResult},
+    model::RowKey,
     pages::task_edit::TaskEditTarget,
     strings::error_text,
 };
 use fluxdown_protocol::{EditTaskParams, TaskEditSnapshot};
 use fluxdown_ui_components::toast;
 use fluxdown_ui_components::{
-    ControlExt as _, dialog_footer, dialog_title, field_hint, form, form_field,
+    ControlExt as _, FluxIcon, IconControlExt as _, dialog_footer, dialog_title, field_hint, form,
+    form_field, input_with_action,
 };
 use gpui::{
     Anchor, App, AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement,
@@ -50,6 +52,7 @@ struct PropertiesForm {
     _watches: Vec<Subscription>,
     loading: bool,
     saving: bool,
+    picking: bool,
     error: Option<SharedString>,
     loading_text: SharedString,
     saving_text: SharedString,
@@ -61,6 +64,25 @@ struct PropertiesForm {
     cookies_configured_label: SharedString,
     scheduled_hint: SharedString,
     copy_text: SharedString,
+}
+
+fn can_pick_save_dir(key: &RowKey, storage: bool, saving: bool, picking: bool) -> bool {
+    key.is_local() && storage && !saving && !picking
+}
+
+fn picked_save_dir(paths: Option<Vec<std::path::PathBuf>>) -> Result<Option<String>, &'static str> {
+    let Some(path) = paths.and_then(|paths| paths.into_iter().next()) else {
+        return Ok(None);
+    };
+    // EditTask trims the directory. Never relocate to a different path than the one picked.
+    let path = path
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "progressWindowMoveUnsupportedPath")?;
+    if path.is_empty() || path.trim() != path {
+        return Err("progressWindowMoveUnsupportedPath");
+    }
+    Ok(Some(path))
 }
 
 impl PropertiesForm {
@@ -77,6 +99,7 @@ impl PropertiesForm {
             loading: true,
             error: None,
             saving: false,
+            picking: false,
             loading_text: translator.text("loading").into(),
             saving_text: translator.text("saving").into(),
             retry_text: translator.text("retry").into(),
@@ -425,6 +448,62 @@ impl PropertiesForm {
         self.target.translator.read(cx).text(key).into()
     }
 
+    fn save_dir_input(&self) -> Option<Entity<InputState>> {
+        self.fields
+            .iter()
+            .find(|(field, _)| *field == Field::SaveDir)
+            .map(|(_, input)| input.clone())
+    }
+
+    fn pick_save_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        if !can_pick_save_dir(
+            &self.target.key,
+            snapshot.capabilities.storage,
+            self.saving,
+            self.picking,
+        ) {
+            return;
+        }
+        self.picking = true;
+        cx.notify();
+        let prompt = self.target.translator.read(cx).text("selectSaveDir").into();
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = match receiver.await {
+                Ok(Ok(paths)) => picked_save_dir(paths),
+                Ok(Err(_)) | Err(_) => Err("filePickerErrorNative"),
+            };
+            let Ok(()) = this.update_in(cx, |form, window, cx| {
+                form.picking = false;
+                match picked {
+                    Ok(Some(path)) if !form.saving => {
+                        if let Some(input) = form.save_dir_input() {
+                            input.update(cx, |input, cx| input.set_value(path, window, cx));
+                        }
+                    }
+                    Err(key) => {
+                        let message = form.target.translator.read(cx).text(key);
+                        window.push_notification(toast::error(message), cx);
+                    }
+                    Ok(_) => {}
+                }
+                cx.notify();
+            }) else {
+                // The editor or its window was dismissed.
+                return;
+            };
+        })
+        .detach();
+    }
+
     fn user_agent_control(
         &self,
         input: Entity<InputState>,
@@ -582,11 +661,6 @@ impl Render for PropertiesForm {
             None,
             cx,
         ));
-        let save_dir_input = self
-            .fields
-            .iter()
-            .find(|(field, _)| *field == Field::SaveDir)
-            .map(|(_, input)| input.clone());
         for (field, input) in &self.fields {
             let supported = match field {
                 Field::SaveDir => snapshot.capabilities.storage,
@@ -600,13 +674,33 @@ impl Render for PropertiesForm {
                 }
                 Field::Category | Field::Tags => true,
             };
-            if *field == Field::Category {
+            if *field == Field::SaveDir {
+                let enabled =
+                    can_pick_save_dir(&self.target.key, supported, self.saving, self.picking);
+                let browse = Button::new("task-edit-browse")
+                    .outline()
+                    .icon(FluxIcon::FolderOpen)
+                    .control_icon(cx)
+                    .tooltip(self.target.translator.read(cx).text("browse").to_owned())
+                    .disabled(!enabled)
+                    .on_click(cx.listener(|form, _, window, cx| form.pick_save_dir(window, cx)));
+                let input = Input::new(input)
+                    .control(cx)
+                    .disabled(!supported || self.saving)
+                    .w_full();
+                body = body.child(form_field(
+                    self.label(*field, cx),
+                    input_with_action(input, browse, cx),
+                    (!supported).then_some(self.unsupported.clone()),
+                    cx,
+                ));
+            } else if *field == Field::Category {
                 let current = input.read(cx).value().to_string();
                 body = body.child(form_field(
                     self.label(*field, cx),
                     category_picker(
                         input.clone(),
-                        save_dir_input.clone(),
+                        self.save_dir_input(),
                         current,
                         self.target.categories.clone(),
                         self.target
@@ -855,4 +949,46 @@ fn request_snapshot(
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RowKey, can_pick_save_dir, picked_save_dir};
+
+    #[test]
+    fn picker_preserves_exact_directories_and_distinguishes_cancel_from_invalid_paths() {
+        assert_eq!(picked_save_dir(None), Ok(None));
+        assert_eq!(picked_save_dir(Some(vec![])), Ok(None));
+        for path in [
+            r"C:\下载  文件",
+            r"\\nas\share\资料",
+            "/tmp/cafe\u{301}/深层",
+        ] {
+            assert_eq!(
+                picked_save_dir(Some(vec![path.into()])),
+                Ok(Some(path.into()))
+            );
+        }
+        assert!(picked_save_dir(Some(vec!["/tmp/downloads ".into()])).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picker_rejects_non_utf8_instead_of_relocating_to_a_lossy_path() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let path = std::ffi::OsString::from_vec(b"/tmp/\xff".to_vec());
+        assert!(picked_save_dir(Some(vec![path.into()])).is_err());
+    }
+
+    #[test]
+    fn save_dir_picker_requires_idle_local_task_with_storage_support() {
+        let local = RowKey::Local("task".into());
+        let remote = RowKey::Remote("task".into());
+        assert!(can_pick_save_dir(&local, true, false, false));
+        assert!(!can_pick_save_dir(&remote, true, false, false));
+        assert!(!can_pick_save_dir(&local, false, false, false));
+        assert!(!can_pick_save_dir(&local, true, true, false));
+        assert!(!can_pick_save_dir(&local, true, false, true));
+    }
 }
