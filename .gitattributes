@@ -3,6 +3,14 @@
 # 存量 CRLF 已随本策略一次性 renormalize(见 .git-blame-ignore-revs)。
 * text=auto eol=lf
 
+# 补丁副本 = crates.io 原样 + third_party/patches/<crate>/*.patch,由 scripts/vendor-patches.py 生成、
+# CI 逐字节校验,不手改。审查看补丁文件即可:副本不出 diff 文本、不计行数,GitHub 默认折叠。
+# 新增或移除补丁副本时同步本列表(只列有 third_party/patches/<crate> 的副本)。
+third_party/gpui-fast-macos/** -diff linguist-generated
+third_party/gpui-fast-windows/** -diff linguist-generated
+third_party/nix/** -diff linguist-generated
+third_party/quickjs-jit-runtime/** -diff linguist-generated
+
 # Windows 专属文本:检出 CRLF(cmd.exe 对 LF 批处理解析不可靠)
 *.bat text eol=crlf
 *.cmd text eol=crlf

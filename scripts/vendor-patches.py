@@ -30,6 +30,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 # crates.io 包里有、副本不保留的文件。
 IGNORED = {".cargo-ok", "Cargo.lock", ".cargo_vcs_info.json"}
+# 解决冲突时编辑器 / rust-analyzer 会在工作目录跑 cargo,生成锁文件与 target/;不得进入补丁。
+BUILD_OUTPUTS = ("/Cargo.lock", "/target/")
 STATE = "vendor-state.json"
 
 
@@ -109,6 +111,7 @@ def init_workdir(crate: str, version: str) -> Path:
     git(tree, "init", "-q")
     # This repository is disposable; background maintenance races its removal.
     git(tree, "config", "maintenance.auto", "false")
+    (tree / ".git" / "info" / "exclude").write_text("\n".join(BUILD_OUTPUTS) + "\n", encoding="utf-8")
     git(tree, "add", "-A")
     git(tree, "commit", "-q", "-m", f"{crate} {version} (crates.io)")
     return tree
@@ -149,7 +152,15 @@ def export(tree: Path, crate: str, names: list[str]) -> None:
     target = vendored(crate)
     if target.exists():
         shutil.rmtree(target)
-    shutil.copytree(tree, target, ignore=shutil.ignore_patterns(".git", *IGNORED))
+    base_ignore = shutil.ignore_patterns(".git", *IGNORED)
+
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        skipped = set(base_ignore(directory, names))
+        if Path(directory) == tree and "target" in names:
+            skipped.add("target")
+        return skipped
+
+    shutil.copytree(tree, target, ignore=ignore)
     print(f"vendor-patches: 已写回 {target.relative_to(ROOT)} 与 {len(names)} 个补丁")
 
 

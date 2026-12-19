@@ -22,8 +22,8 @@ use windows::{
 };
 
 use crate::direct_write::{
-    DirectWriteComponents, DirectWriteState, FontInfo, apply_font_features, font_style_to_dwrite,
-    font_weight_to_dwrite,
+    DirectWriteComponents, DirectWriteState, FontInfo, apply_font_features, font_face_info,
+    font_style_to_dwrite, font_weight_to_dwrite,
 };
 
 /// Like upstream, the fonts the app loaded come before the system's.
@@ -42,6 +42,7 @@ pub(crate) fn font_info(
                 collection,
                 &components.factory,
                 &state.system_font_collection,
+                &state.custom_font_collection,
             )
             .with_context(|| format!("legacy DirectWrite lookup of font family {family:?}"))
             .log_err()
@@ -56,6 +57,7 @@ fn family_font_info(
     collection: &IDWriteFontCollection1,
     factory: &IDWriteFactory5,
     system_font_collection: &IDWriteFontCollection1,
+    custom_font_collection: &IDWriteFontCollection1,
 ) -> Result<Option<FontInfo>> {
     let font_family_h = HSTRING::from(family.as_str());
     let mut index = 0;
@@ -82,13 +84,19 @@ fn family_font_info(
     .context("cast to IDWriteFontFace3")?;
     let features = typography(font, family, factory)?;
     let fallbacks = font.fallbacks.as_ref().and_then(|fallbacks| {
-        DirectWriteState::generate_font_fallbacks(fallbacks, factory, system_font_collection)
-            .log_err()
-            .flatten()
+        DirectWriteState::generate_font_fallbacks(
+            fallbacks,
+            factory,
+            system_font_collection,
+            custom_font_collection,
+        )
+        .log_err()
+        .flatten()
     });
     log::warn!("font family {family:?} resolved through the legacy DirectWrite lookup");
     Ok(Some(FontInfo {
         font_family_h,
+        face_info: font_face_info(&font_face),
         font_face,
         features,
         fallbacks,

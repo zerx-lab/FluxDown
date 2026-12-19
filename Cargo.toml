@@ -16,14 +16,15 @@ edition = "2024"
 # 升级时 gpui-kit 各包取同一发布版，gpui-fast 取该版 gpui-kit `Cargo.toml` 锁定的同一版本。
 # 渲染读取的状态须在 entity / global / ListState / ScrollHandle 内，改了要 notify 读者；
 # 排查界面陈旧时用 `GPUI_VIEW_RETENTION=0`（关复用）/ `GPUI_SCROLL_LAYERS=0`（关滚动图层）对照。
-gpui = { package = "gpui-fast", version = "0.1.20" }
-gpui_platform = { package = "gpui-fast-platform", version = "0.1.20", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
-gpui-base = { version = "0.12.0", default-features = false, features = ["gpui-fast"] }
-gpui-component = { version = "0.12.0", default-features = false, features = ["gpui-fast"] }
-gpui-component-assets = { package = "gpui-kit-assets", version = "0.12.0", default-features = false, features = ["gpui-fast"] }
+gpui = { package = "gpui-fast", version = "0.1.23" }
+# `windows-manifest-provided-by-host`：桌面宿主在 crates/app/build.rs 自己嵌入清单，关掉 gpui-fast-windows 自带的一份（重复清单链接失败）。
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.23", features = ["font-kit", "x11", "wayland", "runtime_shaders", "windows-manifest-provided-by-host"] }
+gpui-base = { version = "1.0.0", default-features = false, features = ["gpui-fast"] }
+gpui-component = { version = "1.0.0", default-features = false, features = ["gpui-fast"] }
+gpui-component-assets = { package = "gpui-kit-assets", version = "1.0.0", default-features = false, features = ["gpui-fast", "bundled"] }
 # GPUI Shell（gpui-kit 的 JS 插件 UI 运行时）：与上面的 gpui-kit 组件同一发布版。关 `webview`（会引入 wry），
 # 保留 `quickjs` 引擎与 `components` 组件目录。其 QuickJS 走 crates.io `quickjs-jit`（engine 插件运行时同用）。
-gpui-shell = { version = "0.12.0", default-features = false, features = ["quickjs", "components", "gpui-fast"] }
+gpui-shell = { version = "1.0.0", default-features = false, features = ["quickjs", "components", "gpui-fast"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1"
 thiserror = "2.0"
@@ -69,14 +70,19 @@ librqbit-utp = { git = "https://github.com/zerx-lab/librqbit-utp", rev = "f6d509
 librqbit-dualstack-sockets = { path = "third_party/librqbit-dualstack-sockets" }
 # TLS 1.2 CBC 的连接级兼容：保留 reqwest 的 DNS/代理/连接池，仅下载 client 显式开启。
 reqwest = { path = "third_party/reqwest" }
-# GPUI 补丁基于上述锁定的发布版；每个副本由 scripts/vendor-patches.py 对照补丁序列校验。
-# 按页滚轮的输入单位与各控件的视口换算须同步升级（#1382）。
-# 上游跟踪：https://github.com/longbridge/gpui-fast/pull/248 和 https://github.com/longbridge/gpui-kit/pull/4476
-gpui-fast = { path = "third_party/gpui-fast" }
-gpui-base = { path = "third_party/gpui-base" }
-gpui-component = { path = "third_party/gpui-component" }
-gpui-shell = { path = "third_party/gpui-shell" }
-gpui-fps = { path = "third_party/gpui-fps" }
+# zerx-lab/gpui-kit 分支 fluxdown/v1.0.0 = 上游 tag v1.0.0（与上面 crates.io 1.0.0 同源）+ 每个补丁一个提交：
+# 按页滚轮按目标视口换算（#1382，上游 PR longbridge/gpui-kit#4909）、IME 提交保留替换范围、
+# 对话框 / 抽屉 / 弹出层入场动画、macOS 10.15 兼容（objc2-app-kit 关默认 feature、IOKit 端口）。
+# 仓库内路径依赖会解析到同一 git 源，所以本仓用到的 Kit 包全部指向同一 rev，避免同名包出现两份。
+# 升级：在新 tag 上 cherry-pick 这些提交、推新分支，改 rev 后 `cargo update -p gpui-base`；上游合入的提交随之丢弃。
+gpui-base = { git = "https://github.com/zerx-lab/gpui-kit", rev = "5cb3dc92f8226344fe7f4a8c146d590c47e8600b" }
+gpui-component = { git = "https://github.com/zerx-lab/gpui-kit", rev = "5cb3dc92f8226344fe7f4a8c146d590c47e8600b" }
+gpui-component-macros = { git = "https://github.com/zerx-lab/gpui-kit", rev = "5cb3dc92f8226344fe7f4a8c146d590c47e8600b" }
+gpui-kit-assets = { git = "https://github.com/zerx-lab/gpui-kit", rev = "5cb3dc92f8226344fe7f4a8c146d590c47e8600b" }
+gpui-shell = { git = "https://github.com/zerx-lab/gpui-kit", rev = "5cb3dc92f8226344fe7f4a8c146d590c47e8600b" }
+gpui-fps = { git = "https://github.com/zerx-lab/gpui-kit", rev = "5cb3dc92f8226344fe7f4a8c146d590c47e8600b" }
+# 以下副本 = crates.io 原样 + third_party/patches/<crate>/*.patch，由 scripts/vendor-patches.py 校验。
+# gpui-fast 发布时把仓库内包名（gpui_platform_windows 等）改成 gpui-fast-*，git 依赖拿不到发布名，只能用副本。
 quickjs-jit-runtime = { path = "third_party/quickjs-jit-runtime" }
 nix = { path = "third_party/nix" }
 gpui-fast-windows = { path = "third_party/gpui-fast-windows" }

@@ -10,7 +10,7 @@ use fluxdown_protocol::{
 };
 use fluxdown_ui_downloads::{SelectionPlan, SelectionView};
 use fluxdown_ui_shell::{AuxiliaryWindowView, auxiliary_window_options};
-use gpui::{App, AppContext as _, WindowBounds, WindowKind, px, size};
+use gpui::{App, AppContext as _, Window, WindowBounds, WindowKind, px, size};
 use gpui_component::Root;
 
 use crate::{
@@ -148,7 +148,7 @@ fn open(cx: &mut App, request: SelectionRequestDto) {
         options.window_bounds = Some(WindowBounds::Windowed(bounds));
     }
 
-    let opened = WindowRegistry::open_or_focus(cx, key, options, move |window, cx| {
+    let build = move |window: &mut Window, cx: &mut App| {
         if !task_name.is_empty() {
             window.set_window_title(&task_name);
         }
@@ -198,8 +198,11 @@ fn open(cx: &mut App, request: SelectionRequestDto) {
             );
         }
         root
-    });
-    if is_bt && let Some(handle) = opened {
+    };
+    WindowRegistry::open_or_focus_then(cx, key, options, build, move |handle, cx| {
+        if !is_bt {
+            return;
+        }
         // 用户建完任务常已切去别的应用（磁力解析也可能要几十秒）：选择窗带倒计时、到期按默认
         // 开始下载，必须让用户看见。请求激活应用并置前；系统可能拒绝抢前台（macOS 协同激活、
         // Windows 前台锁），此时应用原本不在前台就再请求注意（程序坞弹跳 / 任务栏闪烁）。
@@ -213,7 +216,7 @@ fn open(cx: &mut App, request: SelectionRequestDto) {
         }) {
             log::debug!("BT selection window released before activation: {error:#}");
         }
-    }
+    });
 }
 
 /// 从最近快照按 `task_id` 找文件名；找不到（元数据未落地/已删除）返回空串，

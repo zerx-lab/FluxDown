@@ -7,7 +7,7 @@ use fluxdown_ui_settings::{
     UPDATE_PROMPT_WINDOW_HEIGHT, UPDATE_PROMPT_WINDOW_WIDTH, UpdatePromptEvent, UpdatePromptView,
 };
 use fluxdown_ui_shell::{AuxiliaryWindowView, auxiliary_window_options};
-use gpui::{App, AppContext as _, WindowBounds, WindowKind, px, size};
+use gpui::{App, AppContext as _, Window, WindowBounds, WindowKind, px, size};
 use gpui_component::Root;
 
 use crate::{
@@ -39,7 +39,7 @@ pub fn open(cx: &mut App) {
     options.display_id = display_id;
     options.window_bounds = Some(WindowBounds::Windowed(bounds));
 
-    WindowRegistry::open_or_focus(cx, WindowKey::UpdatePrompt, options, move |window, cx| {
+    let build = move |window: &mut Window, cx: &mut App| {
         let view = cx.new(|cx| UpdatePromptView::new(translator.clone(), store, cx));
         let window_view = cx.new(|cx| {
             AuxiliaryWindowView::new(translator.clone(), TITLE_KEY, view.clone().into(), cx)
@@ -54,9 +54,21 @@ pub fn open(cx: &mut App) {
             .detach();
             root
         })
-    });
+    };
 
-    if let Some(handle) = WindowRegistry::handle(cx, &WindowKey::UpdatePrompt)
+    let opened = WindowRegistry::open_or_focus_then(
+        cx,
+        WindowKey::UpdatePrompt,
+        options,
+        build,
+        |handle, cx| {
+            if let Err(error) = handle.update(cx, |_, window, cx| bring_to_front(window, cx)) {
+                log::debug!("view or window released before lifecycle update: {error:#}");
+            }
+        },
+    );
+    if !opened
+        && let Some(handle) = WindowRegistry::handle(cx, &WindowKey::UpdatePrompt)
         && let Err(error) = handle.update(cx, |_, window, cx| bring_to_front(window, cx))
     {
         log::debug!("view or window released before lifecycle update: {error:#}");

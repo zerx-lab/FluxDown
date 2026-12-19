@@ -1,7 +1,7 @@
 // Modified by Longbridge for gpui-fast.
 use crate::{
     AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardLayout, MacKeyboardMapper,
-    MacWindow, events::key_to_menu_equivalent, main_thread_marker, ns_string,
+    MacWindow, NSStringExt, events::key_to_menu_equivalent, main_thread_marker, ns_string,
     pasteboard::Pasteboard, renderer, set_active_window_cursor_style,
     system_notifications::NotificationCommand,
 };
@@ -12,14 +12,13 @@ use ctor::ctor;
 use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
-    Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem,
-    CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap, Menu, MenuItem,
-    OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle,
+    ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap, Menu, MenuItem, OsMenu,
+    OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
     PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType,
-    Task, ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
-    popup::PopupNotSupportedError,
+    Task, ThermalState, WindowAppearance, WindowParams, WindowingRequest,
 };
-use gpui_apple::{
+use gpui_platform_apple::{
     keychain,
     process_info::{self, ProcessInfoObserver},
 };
@@ -41,7 +40,6 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSProcessInfo, NSString, NSURL,
-    NSUTF8StringEncoding,
 };
 use parking_lot::Mutex;
 use semver::Version;
@@ -52,7 +50,7 @@ use std::{
     path::{Path, PathBuf},
     ptr,
     rc::Rc,
-    slice, str,
+    str,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -168,7 +166,6 @@ unsafe fn build_classes() {
 pub struct MacPlatform(Mutex<MacPlatformState>, MainThreadMarker);
 
 pub(crate) struct MacPlatformState {
-    background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     renderer_context: renderer::Context,
@@ -219,16 +216,16 @@ fn native_activation_policy(policy: ActivationPolicy) -> NSApplicationActivation
 impl MacPlatform {
     pub fn new(headless: bool) -> Self {
         let marker = main_thread_marker().expect("Mac platform not created on main thread");
-        let dispatcher = Arc::new(AppleDispatcher::new());
+        let foreground_executor = ForegroundExecutor::new(Arc::new(AppleDispatcher::new()));
 
         #[cfg(feature = "font-kit")]
-        let text_system = Arc::new(gpui_apple::AppleTextSystem::new());
+        let text_system = Arc::new(gpui_platform_apple::AppleTextSystem::new());
 
         #[cfg(not(feature = "font-kit"))]
         let text_system = {
             if !headless {
                 log::warn!(
-                    "gpui_macos was compiled without the `font-kit` feature, so no text will be rendered."
+                    "gpui_platform_macos was compiled without the `font-kit` feature, so no text will be rendered."
                 );
             }
             Arc::new(gpui::NoopTextSystem::new())
@@ -242,8 +239,7 @@ impl MacPlatform {
             activation_policy: ActivationPolicy::Regular,
             application_created: false,
             text_system,
-            background_executor: BackgroundExecutor::new(dispatcher.clone()),
-            foreground_executor: ForegroundExecutor::new(dispatcher),
+            foreground_executor,
             renderer_context: renderer::Context::default(),
             general_pasteboard: Pasteboard::general(),
             find_pasteboard: Pasteboard::find(),
@@ -516,10 +512,6 @@ impl Platform for MacPlatform {
         }
     }
 
-    fn background_executor(&self) -> BackgroundExecutor {
-        self.0.lock().background_executor.clone()
-    }
-
     fn foreground_executor(&self) -> gpui::ForegroundExecutor {
         self.0.lock().foreground_executor.clone()
     }
@@ -615,18 +607,7 @@ impl Platform for MacPlatform {
             .unwrap_or_else(|| std::env::current_exe().unwrap());
 
         // Wait until this process has exited and then re-open this path.
-        let script = r#"
-            while kill -0 $0 2> /dev/null; do
-                sleep 0.1
-            done
-            app_path="$1"
-            shift
-            if (($# > 0)); then
-                open "$app_path" --args "$@"
-            else
-                open "$app_path"
-            fi
-        "#;
+        let script = crate::fast::restart::SCRIPT;
 
         #[allow(
             clippy::disallowed_methods,
@@ -708,7 +689,7 @@ impl Platform for MacPlatform {
     }
 
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        Some(Rc::new(MacDisplay::primary()))
+        MacDisplay::primary().map(|display| Rc::new(display) as Rc<_>)
     }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
@@ -719,23 +700,6 @@ impl Platform for MacPlatform {
 
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().on_displays_changed = Some(callback);
-    }
-
-    #[cfg(feature = "screen-capture")]
-    fn is_screen_capture_supported(&self) -> bool {
-        let min_version = objc2_foundation::NSOperatingSystemVersion {
-            majorVersion: 12,
-            minorVersion: 3,
-            patchVersion: 0,
-        };
-        NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(min_version)
-    }
-
-    #[cfg(feature = "screen-capture")]
-    fn screen_capture_sources(
-        &self,
-    ) -> oneshot::Receiver<Result<Vec<Rc<dyn gpui::ScreenCaptureSource>>>> {
-        crate::screen_capture::get_sources(self.1)
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
@@ -753,31 +717,28 @@ impl Platform for MacPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
-        // Native popups are not implemented on macOS yet. Rejecting lets callers fall back to
-        // gpui's in-window popovers.
-        if let WindowKind::AnchoredPopup(_) = options.kind {
-            return Err(PopupNotSupportedError.into());
-        }
-
-        let (cursor_visible, foreground_executor, background_executor, renderer_context) = {
+        let (cursor_visible, foreground_executor, renderer_context) = {
             let guard = self.0.lock();
             (
                 guard.cursor_visible.clone(),
                 guard.foreground_executor.clone(),
-                guard.background_executor.clone(),
                 guard.renderer_context.clone(),
             )
         };
 
-        Ok(Box::new(MacWindow::open(
+        let is_fullscreen = matches!(options.window_bounds, gpui::WindowBounds::Fullscreen(_));
+        let window = MacWindow::open(
             handle,
             options,
             cursor_visible,
             foreground_executor,
-            background_executor,
             renderer_context,
             self.1,
-        )?))
+        )?;
+        if is_fullscreen {
+            window.toggle_fullscreen();
+        }
+        Ok(Box::new(window))
     }
 
     fn window_appearance(&self) -> WindowAppearance {
@@ -859,7 +820,9 @@ impl Platform for MacPlatform {
             Some(&handler),
         );
 
-        self.background_executor().spawn(async { done_rx.await? })
+        self.foreground_executor()
+            .background_executor()
+            .spawn(async { done_rx.await? })
     }
 
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
@@ -1009,9 +972,8 @@ impl Platform for MacPlatform {
 
     fn reveal_path(&self, path: &Path) {
         let path = path.to_path_buf();
-        self.0
-            .lock()
-            .background_executor
+        self.foreground_executor()
+            .background_executor()
             .spawn(async move {
                 let full_path = NSString::from_str(path.to_str().unwrap_or(""));
                 let root_full_path = NSString::from_str("");
@@ -1023,9 +985,8 @@ impl Platform for MacPlatform {
 
     fn open_with_system(&self, path: &Path) {
         let path = path.to_owned();
-        self.0
-            .lock()
-            .background_executor
+        self.foreground_executor()
+            .background_executor()
             .spawn(async move {
                 #[allow(
                     clippy::disallowed_methods,
@@ -1131,12 +1092,10 @@ impl Platform for MacPlatform {
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
         let mut state = self.0.lock();
         let foreground_executor = state.foreground_executor.clone();
-        let background_executor = state.background_executor.clone();
         state
             .system_notifications
             .send(
                 &foreground_executor,
-                &background_executor,
                 NotificationCommand::Show(notification),
             )
             .detach();
@@ -1145,10 +1104,8 @@ impl Platform for MacPlatform {
     fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
         let mut state = self.0.lock();
         let foreground_executor = state.foreground_executor.clone();
-        let background_executor = state.background_executor.clone();
         state.system_notifications.send(
             &foreground_executor,
-            &background_executor,
             NotificationCommand::Dismiss(gpui::SharedString::from(tag.to_owned())),
         )
     }
@@ -1174,7 +1131,9 @@ impl Platform for MacPlatform {
         unsafe {
             let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
             anyhow::ensure!(!bundle.is_null(), "app is not running inside a bundle");
-            Ok(path_from_objc(msg_send![bundle, bundlePath]))
+            let path: *mut AnyObject = msg_send![bundle, bundlePath];
+            anyhow::ensure!(!path.is_null(), "app bundle has no path");
+            Ok(PathBuf::from(path.to_str()))
         }
     }
 
@@ -1276,7 +1235,8 @@ impl Platform for MacPlatform {
         let url = url.to_string();
         let username = username.to_string();
         let password = password.to_vec();
-        self.background_executor()
+        self.foreground_executor()
+            .background_executor()
             .spawn(async move { Ok(keychain::write_credentials(&url, &username, &password)?) })
     }
 
@@ -1289,32 +1249,28 @@ impl Platform for MacPlatform {
         let url = url.to_string();
         let username = username.to_string();
         let password = password.to_vec();
-        self.background_executor().spawn(async move {
-            Ok(keychain::write_credentials_if_not_exists(
-                &url, &username, &password,
-            )?)
-        })
+        self.foreground_executor()
+            .background_executor()
+            .spawn(async move {
+                Ok(keychain::write_credentials_if_not_exists(
+                    &url, &username, &password,
+                )?)
+            })
     }
 
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
         let url = url.to_string();
-        self.background_executor()
+        self.foreground_executor()
+            .background_executor()
             .spawn(async move { Ok(keychain::read_credentials(&url)?) })
     }
 
     fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
         let url = url.to_string();
-        self.background_executor()
+        self.foreground_executor()
+            .background_executor()
             .spawn(async move { Ok(keychain::delete_credentials(&url)?) })
     }
-}
-
-unsafe fn path_from_objc(path: *mut AnyObject) -> PathBuf {
-    let path = unsafe { &*path.cast::<NSString>() };
-    let len = path.lengthOfBytesUsingEncoding(NSUTF8StringEncoding);
-    let bytes = path.UTF8String().cast::<u8>();
-    let path = str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }).unwrap();
-    PathBuf::from(path)
 }
 
 unsafe fn get_mac_platform(object: &AnyObject) -> &MacPlatform {
@@ -1538,16 +1494,7 @@ extern "C-unwind" fn open_urls(this: &AnyObject, _: Sel, _: *mut AnyObject, urls
             .as_ref()
             .into_iter()
             .flat_map(|urls| urls.iter())
-            .filter_map(|url| {
-                let string = url.absoluteString()?;
-                match CStr::from_ptr(string.UTF8String()).to_str() {
-                    Ok(string) => Some(string.to_string()),
-                    Err(err) => {
-                        log::error!("error converting path to string: {}", err);
-                        None
-                    }
-                }
-            })
+            .filter_map(|url| Some(url.absoluteString()?.to_string()))
             .collect::<Vec<_>>()
     };
     let platform = unsafe { get_mac_platform(this) };

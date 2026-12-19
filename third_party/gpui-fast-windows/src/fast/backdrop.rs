@@ -30,13 +30,13 @@ const SYSTEM_BACKDROP_BUILD: u32 = 22621;
 
 /// Blurs what is behind the window: acrylic where the system backdrop exists,
 /// upstream's accent policy before it.
-pub(crate) fn blur(hwnd: HWND) {
+pub(crate) fn blur(hwnd: HWND, build_number: u32) {
     if has_system_backdrop() {
         // Drop an accent policy an earlier appearance set, so only the backdrop draws.
-        crate::window::set_window_composition_attribute(hwnd, None, 0);
+        crate::window::set_window_composition_attribute(hwnd, build_number, None, 0);
         set_system_backdrop(hwnd, DWMSBT_TRANSIENTWINDOW);
     } else {
-        crate::window::set_window_composition_attribute(hwnd, Some((0, 0, 0, 0)), 4);
+        crate::window::set_window_composition_attribute(hwnd, build_number, Some((0, 0, 0, 0)), 4);
     }
 }
 

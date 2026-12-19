@@ -36,8 +36,8 @@ pub use tooltip::{tooltip_view, truncated_text};
 use fluxdown_ui_theme::active_theme;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Div, ElementId, FontFeatures, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Pixels, SharedString, Styled, div, px,
+    App, Div, ElementId, FontFeatureTag, FontFeatures, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, Pixels, SharedString, Styled, div, px,
 };
 pub use gpui_base::Button;
 use gpui_component::Sizable as _;
@@ -45,7 +45,9 @@ use gpui_component::Sizable as _;
 /// 等宽数字（OpenType `tnum`）：速度、大小、百分比、计数等会刷新的数字统一使用，
 /// 避免比例数字在刷新时左右跳动。
 pub fn tabular_numbers() -> FontFeatures {
-    FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+    // 常量上下文求值：标签非法会在编译期失败，运行期不会 panic。
+    const TNUM: FontFeatureTag = FontFeatureTag::expect_valid(*b"tnum");
+    FontFeatures::new([(TNUM, 1)])
 }
 
 /// 基础按钮的视觉语义。

@@ -1,6 +1,6 @@
 // Auto-generated — add `gpui-kit.d.ts` to your .gitignore.
 //
-// The built-in modules, as TypeScript declarations, for gpui-shell 0.12.0.
+// The built-in modules, as TypeScript declarations, for gpui-shell 1.0.0.
 // Do not edit: gpui-shell rewrites this on every run, in every directory that
 // imports one of them, from the runtime that is about to execute the script. A
 // committed copy could only ever be the stale one.
@@ -273,8 +273,11 @@ declare module "gpui-kit" {
     | "right_center"
     ;
 
-  /** Which pointer button opens a `Popover`. */
-  export type MouseButton = "left" | "right" | "middle";
+  /**
+   * A pointer button, for `on_mouse_down`, `on_mouse_up` and which one opens
+   * a `Popover`. `back` and `forward` are the mouse's side buttons.
+   */
+  export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
 
   /**
    * The script-side context for one host call.
@@ -483,6 +486,8 @@ declare module "gpui-kit" {
     local_position: Point;
     bounds: import("gpui-shell").ElementBounds;
     modifiers: Modifiers;
+    /** The button held during the move, if it is left, right or middle. */
+    pressed_button?: MouseButton;
   }
 
   /**
@@ -588,9 +593,9 @@ declare module "gpui-kit" {
    * this synchronous-looking call.
    *
    * A failed `update` has a bounded shell rollback:
-   * - ordinary reachable properties, including callable objects, are restored only while their post-update descriptors remain legally redefinable or deletable;
+   * - the view instance's own properties are restored only while their post-update descriptors remain legally redefinable or deletable;
    * - shell-owned entities, tasks and nested views newly created by the update are released.
-   * Unsupported mutations include JavaScript private fields and internal slots;
+   * Unsupported mutations include nested objects reached from the instance, JavaScript private fields and internal slots;
    * newly added non-configurable properties; making an existing configurable property non-configurable;
    * and pre-existing native handles explicitly released by update.
    */
@@ -739,6 +744,16 @@ declare module "gpui-kit" {
     on_click<Self extends Element>(this: Self, handler: (event: ClickEvent, cx: Context) => void): Self;
     /** GPUI `InteractiveElement::on_mouse_move`, delivered while this element is hovered. */
     on_mouse_move<Self extends Element>(this: Self, handler: (event: MouseMoveEvent, cx: Context) => void): Self;
+    /**
+     * Every pointer move in the window, wherever the pointer is, with
+     * `local_position` against this element's box: for a drag that keeps
+     * following the pointer after it leaves the element it started on. It only
+     * observes, so the element under the pointer still gets the move, and
+     * `cx.stop_propagation()` has no effect here. Check
+     * `pressed_button` to end a drag whose release happened where no event
+     * reached the window.
+     */
+    on_window_mouse_move<Self extends Element>(this: Self, handler: (event: MouseMoveEvent, cx: Context) => void): Self;
     /** GPUI `InteractiveElement::on_hover`; reports both pointer entry and exit. */
     on_hover<Self extends Element>(this: Self, handler: (hovered: boolean, cx: Context) => void): Self;
     /**
@@ -787,6 +802,16 @@ declare module "gpui-kit" {
       handler: (event: MouseButtonEvent, cx: Context) => void,
     ): Self;
     /**
+     * A release of `button` anywhere in the window, even over another element
+     * that handles it, so a drag that left this element still ends. It only
+     * observes, so the element under the pointer still gets the release, and
+     * `cx.stop_propagation()` has no effect here.
+     */
+    on_window_mouse_up<Self extends Element>(this: Self,
+      button: MouseButton,
+      handler: (event: MouseButtonEvent, cx: Context) => void,
+    ): Self;
+    /**
      * GPUI `InteractiveElement::on_mouse_down_out`: a press anywhere *outside*
      * this element, delivered during the capture phase.
      *
@@ -795,6 +820,20 @@ declare module "gpui-kit" {
      * for any button.
      */
     on_mouse_down_out<Self extends Element>(this: Self, handler: (event: MouseButtonEvent, cx: Context) => void): Self;
+    /**
+     * Paths dropped on this element, as `{ paths }`: files dragged in from the
+     * desktop, or a `drag_paths` source in the same window. Like HTML's `drop`
+     * event, but the paths are absolute strings rather than file handles.
+     * Use on a plain `div`, `h_flex` or `v_flex`.
+     */
+    on_drop<Self extends Element>(this: Self, handler: (event: { paths: string[] }, cx: Context) => void): Self;
+    /**
+     * Makes this element a drag source for `paths`: dragging it shows a small
+     * badge and drops on any `on_drop` in the window. A click that does not
+     * move still reaches `on_click`. Needs a stable `id`. Paths are not
+     * checked; the receiver decides what to do with them.
+     */
+    drag_paths<Self extends Element>(this: Self, paths: string[]): Self;
     /**
      * GPUI `InteractiveElement::on_scroll_wheel`: wheel and trackpad scrolling
      * over this element.
@@ -1158,8 +1197,8 @@ declare module "gpui-kit" {
     /** Scrolls vertically and paints a base-layer scrollbar. */
     overflow_y_scrollbar<Self extends Element>(this: Self): Self;
     /**
-     * A `Scrollbar`'s visibility policy. Omitted, it follows the theme, which
-     * is what every bar painted by `overflow_*_scrollbar` does.
+     * The visibility policy of a `Scrollbar`, or of the bar an
+     * `overflow_*_scrollbar` element paints. Omitted, it follows the theme.
      */
     mode<Self extends Element>(this: Self, value: import("gpui-base").ScrollbarMode): Self;
     /**
@@ -1194,6 +1233,15 @@ declare module "gpui-kit" {
      * the group resize.
      */
     on_resize<Self extends Element>(this: Self, handler: (sizes: number[], cx: Context) => void): Self;
+    /**
+     * `handler(size, cx)` with this element's size in logical pixels, border
+     * included: once after its first layout, then whenever the size changes,
+     * whatever caused it (a window resize, a parent, its own content). Like
+     * the web's `ResizeObserver` with `box: "border-box"`. It runs after
+     * layout, so a `cx.notify()` from it lays out again on the next frame.
+     * Use on a plain `div`, `h_flex` or `v_flex` with a stable `id`.
+     */
+    on_size_change<Self extends Element>(this: Self, handler: (size: { width: number; height: number }, cx: Context) => void): Self;
     /**
      * The orientation a `RadioGroup` or `ToggleGroup` announces.
      *
@@ -1264,6 +1312,25 @@ declare module "gpui-kit" {
     close_delay<Self extends Element>(this: Self, ms: number): Self;
     /** Animates later target changes entirely in native GPUI code. */
     transition<Self extends Element>(this: Self, property: import("gpui-shell").MotionProperty, policy: number | import("gpui-shell").TransitionPolicy): Self;
+    /**
+     * Swings the property between `from` and `to` forever, there and back,
+     * entirely in native GPUI code: the script is not called again to move
+     * it, and it costs nothing while the element is not drawn. It replaces
+     * the element's own value for the property.
+     */
+    loop<Self extends Element>(this: Self, property: import("gpui-shell").MotionProperty, policy: import("gpui-shell").LoopPolicy): Self;
+    /**
+     * Shows one string of `list` after another as the element's text, one
+     * every `interval` milliseconds (at least 16), forever: a text spinner.
+     * Runs in native GPUI code and redraws only when the next string is due.
+     */
+    frames<Self extends Element>(this: Self, list: string[], interval: number): Self;
+    /**
+     * Turns an `svg` once every `duration` milliseconds (at least 100),
+     * linearly, forever: a spinner. Runs in native GPUI code; in the view a
+     * window shows, a step repaints only the spinner, not the view.
+     */
+    spin<Self extends Element>(this: Self, duration: number): Self;
     /** Springs later target changes entirely in native GPUI code. */
     spring<Self extends Element>(this: Self, property: import("gpui-shell").MotionProperty, policy?: import("gpui-shell").SpringPolicy): Self;
 
@@ -21429,7 +21496,8 @@ declare module "gpui-base" {
    * it. Create it in `init()` and hand it to the list with `track_scroll`.
    *
    * A list without one still scrolls, and a `Scrollbar` named after the list
-   * still drives it; this is only needed to scroll it from code.
+   * still drives it; this is only needed to scroll it from code, or to read
+   * where it is.
    */
   export interface VirtualListScrollHandle {
     /**
@@ -21438,6 +21506,20 @@ declare module "gpui-base" {
      */
     scroll_to_item(index: number, strategy?: "top" | "center"): void;
     scroll_to_bottom(): void;
+    /**
+     * How far the list has scrolled from its start, in pixels: `{ x: 0, y: 0 }`
+     * there, never negative. Values are the last layout's; a `scroll_to_*`
+     * request shows here once the list has run it. All zero before the first
+     * frame.
+     */
+    offset(): import("gpui-kit").Point;
+    /** The scrollable extent, in pixels, at least as large as the viewport. */
+    content_size(): import("gpui-kit").Size;
+    /**
+     * The size of the part on screen, in pixels. The list is at its end when
+     * `offset().y + viewport_size().height >= content_size().height - 1`.
+     */
+    viewport_size(): import("gpui-kit").Size;
     /** Releases the handle. Using it afterwards throws. */
     release(): boolean;
   }
@@ -21467,6 +21549,9 @@ declare module "gpui-base" {
     replace_with_token(token: InlineToken): void;
     replace_range_with_token(range: InputRange, token: InlineToken): void;
     set_selected_range(range: InputRange): void;
+    /** The active selection in UTF-16 offsets; `start` equals `end` at a plain caret. */
+    selected_range(): InputRange;
+    /** Replaces the selection with `text`, as typing would (one undo step). */
     replace(text: string): void;
     value(): string;
     /** Plain text, or a content snapshot to restore its tokens as well. */
@@ -21534,6 +21619,9 @@ declare module "gpui-base" {
     replace_with_token(token: InlineToken): void;
     replace_range_with_token(range: InputRange, token: InlineToken): void;
     set_selected_range(range: InputRange): void;
+    /** The active selection in UTF-16 offsets; `start` equals `end` at a plain caret. */
+    selected_range(): InputRange;
+    /** Replaces the selection with `text`, as typing would (one undo step). */
     replace(text: string): void;
     value(): string;
     /** Plain text, or a content snapshot to restore its tokens as well. */
@@ -22107,6 +22195,7 @@ declare module "gpui-component" {
     replace_with_token(token: InlineToken): void;
     replace_range_with_token(range: InputRange, token: InlineToken): void;
     set_selected_range(range: InputRange): void;
+    selected_range(): InputRange;
     replace(text: string): void;
     /** `change`, `submit` (Enter), `focus` or `blur`, as on `gpui-base`'s `InputState`. */
     on(event: "change" | "submit" | "focus" | "blur", handler: (event: InputEvent, cx: Context) => void): boolean;
@@ -22187,6 +22276,7 @@ declare module "gpui-component" {
     replace_with_token(token: InlineToken): void;
     replace_range_with_token(range: InputRange, token: InlineToken): void;
     set_selected_range(range: InputRange): void;
+    selected_range(): InputRange;
     replace(text: string): void;
     /** `change`, `submit` (Enter), `focus` or `blur`, as on `gpui-base`'s `InputState`. */
     on(event: "change" | "submit" | "focus" | "blur", handler: (event: InputEvent, cx: Context) => void): boolean;
@@ -22197,13 +22287,19 @@ declare module "gpui-component" {
    */
   export const TextareaState: { (initial_value?: string): TextareaState; new: (initial_value?: string) => TextareaState };
   /**
-   * Retained source-editor state initialized with local text and a syntax language.
+   * Retained source-editor state initialized with local text and a syntax language. Selection ranges use UTF-16 offsets; `set_tab_size` takes 1 to 16 columns (default 2, spaces) and `hard_tabs` makes Tab insert a tab character.
    */
   export interface EditorState { readonly __gpuiComponentState: unique symbol;
+    value(): string;
+    selected_range(): InputRange;
+    set_selected_range(range: InputRange): void;
+    replace(text: string): void;
+    set_soft_wrap(wrap: boolean): void;
+    set_tab_size(tab_size: number, hard_tabs?: boolean): void;
     /** Releases the state and its subscriptions now rather than with the application. Returns `false` when it was already released; a method called afterwards throws. Not allowed during render. */
     release(): boolean }
   /**
-   * Retained source-editor state initialized with local text and a syntax language.
+   * Retained source-editor state initialized with local text and a syntax language. Selection ranges use UTF-16 offsets; `set_tab_size` takes 1 to 16 columns (default 2, spaces) and `hard_tabs` makes Tab insert a tab character.
    */
   export const EditorState: { (initial_value: string, language?: "rust" | "json"): EditorState; new: (initial_value: string, language?: "rust" | "json") => EditorState };
   /**
@@ -22249,7 +22345,7 @@ declare module "gpui-component" {
   /**
    * A cycling loading spinner.
    */
-  export type SpinnerElement = Omit<NativeElement, "size" | "icon" | "color" | "ease" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SpinnerElement = Omit<NativeElement, "size" | "icon" | "color" | "ease" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the spinner's semantic size.
      */
@@ -22286,6 +22382,22 @@ declare module "gpui-component" {
      * Not available on this component: `Spinner` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Spinner` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Spinner` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Spinner` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Spinner` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A cycling loading spinner.
@@ -22294,7 +22406,7 @@ declare module "gpui-component" {
   /**
    * A horizontal or vertical, solid or dashed separator.
    */
-  export type SeparatorElement = Omit<NativeElement, "label" | "color" | "dashed" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SeparatorElement = Omit<NativeElement, "label" | "color" | "dashed" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Displays text centered over the separator line.
      */
@@ -22327,6 +22439,22 @@ declare module "gpui-component" {
      * Not available on this component: `Separator` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Separator` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Separator` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Separator` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Separator` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A horizontal or vertical, solid or dashed separator.
@@ -22347,7 +22475,7 @@ declare module "gpui-component" {
   /**
    * An animated loading placeholder.
    */
-  export type SkeletonElement = Omit<NativeElement, "secondary" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SkeletonElement = Omit<NativeElement, "secondary" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Uses the secondary skeleton color.
      */
@@ -22372,6 +22500,22 @@ declare module "gpui-component" {
      * Not available on this component: `Skeleton` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Skeleton` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Skeleton` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Skeleton` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Skeleton` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * An animated loading placeholder.
@@ -22380,7 +22524,7 @@ declare module "gpui-component" {
   /**
    * A file or image attachment. Ordinary children are composed into its metadata content slot.
    */
-  export type AttachmentElement = Omit<NativeElement, "status" | "axis" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type AttachmentElement = Omit<NativeElement, "status" | "axis" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the attachment lifecycle status.
      */
@@ -22413,6 +22557,22 @@ declare module "gpui-component" {
      * Not available on this component: `Attachment` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Attachment` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Attachment` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Attachment` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Attachment` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A file or image attachment. Ordinary children are composed into its metadata content slot.
@@ -22421,7 +22581,7 @@ declare module "gpui-component" {
   /**
    * A message bubble whose ordinary children form its visible content.
    */
-  export type BubbleElement = Omit<NativeElement, "alignment" | "variant" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type BubbleElement = Omit<NativeElement, "alignment" | "variant" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the message-edge alignment.
      */
@@ -22450,6 +22610,22 @@ declare module "gpui-component" {
      * Not available on this component: `Bubble` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Bubble` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Bubble` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Bubble` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Bubble` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A message bubble whose ordinary children form its visible content.
@@ -22458,7 +22634,7 @@ declare module "gpui-component" {
   /**
    * A compact conversation status marker with composable children.
    */
-  export type MarkerElement = Omit<NativeElement, "variant" | "loading" | "loading_style" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type MarkerElement = Omit<NativeElement, "variant" | "loading" | "loading_style" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the marker treatment.
      */
@@ -22491,6 +22667,22 @@ declare module "gpui-component" {
      * Not available on this component: `Marker` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Marker` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Marker` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Marker` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Marker` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A compact conversation status marker with composable children.
@@ -22499,7 +22691,7 @@ declare module "gpui-component" {
   /**
    * A message row. Ordinary children are composed into its content slot.
    */
-  export type MessageElement = Omit<NativeElement, "alignment" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type MessageElement = Omit<NativeElement, "alignment" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the sender-edge alignment.
      */
@@ -22524,6 +22716,22 @@ declare module "gpui-component" {
      * Not available on this component: `Message` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Message` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Message` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Message` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Message` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A message row. Ordinary children are composed into its content slot.
@@ -22532,7 +22740,7 @@ declare module "gpui-component" {
   /**
    * Theme-aware animated loading text.
    */
-  export type ShimmerTextElement = Omit<NativeElement, "id" | "duration_ms" | "spread" | "reverse" | "once" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type ShimmerTextElement = Omit<NativeElement, "id" | "duration_ms" | "spread" | "reverse" | "once" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets an explicit stable animation identity.
      */
@@ -22573,6 +22781,22 @@ declare module "gpui-component" {
      * Not available on this component: `ShimmerText` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `ShimmerText` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `ShimmerText` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `ShimmerText` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `ShimmerText` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Theme-aware animated loading text.
@@ -22581,7 +22805,7 @@ declare module "gpui-component" {
   /**
    * A virtualized message transcript with retained scroll and tail-following state.
    */
-  export type MessageScrollerElement = Omit<NativeElement, "scrollbar" | "jump_button" | "jump_button_label" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type MessageScrollerElement = Omit<NativeElement, "scrollbar" | "jump_button" | "jump_button_label" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Enables its virtual-list scrollbar.
      */
@@ -22614,6 +22838,22 @@ declare module "gpui-component" {
      * Not available on this component: `MessageScroller` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `MessageScroller` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `MessageScroller` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `MessageScroller` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `MessageScroller` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A virtualized message transcript with retained scroll and tail-following state.
@@ -22622,7 +22862,7 @@ declare module "gpui-component" {
   /**
    * A stateless empty state. Ordinary children follow the header and content slots.
    */
-  export type EmptyElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type EmptyElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `Empty` does not declare `disabled`, and the runtime refuses it.
      */
@@ -22643,6 +22883,22 @@ declare module "gpui-component" {
      * Not available on this component: `Empty` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Empty` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Empty` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Empty` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Empty` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A stateless empty state. Ordinary children follow the header and content slots.
@@ -22651,7 +22907,7 @@ declare module "gpui-component" {
   /**
    * An independently styled header. Accepts only named media, title, and description slots, in that order.
    */
-  export type EmptyHeaderElement = Omit<NativeElement, "media" | "title" | "description" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type EmptyHeaderElement = Omit<NativeElement, "media" | "title" | "description" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets an EmptyMedia, replacing the previous media.
      */
@@ -22684,6 +22940,22 @@ declare module "gpui-component" {
      * Not available on this component: `EmptyHeader` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyHeader` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyHeader` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyHeader` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyHeader` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * An independently styled header. Accepts only named media, title, and description slots, in that order.
@@ -22692,7 +22964,7 @@ declare module "gpui-component" {
   /**
    * A centered media part accepting arbitrary children such as an icon, avatar, or image.
    */
-  export type EmptyMediaElement = Omit<NativeElement, "variant" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type EmptyMediaElement = Omit<NativeElement, "variant" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the unframed default treatment or a muted icon frame.
      */
@@ -22717,6 +22989,22 @@ declare module "gpui-component" {
      * Not available on this component: `EmptyMedia` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyMedia` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyMedia` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyMedia` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyMedia` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A centered media part accepting arbitrary children such as an icon, avatar, or image.
@@ -22725,7 +23013,7 @@ declare module "gpui-component" {
   /**
    * An independently styled title with arbitrary children.
    */
-  export type EmptyTitleElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type EmptyTitleElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `EmptyTitle` does not declare `disabled`, and the runtime refuses it.
      */
@@ -22746,6 +23034,22 @@ declare module "gpui-component" {
      * Not available on this component: `EmptyTitle` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyTitle` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyTitle` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyTitle` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyTitle` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * An independently styled title with arbitrary children.
@@ -22754,7 +23058,7 @@ declare module "gpui-component" {
   /**
    * An independently styled, wrapping description with arbitrary children.
    */
-  export type EmptyDescriptionElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type EmptyDescriptionElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `EmptyDescription` does not declare `disabled`, and the runtime refuses it.
      */
@@ -22775,6 +23079,22 @@ declare module "gpui-component" {
      * Not available on this component: `EmptyDescription` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyDescription` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyDescription` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyDescription` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyDescription` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * An independently styled, wrapping description with arbitrary children.
@@ -22783,7 +23103,7 @@ declare module "gpui-component" {
   /**
    * An independently styled content column for application-owned controls and actions.
    */
-  export type EmptyContentElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type EmptyContentElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `EmptyContent` does not declare `disabled`, and the runtime refuses it.
      */
@@ -22804,6 +23124,22 @@ declare module "gpui-component" {
      * Not available on this component: `EmptyContent` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyContent` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyContent` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyContent` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `EmptyContent` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * An independently styled content column for application-owned controls and actions.
@@ -22812,7 +23148,7 @@ declare module "gpui-component" {
   /**
    * A shared themed frame. The common input(...) slot accepts InputGroupInput or InputGroupTextarea; addons accumulate in insertion order.
    */
-  export type InputGroupElement = Omit<NativeElement, "addon" | "disabled" | "readonly" | "invalid" | "focus_ring" | "aria_label" | "size" | "selected" | "on_click" | "role" | "transition"> & {
+  export type InputGroupElement = Omit<NativeElement, "addon" | "disabled" | "readonly" | "invalid" | "focus_ring" | "aria_label" | "size" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Appends an InputGroupAddon at its logical side.
      */
@@ -22857,6 +23193,22 @@ declare module "gpui-component" {
      * Not available on this component: `InputGroup` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroup` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroup` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroup` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroup` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A shared themed frame. The common input(...) slot accepts InputGroupInput or InputGroupTextarea; addons accumulate in insertion order.
@@ -22865,7 +23217,7 @@ declare module "gpui-component" {
   /**
    * An aligned addon. Children retain insertion order; direct InputGroupButton children inherit the group disabled state.
    */
-  export type InputGroupAddonElement = Omit<NativeElement, "align" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type InputGroupAddonElement = Omit<NativeElement, "align" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Places the addon relative to the control; default is inline-start.
      */
@@ -22890,6 +23242,22 @@ declare module "gpui-component" {
      * Not available on this component: `InputGroupAddon` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupAddon` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupAddon` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupAddon` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupAddon` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * An aligned addon. Children retain insertion order; direct InputGroupButton children inherit the group disabled state.
@@ -22898,7 +23266,7 @@ declare module "gpui-component" {
   /**
    * A native Button with compact input-group presentation and group disabled inheritance. Defaults to the ghost variant and xsmall size; a button with only an icon is square.
    */
-  export type InputGroupButtonElement = Omit<NativeElement, "disabled" | "on_click" | "label" | "icon" | "aria_label" | "tooltip" | "loading" | "outline" | "size" | "variant" | "selected" | "role" | "transition"> & {
+  export type InputGroupButtonElement = Omit<NativeElement, "disabled" | "on_click" | "label" | "icon" | "aria_label" | "tooltip" | "loading" | "outline" | "size" | "variant" | "selected" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Controls whether this component accepts interaction.
      */
@@ -22951,6 +23319,22 @@ declare module "gpui-component" {
      * Not available on this component: `InputGroupButton` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupButton` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupButton` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupButton` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupButton` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A native Button with compact input-group presentation and group disabled inheritance. Defaults to the ghost variant and xsmall size; a button with only an icon is square.
@@ -22959,7 +23343,7 @@ declare module "gpui-component" {
   /**
    * An unframed single-line input using the existing retained InputState and native editing engine.
    */
-  export type InputGroupInputElement = Omit<NativeElement, "disabled" | "readonly" | "aria_label" | "accessibility_id" | "value" | "placeholder" | "on_change" | "masked" | "content_type" | "token" | "on_token_click" | "on_token_hover" | "selected" | "on_click" | "role" | "transition"> & {
+  export type InputGroupInputElement = Omit<NativeElement, "disabled" | "readonly" | "aria_label" | "accessibility_id" | "value" | "placeholder" | "on_change" | "masked" | "content_type" | "token" | "on_token_click" | "on_token_hover" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Controls whether this component accepts interaction.
      */
@@ -23024,6 +23408,22 @@ declare module "gpui-component" {
      * Not available on this component: `InputGroupInput` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupInput` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupInput` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupInput` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupInput` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * An unframed single-line input using the existing retained InputState and native editing engine.
@@ -23032,7 +23432,7 @@ declare module "gpui-component" {
   /**
    * An unframed multiline input using the existing retained TextareaState and native editing engine.
    */
-  export type InputGroupTextareaElement = Omit<NativeElement, "disabled" | "readonly" | "aria_label" | "accessibility_id" | "value" | "placeholder" | "on_change" | "rows" | "auto_grow" | "token" | "on_token_click" | "on_token_hover" | "selected" | "on_click" | "role" | "transition"> & {
+  export type InputGroupTextareaElement = Omit<NativeElement, "disabled" | "readonly" | "aria_label" | "accessibility_id" | "value" | "placeholder" | "on_change" | "rows" | "auto_grow" | "token" | "on_token_click" | "on_token_hover" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Controls whether this component accepts interaction.
      */
@@ -23097,6 +23497,22 @@ declare module "gpui-component" {
      * Not available on this component: `InputGroupTextarea` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupTextarea` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupTextarea` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupTextarea` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupTextarea` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * An unframed multiline input using the existing retained TextareaState and native editing engine.
@@ -23105,7 +23521,7 @@ declare module "gpui-component" {
   /**
    * Muted text or rich helper content inside an input group.
    */
-  export type InputGroupTextElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type InputGroupTextElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `InputGroupText` does not declare `disabled`, and the runtime refuses it.
      */
@@ -23126,6 +23542,22 @@ declare module "gpui-component" {
      * Not available on this component: `InputGroupText` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupText` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupText` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupText` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `InputGroupText` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Muted text or rich helper content inside an input group.
@@ -23134,7 +23566,7 @@ declare module "gpui-component" {
   /**
    * A stateless command button. Shell disabled, selected, children, style, and on_click operations are honored.
    */
-  export type ButtonElement = Omit<NativeElement, "on_click" | "disabled" | "label" | "accessibility_label" | "tooltip" | "loading" | "size" | "outline" | "primary" | "secondary" | "danger" | "success" | "warning" | "ghost" | "link" | "compact" | "selected" | "role" | "transition"> & {
+  export type ButtonElement = Omit<NativeElement, "on_click" | "disabled" | "label" | "accessibility_label" | "tooltip" | "loading" | "size" | "outline" | "primary" | "secondary" | "danger" | "success" | "warning" | "ghost" | "link" | "compact" | "selected" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Invokes the callback when this component is activated.
      */
@@ -23211,6 +23643,22 @@ declare module "gpui-component" {
      * Not available on this component: `Button` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Button` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Button` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Button` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Button` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A stateless command button. Shell disabled, selected, children, style, and on_click operations are honored.
@@ -23219,7 +23667,7 @@ declare module "gpui-component" {
   /**
    * A controlled stateless boolean control. Provide checked explicitly; boolean change callbacks are not exposed until the shell callback facade can carry values.
    */
-  export type CheckboxElement = Omit<NativeElement, "label" | "tooltip" | "checked" | "size" | "on_change" | "disabled" | "accessibility_label" | "selected" | "on_click" | "role" | "transition"> & {
+  export type CheckboxElement = Omit<NativeElement, "label" | "tooltip" | "checked" | "size" | "on_change" | "disabled" | "accessibility_label" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the visible control label.
      */
@@ -23264,6 +23712,22 @@ declare module "gpui-component" {
      * Not available on this component: `Checkbox` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Checkbox` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Checkbox` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Checkbox` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Checkbox` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A controlled stateless boolean control. Provide checked explicitly; boolean change callbacks are not exposed until the shell callback facade can carry values.
@@ -23272,7 +23736,7 @@ declare module "gpui-component" {
   /**
    * A controlled stateless boolean control. Provide checked explicitly; boolean change callbacks are not exposed until the shell callback facade can carry values.
    */
-  export type SwitchElement = Omit<NativeElement, "label" | "tooltip" | "checked" | "size" | "on_change" | "disabled" | "accessibility_label" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SwitchElement = Omit<NativeElement, "label" | "tooltip" | "checked" | "size" | "on_change" | "disabled" | "accessibility_label" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the visible control label.
      */
@@ -23317,6 +23781,22 @@ declare module "gpui-component" {
      * Not available on this component: `Switch` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Switch` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Switch` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Switch` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Switch` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A controlled stateless boolean control. Provide checked explicitly; boolean change callbacks are not exposed until the shell callback facade can carry values.
@@ -23325,7 +23805,7 @@ declare module "gpui-component" {
   /**
    * A controlled stateless boolean control. Provide checked explicitly; boolean change callbacks are not exposed until the shell callback facade can carry values.
    */
-  export type ToggleElement = Omit<NativeElement, "label" | "tooltip" | "checked" | "size" | "on_change" | "disabled" | "outline" | "selected" | "on_click" | "role" | "transition"> & {
+  export type ToggleElement = Omit<NativeElement, "label" | "tooltip" | "checked" | "size" | "on_change" | "disabled" | "outline" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the visible control label.
      */
@@ -23370,6 +23850,22 @@ declare module "gpui-component" {
      * Not available on this component: `Toggle` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Toggle` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Toggle` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Toggle` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Toggle` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A controlled stateless boolean control. Provide checked explicitly; boolean change callbacks are not exposed until the shell callback facade can carry values.
@@ -23378,7 +23874,7 @@ declare module "gpui-component" {
   /**
    * A count or dot badge positioned over its ordinary children.
    */
-  export type BadgeElement = Omit<NativeElement, "dot" | "count" | "max" | "color" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type BadgeElement = Omit<NativeElement, "dot" | "count" | "max" | "color" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Displays a dot instead of a numeric count.
      */
@@ -23419,6 +23915,22 @@ declare module "gpui-component" {
      * Not available on this component: `Badge` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Badge` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Badge` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Badge` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Badge` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A count or dot badge positioned over its ordinary children.
@@ -23427,7 +23939,7 @@ declare module "gpui-component" {
   /**
    * A compact semantic status tag that renders ordinary children.
    */
-  export type TagElement = Omit<NativeElement, "variant" | "outline" | "rounded_full" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TagElement = Omit<NativeElement, "variant" | "outline" | "rounded_full" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the semantic tag variant.
      */
@@ -23464,6 +23976,22 @@ declare module "gpui-component" {
      * Not available on this component: `Tag` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Tag` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Tag` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Tag` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Tag` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A compact semantic status tag that renders ordinary children.
@@ -23472,7 +24000,7 @@ declare module "gpui-component" {
   /**
    * A text label with optional secondary, masking, and highlight presentation.
    */
-  export type LabelElement = Omit<NativeElement, "on_click" | "disabled" | "secondary" | "masked" | "highlights" | "selected" | "role" | "transition"> & {
+  export type LabelElement = Omit<NativeElement, "on_click" | "disabled" | "secondary" | "masked" | "highlights" | "selected" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Invokes the callback when this component is activated.
      */
@@ -23505,6 +24033,22 @@ declare module "gpui-component" {
      * Not available on this component: `Label` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Label` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Label` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Label` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Label` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A text label with optional secondary, masking, and highlight presentation.
@@ -23513,7 +24057,7 @@ declare module "gpui-component" {
   /**
    * An external-resource link. Ordinary children, shell style, disabled state, and on_click are honored.
    */
-  export type LinkElement = Omit<NativeElement, "on_click" | "disabled" | "href" | "selected" | "role" | "transition"> & {
+  export type LinkElement = Omit<NativeElement, "on_click" | "disabled" | "href" | "selected" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Invokes the callback when this component is activated.
      */
@@ -23538,6 +24082,22 @@ declare module "gpui-component" {
      * Not available on this component: `Link` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Link` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Link` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Link` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Link` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * An external-resource link. Ordinary children, shell style, disabled state, and on_click are honored.
@@ -23546,7 +24106,7 @@ declare module "gpui-component" {
   /**
    * A platform-formatted keyboard shortcut keycap.
    */
-  export type KbdElement = Omit<NativeElement, "appearance" | "outline" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type KbdElement = Omit<NativeElement, "appearance" | "outline" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Controls whether the keystroke uses keycap presentation.
      */
@@ -23575,6 +24135,22 @@ declare module "gpui-component" {
      * Not available on this component: `Kbd` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Kbd` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Kbd` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Kbd` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Kbd` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A platform-formatted keyboard shortcut keycap.
@@ -23583,7 +24159,7 @@ declare module "gpui-component" {
   /**
    * Text that screen readers announce whenever it changes. Keep the id stable.
    */
-  export type LiveRegionElement = Omit<NativeElement, "assertive" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type LiveRegionElement = Omit<NativeElement, "assertive" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Interrupts current speech instead of waiting for it.
      */
@@ -23608,6 +24184,22 @@ declare module "gpui-component" {
      * Not available on this component: `LiveRegion` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `LiveRegion` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `LiveRegion` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `LiveRegion` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `LiveRegion` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Text that screen readers announce whenever it changes. Keep the id stable.
@@ -23616,7 +24208,7 @@ declare module "gpui-component" {
   /**
    * Native retained List backed by an immutable rows snapshot. Each row is lazily rendered; object rows should provide a stable string `id`.
    */
-  export type ListElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type ListElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `List` does not declare `disabled`, and the runtime refuses it.
      */
@@ -23637,6 +24229,22 @@ declare module "gpui-component" {
      * Not available on this component: `List` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `List` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `List` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `List` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `List` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Native retained List backed by an immutable rows snapshot. Each row is lazily rendered; object rows should provide a stable string `id`.
@@ -23645,7 +24253,7 @@ declare module "gpui-component" {
   /**
    * Native retained single-select searchable Combobox backed by immutable `{id,label,disabled?}` snapshots.
    */
-  export type ComboboxElement = Omit<NativeElement, "placeholder" | "search_placeholder" | "searchable" | "disabled" | "menu_width" | "selected" | "on_click" | "role" | "transition"> & {
+  export type ComboboxElement = Omit<NativeElement, "placeholder" | "search_placeholder" | "searchable" | "disabled" | "menu_width" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the text shown while nothing is selected.
      */
@@ -23682,6 +24290,22 @@ declare module "gpui-component" {
      * Not available on this component: `Combobox` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Combobox` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Combobox` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Combobox` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Combobox` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Native retained single-select searchable Combobox backed by immutable `{id,label,disabled?}` snapshots.
@@ -23690,7 +24314,7 @@ declare module "gpui-component" {
   /**
    * Native retained single-value Select backed by immutable `{id,label,disabled?}` snapshots and a lazy row renderer.
    */
-  export type SelectElement = Omit<NativeElement, "placeholder" | "menu_width" | "disabled" | "accessibility_label" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SelectElement = Omit<NativeElement, "placeholder" | "menu_width" | "disabled" | "accessibility_label" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the text shown while nothing is selected.
      */
@@ -23723,6 +24347,22 @@ declare module "gpui-component" {
      * Not available on this component: `Select` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Select` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Select` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Select` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Select` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Native retained single-value Select backed by immutable `{id,label,disabled?}` snapshots and a lazy row renderer.
@@ -23731,7 +24371,7 @@ declare module "gpui-component" {
   /**
    * A real retained native DataTable. Rows are captured as an immutable plain-data snapshot and visible cells are built lazily from (row, column). Style applies to the full-size table host.
    */
-  export type DataTableElement = Omit<NativeElement, "accessibility_label" | "stripe" | "bordered" | "scrollbar_visible" | "row_selectable" | "column_selectable" | "cell_selectable" | "row_header" | "sortable" | "column_resizable" | "column_movable" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type DataTableElement = Omit<NativeElement, "accessibility_label" | "stripe" | "bordered" | "scrollbar_visible" | "row_selectable" | "column_selectable" | "cell_selectable" | "row_header" | "sortable" | "column_resizable" | "column_movable" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Names the table for assistive technology.
      */
@@ -23796,6 +24436,22 @@ declare module "gpui-component" {
      * Not available on this component: `DataTable` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `DataTable` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `DataTable` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `DataTable` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `DataTable` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A real retained native DataTable. Rows are captured as an immutable plain-data snapshot and visible cells are built lazily from (row, column). Style applies to the full-size table host.
@@ -23804,7 +24460,7 @@ declare module "gpui-component" {
   /**
    * A message banner with semantic default, info, success, warning, and error constructors.
    */
-  export type AlertElement = Omit<NativeElement, "title" | "banner" | "visible" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type AlertElement = Omit<NativeElement, "title" | "banner" | "visible" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the alert title.
      */
@@ -23841,6 +24497,22 @@ declare module "gpui-component" {
      * Not available on this component: `Alert` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Alert` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Alert` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Alert` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Alert` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A message banner with semantic default, info, success, warning, and error constructors.
@@ -23865,7 +24537,7 @@ declare module "gpui-component" {
   /**
    * A navigation trail built from an ordered array of labels.
    */
-  export type BreadcrumbElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type BreadcrumbElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `Breadcrumb` does not declare `disabled`, and the runtime refuses it.
      */
@@ -23886,6 +24558,22 @@ declare module "gpui-component" {
      * Not available on this component: `Breadcrumb` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Breadcrumb` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Breadcrumb` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Breadcrumb` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Breadcrumb` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A navigation trail built from an ordered array of labels.
@@ -23894,7 +24582,7 @@ declare module "gpui-component" {
   /**
    * A button that copies a configured string to the system clipboard.
    */
-  export type ClipboardElement = Omit<NativeElement, "value" | "tooltip" | "accessibility_label" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type ClipboardElement = Omit<NativeElement, "value" | "tooltip" | "accessibility_label" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the text copied when the button is pressed.
      */
@@ -23927,6 +24615,22 @@ declare module "gpui-component" {
      * Not available on this component: `Clipboard` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Clipboard` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Clipboard` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Clipboard` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Clipboard` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A button that copies a configured string to the system clipboard.
@@ -23935,7 +24639,7 @@ declare module "gpui-component" {
   /**
    * A titled container for grouping related content.
    */
-  export type GroupBoxElement = Omit<NativeElement, "title" | "variant" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type GroupBoxElement = Omit<NativeElement, "title" | "variant" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the group title.
      */
@@ -23964,6 +24668,22 @@ declare module "gpui-component" {
      * Not available on this component: `GroupBox` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `GroupBox` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `GroupBox` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `GroupBox` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `GroupBox` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A titled container for grouping related content.
@@ -23972,7 +24692,7 @@ declare module "gpui-component" {
   /**
    * An interactive star rating with configurable value and maximum.
    */
-  export type RatingElement = Omit<NativeElement, "disabled" | "value" | "max" | "on_change" | "color" | "size" | "selected" | "on_click" | "role" | "transition"> & {
+  export type RatingElement = Omit<NativeElement, "disabled" | "value" | "max" | "on_change" | "color" | "size" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Controls whether this component accepts interaction.
      */
@@ -24013,6 +24733,22 @@ declare module "gpui-component" {
      * Not available on this component: `Rating` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Rating` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Rating` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Rating` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Rating` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * An interactive star rating with configurable value and maximum.
@@ -24021,7 +24757,7 @@ declare module "gpui-component" {
   /**
    * A three-region status bar; ordinary children fill the center and named left/right slots pin content to each edge.
    */
-  export type StatusBarElement = Omit<NativeElement, "left_content" | "right_content" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type StatusBarElement = Omit<NativeElement, "left_content" | "right_content" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Appends content to the leading region.
      */
@@ -24050,6 +24786,22 @@ declare module "gpui-component" {
      * Not available on this component: `StatusBar` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `StatusBar` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `StatusBar` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `StatusBar` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `StatusBar` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A three-region status bar; ordinary children fill the center and named left/right slots pin content to each edge.
@@ -24058,7 +24810,7 @@ declare module "gpui-component" {
   /**
    * The window title bar, rendered as the first child of the application's root view. It draws the window controls, drags and zooms the window, and lays its children out between the leading edge and the controls; stop mouse-down propagation on interactive children so pressing them does not start a window move.
    */
-  export type TitleBarElement = Omit<NativeElement, "on_close_window" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TitleBarElement = Omit<NativeElement, "on_close_window" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Runs the callback instead of closing the window when the title bar's own close button is clicked. Only Linux draws that button; elsewhere the system owns closing.
      */
@@ -24083,6 +24835,22 @@ declare module "gpui-component" {
      * Not available on this component: `TitleBar` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `TitleBar` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `TitleBar` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `TitleBar` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `TitleBar` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * The window title bar, rendered as the first child of the application's root view. It draws the window controls, drags and zooms the window, and lays its children out between the leading edge and the controls; stop mouse-down propagation on interactive children so pressing them does not start a window move.
@@ -24091,7 +24859,7 @@ declare module "gpui-component" {
   /**
    * A transparent, sizable toolbar container whose controls render in source order.
    */
-  export type ToolbarElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type ToolbarElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `Toolbar` does not declare `disabled`, and the runtime refuses it.
      */
@@ -24112,6 +24880,22 @@ declare module "gpui-component" {
      * Not available on this component: `Toolbar` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Toolbar` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Toolbar` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Toolbar` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Toolbar` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A transparent, sizable toolbar container whose controls render in source order.
@@ -24120,7 +24904,7 @@ declare module "gpui-component" {
   /**
    * A circular avatar with a name-derived fallback.
    */
-  export type AvatarElement = Omit<NativeElement, "name" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type AvatarElement = Omit<NativeElement, "name" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the person's name and generated initials fallback.
      */
@@ -24149,6 +24933,22 @@ declare module "gpui-component" {
      * Not available on this component: `Avatar` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Avatar` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Avatar` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Avatar` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Avatar` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A circular avatar with a name-derived fallback.
@@ -24157,7 +24957,7 @@ declare module "gpui-component" {
   /**
    * A trigger container with optional named `content` reveal content.
    */
-  export type CollapsibleElement = Omit<NativeElement, "open" | "motion_id" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type CollapsibleElement = Omit<NativeElement, "open" | "motion_id" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Controls whether the content slot is revealed.
      */
@@ -24186,6 +24986,22 @@ declare module "gpui-component" {
      * Not available on this component: `Collapsible` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Collapsible` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Collapsible` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Collapsible` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Collapsible` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A trigger container with optional named `content` reveal content.
@@ -24194,7 +25010,7 @@ declare module "gpui-component" {
   /**
    * Controlled page navigation; disabled common behavior is supported.
    */
-  export type PaginationElement = Omit<NativeElement, "disabled" | "current_page" | "total_pages" | "visible_pages" | "on_change" | "compact" | "size" | "selected" | "on_click" | "role" | "transition"> & {
+  export type PaginationElement = Omit<NativeElement, "disabled" | "current_page" | "total_pages" | "visible_pages" | "on_change" | "compact" | "size" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Controls whether this component accepts interaction.
      */
@@ -24239,6 +25055,22 @@ declare module "gpui-component" {
      * Not available on this component: `Pagination` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Pagination` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Pagination` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Pagination` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Pagination` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Controlled page navigation; disabled common behavior is supported.
@@ -24247,7 +25079,7 @@ declare module "gpui-component" {
   /**
    * A linear determinate or indeterminate progress indicator.
    */
-  export type ProgressElement = Omit<NativeElement, "value" | "loading" | "accessibility_label" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type ProgressElement = Omit<NativeElement, "value" | "loading" | "accessibility_label" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets percentage progress; the component clamps it to 0–100.
      */
@@ -24284,6 +25116,22 @@ declare module "gpui-component" {
      * Not available on this component: `Progress` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Progress` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Progress` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Progress` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Progress` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A linear determinate or indeterminate progress indicator.
@@ -24292,7 +25140,7 @@ declare module "gpui-component" {
   /**
    * A controlled radio control; selected and disabled common behavior is supported.
    */
-  export type RadioElement = Omit<NativeElement, "label" | "accessibility_label" | "checked" | "tab_stop" | "size" | "on_change" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type RadioElement = Omit<NativeElement, "label" | "accessibility_label" | "checked" | "tab_stop" | "size" | "on_change" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the visible label.
      */
@@ -24337,6 +25185,22 @@ declare module "gpui-component" {
      * Not available on this component: `Radio` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Radio` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Radio` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Radio` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Radio` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A controlled radio control; selected and disabled common behavior is supported.
@@ -24345,7 +25209,7 @@ declare module "gpui-component" {
   /**
    * An accordion part accepted only as a direct Accordion child.
    */
-  export type AccordionItemElement = Omit<NativeElement, "title" | "open" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type AccordionItemElement = Omit<NativeElement, "title" | "open" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the interactive title row element.
      */
@@ -24374,6 +25238,22 @@ declare module "gpui-component" {
      * Not available on this component: `AccordionItem` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `AccordionItem` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `AccordionItem` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `AccordionItem` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `AccordionItem` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * An accordion part accepted only as a direct Accordion child.
@@ -24382,7 +25262,7 @@ declare module "gpui-component" {
   /**
    * A typed accordion container accepting only AccordionItem children. Toggle callbacks are not exposed: the real component requires a Send + Sync handler, while shell callbacks are runtime-local.
    */
-  export type AccordionElement = Omit<NativeElement, "multiple" | "bordered" | "size" | "on_toggle" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type AccordionElement = Omit<NativeElement, "multiple" | "bordered" | "size" | "on_toggle" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Allows multiple items to remain open.
      */
@@ -24419,6 +25299,22 @@ declare module "gpui-component" {
      * Not available on this component: `Accordion` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Accordion` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Accordion` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Accordion` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Accordion` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed accordion container accepting only AccordionItem children. Toggle callbacks are not exposed: the real component requires a Send + Sync handler, while shell callbacks are runtime-local.
@@ -24427,7 +25323,7 @@ declare module "gpui-component" {
   /**
    * A controlled radio set accepting only registered Radio children.
    */
-  export type RadioGroupElement = Omit<NativeElement, "selected_index" | "disabled" | "on_change" | "selected" | "on_click" | "role" | "transition"> & {
+  export type RadioGroupElement = Omit<NativeElement, "selected_index" | "disabled" | "on_change" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Controls the selected zero-based radio index.
      */
@@ -24456,6 +25352,22 @@ declare module "gpui-component" {
      * Not available on this component: `RadioGroup` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `RadioGroup` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `RadioGroup` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `RadioGroup` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `RadioGroup` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A controlled radio set accepting only registered Radio children.
@@ -24468,7 +25380,7 @@ declare module "gpui-component" {
   /**
    * A tab accepted only as a direct TabBar child.
    */
-  export type TabElement = Omit<NativeElement, "label" | "aria_label" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TabElement = Omit<NativeElement, "label" | "aria_label" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the visible tab label.
      */
@@ -24497,6 +25409,22 @@ declare module "gpui-component" {
      * Not available on this component: `Tab` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Tab` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Tab` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Tab` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Tab` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A tab accepted only as a direct TabBar child.
@@ -24505,7 +25433,7 @@ declare module "gpui-component" {
   /**
    * A typed tab list accepting only Tab children; Tabs is a deprecated alias.
    */
-  export type TabBarElement = Omit<NativeElement, "selected_index" | "variant" | "menu" | "size" | "on_change" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TabBarElement = Omit<NativeElement, "selected_index" | "variant" | "menu" | "size" | "on_change" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Controls the selected zero-based tab index.
      */
@@ -24546,6 +25474,22 @@ declare module "gpui-component" {
      * Not available on this component: `TabBar` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `TabBar` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `TabBar` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `TabBar` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `TabBar` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed tab list accepting only Tab children; Tabs is a deprecated alias.
@@ -24559,7 +25503,7 @@ declare module "gpui-component" {
   /**
    * A step part accepted only as a direct Stepper child.
    */
-  export type StepperItemElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type StepperItemElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Disables this step independently of its parent.
      */
@@ -24580,6 +25524,22 @@ declare module "gpui-component" {
      * Not available on this component: `StepperItem` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `StepperItem` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `StepperItem` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `StepperItem` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `StepperItem` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A step part accepted only as a direct Stepper child.
@@ -24588,7 +25548,7 @@ declare module "gpui-component" {
   /**
    * A typed progress stepper accepting only StepperItem children.
    */
-  export type StepperElement = Omit<NativeElement, "selected_index" | "vertical" | "text_center" | "disabled" | "size" | "on_change" | "selected" | "on_click" | "role" | "transition"> & {
+  export type StepperElement = Omit<NativeElement, "selected_index" | "vertical" | "text_center" | "disabled" | "size" | "on_change" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Controls the current zero-based step.
      */
@@ -24629,6 +25589,22 @@ declare module "gpui-component" {
      * Not available on this component: `Stepper` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Stepper` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Stepper` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Stepper` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Stepper` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed progress stepper accepting only StepperItem children.
@@ -24637,7 +25613,7 @@ declare module "gpui-component" {
   /**
    * A real gpui-component Button trigger with a managed text tooltip.
    */
-  export type TooltipElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TooltipElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `Tooltip` does not declare `disabled`, and the runtime refuses it.
      */
@@ -24658,6 +25634,22 @@ declare module "gpui-component" {
      * Not available on this component: `Tooltip` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Tooltip` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Tooltip` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Tooltip` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Tooltip` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A real gpui-component Button trigger with a managed text tooltip.
@@ -24666,7 +25658,7 @@ declare module "gpui-component" {
   /**
    * Typed application-menu action data.
    */
-  export type MenuItemElement = Omit<NativeElement, "disabled" | "checked" | "selected" | "on_click" | "role" | "transition"> & {
+  export type MenuItemElement = Omit<NativeElement, "disabled" | "checked" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets native menu item state.
      */
@@ -24691,6 +25683,22 @@ declare module "gpui-component" {
      * Not available on this component: `MenuItem` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `MenuItem` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `MenuItem` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `MenuItem` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `MenuItem` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Typed application-menu action data.
@@ -24699,7 +25707,7 @@ declare module "gpui-component" {
   /**
    * Typed application-menu separator data.
    */
-  export type MenuSeparatorElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type MenuSeparatorElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `MenuSeparator` does not declare `disabled`, and the runtime refuses it.
      */
@@ -24720,6 +25728,22 @@ declare module "gpui-component" {
      * Not available on this component: `MenuSeparator` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `MenuSeparator` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `MenuSeparator` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `MenuSeparator` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `MenuSeparator` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Typed application-menu separator data.
@@ -24728,7 +25752,7 @@ declare module "gpui-component" {
   /**
    * Typed top-level application menu data.
    */
-  export type MenuElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type MenuElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Disables the whole menu.
      */
@@ -24749,6 +25773,22 @@ declare module "gpui-component" {
      * Not available on this component: `Menu` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Menu` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Menu` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Menu` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Menu` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Typed top-level application menu data.
@@ -24757,7 +25797,7 @@ declare module "gpui-component" {
   /**
    * A generation-owned native and in-window application menu bar.
    */
-  export type MenuBarElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type MenuBarElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `MenuBar` does not declare `disabled`, and the runtime refuses it.
      */
@@ -24778,6 +25818,22 @@ declare module "gpui-component" {
      * Not available on this component: `MenuBar` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `MenuBar` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `MenuBar` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `MenuBar` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `MenuBar` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A generation-owned native and in-window application menu bar.
@@ -24786,7 +25842,7 @@ declare module "gpui-component" {
   /**
    * Typed native tree data item with a Tree-wide unique id, nested TreeItem children, and initial expanded/disabled state; style is rejected.
    */
-  export type TreeItemElement = Omit<NativeElement, "expanded" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TreeItemElement = Omit<NativeElement, "expanded" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets native tree item state.
      */
@@ -24811,6 +25867,22 @@ declare module "gpui-component" {
      * Not available on this component: `TreeItem` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `TreeItem` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `TreeItem` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `TreeItem` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `TreeItem` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Typed native tree data item with a Tree-wide unique id, nested TreeItem children, and initial expanded/disabled state; style is rejected.
@@ -24819,7 +25891,7 @@ declare module "gpui-component" {
   /**
    * Native retained tree keyed only by a stable id that must be unique among Trees in the same window; label/structure/disabled data syncs by unique item id while native expansion, selection, focus, and scroll state persist.
    */
-  export type TreeElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TreeElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `Tree` does not declare `disabled`, and the runtime refuses it.
      */
@@ -24840,6 +25912,22 @@ declare module "gpui-component" {
      * Not available on this component: `Tree` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Tree` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Tree` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Tree` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Tree` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Native retained tree keyed only by a stable id that must be unique among Trees in the same window; label/structure/disabled data syncs by unique item id while native expansion, selection, focus, and scroll state persist.
@@ -24848,7 +25936,7 @@ declare module "gpui-component" {
   /**
    * Typed native CommandItem data. Action strings map to ShellAction; style and ordinary/typed children are rejected. Named content(element) is a repeatable lazy row factory.
    */
-  export type CommandItemElement = Omit<NativeElement, "disabled" | "keyword" | "checked" | "action" | "selected" | "on_click" | "role" | "transition"> & {
+  export type CommandItemElement = Omit<NativeElement, "disabled" | "keyword" | "checked" | "action" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets common disabled state.
      */
@@ -24881,6 +25969,22 @@ declare module "gpui-component" {
      * Not available on this component: `CommandItem` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `CommandItem` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `CommandItem` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `CommandItem` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `CommandItem` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Typed native CommandItem data. Action strings map to ShellAction; style and ordinary/typed children are rejected. Named content(element) is a repeatable lazy row factory.
@@ -24889,7 +25993,7 @@ declare module "gpui-component" {
   /**
    * Typed native CommandGroup data accepting only CommandItem children; style is rejected.
    */
-  export type CommandGroupElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type CommandGroupElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `CommandGroup` does not declare `disabled`, and the runtime refuses it.
      */
@@ -24910,6 +26014,22 @@ declare module "gpui-component" {
      * Not available on this component: `CommandGroup` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `CommandGroup` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `CommandGroup` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `CommandGroup` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `CommandGroup` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Typed native CommandGroup data accepting only CommandItem children; style is rejected.
@@ -24918,7 +26038,7 @@ declare module "gpui-component" {
   /**
    * Typed Command separator data; style and children are rejected.
    */
-  export type CommandSeparatorElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type CommandSeparatorElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `CommandSeparator` does not declare `disabled`, and the runtime refuses it.
      */
@@ -24939,6 +26059,22 @@ declare module "gpui-component" {
      * Not available on this component: `CommandSeparator` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `CommandSeparator` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `CommandSeparator` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `CommandSeparator` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `CommandSeparator` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Typed Command separator data; style and children are rejected.
@@ -24947,7 +26083,7 @@ declare module "gpui-component" {
   /**
    * Styled retained native Command palette consuming CommandItem, CommandGroup and CommandSeparator in exact order. Named header/footer elements are repeatable lazy factories; native empty content remains unavailable because the shell has no common empty(element) named-slot route.
    */
-  export type CommandElement = Omit<NativeElement, "searchable" | "filterable" | "bordered" | "placeholder" | "max_height" | "on_query" | "on_select" | "on_confirm" | "on_cancel" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type CommandElement = Omit<NativeElement, "searchable" | "filterable" | "bordered" | "placeholder" | "max_height" | "on_query" | "on_select" | "on_confirm" | "on_cancel" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets native Command behavior.
      */
@@ -25004,6 +26140,22 @@ declare module "gpui-component" {
      * Not available on this component: `Command` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Command` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Command` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Command` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Command` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Styled retained native Command palette consuming CommandItem, CommandGroup and CommandSeparator in exact order. Named header/footer elements are repeatable lazy factories; native empty content remains unavailable because the shell has no common empty(element) named-slot route.
@@ -25012,7 +26164,7 @@ declare module "gpui-component" {
   /**
    * Typed native-menu item data with last-call-wins checked/action; disabled+checked is rejected because the native API cannot express it. ShellAction dispatches selection.
    */
-  export type NativeMenuItemElement = Omit<NativeElement, "disabled" | "checked" | "action" | "selected" | "on_click" | "role" | "transition"> & {
+  export type NativeMenuItemElement = Omit<NativeElement, "disabled" | "checked" | "action" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Disables the native menu item.
      */
@@ -25041,6 +26193,22 @@ declare module "gpui-component" {
      * Not available on this component: `NativeMenuItem` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `NativeMenuItem` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `NativeMenuItem` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `NativeMenuItem` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `NativeMenuItem` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Typed native-menu item data with last-call-wins checked/action; disabled+checked is rejected because the native API cannot express it. ShellAction dispatches selection.
@@ -25049,7 +26217,7 @@ declare module "gpui-component" {
   /**
    * Typed native-menu separator data.
    */
-  export type NativeMenuSeparatorElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type NativeMenuSeparatorElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `NativeMenuSeparator` does not declare `disabled`, and the runtime refuses it.
      */
@@ -25070,6 +26238,22 @@ declare module "gpui-component" {
      * Not available on this component: `NativeMenuSeparator` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `NativeMenuSeparator` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `NativeMenuSeparator` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `NativeMenuSeparator` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `NativeMenuSeparator` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Typed native-menu separator data.
@@ -25078,7 +26262,7 @@ declare module "gpui-component" {
   /**
    * A real Button trigger that shows an OS NativeMenu (or fallback) in a keyed event effect. Last on_effect_error wins; typed item selection dispatches ShellAction.
    */
-  export type NativeMenuTriggerElement = Omit<NativeElement, "disabled" | "on_effect_error" | "selected" | "on_click" | "role" | "transition"> & {
+  export type NativeMenuTriggerElement = Omit<NativeElement, "disabled" | "on_effect_error" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Disables the native menu trigger.
      */
@@ -25103,6 +26287,22 @@ declare module "gpui-component" {
      * Not available on this component: `NativeMenuTrigger` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `NativeMenuTrigger` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `NativeMenuTrigger` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `NativeMenuTrigger` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `NativeMenuTrigger` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A real Button trigger that shows an OS NativeMenu (or fallback) in a keyed event effect. Last on_effect_error wins; typed item selection dispatches ShellAction.
@@ -25111,7 +26311,7 @@ declare module "gpui-component" {
   /**
    * A real button-triggered native window effect; on_effect_error receives asynchronous effect failures.
    */
-  export type DialogElement = Omit<NativeElement, "title" | "on_ok" | "on_cancel" | "on_close" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type DialogElement = Omit<NativeElement, "title" | "on_ok" | "on_cancel" | "on_close" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Configures this native window effect.
      */
@@ -25148,6 +26348,22 @@ declare module "gpui-component" {
      * Not available on this component: `Dialog` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Dialog` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Dialog` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Dialog` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Dialog` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A real button-triggered native window effect; on_effect_error receives asynchronous effect failures.
@@ -25156,7 +26372,7 @@ declare module "gpui-component" {
   /**
    * A real button-triggered native window effect; on_effect_error receives asynchronous effect failures.
    */
-  export type AlertDialogElement = Omit<NativeElement, "title" | "description" | "show_cancel" | "on_ok" | "on_cancel" | "on_close" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type AlertDialogElement = Omit<NativeElement, "title" | "description" | "show_cancel" | "on_ok" | "on_cancel" | "on_close" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Configures this native window effect.
      */
@@ -25201,6 +26417,22 @@ declare module "gpui-component" {
      * Not available on this component: `AlertDialog` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `AlertDialog` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `AlertDialog` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `AlertDialog` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `AlertDialog` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A real button-triggered native window effect; on_effect_error receives asynchronous effect failures.
@@ -25209,7 +26441,7 @@ declare module "gpui-component" {
   /**
    * A real button-triggered native window effect; on_effect_error receives asynchronous effect failures.
    */
-  export type SheetElement = Omit<NativeElement, "title" | "placement" | "on_close" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SheetElement = Omit<NativeElement, "title" | "placement" | "on_close" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Configures this native window effect.
      */
@@ -25242,6 +26474,22 @@ declare module "gpui-component" {
      * Not available on this component: `Sheet` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Sheet` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Sheet` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Sheet` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Sheet` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A real button-triggered native window effect; on_effect_error receives asynchronous effect failures.
@@ -25250,7 +26498,7 @@ declare module "gpui-component" {
   /**
    * A real button-triggered native window effect; on_effect_error receives asynchronous effect failures.
    */
-  export type NotificationElement = Omit<NativeElement, "title" | "message" | "type" | "on_click" | "on_close" | "autohide" | "disabled" | "selected" | "role" | "transition"> & {
+  export type NotificationElement = Omit<NativeElement, "title" | "message" | "type" | "on_click" | "on_close" | "autohide" | "disabled" | "selected" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Configures this native window effect.
      */
@@ -25291,6 +26539,22 @@ declare module "gpui-component" {
      * Not available on this component: `Notification` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Notification` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Notification` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Notification` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Notification` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A real button-triggered native window effect; on_effect_error receives asynchronous effect failures.
@@ -25299,7 +26563,7 @@ declare module "gpui-component" {
   /**
    * A hover-triggered card. Supply trigger_element(element) and lazy content(element).
    */
-  export type HoverCardElement = Omit<NativeElement, "trigger_element" | "card_anchor" | "open_delay" | "close_delay" | "appearance" | "on_open_change" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type HoverCardElement = Omit<NativeElement, "trigger_element" | "card_anchor" | "open_delay" | "close_delay" | "appearance" | "on_open_change" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the element that owns the hover interaction.
      */
@@ -25344,6 +26608,22 @@ declare module "gpui-component" {
      * Not available on this component: `HoverCard` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `HoverCard` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `HoverCard` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `HoverCard` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `HoverCard` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A hover-triggered card. Supply trigger_element(element) and lazy content(element).
@@ -25352,7 +26632,7 @@ declare module "gpui-component" {
   /**
    * A button-triggered popover with lazy content(element).
    */
-  export type PopoverElement = Omit<NativeElement, "card_anchor" | "default_open" | "open" | "appearance" | "overlay_closable" | "on_open_change" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type PopoverElement = Omit<NativeElement, "card_anchor" | "default_open" | "open" | "appearance" | "overlay_closable" | "on_open_change" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Positions the popover relative to its trigger.
      */
@@ -25397,6 +26677,22 @@ declare module "gpui-component" {
      * Not available on this component: `Popover` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Popover` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Popover` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Popover` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Popover` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A button-triggered popover with lazy content(element).
@@ -25405,7 +26701,7 @@ declare module "gpui-component" {
   /**
    * A button-triggered native popup menu containing closed command items.
    */
-  export type DropdownMenuElement = Omit<NativeElement, "item" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type DropdownMenuElement = Omit<NativeElement, "item" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Appends a command item in script order.
      */
@@ -25430,6 +26726,22 @@ declare module "gpui-component" {
      * Not available on this component: `DropdownMenu` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `DropdownMenu` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `DropdownMenu` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `DropdownMenu` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `DropdownMenu` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A button-triggered native popup menu containing closed command items.
@@ -25438,7 +26750,7 @@ declare module "gpui-component" {
   /**
    * A retained single-line text field.
    */
-  export type InputElement = Omit<NativeElement, "aria_label" | "disabled" | "token" | "on_token_click" | "on_token_hover" | "on_change" | "selected" | "on_click" | "role" | "transition"> & {
+  export type InputElement = Omit<NativeElement, "aria_label" | "disabled" | "token" | "on_token_click" | "on_token_hover" | "on_change" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the name announced by accessibility clients.
      */
@@ -25479,6 +26791,22 @@ declare module "gpui-component" {
      * Not available on this component: `Input` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Input` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Input` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Input` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Input` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A retained single-line text field.
@@ -25487,7 +26815,7 @@ declare module "gpui-component" {
   /**
    * A retained numeric text field with increment and decrement controls.
    */
-  export type NumberInputElement = Omit<NativeElement, "placeholder" | "accessibility_label" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type NumberInputElement = Omit<NativeElement, "placeholder" | "accessibility_label" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the empty-value prompt shown by the control.
      */
@@ -25516,6 +26844,22 @@ declare module "gpui-component" {
      * Not available on this component: `NumberInput` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `NumberInput` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `NumberInput` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `NumberInput` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `NumberInput` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A retained numeric text field with increment and decrement controls.
@@ -25524,7 +26868,7 @@ declare module "gpui-component" {
   /**
    * A retained fixed-length one-time-password field. Shell styles apply to its dedicated wrapper because OtpInput itself is not Styled; ordinary children are rejected.
    */
-  export type OtpInputElement = Omit<NativeElement, "groups" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type OtpInputElement = Omit<NativeElement, "groups" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Splits the fixed-length code into the requested number of visual groups.
      */
@@ -25549,6 +26893,22 @@ declare module "gpui-component" {
      * Not available on this component: `OtpInput` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `OtpInput` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `OtpInput` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `OtpInput` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `OtpInput` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A retained fixed-length one-time-password field. Shell styles apply to its dedicated wrapper because OtpInput itself is not Styled; ordinary children are rejected.
@@ -25557,7 +26917,7 @@ declare module "gpui-component" {
   /**
    * A retained numeric slider using SliderState defaults.
    */
-  export type SliderElement = Omit<NativeElement, "vertical" | "reverse" | "accessibility_label" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SliderElement = Omit<NativeElement, "vertical" | "reverse" | "accessibility_label" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Uses a vertical track instead of the default horizontal track.
      */
@@ -25590,6 +26950,22 @@ declare module "gpui-component" {
      * Not available on this component: `Slider` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Slider` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Slider` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Slider` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Slider` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A retained numeric slider using SliderState defaults.
@@ -25598,7 +26974,7 @@ declare module "gpui-component" {
   /**
    * A retained color picker with preview and commit behavior.
    */
-  export type ColorPickerElement = Omit<NativeElement, "label" | "accessibility_label" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type ColorPickerElement = Omit<NativeElement, "label" | "accessibility_label" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the visible label above the picker.
      */
@@ -25627,6 +27003,22 @@ declare module "gpui-component" {
      * Not available on this component: `ColorPicker` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `ColorPicker` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `ColorPicker` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `ColorPicker` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `ColorPicker` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A retained color picker with preview and commit behavior.
@@ -25635,7 +27027,7 @@ declare module "gpui-component" {
   /**
    * A retained calendar for date navigation and selection.
    */
-  export type CalendarElement = Omit<NativeElement, "number_of_months" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type CalendarElement = Omit<NativeElement, "number_of_months" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the positive number of adjacent months to display.
      */
@@ -25660,6 +27052,22 @@ declare module "gpui-component" {
      * Not available on this component: `Calendar` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Calendar` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Calendar` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Calendar` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Calendar` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A retained calendar for date navigation and selection.
@@ -25668,7 +27076,7 @@ declare module "gpui-component" {
   /**
    * A retained single-date picker backed by an internal calendar.
    */
-  export type DatePickerElement = Omit<NativeElement, "placeholder" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type DatePickerElement = Omit<NativeElement, "placeholder" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the empty-value prompt shown by the control.
      */
@@ -25693,6 +27101,22 @@ declare module "gpui-component" {
      * Not available on this component: `DatePicker` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `DatePicker` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `DatePicker` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `DatePicker` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `DatePicker` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A retained single-date picker backed by an internal calendar.
@@ -25701,7 +27125,7 @@ declare module "gpui-component" {
   /**
    * A retained segmented time-of-day field edited from the keyboard.
    */
-  export type TimeFieldElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TimeFieldElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Controls whether the form control accepts interaction.
      */
@@ -25722,6 +27146,22 @@ declare module "gpui-component" {
      * Not available on this component: `TimeField` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `TimeField` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `TimeField` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `TimeField` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `TimeField` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A retained segmented time-of-day field edited from the keyboard.
@@ -25730,7 +27170,7 @@ declare module "gpui-component" {
   /**
    * A retained native multi-line text editor. Shell style and common disabled state are honored; children are rejected.
    */
-  export type TextareaElement = Omit<NativeElement, "disabled" | "appearance" | "bordered" | "readonly" | "aria_label" | "token" | "on_token_click" | "on_token_hover" | "on_change" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TextareaElement = Omit<NativeElement, "disabled" | "appearance" | "bordered" | "readonly" | "aria_label" | "token" | "on_token_click" | "on_token_hover" | "on_change" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the common disabled state.
      */
@@ -25783,6 +27223,22 @@ declare module "gpui-component" {
      * Not available on this component: `Textarea` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Textarea` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Textarea` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Textarea` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Textarea` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A retained native multi-line text editor. Shell style and common disabled state are honored; children are rejected.
@@ -25791,7 +27247,7 @@ declare module "gpui-component" {
   /**
    * A typed resizable panel accepting ordinary children and shell style.
    */
-  export type ResizablePanelElement = Omit<NativeElement, "visible" | "size" | "size_range" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type ResizablePanelElement = Omit<NativeElement, "visible" | "size" | "size_range" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets panel visibility.
      */
@@ -25824,6 +27280,22 @@ declare module "gpui-component" {
      * Not available on this component: `ResizablePanel` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `ResizablePanel` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `ResizablePanel` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `ResizablePanel` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `ResizablePanel` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed resizable panel accepting ordinary children and shell style.
@@ -25832,7 +27304,7 @@ declare module "gpui-component" {
   /**
    * A typed native resizable group accepting only ResizablePanel children. It owns keyed state internally.
    */
-  export type ResizableElement = Omit<NativeElement, "axis" | "cross_size" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type ResizableElement = Omit<NativeElement, "axis" | "cross_size" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the resize axis.
      */
@@ -25861,6 +27333,22 @@ declare module "gpui-component" {
      * Not available on this component: `Resizable` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Resizable` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Resizable` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Resizable` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Resizable` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed native resizable group accepting only ResizablePanel children. It owns keyed state internally.
@@ -25869,7 +27357,7 @@ declare module "gpui-component" {
   /**
    * A local image loaded only from a relative path beneath the application asset root. URLs, absolute paths, traversal, and children are rejected; shell style is honored.
    */
-  export type ImageElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type ImageElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `Image` does not declare `disabled`, and the runtime refuses it.
      */
@@ -25890,6 +27378,22 @@ declare module "gpui-component" {
      * Not available on this component: `Image` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Image` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Image` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Image` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Image` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A local image loaded only from a relative path beneath the application asset root. URLs, absolute paths, traversal, and children are rejected; shell style is honored.
@@ -25898,7 +27402,7 @@ declare module "gpui-component" {
   /**
    * A retained native source editor. Shell style and common disabled state are honored; children are rejected.
    */
-  export type EditorElement = Omit<NativeElement, "disabled" | "appearance" | "bordered" | "readonly" | "aria_label" | "selected" | "on_click" | "role" | "transition"> & {
+  export type EditorElement = Omit<NativeElement, "disabled" | "appearance" | "bordered" | "readonly" | "aria_label" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Disables the editor.
      */
@@ -25935,6 +27439,22 @@ declare module "gpui-component" {
      * Not available on this component: `Editor` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Editor` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Editor` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Editor` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Editor` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A retained native source editor. Shell style and common disabled state are honored; children are rejected.
@@ -25943,7 +27463,7 @@ declare module "gpui-component" {
   /**
    * A readonly patch viewer for one or more files. Shell style is honored; children are rejected.
    */
-  export type DiffElement = Omit<NativeElement, "line_number" | "syntax_highlight" | "header_visible" | "change_background" | "soft_wrap" | "hunk_separator" | "change_indicator" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type DiffElement = Omit<NativeElement, "line_number" | "syntax_highlight" | "header_visible" | "change_background" | "soft_wrap" | "hunk_separator" | "change_indicator" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Shows line numbers.
      */
@@ -25992,6 +27512,22 @@ declare module "gpui-component" {
      * Not available on this component: `Diff` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Diff` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Diff` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Diff` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Diff` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A readonly patch viewer for one or more files. Shell style is honored; children are rejected.
@@ -26000,7 +27536,7 @@ declare module "gpui-component" {
   /**
    * Adapter wrapper for ScrollableElement overflow behavior. It shares a retained native handle, accepts ordinary children and shell style, and defaults to vertical scrolling.
    */
-  export type ScrollElement = Omit<NativeElement, "scroll_axis" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type ScrollElement = Omit<NativeElement, "scroll_axis" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Selects the native scroll axes.
      */
@@ -26025,6 +27561,22 @@ declare module "gpui-component" {
      * Not available on this component: `Scroll` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Scroll` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Scroll` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Scroll` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Scroll` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Adapter wrapper for ScrollableElement overflow behavior. It shares a retained native handle, accepts ordinary children and shell style, and defaults to vertical scrolling.
@@ -26033,7 +27585,7 @@ declare module "gpui-component" {
   /**
    * The real native low-level Scrollbar sharing a retained handle. Its stable id must be window-unique; children and generic shell style are rejected.
    */
-  export type ScrollbarElement = Omit<NativeElement, "scroll_axis" | "mode" | "viewport_from_layout" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type ScrollbarElement = Omit<NativeElement, "scroll_axis" | "mode" | "viewport_from_layout" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Selects the native scroll axes.
      */
@@ -26066,6 +27618,22 @@ declare module "gpui-component" {
      * Not available on this component: `Scrollbar` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Scrollbar` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Scrollbar` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Scrollbar` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Scrollbar` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * The real native low-level Scrollbar sharing a retained handle. Its stable id must be window-unique; children and generic shell style are rejected.
@@ -26074,7 +27642,7 @@ declare module "gpui-component" {
   /**
    * A typed native setting item requiring lazy content(element); style applies to the field.
    */
-  export type SettingItemElement = Omit<NativeElement, "description" | "layout" | "keywords" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SettingItemElement = Omit<NativeElement, "description" | "layout" | "keywords" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the supporting description shown under the title.
      */
@@ -26107,6 +27675,22 @@ declare module "gpui-component" {
      * Not available on this component: `SettingItem` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `SettingItem` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `SettingItem` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `SettingItem` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `SettingItem` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed native setting item requiring lazy content(element); style applies to the field.
@@ -26115,7 +27699,7 @@ declare module "gpui-component" {
   /**
    * A styled native setting group accepting only SettingItem children.
    */
-  export type SettingGroupElement = Omit<NativeElement, "title" | "description" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SettingGroupElement = Omit<NativeElement, "title" | "description" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the displayed title.
      */
@@ -26144,6 +27728,22 @@ declare module "gpui-component" {
      * Not available on this component: `SettingGroup` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `SettingGroup` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `SettingGroup` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `SettingGroup` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `SettingGroup` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A styled native setting group accepting only SettingItem children.
@@ -26152,7 +27752,7 @@ declare module "gpui-component" {
   /**
    * A typed native setting page accepting SettingGroup children and lazy content(element) as its title suffix; style is rejected.
    */
-  export type SettingPageElement = Omit<NativeElement, "description" | "default_open" | "resettable" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SettingPageElement = Omit<NativeElement, "description" | "default_open" | "resettable" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the supporting description shown under the title.
      */
@@ -26185,6 +27785,22 @@ declare module "gpui-component" {
      * Not available on this component: `SettingPage` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `SettingPage` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `SettingPage` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `SettingPage` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `SettingPage` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed native setting page accepting SettingGroup children and lazy content(element) as its title suffix; style is rejected.
@@ -26193,7 +27809,7 @@ declare module "gpui-component" {
   /**
    * A native keyed-state settings container accepting only SettingPage children; style is rejected.
    */
-  export type SettingsElement = Omit<NativeElement, "size" | "sidebar_width" | "sidebar_size_range" | "default_selected_page" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SettingsElement = Omit<NativeElement, "size" | "sidebar_width" | "sidebar_size_range" | "default_selected_page" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the settings surface's semantic size.
      */
@@ -26230,6 +27846,22 @@ declare module "gpui-component" {
      * Not available on this component: `Settings` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Settings` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Settings` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Settings` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Settings` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A native keyed-state settings container accepting only SettingPage children; style is rejected.
@@ -26238,7 +27870,7 @@ declare module "gpui-component" {
   /**
    * A typed label/value child for DescriptionList. It accepts value(string) and span(number), but no children or common style methods because the native item is not an independently rendered element.
    */
-  export type DescriptionItemElement = Omit<NativeElement, "value" | "span" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type DescriptionItemElement = Omit<NativeElement, "value" | "span" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the item's textual value.
      */
@@ -26267,6 +27899,22 @@ declare module "gpui-component" {
      * Not available on this component: `DescriptionItem` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `DescriptionItem` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `DescriptionItem` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `DescriptionItem` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `DescriptionItem` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed label/value child for DescriptionList. It accepts value(string) and span(number), but no children or common style methods because the native item is not an independently rendered element.
@@ -26275,7 +27923,7 @@ declare module "gpui-component" {
   /**
    * A structured label/value list accepting DescriptionItem children.
    */
-  export type DescriptionListElement = Omit<NativeElement, "vertical" | "bordered" | "columns" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type DescriptionListElement = Omit<NativeElement, "vertical" | "bordered" | "columns" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Uses the vertical label/value layout.
      */
@@ -26312,6 +27960,22 @@ declare module "gpui-component" {
      * Not available on this component: `DescriptionList` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `DescriptionList` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `DescriptionList` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `DescriptionList` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `DescriptionList` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A structured label/value list accepting DescriptionItem children.
@@ -26320,7 +27984,7 @@ declare module "gpui-component" {
   /**
    * A typed form field containing ordinary control children.
    */
-  export type FieldElement = Omit<NativeElement, "label" | "description" | "required" | "visible" | "label_indent" | "align" | "col_span" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type FieldElement = Omit<NativeElement, "label" | "description" | "required" | "visible" | "label_indent" | "align" | "col_span" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the field label.
      */
@@ -26369,6 +28033,22 @@ declare module "gpui-component" {
      * Not available on this component: `Field` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Field` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Field` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Field` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Field` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed form field containing ordinary control children.
@@ -26377,7 +28057,7 @@ declare module "gpui-component" {
   /**
    * A vertical or horizontal form accepting Field children.
    */
-  export type FormElement = Omit<NativeElement, "columns" | "label_width" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type FormElement = Omit<NativeElement, "columns" | "label_width" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the form grid's column count.
      */
@@ -26410,6 +28090,22 @@ declare module "gpui-component" {
      * Not available on this component: `Form` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Form` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Form` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Form` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Form` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A vertical or horizontal form accepting Field children.
@@ -26426,7 +28122,7 @@ declare module "gpui-component" {
   /**
    * A typed structural child in a simple Table.
    */
-  export type TableHeaderElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TableHeaderElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `TableHeader` does not declare `disabled`, and the runtime refuses it.
      */
@@ -26447,6 +28143,22 @@ declare module "gpui-component" {
      * Not available on this component: `TableHeader` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `TableHeader` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `TableHeader` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `TableHeader` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `TableHeader` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed structural child in a simple Table.
@@ -26455,7 +28167,7 @@ declare module "gpui-component" {
   /**
    * A typed structural child in a simple Table.
    */
-  export type TableBodyElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TableBodyElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `TableBody` does not declare `disabled`, and the runtime refuses it.
      */
@@ -26476,6 +28188,22 @@ declare module "gpui-component" {
      * Not available on this component: `TableBody` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `TableBody` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `TableBody` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `TableBody` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `TableBody` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed structural child in a simple Table.
@@ -26484,7 +28212,7 @@ declare module "gpui-component" {
   /**
    * A typed structural child in a simple Table.
    */
-  export type TableFooterElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TableFooterElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `TableFooter` does not declare `disabled`, and the runtime refuses it.
      */
@@ -26505,6 +28233,22 @@ declare module "gpui-component" {
      * Not available on this component: `TableFooter` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `TableFooter` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `TableFooter` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `TableFooter` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `TableFooter` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed structural child in a simple Table.
@@ -26513,7 +28257,7 @@ declare module "gpui-component" {
   /**
    * A typed structural child in a simple Table.
    */
-  export type TableRowElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TableRowElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `TableRow` does not declare `disabled`, and the runtime refuses it.
      */
@@ -26534,6 +28278,22 @@ declare module "gpui-component" {
      * Not available on this component: `TableRow` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `TableRow` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `TableRow` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `TableRow` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `TableRow` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed structural child in a simple Table.
@@ -26542,7 +28302,7 @@ declare module "gpui-component" {
   /**
    * A typed structural child in a simple Table.
    */
-  export type TableHeadElement = Omit<NativeElement, "col_span" | "text_center" | "text_right" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TableHeadElement = Omit<NativeElement, "col_span" | "text_center" | "text_right" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the number of columns occupied by the cell.
      */
@@ -26575,6 +28335,22 @@ declare module "gpui-component" {
      * Not available on this component: `TableHead` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `TableHead` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `TableHead` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `TableHead` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `TableHead` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed structural child in a simple Table.
@@ -26583,7 +28359,7 @@ declare module "gpui-component" {
   /**
    * A typed structural child in a simple Table.
    */
-  export type TableCellElement = Omit<NativeElement, "col_span" | "text_center" | "text_right" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TableCellElement = Omit<NativeElement, "col_span" | "text_center" | "text_right" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the number of columns occupied by the cell.
      */
@@ -26616,6 +28392,22 @@ declare module "gpui-component" {
      * Not available on this component: `TableCell` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `TableCell` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `TableCell` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `TableCell` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `TableCell` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed structural child in a simple Table.
@@ -26624,7 +28416,7 @@ declare module "gpui-component" {
   /**
    * A typed structural child in a simple Table.
    */
-  export type TableCaptionElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TableCaptionElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `TableCaption` does not declare `disabled`, and the runtime refuses it.
      */
@@ -26645,6 +28437,22 @@ declare module "gpui-component" {
      * Not available on this component: `TableCaption` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `TableCaption` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `TableCaption` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `TableCaption` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `TableCaption` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed structural child in a simple Table.
@@ -26653,7 +28461,7 @@ declare module "gpui-component" {
   /**
    * A simple stateless table composed from typed table-part children.
    */
-  export type TableElement = Omit<NativeElement, "accessibility_label" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TableElement = Omit<NativeElement, "accessibility_label" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the table's screen-reader accessible name.
      */
@@ -26682,6 +28490,22 @@ declare module "gpui-component" {
      * Not available on this component: `Table` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Table` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Table` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Table` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Table` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A simple stateless table composed from typed table-part children.
@@ -26690,7 +28514,7 @@ declare module "gpui-component" {
   /**
    * An SVG icon loaded from a relative path beneath the application's asset root. Absolute paths and parent traversal are rejected.
    */
-  export type IconElement = Omit<NativeElement, "size" | "color" | "rotate" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type IconElement = Omit<NativeElement, "size" | "color" | "rotate" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the semantic icon size.
      */
@@ -26723,6 +28547,22 @@ declare module "gpui-component" {
      * Not available on this component: `Icon` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Icon` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Icon` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Icon` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Icon` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * An SVG icon loaded from a relative path beneath the application's asset root. Absolute paths and parent traversal are rejected.
@@ -26731,7 +28571,7 @@ declare module "gpui-component" {
   /**
    * A typed navigation row accepted by SidebarMenu. Shell style operations are unsupported because the native SidebarMenuItem is not Styled.
    */
-  export type SidebarMenuItemElement = Omit<NativeElement, "on_click" | "accessibility_label" | "selected" | "default_open" | "click_to_open" | "click_to_toggle" | "disabled" | "icon" | "role" | "transition"> & {
+  export type SidebarMenuItemElement = Omit<NativeElement, "on_click" | "accessibility_label" | "selected" | "default_open" | "click_to_open" | "click_to_toggle" | "disabled" | "icon" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Invokes the callback when the control is activated.
      */
@@ -26772,6 +28612,22 @@ declare module "gpui-component" {
      * Not available on this component: `SidebarMenuItem` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarMenuItem` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarMenuItem` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarMenuItem` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarMenuItem` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed navigation row accepted by SidebarMenu. Shell style operations are unsupported because the native SidebarMenuItem is not Styled.
@@ -26780,7 +28636,7 @@ declare module "gpui-component" {
   /**
    * A typed Sidebar menu accepting SidebarMenuItem children.
    */
-  export type SidebarMenuElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SidebarMenuElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `SidebarMenu` does not declare `disabled`, and the runtime refuses it.
      */
@@ -26801,6 +28657,22 @@ declare module "gpui-component" {
      * Not available on this component: `SidebarMenu` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarMenu` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarMenu` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarMenu` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarMenu` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed Sidebar menu accepting SidebarMenuItem children.
@@ -26809,7 +28681,7 @@ declare module "gpui-component" {
   /**
    * A styled sidebar header accepting ordinary children.
    */
-  export type SidebarHeaderElement = Omit<NativeElement, "selected" | "disabled" | "on_click" | "role" | "transition"> & {
+  export type SidebarHeaderElement = Omit<NativeElement, "selected" | "disabled" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the selected presentation.
      */
@@ -26830,6 +28702,22 @@ declare module "gpui-component" {
      * Not available on this component: `SidebarHeader` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarHeader` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarHeader` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarHeader` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarHeader` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A styled sidebar header accepting ordinary children.
@@ -26838,7 +28726,7 @@ declare module "gpui-component" {
   /**
    * A styled sidebar footer accepting ordinary children.
    */
-  export type SidebarFooterElement = Omit<NativeElement, "selected" | "disabled" | "on_click" | "role" | "transition"> & {
+  export type SidebarFooterElement = Omit<NativeElement, "selected" | "disabled" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the selected presentation.
      */
@@ -26859,6 +28747,22 @@ declare module "gpui-component" {
      * Not available on this component: `SidebarFooter` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarFooter` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarFooter` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarFooter` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarFooter` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A styled sidebar footer accepting ordinary children.
@@ -26867,7 +28771,7 @@ declare module "gpui-component" {
   /**
    * A typed application sidebar accepting SidebarMenu children and named header/footer slots.
    */
-  export type SidebarElement = Omit<NativeElement, "side" | "collapsible" | "collapsed" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type SidebarElement = Omit<NativeElement, "side" | "collapsible" | "collapsed" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the physical side occupied by the sidebar control.
      */
@@ -26900,6 +28804,22 @@ declare module "gpui-component" {
      * Not available on this component: `Sidebar` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Sidebar` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Sidebar` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Sidebar` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Sidebar` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A typed application sidebar accepting SidebarMenu children and named header/footer slots.
@@ -26908,7 +28828,7 @@ declare module "gpui-component" {
   /**
    * A button that reflects sidebar side and collapsed state; on_click is forwarded. Shell style is applied to an explicit wrapper, and children are rejected.
    */
-  export type SidebarToggleButtonElement = Omit<NativeElement, "on_click" | "accessibility_label" | "side" | "collapsed" | "disabled" | "selected" | "role" | "transition"> & {
+  export type SidebarToggleButtonElement = Omit<NativeElement, "on_click" | "accessibility_label" | "side" | "collapsed" | "disabled" | "selected" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Invokes the callback when the control is activated.
      */
@@ -26941,6 +28861,22 @@ declare module "gpui-component" {
      * Not available on this component: `SidebarToggleButton` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarToggleButton` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarToggleButton` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarToggleButton` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `SidebarToggleButton` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A button that reflects sidebar side and collapsed state; on_click is forwarded. Shell style is applied to an explicit wrapper, and children are rejected.
@@ -26949,7 +28885,7 @@ declare module "gpui-component" {
   /**
    * Plain gpui-component Text content in a styleable shell wrapper. Text accepts no children.
    */
-  export type TextElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type TextElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `Text` does not declare `disabled`, and the runtime refuses it.
      */
@@ -26970,6 +28906,22 @@ declare module "gpui-component" {
      * Not available on this component: `Text` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Text` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Text` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Text` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Text` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Plain gpui-component Text content in a styleable shell wrapper. Text accepts no children.
@@ -26978,7 +28930,7 @@ declare module "gpui-component" {
   /**
    * A real split DropdownButton with an adapter-owned labeled action half and optional callback menu items. It accepts no children.
    */
-  export type DropdownButtonElement = Omit<NativeElement, "outline" | "disabled" | "selected" | "on_click" | "size" | "variant" | "menu_anchor" | "menu_item" | "role" | "transition"> & {
+  export type DropdownButtonElement = Omit<NativeElement, "outline" | "disabled" | "selected" | "on_click" | "size" | "variant" | "menu_anchor" | "menu_item" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Uses the outlined button treatment.
      */
@@ -27019,6 +28971,22 @@ declare module "gpui-component" {
      * Not available on this component: `DropdownButton` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `DropdownButton` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `DropdownButton` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `DropdownButton` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `DropdownButton` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A real split DropdownButton with an adapter-owned labeled action half and optional callback menu items. It accepts no children.
@@ -27027,7 +28995,7 @@ declare module "gpui-component" {
   /**
    * A concrete native chart backed by one immutable plain-data snapshot per materialization. Rows require { label, value }; style applies to its full-size host.
    */
-  export type BarChartElement = Omit<NativeElement, "grid" | "label_axis" | "value_axis" | "tick_margin" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type BarChartElement = Omit<NativeElement, "grid" | "label_axis" | "value_axis" | "tick_margin" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Configures this chart option.
      */
@@ -27064,6 +29032,22 @@ declare module "gpui-component" {
      * Not available on this component: `BarChart` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `BarChart` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `BarChart` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `BarChart` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `BarChart` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A concrete native chart backed by one immutable plain-data snapshot per materialization. Rows require { label, value }; style applies to its full-size host.
@@ -27072,7 +29056,7 @@ declare module "gpui-component" {
   /**
    * A concrete native chart backed by one immutable plain-data snapshot per materialization. Rows require { label, value }; style applies to its full-size host.
    */
-  export type LineChartElement = Omit<NativeElement, "grid" | "x_axis" | "tick_margin" | "dot" | "natural" | "linear" | "step_after" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type LineChartElement = Omit<NativeElement, "grid" | "x_axis" | "tick_margin" | "dot" | "natural" | "linear" | "step_after" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Configures this chart option.
      */
@@ -27121,6 +29105,22 @@ declare module "gpui-component" {
      * Not available on this component: `LineChart` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `LineChart` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `LineChart` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `LineChart` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `LineChart` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A concrete native chart backed by one immutable plain-data snapshot per materialization. Rows require { label, value }; style applies to its full-size host.
@@ -27129,7 +29129,7 @@ declare module "gpui-component" {
   /**
    * A concrete native chart backed by one immutable plain-data snapshot per materialization. Rows require { label, value }; style applies to its full-size host.
    */
-  export type AreaChartElement = Omit<NativeElement, "grid" | "x_axis" | "tick_margin" | "natural" | "linear" | "step_after" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type AreaChartElement = Omit<NativeElement, "grid" | "x_axis" | "tick_margin" | "natural" | "linear" | "step_after" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Configures this chart option.
      */
@@ -27174,6 +29174,22 @@ declare module "gpui-component" {
      * Not available on this component: `AreaChart` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `AreaChart` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `AreaChart` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `AreaChart` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `AreaChart` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A concrete native chart backed by one immutable plain-data snapshot per materialization. Rows require { label, value }; style applies to its full-size host.
@@ -27182,7 +29198,7 @@ declare module "gpui-component" {
   /**
    * A concrete native chart backed by one immutable plain-data snapshot per materialization. Rows require { label, value }; style applies to its full-size host.
    */
-  export type PieChartElement = Omit<NativeElement, "inner_radius" | "pad_angle" | "labels" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type PieChartElement = Omit<NativeElement, "inner_radius" | "pad_angle" | "labels" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Configures this chart option with a non-negative number.
      */
@@ -27215,6 +29231,22 @@ declare module "gpui-component" {
      * Not available on this component: `PieChart` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `PieChart` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `PieChart` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `PieChart` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `PieChart` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A concrete native chart backed by one immutable plain-data snapshot per materialization. Rows require { label, value }; style applies to its full-size host.
@@ -27223,7 +29255,7 @@ declare module "gpui-component" {
   /**
    * A concrete native chart backed by one immutable plain-data snapshot per materialization. Rows require { label, value }; style applies to its full-size host.
    */
-  export type RadarChartElement = Omit<NativeElement, "grid" | "grid_levels" | "dot" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type RadarChartElement = Omit<NativeElement, "grid" | "grid_levels" | "dot" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Configures this chart option.
      */
@@ -27256,6 +29288,22 @@ declare module "gpui-component" {
      * Not available on this component: `RadarChart` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `RadarChart` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `RadarChart` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `RadarChart` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `RadarChart` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A concrete native chart backed by one immutable plain-data snapshot per materialization. Rows require { label, value }; style applies to its full-size host.
@@ -27264,7 +29312,7 @@ declare module "gpui-component" {
   /**
    * A retained snapping viewport composed from Carousel parts.
    */
-  export type CarouselElement = Omit<NativeElement, "accessibility_label" | "focus_ring" | "item_count" | "selected_index" | "on_change" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type CarouselElement = Omit<NativeElement, "accessibility_label" | "focus_ring" | "item_count" | "selected_index" | "on_change" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the name announced by accessibility clients.
      */
@@ -27305,6 +29353,22 @@ declare module "gpui-component" {
      * Not available on this component: `Carousel` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Carousel` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Carousel` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Carousel` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Carousel` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A retained snapping viewport composed from Carousel parts.
@@ -27313,7 +29377,7 @@ declare module "gpui-component" {
   /**
    * The clipped Carousel viewport; accepts only CarouselItem children.
    */
-  export type CarouselContentElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type CarouselContentElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `CarouselContent` does not declare `disabled`, and the runtime refuses it.
      */
@@ -27334,6 +29398,22 @@ declare module "gpui-component" {
      * Not available on this component: `CarouselContent` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselContent` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselContent` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselContent` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselContent` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * The clipped Carousel viewport; accepts only CarouselItem children.
@@ -27342,7 +29422,7 @@ declare module "gpui-component" {
   /**
    * One indexed Carousel slide that accepts ordinary content children.
    */
-  export type CarouselItemElement = Omit<NativeElement, "accessibility_label" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type CarouselItemElement = Omit<NativeElement, "accessibility_label" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the name announced by accessibility clients.
      */
@@ -27367,6 +29447,22 @@ declare module "gpui-component" {
      * Not available on this component: `CarouselItem` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselItem` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselItem` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselItem` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselItem` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * One indexed Carousel slide that accepts ordinary content children.
@@ -27375,7 +29471,7 @@ declare module "gpui-component" {
   /**
    * The previous-item control for a CarouselState.
    */
-  export type CarouselPreviousElement = Omit<NativeElement, "accessibility_label" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type CarouselPreviousElement = Omit<NativeElement, "accessibility_label" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the name announced by accessibility clients.
      */
@@ -27404,6 +29500,22 @@ declare module "gpui-component" {
      * Not available on this component: `CarouselPrevious` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselPrevious` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselPrevious` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselPrevious` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselPrevious` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * The previous-item control for a CarouselState.
@@ -27412,7 +29524,7 @@ declare module "gpui-component" {
   /**
    * The next-item control for a CarouselState.
    */
-  export type CarouselNextElement = Omit<NativeElement, "accessibility_label" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type CarouselNextElement = Omit<NativeElement, "accessibility_label" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the name announced by accessibility clients.
      */
@@ -27441,6 +29553,22 @@ declare module "gpui-component" {
      * Not available on this component: `CarouselNext` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselNext` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselNext` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselNext` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselNext` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * The next-item control for a CarouselState.
@@ -27449,7 +29577,7 @@ declare module "gpui-component" {
   /**
    * A container that accepts only CarouselPaginationItem children.
    */
-  export type CarouselPaginationElement = Omit<NativeElement, "accessibility_label" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type CarouselPaginationElement = Omit<NativeElement, "accessibility_label" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the name announced by accessibility clients.
      */
@@ -27474,6 +29602,22 @@ declare module "gpui-component" {
      * Not available on this component: `CarouselPagination` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselPagination` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselPagination` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselPagination` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselPagination` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A container that accepts only CarouselPaginationItem children.
@@ -27482,7 +29626,7 @@ declare module "gpui-component" {
   /**
    * One indexed Carousel pagination control.
    */
-  export type CarouselPaginationItemElement = Omit<NativeElement, "accessibility_label" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type CarouselPaginationItemElement = Omit<NativeElement, "accessibility_label" | "size" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the name announced by accessibility clients.
      */
@@ -27511,6 +29655,22 @@ declare module "gpui-component" {
      * Not available on this component: `CarouselPaginationItem` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselPaginationItem` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselPaginationItem` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselPaginationItem` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `CarouselPaginationItem` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * One indexed Carousel pagination control.
@@ -27519,7 +29679,7 @@ declare module "gpui-component" {
   /**
    * A grid whose items the user drags and resizes; accepts only GridItem children. Style its gaps with gap, gap_x and gap_y.
    */
-  export type GridLayoutElement = Omit<NativeElement, "accessibility_label" | "cols" | "compaction" | "row_height" | "prevent_collision" | "draggable" | "resizable" | "reflow" | "on_change" | "on_select" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type GridLayoutElement = Omit<NativeElement, "accessibility_label" | "cols" | "compaction" | "row_height" | "prevent_collision" | "draggable" | "resizable" | "reflow" | "on_change" | "on_select" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the name announced by accessibility clients.
      */
@@ -27580,6 +29740,22 @@ declare module "gpui-component" {
      * Not available on this component: `GridLayout` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `GridLayout` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `GridLayout` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `GridLayout` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `GridLayout` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * A grid whose items the user drags and resizes; accepts only GridItem children. Style its gaps with gap, gap_x and gap_y.
@@ -27588,7 +29764,7 @@ declare module "gpui-component" {
   /**
    * One GridLayout item that accepts ordinary content children.
    */
-  export type GridItemElement = Omit<NativeElement, "accessibility_label" | "col" | "row" | "col_span" | "row_span" | "min_span" | "max_span" | "locked" | "drag_handle_only" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type GridItemElement = Omit<NativeElement, "accessibility_label" | "col" | "row" | "col_span" | "row_span" | "min_span" | "max_span" | "locked" | "drag_handle_only" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Sets the name announced by accessibility clients.
      */
@@ -27645,6 +29821,22 @@ declare module "gpui-component" {
      * Not available on this component: `GridItem` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `GridItem` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `GridItem` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `GridItem` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `GridItem` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * One GridLayout item that accepts ordinary content children.
@@ -27653,7 +29845,7 @@ declare module "gpui-component" {
   /**
    * The part of a GridItem the pointer moves it by, for an item set to drag_handle_only.
    */
-  export type GridDragHandleElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type GridDragHandleElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Not available on this component: `GridDragHandle` does not declare `disabled`, and the runtime refuses it.
      */
@@ -27674,6 +29866,22 @@ declare module "gpui-component" {
      * Not available on this component: `GridDragHandle` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `GridDragHandle` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `GridDragHandle` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `GridDragHandle` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `GridDragHandle` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * The part of a GridItem the pointer moves it by, for an item set to drag_handle_only.
@@ -27682,7 +29890,7 @@ declare module "gpui-component" {
   /**
    * Typed answer data for one questionnaire choice; style is rejected.
    */
-  export type QuestionnaireChoiceElement = Omit<NativeElement, "description" | "disabled" | "default_selected" | "selected" | "on_click" | "role" | "transition"> & {
+  export type QuestionnaireChoiceElement = Omit<NativeElement, "description" | "disabled" | "default_selected" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Adds secondary text under the choice label.
      */
@@ -27711,6 +29919,22 @@ declare module "gpui-component" {
      * Not available on this component: `QuestionnaireChoice` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `QuestionnaireChoice` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `QuestionnaireChoice` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `QuestionnaireChoice` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `QuestionnaireChoice` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Typed answer data for one questionnaire choice; style is rejected.
@@ -27719,7 +29943,7 @@ declare module "gpui-component" {
   /**
    * Typed data for one question, holding QuestionnaireChoice and QuestionnaireInput children; style is rejected.
    */
-  export type QuestionnaireItemElement = Omit<NativeElement, "description" | "required" | "multiple" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type QuestionnaireItemElement = Omit<NativeElement, "description" | "required" | "multiple" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Adds supporting text under the question title.
      */
@@ -27752,6 +29976,22 @@ declare module "gpui-component" {
      * Not available on this component: `QuestionnaireItem` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `QuestionnaireItem` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `QuestionnaireItem` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `QuestionnaireItem` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `QuestionnaireItem` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Typed data for one question, holding QuestionnaireChoice and QuestionnaireInput children; style is rejected.
@@ -27760,7 +30000,7 @@ declare module "gpui-component" {
   /**
    * Typed freeform-answer data for a question, backed by a retained InputState; style is rejected.
    */
-  export type QuestionnaireInputElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type QuestionnaireInputElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Keeps the freeform answer visible but not editable.
      */
@@ -27781,6 +30021,22 @@ declare module "gpui-component" {
      * Not available on this component: `QuestionnaireInput` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `QuestionnaireInput` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `QuestionnaireInput` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `QuestionnaireInput` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `QuestionnaireInput` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Typed freeform-answer data for a question, backed by a retained InputState; style is rejected.
@@ -27789,7 +30045,7 @@ declare module "gpui-component" {
   /**
    * Native retained questionnaire keyed by a stable id: it owns answers, validation, navigation, focus and shortcuts, and renders progress, the active question and the navigation actions. Changing the questions rebuilds the flow.
    */
-  export type QuestionnaireElement = Omit<NativeElement, "shortcuts" | "disabled" | "selected" | "on_click" | "role" | "transition"> & {
+  export type QuestionnaireElement = Omit<NativeElement, "shortcuts" | "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
      * Hands each enabled choice of the active question a letter or number shortcut.
      */
@@ -27814,6 +30070,22 @@ declare module "gpui-component" {
      * Not available on this component: `Questionnaire` does not declare `transition`, and the runtime refuses it.
      */
     transition(unavailable: never): never;
+    /**
+     * Not available on this component: `Questionnaire` does not declare `spring`, and the runtime refuses it.
+     */
+    spring(unavailable: never): never;
+    /**
+     * Not available on this component: `Questionnaire` does not declare `loop`, and the runtime refuses it.
+     */
+    loop(unavailable: never): never;
+    /**
+     * Not available on this component: `Questionnaire` does not declare `frames`, and the runtime refuses it.
+     */
+    frames(unavailable: never): never;
+    /**
+     * Not available on this component: `Questionnaire` does not declare `spin`, and the runtime refuses it.
+     */
+    spin(unavailable: never): never;
   }
   /**
    * Native retained questionnaire keyed by a stable id: it owns answers, validation, navigation, focus and shortcuts, and renders progress, the active question and the navigation actions. Changing the questions rebuilds the flow.
@@ -27871,6 +30143,14 @@ declare module "gpui-shell" {
     duration: number;
     /** Delay in milliseconds. */
     delay?: number;
+    easing?: MotionEasing;
+  }
+  export interface LoopPolicy {
+    from: number;
+    to: number;
+    /** Milliseconds for one leg, `from` to `to`; the way back takes as long. */
+    duration: number;
+    /** Default `"ease-in-out"`. */
     easing?: MotionEasing;
   }
   export interface SpringPolicy {
