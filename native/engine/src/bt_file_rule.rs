@@ -8,14 +8,19 @@ use crate::model::BtFileEntry;
 /// Configuration key for the single JSON file-selection policy.
 pub const KEY: &str = "bt_file_rule_policy";
 
+const fn policy_version() -> u32 {
+    1
+}
+
 const MIB: i64 = 1 << 20;
 const SUBTITLES: [&str; 6] = ["srt", "ass", "ssa", "vtt", "sub", "idx"];
 
 /// A validated policy. Extension lists contain up to 64 ASCII alphanumeric
 /// suffixes of 1–16 characters without dots. The size threshold is 0–1 TiB.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Policy {
+    format_version: u32,
     /// Whether to suggest a selection. Disabled policies leave selection to the caller.
     pub enabled: bool,
     include_extensions: Vec<String>,
@@ -23,6 +28,19 @@ pub struct Policy {
     #[serde(rename = "minSizeMiB")]
     min_size_mib: u32,
     keep_subtitles: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            format_version: policy_version(),
+            enabled: false,
+            include_extensions: Vec::new(),
+            exclude_extensions: Vec::new(),
+            min_size_mib: 0,
+            keep_subtitles: false,
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for Policy {
@@ -41,6 +59,8 @@ impl<'de> Deserialize<'de> for Policy {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase", deny_unknown_fields)]
                 struct Fields {
+                    #[serde(default = "policy_version")]
+                    format_version: u32,
                     enabled: bool,
                     include_extensions: Vec<String>,
                     exclude_extensions: Vec<String>,
@@ -50,6 +70,9 @@ impl<'de> Deserialize<'de> for Policy {
                 }
 
                 let fields = Fields::deserialize(MapAccessDeserializer::new(map))?;
+                if fields.format_version != policy_version() {
+                    return Err(de::Error::custom("unsupported BT policy formatVersion"));
+                }
                 for group in [&fields.include_extensions, &fields.exclude_extensions] {
                     if group.len() > 64 {
                         return Err(de::Error::custom("at most 64 extensions per list"));
@@ -65,6 +88,7 @@ impl<'de> Deserialize<'de> for Policy {
                     return Err(de::Error::custom("minSizeMiB exceeds 1048576"));
                 }
                 Ok(Policy {
+                    format_version: fields.format_version,
                     enabled: fields.enabled,
                     include_extensions: fields.include_extensions,
                     exclude_extensions: fields.exclude_extensions,
@@ -196,8 +220,34 @@ mod tests {
     }
 
     #[test]
+    fn only_missing_version_is_legacy_and_new_writes_are_explicit() {
+        let legacy = r#"{"enabled":true,"includeExtensions":["mp4"],"excludeExtensions":[],"minSizeMiB":1,"keepSubtitles":true}"#;
+        let policy = Policy::parse(legacy).unwrap();
+        let canonical = serde_json::to_string(&policy).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&canonical).unwrap()["formatVersion"],
+            1
+        );
+        assert_eq!(Policy::parse(&canonical).unwrap(), policy);
+        for version in [
+            "null",
+            "0",
+            "2",
+            "-1",
+            "1.0",
+            "true",
+            r#""1""#,
+            r#"1,"formatVersion":1"#,
+        ] {
+            let invalid = legacy.replacen('{', &format!(r#"{{"formatVersion":{version},"#), 1);
+            assert!(Policy::parse(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn both_lists_and_size_are_checked_even_when_disabled() {
         let valid = json!({
+            "formatVersion": 1,
             "enabled": false,
             "includeExtensions": vec!["0123456789ABCdef"; 64],
             "excludeExtensions": ["7"],

@@ -1,6 +1,7 @@
-use super::super::tests::{bt_test_config, bt_test_manager};
+use super::super::tests::{RecordingSink, bt_test_config, bt_test_manager};
 use super::super::{DownloadManager, NewTaskSpec, TaskDone, TaskDonePhase};
 use super::{Db, KEY, admission};
+use crate::events::EngineEvent;
 use crate::model::{BtFileEntry, HlsQualityOption, ResolveVariantOption};
 use crate::selection::{BtFileChoice, HostSelection, SelectionOutcome};
 use std::sync::Arc;
@@ -90,6 +91,7 @@ struct Fixture {
     manager: DownloadManager,
     id: String,
     prompts: mpsc::Receiver<oneshot::Sender<BtFileChoice>>,
+    sink: Arc<RecordingSink>,
     events: mpsc::Receiver<TaskDone>,
     work: tempfile::TempDir,
 }
@@ -131,6 +133,8 @@ impl Fixture {
             .expect("listener address")
             .port();
         let mut manager = bt_test_manager(db, work.path(), bt_test_config(port));
+        let sink = Arc::new(RecordingSink::new());
+        manager.sink = sink.clone();
         let (tx, prompts) = mpsc::channel(1);
         manager.selector = Arc::new(Dialog { rules, prompts: tx });
         let events = manager.take_done_rx().expect("task events");
@@ -146,6 +150,7 @@ impl Fixture {
             manager,
             id,
             prompts,
+            sink,
             events,
             work,
         }
@@ -218,6 +223,110 @@ async fn zero_matches_cancel_and_empty_answer_pause_until_manual_subset() {
 }
 
 #[tokio::test]
+async fn directory_change_publishes_committed_location_before_staging() {
+    let mut f = Fixture::start(true).await;
+    let dir = f.work.path().join("new location");
+    let new_dir = dir.to_string_lossy().into_owned();
+    f.answer(BtFileChoice {
+        indices: vec![1],
+        save_dir: Some(new_dir.clone()),
+        ..Default::default()
+    })
+    .await;
+    assert!(matches!(
+        f.dispatch().await,
+        TaskDonePhase::BtRuleDecision(_)
+    ));
+    let task = f.manager.db.load_task_by_id(&f.id).await.unwrap().unwrap();
+    assert_eq!(task.save_dir, new_dir);
+    assert!(f.sink.events().iter().any(|event| matches!(event,
+        EngineEvent::TaskChanged(t) if t.task_id == f.id && t.save_dir == new_dir)));
+    let stage = crate::bt_downloader::bt_stage_dir(&new_dir, &f.id);
+    timeout(DEADLINE, async {
+        while !stage.is_dir() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("new staging location");
+    assert!(
+        !crate::bt_downloader::bt_stage_dir(&f.work.path().join("save").to_string_lossy(), &f.id)
+            .exists()
+    );
+    f.manager.pause_task(&f.id).await;
+    f.finish().await;
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn future_snapshot_never_unpauses_a_cached_handle_for_seeding() {
+    use crate::bt_seeding::SeedingStopReason;
+    let mut f = Fixture::start(true).await;
+    f.answer(BtFileChoice {
+        indices: vec![1],
+        ..Default::default()
+    })
+    .await;
+    assert!(matches!(
+        f.dispatch().await,
+        TaskDonePhase::BtRuleDecision(_)
+    ));
+    let bt = f.manager.bt_session.clone().unwrap();
+    timeout(DEADLINE, async {
+        while bt.cached_handle(&f.id).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.manager.pause_task(&f.id).await;
+    f.finish().await;
+    let db = &f.manager.db;
+    let current: String = sqlx::query_scalar("SELECT bt_rule_state FROM tasks WHERE id=$1")
+        .bind(&f.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let future = current.replacen("\"formatVersion\":1", "\"formatVersion\":99", 1);
+    sqlx::query("UPDATE tasks SET bt_rule_state=$1,status=3 WHERE id=$2")
+        .bind(&future)
+        .bind(&f.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    db.update_task_seeding_status(&f.id, SeedingStopReason::RatioReached.as_i32(), "limit")
+        .await
+        .unwrap();
+    let task = db.load_task_by_id(&f.id).await.unwrap().unwrap();
+    let handle = bt.cached_handle(&f.id).await.expect("paused handle");
+    let uploaded = handle.stats().uploaded_bytes;
+    assert!(f.manager.try_resume_seeding(&f.id, &task).await);
+    assert!(!bt.has_seeders().await);
+    assert_eq!(handle.stats().uploaded_bytes, uploaded);
+    assert!(
+        !f.manager
+            .db
+            .list_seed_limits_exempt_ids()
+            .await
+            .unwrap()
+            .contains(&f.id)
+    );
+    assert_eq!(
+        f.manager
+            .db
+            .load_task_by_id(&f.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .seeding_status,
+        task.seeding_status
+    );
+    drop(handle);
+    drop(bt);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn invalid_manual_directory_preserves_original_directory_and_pending_rule() {
     let mut f = Fixture::start(true).await;
     let original = f
@@ -237,6 +346,8 @@ async fn invalid_manual_directory_preserves_original_directory_and_pending_rule(
     .await;
     f.finish().await;
     f.assert_unconfirmed(4, true).await;
+    assert!(!f.sink.events().iter().any(|event| matches!(event,
+        EngineEvent::TaskChanged(t) if t.task_id == f.id && t.save_dir != original)));
     let task = f.manager.db.load_task_by_id(&f.id).await.unwrap().unwrap();
     assert_eq!(task.save_dir, original);
     f.manager.shutdown().await;

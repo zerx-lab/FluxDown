@@ -88,7 +88,34 @@ async fn exercise_storage(url: &str, work: &Path) {
     db.set_config(KEY, &serde_json::to_string(&policy).unwrap())
         .await
         .unwrap();
-    let before = new_state(Some(&policy), true).unwrap();
+    let canonical = new_state(Some(&policy), true).unwrap();
+    let before = canonical.replace("\"formatVersion\":1,", "");
+    assert_ne!(before, canonical);
+    // Both the snapshot and the embedded policy predate formatVersion. Read
+    // without rewriting; CAS below must still match these exact legacy bytes.
+    for invalid in [
+        canonical.replacen("\"formatVersion\":1", "\"formatVersion\":2", 1),
+        canonical
+            .replace("\"policy\":{", "\"policy\":{\"formatVersion\":2,")
+            .replace(
+                "\"formatVersion\":2,\"formatVersion\":1",
+                "\"formatVersion\":2",
+            ),
+        canonical.replacen("\"formatVersion\":1", "\"formatVersion\":null", 1),
+        canonical.replacen(
+            "\"formatVersion\":1",
+            "\"formatVersion\":1,\"formatVersion\":1",
+            1,
+        ),
+        r#"[1,{},true,1,null,"Pending"]"#.to_owned(),
+    ] {
+        sqlx::query("UPDATE tasks SET bt_rule_state=$1 WHERE id='import'")
+            .bind(&invalid)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(admission(&db, "import").await.is_err());
+    }
     sqlx::query("UPDATE tasks SET bt_rule_state=$1 WHERE id='import'")
         .bind(&before)
         .execute(db.pool())
@@ -147,12 +174,70 @@ async fn exercise_storage(url: &str, work: &Path) {
         .fetch_one(db.pool())
         .await
         .unwrap();
+    let encoded: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(encoded["formatVersion"], 1);
+    assert_eq!(encoded["policy"]["formatVersion"], 1);
+    assert_eq!(encoded["revision"], 2);
     let pending: Snapshot = serde_json::from_str(&raw).unwrap();
     assert_eq!(pending.policy, next);
     assert_eq!(pending.revision, 2);
     assert_eq!(pending.verified, Some(identity()));
     assert!(matches!(pending.result, Outcome::Pending));
     assert!(admission(&db, "import").await.unwrap().needs_decision());
+    let mut active = bt_test_manager(db.clone(), work, bt_test_config(0));
+    for (result, selection) in [
+        ("Pending", ""),
+        ("Selected", "all"),
+        ("Selected", "1"),
+        ("NoMatch", ""),
+    ] {
+        let mut future = encoded.clone();
+        future["formatVersion"] = 99.into();
+        future["result"] = result.into();
+        let raw_future = future.to_string();
+        sqlx::query(
+            "UPDATE tasks SET bt_rule_state=$1,bt_selected_files=$2,status=2 WHERE id='import'",
+        )
+        .bind(&raw_future)
+        .bind(selection)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        active.resume_task("import").await;
+        assert!(!active.bt_port_status().running);
+        assert!(active.retry_bt_rule_import("import", 2).await.is_err());
+        let values: (String, String) =
+            sqlx::query_as("SELECT bt_rule_state,bt_selected_files FROM tasks WHERE id='import'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(values, (raw_future, selection.to_owned()));
+        assert_eq!(
+            db.load_task_by_id("import").await.unwrap().unwrap().status,
+            4
+        );
+    }
+    db.update_task_status("import", 3, "").await.unwrap();
+    db.update_task_seeding_status(
+        "import",
+        crate::bt_seeding::SeedingStopReason::RatioReached.as_i32(),
+        "limit",
+    )
+    .await
+    .unwrap();
+    let task = db.load_task_by_id("import").await.unwrap().unwrap();
+    assert!(active.try_resume_seeding("import", &task).await);
+    assert!(db.list_seed_limits_exempt_ids().await.unwrap().is_empty());
+    assert_eq!(active.auto_reseed_on_start(vec![task]).await, ["import"]);
+    assert!(!active.bt_port_status().running);
+    active.shutdown().await;
+    sqlx::query(
+        "UPDATE tasks SET bt_rule_state=$1,bt_selected_files='',seeding_status=0 WHERE id='import'",
+    )
+    .bind(&raw)
+    .execute(db.pool())
+    .await
+    .unwrap();
 
     // The old worker must not overwrite the new revision, even after it becomes active.
     db.update_task_status("import", 1, "").await.unwrap();

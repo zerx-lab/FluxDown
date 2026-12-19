@@ -571,6 +571,13 @@ pub fn normalize_daemon_config_value(key: &str, value: &str) -> Result<String, D
             }
             Ok(trimmed.to_owned())
         }
+        DaemonConfigKind::Text
+            if key == "bt_file_rule_policy" && !value.is_empty() && value.trim().is_empty() =>
+        {
+            Err(invalid(
+                "expected a BT file rule object or an empty string".to_owned(),
+            ))
+        }
         DaemonConfigKind::Text => Ok(value.trim().to_owned()),
     }
 }
@@ -820,6 +827,11 @@ mod tests {
 
     #[test]
     fn bt_guard_reporting_and_file_rules_are_device_local() {
+        assert!(normalize_daemon_config_value("bt_file_rule_policy", " \t").is_err());
+        assert_eq!(
+            normalize_daemon_config_value("bt_file_rule_policy", "").as_deref(),
+            Ok("")
+        );
         assert!(
             crate::settings::SYNC_SETTING_SPECS
                 .iter()

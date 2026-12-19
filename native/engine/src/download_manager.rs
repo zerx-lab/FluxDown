@@ -4402,7 +4402,7 @@ enum PrepareOutcome {
 
 /// 一次创建调用内共享的只读/累积上下文：去重候选与站点凭据库各只读一次。
 struct CreateBatchContext {
-    bt_rule: Option<crate::bt_file_rule::Policy>,
+    bt_rule: Result<crate::bt_file_rule::Policy, String>,
     /// 归一化 URL → 活跃任务 ID；`None` = 去重关闭（或本批无可比较 URL）。
     /// 新接受的任务即时并入，批内重复链接因此解析为首项的 ID。
     dedup: Option<HashMap<String, String>>,
@@ -11108,22 +11108,31 @@ impl DownloadManager {
         if !enabled || candidates.is_empty() {
             return Vec::new();
         }
-        if let Err(e) = self.ensure_bt_session().await {
-            log_info!("[manager] auto reseed: BT session init failed: {}", e);
-            return self.mark_pending_reseed(&ids).await;
-        }
-        let Some(bt) = self.bt_session.clone() else {
-            return self.mark_pending_reseed(&ids).await;
-        };
         let stopped = crate::bt_seeding::SeedingStopReason::UserStopped;
         let mut unmarked = Vec::new();
-        for t in candidates {
-            let id = t.task_id.clone();
-            let mut task = t;
+        let mut unavailable = false;
+        for mut task in candidates {
+            let id = task.task_id.clone();
+            let Some(admission) = self.reseed_admission(&id).await else {
+                // Preserve an unreadable future receipt through startup retention.
+                unmarked.push(id);
+                continue;
+            };
+            if !unavailable
+                && self.bt_session.is_none()
+                && let Err(error) = self.ensure_bt_session().await
+            {
+                log_info!("[manager] auto reseed: BT session init failed: {error}");
+                unavailable = true;
+            }
+            let Some(bt) = self.bt_session.clone() else {
+                unmarked.extend(self.mark_pending_reseed(std::slice::from_ref(&id)).await);
+                continue;
+            };
             task.seeding_status = stopped.as_i32();
             task.seeding_message = stopped.message().to_string();
             if matches!(
-                self.spawn_reseed_from_disk(bt.clone(), &task).await,
+                self.spawn_admitted_reseed(bt, &task, admission).await,
                 ReseedStart::Unmarked
             ) {
                 unmarked.push(id);
@@ -12496,13 +12505,14 @@ impl DownloadManager {
             s.bt_rule_import
                 || (self.selector.supports_bt_file_rules()
                     && !s.unattended_selection
+                    && s.selected_file_indices.is_empty()
                     && (!s.torrent_file_bytes.is_empty()
                         || is_magnet(&s.url)
                         || crate::thunder::is_thunder_url(&s.url)))
         }) {
             bt_rules::current_policy(&self.db).await?
         } else {
-            None
+            Ok(crate::bt_file_rule::Policy::default())
         };
         Ok(CreateBatchContext {
             bt_rule,
@@ -12593,13 +12603,33 @@ impl DownloadManager {
             return PrepareOutcome::Rejected(CreateRejection::UnsupportedProtocol);
         }
         let is_bt = is_magnet(&url) || !torrent_file_bytes.is_empty();
-        if bt_rule_import
-            && (!is_bt
+        let source = if bt_rule_import {
+            if !is_bt
                 || !unattended_selection
                 || thunder_origin_url.is_some()
                 || !selected_file_indices.is_empty()
-                || context.bt_rule.is_none())
+            {
+                return PrepareOutcome::Rejected(CreateRejection::InvalidBtRule);
+            }
+            Some(bt_rules::Source::FolderImport)
+        } else if is_bt
+            && !unattended_selection
+            && selected_file_indices.is_empty()
+            && self.selector.supports_bt_file_rules()
         {
+            Some(bt_rules::Source::Interactive)
+        } else {
+            None
+        };
+        let policy = if let Some(source) = source {
+            let Ok(config) = &context.bt_rule else {
+                return PrepareOutcome::Rejected(CreateRejection::InvalidBtRule);
+            };
+            bt_rules::select_policy(config, source)
+        } else {
+            None
+        };
+        if bt_rule_import && policy.is_none() {
             return PrepareOutcome::Rejected(CreateRejection::InvalidBtRule);
         }
         // URL 去重（config `dedup_same_url`，默认关闭）：种子上传没有真实 URL 可比较。
@@ -12677,18 +12707,7 @@ impl DownloadManager {
         // aria2 `out` / REST / 新建对话框 `out=` 允许 `子目录/文件名`（相对 save_dir）。
         // 下载器只把 file_name 当单个组件清洗（防穿越），子目录必须在落库前并入
         // save_dir，否则会被压平成 `子目录_文件名`（#716）。BT 的名字另有语义，不拆。
-        let bt_rule_state = if bt_rule_import {
-            bt_rules::new_state(context.bt_rule.as_ref(), true)
-        } else if is_bt
-            && !unattended_selection
-            && selected_file_indices.is_empty()
-            && self.selector.supports_bt_file_rules()
-        {
-            bt_rules::new_state(context.bt_rule.as_ref(), false)
-        } else {
-            Ok(String::new())
-        };
-        let Ok(bt_rule_state) = bt_rule_state else {
+        let Ok(bt_rule_state) = bt_rules::new_state(policy, bt_rule_import) else {
             return PrepareOutcome::Rejected(CreateRejection::InvalidBtRule);
         };
         let (save_dir, file_name, has_subdir) = if is_bt {
@@ -18015,6 +18034,11 @@ impl DownloadManager {
         }
         let stopped_status = task.seeding_status;
         let stopped_message = task.seeding_message.as_str();
+        let Some(admission) = self.reseed_admission(task_id).await else {
+            self.emit_progress_from_db(task_id, 3, stopped_status, stopped_message, 0)
+                .await;
+            return true;
+        };
         if [
             SeedingStopReason::RatioReached,
             SeedingStopReason::TimeReached,
@@ -18054,7 +18078,7 @@ impl DownloadManager {
         let Some(handle) = bt.cached_handle(task_id).await else {
             // 重启后句柄丢失：从磁盘已有数据重新挂载（初检可能耗时数分钟，
             // 不能阻塞 actor），期间以排队做种态提示校验中。
-            self.spawn_reseed_from_disk(bt, task).await;
+            self.spawn_admitted_reseed(bt, task, admission).await;
             return true;
         };
         let seed_time_base = self.db.get_task_seeding_time(task_id).await.unwrap_or(0);
@@ -18842,6 +18866,19 @@ impl DownloadManager {
         bt: Arc<SharedBtSession>,
         task: &TaskInfo,
     ) -> ReseedStart {
+        let Some(admission) = self.reseed_admission(&task.task_id).await else {
+            return ReseedStart::Unmarked;
+        };
+        self.spawn_admitted_reseed(bt, task, admission).await
+    }
+
+    #[cfg(feature = "bt")]
+    async fn spawn_admitted_reseed(
+        &self,
+        bt: Arc<SharedBtSession>,
+        task: &TaskInfo,
+        mut admission: bt_rules::Admission,
+    ) -> ReseedStart {
         let stopped_status = task.seeding_status;
         let stopped_message = task.seeding_message.clone();
         let task_id = task.task_id.clone();
@@ -18871,29 +18908,14 @@ impl DownloadManager {
             TorrentSource::TorrentFileBytes(bytes)
         };
         // 文件选择：completed 任务必然确认过；子集烘焙进 add options。
-        let (source, only_files) = match bt_rules::admission(&self.db, &task_id).await {
-            Ok(mut a) if !a.needs_decision() => (
-                a.source(source),
-                (!a.indices.is_empty()).then(|| {
-                    a.indices
-                        .into_iter()
-                        .map(|i| i as usize)
-                        .collect::<Vec<_>>()
-                }),
-            ),
-            result => {
-                if let Err(error) = result {
-                    crate::logger::report_error(
-                        "download-manager",
-                        "load reseed selection",
-                        &error,
-                    );
-                }
-                self.emit_progress_from_db(&task_id, 3, stopped_status, &stopped_message, 0)
-                    .await;
-                return ReseedStart::DecidedStop;
-            }
-        };
+        let source = admission.source(source);
+        let only_files = (!admission.indices.is_empty()).then(|| {
+            admission
+                .indices
+                .into_iter()
+                .map(|i| i as usize)
+                .collect::<Vec<_>>()
+        });
         // parts 边车（完成时写下）：优先用它做种——选中文件按记录的最终
         // 路径打开、未选文件路由到边车 blob，不在 save_dir 重建任何占位
         // 文件，扁平化/重命名布局也能通过校验。缺失/损坏时回退到种子原路径（下面的 output_folder 推断仅在回退路径生效）。
@@ -24386,18 +24408,18 @@ mod tests {
 
     /// 文件跟踪 e2e 测试用的记录型 sink：原样收集每个 `emit` 的事件，供测试
     /// 断言 `scan_missing_files` 触发的 `FileMissingChanged` 的内容与次数。
-    struct RecordingSink {
+    pub(super) struct RecordingSink {
         events: std::sync::Mutex<Vec<EngineEvent>>,
     }
 
     impl RecordingSink {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 events: std::sync::Mutex::new(Vec::new()),
             }
         }
 
-        fn events(&self) -> Vec<EngineEvent> {
+        pub(super) fn events(&self) -> Vec<EngineEvent> {
             self.events.lock().expect("sink mutex poisoned").clone()
         }
     }

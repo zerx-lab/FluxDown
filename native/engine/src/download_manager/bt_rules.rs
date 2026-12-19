@@ -17,9 +17,15 @@ struct Identity {
     v2: Option<String>,
 }
 
+const fn snapshot_version() -> u32 {
+    1
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
+    #[serde(rename = "formatVersion", default = "snapshot_version")]
+    format_version: u32,
     policy: Policy,
     import: bool,
     revision: u64,
@@ -46,12 +52,24 @@ impl Outcome {
     }
 }
 
-pub(super) async fn current_policy(db: &Db) -> Result<Option<Policy>, DbError> {
-    db.get_config(KEY)
-        .await?
-        .map(|raw| Policy::parse(&raw).map_err(DbError::InvalidConfig))
-        .transpose()
-        .map(|p| p.filter(|p| p.enabled))
+#[derive(Clone, Copy)]
+pub(super) enum Source {
+    Interactive,
+    FolderImport,
+}
+
+// Parse once per batch. A future document is not an absent/disabled policy,
+// but it only invalidates items which actually need a rule.
+pub(super) async fn current_policy(db: &Db) -> Result<Result<Policy, String>, DbError> {
+    Ok(Policy::parse(
+        db.get_config(KEY).await?.as_deref().unwrap_or_default(),
+    ))
+}
+
+pub(super) fn select_policy(policy: &Policy, source: Source) -> Option<&Policy> {
+    match source {
+        Source::Interactive | Source::FolderImport => policy.enabled.then_some(policy),
+    }
 }
 
 pub(super) fn new_state(
@@ -60,6 +78,7 @@ pub(super) fn new_state(
 ) -> Result<String, serde_json::Error> {
     match policy {
         Some(policy) => serde_json::to_string(&Snapshot {
+            format_version: snapshot_version(),
             policy: policy.clone(),
             import,
             revision: 1,
@@ -70,13 +89,19 @@ pub(super) fn new_state(
     }
 }
 
+#[cfg(test)]
 #[cfg(feature = "bt")]
-pub(super) use runtime::{Decision, admission, run};
+use runtime::admission;
+#[cfg(feature = "bt")]
+pub(super) use runtime::{Admission, Decision, run};
 
 #[cfg(feature = "bt")]
 mod runtime {
     use super::super::{DownloadManager, TaskDone, TaskDonePhase, publish_task_failure};
-    use super::{Db, DbError, Identity, KEY, Outcome, Policy, Snapshot, current_policy};
+    use super::{
+        Db, DbError, Identity, KEY, Outcome, Policy, Snapshot, Source, current_policy,
+        select_policy, snapshot_version,
+    };
     use crate::bt_downloader::{self, BtDownloadParams, TorrentSource};
     use crate::downloader::DownloadError;
     use crate::selection::{BtFileChoice, SelectionOutcome};
@@ -88,7 +113,13 @@ mod runtime {
     }
 
     fn decode(raw: &str) -> Result<Snapshot, DbError> {
+        if !raw.trim_start().starts_with('{') {
+            return Err(invalid("expected a BT rule snapshot object"));
+        }
         let s: Snapshot = serde_json::from_str(raw).map_err(invalid)?;
+        if s.format_version != snapshot_version() {
+            return Err(invalid("unsupported BT snapshot formatVersion"));
+        }
         if !s.policy.enabled || s.revision == 0 || (!s.import && s.result.rejection().is_some()) {
             return Err(invalid("invalid BT rule state"));
         }
@@ -194,6 +225,24 @@ mod runtime {
     }
 
     impl DownloadManager {
+        pub(in crate::download_manager) async fn reseed_admission(
+            &self,
+            id: &str,
+        ) -> Option<Admission> {
+            match admission(&self.db, id).await {
+                Ok(a) if !a.needs_decision() => Some(a),
+                Ok(_) => None,
+                Err(error) => {
+                    crate::logger::report_error(
+                        "download-manager",
+                        "load reseed selection",
+                        &error,
+                    );
+                    None
+                }
+            }
+        }
+
         pub(in crate::download_manager) async fn bt_admission(
             &self,
             id: &str,
@@ -253,9 +302,10 @@ mod runtime {
             if !s.import || s.revision != expected_revision || s.result.rejection().is_none() {
                 return Ok(false);
             }
-            let Some(policy) = current_policy(&self.db).await? else {
+            let policy = current_policy(&self.db).await?.map_err(invalid)?;
+            if select_policy(&policy, Source::FolderImport).is_none() {
                 return Ok(false);
-            };
+            }
             s.policy = policy;
             s.revision = s
                 .revision
@@ -337,7 +387,11 @@ mod runtime {
                         .bind(KEY)
                         .fetch_optional(&mut *tx)
                         .await?;
-                raw.is_some_and(|s| Policy::parse(&s).is_ok_and(|policy| policy == state.policy))
+                raw.is_some_and(|s| {
+                    Policy::parse(&s).is_ok_and(|policy| {
+                        select_policy(&policy, Source::FolderImport) == Some(&state.policy)
+                    })
+                })
             } else {
                 true
             };
@@ -370,6 +424,9 @@ mod runtime {
             if let Some(reason) = state.result.rejection() {
                 publish_task_failure(id, reason.to_owned(), &self.progress_tx).await;
                 return Ok(false);
+            }
+            if choice.save_dir.is_some() {
+                bt_downloader::publish_bt_location(&self.db, self.sink.as_ref(), id).await;
             }
             Ok(true)
         }
@@ -420,8 +477,12 @@ mod runtime {
                                 ));
                             }
                             *dir = bt_downloader::normalize_save_dir(dir);
-                            bt_downloader::prepare_selection_dir(&p.task_id, &p.save_dir, dir)
-                                .await?;
+                            if *dir == bt_downloader::normalize_save_dir(&p.save_dir) {
+                                choice.save_dir = None;
+                            } else {
+                                bt_downloader::prepare_selection_dir(&p.task_id, &p.save_dir, dir)
+                                    .await?;
+                            }
                         }
                         Some(choice)
                     }

@@ -149,6 +149,7 @@
   `run_bt_download` 以新目录、Path A/S 重跑一轮（不再弹窗）。建目录失败 / 新目录落在旧 staging 内
   均报错、库内位置不变，重试会重新询问。
 - **规则选择与普通选择分开处理**：仅规则能力宿主或显式 `bt_rule_import` 建单时保存规则快照。`download_manager/bt_rules.rs` 在启动、恢复和重新做种前检查决定；`bt_downloader/rule_discovery.rs` 只取元数据，已验证磁力种子存入 `torrent_files`。由 actor 在 `BtRuleDecision` 核对代次、持久化决定及非空选择后才允许载荷。规则取消暂停；普通选择仍按下述约定。
+- **BT 规则格式**：`bt_file_rule_policy` 和 `tasks.bt_rule_state` 各有独立 `formatVersion`（缺省兼容旧版 1）；`revision` 只用于显式重试。空配置串代表未设置。遇到未知版本保留原文，不以全选或默认值代替。交互与目录投递通过 `bt_rules::select_policy` 共用同一策略，已经确认的选择不重新匹配。
 - **普通 BT 文件选择窗的「取消」按钮 = 删除任务**（GPUI / Web / Android / iOS 四端同语义）：客户端发 `daemon.task.delete`（`deleteFiles: true`，
   只删已暂存数据）而不答复 `Cancelled`；删除取消 worker，daemon 撤回待选项，窗口随之关闭（GPUI `crates/downloads/src/pages/selection.rs::cancel_command`、
   Web `SelectionDialogs.tsx` 的 `cancel`、Android `SelectionResolver.cancelButton`、iOS `SelectionResolver.cancel`；移动端判定 `SelectionKind.cancelDeletesTask`）。

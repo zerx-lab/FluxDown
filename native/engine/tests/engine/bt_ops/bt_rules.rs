@@ -116,6 +116,83 @@ impl Swarm {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_policy_blocks_only_rule_items_and_never_transfers_payload() {
+    use fluxdown_engine::bt_file_rule::KEY;
+    use fluxdown_engine::download_manager::{BatchItemOutcome, CreateRejection};
+    for magnet in [false, true] {
+        let (swarm, mut leech) = Swarm::start().await;
+        set_rule(&leech, "mp4").await;
+        let id = swarm.import(&mut leech, magnet, true).await;
+        let future = r#"{"formatVersion":2,"enabled":true,"includeExtensions":[],"excludeExtensions":[],"minSizeMiB":0,"keepSubtitles":false}"#;
+        leech.engine.db.set_config(KEY, future).await.unwrap();
+        leech.engine.manager.resume_task(&id).await;
+        swarm
+            .assert_rejected(&mut leech, &id, "bt_rule_changed")
+            .await;
+        if magnet {
+            assert!(swarm.tracker.hits() > 0);
+        }
+        assert!(
+            leech
+                .engine
+                .manager
+                .retry_bt_rule_import(&id, 1)
+                .await
+                .is_err()
+        );
+        let spec = || NewTaskSpec {
+            url: swarm.magnet(),
+            save_dir: swarm.work.to_string_lossy().into_owned(),
+            start_paused: true,
+            unattended_selection: true,
+            ..Default::default()
+        };
+        let outcomes = leech
+            .engine
+            .manager
+            .create_tasks_batch(
+                "unknown-policy",
+                vec![
+                    NewTaskSpec {
+                        bt_rule_import: true,
+                        ..spec()
+                    },
+                    NewTaskSpec {
+                        url: "http://127.0.0.1/file.torrent".into(),
+                        ..spec()
+                    },
+                    spec(),
+                    NewTaskSpec {
+                        unattended_selection: false,
+                        selected_file_indices: vec![1],
+                        ..spec()
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                outcomes.as_slice(),
+                [
+                    BatchItemOutcome::Rejected(CreateRejection::InvalidBtRule),
+                    BatchItemOutcome::Created(_),
+                    BatchItemOutcome::Created(_),
+                    BatchItemOutcome::Created(_)
+                ]
+            ),
+            "{outcomes:?}"
+        );
+        assert_eq!(
+            leech.engine.db.get_config(KEY).await.unwrap().as_deref(),
+            Some(future)
+        );
+        swarm.assert_payload(false);
+        swarm.shutdown(leech).await;
+    }
+}
+
 async fn set_rule(leech: &Downloader, extension: &str) {
     let policy = serde_json::json!({
         "enabled": true,
