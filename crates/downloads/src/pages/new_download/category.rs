@@ -130,6 +130,11 @@ impl NewDownloadView {
         let batch = self.is_batch();
         let value = (!batch).then(|| self.rename.read(cx).value());
         let rename = value.as_deref().unwrap_or_default().trim();
+        if let Some(input) = &self.recording_url {
+            let output = super::recording::output_name(rename);
+            return predict_save_dir(route, &output, input.read(cx).value().trim())
+                .map(str::to_owned);
+        }
         let name = if !rename.is_empty() {
             rename
         } else if !batch {
@@ -137,9 +142,6 @@ impl NewDownloadView {
         } else {
             first.map_or("", |entry| entry.file_name.as_str())
         };
-        if let Some(input) = &self.recording_url {
-            return predict_save_dir(route, name, input.read(cx).value().trim()).map(str::to_owned);
-        }
         let url = first.map_or("", |entry| entry.url.as_str());
         predict_save_dir(route, name, url).map(str::to_owned)
     }

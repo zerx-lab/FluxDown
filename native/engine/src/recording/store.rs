@@ -272,29 +272,60 @@ impl Track {
             pos,
             pending: false,
         };
-        if !registered && let Err(error) = db.record_http_partial(task_id, name).await {
-            if fresh && Version::capture(path).await?.as_ref() == Some(&track.version) {
-                drop(track.file);
-                if let Err(cleanup) = tokio::fs::remove_file(path).await {
+        if fresh {
+            if let Err(error) = track.initialize(name, audio).await {
+                if let Err(cleanup) = track.remove_unclaimed(name, audio).await {
                     crate::logger::report_warning(
                         "recording",
                         "remove unclaimed partial",
                         &cleanup,
                     );
                 }
+                return Err(error);
             }
-            return Err(error.into());
+            return Ok(track);
+        }
+        if !registered {
+            db.record_http_partial(task_id, name).await?;
         }
         if track.version.len() > pos.bytes as u64 {
             track.check_file().await?;
             track.file.set_len(pos.bytes as u64).await?;
         }
         track.file.sync_data().await?;
-        if fresh {
-            journal::sync_parents(path).await?;
-        }
         track.commit(pos).await?;
         Ok(track)
+    }
+
+    async fn initialize(&self, name: &str, audio: bool) -> Result<(), DownloadError> {
+        self.file.sync_data().await?;
+        journal::sync_parents(&self.path).await?;
+        let (_, raw) = self.watermark(self.pos).await?;
+        if !self
+            .db
+            .initialize_recording_track(self.control.id(), name, audio, &self.key, &raw)
+            .await?
+        {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+
+    // A lost commit acknowledgement is not proof of rollback. Keep the lease
+    // and the original handle until we know this exact empty file is unclaimed.
+    async fn remove_unclaimed(self, name: &str, audio: bool) -> Result<(), DownloadError> {
+        if self.version.len() == 0
+            && self
+                .db
+                .recording_track_unclaimed(self.control.id(), name, audio, &self.key)
+                .await?
+            && Version::capture(&self.path).await?.as_ref() == Some(&self.version)
+            && let Err(error) = tokio::fs::remove_file(&self.path).await
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     pub(crate) fn bytes(&self) -> i64 {
@@ -326,7 +357,7 @@ impl Track {
         Ok(())
     }
 
-    async fn commit(&mut self, pos: Position) -> Result<(), DownloadError> {
+    async fn watermark(&self, pos: Position) -> Result<(Version, String), DownloadError> {
         let version = Version::capture(&self.path).await?.ok_or_else(conflict)?;
         if !same_object(&version, &self.version)
             || version.len() != pos.bytes as u64
@@ -345,8 +376,13 @@ impl Track {
             "{}:{}:{}:live1|{encoded}|{}",
             pos.units, pos.bytes, pos.next, self.identity
         );
+        Ok((proof.version, raw))
+    }
+
+    async fn commit(&mut self, pos: Position) -> Result<(), DownloadError> {
+        let (version, raw) = self.watermark(pos).await?;
         self.db.set_config_durable(&self.key, &raw).await?;
-        self.version = proof.version;
+        self.version = version;
         self.pos = pos;
         self.pending = false;
         Ok(())

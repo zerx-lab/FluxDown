@@ -1721,6 +1721,7 @@ struct DeleteFiles {
     file_name: String,
     /// 任务确实使用过当前路径，且没有其他保留任务登记同名路径。
     owns_partial: bool,
+    recording_proofs: [RecordingPartial; 2],
     checksum_claim: Option<ChecksumClaim>,
     is_bt: bool,
     #[cfg(feature = "bt")]
@@ -1800,8 +1801,56 @@ struct DeferredDeleteOutputs {
     names: Vec<(String, DeferredDeleteFile)>,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum RecordingPartial {
+    #[default]
+    Ordinary,
+    Unverified,
+    Verified(Box<crate::file_hash::PersistentFileVersion>),
+}
+
+impl RecordingPartial {
+    fn for_task(task: &crate::db::DeletionTask) -> [Self; 2] {
+        let proof = |raw: Option<&str>, prefix: &str, required: bool| {
+            let Some(raw) = raw.filter(|s| {
+                s.splitn(4, ':')
+                    .nth(3)
+                    .is_some_and(|tag| tag.starts_with("live"))
+            }) else {
+                return if required {
+                    Self::Unverified
+                } else {
+                    Self::Ordinary
+                };
+            };
+            let key = format!("{prefix}{}", task.task_id);
+            crate::recording::store::committed_version(&task.task_id, &key, raw)
+                .map_or(Self::Unverified, |v| Self::Verified(Box::new(v)))
+        };
+        let main = proof(task.main_resume.as_deref(), "hls_resume_", task.record_flv);
+        let audio = proof(
+            task.audio_resume.as_deref(),
+            "hls_audio_resume_",
+            main != Self::Ordinary,
+        );
+        [main, audio]
+    }
+
+    async fn matches(&self, path: &Path) -> std::io::Result<bool> {
+        match self {
+            Self::Ordinary => Ok(true),
+            Self::Unverified => Ok(false),
+            Self::Verified(version) => Ok(crate::file_hash::PersistentFileVersion::capture(path)
+                .await?
+                .as_ref()
+                == Some(version.as_ref())),
+        }
+    }
+}
+
 #[derive(Default)]
 struct DeferredDeleteFile {
+    recording: RecordingPartial,
     allow_directory: bool,
     partial: bool,
     checksum_claim: Option<ChecksumClaim>,
@@ -1811,6 +1860,9 @@ impl DeferredDeleteFile {
     fn merge(&mut self, other: Self) {
         self.allow_directory |= other.allow_directory;
         self.partial |= other.partial;
+        if self.recording != other.recording {
+            self.recording = RecordingPartial::Unverified;
+        }
         if self.checksum_claim.is_none() {
             self.checksum_claim = other.checksum_claim;
         }
@@ -2001,6 +2053,7 @@ async fn defer_shared_outputs(
                 name.to_owned(),
                 DeferredDeleteFile {
                     partial: true,
+                    recording: std::mem::take(&mut files.recording_proofs[0]),
                     checksum_claim: files.checksum_claim.take(),
                     ..Default::default()
                 },
@@ -2018,6 +2071,7 @@ async fn defer_shared_outputs(
                 name.to_owned(),
                 DeferredDeleteFile {
                     partial: true,
+                    recording: std::mem::take(&mut files.recording_proofs[1]),
                     ..Default::default()
                 },
             ));
@@ -2250,8 +2304,9 @@ async fn remove_deleted_task_files(
             let temp_path = download_temp_path(&files.save_dir, &files.file_name);
             // A live checksum claim overrides any persisted checkpoint: the object at
             // a retained name may have been replaced since this download stopped.
-            let owned =
-                partial_owned_for_cleanup(files.checksum_claim.as_ref(), &temp_path).await?;
+            let owned = partial_owned_for_cleanup(files.checksum_claim.as_ref(), &temp_path)
+                .await?
+                && files.recording_proofs[0].matches(&temp_path).await?;
             if owned {
                 check_deadline()?;
                 keep_first_cleanup_error(
@@ -2264,7 +2319,11 @@ async fn remove_deleted_task_files(
             check_deadline()?;
             keep_first_cleanup_error(&mut first_error, tokio::fs::remove_file(&path).await);
         }
-        for audio in files.audio_paths.iter().flatten() {
+        for (index, path) in files.audio_paths.iter().enumerate() {
+            let Some(audio) = path else { continue };
+            if index == 0 && !files.recording_proofs[1].matches(audio).await? {
+                continue;
+            }
             check_deadline()?;
             keep_first_cleanup_error(&mut first_error, tokio::fs::remove_file(audio).await);
         }
@@ -17297,6 +17356,7 @@ impl DownloadManager {
                 };
                 let mut files = DeleteFiles {
                     owns_partial,
+                    recording_proofs: RecordingPartial::for_task(&t),
                     checksum_claim: checksum_claim.cloned(),
                     owns_final,
                     audio_paths,
@@ -17844,7 +17904,9 @@ impl DownloadManager {
                     publication.clone(),
                     Arc::clone(permits),
                     |deadline| async move {
-                        if partial_owned_for_cleanup(file.checksum_claim.as_ref(), &path).await? {
+                        if partial_owned_for_cleanup(file.checksum_claim.as_ref(), &path).await?
+                            && file.recording.matches(&path).await?
+                        {
                             unlink_batch_output(&path, file.allow_directory, deadline).await?;
                         }
                         Ok(())
@@ -18056,6 +18118,7 @@ impl DownloadManager {
             };
             let files = DeleteFiles {
                 is_bt,
+                recording_proofs: RecordingPartial::for_task(&task),
                 #[cfg(feature = "bt")]
                 cleanup_bt_stage,
                 #[cfg(feature = "bt")]
@@ -18109,6 +18172,19 @@ impl DownloadManager {
             }
         };
 
+        // A queued resume must not overwrite a quarantined status. Actual dispatch
+        // checks again, including journals created while the task waited.
+        let seals = match self.db.list_config_with_prefix("recording_seal_").await {
+            Ok(rows) => rows,
+            Err(error) => {
+                crate::logger::report_error("download-manager", "load recording seals", &error);
+                return;
+            }
+        };
+        let sealed: HashSet<_> = seals
+            .iter()
+            .filter_map(|(key, _)| key.strip_prefix("recording_seal_"))
+            .collect();
         // 收集进入 pending_queue 排队的任务，循环后统一落库/广播。
         let mut queued: Vec<String> = Vec::new();
         for tid in task_ids {
@@ -18123,7 +18199,10 @@ impl DownloadManager {
                     );
                     continue;
                 }
-                if self.resume_task_with_row(tid, task_row.clone()).await {
+                if self
+                    .resume_task_with_row(tid, task_row.clone(), sealed.contains(tid.as_str()))
+                    .await
+                {
                     queued.push(tid.clone());
                 }
             }
@@ -19263,7 +19342,12 @@ impl DownloadManager {
     ///
     /// 返回 `true` = 任务已进入 `pending_queue` 排队。本函数不发任何事件：
     /// 状态持久化与广播由调用方 [`Self::batch_resume`] 在循环后统一完成。
-    async fn resume_task_with_row(&mut self, task_id: &str, task_row: TaskInfo) -> bool {
+    async fn resume_task_with_row(
+        &mut self,
+        task_id: &str,
+        task_row: TaskInfo,
+        sealed: bool,
+    ) -> bool {
         if self.bt_move_running(task_id) {
             log_info!(
                 "[manager] resume {} ignored: its data is being moved",
@@ -19323,7 +19407,7 @@ impl DownloadManager {
                 self.max_concurrent,
                 queue_id
             );
-            if !self.recording_resume_allowed(task_id).await {
+            if sealed && !self.recording_resume_allowed(task_id).await {
                 return false;
             }
             self.pending_queue
@@ -29720,6 +29804,67 @@ mod tests {
             matches!(event, EngineEvent::TaskChanged(t) if t.task_id == "live" && t.status == 3)
         ).count(), 1);
         manager.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recording_delete_checks_partial_identity_in_single_and_batch_cleanup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::recording::{Control, store::Track};
+        for batch in [false, true] {
+            for replaced in [false, true] {
+                let dir = FiletrackTestDir::new("recording-delete");
+                let db = Db::connect("sqlite::memory:").await?;
+                db.seed_builtin_queues().await?;
+                insert_task_at_status(&db, "live", &dir.0.to_string_lossy(), "live.flv", 2).await;
+                let path = dir.0.join(format!("live.flv{}", downloader::TEMP_EXT));
+                let control = Control::new("live");
+                let mut track =
+                    Track::open(&db, &control, &path, "hls_resume_live", false, "flv").await?;
+                track.append(1, b"", b"media").await?;
+                drop(track);
+                let audio_name = format!("live.audio.m4a{}", downloader::TEMP_EXT);
+                db.record_audio_partial("live", &audio_name).await?;
+                let audio = dir.0.join(audio_name);
+                let mut track = Track::open(
+                    &db,
+                    &control,
+                    &audio,
+                    "hls_audio_resume_live",
+                    false,
+                    "audio",
+                )
+                .await?;
+                track.append(1, b"", b"sound").await?;
+                drop(track);
+                if replaced {
+                    for file in [&path, &audio] {
+                        std::fs::rename(file, file.with_extension("original"))?;
+                        std::fs::write(file, b"other")?;
+                    }
+                }
+                let mut manager = sched_manager(&db, 1);
+                if batch {
+                    assert_eq!(
+                        manager
+                            .delete_tasks_batch(&["live".into()], false)
+                            .await?
+                            .deleted,
+                        1
+                    );
+                } else {
+                    manager.delete_task("live", false).await?;
+                }
+                for file in [&path, &audio] {
+                    if replaced {
+                        assert_eq!(std::fs::read(file)?, b"other");
+                    } else {
+                        assert!(!file.try_exists()?);
+                    }
+                }
+                manager.shutdown().await;
+            }
+        }
         Ok(())
     }
 

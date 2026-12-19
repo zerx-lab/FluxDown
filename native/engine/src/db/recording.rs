@@ -32,6 +32,112 @@ impl Db {
         self.get_config(&key(id)).await
     }
 
+    /// The audio path is reserved by the adapter. The primary path is only
+    /// registered together with its first, exclusive watermark.
+    pub(crate) async fn initialize_recording_track(
+        &self,
+        id: &str,
+        name: &str,
+        audio: bool,
+        checkpoint: &str,
+        value: &str,
+    ) -> Result<bool, DbError> {
+        let mut write = self.durable_storage_write().await?;
+        let result = async {
+            let mut tx = write.begin().await?;
+            let claimed = if audio {
+                self.recording_path_available(&mut tx, id, name, true)
+                    .await?
+            } else {
+                sqlx::query(
+                    "UPDATE tasks SET http_partial_name = $1, downloaded_bytes = 0,
+                     http_single_resume_bytes = 0, src_cdn_bytes = 0, src_proxy_bytes = 0,
+                     src_nic_bytes = 0 WHERE id = $2 AND status <> 3
+                     AND http_partial_name = '' AND audio_partial_name <> $1",
+                )
+                .bind(name)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                    == 1
+            };
+            if !claimed
+                || sqlx::query(
+                    "INSERT INTO config (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+                )
+                .bind(checkpoint)
+                .bind(value)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                    != 1
+            {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            tx.commit().await?;
+            Ok(true)
+        }
+        .await;
+        write.finish(result).await
+    }
+
+    async fn recording_path_available(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        id: &str,
+        name: &str,
+        audio: bool,
+    ) -> Result<bool, sqlx::Error> {
+        // Wait out a possibly in-flight COMMIT before checking the watermark
+        // in a new statement. SQLite already holds BEGIN IMMEDIATE.
+        let query = match self.backend {
+            super::Backend::Sqlite => {
+                "SELECT http_partial_name, audio_partial_name FROM tasks WHERE id = $1 AND status <> 3"
+            }
+            super::Backend::Postgres => {
+                "SELECT http_partial_name, audio_partial_name FROM tasks WHERE id = $1 AND status <> 3 FOR UPDATE"
+            }
+        };
+        let names: Option<(String, String)> = sqlx::query_as(query)
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?;
+        Ok(names.is_some_and(|(primary, secondary)| {
+            if audio {
+                secondary == name && primary != name
+            } else {
+                primary.is_empty() && secondary != name
+            }
+        }))
+    }
+
+    pub(crate) async fn recording_track_unclaimed(
+        &self,
+        id: &str,
+        name: &str,
+        audio: bool,
+        checkpoint: &str,
+    ) -> Result<bool, DbError> {
+        let mut write = self.durable_storage_write().await?;
+        let result = async {
+            let mut tx = write.begin().await?;
+            let unclaimed = self
+                .recording_path_available(&mut tx, id, name, audio)
+                .await?
+                && sqlx::query("SELECT 1 FROM config WHERE key = $1")
+                    .bind(checkpoint)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .is_none();
+            tx.commit().await?;
+            Ok(unclaimed)
+        }
+        .await;
+        write.finish(result).await
+    }
+
     pub(crate) async fn completed_recording_location(
         &self,
         id: &str,

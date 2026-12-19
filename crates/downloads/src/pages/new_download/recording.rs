@@ -1,6 +1,8 @@
 //! A recording URL is a literal, not a batch draft. Only the explicit submit action
 //! hands it to the host; even undo history stays out of the ordinary link editor.
 
+use std::borrow::Cow;
+
 use fluxdown_ui_components::{ControlExt as _, field_hint, field_label, option_row};
 use fluxdown_ui_theme::active_theme;
 use gpui::{App, AppContext as _, Context, Div, Entity, ParentElement, Styled, Window, px};
@@ -20,11 +22,33 @@ pub(super) fn valid_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// Predict the engine's output without turning its default into an explicit override.
+pub(super) fn output_name(rename: &str) -> Cow<'_, str> {
+    if rename.is_empty() {
+        Cow::Borrowed("live.flv")
+    } else if rename
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("flv"))
+    {
+        Cow::Borrowed(rename)
+    } else {
+        Cow::Owned(format!("{rename}.flv"))
+    }
+}
+
 impl NewDownloadView {
     /// The host reoffers incoming captures and drops in a regular form after this one closes.
     #[must_use]
     pub fn is_recording_form(&self) -> bool {
         self.recording_url.is_some()
+    }
+
+    pub(super) fn recording_header_conflict(&self, cx: &App) -> bool {
+        self.headers.iter().any(|row| {
+            let key = row.key.read(cx).value();
+            let key = key.trim();
+            key.eq_ignore_ascii_case("range") || key.eq_ignore_ascii_case("if-range")
+        })
     }
 
     fn can_select_recording(&self, cx: &App) -> bool {

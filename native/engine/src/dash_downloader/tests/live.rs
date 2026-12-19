@@ -314,7 +314,76 @@ async fn preserve_then_resume_static_uses_saved_quality_and_absolute_watermark()
             "/m.mpd",
             "/m.mpd",
             "/m.mpd",
+            "/v-init",
             "/v-2?sig=new"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn signed_init_rotation_checks_content_on_refresh_and_same_url_resume() {
+    let f = Fixture::new().await;
+    let count = AtomicUsize::new(0);
+    let (addr, hits) = serve(Arc::new(move |req| {
+        let path = request_target(req);
+        let body = match path {
+            "/m.mpd" => {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let init = match n {
+                    0 => "ai?sig=secret1",
+                    2 => "new-ai",
+                    _ => "ai?sig=secret2",
+                };
+                mpd(n < 2, 0, n.min(2) as u64, true, "live")
+                    .replace(r#""ai""#, &format!(r#""{init}""#))
+            }
+            "/ai?sig=secret1" => "audio".into(),
+            "/ai?sig=secret2" if count.load(Ordering::SeqCst) == 2 => "audio".into(),
+            "/new-ai" | "/ai?sig=secret2" => "changed".into(),
+            _ => path.trim_start_matches('/').to_owned(),
+        };
+        (200, body.into_bytes())
+    }))
+    .await;
+    let url = format!("http://{addr}/m.mpd");
+    for resume in [false, true] {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_dash_download(f.params(&url, resume)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.status().await, 4);
+        for key in [PRIMARY, AUDIO] {
+            let raw = f.db.get_config(key).await.unwrap().unwrap();
+            assert!(!raw.contains("secret"));
+        }
+        assert_eq!(
+            std::fs::read(f.partial()).unwrap(),
+            b"v-initv-0?sig=livev-2?sig=live"
+        );
+        assert_eq!(
+            std::fs::read(f.dir.join(format!("out.audio.m4a{TEMP_EXT}"))).unwrap(),
+            b"audioa-01a-02"
+        );
+    }
+    assert_eq!(
+        hit_targets(&hits),
+        [
+            "/m.mpd",
+            "/v-init",
+            "/v-0?sig=live",
+            "/ai?sig=secret1",
+            "/a-01",
+            "/m.mpd",
+            "/ai?sig=secret2",
+            "/v-2?sig=live",
+            "/a-02",
+            "/m.mpd",
+            "/new-ai",
+            "/m.mpd",
+            "/v-init",
+            "/ai?sig=secret2",
         ]
     );
 }

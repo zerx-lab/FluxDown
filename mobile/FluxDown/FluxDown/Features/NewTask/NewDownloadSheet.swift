@@ -83,6 +83,7 @@ private struct NewDownloadContent: View {
     @State private var dispatchFailure: String?
     @FocusState private var linksFocused: Bool
     @FocusState private var filenameFocused: Bool
+    @State private var showFullRecordingName = false
 
     private static let probeId = "manifestProbe"
     /// 「下载到」里当前主机的选择键（远端目标为 `cloud:` / `link:` 前缀，不会冲突）。
@@ -625,6 +626,18 @@ private struct NewDownloadContent: View {
             .truncationMode(.middle)
             .focused($filenameFocused)
             .disabled(form.submitting || form.probe != nil)
+            if form.recordFlv {
+                let output = form.recordingOutputName
+                if form.filenameText(for: entry) != output {
+                    Label(output, systemImage: "doc")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(showFullRecordingName ? nil : 1)
+                        .truncationMode(.middle)
+                        .onLongPressGesture { showFullRecordingName.toggle() }
+                        .onChange(of: output) { showFullRecordingName = false }
+                }
+            }
         }
     }
 
@@ -744,6 +757,7 @@ private struct NewDownloadContent: View {
                 }
             }
             .accessibilityElement(children: .combine)
+            if form.recordingHeaderConflict { RecordingHeaderError() }
         }
     }
 
@@ -758,6 +772,7 @@ private struct NewDownloadContent: View {
             else if entries.count > 1 { L("startBatchDownload", ["count": entries.count]) }
             else { L("startDownload") }
         let canSubmit = !form.submitting && form.probe == nil && !entries.isEmpty
+            && !form.recordingHeaderConflict
             && !unavailableCaptureTarget(target)
             && !form.mixesInferredTarget(with: entries)
             && (target == nil || !form.captureBlocksRemote(entries))

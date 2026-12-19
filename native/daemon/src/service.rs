@@ -2429,6 +2429,9 @@ impl DaemonService {
     ) -> Result<Value, RpcErrorObject> {
         let params = parse_params::<DaemonCreateTaskParams>(params)?;
         self.demo_guard(&params.request.url)?;
+        if record_flv {
+            validate_recording_headers(&params)?;
+        }
         if record_flv
             && (params.torrent_blob_id.is_some()
                 || params.request.torrent_b64.is_some()
@@ -3693,6 +3696,21 @@ fn require_local_agent(is_local_agent: bool) -> Result<(), RpcErrorObject> {
     }
 }
 
+fn validate_recording_headers(params: &DaemonCreateTaskParams) -> Result<(), RpcErrorObject> {
+    if params.request.headers.as_ref().is_some_and(|headers| {
+        headers.keys().any(|name| {
+            name.trim().eq_ignore_ascii_case("range")
+                || name.trim().eq_ignore_ascii_case("if-range")
+        })
+    }) {
+        return Err(invalid_argument(
+            "headers",
+            "HTTP-FLV recording does not support Range or If-Range",
+        ));
+    }
+    Ok(())
+}
+
 fn invalid_argument(field: &str, message: &str) -> RpcErrorObject {
     RpcErrorObject::application(
         message,
@@ -3853,6 +3871,21 @@ mod tests {
         DaemonService, QueueScheduleParams, match_site_auth, validate_create_tasks,
         validate_queue_schedule, validate_queue_stop,
     };
+
+    #[test]
+    fn recording_range_headers_report_invalid_argument_before_creation() {
+        for name in ["rAnGe", "IF-RANGE", " If-Range "] {
+            let params = serde_json::from_value(json!({
+                "request": {"url": "https://example.test/live", "headers": {(name): "bytes=5-"}}
+            }))
+            .expect("valid creation envelope");
+            let error = super::validate_recording_headers(&params).expect_err("partial stream");
+            assert_eq!(
+                serde_json::to_value(error.data).expect("serialize rejection"),
+                json!({"code": "invalidArgument", "retryable": false, "field": "headers"})
+            );
+        }
+    }
 
     #[test]
     fn change_url_rejections_keep_distinct_rpc_causes() {

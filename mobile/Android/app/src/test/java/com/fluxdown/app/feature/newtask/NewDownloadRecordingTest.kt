@@ -3,6 +3,7 @@ package com.fluxdown.app.feature.newtask
 import com.fluxdown.core.capture.ExternalDownload
 import com.fluxdown.core.host.HostErrorCode
 import com.fluxdown.core.host.HostException
+import com.fluxdown.core.protocol.CustomCategoryDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -68,6 +69,50 @@ class NewDownloadRecordingTest {
         form.urlText = stream
         form.advanced.checksumHex = "ab".repeat(32)
         assertNull(form.plan())
+    }
+
+    @Test fun recordingPredictsTheFinalNameAndCategoryWithoutRewritingTheRequest() {
+        val form = NewDownloadState(
+            prefill = "", defaultSaveDir = "/dl", offeredSaveDir = "/dl", defaultQueueId = "", defaultSegments = 0,
+            categories = listOf(
+                CustomCategoryDto("default", "Default", matchMode = "regex", regexPattern = "^live\\.flv$", saveDir = "/default"),
+                CustomCategoryDto("video", "Video", extensions = listOf("flv"), saveDir = "/video"),
+            ),
+        ).apply {
+            chooseRecording(true)
+            urlText = "https://example.com/channel"
+        }
+        for ((input, expected) in listOf(
+            "" to "live.flv", "  " to "live.flv", " show " to "show.flv", "show.mp4" to "show.mp4.flv",
+            "show.FlV" to "show.FlV", ".FLV" to ".FLV", "flv" to "flv.flv", "show." to "show..flv",
+            "节目  01.tar.gz" to "节目  01.tar.gz.flv", "بث مباشر" to "بث مباشر.flv",
+        )) {
+            form.rename = input
+            form.syncAuto()
+            assertEquals(input, expected, form.displayedFileName)
+            assertEquals(input, if (input.isBlank()) "/default" else "/video", form.saveDir)
+            assertEquals(input.trim(), (form.plan() as NewDownloadSubmission.RecordFlv).request.fileName)
+        }
+    }
+
+    @Test fun recordingRejectsRangeHeadersButNotSimilarNamesOrOrdinaryDownloads() {
+        val form = draft().apply { chooseRecording(true); urlText = stream }
+        form.advanced.addHeader()
+        val header = form.advanced.headers.single()
+        for (key in listOf("Range", " if-RANGE ", "rAnGe")) {
+            header.key = key
+            assertTrue(form.recordingHeaderConflict)
+            assertNull(form.plan())
+        }
+        header.key = "X-Range"
+        header.value = "bytes=0-"
+        assertEquals("bytes=0-", (form.plan() as NewDownloadSubmission.RecordFlv).request.headers["X-Range"])
+        form.urlText = ""
+        form.chooseRecording(false)
+        form.urlText = stream
+        header.key = "Range"
+        assertFalse(form.recordingHeaderConflict)
+        assertEquals("bytes=0-", (form.plan() as NewDownloadSubmission.Import).requests.single().headers["Range"])
     }
 
     @Test fun recordingPreservesTheDirectUrlAndSingleRequestOptionsOnly() {

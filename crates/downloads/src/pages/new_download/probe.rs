@@ -609,6 +609,50 @@ mod tests {
     }
 
     #[test]
+    fn recording_category_follows_the_finished_file_name() {
+        with_download_view(|win, _| {
+            win.update(|view, window, cx| {
+                view.context.save_dir = "/downloads".to_owned();
+                view.context.category_route = Some(CategoryRouteDto {
+                    rules: vec![
+                        CategoryRuleDto {
+                            match_mode: "regex".to_owned(),
+                            regex_pattern: r"^live\.flv$".to_owned(),
+                            save_dir: "/default-live".to_owned(),
+                            ..Default::default()
+                        },
+                        CategoryRuleDto {
+                            match_mode: "regex".to_owned(),
+                            regex_pattern: r"^节目\.zip\.flv$".to_owned(),
+                            save_dir: "/shows".to_owned(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                });
+                view.set_recording_form(true, window, cx);
+                view.recording_url
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |input, cx| {
+                        input.replace_all("https://example.test/stream", window, cx);
+                    });
+            });
+            for (rename, expected) in [
+                ("", "/default-live"),
+                (" 节目.zip ", "/shows"),
+                ("节目.zip.FLV", "/shows"),
+                (" ", "/default-live"),
+            ] {
+                edit_name(win, rename);
+                win.update(|view, _, cx| {
+                    assert_eq!(&*view.save_dir.read(cx).value(), expected);
+                });
+            }
+        });
+    }
+
+    #[test]
     fn recording_editor_never_probes_or_expands_and_submits_one_literal_get() {
         struct NoRequests;
         impl DownloadsPort for NoRequests {
@@ -668,6 +712,16 @@ mod tests {
                     assert!(view.is_recording_form());
                     assert_eq!(view.probe.target, None);
                     assert!(view.draft_preflight_params(cx).is_none());
+                    assert!(view.can_submit(cx));
+                    view.push_header_row("X-Range", "allowed", window, cx);
+                    let key = view.headers.last().unwrap().key.clone();
+                    for blocked in [" rAnGe ", "IF-Range"] {
+                        key.update(cx, |input, cx| input.set_value(blocked, window, cx));
+                        assert!(!view.can_submit(cx));
+                        view.submit(later, None, window, cx);
+                        assert!(submitted.borrow().is_none());
+                    }
+                    key.update(cx, |input, cx| input.set_value("X-Range", window, cx));
                     assert!(view.can_submit(cx));
                     view.submit(later, Some("stream-queue".into()), window, cx);
                 });

@@ -1333,7 +1333,8 @@ impl NewDownloadView {
             return !self.is_remote()
                 && !self.save_dir.read(cx).value().trim().is_empty()
                 && self.checksum.read(cx).value().trim().is_empty()
-                && recording::valid_url(input.read(cx).value().trim());
+                && recording::valid_url(input.read(cx).value().trim())
+                && !self.recording_header_conflict(cx);
         }
         if self.offline {
             return self.offline_available() && self.offline_unsupported_count() == 0;
@@ -2330,6 +2331,9 @@ impl NewDownloadView {
         cx.subscribe_in(&key, window, |this, _, event: &InputEvent, window, cx| {
             if let InputEvent::Change = event {
                 this.sync_category(window, cx);
+                if this.is_recording_form() {
+                    cx.notify();
+                }
             }
         })
         .detach();
@@ -3154,7 +3158,19 @@ impl NewDownloadView {
             .children(options_issue.map(|text| field_error(text, cx)))
             .children(self.render_recording_switch(cx))
             .when_some(self.recording_url.as_ref(), |form, input| {
-                form.child(self.render_recording_url(input, cx))
+                form.child(self.render_recording_url(input, cx)).when(
+                    self.recording_header_conflict(cx),
+                    |form| {
+                        form.child(field_error(
+                            format!(
+                                "{}: {} (Range / If-Range)",
+                                self.strings.headers,
+                                self.translator.read(cx).text("localServiceInvalidArgument")
+                            ),
+                            cx,
+                        ))
+                    },
+                )
             })
             .when(self.recording_url.is_none(), |form| {
                 form.child(self.render_urls(cx))

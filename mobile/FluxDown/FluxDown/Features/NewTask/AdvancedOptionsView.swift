@@ -2,6 +2,14 @@ import FluxDomain
 import FluxUI
 import SwiftUI
 
+struct RecordingHeaderError: View {
+    var body: some View {
+        Label("\(L("taskHeaders")): \(L("localServiceInvalidArgument")) (Range / If-Range)", systemImage: FluxSymbol.failure)
+            .font(.footnote)
+            .foregroundStyle(Color.fdStatusFailedText)
+    }
+}
+
 /// N2 · 新建下载 · 高级选项（`02-downloads.md` §12）：在 N1 的 `NavigationStack` 内推入。
 /// 只暴露 `CreateTaskRequest` 支持的字段；单条专属项（HTTP 认证 / 校验值）在多条时隐藏。
 struct AdvancedOptionsView: View {
@@ -159,6 +167,7 @@ struct AdvancedOptionsView: View {
                     adv.addHeader()
                     FluxHaptic.light.play()
                 }
+                if form.recordingHeaderConflict { RecordingHeaderError() }
             } header: {
                 Text(L("taskHeaders"))
             } footer: {

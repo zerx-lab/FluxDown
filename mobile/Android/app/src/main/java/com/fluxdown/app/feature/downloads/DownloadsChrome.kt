@@ -145,9 +145,10 @@ internal data class SelectionCaps(
     val hasLocal: Boolean,
     val canExport: Boolean,
     val allRecording: Boolean,
+    val hasRecording: Boolean,
 ) {
     companion object {
-        val None = SelectionCaps(false, false, false, false, false)
+        val None = SelectionCaps(false, false, false, false, false, false)
     }
 }
 
@@ -175,7 +176,7 @@ internal inline fun selectionCaps(
     }
     // Compare with all selected IDs, including cloud rows and tasks not in the current snapshot.
     return SelectionCaps(resume, pause, local, canExport = local || remote.isNotEmpty(),
-        allRecording = local && recordingCount == selected.size)
+        allRecording = local && recordingCount == selected.size, hasRecording = recordingCount > 0)
 }
 
 internal fun selectedTaskInfoRows(
@@ -283,7 +284,7 @@ private fun SelectionDockContent(modifier: Modifier, reservedEnd: Dp) {
         val remote = batch.eligible(RemoteCommandAction.Pause)
         if (local.isEmpty() && remote.isEmpty()) return
         if (!actions.guard()) return
-        if (local.isNotEmpty()) actions.pause(local, stoppingRecordings = caps.allRecording)
+        if (local.isNotEmpty()) actions.pause(local, stoppingRecordings = caps.hasRecording)
         batch.run(RemoteCommandAction.Pause, remote, announceDone = local.isEmpty())
     }
 

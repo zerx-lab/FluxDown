@@ -924,6 +924,13 @@ private fun NewDownloadContent(
                 )
             }
         }
+        if (form.recordingHeaderConflict) {
+            FluxBanner(
+                text = "${str(R.string.taskHeaders)}: ${str(R.string.localServiceInvalidArgument)} (Range / If-Range)",
+                kind = FluxBannerKind.Error,
+                slim = true,
+            )
+        }
     }
 }
 
@@ -1124,12 +1131,12 @@ private fun RemoteDestination(form: NewDownloadState, target: DispatchTarget, en
 
 @Composable
 private fun DownloadFileNameField(form: NewDownloadState, enabled: Boolean) {
-    // Let the user clear the field before typing a replacement. Blank already submits in auto mode.
-    var blankDraft by remember(form) { mutableStateOf<String?>(null) }
+    // Don't restore an automatic name or append .flv while the user is still typing.
+    var editing by remember(form) { mutableStateOf(false) }
     FluxField(
-        value = blankDraft ?: form.displayedFileName,
+        value = if (editing) form.rename else form.displayedFileName,
         onValueChange = {
-            blankDraft = it.takeIf(String::isBlank)
+            editing = form.recordFlv || it.isBlank()
             form.rename = it
         },
         label = str(R.string.colFileName),
@@ -1139,7 +1146,7 @@ private fun DownloadFileNameField(form: NewDownloadState, enabled: Boolean) {
             autoCorrectEnabled = false,
         ),
         enabled = enabled,
-        onFocusChange = { if (!it) blankDraft = null },
+        onFocusChange = { if (!it) editing = false },
     )
 }
 
@@ -1232,7 +1239,7 @@ private fun NewDownloadFooter(
     val selected = queues.firstOrNull { it.queueId == form.queueId } ?: queues.firstOrNull()
     val startLabel = if (count > 1) str(R.string.startBatchDownload, "count" to count) else str(R.string.startDownload)
     val submitEnabled = !form.submitting && !form.rangeLimitExceeded && !form.unavailableCaptureTarget(target) &&
-        !form.routedUnreadableContext &&
+        !form.routedUnreadableContext && !form.recordingHeaderConflict &&
         (target == null || form.remoteContextSupported())
     if (target != null) {
         // 下发只有「立即开始」：没有队列，也没有稍后下载（同 iOS / GPUI）

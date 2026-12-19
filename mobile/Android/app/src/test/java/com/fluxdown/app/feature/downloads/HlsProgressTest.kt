@@ -66,11 +66,16 @@ class HlsProgressTest {
         assertEquals(true, caps(live).canPause)
         assertEquals(false, caps(live, both + (REMOTE_ID_PREFIX + "other")).allRecording)
         assertEquals(false, caps(live.copy(tasks = listOf(task, flv.copy(status = TaskStatus.Paused)))).allRecording)
-        val mixed = live.copy(runtime = live.runtime - flv.taskId)
+        val missingRuntime = live.copy(runtime = live.runtime - flv.taskId)
+        assertEquals(false, caps(missingRuntime).allRecording)
+        assertEquals(false, caps(missingRuntime, setOf(flv.taskId)).hasRecording)
+        val mixed = live.copy(runtime = live.runtime - task.taskId)
         assertEquals(false, caps(mixed).allRecording)
+        assertEquals(true, caps(mixed).hasRecording)
         assertEquals(true, caps(mixed).canPause)
-        assertEquals(true, caps(mixed, setOf(task.taskId)).allRecording)
-        assertEquals(false, caps(mixed, setOf(flv.taskId)).allRecording)
+        assertEquals(true, caps(mixed, setOf(flv.taskId)).allRecording)
+        assertEquals(false, caps(mixed, setOf(task.taskId)).allRecording)
+        assertEquals(false, caps(mixed, setOf(task.taskId)).hasRecording)
     }
 
     @Test fun fragmentCountTakesPriorityOverAvailableByteRanges() {

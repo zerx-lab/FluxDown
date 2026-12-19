@@ -210,6 +210,12 @@ internal class NewDownloadState(
     /** 下发失败的内联说明（失败的链接留在文本框里供重试）。 */
     var dispatchFailure by mutableStateOf<String?>(null)
     val advanced = AdvancedState()
+    val recordingHeaderConflict by derivedStateOf {
+        recordFlv && advanced.headers.any {
+            val key = it.key.trim()
+            key.equals("Range", ignoreCase = true) || key.equals("If-Range", ignoreCase = true)
+        }
+    }
 
     private val initialSaveDir = defaultSaveDir
     private var offeredSaveDir = offeredSaveDir
@@ -340,7 +346,15 @@ internal class NewDownloadState(
     private val automaticFileName by derivedStateOf {
         entries.singleOrNull()?.let { entry -> entryFileName(entry).ifEmpty { entry.batchExportName() } }.orEmpty()
     }
-    val displayedFileName: String get() = if (recordFlv) rename else rename.ifBlank { automaticFileName }
+    val displayedFileName by derivedStateOf {
+        if (!recordFlv) return@derivedStateOf rename.ifBlank { automaticFileName }
+        val name = rename.trim()
+        when {
+            name.isEmpty() -> "live.flv"
+            name.endsWith(".flv", ignoreCase = true) -> name
+            else -> "$name.flv"
+        }
+    }
 
     /** 分类选择器可选项：可见、非「全部」、已配置目录的分类（按 position）；空列表仍提供自动 / 不分类。 */
     val categoryOptions: List<CustomCategoryDto> =
@@ -369,8 +383,13 @@ internal class NewDownloadState(
     /** 预测目录：重命名（仅单条）> 第一条链接已识别的文件名 > 空串（交给 URL 末段回退）。 */
     fun predictedDir(): String? {
         val first = entries.firstOrNull()
-        val renamed = if (entries.size <= 1) rename.trim() else ""
-        val name = renamed.ifEmpty { first?.let(::entryFileName).orEmpty() }
+        val name = if (recordFlv) {
+            if (first == null) return null
+            displayedFileName
+        } else {
+            val renamed = if (entries.size <= 1) rename.trim() else ""
+            renamed.ifEmpty { first?.let(::entryFileName).orEmpty() }
+        }
         return CategoryRules.saveDirFor(categoryOptions, name, first?.url.orEmpty())?.trim()?.takeIf { it.isNotEmpty() }
     }
 
@@ -482,7 +501,7 @@ internal class NewDownloadState(
         manualProxy: String,
         resolvedSaveDir: String,
     ): NewDownloadSubmission? {
-        if (recordFlv && (!single || advanced.checksumHex.isNotBlank())) return null
+        if (recordFlv && (!single || advanced.checksumHex.isNotBlank() || recordingHeaderConflict)) return null
         val requests = buildRequests(startPaused, queue, manualProxy, resolvedSaveDir)
         return if (recordFlv) NewDownloadSubmission.RecordFlv(requests.single()) else NewDownloadSubmission.Import(requests)
     }

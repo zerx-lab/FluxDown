@@ -328,6 +328,49 @@ struct NewDownloadRecordingTests {
         #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").isEmpty)
     }
 
+    @Test func recordingPredictsFinalNameWithoutRewritingTheDraft() throws {
+        let form = NewDownloadForm(state: HostState())
+        form.setRecording(true)
+        form.urlText = "https://example.com/channel"
+        let entry = try #require(form.entries.first)
+        #expect(form.filenameText(for: entry) == "live.flv")
+        #expect(form.categoryPredictionKey == "live.flv\n" + entry.url)
+        let longName = String(repeating: "配信  بث  ", count: 48) + "e\u{301}.tar.gz"
+        for (draft, output) in [
+            (longName, longName + ".flv"),
+            ("节目", "节目.flv"), ("  جلسة.FlV  ", "جلسة.FlV"), ("name.mpd", "name.mpd.flv"),
+            ("flv", "flv.flv"), (".FLV", ".FLV"), ("name.", "name..flv"), ("", "live.flv")
+        ] {
+            form.editFilename(draft, for: entry)
+            #expect(form.filenameText(for: entry) == draft)
+            #expect(form.categoryPredictionKey == output + "\n" + entry.url)
+            let request = try #require(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first)
+            #expect(request.fileName == draft.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        form.finishFilenameEditing()
+        #expect(form.filenameText(for: entry) == "live.flv")
+    }
+
+    @Test func rangeHeadersBlockOnlyRecordingsIncludingQueuedStarts() {
+        let form = NewDownloadForm(state: HostState())
+        form.advanced.headers = [HeaderDraft(id: 0, key: "Range", value: "bytes=0-")]
+        form.urlText = "https://example.com/channel"
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first?.headers["Range"] == "bytes=0-")
+        form.urlText = ""
+        form.setRecording(true)
+        form.urlText = "https://example.com/channel"
+        for key in ["  rAnGe ", "\tIF-RaNgE\n"] {
+            form.advanced.headers = [HeaderDraft(id: 1, key: "X-Range", value: "ok"), HeaderDraft(id: 2, key: key)]
+            #expect(form.recordingHeaderConflict)
+            for paused in [false, true] {
+                #expect(form.buildRequests(startPaused: paused, queue: "", manualProxy: "").isEmpty)
+            }
+        }
+        form.advanced.headers.removeLast()
+        #expect(!form.recordingHeaderConflict)
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first?.headers == ["X-Range": "ok"])
+    }
+
     @Test func oneDirectStreamPreservesSignedURLAndDestination() throws {
         var state = HostState()
         state.config["default_segments"] = "8"

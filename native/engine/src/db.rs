@@ -166,7 +166,10 @@ macro_rules! select_cleanup_tasks {
     ($where_clause:literal) => {
         concat!(
             "SELECT id, save_dir, file_name, url, status, downloaded_bytes,
-                    exists_decision, file_missing, http_partial_name, audio_partial_name, audio_output_name, ",
+                    exists_decision, file_missing, http_partial_name, audio_partial_name, audio_output_name,
+                    record_flv,
+                    (SELECT value FROM config WHERE key = 'hls_resume_' || tasks.id) AS main_resume,
+                    (SELECT value FROM config WHERE key = 'hls_audio_resume_' || tasks.id) AS audio_resume, ",
             resume_checkpoint_sql!("tasks.id"),
             " AS has_checkpoint FROM tasks ",
             $where_clause
@@ -206,6 +209,9 @@ pub(crate) struct DeletionTask {
     pub status: i32,
     pub downloaded_bytes: i64,
     pub has_checkpoint: bool,
+    pub record_flv: bool,
+    pub main_resume: Option<String>,
+    pub audio_resume: Option<String>,
     pub file_clear_state: FileClearState,
     pub unowned_path: bool,
     pub http_partial_name: String,
@@ -225,6 +231,9 @@ impl DeletionTask {
             status: row.try_get("status")?,
             downloaded_bytes: row.try_get("downloaded_bytes")?,
             has_checkpoint: row.try_get::<i32, _>("has_checkpoint")? != 0,
+            record_flv: row.try_get::<i32, _>("record_flv")? != 0,
+            main_resume: row.try_get("main_resume")?,
+            audio_resume: row.try_get("audio_resume")?,
             file_clear_state: match row.try_get::<i32, _>("file_missing")? {
                 2 => FileClearState::Cleared,
                 3 => FileClearState::Pending,

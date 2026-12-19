@@ -13,6 +13,7 @@ use crate::intercept::ctx::SegmentTrack;
 use crate::recording::store::{self, Track};
 use manifest::{Plan, TrackPlan};
 use network::Meter;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,21 +41,39 @@ fn audio_key(id: &str) -> String {
 
 pub(super) struct Saved {
     selection: Selection,
-    video_start: Option<u64>,
-    audio_start: Option<u64>,
+    video: Cursor,
+    audio: Cursor,
 }
 
-fn tag(base: &str, start: Option<u64>) -> String {
-    match start {
-        Some(t) => format!("{base}|{t}"),
-        None => format!("{base}|-"),
+#[derive(Clone, Copy, Default)]
+struct Cursor {
+    start: Option<u64>,
+    init: Option<sha2::digest::Output<Sha256>>,
+}
+
+impl Cursor {
+    fn tag(self, base: &str) -> String {
+        match (self.start, self.init) {
+            (Some(t), Some(hash)) => format!("{base}|{t}:{hash:x}"),
+            (Some(t), None) => format!("{base}|{t}"),
+            (None, _) => format!("{base}|-"),
+        }
     }
 }
 
-fn decode(raw: &str) -> Result<(&str, Option<u64>), DownloadError> {
+fn decode(raw: &str) -> Result<(&str, Cursor), DownloadError> {
     let (base, start) = store::identity(raw)
         .and_then(|s| s.rsplit_once('|'))
         .ok_or_else(|| invalid("unrecognized checkpoint"))?;
+    let (start, init) = match start.split_once(':') {
+        Some((start, digest)) => {
+            let mut hash = sha2::digest::Output::<Sha256>::default();
+            hex::decode_to_slice(digest, &mut hash)
+                .map_err(|_| invalid("invalid initialization digest"))?;
+            (start, Some(hash))
+        }
+        None => (start, None),
+    };
     let start = if start == "-" {
         None
     } else {
@@ -64,7 +83,7 @@ fn decode(raw: &str) -> Result<(&str, Option<u64>), DownloadError> {
                 .map_err(|_| invalid("invalid segment start"))?,
         )
     };
-    Ok((base, start))
+    Ok((base, Cursor { start, init }))
 }
 
 pub(super) async fn resume_selection(p: &DownloadParams) -> Result<Option<Saved>, DownloadError> {
@@ -92,7 +111,7 @@ pub(super) async fn resume_selection(p: &DownloadParams) -> Result<Option<Saved>
     {
         return Err(invalid("invalid checkpoint binding"));
     }
-    let (identity, video_start) = decode(raw)?;
+    let (identity, video) = decode(raw)?;
     let json = identity
         .strip_prefix("dash:")
         .ok_or_else(|| invalid("foreign checkpoint"))?;
@@ -103,19 +122,22 @@ pub(super) async fn resume_selection(p: &DownloadParams) -> Result<Option<Saved>
     let selection = serde_json::from_str(json).map_err(|_| invalid("unknown checkpoint format"))?;
     Ok(Some(Saved {
         selection,
-        video_start,
-        audio_start: audio.and_then(|(_, t)| t),
+        video,
+        audio: audio.map(|(_, cursor)| cursor).unwrap_or_default(),
     }))
 }
 
 struct Writer {
     track: Track,
     idle_since: Instant,
-    last_start: Option<u64>,
+    cursor: Cursor,
+    // Signed locators are only a session cache, never part of the checkpoint.
+    verified: Option<super::DashSegment>,
 }
 
 impl Writer {
-    fn new(track: Track, last_start: Option<u64>) -> Result<Self, DownloadError> {
+    fn new(track: Track, cursor: Cursor) -> Result<Self, DownloadError> {
+        let last_start = cursor.start;
         if last_start.is_some() != track.next().is_some()
             || last_start.is_some() && last_start >= track.next()
         {
@@ -124,12 +146,16 @@ impl Writer {
         Ok(Self {
             track,
             idle_since: Instant::now(),
-            last_start,
+            cursor,
+            verified: None,
         })
     }
 
     fn check(&self, plan: &TrackPlan) -> Result<(), DownloadError> {
-        if let (Some(start), Some(end)) = (self.last_start, self.track.next()) {
+        if self.cursor.init.is_some() != (self.track.units() > 0 && plan.init.is_some()) {
+            return Err(invalid("missing or unexpected initialization digest"));
+        }
+        if let (Some(start), Some(end)) = (self.cursor.start, self.track.next()) {
             let units = &plan.window;
             let index = units.partition_point(|u| u.end <= start);
             if units
@@ -142,6 +168,33 @@ impl Writer {
         Ok(())
     }
 
+    fn deadline(&self, peer: Option<&Writer>) -> Instant {
+        peer.map_or(self.idle_since, |other| {
+            self.idle_since.min(other.idle_since)
+        }) + MAX_IDLE
+    }
+
+    async fn verify_init(
+        &mut self,
+        run: &mut Run<'_>,
+        plan: &TrackPlan,
+        deadline: Instant,
+    ) -> Result<(), DownloadError> {
+        if let (Some(expected), Some(init)) = (self.cursor.init, &plan.init)
+            && !self
+                .verified
+                .as_ref()
+                .is_some_and(|old| old.fetch_url() == init.fetch_url() && old.range == init.range)
+        {
+            let data = run.segment(init, deadline).await?;
+            if Sha256::digest(data) != expected {
+                return Err(invalid("initialization content changed"));
+            }
+            self.verified = Some(init.clone());
+        }
+        Ok(())
+    }
+
     async fn write(
         &mut self,
         run: &mut Run<'_>,
@@ -149,6 +202,7 @@ impl Writer {
         role: SegmentTrack,
         unit: Unit,
         segment: Option<super::DashSegment>,
+        deadline: Instant,
     ) -> Result<(), DownloadError> {
         let p = run.p;
         if p.cancel_token.is_cancelled() {
@@ -168,26 +222,31 @@ impl Writer {
             )
             .await;
         }
+        let mut cursor = Cursor {
+            start: Some(unit.start),
+            init: self.cursor.init,
+        };
         if let Some(segment) = segment {
             let init = if self.track.units() == 0
                 && let Some(init) = &plan.init
             {
-                run.meter.segment(p, run.spec, init).await?
+                let data = run.segment(init, deadline).await?;
+                cursor.init = Some(Sha256::digest(&data));
+                self.verified = Some(init.clone());
+                data
             } else {
                 Vec::new()
             };
-            let media = run.meter.segment(p, run.spec, &segment).await?;
-            self.track
-                .set_next_identity(tag(&run.identity, Some(unit.start)))?;
+            let media = run.segment(&segment, deadline).await?;
+            self.track.set_next_identity(cursor.tag(&run.identity))?;
             self.track.append(unit.end, &init, &media).await?;
             self.idle_since = Instant::now();
             run.meter.commit(p, init.len() + media.len()).await?;
         } else {
-            self.track
-                .set_next_identity(tag(&run.identity, Some(unit.start)))?;
+            self.track.set_next_identity(cursor.tag(&run.identity))?;
             self.track.skip(unit.end).await?;
         }
-        self.last_start = Some(unit.start);
+        self.cursor = cursor;
         Ok(())
     }
 }
@@ -200,6 +259,26 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    // Bound the whole request (including retries, throttling and trickle bodies),
+    // but never drop a store append once it has obtained its write permit.
+    async fn segment(
+        &mut self,
+        segment: &super::DashSegment,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, DownloadError> {
+        tokio::select! {
+            biased;
+            _ = self.p.cancel_token.cancelled() => Err(DownloadError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(invalid("no new media within recording timeout")),
+            data = self.meter.segment(self.p, self.spec, segment) => {
+                if Instant::now() >= deadline {
+                    return Err(invalid("no new media within recording timeout"));
+                }
+                data
+            }
+        }
+    }
+
     async fn consume(
         &mut self,
         snapshot: &Snapshot,
@@ -224,6 +303,12 @@ impl Run<'_> {
             (None, None) => Vec::new(),
             _ => return Err(invalid("audio track changed")),
         };
+        // Validate both committed tracks before either can advance.
+        let deadline = video.deadline(audio.as_ref());
+        video.verify_init(self, &plan.video, deadline).await?;
+        if let (Some(writer), Some(track)) = (audio.as_mut(), plan.audio.as_ref()) {
+            writer.verify_init(self, track, deadline).await?;
+        }
         // Interleave by presentation start, not segment count: different audio
         // and video clocks and segment lengths must not delay one entire track.
         if let (Some(writer), Some(track)) = (audio.as_mut(), plan.audio.as_ref()) {
@@ -232,18 +317,28 @@ impl Run<'_> {
                 while let Some((v, seg)) = pictures.next_if(|(v, _)| {
                     presentation(v.start, plan.video.offset, plan.video.scale) <= start
                 }) {
+                    let deadline = video.deadline(Some(writer));
                     video
-                        .write(self, &plan.video, SegmentTrack::Video, v, seg)
+                        .write(self, &plan.video, SegmentTrack::Video, v, seg, deadline)
                         .await?;
                 }
+                let deadline = writer.deadline(Some(video));
                 writer
-                    .write(self, track, SegmentTrack::Audio, unit, segment)
+                    .write(self, track, SegmentTrack::Audio, unit, segment, deadline)
                     .await?;
             }
         }
         for (unit, segment) in pictures {
+            let deadline = video.deadline(audio.as_ref());
             video
-                .write(self, &plan.video, SegmentTrack::Video, unit, segment)
+                .write(
+                    self,
+                    &plan.video,
+                    SegmentTrack::Video,
+                    unit,
+                    segment,
+                    deadline,
+                )
                 .await?;
         }
         Ok(())
@@ -264,13 +359,11 @@ impl Run<'_> {
             };
             // Future entries are normal, not failed requests. Only a durable
             // media append renews a track's deadline, never an MPD refresh.
-            let since = audio
-                .as_ref()
-                .map_or(video.idle_since, |a| a.idle_since.min(video.idle_since));
+            let deadline = video.deadline(audio.as_ref());
             snapshot = tokio::select! {
                 biased;
                 _ = self.p.cancel_token.cancelled() => return Err(DownloadError::Cancelled),
-                _ = tokio::time::sleep_until(since + MAX_IDLE) => return Err(invalid("no new media within recording timeout")),
+                _ = tokio::time::sleep_until(deadline) => return Err(invalid("no new media within recording timeout")),
                 next = async {
                     tokio::time::sleep(interval).await;
                     self.meter.refresh(self.p, self.spec, &snapshot.1).await
@@ -304,10 +397,10 @@ async fn future_only_snapshot_does_not_renew_expired_media_deadline() -> Result<
         &partial(&Path::new(&p.save_dir).join(&p.file_name)),
         &dash_resume_key(&p.task_id),
         false,
-        &tag(&identity, None),
+        &Cursor::default().tag(&identity),
     )
     .await?;
-    let mut video = Writer::new(track, None)?;
+    let mut video = Writer::new(track, Cursor::default())?;
     video.idle_since = Instant::now() - MAX_IDLE;
     let spec = DownloadSpec::new(p.spec.clone());
     let mut run = Run {
@@ -325,6 +418,73 @@ async fn future_only_snapshot_does_not_renew_expired_media_deadline() -> Result<
     assert!(
         matches!(result, Err(DownloadError::Other(message)) if message.contains("no new media"))
     );
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn trickling_media_cannot_outlive_absolute_deadline() -> Result<(), DownloadError> {
+    use crate::dash_downloader::tests::live::{Fixture, mpd};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let fixture = Fixture::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let p = fixture.params(&format!("http://{}/m.mpd", listener.local_addr()?), false);
+    let raw =
+        mpd(true, 0, 0, false, "slow").replace(r#"initialization="$RepresentationID$-init""#, "");
+    let snapshot = (parse_manifest(raw.as_bytes())?, p.url.clone(), raw.into());
+    let selection = Selection::choose(&p, &snapshot).await?;
+    let plan = selection.plan(&snapshot)?;
+    let control = Control::new(&p.task_id);
+    let path = partial(&Path::new(&p.save_dir).join(&p.file_name));
+    let track = Track::open(
+        &p.db,
+        &control,
+        &path,
+        &dash_resume_key(&p.task_id),
+        false,
+        &Cursor::default().tag("dash:slow"),
+    )
+    .await?;
+    let mut video = Writer::new(track, Cursor::default())?;
+    let spec = DownloadSpec::new(p.spec.clone());
+    let mut run = Run {
+        p: &p,
+        spec: &spec,
+        meter: Meter::new(0),
+        identity: "dash:slow".to_owned(),
+    };
+    let mut sent = 0;
+    let server = async {
+        let (mut socket, _) = listener.accept().await?;
+        let mut request = [0; 4096];
+        assert!(socket.read(&mut request).await? > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+            .await?;
+        for _ in 0..100 {
+            socket.write_all(b"x").await?;
+            sent += 1;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    video.idle_since = Instant::now() - MAX_IDLE + Duration::from_millis(500);
+    let mut audio = None;
+    let result = tokio::select! {
+        result = run.consume(&snapshot, &plan, &mut video, &mut audio) => result,
+        finished = server => {
+            finished?;
+            return Err(invalid("trickle outlived media deadline"));
+        }
+        _ = tokio::time::sleep(Duration::from_secs(3)) => return Err(invalid("request hung")),
+    };
+    assert!(sent > 1);
+    assert!(
+        matches!(result, Err(DownloadError::Other(message)) if message.contains("no new media"))
+    );
+    assert_eq!(video.track.units(), 0);
+    assert_eq!(tokio::fs::metadata(path).await?.len(), 0);
     Ok(())
 }
 
@@ -346,14 +506,14 @@ pub(super) async fn record(
     }
     let Saved {
         selection,
-        video_start,
-        audio_start,
+        video: video_cursor,
+        audio: audio_cursor,
     } = match saved {
         Some(saved) => saved,
         None => Saved {
             selection: Selection::choose(p, &snapshot).await?,
-            video_start: None,
-            audio_start: None,
+            video: Cursor::default(),
+            audio: Cursor::default(),
         },
     };
     let plan = selection.plan(&snapshot)?;
@@ -378,10 +538,10 @@ pub(super) async fn record(
             &video_temp,
             &dash_resume_key(&p.task_id),
             p.is_resume,
-            &tag(&identity, video_start),
+            &video_cursor.tag(&identity),
         )
         .await?,
-        video_start,
+        video_cursor,
     )?;
     let key = audio_key(&p.task_id);
     let audio_checkpoint = p.db.get_config(&key).await?.is_some();
@@ -397,10 +557,10 @@ pub(super) async fn record(
                 path,
                 &key,
                 p.is_resume,
-                &tag(&identity, audio_start),
+                &audio_cursor.tag(&identity),
             )
             .await?,
-            audio_start,
+            audio_cursor,
         )?)
     } else {
         if audio_checkpoint {

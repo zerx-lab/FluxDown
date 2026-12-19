@@ -213,8 +213,15 @@ final class NewDownloadForm {
         return name
     }
 
+    /// Mirror the engine's output name without changing the editable draft or request override.
+    var recordingOutputName: String {
+        guard let name = manualFilename else { return "live.flv" }
+        return name.suffix(4).lowercased() == ".flv" ? name : name + ".flv"
+    }
+
     func filenameText(for entry: UrlEntry) -> String {
-        renameDraft ?? capturedFileName(for: entry.url) ?? inferName(entry)
+        if recordFlv { return renameDraft ?? recordingOutputName }
+        return renameDraft ?? capturedFileName(for: entry.url) ?? inferName(entry)
     }
 
     func editFilename(_ text: String, for entry: UrlEntry) {
@@ -253,7 +260,8 @@ final class NewDownloadForm {
     }
 
     private func predictionName(for entry: UrlEntry) -> String {
-        SaveDirCategoryState.predictionName(rename: renameDraft ?? "", entryFileName: capturedFileName(for: entry.url) ?? entry.fileName)
+        if recordFlv { return recordingOutputName }
+        return SaveDirCategoryState.predictionName(rename: renameDraft ?? "", entryFileName: capturedFileName(for: entry.url) ?? entry.fileName)
     }
 
     /// 预测第一条链接命中的分类目录（Rust `route_save_dir`，与建任务时同一套匹配）。
@@ -341,13 +349,20 @@ final class NewDownloadForm {
         }
     }
 
+    var recordingHeaderConflict: Bool {
+        recordFlv && advanced.headers.contains { header in
+            let key = header.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return key == "range" || key == "if-range"
+        }
+    }
+
     /// 为每条链接构造请求。单条：重命名优先于 `out=`、面板校验值优先于 `checksum=`、附带 HTTP 认证。
     func buildRequests(startPaused: Bool, queue: String, manualProxy: String) -> [CreateTaskRequest] {
         guard !captureUnreadableContext else { return [] }
         let list = entries
         let single = list.count == 1
         let adv = advanced
-        if recordFlv && (!single || targetId != nil || !adv.checksumHex.isEmpty) { return [] }
+        if recordFlv && (!single || targetId != nil || !adv.checksumHex.isEmpty || recordingHeaderConflict) { return [] }
         let proxy = adv.proxyChoice.wire(manualUrl: manualProxy, customUrl: adv.proxyCustom)
         let headers = adv.headerMap()
         let editedHeaderNames = confirmation != nil && !headers.isEmpty ? Set(headers.keys.map { $0.lowercased() }) : []

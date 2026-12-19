@@ -367,6 +367,88 @@ async fn registration_failure_does_not_leave_a_claim_or_a_new_file() {
 }
 
 #[tokio::test]
+async fn failed_initial_watermark_rolls_back_registration_and_allows_resume() {
+    let f = Fixture::new().await;
+    sqlx::query(
+        "CREATE TRIGGER reject_initial BEFORE INSERT ON config
+         WHEN NEW.key = 'hls_resume_record'
+         BEGIN SELECT RAISE(ABORT, 'initial watermark failure'); END",
+    )
+    .execute(f.db.pool())
+    .await
+    .unwrap();
+    assert!(matches!(f.open(false).await, Err(DownloadError::Db(_))));
+    assert!(!f.path.exists());
+    assert!(f.db.get_config(KEY).await.unwrap().is_none());
+    assert!(
+        f.db.load_cleanup_task(TASK)
+            .await
+            .unwrap()
+            .unwrap()
+            .http_partial_name
+            .is_empty()
+    );
+    sqlx::query("DROP TRIGGER reject_initial")
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    f.open(true)
+        .await
+        .unwrap()
+        .append(1, b"", b"media")
+        .await
+        .unwrap();
+    assert_eq!(f.open(true).await.unwrap().bytes(), 5);
+    assert_eq!(std::fs::read(&f.path).unwrap(), b"media");
+}
+
+#[tokio::test]
+async fn lost_initial_commit_acknowledgement_preserves_the_durable_file() {
+    let f = Fixture::new().await;
+    let track = f.open(false).await.unwrap();
+    let checkpoint = f.checkpoint().await;
+    // Run the error path as if COMMIT succeeded but its response was lost.
+    track
+        .remove_unclaimed(output::file_name(&f.path).unwrap(), false)
+        .await
+        .unwrap();
+    assert!(f.path.is_file());
+    assert_eq!(f.checkpoint().await, checkpoint);
+    f.open(true)
+        .await
+        .unwrap()
+        .append(1, b"", b"saved")
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&f.path).unwrap(), b"saved");
+}
+
+#[tokio::test]
+async fn initial_cleanup_never_removes_or_adopts_an_empty_replacement() {
+    let f = Fixture::new().await;
+    let track = f.open(false).await.unwrap();
+    sqlx::query("DELETE FROM config WHERE key = $1")
+        .bind(KEY)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET http_partial_name = '' WHERE id = $1")
+        .bind(TASK)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    std::fs::rename(&f.path, f.path.with_extension("original")).unwrap();
+    std::fs::write(&f.path, b"").unwrap();
+    track
+        .remove_unclaimed(output::file_name(&f.path).unwrap(), false)
+        .await
+        .unwrap();
+    assert!(f.path.is_file());
+    assert!(f.open(true).await.is_err());
+    assert!(f.db.get_config(KEY).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn legacy_migration_requires_the_exact_task_checkpoint_and_length() {
     let f = Fixture::new().await;
     let adopt = |position| Track::adopt_legacy(&f.db, &f.control, &f.path, KEY, ID, position);
