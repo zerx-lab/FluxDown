@@ -3487,7 +3487,9 @@ fn selected_segment_jobs(
         .iter()
         .enumerate()
         .skip(first_idx)
-        .filter(|(_, segment)| !segment.gap && !decision.dropped.contains(&segment.sequence))
+        .filter(|(_, segment)| {
+            live_resume::request_segment(segment.gap, decision.dropped.contains(&segment.sequence))
+        })
         .map(|(idx, segment)| {
             segment_job(idx, segment, decision.rewrites.remove(&segment.sequence))
         })
@@ -4195,32 +4197,13 @@ struct LivePlan {
 /// - 期望序号已被窗口滚过 → 记录错过的分片数,从窗口首段继续;
 /// - 快照整体早于期望序号 → 标记回退,本轮不下载任何分片。
 fn plan_live_segments(next_seq: Option<u64>, media_sequence: u64, len: usize) -> LivePlan {
-    let Some(next) = next_seq else {
-        return LivePlan {
-            start_idx: 0,
-            missed: 0,
-            regressed: false,
-        };
-    };
-    let end = media_sequence.saturating_add(len as u64);
-    if end < next {
-        return LivePlan {
-            start_idx: len,
-            missed: 0,
-            regressed: true,
-        };
-    }
-    if next < media_sequence {
-        return LivePlan {
-            start_idx: 0,
-            missed: media_sequence - next,
-            regressed: false,
-        };
-    }
+    let (covered, missed, regressed) =
+        live_resume::live_window(next_seq, media_sequence, len as u64);
     LivePlan {
-        start_idx: usize::try_from(next - media_sequence).map_or(len, |n| n.min(len)),
-        missed: 0,
-        regressed: false,
+        // live_window bounds covered by the original slice length.
+        start_idx: covered as usize,
+        missed,
+        regressed,
     }
 }
 
@@ -4618,20 +4601,15 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
 
         // Trailing GAPs / plugin drops have no subsequent append to carry
         // their watermark. Do not advance an empty PART-only snapshot.
-        if let Some(last) = playlist.segments.last()
-            && attempted_tail
-                .or_else(|| temp.next())
-                .is_none_or(|next| next <= last.sequence)
-        {
-            if attempted_tail.is_some() {
-                // Trailing drops cannot make a preceding failed request durable.
-                attempted_tail = Some(last.sequence + 1);
-            } else {
-                match temp.skip(last.sequence + 1).await {
+        if let Some(last) = playlist.segments.last() {
+            match live_resume::tail_action(temp.next(), attempted_tail, last.sequence) {
+                live_resume::TailAction::Unchanged => {}
+                live_resume::TailAction::AttemptOnly => attempted_tail = Some(last.sequence + 1),
+                live_resume::TailAction::CommitSkip => match temp.skip(last.sequence + 1).await {
                     Ok(()) => {}
                     Err(DownloadError::Cancelled) => break LiveEnd::Stopped,
                     Err(error) => return Err(error),
-                }
+                },
             }
         }
 
@@ -7470,6 +7448,75 @@ v360.m3u8\n\
         Ok(())
     }
 
+    #[test]
+    fn live_window_rejects_delta_and_unrepresentable_next_sequence() {
+        let base = "https://example.com/index.m3u8";
+        for sequence in [
+            "5\n#EXT-X-SKIP:SKIPPED-SEGMENTS=2",
+            "5\n#EXT-X-MEDIA-SEQUENCE:5",
+            "18446744073709551615",
+        ] {
+            let raw = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n#EXTINF:1,\ns.ts\n"
+            );
+            assert!(
+                parse_m3u8_bytes(base, raw.as_bytes()).is_err(),
+                "{sequence}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn live_part_only_waits_for_parent_and_commits_trailing_gap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let initial = format!(
+            "{}#EXT-X-PART:DURATION=0.5,URI=\"part.ts\"\n#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"hint.ts\"\n",
+            live_playlist_text(5, 0, false)
+        );
+        let end = live_playlist_text(5, 2, true).replace("s6.ts", "#EXT-X-GAP\ns6.ts");
+        let (address, hits) = static_server(vec![
+            ("/live/index.m3u8", end.into_bytes()),
+            ("/live/s5.ts", live_segment_body(5)),
+        ])
+        .await?;
+        let dir = scratch_dir("live_parent");
+        #[cfg(windows)]
+        if crate::recording::fixtures::barrier_denied(&dir).await {
+            std::fs::remove_dir_all(dir)?;
+            assert!(hits.lock().map_err(|e| e.to_string())?.is_empty());
+            return Ok(());
+        }
+        let path = dir.join("live.ts.fdownloading");
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let run = live_run_fixture(
+            address,
+            &initial,
+            fresh_live_temp(&db, &path).await?,
+            &db,
+            super::CancellationToken::new(),
+            std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
+        )
+        .await?;
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::run_live_track(run),
+        )
+        .await??;
+        assert!(matches!(outcome.end, super::LiveEnd::EndList));
+        assert_eq!(std::fs::read(&path)?, live_segment_body(5));
+        let raw = db
+            .get_config("hls_resume_t-live")
+            .await?
+            .ok_or("missing cursor")?;
+        assert_eq!(parse_resume_checkpoint(&raw), (1, outcome.bytes, Some(7)));
+        assert_eq!(
+            hits.lock().map_err(|e| e.to_string())?.as_slice(),
+            ["/live/index.m3u8", "/live/s5.ts"]
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn live_failed_tail_before_gap_is_retried_on_reopen()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -7763,18 +7810,103 @@ v360.m3u8\n\
     }
 
     #[tokio::test]
+    async fn live_resume_rejects_ambiguous_ended_and_vod_rolling_before_media()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (address, hits) = static_server(vec![
+            ("/ended.m3u8", live_playlist_text(4, 2, true).into_bytes()),
+            (
+                "/rolling.m3u8",
+                live_playlist_text(4, 2, false).into_bytes(),
+            ),
+        ])
+        .await?;
+        let dir = scratch_dir("live_mode_conflict");
+        let temp = dir.join("v.ts.fdownloading");
+        std::fs::write(&temp, b"prefix")?;
+        // Equality at the legacy lower bound still permits a live cursor.
+        // Below that bound the same three fields can only represent VOD.
+        for (id, manifest, checkpoint) in
+            [("legacy", "ended", "5:6:5"), ("vod", "rolling", "5:6:4")]
+        {
+            let url = format!("http://{address}/{manifest}.m3u8");
+            let db = crate::db::Db::connect("sqlite::memory:").await?;
+            db.insert_task(
+                id,
+                &url,
+                "v.ts",
+                &dir.to_string_lossy(),
+                0,
+                0,
+                "",
+                "",
+                "",
+                0,
+            )
+            .await?;
+            db.update_task_status(id, 5, "").await?;
+            let key = format!("hls_resume_{id}");
+            db.set_config(&key, checkpoint).await?;
+            let mut params = vod_params(id, &url, &dir, &db, crate::intercept::noop())?;
+            params.is_resume = true;
+            let result = super::run_hls_download_with_ffmpeg(
+                &mut params,
+                None,
+                &super::Control::new(id),
+                super::RootRequest::Fetch(None),
+            )
+            .await;
+            assert!(matches!(result, Err(DownloadError::Other(message))
+                if message.contains("断点或轨道身份不匹配")));
+            assert_eq!(db.get_config(&key).await?.as_deref(), Some(checkpoint));
+            assert_eq!(std::fs::read(&temp)?, b"prefix");
+            assert!(db.recording_journal(id).await?.is_none());
+            assert!(!dir.join("v.ts").exists());
+        }
+        assert_eq!(
+            hits.lock().map_err(|e| e.to_string())?.as_slice(),
+            ["/ended.m3u8", "/rolling.m3u8"]
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn live_preserve_keeps_independent_cursors_when_audio_ends_first()
     -> Result<(), Box<dyn std::error::Error>> {
+        preserve_live_pair(live_playlist_text(4, 1, false), 5, 20).await
+    }
+
+    #[tokio::test]
+    async fn live_video_gap_does_not_suppress_overlapping_audio()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let video = live_playlist_text(4, 2, false).replace("s4.ts", "#EXT-X-GAP\ns4.ts");
+        preserve_live_pair(video, 6, 4).await
+    }
+
+    async fn preserve_live_pair(
+        video: String,
+        video_next: u64,
+        audio_start: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let master = b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"audio\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO=\"a\"\nvideo.m3u8\n";
-        let (address, _) = static_server(vec![
+        let audio = live_playlist_text(audio_start, 1, true)
+            .replace(&format!("s{audio_start}.ts"), "audio.ts");
+        let (address, hits) = static_server(vec![
             ("/master.m3u8", master.to_vec()),
-            ("/video.m3u8", live_playlist_text(4, 1, false).into_bytes()),
-            ("/audio.m3u8", live_playlist_text(20, 1, true).into_bytes()),
+            ("/video.m3u8", video.into_bytes()),
+            ("/audio.m3u8", audio.into_bytes()),
             ("/s4.ts", b"video".to_vec()),
-            ("/s20.ts", b"audio".to_vec()),
+            ("/s5.ts", b"video".to_vec()),
+            ("/audio.ts", b"audio".to_vec()),
         ])
         .await?;
         let dir = scratch_dir("live_audio_preserve");
+        #[cfg(windows)]
+        if crate::recording::fixtures::barrier_denied(&dir).await {
+            std::fs::remove_dir_all(dir)?;
+            assert!(hits.lock().map_err(|e| e.to_string())?.is_empty());
+            return Ok(());
+        }
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let id = "live-pair";
         let url = format!("http://{address}/master.m3u8");
@@ -7824,8 +7956,8 @@ v360.m3u8\n\
             b"audio"
         );
         for (key, next) in [
-            ("hls_resume_live-pair", 5),
-            ("hls_audio_resume_live-pair", 21),
+            ("hls_resume_live-pair", video_next),
+            ("hls_audio_resume_live-pair", audio_start + 1),
         ] {
             let raw = db
                 .get_config(key)
@@ -7833,6 +7965,18 @@ v360.m3u8\n\
                 .ok_or("missing recording checkpoint")?;
             assert_eq!(parse_resume_checkpoint(&raw), (1, 5, Some(next)));
         }
+        let mut media: Vec<_> = hits
+            .lock()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .filter(|path| path.ends_with(".ts"))
+            .cloned()
+            .collect();
+        media.sort();
+        assert_eq!(
+            media,
+            ["/audio.ts".to_owned(), format!("/s{}.ts", video_next - 1)]
+        );
         assert!(db.recording_journal(id).await?.is_none());
         assert!(!dir.join("v.ts").exists());
         std::fs::remove_dir_all(dir)?;

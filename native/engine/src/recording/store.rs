@@ -46,6 +46,35 @@ impl Position {
     }
 }
 
+// None skips a gap; Some counts one admitted batch, not individual media tags.
+// This only computes the candidate: commit publishes it after durable storage.
+fn advance(
+    pos: Position,
+    pending: bool,
+    next: u64,
+    append: Option<(usize, usize)>,
+) -> Option<Position> {
+    if pending || next <= pos.next {
+        return None;
+    }
+    let Some((init, media)) = append else {
+        return Some(Position { next, ..pos });
+    };
+    let added = init.checked_add(media)?;
+    if media == 0 || added > i64::MAX as usize || pos.units == u64::MAX {
+        return None;
+    }
+    let added = added as i64;
+    if pos.bytes > i64::MAX - added {
+        return None;
+    }
+    Some(Position {
+        units: pos.units + 1,
+        bytes: pos.bytes + added,
+        next,
+    })
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Proof {
@@ -79,9 +108,75 @@ pub(crate) fn identity(checkpoint: &str) -> Option<&str> {
     parse(checkpoint).map(|(_, _, identity)| identity)
 }
 
-pub(crate) fn committed_version(task: &str, key: &str, raw: &str) -> Option<Version> {
+fn committed<'a>(task: &str, key: &str, raw: &'a str) -> Option<(Position, Proof, &'a str)> {
     let (pos, proof, identity) = parse(raw)?;
-    (proof.binding == binding(task, key, identity, pos)).then_some(proof.version)
+    (proof.binding == binding(task, key, identity, pos)).then_some((pos, proof, identity))
+}
+
+pub(crate) fn committed_version(task: &str, key: &str, raw: &str) -> Option<Version> {
+    committed(task, key, raw).map(|(_, proof, _)| proof.version)
+}
+
+fn encode(pos: Position, proof: &Proof, identity: &str) -> Result<String, DownloadError> {
+    let encoded = serde_json::to_string(proof).map_err(io::Error::other)?;
+    Ok(format!(
+        "{}:{}:{}:live1|{encoded}|{identity}",
+        pos.units, pos.bytes, pos.next
+    ))
+}
+
+// Keep the verified file locked until the intent and both watermarks commit.
+pub(super) struct Refresh {
+    _file: std::fs::File,
+    previous: String,
+    next: String,
+}
+
+impl Refresh {
+    pub(super) fn values(&self) -> (&str, &str) {
+        (&self.previous, &self.next)
+    }
+}
+
+pub(super) async fn verify_source(
+    task: &str,
+    key: &str,
+    raw: String,
+    path: &Path,
+    current: &Version,
+) -> Result<Option<Refresh>, DownloadError> {
+    let (pos, mut proof, identity) = committed(task, key, &raw)
+        .ok_or_else(|| journal::isolated("missing or invalid track checkpoint"))?;
+    if pos.bytes == 0 {
+        return Err(journal::isolated("empty track checkpoint"));
+    }
+    if &proof.version == current {
+        return Ok(None);
+    }
+    // Unix metadata changes can advance ctime after the writer closes. Unlike
+    // resume, sealing may neither adopt nor truncate an uncommitted tail.
+    if !matches!(current, Version::Unix { .. })
+        || proof.created.is_none()
+        || !proof.version.same_after_rename(current)
+    {
+        return Err(journal::isolated("track differs from committed watermark"));
+    }
+    let path = path.to_owned();
+    let initial = current.clone();
+    let (file, proof) = tokio::task::spawn_blocking(move || {
+        let (file, _, version, _) =
+            open_prefix(&path, Some(initial), Some(&proof), pos.bytes as u64)?;
+        proof.version = version;
+        Ok::<_, DownloadError>((file, proof))
+    })
+    .await
+    .map_err(io::Error::other)??;
+    let next = encode(pos, &proof, identity)?;
+    Ok(Some(Refresh {
+        _file: file,
+        previous: raw,
+        next,
+    }))
 }
 
 fn same_object(a: &Version, b: &Version) -> bool {
@@ -146,6 +241,8 @@ pub(crate) struct Track {
     // Includes dropped futures and ambiguous DB commits. Only reopening can
     // determine which prefix is durable after an interrupted operation.
     pending: bool,
+    #[cfg(test)]
+    interrupt: Option<tests::Cut>,
 }
 
 pub(crate) struct Batch<'a> {
@@ -253,7 +350,7 @@ impl Track {
         };
         let owned_path = path.to_owned();
         let (file, created, version, hash) = tokio::task::spawn_blocking(move || {
-            open_prefix(&owned_path, initial, proof, pos.bytes as u64)
+            open_prefix(&owned_path, initial, proof.as_ref(), pos.bytes as u64)
         })
         .await
         .map_err(io::Error::other)??;
@@ -271,6 +368,8 @@ impl Track {
             hash,
             pos,
             pending: false,
+            #[cfg(test)]
+            interrupt: None,
         };
         if fresh {
             if let Err(error) = track.initialize(name, audio).await {
@@ -371,17 +470,15 @@ impl Track {
             prefix: self.hash.clone().finalize().into(),
             binding: binding(self.control.id(), &self.key, &self.identity, pos),
         };
-        let encoded = serde_json::to_string(&proof).map_err(io::Error::other)?;
-        let raw = format!(
-            "{}:{}:{}:live1|{encoded}|{}",
-            pos.units, pos.bytes, pos.next, self.identity
-        );
+        let raw = encode(pos, &proof, &self.identity)?;
         Ok((proof.version, raw))
     }
 
     async fn commit(&mut self, pos: Position) -> Result<(), DownloadError> {
         let (version, raw) = self.watermark(pos).await?;
         self.db.set_config_durable(&self.key, &raw).await?;
+        #[cfg(test)]
+        self.interrupt_at(tests::Cut::Committed)?;
         self.version = version;
         self.pos = pos;
         self.pending = false;
@@ -410,34 +507,39 @@ impl Track {
         init: &[u8],
         media: &[u8],
     ) -> Result<(), DownloadError> {
-        if self.pending || next <= self.pos.next || media.is_empty() {
-            return Err(conflict());
-        }
-        let added = init.len().checked_add(media.len()).ok_or_else(conflict)?;
-        let bytes = self
-            .pos
-            .bytes
-            .checked_add(i64::try_from(added).map_err(|_| conflict())?)
-            .ok_or_else(conflict)?;
-        let units = self.pos.units.checked_add(1).ok_or_else(conflict)?;
+        let pos = advance(
+            self.pos,
+            self.pending,
+            next,
+            Some((init.len(), media.len())),
+        )
+        .ok_or_else(conflict)?;
         self.check_file().await?;
         self.pending = true;
+        #[cfg(test)]
+        self.interrupt_at(tests::Cut::Admitted)?;
         self.file.write_all(init).await?;
+        #[cfg(test)]
+        self.interrupt_at(tests::Cut::Init)?;
         self.file.write_all(media).await?;
+        #[cfg(test)]
+        self.interrupt_at(tests::Cut::Media)?;
         self.file.flush().await?;
+        #[cfg(test)]
+        self.interrupt_at(tests::Cut::Flushed)?;
         self.file.sync_data().await?;
+        #[cfg(test)]
+        self.interrupt_at(tests::Cut::Synced)?;
         self.hash.update(init);
         self.hash.update(media);
-        self.commit(Position { units, bytes, next }).await
+        self.commit(pos).await
     }
 
     pub(crate) async fn skip(&mut self, next: u64) -> Result<(), DownloadError> {
         let _permit = self.control.writer()?;
-        if self.pending || next <= self.pos.next {
-            return Err(conflict());
-        }
+        let pos = advance(self.pos, self.pending, next, None).ok_or_else(conflict)?;
         self.pending = true;
-        self.commit(Position { next, ..self.pos }).await
+        self.commit(pos).await
     }
 }
 
@@ -446,7 +548,7 @@ impl Track {
 fn open_prefix(
     path: &Path,
     initial: Option<Version>,
-    proof: Option<Proof>,
+    proof: Option<&Proof>,
     bytes: u64,
 ) -> Result<(std::fs::File, Option<SystemTime>, Version, Sha256), DownloadError> {
     let mut file = std::fs::OpenOptions::new()
@@ -472,7 +574,7 @@ fn open_prefix(
     {
         return Err(conflict());
     }
-    match &proof {
+    match proof {
         Some(saved) if !same_object(&saved.version, &version) || created != saved.created => {
             return Err(conflict());
         }

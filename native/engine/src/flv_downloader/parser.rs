@@ -3,10 +3,43 @@ use bytes::{Buf, Bytes, BytesMut};
 
 use super::DownloadError;
 
-const MAX_HEADER: usize = 64 * 1024;
-const MAX_TAG: usize = 16 * 1024 * 1024;
+const MAX_HEADER: usize = 65_536;
+const MAX_TAG: usize = 16_777_216;
 const TAG_HEADER: usize = 11;
 const BACK_POINTER: usize = 4;
+const TAG_OVERHEAD: usize = TAG_HEADER + BACK_POINTER;
+
+// DataOffset excludes PreviousTagSize0; the tag limit includes both framing fields.
+fn header_bytes(offset: usize) -> Option<usize> {
+    if offset < 9 {
+        return None;
+    }
+    if offset > MAX_HEADER {
+        return None;
+    }
+    Some(offset + BACK_POINTER)
+}
+
+fn tag_bytes(payload: usize) -> Option<usize> {
+    let total = payload.saturating_add(TAG_OVERHEAD);
+    if total > MAX_TAG { None } else { Some(total) }
+}
+
+// None rejects the packet, Some(false) installs configuration, Some(true) emits audio.
+fn aac_sample(configured: bool, packet: u8, bytes: usize) -> Option<bool> {
+    if packet == 0 && bytes >= 2 {
+        Some(false)
+    } else if packet == 1 && configured && bytes > 0 {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn avc_sample(kind: u8, bytes: usize) -> bool {
+    // Parameter sets, SEI, access unit delimiters and bare NAL headers are not frames.
+    kind > 0 && kind <= 5 && bytes > 1
+}
 
 fn invalid(reason: &str) -> DownloadError {
     DownloadError::Other(format!("invalid HTTP-FLV stream: {reason}"))
@@ -59,10 +92,8 @@ impl Parser {
                 return Err(invalid("signature, version or flags"));
             }
             let offset = (&self.data[5..9]).get_u32() as usize;
-            if !(9..=MAX_HEADER).contains(&offset) {
-                return Err(invalid("DataOffset"));
-            }
-            if !self.fill(input, offset + BACK_POINTER) {
+            let required = header_bytes(offset).ok_or_else(|| invalid("DataOffset"))?;
+            if !self.fill(input, required) {
                 return Ok(false);
             }
             if self.data[offset..] != [0; 4] {
@@ -87,13 +118,12 @@ impl Parser {
             if header[8..11] != [0; 3] {
                 return Err(invalid("StreamID"));
             }
-            let size = TAG_HEADER + (&header[1..4]).get_uint(3) as usize;
-            if size + BACK_POINTER > MAX_TAG {
-                return Err(invalid("tag exceeds 16 MiB"));
-            }
-            if !self.fill(input, size + BACK_POINTER) {
+            let required = tag_bytes((&header[1..4]).get_uint(3) as usize)
+                .ok_or_else(|| invalid("tag exceeds 16 MiB"))?;
+            if !self.fill(input, required) {
                 return Ok(false);
             }
+            let size = required - BACK_POINTER;
             let tag = &self.data[self.complete..];
             if (&tag[size..]).get_u32() as usize != size {
                 return Err(invalid("PreviousTagSize"));
@@ -133,11 +163,12 @@ impl Codecs {
                 check_mp3_frames(data, format >> 4 == 14)?;
                 Ok(true)
             }
-            (10, [0, _, _, ..]) => {
+            (10, [packet, body @ ..]) => {
+                let sample = aac_sample(self.aac, *packet, body.len())
+                    .ok_or_else(|| invalid("unsupported or incomplete audio packet"))?;
                 self.aac = true;
-                Ok(false)
+                Ok(sample)
             }
-            (10, [1, _, ..]) if self.aac => Ok(true),
             _ => Err(invalid("unsupported or incomplete audio packet")),
         }
     }
@@ -168,8 +199,7 @@ impl Codecs {
                     if len == 0 || len > rest.len() || rest[0] & 0x80 != 0 {
                         return Err(invalid("invalid AVC NAL unit"));
                     }
-                    // Parameter sets, SEI and access unit delimiters are not frames.
-                    sample |= matches!(rest[0] & 31, 1..=5) && len > 1;
+                    sample |= avc_sample(rest[0] & 31, len);
                     rest = &rest[len..];
                 }
                 Ok(sample)

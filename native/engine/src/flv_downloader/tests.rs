@@ -64,11 +64,69 @@ fn headers_metadata_configuration_and_non_picture_nalus_are_not_samples() {
     body.extend(tag(9, &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x06, 1]));
     assert!(parse(&[&body]).unwrap().is_empty());
     for bad in [
+        tag(8, &[0xaf, 0, 0x12]),
+        tag(8, &[0xaf, 2, 1]),
         tag(8, &[0xaf, 1]),
         tag(9, &[0x17, 1, 0, 0, 0]),
         tag(9, &[0x17, 1, 0, 0, 0, 0, 0, 0, 3, 0x65, 1]),
     ] {
         assert!(parse(&[&body, &bad]).is_err());
+    }
+}
+
+#[test]
+fn framing_limits_include_only_the_required_back_pointers() {
+    let mut body = HEADER[..9].to_vec();
+    body[5..9].copy_from_slice(&65_536_u32.to_be_bytes());
+    body.resize(65_536 + 4, 0);
+    body.extend_from_slice(&stream()[HEADER.len()..]);
+    assert_eq!(parse(&[&body[..65_536], &body[65_536..]]).unwrap(), body);
+    body[5..9].copy_from_slice(&65_537_u32.to_be_bytes());
+    assert!(parse(&[&body]).is_err());
+
+    // No large allocation: the header alone distinguishes "wait" from "reject".
+    for (payload, allowed) in [(16_777_201_u32, true), (16_777_202, false)] {
+        let mut header = tag(18, &[]);
+        header[1..4].copy_from_slice(&payload.to_be_bytes()[1..]);
+        let mut parser = Parser::default();
+        let mut input = Bytes::from([HEADER, &header[..11]].concat());
+        let result = parser.advance(&mut input);
+        if allowed {
+            assert!(!result.unwrap());
+            assert!(parser.finish().is_err());
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
+fn avc_requires_picture_data_and_new_configuration_after_end_of_sequence() {
+    let config = tag(9, AVC_CONFIG);
+    let bare = tag(9, &[0x17, 1, 0, 0, 0, 0, 0, 0, 1, 0x65]);
+    let end = tag(9, &[0x17, 2, 0, 0, 0]);
+    let sample = tag(9, &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x61, 1]);
+    let prefix = [HEADER, &config, &bare, &end].concat();
+    assert!(parse(&[&prefix]).unwrap().is_empty());
+    assert!(parse(&[&prefix, &sample]).is_err());
+    let restored = [&prefix[..], &config, &sample].concat();
+    assert_eq!(parse(&[&restored]).unwrap(), restored);
+}
+
+#[test]
+fn truncated_next_tag_never_enters_the_admitted_prefix() {
+    let prefix = stream();
+    let tail = tag(8, &[0xaf, 1, 3, 4]);
+    for cut in 1..tail.len() {
+        let mut input = Bytes::from([&prefix[..], &tail[..cut]].concat());
+        let mut parser = Parser::default();
+        assert!(parser.advance(&mut input).unwrap());
+        assert!(!parser.advance(&mut input).unwrap());
+        assert!(parser.finish().is_err());
+        assert_eq!(parser.ready(), prefix);
+        parser.committed();
+        assert!(parser.finish().is_err());
+        assert!(parser.ready().is_empty());
     }
 }
 

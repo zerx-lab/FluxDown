@@ -7,7 +7,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::db::Db;
 use crate::downloader::DownloadError;
 
+#[cfg(test)]
+pub(crate) mod fixtures;
 pub(crate) mod journal;
+#[cfg(test)]
+mod restart;
 pub(crate) mod store;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -18,6 +22,30 @@ enum Phase {
     Preserve,
     Delete,
     Sealing,
+}
+
+enum Stop {
+    Save,
+    Preserve,
+    Delete,
+}
+
+// A stop may only strengthen an earlier request. Sealing already owns the outcome.
+fn after_stop(phase: Phase, request: Stop) -> Phase {
+    match (phase, request) {
+        (Phase::Sealing, _) => Phase::Sealing,
+        (Phase::Delete, _) | (_, Stop::Delete) => Phase::Delete,
+        (Phase::Preserve, _) | (_, Stop::Preserve) => Phase::Preserve,
+        (_, Stop::Save) => Phase::Save,
+    }
+}
+
+fn admits_write(phase: Phase) -> bool {
+    matches!(phase, Phase::Running)
+}
+
+fn can_share_tracks(same_run: bool, held: u8, requested: u8) -> bool {
+    same_run && held & requested == 0
 }
 
 enum Decision {
@@ -85,7 +113,7 @@ impl Claims {
     fn acquire(&self, run: &Control, slots: u8) -> Result<Claim, DownloadError> {
         let mut claims = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((owner, held)) = claims.get_mut(run.id()) {
-            if !Arc::ptr_eq(&owner.0, &run.0) || *held & slots != 0 {
+            if !can_share_tracks(Arc::ptr_eq(&owner.0, &run.0), *held, slots) {
                 return Err(DownloadError::Other(
                     "recording track already in use".into(),
                 ));
@@ -136,7 +164,7 @@ impl Control {
 
     fn claim(&self, db: &Db, audio: bool) -> Result<Claim, DownloadError> {
         let state = self.state();
-        if state.phase != Phase::Running {
+        if !admits_write(state.phase) {
             return Err(DownloadError::Cancelled);
         }
         db.recording_claims
@@ -161,18 +189,17 @@ impl Control {
         self.state().phase == Phase::Save
     }
 
-    pub(crate) fn save(&self) {
+    fn stop(&self, request: Stop) {
         let mut state = self.state();
-        if state.phase == Phase::Running {
-            state.phase = Phase::Save;
-        }
+        state.phase = after_stop(state.phase, request);
+    }
+
+    pub(crate) fn save(&self) {
+        self.stop(Stop::Save);
     }
 
     pub(crate) fn preserve(&self) {
-        let mut state = self.state();
-        if matches!(state.phase, Phase::Running | Phase::Save) {
-            state.phase = Phase::Preserve;
-        }
+        self.stop(Stop::Preserve);
     }
 
     #[cfg(test)]
@@ -181,15 +208,12 @@ impl Control {
     }
 
     pub(crate) fn delete(&self) {
-        let mut state = self.state();
-        if state.phase != Phase::Sealing {
-            state.phase = Phase::Delete;
-        }
+        self.stop(Stop::Delete);
     }
 
     fn writer(&self) -> Result<WritePermit, DownloadError> {
         let mut state = self.state();
-        if state.phase != Phase::Running {
+        if !admits_write(state.phase) {
             return Err(DownloadError::Cancelled);
         }
         state.writers += 1;
@@ -264,6 +288,29 @@ mod tests {
         assert!(Control::new("stream").claim(&db, false).is_err());
         assert!(run.seal(true)?.authorize(&db, "stream").is_err());
         drop(audio);
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn seal_excludes_both_tracks_until_the_publisher_releases_them()
+    -> Result<(), DownloadError> {
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let run = Control::new("stream");
+        let seal = run.seal(true)?;
+        run.delete();
+        assert!(!run.is_deleted());
+        let publishing = seal.authorize(&db, "stream")?;
+        let next = Control::new("stream");
+        for audio in [false, true] {
+            assert!(next.claim(&db, audio).is_err());
+            assert!(run.claim(&db, audio).is_err());
+        }
+        drop(publishing);
+        let primary = next.claim(&db, false)?;
+        let audio = next.claim(&db, true)?;
+        assert!(next.claim(&db, false).is_err());
+        drop((primary, audio));
         db.close().await;
         Ok(())
     }

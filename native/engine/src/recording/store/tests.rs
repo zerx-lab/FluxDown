@@ -234,6 +234,164 @@ async fn pending_publication_blocks_resume_before_tail_repair() {
     assert_eq!(f.checkpoint().await, checkpoint);
 }
 
+#[test]
+fn advance_preserves_exact_limits_and_rejects_overflow() {
+    let pos = Position {
+        units: 1,
+        bytes: i64::MAX - 3,
+        next: 5,
+    };
+    let last = advance(pos, false, u64::MAX, Some((1, 2))).unwrap();
+    assert_eq!((last.units, last.bytes, last.next), (2, i64::MAX, u64::MAX));
+    assert!(advance(pos, false, 6, Some((1, 3))).is_none());
+    assert!(advance(pos, false, 6, Some((usize::MAX, 2))).is_none());
+    let wide = advance(Position::default(), false, 1, Some((0, usize::MAX)));
+    if usize::BITS == 32 {
+        assert_eq!(wide.unwrap().bytes, i64::from(u32::MAX));
+    } else {
+        assert!(wide.is_none());
+    }
+    let full = Position {
+        units: u64::MAX,
+        ..Position::default()
+    };
+    assert!(advance(full, false, 6, Some((0, 1))).is_none());
+    assert_eq!(advance(full, false, 6, None).unwrap().units, u64::MAX);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Cut {
+    Admitted,
+    Init,
+    Media,
+    Flushed,
+    Synced,
+    Committed,
+}
+
+impl Track {
+    pub(super) fn interrupt_at(&self, cut: Cut) -> io::Result<()> {
+        if self.interrupt == Some(cut) {
+            return Err(io::Error::other("interrupted watermark"));
+        }
+        Ok(())
+    }
+}
+
+async fn interrupted_watermarks(pg_url: Option<&str>) {
+    let f = Fixture::new().await;
+    #[cfg(windows)]
+    if crate::recording::fixtures::barrier_denied(f.path.parent().unwrap()).await {
+        return;
+    }
+    let sqlite = crate::db::sqlite_url(&f.path.with_extension("sqlite"));
+    let url = pg_url.unwrap_or(&sqlite);
+    for cut in [
+        Cut::Admitted,
+        Cut::Init,
+        Cut::Media,
+        Cut::Flushed,
+        Cut::Synced,
+        Cut::Committed,
+    ] {
+        let task = uuid::Uuid::new_v4().to_string();
+        let key = format!("hls_resume_{task}");
+        let path = f.path.with_file_name(format!("{task}{TEMP_EXT}"));
+        let db = Db::connect(url).await.unwrap();
+        insert_test_task(&db, &task, &path).await;
+        {
+            let control = Control::new(&task);
+            let mut track = Track::open(&db, &control, &path, &key, false, ID)
+                .await
+                .unwrap();
+            track.append(1, b"", b"one").await.unwrap();
+            track.set_next_identity("next".into()).unwrap();
+            track.interrupt = Some(cut);
+            let err = track.append(2, b"i", b"two").await.unwrap_err();
+            assert!(
+                matches!(&err, DownloadError::Io(e) if e.to_string() == "interrupted watermark"),
+                "{cut:?}: {err}"
+            );
+            assert_eq!(
+                (track.units(), track.bytes(), track.next()),
+                (1, 3, Some(1))
+            );
+            track.interrupt = None;
+            assert!(track.skip(3).await.is_err());
+            assert!(track.append(3, b"", b"later").await.is_err());
+            // Wait for Tokio's already submitted writes before releasing the lease.
+            drop(track.file.into_std().await);
+        }
+        db.pool().close().await;
+        let committed = cut == Cut::Committed;
+        let tag = if committed { "next" } else { ID };
+        for round in 0..2 {
+            let db = Db::connect(url).await.unwrap();
+            let raw = db.get_config(&key).await.unwrap().unwrap();
+            assert_eq!(identity(&raw), Some(tag), "{cut:?} round {round}");
+            let control = Control::new(&task);
+            let track = Track::open(&db, &control, &path, &key, true, tag)
+                .await
+                .unwrap();
+            let expected = if committed {
+                (2, 7, Some(2))
+            } else {
+                (1, 3, Some(1))
+            };
+            assert_eq!((track.units(), track.bytes(), track.next()), expected);
+            drop(track);
+            let bytes: &[u8] = if committed { b"oneitwo" } else { b"one" };
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                bytes,
+                "{cut:?} round {round}"
+            );
+            if round == 1 {
+                db.delete_config(&key).await.unwrap();
+                db.delete_task(&task).await.unwrap();
+            }
+            db.pool().close().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn sqlite_interrupted_watermarks_recover_twice() {
+    interrupted_watermarks(None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL instance (set PG_TEST_URL)"]
+async fn pg_interrupted_watermarks_recover_twice() {
+    crate::recording::fixtures::with_pg(async |url| interrupted_watermarks(Some(&url)).await).await;
+}
+
+#[tokio::test]
+async fn lost_skip_acknowledgement_recovers_only_the_cursor() {
+    let f = Fixture::new().await;
+    #[cfg(windows)]
+    if crate::recording::fixtures::barrier_denied(f.path.parent().unwrap()).await {
+        return;
+    }
+    f.record().await;
+    let mut track = f.open(true).await.unwrap();
+    track.interrupt = Some(Cut::Committed);
+    assert!(matches!(track.skip(44).await, Err(DownloadError::Io(_))));
+    assert_eq!(track.next(), Some(42));
+    track.interrupt = None;
+    assert!(track.append(45, b"", b"late").await.is_err());
+    drop(track);
+    for _ in 0..2 {
+        let mut track = f.open(true).await.unwrap();
+        assert_eq!(
+            (track.units(), track.bytes(), track.next()),
+            (1, 7, Some(44))
+        );
+        assert!(track.append(44, b"", b"repeat").await.is_err());
+    }
+    assert_eq!(std::fs::read(&f.path).unwrap(), b"initone");
+}
+
 #[tokio::test]
 async fn database_failure_leaves_only_a_recoverable_unconfirmed_tail() {
     let f = Fixture::new().await;

@@ -45,7 +45,7 @@ struct Journal {
     phase: Phase,
 }
 
-fn isolated(reason: &str) -> DownloadError {
+pub(super) fn isolated(reason: &str) -> DownloadError {
     DownloadError::Other(format!("recording delivery isolated: {reason}"))
 }
 
@@ -178,17 +178,19 @@ async fn synced_file(path: &Path) -> Result<FileProof, DownloadError> {
     Ok(FileProof { path, version })
 }
 
-async fn source(db: &Db, id: &str, path: &Path, key: &str) -> Result<FileProof, DownloadError> {
-    let raw = db.get_config(key).await?;
-    let committed = raw
-        .as_deref()
-        .and_then(|raw| super::store::committed_version(id, key, raw))
+async fn source(
+    db: &Db,
+    id: &str,
+    path: &Path,
+    key: &str,
+) -> Result<(FileProof, Option<super::store::Refresh>), DownloadError> {
+    let raw = db
+        .get_config(key)
+        .await?
         .ok_or_else(|| isolated("missing or invalid track checkpoint"))?;
     let proof = synced_file(path).await?;
-    if committed.len() == 0 || proof.version != committed {
-        return Err(isolated("track differs from committed watermark"));
-    }
-    Ok(proof)
+    let refresh = super::store::verify_source(id, key, raw, &proof.path, &proof.version).await?;
+    Ok((proof, refresh))
 }
 
 async fn receipt(db: &Db, id: &str, path: &Path) -> Result<Receipt, DownloadError> {
@@ -234,10 +236,13 @@ pub(crate) async fn begin(
     target: &Path,
 ) -> Result<Delivery, DownloadError> {
     let _claim = seal.authorize(db, id)?;
-    let video = source(db, id, video, &format!("hls_resume_{id}")).await?;
+    let (video, video_refresh) = source(db, id, video, &format!("hls_resume_{id}")).await?;
     let audio_key = format!("hls_audio_resume_{id}");
-    let audio = match audio {
-        Some(path) => Some(source(db, id, path, &audio_key).await?),
+    let (audio, audio_refresh) = match audio {
+        Some(path) => {
+            let (proof, refresh) = source(db, id, path, &audio_key).await?;
+            (Some(proof), refresh)
+        }
         None => {
             if let Some(raw) = db.get_config(&audio_key).await?
                 && !super::store::committed_version(id, &audio_key, &raw)
@@ -247,9 +252,18 @@ pub(crate) async fn begin(
                     "cannot omit a committed or unverified audio track",
                 ));
             }
-            None
+            (None, None)
         }
     };
+    if video_refresh.is_some() || audio_refresh.is_some() {
+        // Hashing either track can take time. Recheck both names, not just
+        // the locked descriptors, before claiming the sources.
+        for input in std::iter::once(&video).chain(audio.iter()) {
+            if PersistentFileVersion::capture(&input.path).await?.as_ref() != Some(&input.version) {
+                return Err(isolated("track changed during verification"));
+            }
+        }
+    }
     let record = Journal {
         version: 1,
         task: id.to_owned(),
@@ -259,7 +273,16 @@ pub(crate) async fn begin(
         target: std::path::absolute(target)?,
         phase: Phase::Intent,
     };
-    commit(db, id, RecordingChange::Begin(&record.encode()?)).await?;
+    commit(
+        db,
+        id,
+        RecordingChange::Begin {
+            next: &record.encode()?,
+            video: video_refresh.as_ref().map(super::store::Refresh::values),
+            audio: audio_refresh.as_ref().map(super::store::Refresh::values),
+        },
+    )
+    .await?;
     // Even an unsupported namespace barrier leaves a durable quarantine.
     record.sync_dirs().await?;
     Ok(Delivery {

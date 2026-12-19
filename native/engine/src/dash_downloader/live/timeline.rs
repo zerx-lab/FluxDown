@@ -26,23 +26,100 @@ pub(super) fn timestamp(time: chrono::DateTime<chrono::Utc>) -> i128 {
 // Round *up* even before the presentation offset: never request a partial unit.
 pub(super) fn presentation(tick: u64, offset: u64, scale: u64) -> i128 {
     let ns = (i128::from(tick) - i128::from(offset)) * NS;
-    -(-ns).div_euclid(i128::from(scale))
+    let divisor = i128::from(scale);
+    // Rust truncates toward zero, already the ceiling for negative numerators.
+    if ns > 0 {
+        (ns + divisor - 1) / divisor
+    } else {
+        ns / divisor
+    }
 }
 
 fn overflow() -> DownloadError {
     invalid("timeline overflow or excessive segment count")
 }
 
-fn period_end(duration: Duration, scale: u64, offset: u64) -> Result<u64, DownloadError> {
-    let ticks = duration
-        .as_nanos()
-        .checked_mul(u128::from(scale))
-        .ok_or_else(overflow)?
-        .div_ceil(NS as u128);
-    u64::try_from(ticks)
-        .ok()
-        .and_then(|n| n.checked_add(offset))
-        .ok_or_else(overflow)
+fn valid_timeline(scale: u64, entries: usize) -> bool {
+    scale != 0 && entries != 0 && entries <= LIMIT as usize
+}
+
+fn valid_interval(start: u64, previous_end: u64, duration: u64, partial: bool) -> bool {
+    duration != 0 && start >= previous_end && !partial
+}
+
+fn period_end(nanos: u128, scale: u64, offset: u64) -> Option<u64> {
+    let product = nanos.checked_mul(u128::from(scale))?;
+    let ticks = product.div_ceil(NS as u128);
+    if ticks > u128::from(u64::MAX) {
+        return None;
+    }
+    offset.checked_add(ticks as u64)
+}
+
+enum RepeatError {
+    Invalid,
+    Unbounded,
+    Empty,
+    Overlap,
+}
+
+// Only an explicit successor requires an exact fit. A Period can end mid-segment.
+fn repeat_count(
+    repeat: i64,
+    start: u64,
+    duration: u64,
+    boundary: Option<u64>,
+    successor: bool,
+) -> Result<u64, RepeatError> {
+    if repeat >= 0 {
+        return Ok(repeat as u64 + 1);
+    }
+    if repeat != -1 {
+        return Err(RepeatError::Invalid);
+    }
+    let Some(end) = boundary else {
+        return Err(RepeatError::Unbounded);
+    };
+    if end <= start {
+        return Err(RepeatError::Empty);
+    }
+    let span = end - start;
+    if successor && !span.is_multiple_of(duration) {
+        return Err(RepeatError::Overlap);
+    }
+    Ok(span.div_ceil(duration))
+}
+
+fn run_bounds(total: u64, start: u64, duration: u64, count: u64) -> Option<(u64, u64)> {
+    let new_total = total.checked_add(count)?;
+    if new_total > LIMIT {
+        return None;
+    }
+    let span = count.checked_mul(duration)?;
+    let end = start.checked_add(span)?;
+    Some((new_total, end))
+}
+
+fn run_number(number: u64, count: u64, successor: bool) -> Option<u64> {
+    number.checked_add(if successor { count } else { count - 1 })
+}
+
+enum Availability {
+    Future,
+    Expired,
+    Ready,
+}
+
+fn availability(available: i128, now: i128, depth: Option<i128>) -> Availability {
+    if available > now {
+        return Availability::Future;
+    }
+    if let Some(depth) = depth
+        && available + depth <= now
+    {
+        return Availability::Expired;
+    }
+    Availability::Ready
 }
 
 pub(super) fn expand(
@@ -57,7 +134,7 @@ pub(super) fn expand(
         .as_ref()
         .ok_or_else(|| invalid("missing SegmentTimeline"))?
         .segments;
-    if scale == 0 || entries.is_empty() || entries.len() > LIMIT as usize {
+    if !valid_timeline(scale, entries.len()) {
         return Err(invalid("invalid timescale or timeline length"));
     }
     // Validate the entire compressed timeline before allocating or expanding any run.
@@ -67,7 +144,7 @@ pub(super) fn expand(
     let mut number = template.startNumber.unwrap_or(1);
     for (index, entry) in entries.iter().enumerate() {
         let start = entry.t.unwrap_or(previous_end);
-        if entry.d == 0 || start < previous_end || entry.k.is_some() {
+        if !valid_interval(start, previous_end, entry.d, entry.k.is_some()) {
             return Err(invalid("overlap, partial segment or zero duration"));
         }
         if let Some(n) = entry.n {
@@ -76,43 +153,26 @@ pub(super) fn expand(
             }
             number = n;
         }
-        let count = match entry.r.unwrap_or(0) {
-            n if n >= 0 => n as u64 + 1,
-            -1 => {
-                let next = entries.get(index + 1);
-                let end = if let Some(next) = next {
-                    next.t.ok_or_else(|| invalid("unbounded repeat"))?
-                } else {
-                    period_end(
-                        duration.ok_or_else(|| invalid("unbounded repeat"))?,
-                        scale,
-                        offset,
-                    )?
-                };
-                let span = end
-                    .checked_sub(start)
-                    .filter(|&n| n > 0)
-                    .ok_or_else(|| invalid("invalid repeat boundary"))?;
-                if next.is_some() && span % entry.d != 0 {
-                    return Err(invalid("overlapping repeat boundary"));
-                }
-                span.div_ceil(entry.d)
-            }
-            _ => return Err(invalid("invalid repeat count")),
+        let repeat = entry.r.unwrap_or(0);
+        let next = entries.get(index + 1);
+        let boundary = if repeat == -1 && next.is_none() {
+            let period = duration.ok_or_else(|| invalid("unbounded repeat"))?;
+            Some(period_end(period.as_nanos(), scale, offset).ok_or_else(overflow)?)
+        } else {
+            next.and_then(|s| s.t)
         };
-        total = total
-            .checked_add(count)
-            .filter(|&n| n <= LIMIT)
-            .ok_or_else(overflow)?;
-        previous_end = count
-            .checked_mul(entry.d)
-            .and_then(|n| start.checked_add(n))
-            .ok_or_else(overflow)?;
+        let count =
+            repeat_count(repeat, start, entry.d, boundary, next.is_some()).map_err(|error| {
+                match error {
+                    RepeatError::Invalid => invalid("invalid repeat count"),
+                    RepeatError::Unbounded => invalid("unbounded repeat"),
+                    RepeatError::Empty => invalid("invalid repeat boundary"),
+                    RepeatError::Overlap => invalid("overlapping repeat boundary"),
+                }
+            })?;
+        (total, previous_end) = run_bounds(total, start, entry.d, count).ok_or_else(overflow)?;
         runs.push((start, number, entry.d, count));
-        let last = number.checked_add(count - 1).ok_or_else(overflow)?;
-        if index + 1 < entries.len() {
-            number = last.checked_add(1).ok_or_else(overflow)?;
-        }
+        number = run_number(number, count, next.is_some()).ok_or_else(overflow)?;
     }
     let mut units = Vec::with_capacity(total as usize);
     for (base, number, duration, count) in runs {
@@ -121,14 +181,11 @@ pub(super) fn expand(
             let end = start + duration;
             if let Some(clock) = clock {
                 let available = clock.origin + presentation(end, offset, scale);
-                if available > clock.now {
-                    return Ok(units);
-                }
-                if clock
-                    .depth
-                    .is_some_and(|d| available + d.as_nanos() as i128 <= clock.now)
-                {
-                    continue;
+                let depth = clock.depth.map(|d| d.as_nanos() as i128);
+                match availability(available, clock.now, depth) {
+                    Availability::Future => return Ok(units),
+                    Availability::Expired => continue,
+                    Availability::Ready => {}
                 }
             }
             units.push(Unit {
@@ -175,9 +232,52 @@ mod tests {
     }
 
     #[test]
+    fn signed_rounding_never_exposes_an_incomplete_segment() {
+        let input = template(r#"<S t="2" d="1" r="1"/>"#);
+        let mut clock = Clock {
+            origin: 0,
+            now: -666_666_667,
+            depth: None,
+        };
+        assert!(expand(&input, None, Some(&clock)).unwrap().is_empty());
+        clock.now += 1;
+        assert_eq!(
+            expand(&input, None, Some(&clock)).unwrap(),
+            [Unit {
+                start: 2,
+                end: 3,
+                number: 1,
+            }]
+        );
+        assert_eq!(presentation(0, u64::MAX, u64::MAX), -NS);
+        assert_eq!(presentation(u64::MAX, 0, u64::MAX), NS);
+        assert_eq!(presentation(1, 0, u64::MAX), 1);
+    }
+
+    #[test]
+    fn period_rounds_up_without_wrapping_ticks_or_segment_numbers() {
+        let input = template(r#"<S t="5" d="2" r="-1"/>"#);
+        let partial = Duration::from_nanos(666_666_667);
+        let window = expand(&input, Some(partial), None).unwrap();
+        assert_eq!(window.last().unwrap().end, 9);
+        assert!(expand(&input, Some(Duration::MAX), None).is_err());
+        let mut huge = input;
+        huge.timescale = Some(u64::MAX);
+        assert!(expand(&huge, Some(Duration::MAX), None).is_err());
+        assert!(expand(&huge, Some(Duration::from_secs(1)), None).is_err());
+        let last = template(r#"<S n="18446744073709551615" d="1"/>"#);
+        assert_eq!(expand(&last, None, None).unwrap()[0].number, u64::MAX);
+    }
+
+    #[test]
     fn finite_repeats_only_with_checked_counts_numbers_and_endpoints() {
         for s in [
             r#"<S d="1" r="-1"/>"#,
+            r#"<S d="1" r="-1"/><S d="2"/>"#,
+            r#"<S t="4" d="1" r="-1"/><S t="4" d="2"/>"#,
+            r#"<S t="4" d="1" r="-1"/><S t="3" d="2"/>"#,
+            r#"<S n="18446744073709551615" d="1"/><S d="1"/>"#,
+            r#"<S d="1" r="9223372036854775807"/>"#,
             r#"<S d="0"/>"#,
             r#"<S d="1" r="-2"/>"#,
             r#"<S d="1" r="9999"/><S d="1"/>"#,

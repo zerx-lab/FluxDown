@@ -819,6 +819,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recording_rejection_from_an_old_host_never_creates_an_ordinary_task() {
+        let (session, recorder, _link) = ready().await;
+        let method = fluxdown_protocol::method::DAEMON_TASK_RECORD_FLV;
+        recorder.reply(
+            method,
+            Err(FluxError::rpc(
+                ErrorCodeDto::Unsupported,
+                "method not found",
+            )),
+        );
+        let result = session
+            .record_flv(request("https://example.com/live"))
+            .await;
+        assert!(matches!(
+            result,
+            Err(FluxError::Rpc {
+                code: ErrorCodeDto::Unsupported,
+                ..
+            })
+        ));
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, method);
+    }
+
+    #[tokio::test]
     async fn task_create_forwards_fresh_download_to_the_daemon() {
         let (session, recorder, _link) = ready().await;
         recorder.reply("daemon.task.create", Ok(json!({ "taskId": "new-1" })));

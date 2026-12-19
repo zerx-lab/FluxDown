@@ -62,6 +62,68 @@ run_cmd do
 const engine = `
 open fluxdown_engine segment_coordinator
 
+def publishBeforeDrain (phase : recording.Phase) (_ media : Bool) :=
+  recording.decide_seal phase false media
+run_cmd mutate \`Engine.Spec.recording_seal_spec \`fluxdown_engine.recording.decide_seal \`publishBeforeDrain \`BusyPublish
+example : ¬ BusyPublish := by
+  intro h
+  have drained := ((h .Running true true).mp (by rfl)).2.1
+  contradiction
+
+def fetchGap (_ dropped : Bool) :=
+  hls_downloader.live_resume.request_segment false dropped
+run_cmd mutate \`Engine.Spec.hls_request_spec \`fluxdown_engine.hls_downloader.live_resume.request_segment \`fetchGap \`GapRequest
+example : ¬ GapRequest := by
+  intro h
+  have e := h true false
+  simp [fetchGap, hls_downloader.live_resume.request_segment] at e
+
+def acceptConfig (_ : Bool) (_ : U8) (_ : Usize) : RustM (core.option.Option Bool) :=
+  .ok (.Some true)
+run_cmd mutate \`Engine.Spec.flv_aac_spec \`fluxdown_engine.flv_downloader.parser.aac_sample \`acceptConfig \`ConfigOnly
+example : ¬ ConfigOnly := by
+  intro h
+  have e := h false 0#u8 2#usize
+  simp [acceptConfig] at e
+
+def prematureSegment (_ _ : I128) (_ : core.option.Option I128) :
+    RustM dash_downloader.live.timeline.Availability := .ok .Ready
+run_cmd mutate \`Engine.Spec.dash_availability_spec \`fluxdown_engine.dash_downloader.live.timeline.availability \`prematureSegment \`FutureMedia
+example : ¬ FutureMedia := by
+  intro h
+  have e := h 1#i128 0#i128 .None (by simp)
+  simp [prematureSegment] at e
+
+def skipPending (old : recording.store.Position) (_ : Bool) (cursor : U64)
+    (batch : core.option.Option (Usize × Usize)) :=
+  recording.store.advance old false cursor batch
+run_cmd mutate \`Engine.Spec.live_store_spec \`fluxdown_engine.recording.store.advance \`skipPending \`PendingAdvance
+example : ¬ PendingAdvance := by
+  intro h
+  have e := h ⟨0#u64, 0#i64, 0#u64⟩ true 1#u64 .None
+  simp [skipPending, recording.store.advance] at e
+
+def omitTail (first last : U64) (_ : U32) :=
+  ts_remux.timing.presentation_span first last 0#u32
+run_cmd mutate \`Engine.Spec.presentation_span_spec \`fluxdown_engine.ts_remux.timing.presentation_span \`omitTail \`MissingTail
+example : ¬ MissingTail := by
+  intro h
+  have e := h 90#u64 90#u64 30#u32
+  have zero := Engine.presentation_span_spec 90#u64 90#u64 0#u32
+  simp [omitTail] at e zero
+  obtain ⟨n, hn, vn⟩ := zero
+  simp [hn, vn] at e
+
+def retainPublisher (s : Engine.Journal.State) (event : Engine.Journal.Event) :=
+  match event with
+  | .restart => s
+  | _ => Engine.Journal.advance s event
+run_cmd mutate \`Engine.Spec.restart_isolation \`Engine.Journal.advance \`retainPublisher \`StaleDelivery
+example : ¬ StaleDelivery := by
+  intro h
+  have e := (h 1 [.acknowledge 1 true true]).2.1
+  simp [retainPublisher, Engine.Journal.advance] at e
+
 def allowPrivate (on _ cloud : Bool) := bt_guard.events.evidence_allowed on false cloud
 run_cmd mutate \`Engine.Spec.evidence_spec \`fluxdown_engine.bt_guard.events.evidence_allowed \`allowPrivate \`PrivateLeak
 example : ¬ PrivateLeak := by

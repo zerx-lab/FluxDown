@@ -1,7 +1,11 @@
 use super::{Db, DbError};
 
 pub(crate) enum RecordingChange<'a> {
-    Begin(&'a str),
+    Begin {
+        next: &'a str,
+        video: Option<(&'a str, &'a str)>,
+        audio: Option<(&'a str, &'a str)>,
+    },
     Landed {
         previous: &'a str,
         next: &'a str,
@@ -162,7 +166,7 @@ impl Db {
         let result = async {
             let mut tx = write.begin().await?;
             let query = match change {
-                RecordingChange::Begin(next) => sqlx::query(
+                RecordingChange::Begin { next, .. } => sqlx::query(
                     "INSERT INTO config (key, value) SELECT $1, $2
                      WHERE EXISTS (SELECT 1 FROM tasks WHERE id = $3 AND status <> 3)
                      ON CONFLICT (key) DO NOTHING",
@@ -194,6 +198,25 @@ impl Db {
                 .bind(name),
             };
             let changed = query.execute(&mut *tx).await?.rows_affected() == 1;
+            if changed && let RecordingChange::Begin { video, audio, .. } = change {
+                for (prefix, refresh) in [("hls_resume_", video), ("hls_audio_resume_", audio)] {
+                    let Some((previous, next)) = refresh else {
+                        continue;
+                    };
+                    if sqlx::query("UPDATE config SET value = $1 WHERE key = $2 AND value = $3")
+                        .bind(next)
+                        .bind(format!("{prefix}{id}"))
+                        .bind(previous)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected()
+                        != 1
+                    {
+                        tx.rollback().await?;
+                        return Ok(false);
+                    }
+                }
+            }
             if changed && matches!(change, RecordingChange::Retire { .. }) {
                 // These names no longer prove ownership after publication.
                 sqlx::query(
@@ -214,5 +237,151 @@ impl Db {
         }
         .await;
         write.finish(result).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RecordingChange::{Begin, Landed, Retire};
+    use super::{Db, DbError};
+    use crate::recording::fixtures::{Directory, with_pg};
+
+    const DIR: &str = "/recordings";
+    const NAME: &str = "episode.ts";
+    const INTENT: &str = r#"{"operation":"a","phase":"intent"}"#;
+    const RECEIPT: &str = r#"{"operation":"a","phase":"landed"}"#;
+
+    async fn assert_journal_cas(db: &Db) -> Result<(), DbError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let video = format!("hls_resume_{id}");
+        let audio = format!("hls_audio_resume_{id}");
+        let begin = |next| Begin {
+            next,
+            video: None,
+            audio: None,
+        };
+        let land = Landed {
+            previous: INTENT,
+            next: RECEIPT,
+        };
+        assert!(!db.commit_recording_change(&id, begin(INTENT)).await?);
+        assert!(db.recording_journal(&id).await?.is_none());
+        db.set_config(&super::key(&id), INTENT).await?;
+        assert!(!db.commit_recording_change(&id, land).await?);
+        assert_eq!(db.recording_journal(&id).await?.as_deref(), Some(INTENT));
+        db.delete_config(&super::key(&id)).await?;
+
+        db.insert_task(
+            &id,
+            "https://example.test/live",
+            NAME,
+            DIR,
+            1,
+            0,
+            "",
+            "",
+            "",
+            1,
+        )
+        .await?;
+        assert!(
+            db.initialize_recording_track(&id, "video.part", false, &video, "video")
+                .await?
+        );
+        db.record_audio_partial(&id, "audio.part").await?;
+        assert!(
+            db.initialize_recording_track(&id, "audio.part", true, &audio, "audio")
+                .await?
+        );
+        let stale_audio = Begin {
+            next: INTENT,
+            video: Some(("video", "refreshed")),
+            audio: Some(("obsolete", "refreshed")),
+        };
+        assert!(!db.commit_recording_change(&id, stale_audio).await?);
+        assert!(db.recording_journal(&id).await?.is_none());
+        assert_eq!(db.get_config(&video).await?.as_deref(), Some("video"));
+        assert_eq!(db.get_config(&audio).await?.as_deref(), Some("audio"));
+        assert!(db.commit_recording_change(&id, begin(INTENT)).await?);
+        assert!(!db.commit_recording_change(&id, begin("other")).await?);
+        // Same operation, different serialized state: UUID alone is not a CAS.
+        let stale = Landed {
+            previous: RECEIPT,
+            next: "other",
+        };
+        assert!(!db.commit_recording_change(&id, stale).await?);
+        assert_eq!(db.recording_journal(&id).await?.as_deref(), Some(INTENT));
+        let land = Landed {
+            previous: INTENT,
+            next: RECEIPT,
+        };
+        assert!(db.commit_recording_change(&id, land).await?);
+
+        let retire = || Retire {
+            previous: RECEIPT,
+            dir: DIR,
+            name: NAME,
+        };
+        assert!(!db.commit_recording_change(&id, retire()).await?);
+        db.update_task_status(&id, 3, "").await?;
+        let late = Landed {
+            previous: RECEIPT,
+            next: "other",
+        };
+        assert!(!db.commit_recording_change(&id, late).await?);
+        for (previous, dir, name) in [
+            (INTENT, DIR, NAME),
+            (RECEIPT, "/elsewhere", NAME),
+            (RECEIPT, DIR, "other.ts"),
+        ] {
+            let change = Retire {
+                previous,
+                dir,
+                name,
+            };
+            assert!(!db.commit_recording_change(&id, change).await?);
+            assert_eq!(db.recording_journal(&id).await?.as_deref(), Some(RECEIPT));
+            assert_eq!(db.get_config(&video).await?.as_deref(), Some("video"));
+            assert_eq!(db.get_config(&audio).await?.as_deref(), Some("audio"));
+            let row = db.load_cleanup_task(&id).await?.expect("completed task");
+            assert_eq!(row.http_partial_name, "video.part");
+            assert_eq!(row.audio_partial_name, "audio.part");
+        }
+
+        assert!(db.commit_recording_change(&id, retire()).await?);
+        assert!(!db.commit_recording_change(&id, retire()).await?);
+        assert!(!db.commit_recording_change(&id, begin(INTENT)).await?);
+        assert!(db.recording_journal(&id).await?.is_none());
+        assert!(db.get_config(&video).await?.is_none());
+        assert!(db.get_config(&audio).await?.is_none());
+        let row = db.load_cleanup_task(&id).await?.expect("completed task");
+        assert!(row.http_partial_name.is_empty() && row.audio_partial_name.is_empty());
+        db.delete_task(&id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_recording_journal_cas() -> Result<(), DbError> {
+        use futures_util::FutureExt as _;
+
+        let dir = Directory::new().expect("create private SQLite directory");
+        let db = Db::open(&dir.0).await?;
+        let result = std::panic::AssertUnwindSafe(assert_journal_cas(&db))
+            .catch_unwind()
+            .await;
+        db.close().await;
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database (set PG_TEST_URL)"]
+    async fn pg_recording_journal_cas() -> Result<(), DbError> {
+        with_pg(async |url| {
+            let db = Db::connect(&url).await?;
+            let result = assert_journal_cas(&db).await;
+            db.close().await;
+            result
+        })
+        .await
     }
 }

@@ -67,18 +67,22 @@ impl Fixture {
         (p, rx)
     }
 
-    async fn accept_get(&self) -> TcpStream {
-        let (socket, _) = self.listener.accept().await.unwrap();
+    async fn read_get(listener: &TcpListener, path: &str) -> (TcpStream, String) {
+        let (socket, _) = listener.accept().await.unwrap();
         let mut socket = BufReader::new(socket);
         let mut request = String::new();
         while !request.ends_with("\r\n\r\n") {
             assert_ne!(socket.read_line(&mut request).await.unwrap(), 0);
         }
         let request = request.to_ascii_lowercase();
-        assert!(request.starts_with("get /live http/"));
+        assert!(request.starts_with(&format!("get {path} http/")));
         assert!(request.contains("\r\nx-source: flv\r\n"));
         assert!(!request.contains("\r\nrange:"));
-        socket.into_inner()
+        (socket.into_inner(), request)
+    }
+
+    async fn accept_get(&self) -> TcpStream {
+        Self::read_get(&self.listener, "/live").await.0
     }
 
     async fn serve(&self, body: &[u8], declared: usize) -> TcpStream {
@@ -167,6 +171,61 @@ async fn restored_checkpoint_is_a_local_baseline_not_received_traffic() {
     assert_eq!(first.download_baseline, Some(prefix.len() as i64));
     assert_eq!(first.transfer_bytes, Some(0));
     assert_eq!(std::fs::read(fixture.dir.join(NAME)).unwrap(), prefix);
+}
+
+#[tokio::test]
+async fn redirect_chain_reauthorizes_each_get_without_probing_or_reconnecting() {
+    let fixture = Fixture::new().await;
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut p, mut rx) = fixture.params(false).await;
+    p.client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap();
+    p.spec
+        .extra_headers
+        .insert("Authorization".into(), "Bearer origin-only".into());
+    let control = Control::new(TASK);
+    let body = stream();
+    timeout(LIMIT, async {
+        tokio::join!(run(p, &control), async {
+            for (from, path, to, next, authorized) in [
+                (&fixture.listener, "/live", &relay, "/relay", true),
+                (&relay, "/relay", &fixture.listener, "/media", false),
+            ] {
+                let (mut socket, request) = Fixture::read_get(from, path).await;
+                assert_eq!(request.contains("\r\nauthorization:"), authorized);
+                let target = to.local_addr().unwrap();
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target}{next}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            let (mut socket, request) = Fixture::read_get(&fixture.listener, "/media").await;
+            assert!(request.contains("\r\nauthorization: bearer origin-only\r\n"));
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+        });
+    })
+    .await
+    .unwrap();
+    let mut terminal = Vec::new();
+    while let Some(frame) = rx.recv().await {
+        if frame.status != 1 {
+            terminal.push(frame.status);
+        }
+    }
+    assert_eq!(terminal, [3]);
+    assert_eq!(std::fs::read(fixture.dir.join(NAME)).unwrap(), body);
+    let row = fixture.db.load_task_by_id(TASK).await.unwrap().unwrap();
+    assert_eq!(row.status, 3);
+    assert!(fixture.db.get_config(KEY).await.unwrap().is_none());
+    assert!(fixture.db.recording_journal(TASK).await.unwrap().is_none());
 }
 
 #[tokio::test]

@@ -23,6 +23,54 @@ pub(super) enum Checkpoint<'a> {
     },
 }
 
+// None rejects an ambiguous transition before either track can open a file.
+fn recording_mode(saved: Checkpoint<'_>, rolling: bool) -> Option<bool> {
+    match saved {
+        Checkpoint::Live(_) => Some(true),
+        Checkpoint::Vod if rolling => None,
+        // ENDLIST cannot tell an old live next_seq from a VOD start_seq.
+        Checkpoint::Legacy { .. } if !rolling => None,
+        _ => Some(rolling),
+    }
+}
+
+// (Already covered parents, missed parents, entire snapshot behind cursor).
+// Compare the distance, not first + count, so a high sequence cannot wrap.
+pub(super) fn live_window(next: Option<u64>, first: u64, count: u64) -> (u64, u64, bool) {
+    let Some(next) = next else {
+        return (0, 0, false);
+    };
+    let covered = next.saturating_sub(first);
+    (
+        covered.min(count),
+        first.saturating_sub(next),
+        covered > count,
+    )
+}
+
+pub(super) fn request_segment(gap: bool, dropped: bool) -> bool {
+    !gap && !dropped
+}
+
+pub(super) enum TailAction {
+    Unchanged,
+    AttemptOnly,
+    CommitSkip,
+}
+
+// A failed request suppresses attempts within this run only. Trailing GAPs
+// cannot certify that failure as a durable skip on the next open.
+pub(super) fn tail_action(saved: Option<u64>, attempted: Option<u64>, last: u64) -> TailAction {
+    match attempted {
+        Some(next) if next <= last => TailAction::AttemptOnly,
+        Some(_) => TailAction::Unchanged,
+        None => match saved {
+            Some(next) if next > last => TailAction::Unchanged,
+            _ => TailAction::CommitSkip,
+        },
+    }
+}
+
 impl<'a> Checkpoint<'a> {
     pub(super) fn parse(raw: Option<&'a str>) -> Result<Self, DownloadError> {
         let Some(raw) = raw else {
@@ -66,13 +114,7 @@ impl<'a> Checkpoint<'a> {
     }
 
     pub(super) fn is_recording(self, rolling: bool) -> Result<bool, DownloadError> {
-        match self {
-            Self::Live(_) => Ok(true),
-            Self::Vod if rolling => Err(conflict()),
-            // ENDLIST cannot tell an old live next_seq from a VOD start_seq.
-            Self::Legacy { .. } if !rolling => Err(conflict()),
-            _ => Ok(rolling),
-        }
+        recording_mode(self, rolling).ok_or_else(conflict)
     }
 
     pub(super) fn selected(
