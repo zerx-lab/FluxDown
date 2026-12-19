@@ -297,6 +297,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     checksum TEXT NOT NULL DEFAULT '',
     ignore_tls_errors INTEGER NOT NULL DEFAULT 0,
     bt_selected_files TEXT NOT NULL DEFAULT '',
+    bt_rule_state TEXT NOT NULL DEFAULT '',
     bt_custom_name TEXT NOT NULL DEFAULT '',
     orig_etag TEXT NOT NULL DEFAULT '',
     orig_last_modified TEXT NOT NULL DEFAULT '',
@@ -615,6 +616,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     checksum TEXT NOT NULL DEFAULT '',
     ignore_tls_errors INTEGER NOT NULL DEFAULT 0,
     bt_selected_files TEXT NOT NULL DEFAULT '',
+    bt_rule_state TEXT NOT NULL DEFAULT '',
     bt_custom_name TEXT NOT NULL DEFAULT '',
     orig_etag TEXT NOT NULL DEFAULT '',
     orig_last_modified TEXT NOT NULL DEFAULT '',
@@ -1222,6 +1224,8 @@ pub struct NewTaskRow<'a> {
     pub unattended: bool,
     /// `bt_selected_files` 列的编码值（`""` / `"all"` / `"0,2,5"`）。
     pub bt_selected_files: &'a str,
+    /// Empty for legacy tasks, otherwise the immutable policy and its decision.
+    pub bt_rule_state: &'a str,
     /// 分类目录路由列值（`CategoryRoute` JSON；空串 = 不路由）。
     pub category_route: &'a str,
     /// 浏览器捕获的非 GET 请求方法（`POST` 等）；空串 = GET。请求体不落库。
@@ -1896,6 +1900,8 @@ impl Db {
             .await?;
         self.add_column_if_missing("tasks", "bt_selected_files", "TEXT NOT NULL DEFAULT ''")
             .await?;
+        self.add_column_if_missing("tasks", "bt_rule_state", "TEXT NOT NULL DEFAULT ''")
+            .await?;
         self.add_column_if_missing("tasks", "bt_custom_name", "TEXT NOT NULL DEFAULT ''")
             .await?;
         self.add_column_if_missing("tasks", "orig_etag", "TEXT NOT NULL DEFAULT ''")
@@ -2392,9 +2398,9 @@ impl Db {
                  created_at, proxy_url, queue_id, checksum, ignore_tls_errors, queue_order, cookies, referrer, \
                  extra_headers, origin_url, audio_url, resolver_plugin_id, group_id, resolver_item, unattended, \
                  bt_selected_files, resolver_choice_pending, category_route, request_method, \
-                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, hls_hint, manifest_singleton) \
+                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, hls_hint, manifest_singleton, bt_rule_state) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, \
-                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33)",
+                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)",
             )
             .bind(row.id)
             .bind(row.url)
@@ -2429,6 +2435,7 @@ impl Db {
             .bind(edit_properties)
             .bind(i32::from(row.hls_hint))
             .bind(i32::from(row.manifest_singleton))
+            .bind(row.bt_rule_state)
             .execute(&mut *tx)
             .await?;
             if let Some(profile) = row.inline_credentials {
@@ -3787,7 +3794,7 @@ impl Db {
     /// 若写锁被占或读快照已过期会立即返回 SQLITE_BUSY（不走 busy_timeout）；
     /// `BEGIN IMMEDIATE` 在开始时就拿写锁，冲突时按 busy_timeout 等待。
     /// PostgreSQL 的 READ COMMITTED 无此问题，沿用普通事务。
-    async fn begin_write(&self) -> Result<sqlx::Transaction<'static, Any>, sqlx::Error> {
+    pub(crate) async fn begin_write(&self) -> Result<sqlx::Transaction<'static, Any>, sqlx::Error> {
         match self.backend {
             Backend::Sqlite => self.pool.begin_with("BEGIN IMMEDIATE").await,
             Backend::Postgres => self.pool.begin().await,
@@ -4526,11 +4533,21 @@ impl Db {
             // Confirmed: download all files.
             return Ok(Some(Vec::new()));
         }
-        let indices = value
+        Self::decode_bt_indices(&value).map(Some)
+    }
+
+    pub(crate) fn decode_bt_indices(value: &str) -> Result<Vec<i32>, DbError> {
+        let mut seen = std::collections::HashSet::new();
+        value
             .split(',')
-            .filter_map(|s| s.trim().parse::<i32>().ok())
-            .collect();
-        Ok(Some(indices))
+            .map(|s| {
+                s.trim()
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|&index| index >= 0 && seen.insert(index))
+                    .ok_or_else(|| DbError::InvalidConfig("invalid persisted BT selection".into()))
+            })
+            .collect()
     }
 
     /// 持久化音频轨 URL（离散音视频轨对下载）。空串 = 普通单 URL 任务。

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use fluxdown_engine::bt_config::BtConfig;
 use fluxdown_engine::bt_task_files::{BtTaskFiles, BtTaskOpError};
-use fluxdown_engine::download_manager::{BtMoveStart, NewTaskSpec, TaskDone};
+use fluxdown_engine::download_manager::{BtMoveStart, NewTaskSpec, TaskDone, TaskDonePhase};
 use fluxdown_engine::model::TaskInfo;
 use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
@@ -247,6 +247,24 @@ impl Seeder {
         upload_bps: Option<u32>,
         version: TorrentVersion,
     ) -> Self {
+        Self::start_with_options(files, tracker, upload_bps, version, false).await
+    }
+
+    pub async fn start_private(
+        files: &[(&str, Vec<u8>)],
+        tracker: &Tracker,
+        upload_bps: Option<u32>,
+    ) -> Self {
+        Self::start_with_options(files, tracker, upload_bps, TorrentVersion::V1, true).await
+    }
+
+    async fn start_with_options(
+        files: &[(&str, Vec<u8>)],
+        tracker: &Tracker,
+        upload_bps: Option<u32>,
+        version: TorrentVersion,
+        private: bool,
+    ) -> Self {
         let dir = unique_dir("seed");
         let content = dir.join(TORRENT_NAME);
         for (rel, bytes) in files {
@@ -261,6 +279,7 @@ impl Seeder {
                 trackers: vec![tracker.url.clone()],
                 piece_length: Some(PIECE_LEN),
                 version,
+                private,
                 ..Default::default()
             },
             &librqbit::spawn_utils::BlockingSpawner::new(1),
@@ -369,7 +388,7 @@ impl Seeder {
 pub struct Downloader {
     pub engine: Engine,
     pub work: PathBuf,
-    done_rx: mpsc::Receiver<TaskDone>,
+    pub(super) done_rx: mpsc::Receiver<TaskDone>,
 }
 
 impl Downloader {
@@ -619,7 +638,8 @@ impl Downloader {
                 .await
                 .expect("download did not end in time")
                 .expect("done channel open");
-            let finished = done.task_id == task_id;
+            let finished =
+                done.task_id == task_id && matches!(&done.phase, TaskDonePhase::Finished);
             self.engine.manager.on_task_done(&done).await;
             if finished {
                 return self.task(task_id).await;

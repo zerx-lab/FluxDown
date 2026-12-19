@@ -1,0 +1,89 @@
+use super::runtime::{persist_probe, transition_probe};
+use super::{Db, DbError, Outcome, Policy, Snapshot, admission, new_state};
+use crate::bt_downloader::TorrentSource;
+use crate::bt_rule_metadata::{inspect, restore_magnet};
+use crate::downloader::DownloadError;
+use tokio_util::sync::CancellationToken;
+
+#[tokio::test]
+async fn bt_rule_completed_private_probe_pause_delete_and_failed_save_survive_restart() {
+    let work = tempfile::tempdir().unwrap();
+    let database = crate::db::sqlite_url(&work.path().join("tasks.db"));
+    let db = Db::connect(&database).await.unwrap();
+    let raw = b"d8:announce13:https://extra4:infod6:lengthi1e4:name5:a.mkv12:piece lengthi16384e6:pieces20:012345678901234567897:privatei1eee";
+    let hash = librqbit::torrent_from_bytes(raw)
+        .unwrap()
+        .info_hash
+        .as_string();
+    let url = format!("magnet:?xt=urn:btih:{hash}&tr=https://original/announce");
+    let bytes = restore_magnet(raw, &url).unwrap();
+    let policy = Policy::parse(r#"{"enabled":true,"includeExtensions":["mkv"],"excludeExtensions":[],"minSizeMiB":0,"keepSubtitles":true}"#).unwrap();
+    let pending = new_state(Some(&policy), true).unwrap();
+    let mut snapshot: Snapshot = serde_json::from_str(&pending).unwrap();
+    snapshot.result = Outcome::Discovering;
+    let guarded = serde_json::to_string(&snapshot).unwrap();
+    sqlx::query("CREATE TRIGGER reject_metadata BEFORE INSERT ON torrent_files WHEN NEW.task_id='failed' BEGIN SELECT RAISE(ABORT,'storage failure'); END")
+        .execute(db.pool()).await.unwrap();
+    for id in ["paused", "deleted", "failed", "interrupted"] {
+        sqlx::query("INSERT INTO tasks (id,url,file_name,save_dir,created_at,status,bt_rule_state) VALUES ($1,$2,'a.mkv',$3,'2026-01-01',2,$4)")
+            .bind(id).bind(&url).bind(work.path().to_string_lossy().as_ref()).bind(&pending)
+            .execute(db.pool()).await.unwrap();
+        transition_probe(&db, id, &pending, &guarded).await.unwrap();
+        if id == "interrupted" {
+            continue;
+        }
+        let metadata = inspect(&bytes, Some(&url)).unwrap();
+        assert!(metadata.private);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = persist_probe(&db, id, &bytes, metadata, &cancel).await;
+        if id == "failed" {
+            assert!(matches!(result, Err(DownloadError::Db(_))));
+        } else {
+            assert!(matches!(result, Err(DownloadError::Cancelled)));
+        }
+        if id == "deleted" {
+            db.delete_task(id).await.unwrap();
+            assert!(matches!(
+                transition_probe(&db, id, &guarded, &pending).await,
+                Err(DownloadError::Cancelled)
+            ));
+        }
+    }
+    db.close().await;
+    let db = Db::connect(&database).await.unwrap();
+    for id in ["failed", "interrupted"] {
+        assert!(
+            matches!(admission(&db, id).await, Err(DbError::InvalidConfig(reason)) if reason == "missing verified magnet metadata")
+        );
+    }
+    assert!(db.load_task_by_id("deleted").await.unwrap().is_none());
+    assert!(
+        db.load_torrent_file_bytes("deleted")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let paused = db.load_task_by_id("paused").await.unwrap().unwrap();
+    assert_eq!((paused.status, paused.downloaded_bytes), (2, 0));
+    assert!(db.load_bt_selected_files("paused").await.unwrap().is_none());
+    let mut resumed = admission(&db, "paused").await.unwrap();
+    assert!(resumed.needs_decision());
+    let TorrentSource::TorrentFileBytes(saved) = resumed.source(TorrentSource::Magnet(url)) else {
+        panic!("must not rediscover a private magnet");
+    };
+    let torrent = librqbit::torrent_from_bytes(&saved).unwrap();
+    assert!(torrent.info.data.private);
+    assert_eq!(torrent.info_hash.as_string(), hash);
+    assert_eq!(
+        torrent.announce.unwrap().as_ref(),
+        b"https://original/announce"
+    );
+    assert_eq!(torrent.announce_list.len(), 1);
+    assert_eq!(
+        torrent.announce_list[0][0].as_ref(),
+        b"https://original/announce"
+    );
+    db.close().await;
+    work.close().unwrap();
+}

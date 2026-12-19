@@ -3563,13 +3563,26 @@ async fn patch_config(
     engine: &mut Engine,
     events: &crate::event_hub::DaemonEventHub,
     expected_revision: u64,
-    values: BTreeMap<String, String>,
+    mut values: BTreeMap<String, String>,
 ) -> Result<fluxdown_protocol::DaemonConfigSnapshot, ActorError> {
+    use fluxdown_engine::bt_file_rule::{KEY, Policy};
     let mut merged = engine
         .db
         .get_all_config()
         .await
         .map_err(|error| ActorError::Operation(format!("{error:#}")))?;
+    if let Some(raw) = values.get_mut(KEY) {
+        // An older client must not overwrite a policy this daemon cannot read,
+        // including through a reset to the empty, unconfigured value.
+        if let Some(previous) = merged.get(KEY) {
+            Policy::parse(previous).map_err(ActorError::InvalidArgument)?;
+        }
+        if !raw.is_empty() {
+            let policy = Policy::parse(raw).map_err(ActorError::InvalidArgument)?;
+            *raw = serde_json::to_string(&policy)
+                .map_err(|error| ActorError::Operation(format!("{error:#}")))?;
+        }
+    }
     merged.extend(
         values
             .iter()
@@ -3813,6 +3826,7 @@ fn create_task_outcome(outcome: BatchItemOutcome) -> CreateTaskOutcome {
                 | CreateRejection::InvalidThunderLink(_) => "url",
                 CreateRejection::InvalidChecksum(_) => "checksum",
                 CreateRejection::InvalidHeaders(_) => "headers",
+                CreateRejection::InvalidBtRule => "bt_file_rule_policy",
             };
             CreateTaskOutcome {
                 task_id: None,
@@ -4879,6 +4893,24 @@ mod tests {
             Ok(_) => panic!("unexpected actor result"),
             Err(error) => panic!("patch failed: {error}"),
         };
+        // An invalid rule must not partially commit other settings in the same patch.
+        assert!(matches!(
+            execute_operation(
+                patch(&[("bt_guard_enabled", "false"), ("bt_file_rule_policy", "{}")]),
+                &mut engine,
+                &events
+            )
+            .await,
+            Err(ActorError::InvalidArgument(_))
+        ));
+        assert_eq!(
+            engine
+                .db
+                .get_config("bt_guard_enabled")
+                .await
+                .expect("read guard"),
+            None
+        );
         let first = revision_of(
             execute_operation(
                 patch(&[
@@ -4940,8 +4972,55 @@ mod tests {
         {
             *expected_revision = first;
         }
-        revision_of(execute_operation(op, &mut engine, &events).await);
+        let revision = revision_of(execute_operation(op, &mut engine, &events).await);
         assert_eq!(*engine.manager.bt_guard().config(), *config);
+        let key = fluxdown_engine::bt_file_rule::KEY;
+        let legacy = r#"{"enabled":true,"includeExtensions":["mp4"],"excludeExtensions":[],"minSizeMiB":0,"keepSubtitles":true}"#;
+        let saved = super::patch_config(
+            &mut engine,
+            &events,
+            revision,
+            [(key.to_owned(), legacy.to_owned())].into(),
+        )
+        .await
+        .unwrap();
+        let stored = engine.db.get_config(key).await.unwrap().unwrap();
+        assert_eq!(saved.values.get(key), Some(&stored));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stored).unwrap()["formatVersion"],
+            1
+        );
+        let future = stored.replace("\"formatVersion\":1", "\"formatVersion\":2");
+        engine.db.set_config(key, &future).await.unwrap();
+        for value in ["", legacy, &stored] {
+            let mixed = [
+                (key.to_owned(), value.to_owned()),
+                ("bt_seed_max_active".to_owned(), "4".to_owned()),
+            ]
+            .into();
+            assert!(matches!(
+                super::patch_config(&mut engine, &events, saved.revision, mixed).await,
+                Err(ActorError::InvalidArgument(_))
+            ));
+            assert_eq!(
+                engine.db.get_config(key).await.unwrap(),
+                Some(future.clone())
+            );
+            assert_eq!(
+                engine
+                    .db
+                    .get_config("bt_seed_max_active")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("3")
+            );
+        }
+        let other = [("bt_seed_max_active".to_owned(), "4".to_owned())].into();
+        let updated = super::patch_config(&mut engine, &events, saved.revision, other)
+            .await
+            .unwrap();
+        assert_eq!(updated.values.get(key), Some(&future));
 
         drop(engine);
         if let Err(error) = tokio::fs::remove_dir_all(dir).await {

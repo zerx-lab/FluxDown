@@ -344,6 +344,7 @@ export const DAEMON_CONFIG_FIELDS: readonly DaemonConfigField[] = [
   int('bt_guard_ipv6_prefix', '64', 48, 128),
   text('bt_guard_filter_urls'),
   text('bt_guard_client_rules'),
+  text('bt_file_rule_policy'),
   bool('bt_guard_cloud_enabled', 'true'),
   // 设备本地：不进云同步
   bool('bt_guard_report_enabled', 'false'),

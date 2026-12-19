@@ -173,6 +173,7 @@ object SettingsCatalog {
         daemon("bt_guard_ipv6_prefix", int(48, 128), "64"),
         daemon("bt_guard_filter_urls", text, ""),
         daemon("bt_guard_client_rules", text, ""),
+        daemon("bt_file_rule_policy", text, ""),
         daemon("bt_guard_cloud_enabled", bool, "true"),
         daemon("bt_guard_report_enabled", bool, "false"),
         // ED2K
