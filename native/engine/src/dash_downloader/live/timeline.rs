@@ -137,6 +137,9 @@ pub(super) fn expand(
     if !valid_timeline(scale, entries.len()) {
         return Err(invalid("invalid timescale or timeline length"));
     }
+    let cutoff = duration
+        .map(|period| period_end(period.as_nanos(), scale, offset).ok_or_else(overflow))
+        .transpose()?;
     // Validate the entire compressed timeline before allocating or expanding any run.
     let mut runs = Vec::with_capacity(entries.len());
     let mut total = 0u64;
@@ -156,8 +159,7 @@ pub(super) fn expand(
         let repeat = entry.r.unwrap_or(0);
         let next = entries.get(index + 1);
         let boundary = if repeat == -1 && next.is_none() {
-            let period = duration.ok_or_else(|| invalid("unbounded repeat"))?;
-            Some(period_end(period.as_nanos(), scale, offset).ok_or_else(overflow)?)
+            cutoff
         } else {
             next.and_then(|s| s.t)
         };
@@ -178,6 +180,10 @@ pub(super) fn expand(
     for (base, number, duration, count) in runs {
         for i in 0..count {
             let start = base + i * duration;
+            // The Period is half-open; keep a final segment that straddles its end.
+            if cutoff.is_some_and(|limit| start >= limit) {
+                return Ok(units);
+            }
             let end = start + duration;
             if let Some(clock) = clock {
                 let available = clock.origin + presentation(end, offset, scale);
@@ -252,6 +258,16 @@ mod tests {
         assert_eq!(presentation(0, u64::MAX, u64::MAX), -NS);
         assert_eq!(presentation(u64::MAX, 0, u64::MAX), NS);
         assert_eq!(presentation(1, 0, u64::MAX), 1);
+    }
+
+    #[test]
+    fn explicit_repeats_stop_at_period_end_but_keep_a_partial_tail() {
+        let input = template(r#"<S t="5" d="2" r="2"/><S t="11" d="2"/>"#);
+        let exact = expand(&input, Some(Duration::from_secs(2)), None).unwrap();
+        let partial = expand(&input, Some(Duration::from_millis(1500)), None).unwrap();
+        assert_eq!(exact, partial);
+        assert_eq!(exact.len(), 3);
+        assert_eq!(exact.last().unwrap().end, 11);
     }
 
     #[test]

@@ -169,7 +169,8 @@ async fn redirect_duplicate_window_and_static_tail_preserve_independent_tracks()
             "/live/r.mpd" => match count.fetch_add(1, Ordering::SeqCst) {
                 0 => mpd(true, 0, 1, true, "first"),
                 1 => mpd(true, 0, 1, true, "renewed"),
-                _ => mpd(false, 1, 1, true, "last"),
+                _ => mpd(false, 1, 2, true, "last")
+                    .replace("<Period ", r#"<Period duration="PT3S" "#),
             }
             .replace(
                 r#"<AdaptationSet contentType="audio"><Representation"#,

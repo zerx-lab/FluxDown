@@ -14,6 +14,7 @@
 
 - **TS→MP4 重排视频不能从解码总长扣首帧偏移**：B 帧会让默认播放丢掉尾帧。断点对齐后按最终 `stts` 与 `ctts` 算呈现跨度，`mdhd` 仍取解码总长；校验默认解码的帧序列，不用忽略编辑列表的结果代替 → `native/engine/src/ts_remux/timing.rs::TrackTiming::finish_video`、`ts_remux::tests::b_frames_get_composition_offsets_and_edit_list`。
 
+- **DASH 静态尾窗的显式重复也受 Period 终点约束**：按每轨 timescale 和 presentationTimeOffset 换算终点，起点已到终点的片段不请求，跨终点的最后一段仍保留。见 `native/engine/src/dash_downloader/live/timeline.rs::expand`、`redirect_duplicate_window_and_static_tail_preserve_independent_tracks`。
 - **停止请求不是交付结果**：直播取消时不能先发插件 Cancel 再发 Done，批量暂停也不能用失败态批写覆盖同代封卷。由 `native/engine/src/download_manager.rs::finish_pending_pause` 按代结算，终态进度排在写者最后一帧之后；回归 `recording_cancel_orders_terminal_after_late_baseline`、`recording_completion_survives_late_cancel_and_settles_once`。
 - **移动不改名也改变交付路径**：`category_route.rs::relocate_completed` 移动成功就返回最终名与长度。已合并原音轨由 `recording/journal.rs` 对原路径核验，不能当成独立副件阻止归档；`db/recording.rs` 退役时同步撤销临时路径认领，否则后来出现的同名文件可能被任务删除误清。回归 `recording_same_name_category_move_confirms_final_location`、`retirement_releases_replaced_audio_before_later_task_removal`。
 
