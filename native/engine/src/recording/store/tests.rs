@@ -123,8 +123,8 @@ async fn recording_stop_drains_one_admitted_batch_without_accepting_more()
     assert!(track.batch().is_err());
     assert_eq!(track.bytes(), 9);
     assert_eq!(track.next(), Some(7));
-    assert_eq!(std::fs::read(&f.path)?, b"headertag");
     drop(track);
+    assert_eq!(std::fs::read(&f.path)?, b"headertag");
     f.control.seal(true)?;
     Ok(())
 }
@@ -141,6 +141,7 @@ async fn recording_cursor_and_timeline_identity_commit_together() -> Result<(), 
     assert_eq!(identity(&f.checkpoint().await), Some("dash:track:10"));
     let reopened = Track::open(&f.db, &f.control, &f.path, KEY, true, "dash:track:10").await?;
     assert_eq!(reopened.next(), Some(20));
+    drop(reopened);
     assert_eq!(std::fs::read(&f.path)?, b"initframe");
     Ok(())
 }
@@ -332,7 +333,7 @@ async fn unclaimed_audio_is_not_promoted_to_the_primary_track() {
     f.db.record_audio_partial(TASK, output::file_name(&path).unwrap())
         .await
         .unwrap();
-    let _video = f.open(true).await.unwrap();
+    let video = f.open(true).await.unwrap();
     assert!(
         Track::open(&f.db, &Control::new(TASK), &path, key, false, "audio")
             .await
@@ -347,6 +348,7 @@ async fn unclaimed_audio_is_not_promoted_to_the_primary_track() {
     let audio = f.db.get_config(key).await.unwrap().unwrap();
     assert_eq!(identity(&audio), Some("audio"));
     assert_eq!(f.checkpoint().await, primary);
+    drop(video);
     assert_eq!(std::fs::read(&path).unwrap(), b"audio");
     assert_eq!(std::fs::read(&f.path).unwrap(), b"initone");
 }
