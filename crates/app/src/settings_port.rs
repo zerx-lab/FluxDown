@@ -1,3 +1,6 @@
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod explanation;
+
 use std::sync::Arc;
 
 use fluxdown_ui_settings::{PortFuture, SettingsPort};
@@ -17,6 +20,17 @@ impl AgentSettingsPort {
 }
 
 impl SettingsPort for AgentSettingsPort {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn explain_download(
+        &self,
+        target: String,
+        model: String,
+        summary: String,
+        key: Vec<u8>,
+    ) -> Option<PortFuture<String>> {
+        Some(self.explain(target, model, summary, key))
+    }
+
     fn call(
         &self,
         method: &'static str,

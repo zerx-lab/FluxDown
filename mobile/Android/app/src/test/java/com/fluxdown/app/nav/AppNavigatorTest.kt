@@ -1,11 +1,39 @@
 package com.fluxdown.app.nav
 
+import com.fluxdown.core.host.HostSession
+import java.lang.reflect.Proxy
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppNavigatorTest {
+    @Test
+    fun diagnosticsOnlyRestoresTaskOnItsOriginalSession() {
+        fun session() = Proxy.newProxyInstance(
+            HostSession::class.java.classLoader, arrayOf(HostSession::class.java),
+        ) { _, method, _ -> error("Navigation must not call ${method.name}") } as HostSession
+
+        val owner = session()
+        val nav = AppNavigator()
+        val detail = Route.TaskDetail("same-id").apply { selectedTab = "Speed" }
+        nav.push(detail)
+        val route = Route.Settings(SettingsPage.Diagnostics).apply {
+            diagnosticScope = DiagnosticScope(owner, detail.taskId, 7)
+        }
+        nav.push(route)
+        nav.bindDiagnostics(route, owner)
+        assertEquals("same-id", route.diagnosticScope?.taskId)
+        nav.pop()
+        assertEquals("Speed", (nav.top as Route.TaskDetail).selectedTab)
+        nav.push(route)
+        nav.bindDiagnostics(route, session())
+        assertNull(route.diagnosticScope)
+        nav.pop()
+        assertNull(nav.top)
+    }
+
     @Test
     fun settledSwipeSelectsRoot() {
         val nav = AppNavigator()

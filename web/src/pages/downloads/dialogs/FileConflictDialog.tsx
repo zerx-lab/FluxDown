@@ -26,15 +26,24 @@ import {
 import type { FileConflict, FileExistsKind } from './fileConflict'
 import { useFileSizeUnits, type FileSizeUnits } from '../../../lib/fileSizeUnits'
 import { formatBytes, useNow } from './utils'
+import { focusSelection } from './store'
 
 const ACTION_ICON: Record<FileExistsAction, LucideIcon> = { rename: Copy, overwrite: Replace, skip: SkipForward }
 
 /** 宿主挂载一次；无可见请求时不渲染（也就没有倒计时定时器）。 */
-export function FileConflictDialog() {
+export function FileConflictDialog({ focusedId }: { focusedId?: string }) {
   const conflicts = useFileConflicts()
   const dismissed = useDismissedFileConflicts()
   const [resolved, setResolved] = useState<ReadonlySet<string>>(new Set())
   const pending = conflicts.filter((conflict) => !resolved.has(conflict.requestId))
+  const target = focusedId ? pending.find((conflict) => conflict.requestId === focusedId) : undefined
+  if (target) return (
+    <ConflictDialogBody key={target.requestId} conflicts={[target]} onLater={() => focusSelection(null)}
+      onResolved={(ids) => {
+        setResolved((current) => new Set([...current, ...ids]))
+        focusSelection(null)
+      }} />
+  )
   if (pending.length === 0 || !hasUndismissed(pending, dismissed)) return null
   return (
     <ConflictDialogBody
@@ -44,7 +53,11 @@ export function FileConflictDialog() {
   )
 }
 
-function ConflictDialogBody({ conflicts, onResolved }: { conflicts: readonly FileConflict[]; onResolved: (ids: readonly string[]) => void }) {
+function ConflictDialogBody({ conflicts, onResolved, onLater }: {
+  conflicts: readonly FileConflict[]
+  onResolved: (ids: readonly string[]) => void
+  onLater?: () => void
+}) {
   const t = useT()
   const now = useNow(1000)
   const [busy, setBusy] = useState(false)
@@ -78,7 +91,7 @@ function ConflictDialogBody({ conflicts, onResolved }: { conflicts: readonly Fil
   const choose = (target: FileConflict, action: FileExistsAction) => resolve([target], () => ({ kind: 'fileExists', action }))
   const chooseAll = (action: FileExistsAction) => resolve(conflicts, () => ({ kind: 'fileExists', action }))
   const cancelAll = () => resolve(conflicts, () => ({ kind: 'cancelled' }))
-  const later = () => dismissFileConflicts(conflicts)
+  const later = onLater ?? (() => dismissFileConflicts(conflicts))
 
   const bulkLabel: Record<FileExistsAction, string> = {
     rename: t('fileConflictRenameAll'),

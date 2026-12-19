@@ -1,0 +1,153 @@
+package com.fluxdown.core.protocol
+
+import com.fluxdown.core.model.Queue
+import com.fluxdown.core.model.SeedingStatus
+import com.fluxdown.core.model.TaskStatus
+import com.fluxdown.core.store.Connection
+import com.fluxdown.core.store.HostState
+
+/** A ticket is always requested for one explicit check. Direct never follows current implicitly. */
+enum class DownloadCheck(val wire: String) {
+    Directory("directory"), Current("current"), Direct("direct");
+
+    fun plan(reportId: String) = jsonObject("reportId" to reportId, "checks" to listOf(wire))
+}
+
+class DownloadPlan private constructor(val ticket: String, val target: String, val check: DownloadCheck) {
+    fun params() = jsonObject("ticket" to ticket)
+
+    companion object {
+        fun decode(result: JsonValue, requested: DownloadCheck): DownloadPlan? {
+            val ticket = result.str("ticket").takeIf { it.isNotBlank() } ?: return null
+            val target = result.str("target").takeIf { it.isNotBlank() } ?: return null
+            if (result.list("checks") != listOf(JsonValue.Str(requested.wire))) return null
+            return DownloadPlan(ticket, target, requested)
+        }
+    }
+}
+
+class DownloadFinding(
+    val code: String?, val level: String, val layer: String, val value: ULong?, val action: String?,
+)
+
+class DownloadReport private constructor(
+    val id: String, val findings: List<DownloadFinding>, val checks: List<DownloadCheck>,
+) {
+    // Never forward free text from an RPC, even a server-supplied summary claiming to be redacted.
+    val summary = findings.asSequence().mapNotNull { it.code }.take(64).joinToString("\n")
+
+    companion object {
+        private val codeShape = Regex("[a-zA-Z0-9_]{1,48}")
+        private val levels = setOf("error", "warning", "info", "ok", "unknown")
+        private val layers = setOf("device", "network", "policy", "task", "protocol")
+        private val actions = setOf("queue", "settings", "selection", "retry", "environment")
+
+        fun decode(result: JsonValue, taskId: String?, known: (String) -> Boolean): DownloadReport? {
+            val id = result.str("reportId").takeIf { it.isNotBlank() } ?: return null
+            val scope = result["taskId"]
+            if (scope != null && scope != JsonValue.Null && scope !is JsonValue.Str) return null
+            if (scope.stringOrNull != taskId) return null
+            val findings = result["findings"].arrayOrNull?.map { row ->
+                val code = row.str("code").takeIf { codeShape.matches(it) && known(it) }
+                val level = row.str("level")
+                val layer = row.str("layer")
+                if (code == null || level !in levels || layer !in layers) {
+                    DownloadFinding(null, "unknown", "", null, null)
+                } else {
+                    val value = (row["value"] as? JsonValue.Num)?.raw?.toULongOrNull()
+                    DownloadFinding(code, level, layer, value, row.str("action").takeIf { it in actions })
+                }
+            } ?: return null
+            val checks = result.strings("checks")
+            return DownloadReport(id, findings, DownloadCheck.entries.filter { it.wire in checks })
+        }
+    }
+}
+
+enum class RecheckResult { Resolved, Persists, Inconclusive }
+
+/** Scope-local history: a quick read must not forget an unresolved write failure before the next confirmed test. */
+class DiagnosticRecheck {
+    private val unresolved = mutableSetOf<String>()
+
+    fun observe(report: DownloadReport, performed: DownloadCheck?): RecheckResult? {
+        val checking = unresolved.isNotEmpty()
+        var persists = false
+        for (finding in report.findings) {
+            val code = finding.code ?: continue
+            if (finding.level == "ok") {
+                when (code) {
+                    "directoryOk" -> if (performed == DownloadCheck.Directory) unresolved.remove("directoryFailed")
+                    "hostConnected" -> unresolved.remove("hostOffline")
+                }
+            } else if ((finding.level == "warning" || finding.level == "error") && code in unresolved) {
+                persists = true
+            }
+        }
+        val result = when {
+            !checking -> null
+            persists -> RecheckResult.Persists
+            unresolved.isEmpty() -> RecheckResult.Resolved
+            else -> RecheckResult.Inconclusive
+        }
+        for (finding in report.findings) {
+            if (finding.level == "warning" || finding.level == "error") finding.code?.let(unresolved::add)
+        }
+        return result
+    }
+}
+
+/** Null task means the environment; a missing task or queue must never fall back to all queues. */
+fun HostState.diagnosticQueues(taskId: String?): List<Queue> {
+    if (isReadOnly || !has(HostCapability.daemonQueues)) return emptyList()
+    if (taskId == null) return queues
+    if (tasksLoading) return emptyList()
+    val id = task(taskId)?.queueId?.ifEmpty { Queue.MAIN } ?: return emptyList()
+    val queue = queues.singleOrNull { it.queueId.ifEmpty { Queue.MAIN } == id } ?: return emptyList()
+    return listOf(queue)
+}
+
+/** Excludes progress counters. A reconnect, policy, pending choice or actual route change retires the report. */
+data class DownloadContext(
+    val generation: Long,
+    val connection: Connection,
+    val supported: Boolean,
+    val revision: Long,
+    val queues: List<Queue>,
+    val loading: Boolean,
+    val taskId: String?,
+    val status: TaskStatus?,
+    val created: Long?,
+    val fileName: String?,
+    val retryable: Boolean,
+    val route: String?,
+    val queue: String?,
+    private val url: String?,
+    private val directory: String?,
+    val missingFile: Boolean?,
+    val seeding: SeedingStatus?,
+    val limit: Long?,
+    val failure: Long?,
+    val selection: String?,
+    private val accountSession: String?,
+) {
+    override fun toString() = "DownloadContext(generation=$generation, status=$status)"
+}
+
+fun HostState.downloadContext(taskId: String?): DownloadContext {
+    val task = taskId?.let { task(it) }
+    return DownloadContext(
+        snapshotGeneration, connection, has(HostCapability.agentDownloadDiagnostics), configRevision, queues,
+        tasksLoading, taskId, task?.status, task?.createdAt, task?.fileName, task?.status == TaskStatus.Failed && task.canResume,
+        task?.autoRoute, task?.queueId, task?.url,
+        task?.saveDir, task?.fileMissing, task?.seedingStatus, task?.btDownloadLimitBps, task?.offlineFailureRevision,
+        if (taskId == null) null else selections.firstOrNull { it.taskId == taskId }?.requestId,
+        sections[HostSection.agentSession],
+    )
+}
+
+private val unsafeTitle = Regex("""(?i)(?:magnet|data|blob|ed2k|torrent-file):|[?&#][^\s=]+=|[/\\]""")
+
+fun diagnosticTaskName(name: String): String? = name.takeUnless {
+    it.isBlank() || unsafeTitle.containsMatchIn(it) || it.any(Char::isISOControl)
+}

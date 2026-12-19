@@ -563,6 +563,10 @@ pub const AGENT_DIAGNOSTICS_RUN: &str = "agent.diagnostics.run";
 pub const AGENT_DIAGNOSTICS_REPAIR: &str = "agent.diagnostics.repair";
 pub const AGENT_DIAGNOSTICS_LOG_PATHS: &str = "agent.diagnostics.logPaths";
 pub const AGENT_DIAGNOSTICS_EXPORT_LOGS: &str = "agent.diagnostics.exportLogs";
+pub const AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT: &str = "agent.downloadDiagnostics.snapshot";
+pub const AGENT_DOWNLOAD_DIAGNOSTICS_PLAN: &str = "agent.downloadDiagnostics.plan";
+pub const AGENT_DOWNLOAD_DIAGNOSTICS_RUN: &str = "agent.downloadDiagnostics.run";
+pub const AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL: &str = "agent.downloadDiagnostics.cancel";
 /// 检查渠道最新版本：`{channel?}` → `UpdateStatusDto`（同时经 `UpdateChanged` 推送）。
 pub const AGENT_UPDATE_CHECK: &str = "agent.update.check";
 /// 后台下载并校验更新包（幂等）；不可一键更新时拒绝（`Unsupported`）。
@@ -596,6 +600,7 @@ pub const CAPABILITY_DAEMON_FILES: &str = "daemon.files";
 /// The host exposes `daemon.task.createFromTorrent`, directly or through the agent gateway.
 pub const CAPABILITY_DAEMON_CREATE_FROM_TORRENT: &str = "daemon.createFromTorrent";
 pub const CAPABILITY_AGENT_GATEWAY: &str = "agent.gateway";
+pub const CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS: &str = "agent.downloadDiagnostics";
 pub const CAPABILITY_AGENT_AUTH: &str = "agent.auth";
 pub const CAPABILITY_AGENT_SYNC: &str = "agent.sync";
 pub const CAPABILITY_AGENT_REMOTE_TASKS: &str = "agent.remoteTasks";
@@ -944,6 +949,10 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_DIAGNOSTICS_REPAIR,
     AGENT_DIAGNOSTICS_LOG_PATHS,
     AGENT_DIAGNOSTICS_EXPORT_LOGS,
+    AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT,
+    AGENT_DOWNLOAD_DIAGNOSTICS_PLAN,
+    AGENT_DOWNLOAD_DIAGNOSTICS_RUN,
+    AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL,
     AGENT_UPDATE_CHECK,
     AGENT_UPDATE_DOWNLOAD,
     AGENT_UPDATE_INSTALL,

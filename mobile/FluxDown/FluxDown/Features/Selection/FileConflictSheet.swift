@@ -10,14 +10,23 @@ import SwiftUI
 /// - 倒计时只显示最早到期的请求；到期由主机按重命名处理，客户端不发请求。
 struct FileConflictSheet: View {
     @Environment(AppContainer.self) private var container
+    /// 诊断入口只允许回答指定任务的原请求；全局入口保留聚合模式。
+    var focused: SelectionRequest?
 
     var body: some View {
-        FileConflictHost(container: container)
+        FileConflictHost(container: container, focused: focused)
+    }
+
+    nonisolated static func requests(in selections: [SelectionRequest], focused: SelectionRequest?) -> [SelectionRequest] {
+        guard let focused else { return selections.fileConflicts }
+        guard focused.fileConflict != nil, selections.contains(focused) else { return [] }
+        return [focused]
     }
 }
 
 private struct FileConflictHost: View {
     let container: AppContainer
+    let focused: SelectionRequest?
 
     @Environment(\.dismiss) private var dismiss
     @State private var resolver: SelectionResolver
@@ -26,14 +35,14 @@ private struct FileConflictHost: View {
     /// 请求清空后的退场动画期间沿用最后一次内容。
     @State private var last: [SelectionRequest] = []
 
-    init(container: AppContainer) {
+    init(container: AppContainer, focused: SelectionRequest?) {
         self.container = container
+        self.focused = focused
         _resolver = State(initialValue: SelectionResolver(container: container))
     }
 
-    private var requests: [SelectionRequest] { container.store.state.selections.fileConflicts }
-
     var body: some View {
+        let requests = FileConflictSheet.requests(in: container.store.state.selections, focused: focused)
         let shown = requests.isEmpty ? last : requests
         NavigationStack(path: $path) {
             root(shown)
@@ -50,6 +59,7 @@ private struct FileConflictHost: View {
                     }
                 }
         }
+        .disabled(requests.isEmpty)
         .presentationDetents(shown.count > 1 ? [.large] : [.medium, .large])
         .presentationDragIndicator(.visible)
         .onChange(of: requests, initial: true) { old, new in
@@ -73,8 +83,10 @@ private struct FileConflictHost: View {
         if shown.count == 1, let request = shown.first, let conflict = request.fileConflict {
             FileConflictCard(request: request, conflict: conflict, resolver: resolver, deadline: Self.deadline(shown))
                 .id(request.requestId)
-        } else {
+        } else if focused == nil && !shown.isEmpty {
             FileConflictList(requests: shown, resolver: resolver, deadline: Self.deadline(shown))
+        } else {
+            Color.clear
         }
     }
 

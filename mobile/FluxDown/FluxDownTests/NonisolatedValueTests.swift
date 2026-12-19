@@ -12,13 +12,11 @@ import Testing
 /// `Task.detached { a == b }` 的闭包是 nonisolated 的：只有 `==` 本身是 nonisolated 才能编译、才不会运行时陷入。
 /// 所以这里**编译通过 = 一致性仍是 nonisolated**；谁给这些类型加回 MainActor 隔离，这个文件先编译失败。
 struct NonisolatedValueTests {
-    @Test func hostReportEqualityRunsOffMain() async {
+    @Test func hostChecksEqualityRunsOffMain() async {
         let check = DiagnosticCheckDto(id: "disk", target: "/data", level: .warn, detail: "low", hint: "check_disk")
-        let a = DiagnosticsModel.HostReport(
-            report: DiagnosticsReportDto(appVersion: "1.0", checks: [check]), checks: [check], env: DaemonDiagnosticsDescribe()
-        )
+        let a = [check]
         let same = a
-        let other = DiagnosticsModel.HostReport(report: a.report, checks: [], env: nil)
+        let other: [DiagnosticCheckDto] = []
         #expect(await Task.detached { a == same }.value)
         #expect(await Task.detached { a != other }.value)
     }

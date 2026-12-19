@@ -131,14 +131,29 @@ impl SpeedHistory {
 /// 都在同一把锁内完成，过期的落库不会让已清空的历史复活。
 #[derive(Default)]
 pub struct SpeedHistoryLive {
+    policy_epoch: std::sync::atomic::AtomicU64,
     entries: tokio::sync::Mutex<HashMap<String, LiveEntry>>,
 }
 
 struct LiveEntry {
+    route_epoch: u64,
     history: SpeedHistory,
     /// 已计入历史的最后一秒边界。
     last_tick: Instant,
     last_saved: Instant,
+}
+
+impl SpeedHistoryLive {
+    pub(crate) fn policy_changed(&self) {
+        self.policy_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) async fn route_changed(&self, id: &str) {
+        if let Some(entry) = self.entries.lock().await.get_mut(id) {
+            entry.route_epoch = entry.route_epoch.wrapping_add(1);
+        }
+    }
 }
 
 impl Db {
@@ -174,15 +189,23 @@ impl Db {
 
 /// 进度报告器每处理一帧调用一次：下载态逐秒累计（首帧只起表），
 /// 离开下载态时落库并移出内存。错误只上报，不中断进度链路。
-pub(crate) async fn observe(db: &Db, task_id: &str, downloading: bool, bps: i64, now: Instant) {
-    let mut entries = db.speed_history_live().entries.lock().await;
+pub(crate) async fn observe(
+    db: &Db,
+    task_id: &str,
+    downloading: bool,
+    bps: i64,
+    now: Instant,
+) -> u64 {
+    let live = db.speed_history_live();
+    let mut entries = live.entries.lock().await;
+    let policy = live.policy_epoch.load(std::sync::atomic::Ordering::Relaxed);
     if !downloading {
         if let Some(entry) = entries.remove(task_id)
             && let Err(error) = save(db, task_id, &entry.history).await
         {
             crate::logger::report_error("speed-history", "persist on stop", &error);
         }
-        return;
+        return policy;
     }
     let Some(entry) = entries.get_mut(task_id) else {
         // 读失败（含损坏数据）时从空历史起步并上报；后续落库覆盖不可读的旧行。
@@ -196,16 +219,18 @@ pub(crate) async fn observe(db: &Db, task_id: &str, downloading: bool, bps: i64,
         entries.insert(
             task_id.to_owned(),
             LiveEntry {
+                route_epoch: 0,
                 history,
                 last_tick: now,
                 last_saved: now,
             },
         );
-        return;
+        return policy;
     };
+    let generation = policy.wrapping_add(entry.route_epoch);
     let elapsed = now.saturating_duration_since(entry.last_tick).as_secs();
     if elapsed == 0 {
-        return;
+        return generation;
     }
     entry.last_tick += Duration::from_secs(elapsed);
     for _ in 0..elapsed.min(MAX_GAP_SECS) {
@@ -217,6 +242,7 @@ pub(crate) async fn observe(db: &Db, task_id: &str, downloading: bool, bps: i64,
             crate::logger::report_error("speed-history", "persist", &error);
         }
     }
+    generation
 }
 
 /// 任务删除后丢弃内存历史（库行随任务级联删除）。

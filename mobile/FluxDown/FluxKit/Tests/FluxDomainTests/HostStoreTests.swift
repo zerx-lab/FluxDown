@@ -33,6 +33,25 @@ struct HostStoreTests {
     /// 合帧间隔设为一小时：非结构性事件只能经 `flush()` 发布，测试不依赖时序。
     private func store() -> HostStore { HostStore(clock: { 1_000_000 }, publishInterval: .seconds(3600)) }
 
+    @Test func resyncInvalidatesOperationsEvenWithIdenticalVisibleState() {
+        let s = store()
+        let initial = snapshot([task("a", .downloading)])
+        s.apply(initial)
+        let baseline = s.controlGeneration
+        s.apply(progress("a", .downloading, speed: 1024))
+        s.flush()
+        #expect(s.controlGeneration == baseline)
+        for event in [
+            initial, .event(.daemonConnectionChanged(connected: false)), .event(.daemonConnectionChanged(connected: true)),
+            .event(.sectionChanged(name: HostSection.agentSession, json: Data("null".utf8))),
+            .event(.notice(name: HostNoticeName.sessionRevoked, json: Data(#""sessionExpired""#.utf8))),
+        ] {
+            let generation = s.controlGeneration
+            s.apply(event)
+            #expect(s.controlGeneration != generation)
+        }
+    }
+
     @Test func progressWithDeletedSentinelRemovesTaskAndRuntime() {
         let s = store()
         s.apply(snapshot([task("a", .downloading)], runtime: ["a": runtime("a", 1, [seg(0, true)])]))

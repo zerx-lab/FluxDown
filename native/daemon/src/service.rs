@@ -2091,6 +2091,7 @@ impl DaemonService {
                 ))
             }
             method::DAEMON_NET_MEASURE_ROUTES => {
+                require_local_agent(is_local_agent)?;
                 let params = parse_params::<fluxdown_protocol::NetMeasureParams>(params)?;
                 let request = fluxdown_engine_protocol::net_measure_request(params);
                 match self

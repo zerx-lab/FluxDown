@@ -192,6 +192,9 @@ fn on_view_event(
 ) {
     match event {
         ProgressWindowEvent::Close => window.remove_window(),
+        ProgressWindowEvent::Diagnose(task_id) => {
+            crate::windows::settings::reveal_download_diagnostics(cx, task_id.clone());
+        }
         ProgressWindowEvent::HandOffStarted => {
             if completion {
                 crate::completion_windows::window_closing(cx);

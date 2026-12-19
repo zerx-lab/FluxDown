@@ -331,6 +331,10 @@ export const METHOD = {
   AGENT_CAPTURE_PREVIEW: 'agent.capture.preview',
   AGENT_CAPTURE_CREATE_GROUP: 'agent.capture.createGroup',
   AGENT_PLUGIN_INSTALL_FILE: 'agent.plugin.installFile',
+  AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT: 'agent.downloadDiagnostics.snapshot',
+  AGENT_DOWNLOAD_DIAGNOSTICS_PLAN: 'agent.downloadDiagnostics.plan',
+  AGENT_DOWNLOAD_DIAGNOSTICS_RUN: 'agent.downloadDiagnostics.run',
+  AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL: 'agent.downloadDiagnostics.cancel',
   AGENT_DIAGNOSTICS_RUN: 'agent.diagnostics.run',
   AGENT_DIAGNOSTICS_REPAIR: 'agent.diagnostics.repair',
   AGENT_DIAGNOSTICS_LOG_PATHS: 'agent.diagnostics.logPaths',
@@ -391,6 +395,7 @@ export const CAPABILITY_DAEMON_SELECTIONS = 'daemon.selections';
 export const CAPABILITY_DAEMON_FILES = 'daemon.files';
 export const CAPABILITY_DAEMON_CREATE_FROM_TORRENT = 'daemon.createFromTorrent';
 export const CAPABILITY_AGENT_GATEWAY = 'agent.gateway';
+export const CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS = 'agent.downloadDiagnostics';
 export const CAPABILITY_AGENT_AUTH = 'agent.auth';
 export const CAPABILITY_AGENT_SYNC = 'agent.sync';
 export const CAPABILITY_AGENT_REMOTE_TASKS = 'agent.remoteTasks';

@@ -16,7 +16,7 @@ import { FileConflictDialog } from '../pages/downloads/dialogs/FileConflictDialo
 import { NewDownloadDialog } from '../pages/downloads/dialogs/NewDownloadDialog'
 import { SeedLocalDialog } from '../pages/downloads/dialogs/SeedLocalDialog'
 import { SelectionHost } from '../pages/downloads/dialogs/SelectionDialogs'
-import { capturesShown, openNewDownload, useDialogsState } from '../pages/downloads/dialogs/store'
+import { capturesShown, focusSelection, openNewDownload, useDialogsState } from '../pages/downloads/dialogs/store'
 import { isPluginEntryActive } from '../pages/plugins/contributions'
 import { usePluginActivityEntries, usePluginShellBridge } from '../pages/plugins/usePluginContributions'
 import { useIsMobile } from '../ui'
@@ -97,10 +97,14 @@ const EMPTY_CAPTURES: readonly PendingCaptureDto[] = []
 
 /** Keep task creation and its follow-up dialogs available across shell route changes. */
 function DownloadCreationHost() {
-  const { newDownload, seedLocal } = useDialogsState()
+  const { newDownload, seedLocal, focusedSelection } = useDialogsState()
   const selections = useDaemon((daemon) => daemon.pendingSelections, EMPTY_SELECTIONS)
   const captures = useAgent((snapshot) => snapshot.pendingCaptures, EMPTY_CAPTURES)
   const ready = useConnection().phase === 'ready'
+  const focused = ready && focusedSelection ? selections.find((request) => request.requestId === focusedSelection.requestId) : undefined
+  useEffect(() => {
+    if (focusedSelection && !focused) focusSelection(null)
+  }, [focusedSelection, focused])
   const hasFreshCapture = captures.some((capture) => !capturesShown.has(capture.transactionId))
   useEffect(() => {
     if (ready && hasFreshCapture && newDownload === null) openNewDownload()
@@ -109,8 +113,10 @@ function DownloadCreationHost() {
     <>
       {newDownload ? <NewDownloadDialog key={newDownload.session} session={newDownload} /> : null}
       {seedLocal ? <SeedLocalDialog /> : null}
-      <SelectionHost requests={selections} />
-      <FileConflictDialog />
+      {focused && focused.kind.type !== 'fileExists'
+        ? <SelectionHost key={focusedSelection?.nonce} requests={[focused]} />
+        : <SelectionHost requests={selections} />}
+      <FileConflictDialog focusedId={focused?.kind.type === 'fileExists' ? focused.requestId : undefined} />
     </>
   )
 }

@@ -103,6 +103,8 @@ public struct HostNotice: Sendable, Hashable, Identifiable {
 @Observable
 public final class HostStore {
     public private(set) var state = HostState()
+    /// 重同步、下载服务重连、会话切换或撤销都使旧授权失效，即使任务状态看起来未变。
+    public private(set) var controlGeneration: UInt64 = 0
     /// 最近的一次性通知（最多 ``noticeLimit`` 条，旧→新）。`id` 在 store 生命周期内单调递增（切换主机
     /// 清空日志但不重置计数）；观察者记住已处理的最大 `id`，处理 `id` 更大的条目即可不漏不重。
     public private(set) var notices: [HostNotice] = []
@@ -158,10 +160,12 @@ public final class HostStore {
     public func apply(_ signal: HostSignal) {
         switch signal {
         case let .snapshot(snapshot):
+            controlGeneration &+= 1
             w = Working(snapshot: snapshot, previous: w)
             w.connection = .live
             publishNow()
         case let .event(.notice(name, json)):
+            if name == HostNoticeName.sessionRevoked { controlGeneration &+= 1 }
             recordNotice(name: name, json: json)
         case let .event(event):
             if applyEvent(event) { publishNow() } else { schedulePublish() }
@@ -220,6 +224,7 @@ public final class HostStore {
             w.stats = stats
             w.history = w.history.recording(nowMs: clock(), down: stats.totalDownloadBps, up: stats.totalUploadBps)
         case let .daemonConnectionChanged(connected):
+            controlGeneration &+= 1
             if !connected {
                 w.runtime.removeAll()
                 w.speeds.removeAll()
@@ -249,6 +254,7 @@ public final class HostStore {
             w.categories = categories
             return true
         case let .sectionChanged(name, json):
+            if name == HostSection.agentSession { controlGeneration &+= 1 }
             w.sections[name] = json
             return true
         case .notice:

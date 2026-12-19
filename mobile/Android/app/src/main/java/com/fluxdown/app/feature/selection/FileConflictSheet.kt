@@ -25,6 +25,8 @@ import androidx.compose.ui.unit.dp
 import com.fluxdown.app.R
 import com.fluxdown.app.i18n.str
 import com.fluxdown.app.nav.LocalNavigator
+import com.fluxdown.app.nav.Route
+import com.fluxdown.app.shell.LocalAppContainer
 import com.fluxdown.app.shell.hostState
 import com.fluxdown.core.format.Format
 import com.fluxdown.core.model.FileConflicts
@@ -78,6 +80,28 @@ private fun conflictsOf(requests: List<SelectionRequest>): List<Conflict> =
 @Composable
 fun FileConflictHost(requests: List<SelectionRequest>, blocked: Boolean) {
     val nav = LocalNavigator.current
+    val scope = (nav.top as? Route.Settings)?.diagnosticScope
+    if (scope != null) {
+        val container = LocalAppContainer.current
+        if (scope.owner !== container.session || scope.removed) return
+        val selected = FileConflicts.forDiagnosis(requests, scope.taskId, scope.conflictId) ?: return
+        ConflictSheet(listOf(selected), blocked, onLater = { scope.conflictId = null }) {
+            scope.owner === container.session && scope.conflictId == selected.requestId &&
+                FileConflicts.forDiagnosis(container.store.state.value.selections, scope.taskId, scope.conflictId) == selected
+        }
+    } else {
+        ConflictSheet(requests, blocked, onLater = null)
+    }
+}
+
+@Composable
+private fun ConflictSheet(
+    requests: List<SelectionRequest>,
+    blocked: Boolean,
+    onLater: (() -> Unit)?,
+    actionable: () -> Boolean = { true },
+) {
+    val nav = LocalNavigator.current
     val memory = remember { ConflictMemory() }
     val live = remember(requests) { conflictsOf(requests) }
     if (live.isNotEmpty()) memory.last = live
@@ -87,7 +111,7 @@ fun FileConflictHost(requests: List<SelectionRequest>, blocked: Boolean) {
     val resolver = rememberSelectionResolver()
     val overlays = LocalFluxOverlays.current
     val context = LocalContext.current
-    val visible = !blocked && FileConflicts.shouldShow(requests, nav.deferredFileConflicts)
+    val visible = !blocked && (onLater != null || FileConflicts.shouldShow(requests, nav.deferredFileConflicts))
 
     // 正在显示的请求不是我们答复的就消失了 → 其它设备已处理（或已到期）
     LaunchedEffect(requests, visible) {
@@ -100,8 +124,8 @@ fun FileConflictHost(requests: List<SelectionRequest>, blocked: Boolean) {
 
     val deadline = remember(shown) { shown.minOf { it.request.deadlineUnixMs } }
     val countdown = rememberCountdown(deadline, deadline, active = visible)
-    val later = { nav.deferFileConflicts(requests.mapTo(HashSet()) { it.requestId }) }
-    val actions = remember(resolver, requests) { ConflictActions(resolver, requests) }
+    val later = onLater ?: { nav.deferFileConflicts(requests.mapTo(HashSet()) { it.requestId }) }
+    val actions = remember(resolver, requests, actionable) { ConflictActions(resolver, requests, actionable) }
     val many = shown.size > 1
     val title = if (many) str(R.string.fileConflictTitleMany, "count" to shown.size) else str(R.string.fileConflictTitle)
 
@@ -128,12 +152,18 @@ fun FileConflictHost(requests: List<SelectionRequest>, blocked: Boolean) {
 }
 
 /** 答复入口：单条动作与批量动作（批量只作用于允许该动作的请求；整批只触发一次反馈）。 */
-private class ConflictActions(private val resolver: SelectionResolver, private val requests: List<SelectionRequest>) {
+private class ConflictActions(
+    private val resolver: SelectionResolver,
+    private val requests: List<SelectionRequest>,
+    private val actionable: () -> Boolean,
+) {
     fun answer(request: SelectionRequest, action: FileExistsAction) {
-        resolver.resolve(request, SelectionOutcome.FileExists(action), successToast = null, userInitiated = true)
+        if (actionable()) resolver.resolve(request, SelectionOutcome.FileExists(action), successToast = null, userInitiated = true)
     }
 
-    fun cancel(request: SelectionRequest) = resolver.cancel(request)
+    fun cancel(request: SelectionRequest) {
+        if (actionable()) resolver.cancel(request)
+    }
 
     fun answerAll(action: FileExistsAction) {
         resolver.resolveAll(requests.map { it to SelectionOutcome.FileExists(action) }, successToast = null, userInitiated = true)

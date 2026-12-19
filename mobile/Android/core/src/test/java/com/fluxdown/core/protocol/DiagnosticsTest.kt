@@ -1,5 +1,11 @@
 package com.fluxdown.core.protocol
 
+import com.fluxdown.core.model.HostInfo
+import com.fluxdown.core.model.Queue
+import com.fluxdown.core.model.Task
+import com.fluxdown.core.model.TaskStatus
+import com.fluxdown.core.store.Connection
+import com.fluxdown.core.store.HostState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -81,8 +87,6 @@ class DiagnosticsTest {
             assertEquals(level, DiagnosticLevel.fromWire(level.wire))
         }
         assertEquals(DiagnosticLevel.Unknown("fatal"), DiagnosticLevel.fromWire("fatal"))
-        assertEquals("WARN", DiagnosticLevel.Warn.reportTag)
-        assertEquals("FATAL", DiagnosticLevel.Unknown("fatal").reportTag)
     }
 
     @Test
@@ -142,34 +146,107 @@ class DiagnosticsTest {
     }
 
     @Test
-    fun reportListsEveryCheckWithHint() {
-        val input = DiagnosticsLogic.ReportInput(
-            appVersion = "1.2 (3)",
-            deviceDescription = "Android 16 · Pixel",
-            generatedAtUnixMs = 0,
-            device = listOf(DiagnosticsLogic.ReportLine(DiagnosticLevel.Ok, "Notifications", detail = "Allowed")),
-            host = DiagnosticsLogic.HostPart(
-                name = "NAS", appVersion = "1.4.0", platform = "linux-x86_64", dataDir = "/data", daemonConnected = true,
-                daemonSummary = "1.4.0 · 3 tasks",
-                lines = listOf(
-                    DiagnosticsLogic.ReportLine(DiagnosticLevel.Warn, "Default download folder", "/dl", "low", "free space"),
-                ),
-            ),
+    fun exportOnlyRebuildsRecognizedReasonsForTheRequestedTask() {
+        val result = Json.parse(
+            """{"reportId":"secret","taskId":"a","summary":"https://secret","findings":[
+            {"code":"queued","layer":"task","level":"warning","value":3,"detail":"/private/file"},
+            {"code":"future","layer":"task","level":"ok","action":"retry"},
+            {"code":"queued\nsecret","layer":"task","level":"ok"}],"checks":["current","unrecognized"]}""",
         )
-        val text = DiagnosticsLogic.renderReport(input)
-        assertTrue(text.startsWith("FluxDown 1.2 (3) · Android 16 · Pixel · 1970-01-01T00:00:00Z\n"))
-        assertTrue(text.contains("[OK] Notifications: Allowed\n"))
-        assertTrue(text.contains("[Download host: NAS]\n"))
-        assertTrue(text.contains("agent data dir: /data\n"))
-        assertTrue(text.contains("daemon connected: true\n"))
-        assertTrue(text.contains("daemon: 1.4.0 · 3 tasks\n"))
-        assertTrue(text.contains("[WARN] Default download folder (/dl): low\n  hint: free space\n"))
+        assertNull(DownloadReport.decode(result, null) { true })
+        assertNull(DownloadReport.decode(result, "b") { true })
+        val report = requireNotNull(DownloadReport.decode(result, "a") { it.startsWith("queued") })
+        assertEquals("queued", report.summary)
+        assertEquals(listOf(DownloadCheck.Current), report.checks)
+        assertEquals("unknown", report.findings[1].level)
+        assertNull(report.findings[1].action)
+        assertEquals(3uL, report.findings.first().value)
     }
 
     @Test
-    fun reportWithoutHostOmitsHostSection() {
-        val input = DiagnosticsLogic.ReportInput("1", "Android", 0, emptyList(), null)
-        assertFalse(DiagnosticsLogic.renderReport(input).contains("Download host"))
+    fun queueActionsAreRestrictedToTheSelectedTasksActualQueue() {
+        val main = Queue(Queue.MAIN, "same name")
+        val custom = Queue("custom", "same name", isRunning = false)
+        val task = Task("a", "", "", "file", "", TaskStatus.Pending, 0, 0, queueId = "custom")
+        val state = HostState(
+            connection = Connection.Live, info = HostInfo("host", "1", 1, setOf(HostCapability.daemonQueues)),
+            queues = listOf(main, custom), tasks = listOf(task, task.copy(taskId = "b", queueId = "")),
+        )
+        assertEquals(listOf(custom), state.diagnosticQueues("a"))
+        assertEquals(listOf(main), state.diagnosticQueues("b"))
+        assertEquals(listOf(main, custom), state.diagnosticQueues(null))
+        assertTrue(state.diagnosticQueues("deleted").isEmpty())
+        assertTrue(state.copy(queues = listOf(main)).diagnosticQueues("a").isEmpty())
+        assertTrue(state.copy(connection = Connection.Stale).diagnosticQueues("a").isEmpty())
+        assertTrue(state.copy(info = null).diagnosticQueues("a").isEmpty())
+    }
+
+    @Test
+    fun directoryFailureRequiresNewConfirmedWriteEvidence() {
+        fun report(code: String, level: String = "ok") = requireNotNull(DownloadReport.decode(
+            jsonObject("reportId" to "r", "findings" to listOf(jsonObject("code" to code, "level" to level, "layer" to "device"))),
+            null,
+        ) { true })
+        val history = DiagnosticRecheck()
+        assertNull(history.observe(report("directoryFailed", "error"), DownloadCheck.Directory))
+        assertEquals(RecheckResult.Inconclusive, history.observe(report("hostConnected"), null))
+        assertEquals(RecheckResult.Inconclusive, history.observe(report("diskFree"), DownloadCheck.Directory))
+        assertEquals(RecheckResult.Inconclusive, history.observe(report("directoryOk"), null))
+        assertEquals(RecheckResult.Inconclusive, history.observe(report("directoryOk"), DownloadCheck.Current))
+        assertEquals(RecheckResult.Inconclusive, history.observe(report("directoryOk", "unknown"), DownloadCheck.Directory))
+        assertEquals(RecheckResult.Persists, history.observe(report("directoryFailed", "error"), DownloadCheck.Directory))
+        assertEquals(RecheckResult.Resolved, history.observe(report("directoryOk"), DownloadCheck.Directory))
+        assertNull(history.observe(report("directoryCleanup", "error"), DownloadCheck.Directory))
+        assertEquals(RecheckResult.Inconclusive, history.observe(report("directoryOk"), DownloadCheck.Directory))
+    }
+
+    @Test
+    fun scopeSurvivesProgressButNotRouteOrSessionChanges() {
+        val task = Task("a", "https://host/private", "", "a", "/save", TaskStatus.Pending, 0, 100)
+        val state = HostState(tasks = listOf(task), connection = Connection.Live)
+        val initial = state.downloadContext("a")
+        assertEquals(initial, state.copy(tasks = listOf(task.copy(downloadedBytes = 1))).downloadContext("a"))
+        for (changed in listOf(
+            state.copy(snapshotGeneration = 1),
+            state.copy(configRevision = 1),
+            state.copy(connection = Connection.Stale),
+            state.copy(tasks = emptyList()),
+            state.copy(tasks = listOf(task.copy(autoRoute = "direct"))),
+            state.copy(tasks = listOf(task.copy(status = TaskStatus.Downloading))),
+            state.copy(sections = mapOf(HostSection.agentSession to "null")),
+        )) assertFalse(initial == changed.downloadContext("a"))
+    }
+
+    @Test
+    fun pickerNeverUsesSourceOrPathAsTitle() {
+        for (name in listOf("https://site/a?token=secret", "magnet:?xt=secret", "C:\\下载\\a", "a?signature=secret", "data:text/plain,secret")) {
+            assertNull(diagnosticTaskName(name))
+        }
+        for (name in listOf("下载  资料.tar.gz", "שיר.mp3", "e\u0301".repeat(600) + ".zip")) {
+            assertEquals(name, diagnosticTaskName(name))
+        }
+    }
+
+    @Test
+    fun summaryCannotBeExtendedByHostTextOrOversizedCodes() {
+        val finding = jsonObject("code" to "directoryOk", "level" to "ok", "layer" to "device")
+        val invalid = jsonObject("code" to "z".repeat(49), "level" to "ok", "layer" to "device")
+        val report = DownloadReport.decode(
+            jsonObject("reportId" to "id", "findings" to listOf(invalid) + List(70) { finding }, "summary" to "token"),
+            null,
+        ) { true }
+        assertEquals(List(64) { "directoryOk" }.joinToString("\n"), report?.summary)
+    }
+
+    @Test
+    fun currentRouteConsentNeverIncludesDirect() {
+        fun decode(checks: String) = DownloadPlan.decode(
+            Json.parse("""{"ticket":"t","target":"example","checks":$checks}"""), DownloadCheck.Current,
+        )
+        assertNull(decode("""["current","direct"]"""))
+        assertNull(decode("""["direct"]"""))
+        assertNull(decode("""["current",null]"""))
+        assertEquals("t", decode("""["current"]""")?.ticket)
     }
 
     @Test

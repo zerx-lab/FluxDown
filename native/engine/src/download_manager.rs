@@ -3896,6 +3896,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
 /// byte delta, which naturally aggregates multi-segment updates and
 /// eliminates noise from interleaved worker reports.
 struct TaskSpeedState {
+    diagnostics: crate::diagnostic_windows::DiagnosticWindows,
     /// EMA-smoothed speed in bytes/sec.
     ema_speed: f64,
     /// Speed counter at the start of the current sampling window (see
@@ -7844,6 +7845,7 @@ impl DownloadManager {
     }
 
     fn apply_effective_speed_limits(&mut self) {
+        self.db.speed_history_live().policy_changed();
         let effective_dl = self.effective_download_limit_bps();
         self.speed_limiter.set_limit(effective_dl);
         // 全部队列 limiter（含独立限速队列）均受全局临时上限夹紧；
@@ -13397,6 +13399,7 @@ impl DownloadManager {
     /// BT 会话出口的脱敏端点（永不含凭据），只进日志：用户据此核对
     /// 「任务到底走了哪个代理」，例如本机代理软件回的 502 与源站 502 的区分。
     async fn publish_task_route(&self, task_id: &str, route: &str, endpoint: &str) {
+        self.db.speed_history_live().route_changed(task_id).await;
         log_info!(
             "[route] task {} egress route={} endpoint={}",
             task_id,
@@ -19557,6 +19560,7 @@ impl DownloadManager {
             q.default_segments = default_segments;
             q.default_user_agent = default_user_agent;
         }
+        self.db.speed_history_live().policy_changed();
         // If a per-queue limiter already exists, update its limit in place.
         if let Some(limiter) = self.queue_limiters.get(&queue_id) {
             limiter.set_limit(self.queue_limit_bps(speed_limit_kbps));
@@ -21841,6 +21845,7 @@ pub async fn progress_reporter(
         // Latch file_name: once we get a non-empty name, remember it.
         let state = states.entry(update.task_id.clone()).or_insert_with(|| {
             TaskSpeedState {
+                diagnostics: Default::default(),
                 ema_speed: 0.0,
                 sample_bytes: speed_counter,
                 sample_time: now,
@@ -22067,7 +22072,7 @@ pub async fn progress_reporter(
 
         let smoothed_speed = state.ema_speed as i64;
         // 任务速度曲线：下载态逐秒累计平滑速度（与界面显示同源），离开下载态落库。
-        crate::speed_history::observe(
+        let generation = crate::speed_history::observe(
             &db,
             &update.task_id,
             update.status == 1,
@@ -22075,6 +22080,17 @@ pub async fn progress_reporter(
             now,
         )
         .await;
+        if update.status == 1 {
+            state.diagnostics.observe(
+                now,
+                update.transfer_bytes,
+                update.downloaded_bytes,
+                generation,
+                update.download_baseline.is_some(),
+            );
+        } else {
+            state.diagnostics.reset();
+        }
         let resolved_name = state.file_name.clone();
 
         // For terminal states (completed / error / paused) always send immediately.
@@ -22171,6 +22187,13 @@ pub async fn progress_reporter(
                 }
             }
             if let Some(mut runtime) = state.cached_runtime.clone() {
+                if let Some(sample) = state.diagnostics.snapshot(now) {
+                    runtime.diagnostic_rates = Some(sample.rates_bps);
+                    runtime.diagnostic_received = sample.received;
+                    runtime.diagnostic_no_progress = sample.no_progress;
+                    runtime.diagnostic_write_stalled = sample.written_stalled;
+                    runtime.diagnostic_near_limit_bps = sample.max_near_limit_bps;
+                }
                 if is_terminal {
                     runtime.sampled_at_ms = chrono::Utc::now().timestamp_millis();
                     runtime.sample_sequence = crate::transfer_activity::next_sample_sequence();
@@ -34140,6 +34163,7 @@ mod tests {
                 segments: Vec::new(),
                 hls_fragments: Some((written, 4)),
                 source_bytes: None,
+                ..Default::default()
             };
             for update in [
                 ProgressUpdate {
@@ -34622,6 +34646,7 @@ mod tests {
                 segments: vec![segment],
                 source_bytes: None,
                 hls_fragments: None,
+                ..Default::default()
             }),
             ..Default::default()
         })

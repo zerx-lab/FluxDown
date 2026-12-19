@@ -334,6 +334,10 @@ object HostMethod {
     const val agentCaptureCreateGroup = "agent.capture.createGroup"
     /** 从本机插件包安装：agent 读文件、上传 daemon blob 后调用 `daemon.plugin.install`。 */
     const val agentPluginInstallFile = "agent.plugin.installFile"
+    const val agentDownloadDiagnosticsSnapshot = "agent.downloadDiagnostics.snapshot"
+    const val agentDownloadDiagnosticsPlan = "agent.downloadDiagnostics.plan"
+    const val agentDownloadDiagnosticsRun = "agent.downloadDiagnostics.run"
+    const val agentDownloadDiagnosticsCancel = "agent.downloadDiagnostics.cancel"
     const val agentDiagnosticsRun = "agent.diagnostics.run"
     const val agentDiagnosticsRepair = "agent.diagnostics.repair"
     const val agentDiagnosticsLogPaths = "agent.diagnostics.logPaths"
@@ -378,6 +382,7 @@ object HostMethod {
 
 /** 主机握手声明的能力标识（`HostInfo.capabilities` 的成员）。 */
 object HostCapability {
+    const val agentDownloadDiagnostics = "agent.downloadDiagnostics"
     const val daemonTasks = "daemon.tasks"
     const val daemonQueues = "daemon.queues"
     const val daemonGroups = "daemon.groups"

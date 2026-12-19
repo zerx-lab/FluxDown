@@ -15,6 +15,7 @@ import { HIDE_TASK_SOURCE_PREF } from '../model/viewPrefs'
 import { openChangeSegments, openChangeUrl, openGroupDetail, openTaskEdit } from '../dialogs'
 import { routeLabel } from '../../../lib/taskRoute'
 import { CopyButton, SourcePageLink } from './CopyButton'
+import { FailureDiagnosis } from '../dialogs/DiagnosticOverlay'
 import { FileHashRow } from './FileHashRow'
 import { InfoHashV2Row } from './InfoHashV2Row'
 import { btMetadataReady } from './btStatus'
@@ -107,6 +108,7 @@ export function GeneralTab({ view }: { view: DownloadTaskView }) {
           <DetailRow label={t('infoError')}>
             <div className="flex items-center gap-1">
               <span className="min-w-0 flex-1 break-all text-destructive">{localizeTaskError(t, view.errorMessage)}</span>
+              {view.source === 'local' ? <FailureDiagnosis taskId={view.taskId} /> : null}
               <CopyButton text={view.errorMessage} label={t('detailCopyError')} copiedLabel={t('detailErrorCopied')} />
             </div>
           </DetailRow>

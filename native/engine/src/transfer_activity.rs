@@ -38,6 +38,15 @@ pub struct TaskRuntime {
     /// Live cumulative accelerated-source bytes (persisted base + this run,
     /// including in-flight); `None` = this protocol/path has no attribution.
     pub source_bytes: Option<crate::model::SourceBytes>,
+    /// Bytes per second, oldest window first; absent until three complete windows exist.
+    pub diagnostic_rates: Option<[u64; 3]>,
+    /// The sampled counter measures received bytes rather than written bytes.
+    pub diagnostic_received: bool,
+    pub diagnostic_write_stalled: bool,
+    /// Computed from byte deltas, not the rounded display rates.
+    pub diagnostic_no_progress: bool,
+    /// Largest limit for which every window reached at least 90% of the limit.
+    pub diagnostic_near_limit_bps: u64,
 }
 
 /// Count body reads, not worker slots, pending permits, or retry backoff.
