@@ -51,8 +51,8 @@ struct NotificationTrackerTests {
         _ = ingest(&tracker, [Self.task("a", .downloading), Self.task("b", .downloading)])
         let delta = ingest(&tracker, [Self.task("a", .completed), Self.task("b", .failed, error: "timeout")])
         #expect(delta.events == [
-            NotificationEvent(kind: .completed, taskId: "a", fileName: "a.bin", errorMessage: ""),
-            NotificationEvent(kind: .failed, taskId: "b", fileName: "b.bin", errorMessage: "timeout"),
+            NotificationEvent(kind: .completed, taskId: "a", fileName: "a.bin"),
+            NotificationEvent(kind: .failed, taskId: "b", fileName: "b.bin", diagnosticCreatedAt: 0),
         ])
         #expect(ingest(&tracker, [Self.task("a", .completed), Self.task("b", .failed, error: "timeout")]).isEmpty)
     }
@@ -120,7 +120,7 @@ struct NotificationTrackerTests {
 @MainActor
 struct NotificationPlanTests {
     private func event(_ id: String, _ kind: NotificationEvent.Kind = .completed) -> NotificationEvent {
-        NotificationEvent(kind: kind, taskId: id, fileName: "\(id).bin", errorMessage: kind == .failed ? "err" : "")
+        NotificationEvent(kind: kind, taskId: id, fileName: "\(id).bin", diagnosticCreatedAt: kind == .failed ? 123 : nil)
     }
 
     @Test func fewEventsStayIndividual() {
@@ -156,11 +156,20 @@ struct NotificationPlanTests {
         #expect(share.body == "a.bin")
     }
 
-    @Test func failedSpecCarriesReasonAndNoActions() {
-        let spec = NotificationSpec.make(.single(event("x", .failed)), hostID: "h1", actions: true) { _ in true }
-        #expect(spec.category == NotificationIDs.failed)
-        #expect(spec.body == "x.bin\nerr")
+    @Test func diagnosisNotificationKeepsTheOriginalHostAndTaskGeneration() {
+        let item = NotificationItem.single(event("x", .failed))
+        let spec = NotificationSpec.make(item, hostID: "h1", actions: true) { _ in true }
+        #expect(spec.category == NotificationIDs.failedDiagnose)
+        #expect(spec.body == "x.bin")
         #expect(spec.identifier == "fail.h1.x")
+        #expect(NotificationIntent.parse(actionIdentifier: NotificationIDs.actionDiagnose, userInfo: spec.userInfo)
+                == .diagnose(taskId: "x", hostID: "h1", createdAt: 123))
+        let plain = NotificationSpec.make(item, hostID: "h1", actions: false) { _ in true }
+        #expect(plain.category == NotificationIDs.failed)
+        #expect(NotificationIntent.parse(actionIdentifier: NotificationIDs.actionDiagnose, userInfo: plain.userInfo) == nil)
+        let hidden = NotificationEvent(kind: .failed, taskId: "y", fileName: "y.bin")
+        let gated = NotificationSpec.make(.single(hidden), hostID: "h1", actions: true) { _ in true }
+        #expect(gated.category == NotificationIDs.failed)
     }
 
     @Test func summarySpecHasNoTaskTarget() {
@@ -255,7 +264,15 @@ struct DiagnosticsLogicTests {
             DiagnosticCheckDto(id: "x", repair: action.map { DiagnosticRepairParams(action: $0, target: "t") })
         }
         let labelled: (String) -> Bool = { _ in true }
+        #if FULL_FLAVOR
         #expect(DiagnosticsLogic.repair(for: check("fix_component"), hasLabel: labelled)?.target == "t")
+        #else
+        for action in ["fix_component", "refreshTrackers", "refreshEd2kServers", "future_action"] {
+            #expect(DiagnosticsLogic.repair(for: check(action), hasLabel: { _ in true }) == nil)
+        }
+        let remote = ["component", "plugin", "tracker", "disk_sleep", "save_dir"].map { DiagnosticCheckDto(id: $0) }
+        #expect(DiagnosticsLogic.visibleChecks(remote).map(\.id) == ["save_dir"])
+        #endif
         #expect(DiagnosticsLogic.repair(for: check("enable_service"), hasLabel: labelled) != nil)
         for hidden in ["open_log_dir", "openLogDir", "fix_dir_access", "open_settings", "reregister", "register", "test_notification"] {
             #expect(DiagnosticsLogic.repair(for: check(hidden), hasLabel: labelled) == nil)
@@ -282,46 +299,278 @@ struct DiagnosticsLogicTests {
         #expect(DiagnosticsLogic.issueCount(checks) == 2)
     }
 
-    @Test func reportListsEveryCheckWithHint() {
-        let input = DiagnosticsLogic.ReportInput(
-            appVersion: "1.2 (3)", deviceDescription: "iOS 26.1 · iPhone", generatedAt: Date(timeIntervalSince1970: 0),
-            device: [DiagnosticsLogic.ReportLine(level: .ok, label: "Notifications", target: "", detail: "Allowed", hint: "")],
-            host: DiagnosticsLogic.HostPart(
-                name: "NAS", appVersion: "1.4.0", platform: "linux-x86_64", dataDir: "/data", daemonConnected: true,
-                daemonSummary: "1.4.0 · 3 tasks",
-                lines: [
-                    DiagnosticsLogic.ReportLine(level: .warn, label: "Default download folder", target: "/dl", detail: "low", hint: "free space"),
-                ]
-            )
-        )
-        let text = DiagnosticsLogic.renderReport(input)
-        #expect(text.hasPrefix("FluxDown 1.2 (3) · iOS 26.1 · iPhone · 1970-01-01T00:00:00Z\n"))
-        #expect(text.contains("[OK] Notifications: Allowed\n"))
-        #expect(text.contains("[Download host: NAS]\n"))
-        #expect(text.contains("agent data dir: /data\n"))
-        #expect(text.contains("daemon connected: true\n"))
-        #expect(text.contains("daemon: 1.4.0 · 3 tasks\n"))
-        #expect(text.contains("[WARN] Default download folder (/dl): low\n  hint: free space\n"))
+    @Test func exportIgnoresRawSummaryUnknownCodesAndIdentifiers() throws {
+        let data = Data(#"""
+        {"reportId":"user@host","taskId":"secret-id","checks":["directory"],"summary":"Bearer TOKEN https://private/",
+         "findings":[
+           {"layer":"network","code":"http403","level":"error","value":403,"detail":"Cookie: secret"},
+           {"layer":"task","code":"failed\nToken","level":"ok","action":"retry"},
+           {"layer":"task","code":"https://private/secret?token","level":"ok"},
+           {"layer":"task","code":"queued","level":"warning","value":18446744073709551615}]}
+        """#.utf8)
+        let report = try JSONDecoder().decode(DownloadDiagnosticReport.self, from: data)
+        #expect(report.summary == "http403\nqueued")
+        #expect(report.findings[1].title == L("downloadDiagUnknown"))
+        #expect(report.findings[2].severity != .ok)
+        #expect(report.findings.last?.severity == .warn)
+        #expect(!report.matches(taskID: nil))
+        #expect(!report.matches(taskID: "other"))
+        #expect(report.matches(taskID: "secret-id"))
     }
 
-    @Test func reportWithoutHostOmitsHostSection() {
-        let input = DiagnosticsLogic.ReportInput(
-            appVersion: "1", deviceDescription: "iOS", generatedAt: Date(timeIntervalSince1970: 0), device: [], host: nil
-        )
-        #expect(!DiagnosticsLogic.renderReport(input).contains("Download host"))
+    @Test func exportCapsLinesAndFiltersByBuild() {
+        let sample = DownloadFinding(code: "connectedPeers", level: "info", layer: "protocol", value: 3, action: nil)
+        let ok = DownloadFinding(code: "hostConnected", level: "ok", layer: "device", value: nil, action: nil)
+        let report = DownloadDiagnosticReport(reportId: "a", taskId: nil,
+                                              findings: [sample] + Array(repeating: ok, count: 65), checks: [])
+        #expect(report.summary.split(separator: "\n").count == 64)
+        #expect(!report.summary.hasSuffix("\n"))
+        #if FULL_FLAVOR
+        #expect(report.summary.hasPrefix("connectedPeers\n"))
+        #else
+        #expect(!report.summary.contains("connectedPeers"))
+        #expect(!sample.known)
+        #endif
     }
 
-    @Test func summaryResetsOnHostChange() {
-        let summary = DiagnosticsSummary.shared
-        summary.record(hostID: "a", issues: 2)
-        summary.reset(ifHostIsNot: "a")
-        #expect(summary.issues == 2)
-        summary.reset(ifHostIsNot: "b")
-        #expect(summary.issues == nil)
-        #expect(summary.readout == nil)
-        summary.record(hostID: "b", issues: 0)
-        #expect(summary.readout == L("doctorAllHealthy"))
-        summary.reset(ifHostIsNot: "other")
+    @Test func plannedCheckMustBeExactlyTheRequestedRoute() {
+        let target = #"\\nas\下载  目录\new"#
+        let plan = DownloadDiagnosticPlan(ticket: "a", target: target, checks: ["current"])
+        #expect(plan.confirms(.current))
+        #expect(!plan.confirms(.direct))
+        #expect(!DownloadDiagnosticPlan(ticket: "t", target: target, checks: ["current", "direct"]).confirms(.current))
+        #expect(!DownloadDiagnosticPlan(ticket: "", target: target, checks: ["directory"]).confirms(.directory))
+        #expect(!DownloadDiagnosticPlan(ticket: "t", target: "", checks: ["directory"]).confirms(.directory))
+    }
+
+    @Test func cleanupCannotReplaceFailureOrExpiryWithCancellation() {
+        for success in [true, false] {
+            var feedback = DiagnosticFeedback()
+            let cleanup = feedback.stop(.cleanup)
+            feedback.message = L("mobileDownloadDiagFailed")
+            feedback.acknowledge(cleanup, success: success)
+            #expect(feedback.message == L("mobileDownloadDiagFailed"))
+
+            let expired = feedback.stop(.expired)
+            feedback.acknowledge(expired, success: success)
+            #expect(feedback.message == L("webDiagExpired"))
+        }
+    }
+
+    @Test func cancellationReceiptBelongsOnlyToTheCancelledOperation() {
+        for success in [true, false] {
+            var feedback = DiagnosticFeedback()
+            let first = feedback.stop(.user)
+            #expect(feedback.message == L("webDiagUnverified"))
+            feedback.acknowledge(first, success: success)
+            #expect(feedback.message == L(success ? "webDiagCancelled" : "webDiagCancelFailed"))
+
+            let delayed = feedback.stop(.user)
+            feedback.begin()
+            feedback.message = L("mobileDownloadDiagResolved")
+            feedback.acknowledge(delayed, success: success)
+            #expect(feedback.message == L("mobileDownloadDiagResolved"))
+        }
+    }
+
+    @Test func effectiveGameLimitInvalidatesScopeEvenAfterFastRevert() {
+        let store = HostStore()
+        func scope() -> DiagnosticScope {
+            DiagnosticScope(state: store.state, host: "NAS", generation: 1, snapshot: store.controlGeneration,
+                            switching: false, selected: nil, gameLimitGeneration: store.gameLimitGeneration)
+        }
+        func limit(_ value: String) {
+            store.apply(.event(.sectionChanged(name: HostSection.agentGameMode, json: Data(value.utf8))))
+        }
+        let initial = scope()
+        limit("0")
+        #expect(initial == scope())
+        limit("18446744073709551615")
+        let limited = scope()
+        #expect(initial != limited)
+        limit("18446744073709551615")
+        #expect(limited == scope())
+        limit("18446744073709551614")
+        limit("18446744073709551615")
+        #expect(limited != scope())
+        #expect(store.controlGeneration == 0)
+    }
+
+    @Test func coalescedQueueChangesInvalidateOnlyAffectedDiagnosticScopes() {
+        let store = HostStore()
+        let task = DownloadTask(taskId: "a", url: "https://host/file", fileName: "file", status: .pending, queueId: "q")
+        store.apply(.event(.taskChanged(task)))
+        let selected = DiagnosticTask(task, hostID: "NAS")
+        let watch = store.watchDiagnosticQueue(taskID: task.taskId)
+        func scope() -> DiagnosticScope {
+            DiagnosticScope(state: store.state, host: "NAS", generation: 1, snapshot: store.controlGeneration,
+                            switching: false, selected: selected, queueWatch: watch)
+        }
+        let original = scope()
+        store.apply(.event(.queuesChanged([TaskQueue(queueId: "other", name: "Other", isRunning: false)])))
+        #expect(original == scope())
+        store.apply(.event(.queuesChanged([TaskQueue(queueId: "q", name: "Q")])))
+        store.apply(.event(.queuesChanged([])))
+        #expect(original != scope())
+    }
+
+    @Test func directoryRecheckCannotCrossTaskOrEnvironmentPaths() {
+        var state = HostState()
+        state.connection = .live
+        state.info = HostInfo(serviceName: "host", serviceVersion: "1", protocolVersion: 1,
+                              capabilities: [HostCapability.agentDownloadDiagnostics])
+        let task = DownloadTask(taskId: "a", url: "https://host/file", fileName: "file",
+                                saveDir: "/NAS/文  é", status: .downloading)
+        state.tasks = [task]
+        let selected = DiagnosticTask(task, hostID: "NAS")
+        func scope(_ selection: DiagnosticTask?) -> DiagnosticScope {
+            DiagnosticScope(state: state, host: "NAS", generation: 1, snapshot: 1, switching: false, selected: selection)
+        }
+        let original = scope(selected)
+        state.tasks[0].downloadedBytes = 1024
+        #expect(DownloadDiagnostics.canRecheck("directoryFailed", from: original, to: scope(selected)))
+        for path in ["/NAS/文  e\u{301}", "/NAS/文 é", #"\\nas\下载  目录"#] {
+            state.tasks[0].saveDir = path
+            #expect(original != scope(selected))
+            #expect(!DownloadDiagnostics.canRecheck("directoryFailed", from: original, to: scope(selected)))
+        }
+        state.stats.saveDir = "/disk/a"
+        let environment = scope(nil)
+        state.stats.saveDir = "/disk/b"
+        #expect(!DownloadDiagnostics.canRecheck("directoryFailed", from: environment, to: scope(nil)))
+        #expect(!DownloadDiagnostics.canRecheck("directoryCleanup", from: environment, to: scope(nil)))
+    }
+
+    @Test func scopeRejectsResyncAndRecreationButNotSpeedSamples() {
+        let task = DownloadTask(taskId: "a", url: "https://host/signed", fileName: "same", status: .pending, createdAt: 12)
+        let selected = DiagnosticTask(task, hostID: "NAS")
+        var state = HostState()
+        state.connection = .live
+        state.tasks = [task]
+        func context(_ generation: UInt64 = 1, snapshot: UInt64 = 1, host: String = "NAS") -> DiagnosticScope {
+            DiagnosticScope(state: state, host: host, generation: generation, snapshot: snapshot, switching: false, selected: selected)
+        }
+        #expect(!context().canRead)
+        state.info = HostInfo(serviceName: "host", serviceVersion: "1", protocolVersion: 1,
+                              capabilities: [HostCapability.agentDownloadDiagnostics])
+        let initial = context()
+        #expect(initial.canRead)
+        #expect(initial != context(2))
+        #expect(initial != context(snapshot: 2))
+        #expect(!context(host: "phone").canRead)
+        state.tasks[0].downloadedBytes = 1
+        state.speeds["a"] = LiveSpeed(down: 1000, up: 0)
+        #expect(initial == context())
+        state.tasks[0].autoRoute = "direct"
+        #expect(initial != context())
+        state.tasks[0] = task
+        state.tasks[0].status = .downloading
+        #expect(initial != context())
+        state.tasks[0] = task
+        state.configRevision += 1
+        #expect(initial != context())
+        state.configRevision = 0
+        state.selections = [SelectionRequest(requestId: "pending", taskId: "a", kind: .hls([]),
+                                             defaultChoice: .cancelled, deadlineUnixMs: 0)]
+        #expect(initial != context())
+        state.tasksLoading = true
+        #expect(!context().canRead)
+        state.tasksLoading = false
+        state.tasks[0].createdAt += 1
+        #expect(!context().canRead)
+        state.tasks = [task]
+        state.connection = .stale
+        #expect(!context().canRead)
+        state.connection = .live
+        state.tasks = []
+        #expect(!context().canRead)
+    }
+
+    @Test func titleNeverUsesSourceAndKeepsLongUnicodeNamesIntact() {
+        let long = String(repeating: "文  A\u{301} ", count: 120) + ".tar.gz"
+        var task = DownloadTask(taskId: "a", url: "https://host?signed", fileName: long, status: .failed)
+        #expect(DiagnosticTask.title(task) == long)
+        for name in ["", "https://host/?token=secret", #"D:\下载  目录\file.bin"#, "MAGNET:?xt=secret"] {
+            task.fileName = name
+            #expect(DiagnosticTask.title(task) == L("searchGroupTasks"))
+        }
+        #if !FULL_FLAVOR
+        for source in ["MAGNET:?xt=secret", "ED2K://file", "torrent-file://x", "plugin://private", "component://x"] {
+            task.url = source
+            #expect(!DiagnosticTask.allowed(task))
+        }
+        task.url = "https://public"
+        task.originUrl = "magnet:?secret"
+        #expect(!DiagnosticTask.allowed(task))
+        #endif
+    }
+
+    @Test func taskConflictNeverFallsBackToAnotherPendingFile() {
+        func conflict(_ request: String, task: String) -> SelectionRequest {
+            SelectionRequest(requestId: request, taskId: task,
+                             kind: .fileExists(FileConflict(fileName: "same.bin", saveDir: "/d",
+                                                            renamePreview: "same (1).bin", actions: [.rename, .overwrite])),
+                             defaultChoice: .fileExists(action: .rename), deadlineUnixMs: 1000)
+        }
+        let selected = conflict("r1", task: "a")
+        let other = conflict("r2", task: "b")
+        let replacement = conflict("r3", task: "a")
+        let reused = conflict("r1", task: "b")
+        let all = [other, selected, replacement]
+        #expect(FileConflictSheet.requests(in: all, focused: nil) == all)
+        #expect(FileConflictSheet.requests(in: all, focused: selected) == [selected])
+        #expect(FileConflictSheet.requests(in: [other, replacement, reused], focused: selected).isEmpty)
+        #expect(FileConflictSheet.requests(in: [], focused: selected).isEmpty)
+    }
+
+    @Test func httpRecheckRequiresMatchingConcreteStatusAndUsesTheNewBaseline() throws {
+        func report(_ status: UInt64?, code: String = "httpStatus", level: String = "error") -> DownloadDiagnosticReport {
+            let finding = DownloadFinding(code: code, level: level, layer: "task", value: status, action: nil)
+            return DownloadDiagnosticReport(reportId: "a", taskId: "t", findings: [finding], checks: [])
+        }
+        let first = try #require(report(503).blockingFinding)
+        let second = report(502)
+        #expect(DownloadDiagnostics.recheckMessage(first, in: report(503)) == L("mobileDownloadDiagStill"))
+        #expect(DownloadDiagnostics.recheckMessage(first, in: second) == L("downloadDiagUnknown"))
+        let next = try #require(second.blockingFinding)
+        #expect(DownloadDiagnostics.recheckMessage(next, in: report(502)) == L("mobileDownloadDiagStill"))
+        #expect(DownloadDiagnostics.recheckMessage(first, in: report(nil)) == L("downloadDiagUnknown"))
+        #expect(DownloadDiagnostics.recheckMessage(first, in: report(503, level: "ok")) == L("downloadDiagUnknown"))
+        #expect(DownloadDiagnostics.recheckMessage(first, in: report(nil, code: "completed", level: "ok")) == L("downloadDiagUnknown"))
+        for value in [nil, 399, 600, UInt64.max] {
+            let invalid = try #require(report(value).blockingFinding)
+            #expect(DownloadDiagnostics.recheckMessage(invalid, in: report(value)) == L("downloadDiagUnknown"))
+        }
+        let position = try #require(report(3, code: "queuePosition").blockingFinding)
+        #expect(DownloadDiagnostics.recheckMessage(position, in: report(2, code: "queuePosition")) == L("mobileDownloadDiagStill"))
+    }
+
+    @Test func directoryRecoveryRequiresAConfirmedSuccessfulWrite() {
+        func check(_ code: String, level: String = "ok") -> String {
+            let finding = DownloadFinding(code: code, level: level, layer: "device", value: nil, action: nil)
+            let report = DownloadDiagnosticReport(reportId: "a", taskId: "t", findings: [finding], checks: ["directory"])
+            let previous = DownloadFinding(code: "directoryFailed", level: "error", layer: "device", value: nil, action: nil)
+            return DownloadDiagnostics.recheckMessage(previous, in: report)
+        }
+        #expect(check("hostConnected") == L("downloadDiagUnknown"))
+        #expect(check("diskFree") == L("downloadDiagUnknown"))
+        #expect(check("completed") == L("downloadDiagUnknown"))
+        #expect(check("directoryOk", level: "unknown") == L("downloadDiagUnknown"))
+        #expect(check("directoryFailed", level: "error") == L("mobileDownloadDiagStill"))
+        #expect(check("directoryOk") == L("mobileDownloadDiagResolved"))
+    }
+
+    @Test func aSuccessfulRetryAloneIsNotProofOfProgress() {
+        func outcome(_ code: String) -> String {
+            let finding = DownloadFinding(code: code, level: "info", layer: "task", value: nil, action: nil)
+            let report = DownloadDiagnosticReport(reportId: "a", taskId: "t", findings: [finding], checks: [])
+            let previous = DownloadFinding(code: "failed", level: "error", layer: "task", value: nil, action: nil)
+            return DownloadDiagnostics.recheckMessage(previous, in: report)
+        }
+        #expect(outcome("failed") == L("mobileDownloadDiagStill"))
+        #expect(outcome("taskMissing") == L("downloadDiagUnknown"))
+        #expect(outcome("queued") == L("downloadDiagUnknown"))
+        #expect(outcome("downloading") == L("mobileDownloadDiagResolved"))
     }
 }
 

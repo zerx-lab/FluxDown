@@ -286,6 +286,34 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
         // 设置存储跨窗口存活：窗口关闭后防抖中的写回仍完成，快照/事件持续进入。
         let settings_store =
             cx.new(|_| SettingsStore::new(Arc::new(AgentSettingsPort::new(agent_client.clone()))));
+        // Register before attach: a new snapshot must not inherit the previous host's capabilities.
+        settings_store.update(cx, |_, cx| {
+            cx.subscribe(
+                &session,
+                |store, _, _: &crate::session::SessionCapabilitiesRevoked, cx| {
+                    store.set_download_diagnostics_supported(false, cx);
+                },
+            )
+            .detach();
+            cx.subscribe(&session, |store, session, signal: &SessionSignal, cx| {
+                let supported = match signal {
+                    SessionSignal::Snapshot(_) => {
+                        let session = session.read(cx);
+                        session.current_agent_snapshot().is_some()
+                            && session.supports(
+                                fluxdown_protocol::method::CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS,
+                            )
+                    }
+                    SessionSignal::Event(_) => return,
+                    SessionSignal::Stale
+                    | SessionSignal::Fatal(_)
+                    | SessionSignal::ServiceStopped
+                    | SessionSignal::ServiceFailed(_) => false,
+                };
+                store.set_download_diagnostics_supported(supported, cx);
+            })
+            .detach();
+        });
         attach(&session, &settings_store, cx);
         let account_host = crate::account_host::install(&translator, &session, &agent_client, cx);
         let quit_store = settings_store.clone();

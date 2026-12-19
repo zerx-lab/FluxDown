@@ -269,6 +269,10 @@ Tabs: **Plugins**, **Site Defaults** (appears only when a site has a saved defau
 
 ## Doctor
 
+**Download diagnostics** shows the download host’s status. Select a task here or open diagnostics from its menu to check queue limits, pending choices and recent transfer activity. Quick checks use existing data and do not contact the source. A disconnected host does not mean the source failed. The optional write check creates and removes a small test file in the displayed directory on the download host only after you confirm.
+
+On supported desktops you can ask your own HTTPS API to explain the previewed diagnostic codes. Sending requires separate confirmation and may incur charges. The explanation cannot run commands or change the report. You do not need an account or an AI service for the built-in checks.
+
 **Environment diagnostics** checks browser extension registration (NMH), the local HTTP service, protocol handlers and the log directory. **Run diagnostics** produces a report, **Copy report** puts it on the clipboard for feedback, and **Repair NMH registration** rewrites the native-messaging registration (restart the browser afterwards).
 
 ## About

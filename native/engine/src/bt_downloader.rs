@@ -8305,6 +8305,7 @@ fn bt_runtime(
         segments: Vec::new(),
         source_bytes: None,
         hls_fragments: None,
+        ..Default::default()
     }
 }
 

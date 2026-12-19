@@ -348,6 +348,10 @@ public enum HostMethod {
     public static let agentCaptureCreateGroup = "agent.capture.createGroup"
     /// 从本机插件包安装：agent 读文件、上传 daemon blob 后调用 `daemon.plugin.install`。
     public static let agentPluginInstallFile = "agent.plugin.installFile"
+    public static let agentDownloadDiagnosticsSnapshot = "agent.downloadDiagnostics.snapshot"
+    public static let agentDownloadDiagnosticsPlan = "agent.downloadDiagnostics.plan"
+    public static let agentDownloadDiagnosticsRun = "agent.downloadDiagnostics.run"
+    public static let agentDownloadDiagnosticsCancel = "agent.downloadDiagnostics.cancel"
     public static let agentDiagnosticsRun = "agent.diagnostics.run"
     public static let agentDiagnosticsRepair = "agent.diagnostics.repair"
     public static let agentDiagnosticsLogPaths = "agent.diagnostics.logPaths"
@@ -403,6 +407,7 @@ public enum HostCapability {
     public static let daemonSelections = "daemon.selections"
     public static let daemonFiles = "daemon.files"
     public static let daemonCreateFromTorrent = "daemon.createFromTorrent"
+    public static let agentDownloadDiagnostics = "agent.downloadDiagnostics"
     public static let agentGateway = "agent.gateway"
     public static let agentAuth = "agent.auth"
     public static let agentSync = "agent.sync"

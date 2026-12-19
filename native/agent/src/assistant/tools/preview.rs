@@ -57,7 +57,6 @@ pub(super) async fn build(env: &impl PreviewEnv, call: &ToolCall) -> ToolPreview
         "fd_install_component" => component(args),
         "fd_set_plugin_enabled" => plugin(env, args).await,
         "fd_repair" => repair(args),
-        "fd_measure_routes" => measure(env, args),
         _ => None,
     };
     built.unwrap_or_else(ToolPreview::none)
@@ -417,43 +416,6 @@ fn repair(args: &Value) -> Option<ToolPreview> {
     )
 }
 
-// ───────────────────────── fd_measure_routes ─────────────────────────
-
-/// 只取预览要显示的字段;完整校验在执行时。
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MeasureView {
-    task_id: Option<String>,
-    url: Option<String>,
-    routes: Option<Vec<String>>,
-}
-
-fn measure(env: &impl PreviewEnv, args: &Value) -> Option<ToolPreview> {
-    let args: MeasureView = parse(args)?;
-    let tasks = match args.task_id.as_deref() {
-        Some(id) => vec![text(&env.task_name(id).unwrap_or_else(|| id.to_owned()))],
-        None => Vec::new(),
-    };
-    let urls: Vec<String> = args.url.iter().map(|url| display_url(url)).collect();
-    let details = args
-        .routes
-        .iter()
-        .flatten()
-        .take(ASSISTANT_PREVIEW_MAX_ITEMS)
-        .map(|route| text(&display_url(route)))
-        .collect();
-    ready(
-        AssistantToolPreviewDto {
-            action: "measureRoutes".to_owned(),
-            tasks,
-            urls,
-            details,
-            ..AssistantToolPreviewDto::default()
-        },
-        false,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use fluxdown_protocol::{AgentPreferencesDto, DaemonConfigSnapshot};
@@ -767,7 +729,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queue_component_plugin_repair_and_measure_previews() {
+    async fn queue_component_plugin_and_repair_previews() {
         let start = preview_of(
             "fd_manage_queues",
             json!({ "action": "start", "queue": "Night" }),
@@ -823,14 +785,5 @@ mod tests {
         .await;
         assert_eq!(dto(&fix).action, "repair");
         assert_eq!(dto(&fix).details, ["fix_dir_access", "/data/dl"]);
-
-        let measure = preview_of(
-            "fd_measure_routes",
-            json!({ "url": "https://u:p@cdn.example/big.bin?t=1", "routes": ["direct", "socks5://127.0.0.1:1080"] }),
-        )
-        .await;
-        assert_eq!(dto(&measure).action, "measureRoutes");
-        assert!(!dto(&measure).urls.join(" ").contains("u:p"));
-        assert_eq!(dto(&measure).details.len(), 2);
     }
 }

@@ -172,6 +172,7 @@ private struct TaskDetailPage: View {
                     action: failedBannerAction
                 )
                 .taskDetailBareRow()
+                TaskDiagnosticsButton(task: task)
             }
         case .missing:
             Section {

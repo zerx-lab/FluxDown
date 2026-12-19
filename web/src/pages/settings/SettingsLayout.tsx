@@ -4,19 +4,31 @@
 
 import { Link, Navigate, Outlet, useLocation, useNavigate, useParams } from '@tanstack/react-router'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
+import { useState } from 'react'
 import { useT } from '../../i18n'
 import { cn } from '../../lib/cn'
 import { TitleBarSlot } from '../../shell'
-import { Button, Icon, useIsMobile } from '../../ui'
+import { Button, Icon, Input, useIsMobile } from '../../ui'
 import { findSettingsCategory } from './categories'
 import { useVisibleCategories } from './useVisibleCategories'
 
 function CategoryList({ activeId }: { activeId: string | null }) {
   const t = useT()
   const { categories } = useVisibleCategories()
+  const [search, setSearch] = useState('')
+  const query = search.trim().toLowerCase()
+  const visible = query ? categories.filter((category) => {
+    const keys = [category.labelKey, category.descKey]
+    if (category.id === 'doctor') keys.push('settingsCatDoctor', 'settingsCatDoctorDesc', 'doctorTitle', 'webDiagAliases')
+    return keys.some((key) => t(key).toLowerCase().includes(query))
+  }) : categories
   return (
     <ul className="flex flex-col gap-0.5 p-2">
-      {categories.map((category) => {
+      <li className="pb-1">
+        <Input type="search" aria-label={t('settingsSearchHint')} placeholder={t('settingsSearchHint')} value={search} onChange={(event) => setSearch(event.target.value)} />
+      </li>
+      {!visible.length && query ? <li className="p-2 text-sm text-muted-foreground">{t('settingsSearchNoResults')}</li> : null}
+      {visible.map((category) => {
         const active = category.id === activeId
         return (
           <li key={category.id}>

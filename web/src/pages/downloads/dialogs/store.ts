@@ -27,6 +27,7 @@ export interface NewDownloadSession {
 }
 
 export interface DialogsState {
+  focusedSelection: { requestId: string; nonce: number } | null
   newDownload: NewDownloadSession | null
   queueManager: { queueId?: string; nonce: number } | null
   groupDetail: string | null
@@ -43,6 +44,7 @@ export interface DialogsState {
 }
 
 let state: DialogsState = {
+  focusedSelection: null,
   newDownload: null,
   queueManager: null,
   groupDetail: null,
@@ -108,6 +110,10 @@ export function openNewDownload(options: NewDownloadOptions = {}): void {
 
 export function closeNewDownload(): void {
   publish({ newDownload: null })
+}
+
+export function focusSelection(requestId: string | null) {
+  publish({ focusedSelection: requestId === null ? null : { requestId, nonce: ++counter } })
 }
 
 export function openQueueManager(queueId?: string): void {

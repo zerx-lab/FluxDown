@@ -2,15 +2,15 @@
 // 桌面专属的检查项（浏览器 NMH 注册与拉起、浏览器策略、协议/文件关联、开机自启、系统通知、以 root 运行）与需要
 // 桌面会话的修复（重新注册、打开日志目录、请求管理员授权、打开系统设置、测试通知）在 Web 隐藏。
 
-import { useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { useT } from '../../../../i18n'
 import type { TFunction } from '../../../../i18n'
-import { copyText } from '../../../../lib/copy'
-import { rpc } from '../../../../lib/rpc'
+import { rpc, rpcStore, useRpcSelector } from '../../../../lib/rpc'
+import { DownloadDiagnostics } from './DownloadDiagnostics'
 import type { DaemonDiagnosticsDescribe, DiagnosticCheckDto, DiagnosticLevel, DiagnosticsReportDto, ErrorReason } from '../../../../lib/rpc'
 import { RpcError } from '../../../../lib/rpc'
 import { rpcErrorText } from '../../../../lib/rpcErrorText'
-import { Button, toast } from '../../../../ui'
+import { Button, confirmDialog, toast } from '../../../../ui'
 import { SettingsCustomRow, SettingsPage, SettingsSection, camel, useSettingsReadOnly } from '../../kit'
 
 const DESKTOP_ONLY_CHECKS: ReadonlySet<string> = new Set([
@@ -80,20 +80,6 @@ function checkTitle(t: TFunction, check: DiagnosticCheckDto): string {
   return check.target ? `${label} · ${check.target}` : label
 }
 
-/** 纯文本报告（复制到反馈）。 */
-function renderReport(t: TFunction, loaded: Loaded): string {
-  const { report, checks } = loaded
-  let out = `FluxDown ${report.appVersion} · ${report.platform} · ${report.generatedAtUnixMs}\nagent data dir: ${report.agentDataDir}\ndaemon connected: ${report.daemonConnected}\n`
-  if (loaded.env) out += `daemon: ${loaded.env.service.serviceVersion} · tasks ${loaded.env.tasks} · queues ${loaded.env.queues} · groups ${loaded.env.groups} · log dir ${loaded.env.logDir}\n`
-  out += '\n'
-  for (const check of checks) {
-    out += `[${check.level.toUpperCase()}] ${t(`doctorCheck${camel(check.id)}`)}`
-    if (check.target) out += ` (${check.target})`
-    out += `: ${check.detail}\n`
-    if (check.hint) out += `  hint: ${check.hint}\n`
-  }
-  return out
-}
 
 function CheckRow({ check, busy, onRepair, repairing }: { check: DiagnosticCheckDto; busy: boolean; onRepair: () => void; repairing: boolean }) {
   const t = useT()
@@ -115,44 +101,80 @@ function CheckRow({ check, busy, onRepair, repairing }: { check: DiagnosticCheck
   )
 }
 
-export function DoctorSettings() {
+export function DoctorSettings({ initialTaskId }: { initialTaskId?: string }) {
+  const t = useT()
+  const environment = useRef<HTMLDetailsElement>(null)
+  const hello = useRpcSelector((state) => state.connection.phase === 'ready' ? state.hello : null)
+  return (
+    <SettingsPage title={t('downloadDiagTitle')} description={t('webDiagDescription')}>
+      <DownloadDiagnostics initialTaskId={initialTaskId} showEnvironment={() => {
+        if (environment.current) {
+          environment.current.open = true
+          environment.current.scrollIntoView({ block: 'nearest' })
+        }
+      }} />
+      <details ref={environment}>
+        <summary className="cursor-pointer py-2 text-sm font-medium">{t('webDiagOther')}</summary>
+        {hello ? <EnvironmentChecks key={hello.instanceId} /> : <p>{t('webDiagOffline')}</p>}
+      </details>
+    </SettingsPage>
+  )
+}
+
+function EnvironmentChecks() {
   const t = useT()
   const disabled = useSettingsReadOnly()
   const [loaded, setLoaded] = useState<Loaded | null>(null)
   const [running, setRunning] = useState(false)
   const [repairingTag, setRepairingTag] = useState<string | null>(null)
+  const [recheck, setRecheck] = useState<string>()
+  const repaired = useRef<DiagnosticCheckDto | undefined>(undefined)
+  const mounted = useRef(false)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+  const active = () => mounted.current && rpcStore.peek().connection.phase === 'ready'
 
   const run = async () => {
-    if (running) return
+    if (running || !await confirmDialog({ title: t('doctorRun'), description: t('webDiagDoctorConfirm') }) || !active()) return
     setRunning(true)
     try {
       const [report, env] = await Promise.all([rpc.agent.diagnostics.run(), rpc.daemon.diagnostics.describe().catch(() => null)])
+      if (!active()) return
       const checks = report.checks.filter((check) => !DESKTOP_ONLY_CHECKS.has(check.id))
       setLoaded({ report, checks, env })
+      const previous = repaired.current
+      if (previous) {
+        const matches = checks.filter((item) => item.id === previous.id && item.target === previous.target)
+        const level = matches.length === 1 ? matches[0]?.level : undefined
+        setRecheck(level === 'ok' ? 'webDiagResolved' : level === 'warn' || level === 'error' ? 'webDiagPersists' : 'webDiagUnverified')
+        repaired.current = undefined
+      } else setRecheck(undefined)
       const issues = checks.filter((check) => check.level === 'warn' || check.level === 'error').length
       if (issues === 0) toast.key('doctorRunDoneHealthy', 'success')
       else toast.key('doctorRunDoneIssues', 'warning', { n: issues })
     } catch (error) {
-      toast.error(rpcErrorText(error, t))
+      if (active()) toast.error(rpcErrorText(error, t))
     } finally {
       setRunning(false)
     }
   }
 
-  /** `tag` 带行序：同名队列 / RSS 源 / 分类会产生相同的 id·target。修复失败也重新诊断（可能只完成了一部分）。 */
+  /** The repair and any subsequent write probe require separate consent. */
   const repair = async (check: DiagnosticCheckDto, tag: string) => {
     if (!check.repair || repairingTag !== null) return
+    if (!await confirmDialog({
+      title: t(`doctorAction${camel(check.repair.action)}`),
+      description: `${checkTitle(t, check)} · ${t('webDiagRepairConfirm')}`,
+    }) || !active()) return
     setRepairingTag(tag)
+    repaired.current = check
+    setRecheck('webDiagUnverified')
     try {
       await rpc.agent.diagnostics.repair(check.repair)
     } catch (error) {
-      toast.error(repairErrorText(error, t))
-    }
-    try {
-      const report = await rpc.agent.diagnostics.run()
-      setLoaded((prev) => ({ report, checks: report.checks.filter((item) => !DESKTOP_ONLY_CHECKS.has(item.id)), env: prev?.env ?? null }))
-    } catch (error) {
-      toast.error(rpcErrorText(error, t))
+      if (active()) toast.error(repairErrorText(error, t))
     } finally {
       setRepairingTag(null)
     }
@@ -163,26 +185,17 @@ export function DoctorSettings() {
   const busy = disabled || running || repairingTag !== null
 
   return (
-    <SettingsPage title={t('settingsCatDoctor')} description={t('settingsCatDoctorDesc')}>
+    <div className="flex flex-col gap-3">
       <SettingsSection title={t('doctorTitle')} subtitle={t('doctorDesc')}>
         <SettingsCustomRow className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0 text-sm text-muted-foreground">
             <div>{summary}</div>
+            {recheck ? <div role="status">{t(recheck)}</div> : null}
             {loaded ? <div className="text-xs text-text-tertiary">{t('doctorLastRun', { time: new Date(loaded.report.generatedAtUnixMs).toLocaleString() })}</div> : null}
           </div>
           <div className="flex gap-2">
-            <Button
-              disabled={disabled || !loaded}
-              onClick={() => {
-                if (!loaded) return
-                copyText(renderReport(t, loaded))
-                toast.key('doctorCopied', 'success')
-              }}
-            >
-              {t('doctorCopyReport')}
-            </Button>
             <Button variant="primary" loading={running} disabled={busy} onClick={() => void run()}>
-              {running ? t('doctorRunning') : t('doctorRun')}
+              {running ? t('doctorRunning') : t(recheck ? 'webDiagRecheck' : 'doctorRun')}
             </Button>
           </div>
         </SettingsCustomRow>
@@ -219,6 +232,6 @@ export function DoctorSettings() {
           </SettingsSection>
         </>
       ) : null}
-    </SettingsPage>
+    </div>
   )
 }

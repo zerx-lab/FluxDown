@@ -54,7 +54,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   { id: 'proxy', labelKey: 'settingsCatProxy', descKey: 'settingsCatProxyDesc', icon: Globe, Component: ProxySettings },
   { id: 'api', labelKey: 'settingsCatApiService', descKey: 'settingsCatApiServiceDesc', icon: Code, Component: ApiSettings },
   { id: 'extensions', labelKey: 'settingsCatExtensions', descKey: 'settingsCatExtensionsDesc', icon: Package, Component: ExtensionsSettings },
-  { id: 'doctor', labelKey: 'settingsCatDoctor', descKey: 'settingsCatDoctorDesc', icon: Gauge, Component: DoctorSettings },
+  { id: 'doctor', labelKey: 'downloadDiagTitle', descKey: 'webDiagDescription', icon: Gauge, Component: DoctorSettings },
   { id: 'about', labelKey: 'settingsCatAbout', descKey: 'settingsCatAboutDesc', icon: Info, Component: AboutSettings },
 ]
 

@@ -206,8 +206,8 @@ fn local_effect_floor_cannot_be_downgraded_by_the_cloud() {
         AssistantToolEffect::Write
     );
     assert_eq!(
-        effect_floor("fd_measure_routes"),
-        AssistantToolEffect::Network
+        effect_floor("fd_run_diagnostics"),
+        AssistantToolEffect::Write
     );
     assert_eq!(effect_floor("fd_get_app_info"), AssistantToolEffect::Read);
     assert_eq!(

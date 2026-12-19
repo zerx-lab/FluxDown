@@ -279,13 +279,6 @@ pub(super) fn origin_only(raw: &str) -> String {
     }
 }
 
-/// URL 的主机名;magnet / ed2k 等没有主机的返回 `None`。
-pub(super) fn url_host(raw: &str) -> Option<String> {
-    reqwest::Url::parse(raw.trim())
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-}
-
 /// Unix 秒 → RFC 3339 UTC 文本;非正数(未设置)为 `Value::Null`。
 pub(super) fn iso_secs(secs: i64) -> Value {
     match u64::try_from(secs) {

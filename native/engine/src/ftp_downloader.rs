@@ -61,8 +61,7 @@ fn ftp_runtime(
                 active: s.active,
             })
             .collect(),
-        source_bytes: None,
-        hls_fragments: None,
+        ..Default::default()
     }
 }
 

@@ -3896,6 +3896,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
 /// byte delta, which naturally aggregates multi-segment updates and
 /// eliminates noise from interleaved worker reports.
 struct TaskSpeedState {
+    diagnostics: crate::diagnostic_windows::DiagnosticWindows,
     /// EMA-smoothed speed in bytes/sec.
     ema_speed: f64,
     /// Speed counter at the start of the current sampling window (see
@@ -7844,6 +7845,7 @@ impl DownloadManager {
     }
 
     fn apply_effective_speed_limits(&mut self) {
+        self.db.speed_history_live().policy_changed();
         let effective_dl = self.effective_download_limit_bps();
         self.speed_limiter.set_limit(effective_dl);
         // 全部队列 limiter（含独立限速队列）均受全局临时上限夹紧；
@@ -19557,6 +19559,7 @@ impl DownloadManager {
             q.default_segments = default_segments;
             q.default_user_agent = default_user_agent;
         }
+        self.db.speed_history_live().policy_changed();
         // If a per-queue limiter already exists, update its limit in place.
         if let Some(limiter) = self.queue_limiters.get(&queue_id) {
             limiter.set_limit(self.queue_limit_bps(speed_limit_kbps));
@@ -19585,6 +19588,10 @@ impl DownloadManager {
             }
         };
         // DB 已把任务迁到主队列；调度缓存和事件流必须在同一操作内跟进。
+        self.db
+            .speed_history_live()
+            .contexts_changed(moved_ids.iter().map(String::as_str))
+            .await;
         for entry in self.active_tasks.values_mut() {
             if entry.queue_id == queue_id {
                 entry.queue_id = MAIN_QUEUE_ID.to_owned();
@@ -20817,6 +20824,10 @@ impl DownloadManager {
             log_info!("[manager] move_task_to_queue error: {}", e);
             return;
         }
+        self.db
+            .speed_history_live()
+            .contexts_changed(std::iter::once(task_id.as_str()))
+            .await;
         // If the task is currently active, update its tracked queue.
         // Note: the existing speed limiter runs to completion; the new
         // queue limiter takes effect on next resume.
@@ -21841,6 +21852,7 @@ pub async fn progress_reporter(
         // Latch file_name: once we get a non-empty name, remember it.
         let state = states.entry(update.task_id.clone()).or_insert_with(|| {
             TaskSpeedState {
+                diagnostics: Default::default(),
                 ema_speed: 0.0,
                 sample_bytes: speed_counter,
                 sample_time: now,
@@ -22067,7 +22079,7 @@ pub async fn progress_reporter(
 
         let smoothed_speed = state.ema_speed as i64;
         // 任务速度曲线：下载态逐秒累计平滑速度（与界面显示同源），离开下载态落库。
-        crate::speed_history::observe(
+        let generation = crate::speed_history::observe(
             &db,
             &update.task_id,
             update.status == 1,
@@ -22075,6 +22087,17 @@ pub async fn progress_reporter(
             now,
         )
         .await;
+        if update.status == 1 {
+            state.diagnostics.observe(
+                now,
+                update.transfer_bytes,
+                update.downloaded_bytes,
+                generation,
+                update.download_baseline.is_some(),
+            );
+        } else {
+            state.diagnostics.reset();
+        }
         let resolved_name = state.file_name.clone();
 
         // For terminal states (completed / error / paused) always send immediately.
@@ -22185,7 +22208,22 @@ pub async fn progress_reporter(
                         }
                     }
                 }
-                sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+                if let Some(sample) = state.diagnostics.snapshot(now) {
+                    db.speed_history_live()
+                        .publish_window(&update.task_id, generation, |current| {
+                            if current {
+                                runtime.diagnostic_rates = Some(sample.rates_bps);
+                                runtime.diagnostic_received = sample.received;
+                                runtime.diagnostic_no_progress = sample.no_progress;
+                                runtime.diagnostic_write_stalled = sample.written_stalled;
+                                runtime.diagnostic_near_limit_bps = sample.max_near_limit_bps;
+                            }
+                            sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+                        })
+                        .await;
+                } else {
+                    sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+                }
             }
 
             // Send segment-level progress for IDM-style visualization.
@@ -34140,6 +34178,7 @@ mod tests {
                 segments: Vec::new(),
                 hls_fragments: Some((written, 4)),
                 source_bytes: None,
+                ..Default::default()
             };
             for update in [
                 ProgressUpdate {
@@ -34622,6 +34661,7 @@ mod tests {
                 segments: vec![segment],
                 source_bytes: None,
                 hls_fragments: None,
+                ..Default::default()
             }),
             ..Default::default()
         })

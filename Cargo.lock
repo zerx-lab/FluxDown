@@ -3566,6 +3566,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "block2 0.6.2",
+ "cap-std",
  "directories",
  "ed25519-dalek",
  "flate2",

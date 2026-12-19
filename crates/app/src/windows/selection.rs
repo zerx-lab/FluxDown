@@ -68,6 +68,36 @@ pub fn install(cx: &mut App) {
     .detach();
 }
 
+/// Never answer a request on behalf of the user or reopen an already resolved prompt.
+pub(super) fn reveal_for_task(cx: &mut App, task_id: String) {
+    let request = Desktop::global(cx)
+        .session
+        .read(cx)
+        .current_agent_snapshot()
+        .filter(|body| body.daemon_connected)
+        .and_then(|body| {
+            body.daemon
+                .pending_selections
+                .iter()
+                .find(|request| request.task_id == task_id)
+        });
+    let Some(request) = request else {
+        crate::windows::settings::reveal_download_diagnostics(cx, task_id);
+        return;
+    };
+    if matches!(request.kind, SelectionKind::FileExists { .. }) {
+        crate::windows::file_conflict::open(cx);
+    } else if let Some(handle) =
+        WindowRegistry::handle(cx, &WindowKey::Selection(request.request_id.clone()))
+    {
+        if let Err(error) = handle.update(cx, |_, window, _| window.activate_window()) {
+            log::debug!("selection window released before activation: {error:#}");
+        }
+    } else {
+        open(cx, request.clone());
+    }
+}
+
 fn pending_selections(
     session: &gpui::Entity<crate::session::AgentSession>,
     cx: &App,

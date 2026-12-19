@@ -88,6 +88,7 @@ pub(crate) struct SessionContext {
     /// 会话恒为 `false`（远程手机不能触发主机本地平台能力）。
     pub(crate) allow_local_platform: bool,
     pub(crate) auth: Arc<SessionAuth>,
+    pub(super) diagnostics: Arc<super::download_diagnostics::Session>,
 }
 
 impl SessionContext {
@@ -95,6 +96,7 @@ impl SessionContext {
         Self {
             allow_local_platform,
             auth: SessionAuth::new(credential),
+            diagnostics: Arc::default(),
         }
     }
 

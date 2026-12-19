@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::port::{PortFuture, SettingsPort};
 
+pub(crate) mod download_diagnostics;
 mod mutation;
 mod sync;
 
@@ -115,7 +116,7 @@ pub struct SettingsError {
 }
 
 pub struct SettingsStore {
-    port: Arc<dyn SettingsPort>,
+    pub(crate) port: Arc<dyn SettingsPort>,
     daemon: DaemonConfigSnapshot,
     gateway: GatewayStatusDto,
     shell: ShellStatusDto,
@@ -162,6 +163,10 @@ pub struct SettingsStore {
     /// 本机浏览器与 FluxDown 扩展安装状态（关于页按需加载，安装后重新加载）。
     browser_extensions: Option<BrowserExtensionStatusDto>,
     diagnostics: Option<DiagnosticsReportDto>,
+    pub(crate) download_diag: download_diagnostics::Diagnostics,
+    pub(crate) download_diag_supported: bool,
+    diagnostic_game_limit: u64,
+    diagnostic_order: download_diagnostics::QueueOrder,
     site_auth: Vec<SiteAuthEntryDto>,
     conn_policy: Option<ConnPolicySummaryDto>,
     system_proxy: Option<SystemProxyDto>,
@@ -226,6 +231,10 @@ impl SettingsStore {
             integration: None,
             browser_extensions: None,
             diagnostics: None,
+            download_diag: Default::default(),
+            download_diag_supported: false,
+            diagnostic_game_limit: 0,
+            diagnostic_order: Default::default(),
             site_auth: Vec::new(),
             conn_policy: None,
             system_proxy: None,
@@ -255,6 +264,7 @@ impl SettingsStore {
         self.sync.clone_from(&snapshot.sync);
         self.update.clone_from(&snapshot.update);
         self.queues.clone_from(&snapshot.daemon.queues);
+        self.diagnostic_order.replace(&snapshot.daemon);
         self.plugins.clone_from(&snapshot.daemon.plugins);
         self.components.clone_from(&snapshot.daemon.components);
         self.webhook_deliveries
@@ -264,6 +274,8 @@ impl SettingsStore {
         self.cloud_notify.clone_from(&snapshot.cloud_notify);
         self.linked_devices.clone_from(&snapshot.linked_devices);
         self.daemon_connected = snapshot.daemon_connected;
+        self.diagnostic_game_limit = download_diagnostics::game_limit(&snapshot.game_mode);
+        self.reset_download_diagnostics(cx);
         self.overlay_local_edits();
         self.last_error = None;
         cx.notify();
@@ -280,6 +292,7 @@ impl SettingsStore {
         }
         self.daemon = snapshot;
         self.refresh_daemon_baselines();
+        self.refresh_download_diagnostics(cx);
         self.overlay_local_edits();
         cx.notify();
     }
@@ -307,14 +320,20 @@ impl SettingsStore {
         let ServiceEvent::Agent(event) = event else {
             return;
         };
+        self.download_diagnostics_event(event, cx);
         match event {
             AgentEvent::Daemon(DaemonEvent::ConfigChanged(config)) => {
                 self.daemon.clone_from(config);
                 self.refresh_daemon_baselines();
                 self.overlay_local_edits();
             }
-            AgentEvent::Daemon(DaemonEvent::QueuesChanged(queues)) => {
-                self.queues.clone_from(queues)
+            AgentEvent::Daemon(
+                DaemonEvent::QueuesChanged(queues)
+                | DaemonEvent::Engine(fluxdown_protocol::WsServerMsg::QueuesChanged { queues }),
+            ) => self.queues.clone_from(queues),
+            AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(snapshot)) => {
+                self.queues.clone_from(&snapshot.queues);
+                self.diagnostic_order.replace(snapshot);
             }
             AgentEvent::Daemon(DaemonEvent::PluginsChanged(plugins)) => {
                 self.plugins.clone_from(plugins)
@@ -355,6 +374,7 @@ impl SettingsStore {
                 self.daemon.clone_from(&snapshot.config);
                 self.refresh_daemon_baselines();
                 self.queues.clone_from(&snapshot.queues);
+                self.diagnostic_order.replace(snapshot);
                 self.plugins.clone_from(&snapshot.plugins);
                 self.components.clone_from(&snapshot.components);
                 self.webhook_deliveries
@@ -362,9 +382,11 @@ impl SettingsStore {
                 self.overlay_local_edits();
                 self.daemon_connected = true;
                 self.load_attempts.clear();
+                self.reset_download_diagnostics(cx);
             }
             AgentEvent::DaemonConnectionChanged(connected) => {
                 self.daemon_connected = *connected;
+                self.reset_download_diagnostics(cx);
                 if *connected {
                     self.load_attempts.clear();
                 } else {
@@ -378,6 +400,8 @@ impl SettingsStore {
 
     pub fn mark_stale(&mut self, cx: &mut Context<Self>) {
         self.stale = true;
+        self.download_diag_supported = false;
+        self.reset_download_diagnostics(cx);
         self.bt_port_status = None;
         self.pending_daemon.clear();
         self.inflight_daemon.clear();
@@ -803,6 +827,14 @@ impl SettingsStore {
     pub fn pref_f64(&self, key: &str, default: f64) -> f64 {
         self.pref(key).and_then(Value::as_f64).unwrap_or(default)
     }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn confirmed_direct_connection(&self) -> bool {
+        // An optimistic proxy edit overlays every incoming snapshot until its acknowledgement.
+        self.daemon_connected()
+            && !self.baseline_daemon.contains_key("proxy_mode")
+            && self.daemon_str("proxy_mode") == "none"
+    }
+
     /// Whether a preference mutation is still queued or awaiting its agent acknowledgement.
     #[must_use]
     pub fn preference_pending(&self, key: &str) -> bool {
@@ -1125,12 +1157,16 @@ impl SettingsStore {
     }
 
     pub fn run_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let session = self.download_diag.session;
         self.call_with(
             "diagnostics",
             method::AGENT_DIAGNOSTICS_RUN,
             json!({}),
             cx,
-            |this, result, _| {
+            move |this, result, _| {
+                if this.download_diag.session != session {
+                    return;
+                }
                 if let Ok(value) = result
                     && let Ok(report) = serde_json::from_value::<DiagnosticsReportDto>(value)
                 {
@@ -1139,9 +1175,7 @@ impl SettingsStore {
             },
         );
     }
-    /// 执行 Doctor 修复。结果（成功 / 已取消授权 / 修复后仍未通过…）记在
-    /// [`DOCTOR_REPAIR_OUTCOME`] 由 Doctor 页就地展示，不走全局「操作失败」横幅；随后总是重新
-    /// 诊断——修复可能只完成了一部分，列表要反映真实状态。
+    /// 修复回执不代表恢复；主动环境检查涉及目录写入，须用户再次确认。
     pub fn repair_diagnostics(
         &mut self,
         params: fluxdown_protocol::DiagnosticRepairParams,
@@ -1149,6 +1183,7 @@ impl SettingsStore {
     ) {
         let action = params.action.clone();
         let params = serde_json::to_value(params).unwrap_or_else(|_| json!({}));
+        let session = self.download_diag.session;
         self.transient.remove(DOCTOR_REPAIR_OUTCOME);
         self.call_with(
             "diagnostics",
@@ -1157,13 +1192,13 @@ impl SettingsStore {
             cx,
             move |this, result, cx| {
                 // 「打开目录」不是修复：成功时不提示、不重跑诊断；失败沿用全局错误横幅。
-                if action == "open_log_dir" {
+                if action == "open_log_dir" || this.download_diag.session != session {
                     return;
                 }
                 let (key, ok) = crate::sections::doctor::repair_outcome(&action, &result);
                 this.last_error = None;
                 this.set_transient(DOCTOR_REPAIR_OUTCOME, json!({ "key": key, "ok": ok }), cx);
-                this.run_diagnostics(cx);
+                this.refresh_download_diagnostics(cx);
             },
         );
     }
@@ -1642,6 +1677,107 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn queue_counts_revoke_environment_probe_even_after_a_quick_revert(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use fluxdown_protocol::{
+            AgentEvent, DaemonEvent, ServiceEvent,
+            download_diagnostics::{Plan, Report},
+        };
+        use gpui::AppContext as _;
+
+        cx.update(|cx| {
+            let store = cx.new(|_| SettingsStore::new(Arc::new(NullPort)));
+            store.update(cx, |store, cx| {
+                store.stale = false;
+                store.daemon_connected = true;
+                store.download_diag_supported = true;
+                store.download_diag.visible = true;
+                store.download_diag.report = Some(Report {
+                    report_id: "environment".into(),
+                    ..Default::default()
+                });
+                store.download_diag.preview = true;
+                store.download_diag.plan = Some(Plan {
+                    ticket: "pending".into(),
+                    ..Default::default()
+                });
+                let event = |scheduled| {
+                    let queue = serde_json::from_value(json!({
+                        "queueId": "a", "name": "a", "speedLimitKbps": 0, "maxConcurrent": 3,
+                        "defaultSaveDir": "", "position": 0, "defaultSegments": 2,
+                        "defaultUserAgent": "", "isRunning": true, "scheduleEnabled": scheduled
+                    }))
+                    .expect("queue");
+                    ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::QueuesChanged(vec![queue])))
+                };
+                store.apply_event(&event(false), cx);
+                assert!(store.download_diag.preview && store.download_diag.plan.is_some());
+                store.apply_event(&event(true), cx);
+                let scheduled_generation = store.download_diag.generation;
+                store.apply_event(&event(false), cx);
+                assert_ne!(store.download_diag.generation, scheduled_generation);
+                assert!(store.download_diag.plan.is_none());
+                assert!(!store.download_diag.preview);
+                assert!(store.download_diag.report.is_none() && store.download_diag.busy);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn changing_game_limit_revokes_preview_and_probe_but_cpu_samples_do_not(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use fluxdown_protocol::{
+            AgentEvent, GameModeStatusDto, ServiceEvent,
+            download_diagnostics::{Plan, Report},
+        };
+        use gpui::AppContext as _;
+
+        cx.update(|cx| {
+            let store = cx.new(|_| SettingsStore::new(Arc::new(NullPort)));
+            store.update(cx, |store, cx| {
+                store.stale = false;
+                store.daemon_connected = true;
+                store.download_diag_supported = true;
+                let event = |active, limit, cpu| {
+                    ServiceEvent::Agent(AgentEvent::GameModeChanged(GameModeStatusDto {
+                        active,
+                        effective_download_limit_bytes: limit,
+                        current_cpu_percent: Some(cpu),
+                        ..Default::default()
+                    }))
+                };
+                store.apply_event(&event(true, 4096, 90), cx);
+                store.download_diag.visible = true;
+                for (active, limit) in [(true, 2048), (false, 2048), (true, 4096)] {
+                    store.download_diag.report = Some(Report {
+                        report_id: "r".into(),
+                        ..Default::default()
+                    });
+                    store.download_diag.preview = true;
+                    store.download_diag.plan = Some(Plan {
+                        ticket: "t".into(),
+                        ..Default::default()
+                    });
+                    let previous = store.diagnostic_game_limit;
+                    store.apply_event(&event(previous != 0, previous, 75), cx);
+                    if previous == 0 {
+                        store.apply_event(&event(false, 8192, 60), cx);
+                        store.apply_event(&event(true, 0, 50), cx);
+                    }
+                    assert!(store.download_diag.preview && store.download_diag.plan.is_some());
+                    store.apply_event(&event(active, limit, 75), cx);
+                    assert!(store.download_diag.report.is_none());
+                    assert!(!store.download_diag.preview);
+                    assert!(store.download_diag.plan.is_none());
+                    assert!(store.download_diag.busy);
+                }
+            });
+        });
+    }
+
     #[test]
     fn gateway_failure_reason_takes_precedence_over_error_code() {
         use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, RpcErrorData};
@@ -1791,6 +1927,37 @@ mod tests {
         store.daemon.values.insert(WIRE.to_owned(), "3".to_owned());
         store.overlay_local_edits();
         assert_eq!(wire(&store), Some("8"));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn explanation_requires_confirmed_direct_mode() {
+        let mut store = SettingsStore::new(Arc::new(NullPort));
+        store.stale = false;
+        store.daemon_connected = true;
+        for accepted in [false, true] {
+            store
+                .daemon
+                .values
+                .insert("proxy_mode".into(), "manual".into());
+            store.capture_baselines("proxy.mode", Some("proxy_mode"));
+            store
+                .pending_prefs
+                .insert("proxy.mode".into(), (json!("none"), true));
+            store.overlay_local_edits();
+            assert_eq!(store.daemon_str("proxy_mode"), "none");
+            assert!(!store.confirmed_direct_connection());
+            store.inflight_prefs = std::mem::take(&mut store.pending_prefs);
+            assert!(!store.confirmed_direct_connection());
+            if accepted {
+                store.settle_inflight();
+            } else {
+                store.rollback_inflight();
+            }
+            assert_eq!(store.confirmed_direct_connection(), accepted);
+        }
+        store.stale = true;
+        assert!(!store.confirmed_direct_connection());
     }
 
     #[test]

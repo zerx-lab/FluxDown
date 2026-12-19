@@ -3,8 +3,12 @@ import { call, retryConnection, startConnection, stopConnection, subscribeServic
 import { rpc } from './methods'
 import { METHOD } from './protocol/method'
 import { rpcStore } from './store'
+import { DiagnosticSession } from '../diagnosticSession'
+import type { DiagnosticState } from '../diagnosticSession'
+import { reviewProjection } from '../downloadDiagnostics'
+import { shallowEqual } from './hooks'
 
-type Request = { id: number; method: string }
+type Request = { id: number; method: string; params?: Record<string, unknown> }
 
 class MockWebSocket {
   static readonly CONNECTING = 0
@@ -107,6 +111,148 @@ afterEach(async () => {
     if (descriptor) Object.defineProperty(globalThis, key, descriptor)
     else Reflect.deleteProperty(globalThis, key)
   }
+})
+
+describe('diagnostic confirmation boundaries', () => {
+  const report = { taskId: 'task', reportId: 'first', findings: [], checks: ['directory', 'current'], summary: '' }
+  const plan = { ticket: 'once', target: '/downloads', checks: ['directory'] }
+  const prefix = 'agent.downloadDiagnostics.'
+  async function setup() {
+    const ws = start()
+    await ready(ws)
+    const states: DiagnosticState[] = []
+    const session = new DiagnosticSession('task', () => true, (state) => states.push(state))
+    const quick = session.snapshot()
+    ws.reply(prefix + 'snapshot', report)
+    await quick
+    return { ws, session, states }
+  }
+
+  for (const action of ['run', 'cancel', 'expire'] as const) {
+    test(`a scheduled confirmation can ${action} after crossing the local deadline without any host event`, async () => {
+      let now = 1_000_000
+      spyOn(Date, 'now').mockImplementation(() => now)
+      const ws = start()
+      await hello(ws)
+      const daemon = {
+        ...snapshot.body.snapshot.daemon, config: { revision: 1 }, queues: [], pendingSelections: [],
+        tasks: [{ taskId: 'task', status: 0, queueId: '', properties: { scheduledAt: 1001 } }],
+        queuePositions: [{ taskId: 'task', position: 1, order: 10 }],
+      }
+      ws.reply('system.snapshot', { ...snapshot, body: { ...snapshot.body, snapshot: { daemonConnected: true, daemon } } })
+      await flush()
+      const { select, watch } = reviewProjection('task')
+      const context = select(rpcStore.peek())!
+      const states: DiagnosticState[] = []
+      const session = new DiagnosticSession('task', () => shallowEqual(select(rpcStore.peek()), context), (state) => {
+        states.push(state)
+        if (state.phase === 'ready' && state.report) watch(context, rpcStore.peek(), state.report.findings)
+      })
+      const quick = session.snapshot()
+      ws.reply(prefix + 'snapshot', { ...report, findings: [{ code: 'scheduled', layer: 'policy', level: 'info' }] })
+      await quick
+      const planning = session.plan('directory')
+      ws.reply(prefix + 'plan', plan)
+      await planning
+      expect(states.at(-1)?.phase).toBe('confirming')
+      now = 1_002_000
+      if (action === 'expire') {
+        for (let interval = 0; interval < 2; interval++) {
+          jest.advanceTimersByTime(25_000)
+          ws.reply('system.ping', {})
+          await flush()
+        }
+        jest.advanceTimersByTime(10_001)
+        expect(ws.sent.at(-1)).toMatchObject({ method: prefix + 'cancel', params: { ticket: 'once' } })
+        ws.reply(prefix + 'cancel', {})
+        await flush()
+        expect(states.at(-1)?.notice).toBe('webDiagExpired')
+      } else {
+        const done = session[action]()
+        expect(ws.sent.at(-1)).toMatchObject({ method: prefix + action, params: { ticket: 'once' } })
+        ws.reply(prefix + action, action === 'run' ? { ...report, reportId: 'checked' } : {})
+        await done
+        expect(states.at(-1)).toMatchObject(action === 'run'
+          ? { phase: 'ready', report: { reportId: 'checked' } }
+          : { phase: 'ready', notice: 'webDiagCancelled' })
+      }
+      session.dispose()
+    })
+  }
+
+  test('replacing the scope revokes even a plan which arrives after leaving', async () => {
+    const { ws, session, states } = await setup()
+    const pending = session.plan('directory')
+    session.dispose()
+    ws.reply(prefix + 'plan', plan)
+    await flush()
+    expect(ws.sent.at(-1)).toMatchObject({ method: prefix + 'cancel', params: { ticket: 'once' } })
+    ws.reply(prefix + 'cancel', null)
+    await pending
+    expect(states.some((state) => state.plan)).toBe(false)
+    expect(ws.sent.some((request) => request.method === prefix + 'run')).toBe(false)
+  })
+
+  test('a route substitution cannot upgrade an ordinary probe to direct access', async () => {
+    const { ws, session, states } = await setup()
+    const pending = session.plan('current')
+    ws.reply(prefix + 'plan', { ...plan, checks: ['direct'] })
+    await flush()
+    ws.reply(prefix + 'cancel', {})
+    await pending
+    await session.run()
+    expect(states.at(-1)?.phase).toBe('failed')
+    expect(ws.sent.some((request) => request.method === prefix + 'run')).toBe(false)
+  })
+
+  test('double confirmation consumes a ticket once and a cancelled result cannot replace the original report', async () => {
+    const { ws, session, states } = await setup()
+    const pending = session.plan('directory')
+    ws.reply(prefix + 'plan', plan)
+    await pending
+    expect(states.at(-1)?.phase).toBe('confirming')
+    expect(ws.sent.some((request) => request.method === prefix + 'run')).toBe(false)
+    const run = session.run()
+    await session.run()
+    const cancel = session.cancel()
+    ws.reply(prefix + 'cancel', {})
+    await cancel
+    ws.reply(prefix + 'run', { ...report, reportId: 'late' })
+    await run
+    expect(ws.sent.filter((request) => request.method === prefix + 'run').map((request) => request.params)).toEqual([{ ticket: 'once' }])
+    expect(states.at(-1)).toMatchObject({ phase: 'ready', report: { reportId: 'first' }, notice: 'webDiagCancelled' })
+  })
+
+  test('an expired confirmation revokes the ticket without touching the directory', async () => {
+    const { ws, session, states } = await setup()
+    const pending = session.plan('directory')
+    ws.reply(prefix + 'plan', plan)
+    await pending
+    for (let interval = 0; interval < 2; interval++) {
+      jest.advanceTimersByTime(25_000)
+      ws.reply('system.ping', {})
+      await flush()
+    }
+    jest.advanceTimersByTime(10_001)
+    await session.run()
+    expect(ws.sent.some((request) => request.method === prefix + 'run')).toBe(false)
+    ws.reply(prefix + 'cancel', {})
+    await flush()
+    expect(states.at(-1)?.notice).toBe('webDiagExpired')
+  })
+
+  test('after reconnect, an obsolete owner cannot send a cancellation or run on the new socket', async () => {
+    const { ws, session } = await setup()
+    const pending = session.plan('directory')
+    ws.reply(prefix + 'plan', plan)
+    await pending
+    stopConnection()
+    const replacement = start()
+    await ready(replacement)
+    session.dispose()
+    await session.run()
+    expect(replacement.sent.some((request) => request.method.startsWith(prefix))).toBe(false)
+  })
 })
 
 describe('RPC connection lifecycle', () => {
