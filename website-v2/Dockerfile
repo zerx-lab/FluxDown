@@ -9,7 +9,7 @@
 #   - 依赖以已提交的 bun.lock 为准（--frozen-lockfile）：改 package.json 必须同回合 bun install 更新锁文件。
 #   - BUN_VERSION 与本地开发用的 bun 对齐，锁文件格式随 bun 版本演进。
 # ─────────────────────────────────────────────
-ARG BUN_VERSION=1.4.4
+ARG BUN_VERSION=1.5.0
 
 FROM --platform=$BUILDPLATFORM oven/bun:${BUN_VERSION}-alpine AS bun
 
