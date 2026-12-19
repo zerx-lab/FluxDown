@@ -70,6 +70,21 @@ fn can_pick_save_dir(key: &RowKey, storage: bool, saving: bool, picking: bool) -
     key.is_local() && storage && !saving && !picking
 }
 
+fn picked_save_dir(paths: Option<Vec<std::path::PathBuf>>) -> Result<Option<String>, &'static str> {
+    let Some(path) = paths.and_then(|paths| paths.into_iter().next()) else {
+        return Ok(None);
+    };
+    // EditTask trims the directory. Never relocate to a different path than the one picked.
+    let path = path
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "progressWindowMoveUnsupportedPath")?;
+    if path.is_empty() || path.trim() != path {
+        return Err("progressWindowMoveUnsupportedPath");
+    }
+    Ok(Some(path))
+}
+
 impl PropertiesForm {
     fn new(target: Rc<TaskEditTarget>, cx: &mut Context<Self>) -> Self {
         let translator = target.translator.read(cx);
@@ -463,16 +478,22 @@ impl PropertiesForm {
         });
         cx.spawn_in(window, async move |this, cx| {
             let picked = match receiver.await {
-                Ok(Ok(Some(paths))) => paths.first().map(|path| path.display().to_string()),
-                _ => None,
+                Ok(Ok(paths)) => picked_save_dir(paths),
+                Ok(Err(_)) | Err(_) => Err("filePickerErrorNative"),
             };
             let Ok(()) = this.update_in(cx, |form, window, cx| {
                 form.picking = false;
-                if !form.saving
-                    && let Some(path) = picked
-                    && let Some(input) = form.save_dir_input()
-                {
-                    input.update(cx, |input, cx| input.set_value(path, window, cx));
+                match picked {
+                    Ok(Some(path)) if !form.saving => {
+                        if let Some(input) = form.save_dir_input() {
+                            input.update(cx, |input, cx| input.set_value(path, window, cx));
+                        }
+                    }
+                    Err(key) => {
+                        let message = form.target.translator.read(cx).text(key);
+                        window.push_notification(toast::error(message), cx);
+                    }
+                    Ok(_) => {}
                 }
                 cx.notify();
             }) else {
@@ -932,7 +953,33 @@ fn request_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use super::{RowKey, can_pick_save_dir};
+    use super::{RowKey, can_pick_save_dir, picked_save_dir};
+
+    #[test]
+    fn picker_preserves_exact_directories_and_distinguishes_cancel_from_invalid_paths() {
+        assert_eq!(picked_save_dir(None), Ok(None));
+        assert_eq!(picked_save_dir(Some(vec![])), Ok(None));
+        for path in [
+            r"C:\下载  文件",
+            r"\\nas\share\资料",
+            "/tmp/cafe\u{301}/深层",
+        ] {
+            assert_eq!(
+                picked_save_dir(Some(vec![path.into()])),
+                Ok(Some(path.into()))
+            );
+        }
+        assert!(picked_save_dir(Some(vec!["/tmp/downloads ".into()])).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picker_rejects_non_utf8_instead_of_relocating_to_a_lossy_path() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let path = std::ffi::OsString::from_vec(b"/tmp/\xff".to_vec());
+        assert!(picked_save_dir(Some(vec![path.into()])).is_err());
+    }
 
     #[test]
     fn save_dir_picker_requires_idle_local_task_with_storage_support() {
