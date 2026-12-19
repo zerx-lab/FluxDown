@@ -100,13 +100,16 @@ test.skipIf(process.platform !== "darwin")("JIT wrappers only require imports av
   try {
     for (const arch of ["x86_64", "arm64"] as const) {
       const bin = join(work, arch);
+      // rustc links with -nodefaultlibs, so compiler-rt helpers such as
+      // ___isPlatformVersionAtLeast (from __builtin_available) are unavailable.
       execFileSync("xcrun", ["clang", "-arch", arch, `-mmacosx-version-min=${targets[arch].floor}`,
-        "-Werror=unguarded-availability-new", "-x", "c", "-",
+        "-nodefaultlibs", "-lSystem", "-Werror=unguarded-availability-new", "-x", "c", "-",
         "third_party/quickjs-jit-runtime/src/platform/macos_availability.c", "-o", bin], {
         input: "extern int qjs_macos_write_supported(void); int main(void) {return qjs_macos_write_supported();}",
       });
       const result = execFileSync("xcrun", ["dyld_info", "-arch", arch, "-platform", "-linked_dylibs", "-imports", bin], { encoding: "utf8" });
       expect(result).toContain("_pthread_jit_write_with_callback_np [weak-import]");
+      if (arch === "x86_64") expect(result).toContain("_pthread_jit_write_protect_np [weak-import]");
       expect(inspect(result, await baseline(arch))).toContain(targets[arch].floor);
     }
   } finally {
