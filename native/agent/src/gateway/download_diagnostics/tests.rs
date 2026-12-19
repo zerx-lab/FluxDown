@@ -10,6 +10,7 @@ fn review() -> Review {
         report_id: "report".into(),
         task_id: Some("task".into()),
         status: Some(1),
+        game_limit: 0,
         directory: "/download".into(),
         changes,
         ticket: Some((
@@ -56,6 +57,71 @@ fn changes_are_scoped_and_never_ignore_configuration_or_route_changes() {
             false
         )))
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_directory_releases_lane_on_cancel_or_timeout() {
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let result = await_probe(&cancel, async move {
+        trigger.cancel();
+        std::future::pending().await
+    })
+    .await;
+    assert_eq!(
+        result.expect_err("cancelled").code,
+        ApplicationErrorCode::Cancelled
+    );
+    let cancel = CancellationToken::new();
+    let result = await_probe(&cancel, std::future::pending()).await;
+    assert_eq!(
+        result.expect_err("deadline").code,
+        ApplicationErrorCode::Timeout
+    );
+    assert!(cancel.is_cancelled());
+}
+
+#[test]
+fn seeding_heartbeat_and_cpu_samples_preserve_confirmation() {
+    let mut review = review();
+    review.status = Some(3);
+    let progress = |status, directory: &str| {
+        ServiceEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TaskProgress {
+            task_id: "task".into(),
+            status,
+            save_dir: directory.into(),
+            downloaded_bytes: 100,
+            total_bytes: 100,
+            speed: 0,
+            upload_speed: 1,
+            file_name: String::new(),
+            url: String::new(),
+            error_message: String::new(),
+            uploaded_bytes: 1,
+            seeding_status: 1,
+            seeding_message: String::new(),
+            seeding_time_secs: 2,
+        }))
+    };
+    assert!(!review.invalidated(&progress(3, "")));
+    assert!(!review.invalidated(&progress(3, "/download")));
+    assert!(review.invalidated(&progress(3, "/other")));
+    assert!(review.invalidated(&progress(1, "")));
+    let mode = |active, limit| {
+        ServiceEvent::Agent(AgentEvent::GameModeChanged(
+            fluxdown_protocol::GameModeStatusDto {
+                active,
+                effective_download_limit_bytes: limit,
+                current_cpu_percent: Some(83),
+                ..Default::default()
+            },
+        ))
+    };
+    assert!(!review.invalidated(&mode(false, 100)));
+    assert!(review.invalidated(&mode(true, 100)));
+    review.game_limit = 100;
+    assert!(!review.invalidated(&mode(true, 100)));
+    assert!(review.invalidated(&mode(false, 100)));
 }
 
 #[test]

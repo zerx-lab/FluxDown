@@ -343,6 +343,86 @@ struct DiagnosticsLogicTests {
         #expect(!DownloadDiagnosticPlan(ticket: "t", target: "", checks: ["directory"]).confirms(.directory))
     }
 
+    @Test func cleanupCannotReplaceFailureOrExpiryWithCancellation() {
+        for success in [true, false] {
+            var feedback = DiagnosticFeedback()
+            let cleanup = feedback.stop(.cleanup)
+            feedback.message = L("mobileDownloadDiagFailed")
+            feedback.acknowledge(cleanup, success: success)
+            #expect(feedback.message == L("mobileDownloadDiagFailed"))
+
+            let expired = feedback.stop(.expired)
+            feedback.acknowledge(expired, success: success)
+            #expect(feedback.message == L("webDiagExpired"))
+        }
+    }
+
+    @Test func cancellationReceiptBelongsOnlyToTheCancelledOperation() {
+        for success in [true, false] {
+            var feedback = DiagnosticFeedback()
+            let first = feedback.stop(.user)
+            #expect(feedback.message == L("webDiagUnverified"))
+            feedback.acknowledge(first, success: success)
+            #expect(feedback.message == L(success ? "webDiagCancelled" : "webDiagCancelFailed"))
+
+            let delayed = feedback.stop(.user)
+            feedback.begin()
+            feedback.message = L("mobileDownloadDiagResolved")
+            feedback.acknowledge(delayed, success: success)
+            #expect(feedback.message == L("mobileDownloadDiagResolved"))
+        }
+    }
+
+    @Test func effectiveGameLimitInvalidatesScopeEvenAfterFastRevert() {
+        let store = HostStore()
+        func scope() -> DiagnosticScope {
+            DiagnosticScope(state: store.state, host: "NAS", generation: 1, snapshot: store.controlGeneration,
+                            switching: false, selected: nil, gameLimitGeneration: store.gameLimitGeneration)
+        }
+        func limit(_ value: String) {
+            store.apply(.event(.sectionChanged(name: HostSection.agentGameMode, json: Data(value.utf8))))
+        }
+        let initial = scope()
+        limit("0")
+        #expect(initial == scope())
+        limit("18446744073709551615")
+        let limited = scope()
+        #expect(initial != limited)
+        limit("18446744073709551615")
+        #expect(limited == scope())
+        limit("18446744073709551614")
+        limit("18446744073709551615")
+        #expect(limited != scope())
+        #expect(store.controlGeneration == 0)
+    }
+
+    @Test func directoryRecheckCannotCrossTaskOrEnvironmentPaths() {
+        var state = HostState()
+        state.connection = .live
+        state.info = HostInfo(serviceName: "host", serviceVersion: "1", protocolVersion: 1,
+                              capabilities: [HostCapability.agentDownloadDiagnostics])
+        let task = DownloadTask(taskId: "a", url: "https://host/file", fileName: "file",
+                                saveDir: "/NAS/文  é", status: .downloading)
+        state.tasks = [task]
+        let selected = DiagnosticTask(task, hostID: "NAS")
+        func scope(_ selection: DiagnosticTask?) -> DiagnosticScope {
+            DiagnosticScope(state: state, host: "NAS", generation: 1, snapshot: 1, switching: false, selected: selection)
+        }
+        let original = scope(selected)
+        state.tasks[0].downloadedBytes = 1024
+        #expect(DownloadDiagnostics.canRecheck("directoryFailed", from: original, to: scope(selected)))
+        for path in ["/NAS/文  e\u{301}", "/NAS/文 é", #"\\nas\下载  目录"#] {
+            state.tasks[0].saveDir = path
+            #expect(original != scope(selected))
+            #expect(!DownloadDiagnostics.canRecheck("directoryFailed", from: original, to: scope(selected)))
+        }
+        state.stats.saveDir = "/disk/a"
+        let environment = scope(nil)
+        state.stats.saveDir = "/disk/b"
+        #expect(!DownloadDiagnostics.canRecheck("directoryFailed", from: environment, to: scope(nil)))
+        #expect(!DownloadDiagnostics.canRecheck("directoryCleanup", from: environment, to: scope(nil)))
+    }
+
     @Test func scopeRejectsResyncAndRecreationButNotSpeedSamples() {
         let task = DownloadTask(taskId: "a", url: "https://host/signed", fileName: "same", status: .pending, createdAt: 12)
         let selected = DiagnosticTask(task, hostID: "NAS")

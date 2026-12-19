@@ -105,6 +105,9 @@ public final class HostStore {
     public private(set) var state = HostState()
     /// 重同步、下载服务重连、会话切换或撤销都使旧授权失效，即使任务状态看起来未变。
     public private(set) var controlGeneration: UInt64 = 0
+    /// SwiftUI 合帧前限速可能已切回原值，旧诊断票据仍须撤销。
+    public private(set) var gameLimitGeneration: UInt64 = 0
+    private static let unlimited = Data("0".utf8)
     /// 最近的一次性通知（最多 ``noticeLimit`` 条，旧→新）。`id` 在 store 生命周期内单调递增（切换主机
     /// 清空日志但不重置计数）；观察者记住已处理的最大 `id`，处理 `id` 更大的条目即可不漏不重。
     public private(set) var notices: [HostNotice] = []
@@ -255,6 +258,9 @@ public final class HostStore {
             return true
         case let .sectionChanged(name, json):
             if name == HostSection.agentSession { controlGeneration &+= 1 }
+            if name == HostSection.agentGameMode, (w.sections[name] ?? Self.unlimited) != json {
+                gameLimitGeneration &+= 1
+            }
             w.sections[name] = json
             return true
         case .notice:

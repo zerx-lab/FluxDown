@@ -1706,6 +1706,10 @@ mod tests {
                     });
                     let previous = store.diagnostic_game_limit;
                     store.apply_event(&event(previous != 0, previous, 75), cx);
+                    if previous == 0 {
+                        store.apply_event(&event(false, 8192, 60), cx);
+                        store.apply_event(&event(true, 0, 50), cx);
+                    }
                     assert!(store.download_diag.preview && store.download_diag.plan.is_some());
                     store.apply_event(&event(active, limit, 75), cx);
                     assert!(store.download_diag.report.is_none());

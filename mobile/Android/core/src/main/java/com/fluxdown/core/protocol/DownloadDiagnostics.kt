@@ -70,18 +70,24 @@ enum class RecheckResult { Resolved, Persists, Inconclusive }
 class DiagnosticRecheck {
     private val unresolved = mutableSetOf<String>()
 
-    fun observe(report: DownloadReport, performed: DownloadCheck?): RecheckResult? {
+    private var failedDirectory: String? = null
+
+    fun observe(report: DownloadReport, performed: DownloadPlan?): RecheckResult? {
+        val directory = performed?.takeIf { it.check == DownloadCheck.Directory }?.target
         val checking = unresolved.isNotEmpty()
         var persists = false
         for (finding in report.findings) {
             val code = finding.code ?: continue
             if (finding.level == "ok") {
                 when (code) {
-                    "directoryOk" -> if (performed == DownloadCheck.Directory) unresolved.remove("directoryFailed")
+                    "directoryOk" -> if (directory != null && directory == failedDirectory) {
+                        unresolved.remove("directoryFailed")
+                        failedDirectory = null
+                    }
                     "hostConnected" -> unresolved.remove("hostOffline")
                 }
             } else if ((finding.level == "warning" || finding.level == "error") && code in unresolved) {
-                persists = true
+                if (code != "directoryFailed" || (directory != null && directory == failedDirectory)) persists = true
             }
         }
         val result = when {
@@ -91,7 +97,10 @@ class DiagnosticRecheck {
             else -> RecheckResult.Inconclusive
         }
         for (finding in report.findings) {
-            if (finding.level == "warning" || finding.level == "error") finding.code?.let(unresolved::add)
+            if (finding.level == "warning" || finding.level == "error") {
+                finding.code?.let(unresolved::add)
+                if (finding.code == "directoryFailed") failedDirectory = directory
+            }
         }
         return result
     }
@@ -110,6 +119,7 @@ fun HostState.diagnosticQueues(taskId: String?): List<Queue> {
 /** Excludes progress counters. A reconnect, policy, pending choice or actual route change retires the report. */
 data class DownloadContext(
     val generation: Long,
+    val diagnosticGeneration: Long,
     val connection: Connection,
     val supported: Boolean,
     val revision: Long,
@@ -137,10 +147,11 @@ data class DownloadContext(
 fun HostState.downloadContext(taskId: String?): DownloadContext {
     val task = taskId?.let { task(it) }
     return DownloadContext(
-        snapshotGeneration, connection, has(HostCapability.agentDownloadDiagnostics), configRevision, queues,
+        snapshotGeneration, diagnosticGeneration, connection, has(HostCapability.agentDownloadDiagnostics), configRevision, queues,
         tasksLoading, taskId, task?.status, task?.createdAt, task?.fileName, task?.status == TaskStatus.Failed && task.canResume,
         task?.autoRoute, task?.queueId, task?.url,
-        task?.saveDir, task?.fileMissing, task?.seedingStatus, task?.btDownloadLimitBps, task?.offlineFailureRevision,
+        if (taskId == null) stats.saveDir else task?.saveDir,
+        task?.fileMissing, task?.seedingStatus, task?.btDownloadLimitBps, task?.offlineFailureRevision,
         if (taskId == null) null else selections.firstOrNull { it.taskId == taskId }?.requestId,
         sections[HostSection.agentSession],
     )

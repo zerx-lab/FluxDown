@@ -90,8 +90,8 @@ fn environment(out: &mut Vec<Finding>, snapshot: &AgentSnapshot, task: Option<&T
     let daemon = &snapshot.daemon;
     let config = &daemon.config.values;
     let stats = &daemon.runtime_stats;
-    let limit = snapshot.game_mode.effective_download_limit_bytes;
-    if snapshot.game_mode.active && limit > 0 {
+    let limit = super::game_limit(&snapshot.game_mode);
+    if limit > 0 {
         out.push(metric("gameLimit", "policy", limit));
     }
     for (key, code) in [

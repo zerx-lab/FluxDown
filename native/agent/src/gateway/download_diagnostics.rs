@@ -33,6 +33,7 @@ struct Review {
     report_id: String,
     task_id: Option<String>,
     status: Option<i32>,
+    game_limit: u64,
     directory: String,
     changes: broadcast::Receiver<Arc<EventFrame>>,
     ticket: Option<(String, Instant, Dir)>,
@@ -70,6 +71,14 @@ fn stale() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
 }
 
+fn game_limit(mode: &fluxdown_protocol::GameModeStatusDto) -> u64 {
+    if mode.active {
+        mode.effective_download_limit_bytes
+    } else {
+        0
+    }
+}
+
 impl Review {
     fn invalidated(&self, event: &ServiceEvent) -> bool {
         let id = self.task_id.as_deref();
@@ -77,9 +86,11 @@ impl Review {
             ServiceEvent::Agent(
                 AgentEvent::DaemonSnapshotReplaced(_)
                 | AgentEvent::DaemonConnectionChanged(_)
-                | AgentEvent::SessionChanged(_)
-                | AgentEvent::GameModeChanged(_),
+                | AgentEvent::SessionChanged(_),
             ) => return true,
+            ServiceEvent::Agent(AgentEvent::GameModeChanged(mode)) => {
+                return game_limit(mode) != self.game_limit;
+            }
             ServiceEvent::Agent(AgentEvent::Daemon(event)) | ServiceEvent::Daemon(event) => event,
             _ => return false,
         };
@@ -109,7 +120,8 @@ impl Review {
                 ..
             }) => {
                 Some(task_id.as_str()) == id
-                    && (self.status != Some(*status) || save_dir != &self.directory)
+                    && (self.status != Some(*status)
+                        || (!save_dir.is_empty() && save_dir != &self.directory))
             }
             _ => false,
         }
@@ -171,11 +183,12 @@ fn snapshot(
     extra: Option<Finding>,
 ) -> (Review, Report) {
     let changes = host.events.subscribe();
-    let (directory, status, mut findings) = host.events.inspect(|s| {
+    let (directory, status, game_limit, mut findings) = host.events.inspect(|s| {
         let (directory, status) = target(s, task_id.as_deref());
         (
             directory.to_owned(),
             status,
+            game_limit(&s.game_mode),
             facts::findings(s, task_id.as_deref()),
         )
     });
@@ -203,6 +216,7 @@ fn snapshot(
         report_id: report_id.clone(),
         task_id: task_id.clone(),
         status,
+        game_limit,
         directory,
         changes,
         ticket: None,
@@ -360,20 +374,23 @@ impl Session {
         let _cancel_on_drop = cancel.clone().drop_guard();
         let mut probe =
             tokio::task::spawn_blocking(move || write_probe(&dir, Path::new(&directory), &worker));
-        let result = loop {
-            tokio::select! {
-                result = &mut probe => break result.map_err(|error| internal_error("directory probe", error))?,
-                frame = events.recv() => {
-                    let invalid = frame.is_err() || !host.session_still_valid(&session.auth).await
-                        || self.state.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
-                            .is_none_or(|review| frame.as_ref().is_ok_and(|f| review.invalidated(&f.event)));
-                    if invalid { cancel.cancel(); }
+        let result = await_probe(&cancel, async {
+            loop {
+                tokio::select! {
+                    result = &mut probe => break result.map_err(|error| internal_error("directory probe", error)),
+                    frame = events.recv() => {
+                        if frame.is_err() || !host.session_still_valid(&session.auth).await
+                            || self.state.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+                                .is_none_or(|review| frame.as_ref().is_ok_and(|f| review.invalidated(&f.event)))
+                        {
+                            cancel.cancel();
+                            return Err(stale());
+                        }
+                    }
                 }
             }
-        };
-        if !host.session_still_valid(&session.auth).await {
-            return Err(stale());
-        }
+        }).await;
+        let authorized = result.is_err() || host.session_still_valid(&session.auth).await;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let review = state.as_mut().ok_or_else(stale)?;
         if !review
@@ -384,6 +401,10 @@ impl Session {
             return Err(stale());
         }
         review.running = None;
+        let result = result?;
+        if !authorized {
+            return Err(stale());
+        }
         if cancel.is_cancelled() {
             return Err(RpcErrorData::new(ApplicationErrorCode::Cancelled, false));
         }
@@ -395,6 +416,23 @@ impl Session {
         }
         *state = Some(next);
         to_value(report)
+    }
+}
+
+// Dropping the join handle releases the RPC lane, not the worker's directory handle.
+// A blocked filesystem call can finish later; the worker still owns cleanup.
+async fn await_probe(
+    cancel: &CancellationToken,
+    probe: impl Future<Output = Result<Finding, RpcErrorData>>,
+) -> Result<Finding, RpcErrorData> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(RpcErrorData::new(ApplicationErrorCode::Cancelled, false)),
+        () = tokio::time::sleep(Duration::from_secs(10)) => {
+            cancel.cancel();
+            Err(RpcErrorData::new(ApplicationErrorCode::Timeout, true))
+        }
+        result = probe => result,
     }
 }
 

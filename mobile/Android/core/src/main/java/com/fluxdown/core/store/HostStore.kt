@@ -21,6 +21,7 @@ import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskGroup
 import com.fluxdown.core.model.TaskRuntime
 import com.fluxdown.core.model.TaskStatus
+import com.fluxdown.core.protocol.HostSection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -93,6 +94,8 @@ data class HostState(
     val taskTotal: Long = 0,
     /** Advances on each host snapshot, even when a fast reconnect never turns the UI stale. */
     val snapshotGeneration: Long = 0,
+    /** Separate from snapshot waiters: a daemon reconnect can occur while the agent stays live. */
+    val diagnosticGeneration: Long = 0,
 ) {
     val isReadOnly: Boolean get() = connection != Connection.Live
 
@@ -241,6 +244,7 @@ class HostStore(
                 w.history = w.history.record(clock(), e.stats.totalDownloadBps, e.stats.totalUploadBps)
             }
             is HostEvent.DaemonConnectionChanged -> {
+                w.diagnosticGeneration++
                 if (!e.connected) {
                     w.runtime.clear()
                     w.speeds.clear()
@@ -278,6 +282,9 @@ class HostStore(
                 return true
             }
             is HostEvent.SectionChanged -> {
+                if (e.name == HostSection.agentGameMode && (w.sections[e.name] ?: "0") != e.json) {
+                    w.diagnosticGeneration++
+                }
                 w.sections = w.sections + (e.name to e.json)
                 return true
             }
@@ -367,6 +374,7 @@ class HostStore(
 
     /** 可变工作副本：仅在 store 协程内访问。 */
     private class Working(val snapshotGeneration: Long = 0L) {
+        var diagnosticGeneration = 0L
         var connection: Connection = Connection.Connecting
         var info: HostInfo? = null
         val tasks = LinkedHashMap<String, Task>()
@@ -423,6 +431,7 @@ class HostStore(
             tasksLoading = tasksLoading,
             taskTotal = taskTotal,
             snapshotGeneration = snapshotGeneration,
+            diagnosticGeneration = diagnosticGeneration,
         )
 
         companion object {

@@ -13399,7 +13399,6 @@ impl DownloadManager {
     /// BT 会话出口的脱敏端点（永不含凭据），只进日志：用户据此核对
     /// 「任务到底走了哪个代理」，例如本机代理软件回的 502 与源站 502 的区分。
     async fn publish_task_route(&self, task_id: &str, route: &str, endpoint: &str) {
-        self.db.speed_history_live().route_changed(task_id).await;
         log_info!(
             "[route] task {} egress route={} endpoint={}",
             task_id,

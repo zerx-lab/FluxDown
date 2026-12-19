@@ -84,6 +84,7 @@ impl Diagnostics {
             return;
         }
         self.busy = false;
+        let directory_probe = self.plan.take().filter(|plan| plan.checks == ["directory"]);
         if report.task_id != self.task_id || report.report_id.is_empty() {
             self.notice = Some("downloadDiagUnknown");
             return;
@@ -101,6 +102,11 @@ impl Diagnostics {
         // A normal passive snapshot cannot prove that a write failure went away.
         // Keep that question open until a separately confirmed write check returns.
         self.remember_issue();
+        // Environment snapshots have no task metadata. Only the confirmed plan
+        // identifies the directory whose write result we are comparing.
+        if let Some(plan) = &directory_probe {
+            self.change_directory(&plan.target);
+        }
         self.notice = self.previous_issue.take().map(|issue| {
             if report
                 .findings
@@ -109,10 +115,11 @@ impl Diagnostics {
             {
                 "diagPcStill"
             } else if issue == "directoryFailed" {
-                if report
-                    .findings
-                    .iter()
-                    .any(|f| f.code == "directoryOk" && f.level == "ok")
+                if directory_probe.is_some()
+                    && report
+                        .findings
+                        .iter()
+                        .any(|f| f.code == "directoryOk" && f.level == "ok")
                 {
                     "diagPcResolved"
                 } else {
@@ -166,10 +173,10 @@ impl Diagnostics {
     }
 
     fn change_directory(&mut self, directory: &str) {
-        if !self.directory.is_empty()
-            && self.directory != directory
-            && self.previous_issue.as_deref() == Some("directoryFailed")
-        {
+        if directory.is_empty() || self.directory == directory {
+            return;
+        }
+        if self.previous_issue.as_deref() == Some("directoryFailed") {
             self.previous_issue = None;
         }
         directory.clone_into(&mut self.directory);
@@ -187,7 +194,7 @@ impl Diagnostics {
             }) if Some(task_id.as_str()) == id => {
                 let progress = (*status, *seeding_status);
                 let changed = self.progress.replace(progress) != Some(progress);
-                if self.directory != *save_dir {
+                if !save_dir.is_empty() && self.directory != *save_dir {
                     self.remember_issue();
                     self.change_directory(save_dir);
                     return true;
@@ -367,7 +374,6 @@ impl SettingsStore {
                                 "diagPcMissing"
                             }
                             ApplicationErrorCode::Unsupported => "diagPcUnsupported",
-                            ApplicationErrorCode::Unavailable => "localServiceDisconnected",
                             _ => "downloadDiagUnknown",
                         })
                     }
@@ -560,7 +566,6 @@ impl SettingsStore {
                 }
                 d.running = false;
                 d.busy = false;
-                d.plan = None;
                 d.generation = d.generation.wrapping_add(1);
                 d.exporting = false;
                 match result
@@ -568,7 +573,10 @@ impl SettingsStore {
                     .and_then(|v| serde_json::from_value::<Report>(v).ok())
                 {
                     Some(report) => d.accept(d.generation, report),
-                    None => d.notice = Some("diagPcPlanFailed"),
+                    None => {
+                        d.plan = None;
+                        d.notice = Some("diagPcPlanFailed");
+                    }
                 }
                 cx.notify();
             }) else {
@@ -647,8 +655,16 @@ mod tests {
             visible: true,
             ..Default::default()
         };
-        state.accept(0, report("directoryFailed", "error"));
-        state.accept(0, report("directoryFailed", "error"));
+        let probe = |state: &mut Diagnostics, target: &str, code: &str, level: &str| {
+            state.plan = Some(Plan {
+                target: target.into(),
+                checks: vec!["directory".into()],
+                ticket: "ticket".into(),
+            });
+            state.accept(0, report(code, level));
+        };
+        probe(&mut state, "/old", "directoryFailed", "error");
+        probe(&mut state, "/old", "directoryFailed", "error");
         assert_eq!(state.notice, Some("diagPcStill"));
         state.remember_issue();
         state.accept(0, report("hostConnected", "ok"));
@@ -661,14 +677,16 @@ mod tests {
             state.accept(0, report(code, level));
             assert_eq!(state.notice, Some("diagPcUnverified"));
         }
-        state.accept(0, report("directoryOk", "ok"));
+        probe(&mut state, "/old", "directoryOk", "ok");
         assert_eq!(state.notice, Some("diagPcResolved"));
-        state.change_directory("/old");
-        state.accept(0, report("directoryFailed", "error"));
+        probe(&mut state, "/old", "directoryFailed", "error");
         state.remember_issue();
-        state.change_directory("/new");
-        state.accept(0, report("directoryOk", "ok"));
+        state.accept(0, report("hostConnected", "ok"));
+        probe(&mut state, "/new", "directoryOk", "ok");
         assert_eq!(state.notice, None);
+        probe(&mut state, "/new", "directoryFailed", "error");
+        probe(&mut state, "/new", "directoryOk", "ok");
+        assert_eq!(state.notice, Some("diagPcResolved"));
     }
 
     #[test]
@@ -699,7 +717,7 @@ mod tests {
             task_id: Some("chosen".into()),
             ..Default::default()
         };
-        let progress = |speed, path: &str| {
+        let progress = |speed, path: &str, seeding_status| {
             DaemonEvent::Engine(WsServerMsg::TaskProgress {
                 task_id: "chosen".into(),
                 status: 1,
@@ -712,14 +730,17 @@ mod tests {
                 url: String::new(),
                 error_message: String::new(),
                 uploaded_bytes: 0,
-                seeding_status: 0,
+                seeding_status,
                 seeding_message: String::new(),
                 seeding_time_secs: 0,
             })
         };
-        assert!(state.changed(&progress(1, "/downloads")));
-        assert!(!state.changed(&progress(2, "/downloads")));
-        assert!(state.changed(&progress(2, "/changed")));
+        assert!(state.changed(&progress(1, "/downloads", 0)));
+        assert!(!state.changed(&progress(2, "/downloads", 0)));
+        assert!(state.changed(&progress(2, "", 1)));
+        assert!(!state.changed(&progress(3, "", 1)));
+        assert!(!state.changed(&progress(3, "/downloads", 1)));
+        assert!(state.changed(&progress(3, "/changed", 1)));
         let route = |id: &str| {
             DaemonEvent::Engine(WsServerMsg::TaskRouteChanged {
                 task_id: id.into(),

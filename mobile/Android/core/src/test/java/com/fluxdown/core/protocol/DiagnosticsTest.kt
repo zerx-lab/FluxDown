@@ -187,17 +187,22 @@ class DiagnosticsTest {
             jsonObject("reportId" to "r", "findings" to listOf(jsonObject("code" to code, "level" to level, "layer" to "device"))),
             null,
         ) { true })
+        fun plan(target: String, check: DownloadCheck = DownloadCheck.Directory) = requireNotNull(DownloadPlan.decode(
+            jsonObject("ticket" to "t", "target" to target, "checks" to listOf(check.wire)), check,
+        ))
         val history = DiagnosticRecheck()
-        assertNull(history.observe(report("directoryFailed", "error"), DownloadCheck.Directory))
+        val original = plan("/save")
+        assertNull(history.observe(report("directoryFailed", "error"), original))
         assertEquals(RecheckResult.Inconclusive, history.observe(report("hostConnected"), null))
-        assertEquals(RecheckResult.Inconclusive, history.observe(report("diskFree"), DownloadCheck.Directory))
+        assertEquals(RecheckResult.Inconclusive, history.observe(report("diskFree"), original))
         assertEquals(RecheckResult.Inconclusive, history.observe(report("directoryOk"), null))
-        assertEquals(RecheckResult.Inconclusive, history.observe(report("directoryOk"), DownloadCheck.Current))
-        assertEquals(RecheckResult.Inconclusive, history.observe(report("directoryOk", "unknown"), DownloadCheck.Directory))
-        assertEquals(RecheckResult.Persists, history.observe(report("directoryFailed", "error"), DownloadCheck.Directory))
-        assertEquals(RecheckResult.Resolved, history.observe(report("directoryOk"), DownloadCheck.Directory))
-        assertNull(history.observe(report("directoryCleanup", "error"), DownloadCheck.Directory))
-        assertEquals(RecheckResult.Inconclusive, history.observe(report("directoryOk"), DownloadCheck.Directory))
+        assertEquals(RecheckResult.Inconclusive, history.observe(report("directoryOk"), plan("/save", DownloadCheck.Current)))
+        assertEquals(RecheckResult.Inconclusive, history.observe(report("directoryOk"), plan("/other")))
+        assertEquals(RecheckResult.Inconclusive, history.observe(report("directoryOk", "unknown"), original))
+        assertEquals(RecheckResult.Persists, history.observe(report("directoryFailed", "error"), original))
+        assertEquals(RecheckResult.Resolved, history.observe(report("directoryOk"), plan("/save")))
+        assertNull(history.observe(report("directoryCleanup", "error"), original))
+        assertEquals(RecheckResult.Inconclusive, history.observe(report("directoryOk"), original))
     }
 
     @Test
@@ -212,6 +217,7 @@ class DiagnosticsTest {
             state.copy(connection = Connection.Stale),
             state.copy(tasks = emptyList()),
             state.copy(tasks = listOf(task.copy(autoRoute = "direct"))),
+            state.copy(tasks = listOf(task.copy(saveDir = "/other"))),
             state.copy(tasks = listOf(task.copy(status = TaskStatus.Downloading))),
             state.copy(sections = mapOf(HostSection.agentSession to "null")),
         )) assertFalse(initial == changed.downloadContext("a"))

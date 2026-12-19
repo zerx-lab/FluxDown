@@ -266,6 +266,20 @@ impl Projection {
         // 先借出 task_id，再变更投影。
         let geometry_task = geometry_before.as_ref().map(|(id, _)| (*id).to_owned());
         let geometry_prev = geometry_before.and_then(|(_, runtime)| runtime);
+        let moved = match event {
+            DaemonEvent::Engine(WsServerMsg::TaskProgress {
+                task_id, save_dir, ..
+            }) if !save_dir.is_empty()
+                && self
+                    .snapshot
+                    .daemon
+                    .task(task_id)
+                    .is_some_and(|task| task.save_dir != *save_dir) =>
+            {
+                Some(task_id)
+            }
+            _ => None,
+        };
         apply_agent_event(&mut self.snapshot, outer);
         let daemon = &self.snapshot.daemon;
 
@@ -345,6 +359,15 @@ impl Projection {
                 }))
             }
         };
+        if let Some(id) = moved
+            && let Some(task) = self.snapshot.daemon.task(id)
+            && let Some(progress) = single
+        {
+            return vec![
+                event_signal(HostEventDto::TaskChanged { task: task.into() }),
+                progress,
+            ];
+        }
         single.into_iter().collect()
     }
 
@@ -697,6 +720,54 @@ mod tests {
         assert_eq!(
             projection.accept(foreign),
             FrameOutcome::Resync(ResyncReason::ForeignService)
+        );
+    }
+
+    #[test]
+    fn progress_only_republishes_an_actual_directory_move() {
+        let mut projection = projection(1, vec![task("a", 1)]);
+        let mut moved = progress("a", 1, 42, "");
+        if let DaemonEvent::Engine(WsServerMsg::TaskProgress { save_dir, .. }) = &mut moved {
+            *save_dir = "/new".into();
+        }
+        let signals = events(projection.accept(daemon_frame(2, moved.clone())));
+        assert!(
+            matches!(&signals[..], [HostEventDto::TaskChanged { task }, HostEventDto::TaskProgress { speed: 42, .. }] if task.save_dir == "/new")
+        );
+        assert!(matches!(
+            only_event(projection.accept(daemon_frame(3, moved))),
+            HostEventDto::TaskProgress { .. }
+        ));
+        assert!(matches!(
+            only_event(projection.accept(daemon_frame(4, progress("a", 1, 35, "")))),
+            HostEventDto::TaskProgress { .. }
+        ));
+        assert_eq!(task_dtos(&projection)[0].save_dir, "/new");
+    }
+
+    #[test]
+    fn game_mode_only_emits_effective_download_cap_changes() {
+        let mut projection = projection(1, Vec::new());
+        let mode = |active, cpu| {
+            AgentEvent::GameModeChanged(fluxdown_protocol::GameModeStatusDto {
+                active,
+                effective_download_limit_bytes: 123,
+                current_cpu_percent: Some(cpu),
+                ..Default::default()
+            })
+        };
+        assert_eq!(projection.snapshot_dto().sections["agent.gameMode"], "0");
+        assert_eq!(
+            section_events(projection.accept(frame(2, mode(true, 10)))),
+            [("agent.gameMode".to_owned(), "123".to_owned())]
+        );
+        assert_eq!(
+            projection.accept(frame(3, mode(true, 80))),
+            FrameOutcome::Applied(Vec::new())
+        );
+        assert_eq!(
+            section_events(projection.accept(frame(4, mode(false, 80)))),
+            [("agent.gameMode".to_owned(), "0".to_owned())]
         );
     }
 

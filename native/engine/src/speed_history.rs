@@ -344,6 +344,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_route_switch_discards_completed_windows_for_only_that_task() {
+        let db = Db::connect("sqlite::memory:").await.expect("db");
+        let mut windows = crate::diagnostic_windows::DiagnosticWindows::default();
+        let start = Instant::now();
+        let other = observe(&db, "other", true, 10, start).await;
+        for i in 0..=3 {
+            let now = start + Duration::from_secs(i * 10);
+            let epoch = observe(&db, "task", true, 10, now).await;
+            windows.observe(now, Some(100 * i as i64), 0, epoch, i == 0);
+        }
+        let now = start + Duration::from_secs(31);
+        assert!(windows.snapshot(now).is_some());
+        db.set_task_auto_route("task", crate::auto_proxy::route::DIRECT)
+            .await
+            .expect("switch");
+        let epoch = observe(&db, "task", true, 10, now).await;
+        windows.observe(now, Some(310), 0, epoch, false);
+        assert!(windows.snapshot(now).is_none());
+        assert_eq!(observe(&db, "other", true, 10, now).await, other);
+    }
+
+    #[tokio::test]
     async fn observe_counts_download_seconds_persists_on_stop_and_resets() {
         let db = Db::connect("sqlite::memory:").await.expect("db");
         db.insert_task(

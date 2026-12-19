@@ -1,6 +1,10 @@
 import type { TFunction } from '../i18n'
-import type { DownloadDiagnosticFinding, DownloadDiagnosticReport, RpcState, ServiceEvent, TaskDto } from './rpc'
+import type { DownloadDiagnosticFinding, DownloadDiagnosticReport, GameModeStatusDto, RpcState, ServiceEvent, TaskDto } from './rpc'
 import { tablesLoading, taskById } from './rpc/apply'
+
+function gameDownloadLimit(mode?: GameModeStatusDto): number {
+  return mode?.active ? mode.effectiveDownloadLimitBytes ?? 0 : 0
+}
 
 /** Only the authenticated agent's daemon owns these ids. Remote task projections are not eligible. */
 export function diagnosticContext(state: RpcState, taskId?: string) {
@@ -14,7 +18,7 @@ export function diagnosticContext(state: RpcState, taskId?: string) {
   return {
     hello, session: snapshot.session, connected: snapshot.daemonConnected,
     loading: tablesLoading(daemon), config: daemon.config.revision, queues: daemon.queues,
-    positions: daemon.queuePositions, gameMode: snapshot.gameMode,
+    positions: daemon.queuePositions, gameLimit: gameDownloadLimit(snapshot.gameMode),
     taskId, createdAt: task?.createdAt, status: task?.status, seeding: task?.seedingStatus,
     fileName: task?.fileName, fileMissing: task?.fileMissing, queueId: task?.queueId,
     route: task?.autoRoute, proxy: task?.proxyUrl, destination: taskId ? task?.saveDir : daemon.runtimeStats.saveDir, url: task?.url,
@@ -26,23 +30,33 @@ export function diagnosticContext(state: RpcState, taskId?: string) {
   }
 }
 
+interface ReviewScope {
+  taskId: string | undefined
+  status: number | undefined
+  destination: string | undefined
+  gameLimit: number
+}
 
-/** These notifications can invalidate an agent review even when the final projected fields compare equal. */
-export function invalidatesReview(frame: ServiceEvent, taskId?: string, status?: number, directory?: string): boolean {
+/** Compare every frame with the original review, not the final projection of a coalesced batch. */
+export function invalidatesReview(frame: ServiceEvent, context: ReviewScope): boolean {
+  const { taskId, status, destination, gameLimit } = context
   if (frame.service === 'agent' && frame.event.type !== 'daemon') {
-    return frame.event.type === 'sessionRevoked' || frame.event.type === 'sessionChanged' || frame.event.type === 'gameModeChanged'
+    if (frame.event.type === 'gameModeChanged') return gameDownloadLimit(frame.event.data) !== gameLimit
+    return frame.event.type === 'sessionRevoked' || frame.event.type === 'sessionChanged'
       || frame.event.type === 'daemonSnapshotReplaced' || frame.event.type === 'daemonConnectionChanged'
   }
   const event = frame.service === 'daemon' ? frame.event : frame.event.type === 'daemon' ? frame.event.data : undefined
   switch (event?.type) {
     case 'snapshotReplaced': case 'tablesReloading': case 'configChanged': case 'queuesChanged': return true
+    case 'runtimeStatsChanged': return !taskId && event.data.saveDir !== destination
     case 'selectionPending': case 'taskChanged': case 'taskDeleted': return event.data.taskId === taskId
     case 'selectionResolved': return taskId !== undefined
     case 'tasksChanged': return !!taskId && event.data.some((task) => task.taskId === taskId)
     case 'tasksDeleted': return !!taskId && event.data.taskIds.includes(taskId)
     case 'engine': return event.data.type === 'tasksSnapshot'
       || (event.data.type === 'taskRouteChanged' && event.data.taskId === taskId)
-      || (event.data.type === 'taskProgress' && event.data.taskId === taskId && (event.data.status !== status || event.data.saveDir !== directory))
+      || (event.data.type === 'taskProgress' && event.data.taskId === taskId
+        && (event.data.status !== status || (event.data.saveDir !== '' && event.data.saveDir !== destination)))
     default: return false
   }
 }

@@ -31,6 +31,8 @@ public enum HostSection {
     public static let agentShell = "agent.shell"
     /// `PowerStatusDto`。
     public static let agentPower = "agent.power"
+    /// `UInt64`：游戏模式生效的下载限速（字节/秒），未生效为 0。
+    public static let agentGameMode = "agent.gameMode"
     /// `CloudNotifyStateDto`：云端推送概览（渠道 / 用量 / 本机上报偏好）；移动端暂不展示。
     public static let agentCloudNotify = "agent.cloudNotify"
     /// `[String: UInt64]`：sourceId → RSS 条目流修订号（变化即应重新 `daemon.rss.getItems`）。
@@ -46,7 +48,7 @@ public enum HostSection {
     public static let all: [String] = [
         agentSession, agentSync, agentCloudConnection, agentPreferences, agentGateway,
         agentRemoteTasks, agentPendingCaptures, agentLinkPairingRequests, agentLinkDiscovered,
-        agentShell, agentPower, agentCloudNotify, daemonRssItemRevisions, daemonPlugins, daemonComponents,
+        agentShell, agentPower, agentGameMode, agentCloudNotify, daemonRssItemRevisions, daemonPlugins, daemonComponents,
         daemonWebhookDeliveries,
     ]
 }

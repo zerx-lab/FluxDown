@@ -330,9 +330,30 @@ impl DaemonSnapshot {
 
     /// 以分页载入的完整任务表替换 `tasks`，并清除 `task_total`（表已完整）。
     pub fn install_tasks(&mut self, tasks: Vec<TaskDto>) {
+        self.invalidate_changed_windows(&tasks);
         self.tasks = tasks;
         self.task_total = None;
         self.settle_task_table();
+    }
+
+    fn invalidate_changed_windows(&mut self, tasks: &[TaskDto]) {
+        if self.tasks.is_empty() || self.task_runtime.is_empty() {
+            return;
+        }
+        self.ensure_index();
+        for task in tasks {
+            if let Some(runtime) = self.task_runtime.get_mut(&task.task_id)
+                && runtime.diagnostic_rates.is_some()
+                && let Some(old) = self
+                    .task_index
+                    .ids
+                    .get(task.task_id.as_str())
+                    .and_then(|&i| self.tasks.get(i))
+                && window_context_changed(old, task)
+            {
+                clear_windows(runtime);
+            }
+        }
     }
 
     /// 以分页载入的队列位置替换 `queue_positions`（按 `order` 升序、名次 = 下标 + 1），并清除
@@ -358,6 +379,7 @@ impl DaemonSnapshot {
     /// 服务端宣告表需重新载入（[`DaemonEvent::TablesReloading`]）：清空对应表并标记待载入。
     fn begin_reload(&mut self, tasks: Option<u64>, queue: Option<u64>) {
         if let Some(total) = tasks {
+            self.task_runtime.values_mut().for_each(clear_windows);
             self.tasks = Vec::new();
             self.reindex_tasks();
             self.task_total = Some(total);
@@ -1060,9 +1082,28 @@ pub fn apply_daemon_event(snapshot: &mut DaemonSnapshot, event: &DaemonEvent) {
     }
 }
 
+fn clear_windows(runtime: &mut crate::TaskRuntimeDto) {
+    runtime.diagnostic_rates = None;
+    runtime.diagnostic_received = false;
+    runtime.diagnostic_no_progress = false;
+    runtime.diagnostic_write_stalled = false;
+    runtime.diagnostic_near_limit_bps = 0;
+}
+
+fn window_context_changed(old: &TaskDto, new: &TaskDto) -> bool {
+    old.properties.download_limit_bps != new.properties.download_limit_bps
+        || old.auto_route != new.auto_route
+        || old.queue_id != new.queue_id
+        || old.status != new.status
+}
+
 fn apply_task_changed(snapshot: &mut DaemonSnapshot, task: &TaskDto) {
     if let Some(existing) = snapshot.task_mut(&task.task_id) {
+        let changed = window_context_changed(existing, task);
         existing.clone_from(task);
+        if changed && let Some(runtime) = snapshot.task_runtime.get_mut(&task.task_id) {
+            clear_windows(runtime);
+        }
     } else {
         snapshot.push_task(task.clone());
     }
@@ -1072,6 +1113,7 @@ fn apply_task_changed(snapshot: &mut DaemonSnapshot, task: &TaskDto) {
 fn apply_engine_message(snapshot: &mut DaemonSnapshot, message: &WsServerMsg) {
     match message {
         WsServerMsg::TasksSnapshot { tasks } => {
+            snapshot.invalidate_changed_windows(tasks);
             snapshot.tasks.clone_from(tasks);
             snapshot.task_total = None;
             snapshot.settle_task_table();
@@ -1166,11 +1208,17 @@ fn apply_engine_message(snapshot: &mut DaemonSnapshot, message: &WsServerMsg) {
             }
         }
         WsServerMsg::TaskQueueChanged { task_id, queue_id } => {
+            if let Some(runtime) = snapshot.task_runtime.get_mut(task_id) {
+                clear_windows(runtime);
+            }
             if let Some(task) = snapshot.task_mut(task_id) {
                 task.queue_id.clone_from(queue_id);
             }
         }
         WsServerMsg::TaskRouteChanged { task_id, route } => {
+            if let Some(runtime) = snapshot.task_runtime.get_mut(task_id) {
+                clear_windows(runtime);
+            }
             if let Some(task) = snapshot.task_mut(task_id) {
                 task.auto_route.clone_from(route);
             }
@@ -1236,6 +1284,7 @@ fn settle_runtime(snapshot: &mut DaemonSnapshot, task_id: &str, status: i32) {
 }
 
 fn zero_runtime_activity(runtime: &mut crate::TaskRuntimeDto) {
+    clear_windows(runtime);
     runtime.active_transfers = Some(0);
     runtime.connected_peers = Some(0);
     for segment in &mut runtime.segments {
@@ -1624,6 +1673,47 @@ mod tests {
                 downloaded_bytes: 100,
             }],
         })
+    }
+
+    #[test]
+    fn changed_policy_and_live_route_drop_old_windows_without_losing_segments()
+    -> Result<(), serde_json::Error> {
+        for path in 0..5 {
+            let mut snapshot = super::DaemonSnapshot::default();
+            let mut task = sample_task("t", 1)?;
+            snapshot.install_tasks(vec![task.clone()]);
+            let mut sample = runtime_sample("t", 1);
+            sample.diagnostic_rates = Some([100; 3]);
+            sample.diagnostic_received = true;
+            sample.diagnostic_near_limit_bps = 111;
+            super::apply_daemon_event(&mut snapshot, &DaemonEvent::TaskRuntimeChanged(sample));
+            super::apply_daemon_event(&mut snapshot, &DaemonEvent::TaskChanged(task.clone()));
+            assert_eq!(snapshot.task_runtime["t"].diagnostic_rates, Some([100; 3]));
+            task.properties.download_limit_bps = 100;
+            match path {
+                0 => super::apply_daemon_event(&mut snapshot, &DaemonEvent::TaskChanged(task)),
+                1 => {
+                    super::apply_daemon_event(&mut snapshot, &DaemonEvent::TasksChanged(vec![task]))
+                }
+                2 => snapshot.install_tasks(vec![task]),
+                3 => super::apply_daemon_event(
+                    &mut snapshot,
+                    &DaemonEvent::Engine(super::WsServerMsg::TasksSnapshot { tasks: vec![task] }),
+                ),
+                _ => super::apply_daemon_event(
+                    &mut snapshot,
+                    &DaemonEvent::Engine(super::WsServerMsg::TaskRouteChanged {
+                        task_id: "t".into(),
+                        route: "direct".into(),
+                    }),
+                ),
+            }
+            let runtime = &snapshot.task_runtime["t"];
+            assert_eq!(runtime.diagnostic_rates, None);
+            assert_eq!(runtime.diagnostic_near_limit_bps, 0);
+            assert_eq!(runtime.segments[0].downloaded_bytes, 10);
+        }
+        Ok(())
     }
 
     #[test]

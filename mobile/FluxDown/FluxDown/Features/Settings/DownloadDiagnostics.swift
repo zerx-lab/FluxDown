@@ -64,10 +64,17 @@ nonisolated struct DiagnosticScope: Equatable {
     let selected: DiagnosticTask?
     let stage: Stage?
     let queues: [TaskQueue]
-    let environmentDirectory: String
+    let environmentDirectory: Directory
+    private let gameLimitGeneration: UInt64
     let active: UInt32
     let pending: UInt32
     let retrying: UInt32
+
+    // 远端文件系统可能区分规范等价但字节不同的路径。
+    nonisolated struct Directory: Equatable {
+        let path: String
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.path.utf8.elementsEqual(rhs.path.utf8) }
+    }
 
     nonisolated struct Stage: Equatable {
         let status: TaskStatus
@@ -76,7 +83,7 @@ nonisolated struct DiagnosticScope: Equatable {
         let rank: Int
         let selection: SelectionRequest?
         let source: String
-        let directory: String
+        let directory: Directory
         let missing: Bool
         let completed: Int64
         let seeding: SeedingStatus
@@ -85,10 +92,12 @@ nonisolated struct DiagnosticScope: Equatable {
 
     @MainActor init(container: AppContainer, selected: DiagnosticTask?) {
         self.init(state: container.store.state, host: container.host.id, generation: container.sessionGeneration,
-                  snapshot: container.store.controlGeneration, switching: container.isSwitching, selected: selected)
+                  snapshot: container.store.controlGeneration, switching: container.isSwitching, selected: selected,
+                  gameLimitGeneration: container.store.gameLimitGeneration)
     }
 
-    init(state: HostState, host: String, generation: UInt64, snapshot: UInt64, switching: Bool, selected: DiagnosticTask?) {
+    init(state: HostState, host: String, generation: UInt64, snapshot: UInt64, switching: Bool,
+         selected: DiagnosticTask?, gameLimitGeneration: UInt64 = 0) {
         hostID = host
         self.generation = generation
         self.snapshot = snapshot
@@ -98,14 +107,15 @@ nonisolated struct DiagnosticScope: Equatable {
         config = state.configRevision
         self.selected = selected
         queues = state.queues
-        environmentDirectory = state.stats.saveDir
+        environmentDirectory = Directory(path: state.stats.saveDir)
+        self.gameLimitGeneration = gameLimitGeneration
         active = state.stats.activeTasks
         pending = state.stats.pendingTasks
         retrying = state.stats.retryPendingTasks
         stage = selected?.resolve(in: state, hostID: host).map { task in
             Stage(status: task.status, route: task.autoRoute, queue: task.queueId, rank: state.queueOrder.rank(of: task.taskId),
                   selection: state.selections.first { $0.taskId == task.taskId }, source: task.url,
-                  directory: task.saveDir, missing: task.fileMissing, completed: task.completedAt,
+                  directory: Directory(path: task.saveDir), missing: task.fileMissing, completed: task.completedAt,
                   seeding: task.seedingStatus, failureRevision: task.offlineFailureRevision)
         }
     }
@@ -230,6 +240,40 @@ nonisolated struct DownloadDiagnosticReport: Decodable {
     }
 }
 
+/// 撤销 RPC 是独立的清理任务。仅用户主动取消时，回执才有权更新当代提示。
+nonisolated struct DiagnosticFeedback {
+    enum Stop { case user, expired, cleanup }
+
+    private(set) var revision: UInt64 = 0
+    var message: String?
+
+    @discardableResult
+    mutating func begin() -> UInt64 {
+        revision &+= 1
+        message = nil
+        return revision
+    }
+
+    mutating func stop(_ reason: Stop) -> UInt64? {
+        begin()
+        switch reason {
+        case .user:
+            message = L("webDiagUnverified")
+            return revision
+        case .expired:
+            message = L("webDiagExpired")
+        case .cleanup:
+            break
+        }
+        return nil
+    }
+
+    mutating func acknowledge(_ receipt: UInt64?, success: Bool) {
+        guard receipt == revision else { return }
+        message = L(success ? "webDiagCancelled" : "webDiagCancelFailed")
+    }
+}
+
 @MainActor @Observable
 final class DownloadDiagnostics {
     private(set) var scope: DiagnosticScope?
@@ -237,11 +281,12 @@ final class DownloadDiagnostics {
     private(set) var collectedAt: Date?
     private(set) var pending: DownloadDiagnosticPlan?
     private(set) var running = false
-    private(set) var message: String?
+    private var feedback = DiagnosticFeedback()
+    var message: String? { feedback.message }
     @ObservationIgnored private var operation: Task<Void, Never>?
     @ObservationIgnored private var ticket: String?
     @ObservationIgnored private var owner: (any HostSession)?
-    @ObservationIgnored private var revision: UInt64 = 0
+    private var revision: UInt64 { feedback.revision }
     @ObservationIgnored private var recheck: String?
 
     var busy: Bool { running || pending != nil }
@@ -249,38 +294,41 @@ final class DownloadDiagnostics {
     var accessDenied: Bool { scope == nil && message != nil }
 
     func invalidate() {
-        cancel(reportFailure: false)
+        stop(.cleanup)
         recheck = nil
         scope = nil
         owner = nil
         report = nil
         collectedAt = nil
-        message = nil
     }
 
-    func cancel(reportFailure: Bool = true) {
-        revision &+= 1
+    func cancel() {
+        guard ticket != nil else { return }
+        stop(.user)
+    }
+
+    private func stop(_ reason: DiagnosticFeedback.Stop) {
+        let receipt = feedback.stop(reason)
         operation?.cancel()
         operation = nil
-        if let ticket, let owner { revoke(ticket, on: owner, reportFailure: reportFailure) }
-        if reportFailure && running && ticket != nil { message = L("webDiagUnverified") }
+        if let ticket, let owner { revoke(ticket, on: owner, receipt: receipt) }
         ticket = nil
         pending = nil
         running = false
     }
 
-    private func revoke(_ ticket: String, on session: any HostSession, reportFailure: Bool) {
+    private func revoke(_ ticket: String, on session: any HostSession, receipt: UInt64? = nil) {
         // 断线后旧会话可能已经关闭，不能把撤销请求重放到新会话。
-        let version = revision
         Task { [weak self] in
+            let success: Bool
             do {
                 try await session.callVoid(HostMethod.agentDownloadDiagnosticsCancel, params: ["ticket": ticket])
-                guard reportFailure, let self, version == revision, owner === session, !running else { return }
-                message = L("webDiagCancelled")
+                success = true
             } catch {
-                guard reportFailure, let self, version == revision, owner === session else { return }
-                message = L("webDiagCancelFailed")
+                success = false
             }
+            guard let receipt, let self, owner === session else { return }
+            feedback.acknowledge(receipt, success: success)
         }
     }
 
@@ -292,11 +340,7 @@ final class DownloadDiagnostics {
         let previous = self.scope
         let previousCode = recheck ?? report?.blockingCode
         invalidate()
-        if let previous, previous.hostID == scope.hostID, previous.generation == scope.generation,
-           previous.snapshot == scope.snapshot, previous.selected == scope.selected, scope.canRead,
-           previous.stage?.directory == scope.stage?.directory, previous.stage?.source == scope.stage?.source,
-           !Self.needsDirectoryCheck(previousCode ?? "") ||
-               (previous.config == scope.config && previous.environmentDirectory == scope.environmentDirectory) {
+        if let previous, let previousCode, Self.canRecheck(previousCode, from: previous, to: scope) {
             recheck = previousCode
         }
         self.scope = scope
@@ -322,17 +366,25 @@ final class DownloadDiagnostics {
     private func accept(_ result: DownloadDiagnosticReport) {
         running = false
         guard result.matches(taskID: scope?.selected?.id) else {
-            message = L("mobileDownloadDiagFailed")
+            feedback.message = L("mobileDownloadDiagFailed")
             return
         }
         report = result
         collectedAt = Date()
         if let code = recheck {
-            message = Self.recheckMessage(code, in: result)
+            feedback.message = Self.recheckMessage(code, in: result)
             if !Self.needsDirectoryCheck(code) || result.findings.contains(where: { $0.code == "directoryOk" && $0.level == "ok" }) {
                 recheck = nil
             }
         }
+    }
+
+    static func canRecheck(_ code: String, from previous: DiagnosticScope, to scope: DiagnosticScope) -> Bool {
+        previous.hostID == scope.hostID && previous.generation == scope.generation &&
+            previous.snapshot == scope.snapshot && previous.selected == scope.selected && scope.canRead &&
+            previous.stage?.directory == scope.stage?.directory && previous.stage?.source == scope.stage?.source &&
+            (!needsDirectoryCheck(code) ||
+                (previous.config == scope.config && previous.environmentDirectory == scope.environmentDirectory))
     }
 
     private static func needsDirectoryCheck(_ code: String) -> Bool {
@@ -368,9 +420,8 @@ final class DownloadDiagnostics {
               scope.stage?.status == .failed || scope.stage?.status == .paused,
               report?.findings.contains(where: { $0.known && $0.code == code && $0.action == "retry" }) == true,
               valid(revision, container) else { return }
-        let version = revision
+        let version = feedback.begin()
         running = true
-        message = nil
         recheck = code
         operation = Task {
             guard valid(version, container) else { return }
@@ -390,9 +441,14 @@ final class DownloadDiagnostics {
         running = false
         if let error = error as? HostError, error.code == .unauthorized {
             invalidate()
-            message = L("mobileHostRepairNeeded")
+            feedback.message = L("mobileHostRepairNeeded")
         } else {
-            message = L("mobileDownloadDiagFailed")
+            if let error = error as? HostError, error.code == .unavailable, !error.retryable {
+                report = nil
+                collectedAt = nil
+                recheck = nil
+            }
+            feedback.message = L("mobileDownloadDiagFailed")
         }
     }
 
@@ -403,17 +459,16 @@ final class DownloadDiagnostics {
 
     func plan(_ check: DiagnosticCheck, container: AppContainer) {
         guard !busy, let session = owner, let report, report.offers(check), valid(revision, container) else { return }
-        let version = revision
+        let version = feedback.begin()
         running = true
-        message = nil
         operation = Task {
             guard valid(version, container) else { return }
             do {
                 let request = PlanRequest(reportId: report.reportId, checks: [check.rawValue])
                 let plan: DownloadDiagnosticPlan = try await session.call(HostMethod.agentDownloadDiagnosticsPlan, params: request)
                 guard valid(version, container), plan.confirms(check) else {
-                    revoke(plan.ticket, on: session, reportFailure: false)
-                    if valid(version, container) { running = false; message = L("mobileDownloadDiagFailed") }
+                    revoke(plan.ticket, on: session)
+                    if valid(version, container) { running = false; feedback.message = L("mobileDownloadDiagFailed") }
                     return
                 }
                 running = false
@@ -421,8 +476,7 @@ final class DownloadDiagnostics {
                 ticket = plan.ticket
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
                 if valid(version, container), pending != nil {
-                    cancel()
-                    message = L("webDiagExpired")
+                    stop(.expired)
                 }
             } catch {
                 guard valid(version, container) else { return }
@@ -433,7 +487,7 @@ final class DownloadDiagnostics {
 
     func run(_ plan: DownloadDiagnosticPlan, container: AppContainer) {
         guard !running, let session = owner, pending?.ticket == plan.ticket, valid(revision, container) else { return }
-        let version = revision
+        let version = feedback.begin()
         operation?.cancel()
         pending = nil
         running = true
@@ -447,7 +501,7 @@ final class DownloadDiagnostics {
                 accept(result)
             } catch {
                 guard valid(version, container) else { return }
-                cancel()
+                stop(.cleanup)
                 failure(error)
             }
         }

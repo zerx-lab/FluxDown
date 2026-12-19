@@ -82,7 +82,7 @@ export function DownloadDiagnostics({ initialTaskId, showEnvironment }: { initia
     session.current = active
     queueMicrotask(() => void active.snapshot())
     const unsubscribe = subscribeServiceEvents(({ event }) => {
-      if (!invalidatesReview(event, taskId, context.status, context.destination)) return
+      if (!invalidatesReview(event, context)) return
       active.dispose()
       const daemon = event.service === 'daemon' ? event.event : event.event.type === 'daemon' ? event.event.data : undefined
       if (taskId && ((daemon?.type === 'taskDeleted' && daemon.data.taskId === taskId)

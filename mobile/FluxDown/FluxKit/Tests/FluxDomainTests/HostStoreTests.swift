@@ -142,6 +142,18 @@ struct HostStoreTests {
         #expect(st.tasks.count == 1)
     }
 
+    @Test func progressPreservesDirectoryUntilFullTaskChange() {
+        let s = store()
+        var download = task("a", .downloading)
+        s.apply(snapshot([download]))
+        s.apply(progress("a", .downloading, speed: 100))
+        s.flush()
+        #expect(s.state.task("a")?.saveDir == "/d")
+        download.saveDir = #"\\nas\下载  目录"#
+        s.apply(.event(.taskChanged(download)))
+        #expect(s.state.task("a")?.saveDir == download.saveDir)
+    }
+
     @Test func highFrequencyProgressIsCoalescedIntoOnePublish() {
         let s = store()
         s.apply(snapshot([task("a", .downloading)]))

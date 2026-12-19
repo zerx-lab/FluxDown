@@ -45,6 +45,23 @@ internal class HostReport(
 
 internal class DiagnosticPrompt(val title: String, val message: String, val confirm: () -> Unit)
 
+internal class DiagnosticFailure(val notice: Int, val retireReport: Boolean = false)
+
+internal fun diagnosticFailure(error: HostException, taskId: String?): DiagnosticFailure = when (error.code) {
+    HostErrorCode.Conflict -> DiagnosticFailure(R.string.androidDiagExpired, retireReport = true)
+    HostErrorCode.NotFound -> DiagnosticFailure(
+        if (taskId != null) R.string.androidDiagMissing else R.string.androidDiagFailed, retireReport = true,
+    )
+    HostErrorCode.Unauthorized -> DiagnosticFailure(R.string.androidDiagOffline, retireReport = true)
+    HostErrorCode.Unavailable -> if (error.retryable) {
+        DiagnosticFailure(R.string.androidDiagOffline)
+    } else {
+        DiagnosticFailure(R.string.androidDiagExpired, retireReport = true)
+    }
+    HostErrorCode.Unsupported -> DiagnosticFailure(R.string.androidDiagLegacy)
+    else -> DiagnosticFailure(R.string.androidDiagFailed)
+}
+
 /** One page/scope generation. All RPCs, including cancellation, use the original session. */
 @Stable
 internal class DiagnosticsModel(
@@ -94,15 +111,11 @@ internal class DiagnosticsModel(
                 if (current()) block()
             } catch (e: HostException) {
                 if (current()) {
-                    notice = when (e.code) {
-                        HostErrorCode.Conflict -> R.string.androidDiagExpired
-                        HostErrorCode.NotFound -> if (taskId != null) R.string.androidDiagMissing else R.string.androidDiagFailed
-                        HostErrorCode.Unauthorized, HostErrorCode.Unavailable -> R.string.androidDiagOffline
-                        HostErrorCode.Unsupported -> R.string.androidDiagLegacy
-                        else -> R.string.androidDiagFailed
-                    }
-                    if (e.code == HostErrorCode.Unauthorized || e.code == HostErrorCode.Conflict || e.code == HostErrorCode.NotFound) {
+                    val failure = diagnosticFailure(e, taskId)
+                    notice = failure.notice
+                    if (failure.retireReport) {
                         report = null
+                        collectedAt = null
                         host = null
                     }
                 }
@@ -122,7 +135,7 @@ internal class DiagnosticsModel(
         accept(result, null)
     }
 
-    private fun accept(result: JsonValue, performed: DownloadCheck?) {
+    private fun accept(result: JsonValue, performed: DownloadPlan?) {
         if (!current()) return
         val next = DownloadReport.decode(result, taskId) { context.stringByKey("downloadDiag_$it") != null }
             ?: throw HostException(HostErrorCode.Internal)
@@ -159,7 +172,7 @@ internal class DiagnosticsModel(
         perform {
             try {
                 val result = owner.callJson(HostMethod.agentDownloadDiagnosticsRun, pending.params())
-                if (pending === plan) accept(result, pending.check)
+                if (pending === plan) accept(result, pending)
             } catch (cancelled: CancellationException) {
                 if (pending === plan) cancelTicket(pending)
                 throw cancelled

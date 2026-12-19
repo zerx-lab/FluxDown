@@ -13,6 +13,8 @@ import com.fluxdown.core.model.QueueOrderEntry
 import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskRuntime
 import com.fluxdown.core.model.TaskStatus
+import com.fluxdown.core.protocol.HostSection
+import com.fluxdown.core.protocol.downloadContext
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -68,6 +70,60 @@ class HostStoreTest {
         assertFalse(refreshed.isCompleted)
         s.apply(current)
         assertEquals(Connection.Live, withTimeout(1_000) { refreshed.await() }.connection)
+    }
+
+    @Test
+    fun daemonReconnectRetiresBothScopesWithoutWakingSnapshotWaiters() = runTest {
+        val s = store()
+        s.apply(snapshot(task("a", TaskStatus.Downloading)))
+        val before = s.state.value
+        s.apply(HostSignal.Event(HostEvent.DaemonConnectionChanged(false)))
+        val disconnected = s.state.value
+        s.apply(HostSignal.Event(HostEvent.DaemonConnectionChanged(true)))
+        val after = s.state.value
+        assertEquals(Connection.Live, disconnected.connection)
+        assertEquals(before.snapshotGeneration, after.snapshotGeneration)
+        for (id in listOf(null, "a")) {
+            assertFalse(before.downloadContext(id) == disconnected.downloadContext(id))
+            assertFalse(disconnected.downloadContext(id) == after.downloadContext(id))
+            assertFalse(before.downloadContext(id) == after.downloadContext(id))
+        }
+    }
+
+    @Test
+    fun onlyChangedEffectiveGameLimitRetiresDiagnosticsEvenAcrossFastReverts() = runTest {
+        val s = store()
+        s.apply(snapshot(task("a", TaskStatus.Downloading)))
+        val before = s.state.value
+        fun limit(value: String) = HostSignal.Event(HostEvent.SectionChanged(HostSection.agentGameMode, value))
+        s.apply(limit("0"))
+        assertEquals(before.downloadContext("a"), s.state.value.downloadContext("a"))
+        s.apply(limit("18446744073709551615"))
+        val limited = s.state.value
+        assertFalse(before.downloadContext(null) == limited.downloadContext(null))
+        s.apply(limit("18446744073709551615"))
+        assertEquals(limited.downloadContext("a"), s.state.value.downloadContext("a"))
+        s.apply(limit("0"))
+        assertFalse(before.downloadContext("a") == s.state.value.downloadContext("a"))
+    }
+
+    @Test
+    fun progressKeepsDirectoryAndOnlyTheChangedTargetRetiresDiagnostics() = runTest {
+        val s = store()
+        val original = task("a", TaskStatus.Downloading)
+        s.apply(snapshot(original))
+        val before = s.state.value
+        s.apply(progress("a", TaskStatus.Downloading, 99))
+        advanceUntilIdle()
+        assertEquals(before.downloadContext("a"), s.state.value.downloadContext("a"))
+        s.apply(HostSignal.Event(HostEvent.RuntimeStatsChanged(RuntimeStats(saveDir = "/default"))))
+        advanceUntilIdle()
+        val changed = s.state.value
+        assertFalse(before.downloadContext(null) == changed.downloadContext(null))
+        assertEquals(before.downloadContext("a"), changed.downloadContext("a"))
+        s.apply(HostSignal.Event(HostEvent.TaskChanged(original.copy(saveDir = "/other"))))
+        assertFalse(changed.downloadContext("a") == s.state.value.downloadContext("a"))
+        assertEquals(changed.downloadContext(null), s.state.value.downloadContext(null))
     }
 
     @Test
