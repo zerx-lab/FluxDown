@@ -303,6 +303,11 @@ impl Run<'_> {
             (None, None) => Vec::new(),
             _ => return Err(invalid("audio track changed")),
         };
+        // A final static window can be completely local. Expired init URLs
+        // cannot affect decoding unless we append more media.
+        if pictures.peek().is_none() && sound.is_empty() {
+            return Ok(());
+        }
         // Validate both committed tracks before either can advance.
         let deadline = video.deadline(audio.as_ref());
         video.verify_init(self, &plan.video, deadline).await?;

@@ -321,6 +321,43 @@ async fn preserve_then_resume_static_uses_saved_quality_and_absolute_watermark()
 }
 
 #[tokio::test]
+async fn static_tail_without_new_media_can_finish_after_init_expires() {
+    let f = Fixture::new().await;
+    let count = AtomicUsize::new(0);
+    let (addr, hits) = serve(Arc::new(move |req| match request_target(req) {
+        "/m.mpd" => {
+            let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+            (200, mpd(first, 0, 0, false, "one").into_bytes())
+        }
+        "/v-init" if count.load(Ordering::SeqCst) == 1 => (200, b"init".to_vec()),
+        "/v-0?sig=one" => (200, b"one".to_vec()),
+        _ => (403, vec![]),
+    }))
+    .await;
+    let url = format!("http://{addr}/m.mpd");
+    let mut p = f.params(&url, false);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    p.progress_tx = tx;
+    let token = p.cancel_token.clone();
+    let control = Control::new(TASK);
+    tokio::join!(run_dash_download_with_identity(p, None, &control), async {
+        while let Some(update) = rx.recv().await {
+            if update.status == 1 && update.downloaded_bytes == 7 {
+                control.preserve();
+                token.cancel();
+            }
+        }
+    });
+    assert_eq!(std::fs::read(f.partial()).unwrap(), b"initone");
+    run_dash_download(f.params(&url, true)).await;
+    f.completed(b"initone").await;
+    assert_eq!(
+        hit_targets(&hits),
+        ["/m.mpd", "/v-init", "/v-0?sig=one", "/m.mpd"]
+    );
+}
+
+#[tokio::test]
 async fn signed_init_rotation_checks_content_on_refresh_and_same_url_resume() {
     let f = Fixture::new().await;
     let count = AtomicUsize::new(0);

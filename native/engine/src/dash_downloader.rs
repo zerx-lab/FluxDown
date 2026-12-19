@@ -4049,15 +4049,9 @@ mod tests {
     }
 
     fn scratch_dir(tag: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
-        let dir = std::env::temp_dir().join(format!(
-            "fluxdown_dash_{tag}_{}_{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("create DASH fixture directory");
+        let id = uuid::Uuid::new_v4();
+        let dir = std::env::temp_dir().join(format!("fluxdown_dash_{tag}_{id}"));
+        std::fs::create_dir(&dir).expect("create DASH fixture directory");
         dir
     }
 
