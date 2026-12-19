@@ -3575,6 +3575,9 @@ async fn patch_config(
             .iter()
             .map(|(key, value)| (key.clone(), value.clone())),
     );
+    if let Some(raw) = values.get(fluxdown_engine::bt_file_rule::KEY) {
+        fluxdown_engine::bt_file_rule::Policy::parse(raw).map_err(ActorError::InvalidArgument)?;
+    }
     if let Some(raw) = values.get(fluxdown_engine::proxy_rules::PROXY_RULES_KEY)
         && let Some(first) = fluxdown_engine::proxy_rules::validate(raw).first()
     {
@@ -3813,6 +3816,7 @@ fn create_task_outcome(outcome: BatchItemOutcome) -> CreateTaskOutcome {
                 | CreateRejection::InvalidThunderLink(_) => "url",
                 CreateRejection::InvalidChecksum(_) => "checksum",
                 CreateRejection::InvalidHeaders(_) => "headers",
+                CreateRejection::InvalidBtRule => "bt_file_rule_policy",
             };
             CreateTaskOutcome {
                 task_id: None,
@@ -4879,6 +4883,24 @@ mod tests {
             Ok(_) => panic!("unexpected actor result"),
             Err(error) => panic!("patch failed: {error}"),
         };
+        // An invalid rule must not partially commit other settings in the same patch.
+        assert!(matches!(
+            execute_operation(
+                patch(&[("bt_guard_enabled", "false"), ("bt_file_rule_policy", "{}")]),
+                &mut engine,
+                &events
+            )
+            .await,
+            Err(ActorError::InvalidArgument(_))
+        ));
+        assert_eq!(
+            engine
+                .db
+                .get_config("bt_guard_enabled")
+                .await
+                .expect("read guard"),
+            None
+        );
         let first = revision_of(
             execute_operation(
                 patch(&[

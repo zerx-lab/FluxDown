@@ -84,6 +84,8 @@
 
 ## BT / eD2K
 
+- **磁力恢复不能丢失已知私种身份**：本项目 librqbit 的私种做种端忽略 `ut_metadata` 请求。没有元数据时不能保证裸磁力可用；一旦取得种子，恢复必须核对原磁力并复用已验证元数据，不能当作未知磁力再次追加 tracker。见 `native/engine/tests/engine/bt_ops/rule_restart.rs`。
+
 另见 AGENTS.md §4：BT 判定只认 `magnet:` 与 `torrent-file://`、「复制链接」读 `origin_url`、`dht.json` 撞端口排除区间。
 
 - **BT 内部摘挂不能清手动 HTTP 源登记**：文件选择窗改保存目录时，同一 worker 直接重进下载，不再经 manager 从 DB 登记；`SharedBtSession::delete_task` 只摘句柄，永久删除任务才清登记。应用已保存来源与发布句柄须与用户添加互斥，否则容量拒绝会被当成已应用 → `bt_downloader.rs::{store_handle,save_web_seed}`。

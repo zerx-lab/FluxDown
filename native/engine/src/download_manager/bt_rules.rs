@@ -1,0 +1,472 @@
+//! A rule is captured once at admission. Only the actor may turn a pending
+//! snapshot into a durable choice; the worker cannot start a live torrent first.
+use crate::bt_file_rule::{KEY, Policy};
+use crate::db::{Db, DbError};
+use serde::{Deserialize, Serialize};
+
+#[cfg(test)]
+#[cfg(feature = "bt")]
+mod interactive_tests;
+#[cfg(test)]
+#[cfg(feature = "bt")]
+mod storage_tests;
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Identity {
+    v1: Option<String>,
+    v2: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    policy: Policy,
+    import: bool,
+    revision: u64,
+    verified: Option<Identity>,
+    result: Outcome,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum Outcome {
+    Pending,
+    Selected,
+    NoMatch,
+    Changed,
+}
+
+#[cfg(feature = "bt")]
+impl Outcome {
+    fn rejection(&self) -> Option<&'static str> {
+        match self {
+            Self::NoMatch => Some("bt_rule_no_match"),
+            Self::Changed => Some("bt_rule_changed"),
+            _ => None,
+        }
+    }
+}
+
+pub(super) async fn current_policy(db: &Db) -> Result<Option<Policy>, DbError> {
+    db.get_config(KEY)
+        .await?
+        .map(|raw| Policy::parse(&raw).map_err(DbError::InvalidConfig))
+        .transpose()
+        .map(|p| p.filter(|p| p.enabled))
+}
+
+pub(super) fn new_state(
+    policy: Option<&Policy>,
+    import: bool,
+) -> Result<String, serde_json::Error> {
+    match policy {
+        Some(policy) => serde_json::to_string(&Snapshot {
+            policy: policy.clone(),
+            import,
+            revision: 1,
+            verified: None,
+            result: Outcome::Pending,
+        }),
+        None => Ok(String::new()),
+    }
+}
+
+#[cfg(feature = "bt")]
+pub(super) use runtime::{Decision, admission, run};
+
+#[cfg(feature = "bt")]
+mod runtime {
+    use super::super::{DownloadManager, TaskDone, TaskDonePhase, publish_task_failure};
+    use super::{Db, DbError, Identity, KEY, Outcome, Policy, Snapshot, current_policy};
+    use crate::bt_downloader::{self, BtDownloadParams, TorrentSource};
+    use crate::downloader::DownloadError;
+    use crate::selection::{BtFileChoice, SelectionOutcome};
+    use std::sync::Mutex;
+    use tokio::sync::{mpsc, oneshot};
+
+    fn invalid(reason: impl ToString) -> DbError {
+        DbError::InvalidConfig(reason.to_string())
+    }
+
+    fn decode(raw: &str) -> Result<Snapshot, DbError> {
+        let s: Snapshot = serde_json::from_str(raw).map_err(invalid)?;
+        if !s.policy.enabled || s.revision == 0 || (!s.import && s.result.rejection().is_some()) {
+            return Err(invalid("invalid BT rule state"));
+        }
+        Ok(s)
+    }
+
+    pub(in crate::download_manager) struct Admission {
+        pub(in crate::download_manager) indices: Vec<i32>,
+        pub(in crate::download_manager) all: bool,
+        pending: Option<(String, Snapshot)>,
+        verified_magnet: Option<Vec<u8>>,
+        cached_metadata: Option<crate::bt_rule_metadata::Metadata>,
+    }
+
+    impl Admission {
+        pub(in crate::download_manager) fn source(
+            &mut self,
+            original: TorrentSource,
+        ) -> TorrentSource {
+            self.verified_magnet
+                .take()
+                .map_or(original, TorrentSource::TorrentFileBytes)
+        }
+
+        pub(in crate::download_manager) fn needs_decision(&self) -> bool {
+            self.pending.is_some()
+        }
+    }
+
+    pub(in crate::download_manager) async fn admission(
+        db: &Db,
+        id: &str,
+    ) -> Result<Admission, DbError> {
+        let (raw, value): (String, String) =
+            sqlx::query_as("SELECT bt_rule_state, bt_selected_files FROM tasks WHERE id = $1")
+                .bind(id)
+                .fetch_one(db.pool())
+                .await?;
+        let mut verified_magnet = None;
+        let mut cached_metadata = None;
+        let pending = if raw.is_empty() {
+            None
+        } else {
+            let snapshot = decode(&raw)?;
+            if snapshot.result.rejection().is_none() {
+                let url: String = sqlx::query_scalar("SELECT url FROM tasks WHERE id=$1")
+                    .bind(id)
+                    .fetch_one(db.pool())
+                    .await?;
+                if super::super::is_magnet(&url) {
+                    verified_magnet = db.load_torrent_file_bytes(id).await?;
+                    if let Some(bytes) = &verified_magnet {
+                        let metadata =
+                            crate::bt_rule_metadata::inspect(bytes, Some(&url)).map_err(invalid)?;
+                        if matches!(snapshot.result, Outcome::Pending) {
+                            cached_metadata = Some(metadata);
+                        }
+                    } else if snapshot.verified.is_some() {
+                        return Err(invalid("missing verified magnet metadata"));
+                    }
+                }
+            }
+            match snapshot.result {
+                Outcome::Pending if value.is_empty() => Some((raw, snapshot)),
+                Outcome::Selected if !value.is_empty() => None,
+                _ => {
+                    return Err(invalid(
+                        snapshot
+                            .result
+                            .rejection()
+                            .unwrap_or("inconsistent BT rule state"),
+                    ));
+                }
+            }
+        };
+        let all = value == "all";
+        let indices = if all || value.is_empty() {
+            Vec::new()
+        } else {
+            Db::decode_bt_indices(&value)?
+        };
+        Ok(Admission {
+            indices,
+            all,
+            pending,
+            verified_magnet,
+            cached_metadata,
+        })
+    }
+
+    /// The only acknowledgement allowing a metadata-only worker to start payload I/O.
+    #[derive(Debug)]
+    pub struct Decision {
+        before: String,
+        submission: Mutex<Option<Submission>>,
+    }
+
+    #[derive(Debug)]
+    struct Submission {
+        identity: Identity,
+        choice: Option<BtFileChoice>,
+        reply: oneshot::Sender<Result<Option<BtFileChoice>, DbError>>,
+    }
+
+    impl DownloadManager {
+        pub(in crate::download_manager) async fn bt_admission(
+            &self,
+            id: &str,
+        ) -> Option<Admission> {
+            match admission(&self.db, id).await {
+                Ok(a) => Some(a),
+                Err(error) => {
+                    let message = match &error {
+                        DbError::InvalidConfig(reason) => reason.clone(),
+                        _ => format!("read BT selection: {error:#}"),
+                    };
+                    super::super::persist_task_failure(id, message, &self.db, &self.progress_tx)
+                        .await;
+                    None
+                }
+            }
+        }
+
+        /// Return the decision revision and stable rejection code for a folder import.
+        pub async fn bt_rule_rejection(
+            &self,
+            id: &str,
+        ) -> Result<Option<(u64, &'static str)>, DbError> {
+            let Some(raw) = self.import_state(id).await? else {
+                return Ok(None);
+            };
+            let state = decode(&raw)?;
+            Ok(state
+                .result
+                .rejection()
+                .map(|reason| (state.revision, reason)))
+        }
+
+        async fn import_state(&self, id: &str) -> Result<Option<String>, DbError> {
+            Ok(sqlx::query_scalar(
+                "SELECT bt_rule_state FROM tasks WHERE id = $1 AND bt_rule_state <> ''",
+            )
+            .bind(id)
+            .fetch_optional(self.db.pool())
+            .await?)
+        }
+
+        /// Explicitly reconsider a rejected import using today's enabled policy.
+        /// A stale receipt cannot consume a later refusal or create a second task.
+        pub async fn retry_bt_rule_import(
+            &mut self,
+            id: &str,
+            expected_revision: u64,
+        ) -> Result<bool, DbError> {
+            if self.active_tasks.contains_key(id) || self.pending_pauses.contains_key(id) {
+                return Ok(false);
+            }
+            let Some(raw) = self.import_state(id).await? else {
+                return Ok(false);
+            };
+            let mut s = decode(&raw)?;
+            if !s.import || s.revision != expected_revision || s.result.rejection().is_none() {
+                return Ok(false);
+            }
+            let Some(policy) = current_policy(&self.db).await? else {
+                return Ok(false);
+            };
+            s.policy = policy;
+            s.revision = s
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| invalid("BT decision revision overflow"))?;
+            s.result = Outcome::Pending;
+            let changed = sqlx::query("UPDATE tasks SET bt_rule_state=$1,status=2,error_message='' WHERE id=$2 AND bt_rule_state=$3 AND bt_selected_files='' AND status IN (2,4)")
+                .bind(serde_json::to_string(&s).map_err(invalid)?).bind(id).bind(raw)
+                .execute(self.db.pool()).await?.rows_affected();
+            if changed != 1 {
+                return Ok(false);
+            }
+            self.resume_task(id).await;
+            Ok(true)
+        }
+
+        pub(in crate::download_manager) async fn commit_bt_rule(
+            &mut self,
+            id: &str,
+            generation: u64,
+            decision: &Decision,
+        ) {
+            let Some(submission) = decision
+                .submission
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            else {
+                return;
+            };
+            let live = self
+                .active_tasks
+                .get(id)
+                .is_some_and(|entry| entry.generation == generation && !entry.token.is_cancelled());
+            let result = if live {
+                self.store_bt_rule(
+                    id,
+                    &decision.before,
+                    submission.identity,
+                    submission.choice.as_ref(),
+                )
+                .await
+                .map(|accepted| if accepted { submission.choice } else { None })
+            } else {
+                Ok(None)
+            };
+            if submission.reply.send(result).is_err() {
+                tracing::debug!("BT decision worker exited");
+            }
+        }
+
+        pub(super) async fn store_bt_rule(
+            &self,
+            id: &str,
+            before: &str,
+            identity: Identity,
+            choice: Option<&BtFileChoice>,
+        ) -> Result<bool, DbError> {
+            let mut state = decode(before)?;
+            if state
+                .verified
+                .as_ref()
+                .is_some_and(|prior| prior != &identity)
+            {
+                return Err(invalid("BT metadata identity changed since prior decision"));
+            }
+            state.verified = Some(identity);
+            let Some(choice) = choice else {
+                self.db.update_task_status(id, 2, "").await?;
+                self.emit_progress_from_db(id, 2, 0, "", 0).await;
+                return Ok(false);
+            };
+            // Reserve the SQLite writer before reading the current rule. A
+            // deferred read cannot upgrade if another writer commits meanwhile.
+            let mut tx = self.db.begin_write().await?;
+            let unchanged = if state.import {
+                let raw: Option<String> =
+                    sqlx::query_scalar("SELECT value FROM config WHERE key=$1")
+                        .bind(KEY)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                raw.is_some_and(|s| Policy::parse(&s).is_ok_and(|policy| policy == state.policy))
+            } else {
+                true
+            };
+            state.result = if !unchanged {
+                Outcome::Changed
+            } else if choice.indices.is_empty() {
+                Outcome::NoMatch
+            } else {
+                Outcome::Selected
+            };
+            let encoded = serde_json::to_string(&state).map_err(invalid)?;
+            let changed = if let Some(code) = state.result.rejection() {
+                sqlx::query("UPDATE tasks SET bt_rule_state=$1,status=4,error_message=$2 WHERE id=$3 AND bt_rule_state=$4 AND bt_selected_files='' AND status IN (0,1,5)")
+                    .bind(encoded).bind(code).bind(id).bind(before).execute(&mut *tx).await?
+            } else {
+                let indices = choice
+                    .indices
+                    .iter()
+                    .map(i32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                sqlx::query("UPDATE tasks SET bt_rule_state=$1,bt_selected_files=$2,save_dir=COALESCE($3,save_dir),bt_custom_name=COALESCE($4,bt_custom_name) WHERE id=$5 AND bt_rule_state=$6 AND bt_selected_files='' AND status IN (0,1,5)")
+                    .bind(encoded).bind(indices).bind(choice.save_dir.as_deref()).bind(choice.custom_name.as_deref())
+                    .bind(id).bind(before).execute(&mut *tx).await?
+            };
+            if changed.rows_affected() != 1 {
+                return Err(invalid("BT task changed before selection commit"));
+            }
+            tx.commit().await?;
+            if let Some(reason) = state.result.rejection() {
+                publish_task_failure(id, reason.to_owned(), &self.progress_tx).await;
+                return Ok(false);
+            }
+            Ok(true)
+        }
+    }
+
+    pub(in crate::download_manager) async fn run(
+        mut p: BtDownloadParams,
+        admission: Admission,
+        done: &mpsc::Sender<TaskDone>,
+        generation: u64,
+    ) -> Result<(), DownloadError> {
+        let Some((before, snapshot)) = admission.pending else {
+            return bt_downloader::run_bt_download(p).await;
+        };
+        let resolved =
+            bt_downloader::resolve_rule_metadata(&mut p, admission.cached_metadata).await?;
+        let files = &resolved.metadata.files;
+        let indices = snapshot.policy.suggested(files);
+        let choice = if snapshot.import {
+            Some(BtFileChoice {
+                indices,
+                ..Default::default()
+            })
+        } else if files.len() == 1 {
+            Some(BtFileChoice {
+                indices: vec![files[0].index],
+                ..Default::default()
+            })
+        } else {
+            let outcome = tokio::select! {
+                biased;
+                () = p.cancel_token.cancelled() => return Err(DownloadError::Cancelled),
+                value = p.selector.select_bt_files_with_rule(&p.task_id,files,&p.save_dir,&indices) => value,
+            };
+            match outcome {
+                SelectionOutcome::UserChose(mut choice) if !choice.indices.is_empty() => {
+                    let mut valid: std::collections::HashSet<_> =
+                        files.iter().map(|f| f.index).collect();
+                    if !choice.indices.iter().all(|index| valid.remove(index)) {
+                        None
+                    } else {
+                        choice.custom_name =
+                            bt_downloader::accepted_custom_name(choice.custom_name.as_deref());
+                        if let Some(dir) = choice.save_dir.as_mut() {
+                            if !std::path::Path::new(dir).is_absolute() || dir.contains('\0') {
+                                return Err(DownloadError::Other(
+                                    "invalid BT save directory".into(),
+                                ));
+                            }
+                            *dir = bt_downloader::normalize_save_dir(dir);
+                            bt_downloader::prepare_selection_dir(&p.task_id, &p.save_dir, dir)
+                                .await?;
+                        }
+                        Some(choice)
+                    }
+                }
+                _ => None,
+            }
+        };
+        let (reply, rx) = oneshot::channel();
+        let decision = Decision {
+            before,
+            submission: Mutex::new(Some(Submission {
+                identity: Identity {
+                    v1: resolved.metadata.v1,
+                    v2: resolved.metadata.v2,
+                },
+                choice,
+                reply,
+            })),
+        };
+        let message = TaskDone {
+            task_id: p.task_id.clone(),
+            generation,
+            phase: TaskDonePhase::BtRuleDecision(Box::new(decision)),
+        };
+        // Delete and shutdown join the worker on the actor itself. Neither a
+        // full mailbox nor an outstanding acknowledgement may block that join.
+        let choice = tokio::select! {
+            biased;
+            () = p.cancel_token.cancelled() => return Err(DownloadError::Cancelled),
+            result = async {
+                done.send(message).await.map_err(|_| DownloadError::Cancelled)?;
+                rx.await.map_err(|_| DownloadError::Cancelled)??
+                    .ok_or(DownloadError::Cancelled)
+            } => result?,
+        };
+        if p.cancel_token.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        p.pre_selected_indices = choice.indices;
+        if let Some(dir) = choice.save_dir {
+            p.save_dir = dir;
+        }
+        if let Some(name) = choice.custom_name {
+            p.custom_name = name;
+        }
+        bt_downloader::run_with_discovery(p, resolved.discovery).await
+    }
+}

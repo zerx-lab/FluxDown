@@ -416,6 +416,7 @@ pub const DAEMON_CONFIG_FIELDS: &[DaemonConfigField] = &[
     field("bt_guard_filter_urls", DaemonConfigKind::Text, ""),
     // 本机名字规则：JSON 数组（顺序即优先级），元素形态同云名单 `clientRules`。
     field("bt_guard_client_rules", DaemonConfigKind::Text, ""),
+    field("bt_file_rule_policy", DaemonConfigKind::Text, ""),
     field("bt_guard_cloud_enabled", DaemonConfigKind::Bool, "true"),
     // 设备本地（不进云同步）：是否向 FluxCloud 上报命中规则的对端证据。
     field("bt_guard_report_enabled", DaemonConfigKind::Bool, "false"),
@@ -818,11 +819,14 @@ mod tests {
     }
 
     #[test]
-    fn bt_guard_report_flag_is_device_local() {
+    fn bt_guard_reporting_and_file_rules_are_device_local() {
         assert!(
             crate::settings::SYNC_SETTING_SPECS
                 .iter()
-                .all(|spec| spec.storage_key != "bt_guard_report_enabled")
+                .all(|spec| !matches!(
+                    spec.storage_key,
+                    "bt_guard_report_enabled" | "bt_file_rule_policy"
+                ))
         );
     }
 }

@@ -49,6 +49,7 @@ use crate::transfer_activity::TaskRuntime;
 mod boost;
 #[cfg(all(feature = "bt", feature = "plugins"))]
 mod bt_archive;
+mod bt_rules;
 #[cfg(feature = "bt")]
 mod bt_storage_ops;
 pub(crate) mod content_reuse;
@@ -3250,6 +3251,9 @@ pub enum TaskDonePhase {
     DecisionReady(crate::selection::FileExistsChoice),
     /// Verified bytes found off-actor; serialize association with file operations.
     ReuseCandidate(Box<content_reuse::ReuseCandidate>),
+    /// A metadata-only worker needs the actor to commit an explicit decision.
+    #[cfg(feature = "bt")]
+    BtRuleDecision(Box<bt_rules::Decision>),
     /// Off-actor BT archive recognition or storage move has produced a result.
     #[cfg(all(feature = "bt", feature = "plugins"))]
     BtArchiveWorkReady,
@@ -4135,6 +4139,8 @@ pub struct NewTaskSpec {
     /// 「免打扰跳过二次选择」设置（config `silent_skip_selection`）决定。
     /// 手动新建下载保持 false，用户仍然自己挑文件/画质。
     pub unattended_selection: bool,
+    /// Trusted folder import. Requires an enabled rule and unattended BT input.
+    pub bt_rule_import: bool,
     /// 自定义 HTTP method（None = GET）。
     pub method: Option<String>,
     /// 捕获的请求体（POST 接管）。
@@ -4186,6 +4192,8 @@ pub enum CreateRejection {
     InvalidChecksum(String),
     /// 请求头无法序列化落库。
     InvalidHeaders(String),
+    /// The requested rule policy is disabled or inconsistent with this task.
+    InvalidBtRule,
 }
 
 impl std::fmt::Display for CreateRejection {
@@ -4196,6 +4204,7 @@ impl std::fmt::Display for CreateRejection {
             Self::InvalidThunderLink(reason) => write!(formatter, "invalid thunder link: {reason}"),
             Self::InvalidChecksum(reason) => write!(formatter, "invalid checksum: {reason}"),
             Self::InvalidHeaders(reason) => write!(formatter, "invalid request headers: {reason}"),
+            Self::InvalidBtRule => formatter.write_str("invalid BT file selection policy"),
         }
     }
 }
@@ -4289,6 +4298,7 @@ struct PreparedTask {
     group_id: String,
     resolver_item: String,
     unattended_selection: bool,
+    bt_rule_state: String,
     resolver_plugin_id: String,
     /// 多插件同时匹配且站点无确认过的默认插件（见 `plugin::routing`）。
     resolver_choice_pending: bool,
@@ -4362,7 +4372,11 @@ impl PreparedTask {
             resolver_item: &self.resolver_item,
             unattended: self.unattended_selection,
             // 无人值守的 BT 任务按「全部文件」落库（三态语义见 `save_bt_selected_files`）。
-            bt_selected_files: if self.unattended_selection && self.is_bt {
+            bt_rule_state: &self.bt_rule_state,
+            bt_selected_files: if self.unattended_selection
+                && self.is_bt
+                && self.bt_rule_state.is_empty()
+            {
                 "all"
             } else {
                 ""
@@ -4388,6 +4402,7 @@ enum PrepareOutcome {
 
 /// 一次创建调用内共享的只读/累积上下文：去重候选与站点凭据库各只读一次。
 struct CreateBatchContext {
+    bt_rule: Option<crate::bt_file_rule::Policy>,
     /// 归一化 URL → 活跃任务 ID；`None` = 去重关闭（或本批无可比较 URL）。
     /// 新接受的任务即时并入，批内重复链接因此解析为首项的 ID。
     dedup: Option<HashMap<String, String>>,
@@ -10080,6 +10095,11 @@ impl DownloadManager {
                 self.on_decision_ready(task_id, generation, *choice).await;
                 return;
             }
+            #[cfg(feature = "bt")]
+            TaskDonePhase::BtRuleDecision(decision) => {
+                self.commit_bt_rule(task_id, generation, decision).await;
+                return;
+            }
             TaskDonePhase::ReuseCandidate(candidate) => {
                 candidate.respond(
                     self.commit_content_reuse(task_id, generation, candidate)
@@ -12472,7 +12492,20 @@ impl DownloadManager {
         } else {
             None
         };
+        let bt_rule = if specs.iter().any(|s| {
+            s.bt_rule_import
+                || (self.selector.supports_bt_file_rules()
+                    && !s.unattended_selection
+                    && (!s.torrent_file_bytes.is_empty()
+                        || is_magnet(&s.url)
+                        || crate::thunder::is_thunder_url(&s.url)))
+        }) {
+            bt_rules::current_policy(&self.db).await?
+        } else {
+            None
+        };
         Ok(CreateBatchContext {
+            bt_rule,
             dedup,
             site_auth: SiteAuthSession::default(),
         })
@@ -12509,6 +12542,7 @@ impl DownloadManager {
             mut extra_headers,
             selected_file_indices,
             unattended_selection,
+            bt_rule_import,
             method,
             body,
             audio_url,
@@ -12557,6 +12591,16 @@ impl DownloadManager {
                 UNSUPPORTED_PROTOCOL_MESSAGE
             );
             return PrepareOutcome::Rejected(CreateRejection::UnsupportedProtocol);
+        }
+        let is_bt = is_magnet(&url) || !torrent_file_bytes.is_empty();
+        if bt_rule_import
+            && (!is_bt
+                || !unattended_selection
+                || thunder_origin_url.is_some()
+                || !selected_file_indices.is_empty()
+                || context.bt_rule.is_none())
+        {
+            return PrepareOutcome::Rejected(CreateRejection::InvalidBtRule);
         }
         // URL 去重（config `dedup_same_url`，默认关闭）：种子上传没有真实 URL 可比较。
         if !fresh_download
@@ -12633,7 +12677,20 @@ impl DownloadManager {
         // aria2 `out` / REST / 新建对话框 `out=` 允许 `子目录/文件名`（相对 save_dir）。
         // 下载器只把 file_name 当单个组件清洗（防穿越），子目录必须在落库前并入
         // save_dir，否则会被压平成 `子目录_文件名`（#716）。BT 的名字另有语义，不拆。
-        let is_bt = is_magnet(&url) || !torrent_file_bytes.is_empty();
+        let bt_rule_state = if bt_rule_import {
+            bt_rules::new_state(context.bt_rule.as_ref(), true)
+        } else if is_bt
+            && !unattended_selection
+            && selected_file_indices.is_empty()
+            && self.selector.supports_bt_file_rules()
+        {
+            bt_rules::new_state(context.bt_rule.as_ref(), false)
+        } else {
+            Ok(String::new())
+        };
+        let Ok(bt_rule_state) = bt_rule_state else {
+            return PrepareOutcome::Rejected(CreateRejection::InvalidBtRule);
+        };
         let (save_dir, file_name, has_subdir) = if is_bt {
             (save_dir, file_name, false)
         } else {
@@ -12790,6 +12847,7 @@ impl DownloadManager {
             group_id,
             resolver_item,
             unattended_selection,
+            bt_rule_state,
             resolver_plugin_id,
             resolver_choice_pending,
             resolver_fail_closed,
@@ -14103,6 +14161,12 @@ impl DownloadManager {
             // BT 不走 HTTP 出口决策：解析留下的出口一并作废。
             #[cfg(feature = "plugins")]
             self.resolved_egress.remove(&task_id);
+            #[cfg(feature = "bt")]
+            let Some(mut admission) = self.bt_admission(&task_id).await else {
+                self.active_tasks.remove(&task_id);
+                self.task_limiters.remove(&task_id);
+                return;
+            };
             // Lazily initialise the shared BT session.
             if let Err(e) = self.ensure_bt_session().await {
                 let message = e.to_string();
@@ -14218,25 +14282,9 @@ impl DownloadManager {
                     return;
                 }
 
-                // 首启也要尊重**已持久化**的文件选择，而不是无脑弹框：无人值守
-                // 入口（RSS）在 `create_task` 里已经把「全部文件」写进 DB，读到
-                // `Some([])` 就该直接跳过对话框。此前这里硬编码 `false`，与
-                // `do_resume_task` 的三态读取行为分叉，导致 RSS 每建一个 BT 任务
-                // 都弹一次选择框（且用户点「取消」后条目仍被标记「已下载」）。
-                let (bt_pre_selected, bt_skip_selection) = match self
-                    .db
-                    .load_bt_selected_files(&task_id)
-                    .await
-                    .unwrap_or(None)
-                {
-                    None => (Vec::new(), false),
-                    Some(indices) if indices.is_empty() => (Vec::new(), true),
-                    Some(indices) => (indices, false),
-                };
-
                 let bt_params = BtDownloadParams {
                     task_id: task_id.clone(),
-                    torrent_source,
+                    torrent_source: admission.source(torrent_source),
                     save_dir,
                     db: self.db.clone(),
                     progress_tx: self.progress_tx.clone(),
@@ -14245,12 +14293,12 @@ impl DownloadManager {
                     bt_runtime: bt_ref.runtime_handle(),
                     shared_bt: bt_ref.clone(),
                     existing_handle: None,
-                    pre_selected_indices: if bt_pre_selected.is_empty() {
+                    pre_selected_indices: if admission.indices.is_empty() {
                         selected_file_indices
                     } else {
-                        bt_pre_selected
+                        std::mem::take(&mut admission.indices)
                     },
-                    skip_file_selection: bt_skip_selection,
+                    skip_file_selection: admission.all,
                     custom_name,
                     selector: self.selector.clone(),
                     sink: self.sink.clone(),
@@ -14264,10 +14312,11 @@ impl DownloadManager {
 
                 tokio::spawn(
                     async move {
-                        let result =
-                            std::panic::AssertUnwindSafe(bt_downloader::run_bt_download(bt_params))
-                                .catch_unwind()
-                                .await;
+                        let result = std::panic::AssertUnwindSafe(bt_rules::run(
+                            bt_params, admission, &done_tx, spawn_gen,
+                        ))
+                        .catch_unwind()
+                        .await;
 
                         match result {
                             Ok(Ok(())) => {}
@@ -15977,6 +16026,12 @@ impl DownloadManager {
             // BT 不走 HTTP 出口决策：解析留下的出口一并作废。
             #[cfg(feature = "plugins")]
             self.resolved_egress.remove(task_id);
+            #[cfg(feature = "bt")]
+            let Some(mut admission) = self.bt_admission(task_id).await else {
+                self.active_tasks.remove(task_id);
+                self.task_limiters.remove(task_id);
+                return;
+            };
             // Lazily initialise the shared BT session.
             if let Err(e) = self.ensure_bt_session().await {
                 let message = e.to_string();
@@ -16032,11 +16087,15 @@ impl DownloadManager {
                 // Try to resume from a cached handle (pause→resume within the
                 // same app session).  If the handle is found, unpause it and
                 // pass it to the download loop so it skips add_torrent entirely.
-                let mut existing = match bt_ref.resume_task(task_id).await {
-                    Ok(h) => h,
-                    Err(e) => {
-                        crate::log_warn!("[manager] BT resume_task error (will re-add): {}", e);
-                        None
+                let mut existing = if admission.needs_decision() {
+                    None
+                } else {
+                    match bt_ref.resume_task(task_id).await {
+                        Ok(h) => h,
+                        Err(e) => {
+                            crate::log_warn!("[manager] BT resume_task error (will re-add): {}", e);
+                            None
+                        }
                     }
                 };
 
@@ -16117,43 +16176,6 @@ impl DownloadManager {
                     TorrentSource::Magnet(task.url.clone())
                 };
 
-                // Load the persisted file selection from DB so that resumes
-                // (including across app restarts where the in-memory handle is
-                // gone) skip the file-selection dialog entirely.
-                //
-                // load_bt_selected_files returns:
-                //   None        — user never confirmed a selection → show dialog
-                //   Some([])    — user confirmed "all files" → skip dialog, no update_only_files
-                //   Some([…])   — user confirmed a subset → skip dialog, apply update_only_files
-                //
-                // When existing_handle is Some (same-session resume), librqbit
-                // already has the correct state; had_existing_handle=true in
-                // bt_download_inner skips Phase 3.5 regardless of what we pass here.
-                let (pre_selected_indices, skip_file_selection) = if existing.is_none() {
-                    match self
-                        .db
-                        .load_bt_selected_files(task_id)
-                        .await
-                        .unwrap_or(None)
-                    {
-                        None => {
-                            // Never confirmed — let Phase 3.5 show the dialog.
-                            (Vec::new(), false)
-                        }
-                        Some(indices) if indices.is_empty() => {
-                            // Confirmed "all files" — skip dialog, librqbit default is all.
-                            (Vec::new(), true)
-                        }
-                        Some(indices) => {
-                            // Confirmed subset — skip dialog, apply update_only_files.
-                            (indices, false)
-                        }
-                    }
-                } else {
-                    // Existing handle: had_existing_handle handles everything.
-                    (Vec::new(), false)
-                };
-
                 // Load user-specified custom name from DB for BT rename on completion.
                 // 存量防护:修复前创建的任务可能把 magnet `dn` 回显误存成了
                 // custom_name(见 do_start_task 的 dn_echo 规则)——恢复时同样按
@@ -16174,7 +16196,7 @@ impl DownloadManager {
                     .upload_limit_bps;
                 let bt_params = BtDownloadParams {
                     task_id: tid.clone(),
-                    torrent_source,
+                    torrent_source: admission.source(torrent_source),
                     save_dir: task.save_dir,
                     db: self.db.clone(),
                     progress_tx: self.progress_tx.clone(),
@@ -16183,8 +16205,8 @@ impl DownloadManager {
                     bt_runtime: bt_ref.runtime_handle(),
                     shared_bt: bt_ref.clone(),
                     existing_handle: existing,
-                    pre_selected_indices,
-                    skip_file_selection,
+                    pre_selected_indices: std::mem::take(&mut admission.indices),
+                    skip_file_selection: admission.all,
                     custom_name,
                     selector: self.selector.clone(),
                     sink: self.sink.clone(),
@@ -16193,10 +16215,11 @@ impl DownloadManager {
 
                 tokio::spawn(
                     async move {
-                        let result =
-                            std::panic::AssertUnwindSafe(bt_downloader::run_bt_download(bt_params))
-                                .catch_unwind()
-                                .await;
+                        let result = std::panic::AssertUnwindSafe(bt_rules::run(
+                            bt_params, admission, &done_tx, spawn_gen,
+                        ))
+                        .catch_unwind()
+                        .await;
 
                         match result {
                             Ok(Ok(())) => {}
@@ -18848,18 +18871,28 @@ impl DownloadManager {
             TorrentSource::TorrentFileBytes(bytes)
         };
         // 文件选择：completed 任务必然确认过；子集烘焙进 add options。
-        let only_files = match self
-            .db
-            .load_bt_selected_files(&task_id)
-            .await
-            .unwrap_or(None)
-        {
-            Some(list) if !list.is_empty() => Some(
-                list.into_iter()
-                    .map(|i| i.max(0) as usize)
-                    .collect::<Vec<usize>>(),
+        let (source, only_files) = match bt_rules::admission(&self.db, &task_id).await {
+            Ok(mut a) if !a.needs_decision() => (
+                a.source(source),
+                (!a.indices.is_empty()).then(|| {
+                    a.indices
+                        .into_iter()
+                        .map(|i| i as usize)
+                        .collect::<Vec<_>>()
+                }),
             ),
-            _ => None,
+            result => {
+                if let Err(error) = result {
+                    crate::logger::report_error(
+                        "download-manager",
+                        "load reseed selection",
+                        &error,
+                    );
+                }
+                self.emit_progress_from_db(&task_id, 3, stopped_status, &stopped_message, 0)
+                    .await;
+                return ReseedStart::DecidedStop;
+            }
         };
         // parts 边车（完成时写下）：优先用它做种——选中文件按记录的最终
         // 路径打开、未选文件路由到边车 blob，不在 save_dir 重建任何占位
@@ -26004,7 +26037,7 @@ mod tests {
     }
 
     #[cfg(feature = "bt")]
-    fn bt_test_config(port: u16) -> BtConfig {
+    pub(super) fn bt_test_config(port: u16) -> BtConfig {
         BtConfig {
             enabled: true,
             enable_dht: false,
@@ -26017,7 +26050,11 @@ mod tests {
     }
 
     #[cfg(feature = "bt")]
-    fn bt_test_manager(db: Db, work: &std::path::Path, config: BtConfig) -> DownloadManager {
+    pub(super) fn bt_test_manager(
+        db: Db,
+        work: &std::path::Path,
+        config: BtConfig,
+    ) -> DownloadManager {
         DownloadManager::new(
             db,
             DownloadManagerConfig {

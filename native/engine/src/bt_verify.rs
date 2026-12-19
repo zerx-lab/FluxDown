@@ -130,12 +130,35 @@ pub(crate) async fn run(
 
 /// 按来源优先级取种子字节；缓存文件的 info-hash 必须与任务一致。
 fn load_metadata(sources: &MetadataSources) -> Option<Bytes> {
-    if let Some(bytes) = sources.live.as_ref().or(sources.stored.as_ref())
-        && !bytes.is_empty()
-    {
+    if let Some(bytes) = sources.live.as_ref().filter(|b| !b.is_empty()) {
         return Some(bytes.clone());
     }
-    let (path, expected_hash) = sources.cached.as_ref()?;
+    let Some((path, expected_hash)) = sources.cached.as_ref() else {
+        return sources.stored.clone();
+    };
+    let Some(stored) = sources.stored.as_ref().filter(|b| !b.is_empty()) else {
+        return cached_metadata(path, expected_hash);
+    };
+    // A persisted BEP 9 snapshot may predate layer exchange. Only prefer
+    // authenticated additional layers for the exact same info dictionary.
+    if let Ok(snapshot) = librqbit::torrent_from_bytes(stored)
+        && snapshot.info_hash_v2.is_some()
+        && let Ok(known) = snapshot.validate_with_known_piece_layers()
+        && !known.has_all_piece_layers()
+        && let Some(bytes) = cached_metadata(path, expected_hash)
+        && let Ok(cached) = librqbit::torrent_from_bytes(&bytes)
+        && cached.info.raw_bytes.as_ref() == snapshot.info.raw_bytes.as_ref()
+        && let Ok(updated) = cached.validate_with_known_piece_layers()
+        && updated
+            .missing_piece_layers()
+            .all(|i| known.piece_layer(i).is_none())
+    {
+        return Some(bytes);
+    }
+    Some(stored.clone())
+}
+
+fn cached_metadata(path: &std::path::Path, expected_hash: &str) -> Option<Bytes> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
