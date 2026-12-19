@@ -3,7 +3,7 @@ use super::{
     BtDownloadParams, DownloadError, STATUS_PREPARING, TorrentSource, mark_duplicate_torrent,
     normalize_magnet,
 };
-use crate::bt_rule_metadata::{Metadata, inspect, restore_magnet};
+use crate::bt_rule_metadata::{Metadata, restore_magnet};
 use crate::downloader::ProgressUpdate;
 use librqbit::{AddTorrentOptions, AddTorrentResponse, Magnet, api::TorrentIdOrHash};
 use std::{net::SocketAddr, time::Duration};
@@ -50,7 +50,7 @@ async fn reject_duplicate(p: &BtDownloadParams, hash: &str) -> Result<(), Downlo
     Ok(())
 }
 
-async fn discover(p: &BtDownloadParams) -> Result<(Vec<u8>, Discovery), DownloadError> {
+pub(crate) async fn discover(p: &BtDownloadParams) -> Result<(Vec<u8>, Discovery), DownloadError> {
     let TorrentSource::Magnet(url) = &p.torrent_source else {
         return Err(DownloadError::Other("expected magnet".into()));
     };
@@ -126,35 +126,11 @@ async fn discover(p: &BtDownloadParams) -> Result<(Vec<u8>, Discovery), Download
     ))
 }
 
-pub(crate) async fn resolve_rule_metadata(
-    p: &mut BtDownloadParams,
-    cached_metadata: Option<Metadata>,
+pub(crate) async fn check_metadata(
+    p: &BtDownloadParams,
+    metadata: Metadata,
+    mut discovery: Discovery,
 ) -> Result<Resolved, DownloadError> {
-    p.db.update_task_status(&p.task_id, STATUS_PREPARING, "")
-        .await?;
-    let (metadata, mut discovery) = match &p.torrent_source {
-        TorrentSource::TorrentFileBytes(bytes) => (
-            // BEP 9 can supply only info; admission already checked cached bytes
-            // against the original magnet, not as a complete uploaded .torrent.
-            match cached_metadata {
-                Some(metadata) => metadata,
-                None => inspect(bytes, None).map_err(DownloadError::Other)?,
-            },
-            Discovery::default(),
-        ),
-        TorrentSource::Magnet(url) => {
-            let (bytes, discovery) = discover(p).await?;
-            let metadata = inspect(&bytes, Some(url)).map_err(DownloadError::Other)?;
-            // Once private status is known, never rediscover via public trackers,
-            // including after cancellation, rejection, or a cold restart.
-            if p.cancel_token.is_cancelled() {
-                return Err(DownloadError::Cancelled);
-            }
-            p.db.save_torrent_file_bytes(&p.task_id, &bytes).await?;
-            p.torrent_source = TorrentSource::TorrentFileBytes(bytes);
-            (metadata, discovery)
-        }
-    };
     if p.cancel_token.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }

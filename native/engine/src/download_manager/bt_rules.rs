@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 #[cfg(feature = "bt")]
 mod interactive_tests;
+#[cfg(all(test, feature = "bt"))]
+mod probe_tests;
 #[cfg(test)]
 #[cfg(feature = "bt")]
 mod storage_tests;
@@ -36,6 +38,9 @@ struct Snapshot {
 #[derive(Debug, Serialize, Deserialize)]
 enum Outcome {
     Pending,
+    // Written before network I/O. Missing bytes after an interrupted save
+    // must never turn a potentially private torrent back into a bare magnet.
+    Discovering,
     Selected,
     NoMatch,
     Changed,
@@ -102,7 +107,9 @@ mod runtime {
         Db, DbError, Identity, KEY, Outcome, Policy, Snapshot, Source, current_policy,
         select_policy, snapshot_version,
     };
+    use crate::bt_downloader::rule_discovery::{self, Discovery, Resolved};
     use crate::bt_downloader::{self, BtDownloadParams, TorrentSource};
+    use crate::bt_rule_metadata::{Metadata, inspect};
     use crate::downloader::DownloadError;
     use crate::selection::{BtFileChoice, SelectionOutcome};
     use std::sync::Mutex;
@@ -174,16 +181,21 @@ mod runtime {
                     if let Some(bytes) = &verified_magnet {
                         let metadata =
                             crate::bt_rule_metadata::inspect(bytes, Some(&url)).map_err(invalid)?;
-                        if matches!(snapshot.result, Outcome::Pending) {
+                        if matches!(snapshot.result, Outcome::Pending | Outcome::Discovering) {
                             cached_metadata = Some(metadata);
                         }
-                    } else if snapshot.verified.is_some() {
+                    } else if snapshot.verified.is_some()
+                        || matches!(snapshot.result, Outcome::Discovering)
+                    {
                         return Err(invalid("missing verified magnet metadata"));
                     }
                 }
             }
             match snapshot.result {
                 Outcome::Pending if value.is_empty() => Some((raw, snapshot)),
+                Outcome::Discovering if value.is_empty() && cached_metadata.is_some() => {
+                    Some((raw, snapshot))
+                }
                 Outcome::Selected if !value.is_empty() => None,
                 _ => {
                     return Err(invalid(
@@ -432,17 +444,106 @@ mod runtime {
         }
     }
 
+    pub(super) async fn transition_probe(
+        db: &Db,
+        id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(), DownloadError> {
+        let changed = sqlx::query(
+            "UPDATE tasks SET bt_rule_state=$1 WHERE id=$2 AND bt_rule_state=$3 AND bt_selected_files=''",
+        )
+        .bind(to)
+        .bind(id)
+        .bind(from)
+        .execute(db.pool())
+        .await
+        .map_err(DbError::from)?
+        .rows_affected();
+        if changed != 1 {
+            return Err(DownloadError::Cancelled);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn persist_probe(
+        db: &Db,
+        id: &str,
+        bytes: &[u8],
+        metadata: Metadata,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Metadata, DownloadError> {
+        // A completed lookup belongs to the task even if its run was paused.
+        // Leave the guard in place on storage failure, including process death.
+        db.save_torrent_file_bytes(id, bytes).await?;
+        if cancel.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        Ok(metadata)
+    }
+
+    async fn resolve(
+        p: &mut BtDownloadParams,
+        cached: Option<Metadata>,
+        before: &mut String,
+        snapshot: &mut Snapshot,
+    ) -> Result<Resolved, DownloadError> {
+        p.db.update_task_status(&p.task_id, 5, "").await?;
+        let (metadata, discovery) = match &p.torrent_source {
+            TorrentSource::TorrentFileBytes(bytes) => (
+                // BEP 9 may supply only info, already validated against the magnet.
+                match cached {
+                    Some(metadata) => metadata,
+                    None => inspect(bytes, None).map_err(DownloadError::Other)?,
+                },
+                Discovery::default(),
+            ),
+            TorrentSource::Magnet(url) => {
+                snapshot.result = Outcome::Discovering;
+                let guarded = serde_json::to_string(snapshot).map_err(invalid)?;
+                transition_probe(&p.db, &p.task_id, before, &guarded).await?;
+                let (bytes, discovery) = match rule_discovery::discover(p).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        transition_probe(&p.db, &p.task_id, &guarded, before).await?;
+                        return Err(error);
+                    }
+                };
+                // Malformed lookup results have not established any private
+                // identity; restore the ordinary pending state before reporting.
+                let metadata = match inspect(&bytes, Some(url)) {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        transition_probe(&p.db, &p.task_id, &guarded, before).await?;
+                        return Err(DownloadError::Other(error));
+                    }
+                };
+                let metadata =
+                    persist_probe(&p.db, &p.task_id, &bytes, metadata, &p.cancel_token).await?;
+                *before = guarded;
+                p.torrent_source = TorrentSource::TorrentFileBytes(bytes);
+                (metadata, discovery)
+            }
+        };
+        rule_discovery::check_metadata(p, metadata, discovery).await
+    }
+
     pub(in crate::download_manager) async fn run(
         mut p: BtDownloadParams,
         admission: Admission,
         done: &mpsc::Sender<TaskDone>,
         generation: u64,
     ) -> Result<(), DownloadError> {
-        let Some((before, snapshot)) = admission.pending else {
+        let Some((mut before, mut snapshot)) = admission.pending else {
             return bt_downloader::run_bt_download(p).await;
         };
-        let resolved =
-            bt_downloader::resolve_rule_metadata(&mut p, admission.cached_metadata).await?;
+        let resolved = resolve(
+            &mut p,
+            admission.cached_metadata,
+            &mut before,
+            &mut snapshot,
+        )
+        .await?;
         let files = &resolved.metadata.files;
         let indices = snapshot.policy.suggested(files);
         let choice = if snapshot.import {

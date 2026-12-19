@@ -2696,9 +2696,8 @@ pub async fn run_bt_download(params: BtDownloadParams) -> Result<(), DownloadErr
     run_with_discovery(params, Discovery::default()).await
 }
 
-mod rule_discovery;
+pub(crate) mod rule_discovery;
 use rule_discovery::Discovery;
-pub(crate) use rule_discovery::resolve_rule_metadata;
 
 pub(crate) async fn run_with_discovery(
     params: BtDownloadParams,
