@@ -84,6 +84,20 @@ final class AdvancedState {
 @Observable
 final class NewDownloadForm {
     var urlText: String
+    let allowsRecording: Bool
+    private(set) var recordFlv = false
+
+    var canChangeRecording: Bool {
+        allowsRecording && targetId == nil && !submitting && probe == nil
+            && urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && advanced.checksumHex.isEmpty
+    }
+
+    func setRecording(_ enabled: Bool) {
+        guard canChangeRecording else { return }
+        recordFlv = enabled
+    }
+
     var saveDir: String
     // nil displays the suggestion. An empty draft stays editable until the field loses focus.
     private var renameDraft: String?
@@ -149,6 +163,7 @@ final class NewDownloadForm {
 
     init(prefill: String = "", state: HostState, confirmation: CaptureConfirmation? = nil) {
         self.confirmation = confirmation
+        allowsRecording = confirmation == nil && prefill.isEmpty
         var sources: [String: (ExternalCapture, Bool)] = [:]
         if let confirmation {
             for capture in confirmation.captures {
@@ -210,7 +225,16 @@ final class NewDownloadForm {
         if manualFilename == nil { renameDraft = nil }
     }
 
-    var entries: [UrlEntry] { parseEntries(urlText).dedupe() }
+    var entries: [UrlEntry] {
+        guard recordFlv else { return parseEntries(urlText).dedupe() }
+        // Validate the whole input before any batch parsing or deduplication can discard extra lines.
+        let raw = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.contains(where: \.isWhitespace), let url = URLComponents(string: raw),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              url.host?.isEmpty == false, url.url != nil else { return [] }
+        let direct = raw.hasPrefix(scheme) ? raw : scheme + raw.dropFirst(scheme.count)
+        return [UrlEntry(url: direct)]
+    }
 
     var segments: Int {
         switch threadMode {
@@ -290,6 +314,7 @@ final class NewDownloadForm {
     /// 下发条目：单条链接时重命名优先于 `out=`；空名交给目标设备推断。
     /// 只带链接 / 文件名，线程、队列与高级选项只对当前主机有意义，不随下发。
     func dispatchItems() -> [DispatchItem] {
+        guard !recordFlv else { return [] }
         let list = entries
         let renamed = list.count == 1 ? manualFilename : nil
         return list.map { entry in
@@ -322,13 +347,14 @@ final class NewDownloadForm {
         let list = entries
         let single = list.count == 1
         let adv = advanced
+        if recordFlv && (!single || targetId != nil || !adv.checksumHex.isEmpty) { return [] }
         let proxy = adv.proxyChoice.wire(manualUrl: manualProxy, customUrl: adv.proxyCustom)
         let headers = adv.headerMap()
         let editedHeaderNames = confirmation != nil && !headers.isEmpty ? Set(headers.keys.map { $0.lowercased() }) : []
         let panelChecksum = single ? checksumSpec(algorithm: adv.checksumAlgo, hash: adv.checksumHex) : ""
         let authOk = single && Self.isHttpLike(list[0].url)
         let renamed = single ? manualFilename : nil
-        let threadsOk = Self.threadsApplicable(list)
+        let threadsOk = !recordFlv && Self.threadsApplicable(list)
         return list.map { e in
             let external = capturedSources[e.url]?.capture
             let effectiveHeaders: [String: String]

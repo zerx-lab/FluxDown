@@ -17,7 +17,7 @@ nonisolated extension DownloadTask {
     /// 浏览器专用链接和 torrent 文件哨兵不可重放；store 构建也不重新下载 P2P。
     var canRedownload: Bool {
         guard status == .completed || status == .failed,
-              requestMethod.isEmpty, !hasBrowserOnlySource,
+              !recordFlv, requestMethod.isEmpty, !hasBrowserOnlySource,
               !url.hasPrefix("torrent-file://") else { return false }
         #if FULL_FLAVOR
         return true
@@ -25,6 +25,12 @@ nonisolated extension DownloadTask {
         return !P2PLink.isP2P(url)
         #endif
     }
+
+    var canRename: Bool {
+        !status.isActive && `protocol` != .bt && (!recordFlv || status == .completed)
+    }
+
+    var canChangeUrl: Bool { !recordFlv && (status == .paused || status == .failed) }
 
     /// Recreate from the current source, not the original link retained for sharing.
     var redownloadRequest: CreateTaskRequest {
@@ -96,9 +102,11 @@ final class TaskActions {
 
     // MARK: 单任务 / 批量
 
-    func pause(_ ids: [String]) {
+    func pause(_ ids: [String], includesRecording: Bool = false) {
         run(onSuccess: { [toasts] in
-            if ids.count > 1 { toasts.show(text: L("mobileToastPausedN", ["n": ids.count]), tone: .info, systemImage: FluxSymbol.pause) }
+            if ids.count > 1, !includesRecording {
+                toasts.show(text: L("mobileToastPausedN", ["n": ids.count]), tone: .info, systemImage: FluxSymbol.pause)
+            }
         }) { session throws(HostError) in
             if ids.count == 1 { try await session.pause(ids[0]) } else { try await session.pauseMany(ids) }
         }
@@ -205,7 +213,7 @@ final class TaskActions {
 
     /// 由任务所在主机决定原地重启还是按原参数重建。
     func redownload(_ task: DownloadTask, owner: any HostSession) {
-        guard container.session === owner else { return }
+        guard container.session === owner, task.canRedownload else { return }
         run(onSuccess: { [toasts] in
             toasts.show(text: L("mobileDownloadStarted"), tone: .success, systemImage: FluxSymbol.retry)
         }) { session throws(HostError) in
@@ -216,26 +224,26 @@ final class TaskActions {
     // MARK: 重命名 / 更换下载源
 
     func rename(_ task: DownloadTask) {
-        guard guardWritable() else { return }
+        guard task.canRename, guardWritable() else { return }
         dialog = .rename(task)
     }
 
     func submitRename(_ task: DownloadTask, to name: String) {
         let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, value != task.fileName else { return }
+        guard task.canRename, !value.isEmpty, value != task.fileName else { return }
         run(onSuccess: { [toasts] in toasts.show(text: L("renameTaskSuccess"), tone: .success, systemImage: FluxSymbol.edit) }) { session throws(HostError) in
             try await session.rename(task.taskId, fileName: value)
         }
     }
 
     func changeUrl(_ task: DownloadTask) {
-        guard guardWritable() else { return }
+        guard task.canChangeUrl, guardWritable() else { return }
         dialog = .changeUrl(task)
     }
 
     func submitChangeUrl(_ task: DownloadTask, to url: String) {
         let value = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, value != task.url else { return }
+        guard task.canChangeUrl, !value.isEmpty, value != task.url else { return }
         run(onSuccess: { [toasts] in toasts.show(text: L("mobileChangeUrlDone"), tone: .success, systemImage: FluxSymbol.link) }) { session throws(HostError) in
             try await session.changeUrl(task.taskId, url: value)
         }

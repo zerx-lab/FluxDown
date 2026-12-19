@@ -61,6 +61,7 @@ import com.fluxdown.app.ui.launchDocumentPicker
 import com.fluxdown.app.ui.rememberTaskInfoExport
 import com.fluxdown.app.ui.rememberLocalDirectoryPicker
 import com.fluxdown.app.ui.tileIcon
+import com.fluxdown.core.host.HostException
 import com.fluxdown.core.host.HostSession
 import com.fluxdown.core.host.ImportRules
 import com.fluxdown.core.host.groupImportBatches
@@ -179,7 +180,7 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
     }
     val needsDirectory = requestedLocalDir != null && localConfirmation?.path == null
     LaunchedEffect(route) {
-        if (route == appliedRoute) return@LaunchedEffect
+        if (route == appliedRoute || form.recordFlv) return@LaunchedEffect
         appliedRoute = route
         val existing = form.urlText.lineSequence().map(String::trim).toHashSet()
         val extra = route.prefill.trim().lineSequence()
@@ -241,7 +242,7 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
                         mapOf(NewDownloadState.LAST_CATEGORY_MODE_KEY to JsonValue.of(mode)),
                         sync = false,
                     )
-                } catch (e: com.fluxdown.core.host.HostException) {
+                } catch (e: HostException) {
                     overlays.toast(actions.errorText(e), FluxToastKind.Error)
                 }
             }
@@ -290,7 +291,41 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
             advancedOpen = true
             return
         }
-        val requests = form.buildRequests(startPaused, queueId, manualProxyUrl(state.config), saveDir)
+        val requests = when (val plan = form.submission(startPaused, queueId, manualProxyUrl(state.config), saveDir)) {
+            null -> {
+                haptics.reject()
+                overlays.toast(context.str(R.string.recordHttpFlvHint), FluxToastKind.Warn)
+                return
+            }
+            is NewDownloadSubmission.RecordFlv -> {
+                form.submitting = true
+                container.appScope.launch {
+                    try {
+                        if (!isDraftCurrent() || container.session !== session) {
+                            haptics.reject()
+                            overlays.toast(context.str(R.string.mobileDownloadDraftHostChanged), FluxToastKind.Error)
+                            return@launch
+                        }
+                        session.recordFlv(plan.request)
+                    } catch (e: HostException) {
+                        haptics.reject()
+                        val message = if (e.recordingUnsupported()) context.str(R.string.recordHttpFlvUnsupported)
+                            else e.message?.takeIf { it.isNotBlank() } ?: actions.errorText(e)
+                        overlays.toast(message, FluxToastKind.Error)
+                        return@launch
+                    } finally {
+                        form.submitting = false
+                    }
+                    rememberMode(session)
+                    submitted()
+                    haptics.confirm()
+                    overlays.toast(context.str(R.string.taskCreatedToast), FluxToastKind.Accent)
+                    dismiss()
+                }
+                return
+            }
+            is NewDownloadSubmission.Import -> plan.requests
+        }
         val batches = groupImportBatches(requests)
         if (requests.size > ImportRules.CHUNK_SIZE) {
             // 多块导入：交给进程级导入中心，进度 / 取消在下载页顶部，关闭本 Sheet 不影响它；汇总提示由 ImportEffects 给出
@@ -522,10 +557,11 @@ private fun NewDownloadContent(
     LaunchedEffect(predictedDir) { form.syncAuto() }
 
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        if (uri == null || form.recordFlv) return@rememberLauncherForActivityResult
         container.appScope.launch {
             val text = withContext(Dispatchers.IO) { readText(context, uri) }
             val found = text?.let { withContext(Dispatchers.Default) { parseEntries(it, loose = true).dedupe() } }.orEmpty()
+            if (form.recordFlv) return@launch
             if (found.isEmpty()) {
                 haptics.reject()
                 overlays.toast(importNone, FluxToastKind.Warn)
@@ -538,7 +574,7 @@ private fun NewDownloadContent(
     var importingTorrent by remember { mutableStateOf(false) }
     val taskActions = LocalTaskActions.current
     val torrentLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
-        if (uris.isEmpty() || importingTorrent || form.submitting || form.rangeLimitExceeded) return@rememberLauncherForActivityResult
+        if (uris.isEmpty() || importingTorrent || form.submitting || form.recordFlv || form.rangeLimitExceeded) return@rememberLauncherForActivityResult
         if (!form.saveDirValid) {
             haptics.reject()
             return@rememberLauncherForActivityResult
@@ -605,7 +641,19 @@ private fun NewDownloadContent(
             }
         }
 
-        FluxText(str(R.string.batchDownloadDesc), style = type.sm, color = c.inkMuted)
+        if (form.offersRecording) {
+            FluxSwitchRow(
+                title = str(R.string.recordHttpFlv),
+                checked = form.recordFlv,
+                onCheckedChange = form::chooseRecording,
+                enabled = form.canChooseRecording && !importingTorrent,
+            )
+        }
+        FluxText(
+            str(if (form.recordFlv) R.string.recordHttpFlvHint else R.string.batchDownloadDesc),
+            style = type.sm,
+            color = c.inkMuted,
+        )
 
         // 链接区
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -616,8 +664,8 @@ private fun NewDownloadContent(
                     form.showEmptyError = false
                 },
                 label = str(R.string.downloadUrl),
-                count = if (form.entries.isNotEmpty()) str(R.string.urlCount, "count" to form.entries.size) else null,
-                placeholder = str(R.string.batchUrlPlaceholder),
+                count = if (!form.recordFlv && !noEntries) str(R.string.urlCount, "count" to form.entries.size) else null,
+                placeholder = if (form.recordFlv) null else str(R.string.batchUrlPlaceholder),
                 mono = true,
                 singleLine = false,
                 rows = 5,
@@ -651,29 +699,31 @@ private fun NewDownloadContent(
                     })
                 },
             )
-            FluxText(
-                str(R.string.urlRangeHint),
-                style = type.sm,
-                color = c.inkFaint,
-                modifier = Modifier.padding(horizontal = 6.dp),
-            )
-            FluxButton(
-                str(R.string.importTxtFile),
-                { launchDocumentPicker(overlays, noFilePicker) { importLauncher.launch(arrayOf("text/*", "application/octet-stream")) } },
-                size = ButtonSize.Sm,
-                icon = FluxIcons.FileText,
-                fullWidth = true,
-                enabled = !busy,
-            )
-            FluxButton(
-                str(R.string.openTorrentFile),
-                { launchDocumentPicker(overlays, noFilePicker) { torrentLauncher.launch(arrayOf(TorrentFile.MIME_TYPE, "application/octet-stream")) } },
-                size = ButtonSize.Sm,
-                icon = FluxIcons.FileUp,
-                fullWidth = true,
-                enabled = !busy && !form.rangeLimitExceeded && !importingTorrent && target == null &&
-                    (requestedLocalDir == null || localConfirmation?.path != null),
-            )
+            if (!form.recordFlv) {
+                FluxText(
+                    str(R.string.urlRangeHint),
+                    style = type.sm,
+                    color = c.inkFaint,
+                    modifier = Modifier.padding(horizontal = 6.dp),
+                )
+                FluxButton(
+                    str(R.string.importTxtFile),
+                    { launchDocumentPicker(overlays, noFilePicker) { importLauncher.launch(arrayOf("text/*", "application/octet-stream")) } },
+                    size = ButtonSize.Sm,
+                    icon = FluxIcons.FileText,
+                    fullWidth = true,
+                    enabled = !busy,
+                )
+                FluxButton(
+                    str(R.string.openTorrentFile),
+                    { launchDocumentPicker(overlays, noFilePicker) { torrentLauncher.launch(arrayOf(TorrentFile.MIME_TYPE, "application/octet-stream")) } },
+                    size = ButtonSize.Sm,
+                    icon = FluxIcons.FileUp,
+                    fullWidth = true,
+                    enabled = !busy && !form.rangeLimitExceeded && !importingTorrent && target == null &&
+                        (requestedLocalDir == null || localConfirmation?.path != null),
+                )
+            }
             // 种子只能在当前主机建任务：「下载到」选了其他设备时禁用并说明（同 iOS `torrentButton(remote:)`）
             if (target != null) {
                 FluxText(
@@ -686,7 +736,7 @@ private fun NewDownloadContent(
         }
 
         // 范围预览只展示实际生成的首尾链接；没有范围时仍预览前 3 条。
-        if (form.entries.isNotEmpty()) {
+        if (!form.recordFlv && !noEntries) {
             val hasRanges = form.hasUrlRanges
             val shown = if (hasRanges) form.rangePreview else form.entries.take(3)
             val index = remember(categories) { CategoryIndex(categories) }
@@ -761,7 +811,7 @@ private fun NewDownloadContent(
         if (routeWarning != null) {
             FluxBanner(text = str(routeWarning), kind = FluxBannerKind.Warn, slim = true)
         }
-        if (targets.isNotEmpty() || form.unavailableCaptureTarget(target)) {
+        if (!form.recordFlv && (targets.isNotEmpty() || form.unavailableCaptureTarget(target))) {
             TargetSelect(form, targets, target, hostRef, enabled = !busy)
         }
         if (target != null) {
@@ -1383,8 +1433,8 @@ private fun AdvancedContent(form: NewDownloadState) {
             }
         }
 
-        // 哈希校验（仅单条）
-        if (single) {
+        // 哈希校验仅适用于单条普通下载。
+        if (single && !form.recordFlv) {
             GlassSection(title = str(R.string.taskChecksum), footer = str(R.string.taskChecksumDesc)) {
                 custom(padded = true) {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {

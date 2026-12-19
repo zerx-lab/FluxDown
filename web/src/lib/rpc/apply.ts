@@ -52,6 +52,7 @@ export function mergeWebhookDeliveries(
 /** 读数已清零时为 true，可复用原引用。 */
 function isRuntimeCleared(runtime: TaskRuntimeDto): boolean {
   return (
+    runtime.recording == null &&
     runtime.activeTransfers === 0 &&
     runtime.connectedPeers === 0 &&
     runtime.segments.every((segment) => !segment.active)
@@ -63,6 +64,7 @@ function clearedRuntime(runtime: TaskRuntimeDto): TaskRuntimeDto {
   if (isRuntimeCleared(runtime)) return runtime
   return {
     ...runtime,
+    recording: null,
     activeTransfers: 0,
     connectedPeers: 0,
     segments: runtime.segments.map((segment) => ({ ...segment, active: false })),
@@ -699,6 +701,7 @@ function applyDaemonEventTo(draft: DaemonDraft, event: DaemonEvent): void {
       if (inactive) {
         runtime = {
           ...runtime,
+          recording: null,
           activeTransfers: 0,
           segments: runtime.segments.map((segment) => ({ ...segment, active: false })),
         }

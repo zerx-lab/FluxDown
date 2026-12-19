@@ -203,11 +203,12 @@ impl HostSession {
     }
 
     async fn submit_create(
+        method: &str,
         caller: &dyn Caller,
         params: DaemonCreateTaskParams,
     ) -> Result<String, FluxError> {
         let value = caller
-            .call(DAEMON_TASK_CREATE, Some(encode(&params, "create task")?))
+            .call(method, Some(encode(&params, "create task")?))
             .await?;
         Ok(decode::<CreatedTask>(value, "create task result")?.task_id)
     }
@@ -382,7 +383,24 @@ impl HostSession {
     pub async fn create_task(&self, request: CreateTaskRequestDto) -> Result<String, FluxError> {
         let route = self.routes.borrow().clone();
         let params = routed_create_params(request, route.as_ref());
-        Self::submit_create(self.ready_caller().await?.as_ref(), params).await
+        Self::submit_create(
+            DAEMON_TASK_CREATE,
+            self.ready_caller().await?.as_ref(),
+            params,
+        )
+        .await
+    }
+
+    /// Require recording support on the selected host, including on remote sessions.
+    pub async fn record_flv(&self, request: CreateTaskRequestDto) -> Result<String, FluxError> {
+        let route = self.routes.borrow().clone();
+        let params = routed_create_params(request, route.as_ref());
+        Self::submit_create(
+            fluxdown_protocol::method::DAEMON_TASK_RECORD_FLV,
+            self.ready_caller().await?.as_ref(),
+            params,
+        )
+        .await
     }
 
     /// Let the host use the original task when possible; only recreate on an explicit receipt.
@@ -427,7 +445,7 @@ impl HostSession {
             params.name_is_hint = !name_explicit;
         }
         params.browser_source = projection.browser_source;
-        Self::submit_create(caller.as_ref(), params).await
+        Self::submit_create(DAEMON_TASK_CREATE, caller.as_ref(), params).await
     }
 
     pub async fn pause(&self, task_id: String) -> Result<(), FluxError> {
@@ -782,6 +800,22 @@ mod tests {
         req.unattended = true;
         assert!(super::routed_create_params(req, None).unattended);
         assert!(!routed("", None).unattended);
+    }
+
+    #[tokio::test]
+    async fn recording_requires_an_explicit_host_receipt() {
+        let (session, recorder, _link) = ready().await;
+        let method = fluxdown_protocol::method::DAEMON_TASK_RECORD_FLV;
+        recorder.reply(method, Ok(json!({"taskId":"recording"})));
+        let url = "https://example.com/live";
+        assert_eq!(
+            session.record_flv(request(url)).await.expect("recording"),
+            "recording"
+        );
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, method);
+        assert_eq!(calls[0].1["request"]["url"], url);
     }
 
     #[tokio::test]

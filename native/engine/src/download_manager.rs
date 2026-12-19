@@ -3285,7 +3285,7 @@ struct HttpFamilyRun {
     active_identity: Option<Arc<ActiveRequestIdentity>>,
     protocol: DownloadProtocol,
     verify_hls_source: bool,
-    hls_discard: Option<CancellationToken>,
+    recording: Option<crate::recording::Control>,
     html_only: bool,
     fresh_download: bool,
     /// `Some` = 从未起跑过：先跑启动序幕（探测/命名/文件已存在决策/dedup 预订）；
@@ -3496,7 +3496,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
         active_identity,
         protocol,
         verify_hls_source,
-        mut hls_discard,
+        mut recording,
         html_only,
         fresh_download,
         mut prelude,
@@ -3538,7 +3538,9 @@ async fn run_http_family_task(run: HttpFamilyRun) {
     // 拦截阶段的插件请求跟随任务出口（Prepare 用起跑出口；改道 / PAC 后再同步一次）。
     crate::intercept::sync_egress(&params);
     // HTML saves replay the stored request, without resolver or Prepare patches.
+    let explicit_flv = protocol == DownloadProtocol::Http && recording.is_some();
     if !html_only
+        && !explicit_flv
         && !use_ed2k
         && let Err(message) = prepare_request(
             &mut params,
@@ -3586,7 +3588,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
     };
     crate::intercept::sync_egress(&params);
     let mut allow_reuse = protocol == DownloadProtocol::Http
-        && hls_discard.is_none()
+        && recording.is_none()
         && !html_only
         && !fresh_download
         && params.audio_url.is_none()
@@ -3615,7 +3617,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             {
                 Ok(Some(root)) => hls_root = root,
                 Ok(None) => {
-                    hls_discard = None;
+                    recording = None;
                     if let Some(ctx) = &mut prelude {
                         ctx.protocol = DownloadProtocol::Http;
                     }
@@ -3794,9 +3796,17 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                 std::panic::AssertUnwindSafe(ftp_downloader::run_ftp_download(params))
                     .catch_unwind()
                     .await
-            } else if let Some(discard) = &hls_discard {
+            } else if let Some(control) = &recording
+                && protocol == DownloadProtocol::Http
+            {
+                std::panic::AssertUnwindSafe(crate::flv_downloader::run(params, control))
+                    .catch_unwind()
+                    .await
+            } else if let Some(control) = &recording
+                && protocol == DownloadProtocol::Hls
+            {
                 let hls_result = std::panic::AssertUnwindSafe(
-                    hls_downloader::run_hls_download_with_root(params, discard, hls_root),
+                    hls_downloader::run_hls_download_with_root(params, control, hls_root),
                 )
                 .catch_unwind()
                 .await;
@@ -3836,10 +3846,13 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                     Ok(None) => Ok(()),
                     Err(panic_info) => Err(panic_info),
                 }
-            } else if protocol == DownloadProtocol::Dash && !hls_http_fallback {
+            } else if let Some(control) = &recording
+                && protocol == DownloadProtocol::Dash
+            {
                 std::panic::AssertUnwindSafe(dash_downloader::run_dash_download_with_identity(
                     params,
                     active_identity.as_ref(),
+                    control,
                 ))
                 .catch_unwind()
                 .await
@@ -4109,6 +4122,8 @@ pub struct NewTaskSpec {
     pub hint_file_size: i64,
     /// 浏览器识别出的 HLS 播放列表。仅用于单 URL 的 HTTP(S) GET。
     pub hls_hint: bool,
+    /// Explicit HTTP-FLV capture; a plain URL never enables it.
+    pub record_flv: bool,
     /// `.torrent` 文件内容（非空 = 种子任务）。
     pub torrent_file_bytes: Vec<u8>,
     /// 单任务代理（空 = 全局）。
@@ -4271,6 +4286,7 @@ struct PreparedTask {
     segments: i32,
     hint_file_size: i64,
     hls_hint: bool,
+    record_flv: bool,
     torrent_file_bytes: Vec<u8>,
     proxy_url: String,
     user_agent: String,
@@ -4370,6 +4386,7 @@ impl PreparedTask {
             category_route: &self.category_route,
             request_method: &self.request_method,
             hls_hint: self.hls_hint,
+            record_flv: self.record_flv,
             torrent_file_bytes: &self.torrent_file_bytes,
             bt_sequential: self.bt_sequential,
             bt_first_last_pieces_first: self.bt_first_last_pieces_first,
@@ -4399,6 +4416,7 @@ impl CreateBatchContext {
     /// 的任务不属于活跃集合，与逐条创建时 `active_task_urls` 的状态过滤一致。
     fn note_accepted(&mut self, task: &PreparedTask) {
         if let Some(active) = self.dedup.as_mut()
+            && !task.record_flv
             && !task.resolver_unavailable()
         {
             active
@@ -4650,6 +4668,7 @@ struct QueuedTask {
     /// File size hint from the browser extension. 0 = no hint / use probe.
     hint_file_size: i64,
     hls_hint: bool,
+    record_flv: bool,
     /// Raw .torrent file bytes (empty for magnet/HTTP/FTP tasks).
     torrent_file_bytes: Vec<u8>,
     /// Per-task proxy URL override (e.g. "socks5://user:pass@host:port").
@@ -4712,6 +4731,7 @@ impl QueuedTask {
             referrer: String::new(),
             hint_file_size: 0,
             hls_hint: task.hls_hint,
+            record_flv: task.record_flv,
             torrent_file_bytes: Vec::new(),
             proxy_url: task.proxy_url,
             user_agent: String::new(),
@@ -4947,8 +4967,8 @@ impl PendingQueue {
 struct ActiveTaskEntry {
     /// Cancellation token — call `.cancel()` to request graceful shutdown.
     token: CancellationToken,
-    /// Only deletion cancels this worker's HLS finalization; pause still saves its recording.
-    hls_discard: Option<CancellationToken>,
+    /// The same generation arbitrates pause, shutdown, deletion and media publication.
+    recording: Option<crate::recording::Control>,
     /// Monotonic spawn generation — used to ignore stale `TaskDone` signals.
     generation: u64,
     /// JoinHandle for the spawned tokio task.  `None` until the task is
@@ -4973,7 +4993,7 @@ struct ActiveTaskEntry {
 struct PendingPause {
     generation: u64,
     handle: Option<JoinHandle<()>>,
-    hls_discard: Option<CancellationToken>,
+    recording: Option<crate::recording::Control>,
     stop: PendingStop,
     notify: bool,
     resume_requested: bool,
@@ -6900,6 +6920,7 @@ impl DownloadManager {
                 referrer,
                 hint_file_size: 0,
                 hls_hint: false,
+                record_flv: false,
                 torrent_file_bytes: Vec::new(),
                 proxy_url: task.proxy_url.clone(),
                 user_agent: String::new(),
@@ -7062,6 +7083,7 @@ impl DownloadManager {
                 referrer: referrer.clone(),
                 hint_file_size: 0,
                 hls_hint: false,
+                record_flv: false,
                 torrent_file_bytes: Vec::new(),
                 proxy_url: task.proxy_url.clone(),
                 user_agent: String::new(),
@@ -7097,6 +7119,7 @@ impl DownloadManager {
                     referrer: referrer.clone(),
                     hint_file_size: 0,
                     hls_hint: false,
+                    record_flv: false,
                     torrent_file_bytes: Vec::new(),
                     proxy_url: task.proxy_url.clone(),
                     user_agent: String::new(),
@@ -7292,9 +7315,9 @@ impl DownloadManager {
                 return;
             }
         };
-        let Some(task) =
-            task.filter(|t| t.status == 4 && !requires_manual_resume(&t.error_message))
-        else {
+        let Some(task) = task.filter(|t| {
+            t.status == 4 && !t.record_flv && !requires_manual_resume(&t.error_message)
+        }) else {
             return;
         };
         if from_interceptor {
@@ -7346,7 +7369,7 @@ impl DownloadManager {
         self.active_tasks.insert(
             task_id.clone(),
             ActiveTaskEntry {
-                hls_discard: None,
+                recording: None,
                 token: resolve_token.clone(),
                 generation: spawn_gen,
                 handle: None,
@@ -7588,7 +7611,7 @@ impl DownloadManager {
         self.active_tasks.insert(
             task_id.to_string(),
             ActiveTaskEntry {
-                hls_discard: None,
+                recording: None,
                 token: resolve_token.clone(),
                 generation: spawn_gen,
                 handle: None,
@@ -7649,6 +7672,7 @@ impl DownloadManager {
         match self.db.load_task_by_id(task_id).await {
             Ok(task) => task.is_some_and(|t| {
                 t.status == 4
+                    && !t.record_flv
                     && t.error_message != CANCELLED_ERROR_MESSAGE
                     && !requires_manual_resume(&t.error_message)
             }),
@@ -8034,6 +8058,7 @@ impl DownloadManager {
             || !matches!(task.status, 1 | 5)
             || is_bt_url(url)
             || is_ed2k_url(url)
+            || task.record_flv
             || task.hls_hint
             || hls_downloader::is_hls_url(url)
             || dash_downloader::is_dash_url(url)
@@ -8102,8 +8127,8 @@ impl DownloadManager {
             Some(t) => t,
             None => return Ok(false),
         };
-        // 已完成任务改线程数无意义，拒绝。
-        if task.status == 3 {
+        // FLV has one non-replayable stream; parallelism changes would end it.
+        if task.status == 3 || task.record_flv {
             return Ok(false);
         }
         // 活跃 = 内存中有 spawn，或 DB 状态为下载中(1)/准备中(5)。
@@ -8225,6 +8250,9 @@ impl DownloadManager {
         }
         self.auto_failover_pending.remove(task_id);
         self.auto_failover_attempts.remove(task_id);
+        if task.record_flv {
+            return Ok(());
+        }
         let active = self.active_tasks.contains_key(task_id)
             || self
                 .pending_pauses
@@ -10110,6 +10138,11 @@ impl DownloadManager {
         // use the freed slot, but its downloader may still be flushing. Only
         // the matching TaskDone may publish the final paused frame or release a
         // resume request that arrived during that flush window.
+        let stopped_recording = !self.active_tasks.contains_key(task_id)
+            && self
+                .pending_pauses
+                .get(task_id)
+                .is_some_and(|p| p.generation == generation && p.recording.is_some());
         let resume_after_pause = self.finish_pending_pause(task_id, generation).await;
 
         // A slot freed up — try to start queued tasks.
@@ -10133,7 +10166,10 @@ impl DownloadManager {
         //  1..n = 最多重试 n 次
         // 仅在 generation 匹配（确实是这一轮 spawn 失败）时触发，防止 stale 信号误触发。
         let max_retries = self.max_auto_retries;
-        if generation_matched && let Ok(Some(task)) = self.db.load_task_by_id(task_id).await {
+        if (generation_matched || (stopped_recording && !resume_after_pause))
+            && let Ok(Some(task)) = self.db.load_task_by_id(task_id).await
+            && (generation_matched || task.status == 3)
+        {
             #[cfg(feature = "plugins")]
             let mut task = task;
             #[cfg(feature = "plugins")]
@@ -10196,7 +10232,9 @@ impl DownloadManager {
                 task.status == 4 && task.error_message != CANCELLED_ERROR_MESSAGE;
             #[cfg(feature = "plugins")]
             let mut terminal_failure = terminal_failure;
-            let manual_resume = requires_manual_resume(&task.error_message);
+            // Resuming FLV seals the local prefix. A retry timer must not turn
+            // an interrupted or malformed stream into an apparent success.
+            let manual_resume = task.record_flv || requires_manual_resume(&task.error_message);
             if task.status == 4
                 && !manual_resume
                 && task.request_method.is_empty()
@@ -10316,6 +10354,7 @@ impl DownloadManager {
             // 通用自动重试只在备用链路没有接管本轮时参与。备用链路始终有
             // 一次机会，即使用户把 max_auto_retries 设为 0 或配额已耗尽。
             if !retry_pending
+                && !manual_resume
                 && max_retries != 0
                 && task.status == 4
                 && task.request_method.is_empty()
@@ -11113,6 +11152,20 @@ impl DownloadManager {
     }
 
     pub async fn load_and_send_all_tasks(&mut self) {
+        match self.db.list_config_with_prefix("recording_seal_").await {
+            Ok(rows) => {
+                for (key, _) in rows {
+                    if let Some(id) = key.strip_prefix("recording_seal_")
+                        && !self.active_tasks.contains_key(id)
+                        && !self.pending_pauses.contains_key(id)
+                        && let Err(error) = crate::recording::journal::reconcile(&self.db, id).await
+                    {
+                        tracing::warn!(%error, %id, "isolated unfinished recording publication");
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(%error, "cannot enumerate pending recording deliveries"),
+        }
         // 启动时将残留的 downloading/pending 状态矫正为 paused（仅首次执行）
         // 后续由 create_task / batch_create 触发时不重复重置，避免将刚插入的
         // pending 任务误改为 paused 导致前端显示"已暂停"
@@ -12408,6 +12461,12 @@ impl DownloadManager {
         let mut outcomes = Vec::with_capacity(specs.len());
         let mut prepared: Vec<PreparedTask> = Vec::with_capacity(specs.len());
         for spec in specs {
+            if batch_id.is_some() && spec.record_flv {
+                outcomes.push(BatchItemOutcome::Rejected(
+                    CreateRejection::UnsupportedProtocol,
+                ));
+                continue;
+            }
             match self
                 .prepare_new_task(spec, &mut context, manifest_singleton)
                 .await
@@ -12500,6 +12559,7 @@ impl DownloadManager {
             referrer,
             hint_file_size,
             hls_hint,
+            record_flv,
             torrent_file_bytes,
             proxy_url,
             user_agent,
@@ -12521,6 +12581,33 @@ impl DownloadManager {
             save_site_auth,
             category_route,
         } = spec;
+        if record_flv {
+            normalize_task_url_scheme(&mut url);
+        }
+        if record_flv
+            && (!reqwest::Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+                || url.chars().any(char::is_whitespace)
+                || method
+                    .as_deref()
+                    .is_some_and(|m| !m.eq_ignore_ascii_case("GET"))
+                || body.is_some()
+                || audio_url.is_some()
+                || hls_hint
+                || !torrent_file_bytes.is_empty()
+                || !checksum.is_empty()
+                || !explicit_resolver.is_empty()
+                || !resolver_item.is_empty()
+                || !selected_file_indices.is_empty()
+                || !group_id.is_empty()
+                || browser_source.is_some()
+                || unattended_selection
+                || extra_headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("range") || k.eq_ignore_ascii_case("if-range")))
+        {
+            return PrepareOutcome::Rejected(CreateRejection::UnsupportedProtocol);
+        }
+        let fresh_download = fresh_download || record_flv;
         let name_explicit = !name_is_hint && !file_name.trim().is_empty() && group_id.is_empty();
         // thunder:// 是迅雷专有的 base64 封装协议，真实下载地址被包裹在
         // `AA`…`ZZ` 之间。先于站点鉴权匹配和协议判定解出真实地址，后续
@@ -12642,14 +12729,30 @@ impl DownloadManager {
             // 显式名（用户改名 / `out=`）缺类型扩展名：先用无需联网的确定性参照补全，
             // 建任务即定名——列表、「文件已存在」询问与下载中都显示带扩展名的名字，
             // hint 任务（一次性 URL，启动期不探测）也不必等到完成期。
-            let file_name = naming::complete_extension_offline(&file_name, &name_hint, &url)
-                .unwrap_or(file_name);
+            let file_name = if record_flv {
+                let name = file_name.trim();
+                if name.is_empty() {
+                    "live.flv".to_owned()
+                } else if name
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("flv"))
+                    && name.contains('.')
+                {
+                    file_name
+                } else {
+                    format!("{name}.flv")
+                }
+            } else {
+                naming::complete_extension_offline(&file_name, &name_hint, &url)
+                    .unwrap_or(file_name)
+            };
             (split_dir, file_name, has_subdir)
         };
         // When segments <= 0 ("auto"), store 0 in DB and let the downloader
         // dynamically calculate the optimal count after probing file size,
         // CPU cores, and bandwidth.
-        let segments = if segments <= 0 { 0 } else { segments };
+        let segments = if record_flv { 1 } else { segments.max(0) };
 
         // Determine the URL to store in DB.  For .torrent file tasks, use a
         // sentinel URL since the actual content is in torrent_file_bytes.
@@ -12678,9 +12781,12 @@ impl DownloadManager {
                 }
             }
         };
-        let (resolver_plugin_id, choice_pending, resolver_fail_closed) = self
-            .plugin_bind_resolver(&url, &explicit_resolver, &group_id, &resolver_item)
-            .await;
+        let (resolver_plugin_id, choice_pending, resolver_fail_closed) = if record_flv {
+            (String::new(), false, false)
+        } else {
+            self.plugin_bind_resolver(&url, &explicit_resolver, &group_id, &resolver_item)
+                .await
+        };
         // 二段解析任务（resolver_item 非空）不进入多插件选择：组成员由预览同款规则 / 显式
         // 绑定定案，RSS 条目沿用 `route_resolver` 的首选。
         let resolver_choice_pending = choice_pending && resolver_item.is_empty();
@@ -12696,13 +12802,16 @@ impl DownloadManager {
             && !resolver_choice_pending
             && !dash_downloader::is_dash_url(&db_url);
         let protocol = DownloadProtocol::for_source(&db_url, audio_url.is_some(), hls_hint);
-        let hint_file_size = if protocol == DownloadProtocol::Hls {
+        let hint_file_size = if record_flv {
+            -1
+        } else if protocol == DownloadProtocol::Hls {
             0
         } else {
             hint_file_size
         };
         // 稍后下载时将占位名随任务一并写入，恢复后仍可区分用户定名。
         let provisional_name = if start_paused
+            && !record_flv
             && resolver_plugin_id.is_empty()
             && resolver_item.is_empty()
             && !is_bt
@@ -12772,6 +12881,7 @@ impl DownloadManager {
             segments,
             hint_file_size,
             hls_hint,
+            record_flv,
             torrent_file_bytes,
             proxy_url,
             user_agent,
@@ -12844,6 +12954,7 @@ impl DownloadManager {
             segments,
             hint_file_size,
             hls_hint,
+            record_flv,
             torrent_file_bytes,
             proxy_url,
             user_agent,
@@ -12914,6 +13025,9 @@ impl DownloadManager {
             return;
         }
         if start_paused {
+            if record_flv {
+                return;
+            }
             // 稍后下载：不启动、不排队。后台 probe 让 UI 尽快拿到文件名/
             // 大小；带 resolver（探测原始页面 URL 无意义）或 BT（无 HTTP
             // 元数据可探）任务跳过，语义与排队/直启分支一致。
@@ -13002,6 +13116,7 @@ impl DownloadManager {
             referrer,
             hint_file_size,
             hls_hint,
+            record_flv,
             torrent_file_bytes,
             proxy_url,
             user_agent,
@@ -13054,7 +13169,7 @@ impl DownloadManager {
                 queued.audio_url.is_some(),
                 queued.hls_hint,
             );
-            let skip_probe = defer_meta_probe(protocol, queued.hint_file_size);
+            let skip_probe = queued.record_flv || defer_meta_probe(protocol, queued.hint_file_size);
             // 只探测队首窗口内的任务：批量导入的长队列不为每个任务发探测，
             // 轮到下载时自然得到名字与大小。
             let in_probe_window = self.pending_queue.len() < META_PROBE_WINDOW;
@@ -13973,6 +14088,7 @@ impl DownloadManager {
             referrer,
             hint_file_size,
             hls_hint,
+            record_flv,
             torrent_file_bytes,
             proxy_url,
             user_agent,
@@ -14069,13 +14185,17 @@ impl DownloadManager {
         let use_bt = is_magnet(&url) || !torrent_file_bytes.is_empty() || is_torrent_file_url(&url);
         let use_ed2k = is_ed2k_url(&url);
 
+        if record_flv && let Err(error) = self.db.update_task_status(&task_id, 1, "").await {
+            persist_task_failure(&task_id, error.to_string(), &self.db, &self.progress_tx).await;
+            return;
+        }
         // Insert a placeholder entry now so capacity/queue checks are correct
         // for any reentrant calls that may occur during BT session init below.
         // The `handle` field is filled in after tokio::spawn.
         self.active_tasks.insert(
             task_id.clone(),
             ActiveTaskEntry {
-                hls_discard: None,
+                recording: None,
                 token: cancel_token.clone(),
                 generation: spawn_gen,
                 handle: None,
@@ -14098,7 +14218,7 @@ impl DownloadManager {
         let panic_db = self.db.clone();
         let task_span = tracing::error_span!("download_task", task_id = %task_id);
 
-        let mut hls_discard = None;
+        let mut recording = None;
         let handle = if use_bt {
             // BT 不走 HTTP 出口决策：解析留下的出口一并作废。
             #[cfg(feature = "plugins")]
@@ -14320,7 +14440,9 @@ impl DownloadManager {
         } else {
             let (route_subject, forced_route, overrides, site_user_agent_rules) =
                 self.take_start_route(&task_id);
-            let protocol = if use_ed2k {
+            let protocol = if record_flv {
+                DownloadProtocol::Http
+            } else if use_ed2k {
                 DownloadProtocol::Ed2k
             } else {
                 DownloadProtocol::for_source(&url, audio_url.is_some(), hls_hint)
@@ -14478,13 +14600,15 @@ impl DownloadManager {
                         .or_insert_with(|| Arc::new(Mutex::new(ChecksumPartial::Unclaimed))),
                 ))
             };
-            hls_discard = (protocol == DownloadProtocol::Hls).then(CancellationToken::new);
+            recording = (record_flv
+                || matches!(protocol, DownloadProtocol::Hls | DownloadProtocol::Dash))
+            .then(|| crate::recording::Control::new(&task_id));
             tokio::spawn(
                 run_http_family_task(HttpFamilyRun {
                     params,
                     active_identity,
                     protocol,
-                    hls_discard: hls_discard.clone(),
+                    recording: recording.clone(),
                     verify_hls_source: false,
                     html_only: false,
                     fresh_download: task_properties.fresh_download,
@@ -14511,7 +14635,7 @@ impl DownloadManager {
         };
         if let Some(entry) = self.active_tasks.get_mut(&task_id) {
             entry.handle = Some(handle);
-            entry.hls_discard = hls_discard;
+            entry.recording = recording;
         }
     }
 
@@ -14604,6 +14728,19 @@ impl DownloadManager {
                 return false;
             }
         };
+        #[cfg(feature = "plugins")]
+        if pending.recording.is_some()
+            && pending.stop != PendingStop::Paused
+            && task.status != 3
+            && let Some(pm) = &self.plugin_manager
+        {
+            pm.notify(crate::plugin::PluginEvent::Cancel {
+                task_id: task_id.to_owned(),
+                url: task.url.clone(),
+                reason: crate::plugin::CancelReason::UserCancelled,
+            })
+            .await;
+        }
         if task.status == 4
             && pending.stop == PendingStop::PauseAfterCancel
             && !pending.resume_requested
@@ -14615,25 +14752,28 @@ impl DownloadManager {
             task.status = 2;
             task.error_message.clear();
         }
-        if task.status == 2 {
-            if self
+        // Order the terminal frame after every queued worker update, including
+        // a baseline emitted while cancellation was racing track creation.
+        if (task.status == 2 || (task.status == 4 && pending.recording.is_some()))
+            && self
                 .progress_tx
                 .send(ProgressUpdate {
                     task_id: task_id.to_string(),
                     downloaded_bytes: task.downloaded_bytes,
                     total_bytes: task.total_bytes,
-                    status: 2,
-                    error_message: String::new(),
+                    status: task.status,
+                    error_message: task.error_message.clone(),
                     file_name: task.file_name.clone(),
                     segment_details: None,
                     ..Default::default()
                 })
                 .await
                 .is_err()
-            {
-                // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
-                tracing::debug!("download-manager notification receiver closed");
-            }
+        {
+            // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
+            tracing::debug!("download-manager notification receiver closed");
+        }
+        if task.status == 2 {
             self.send_segments_from_db(task_id, task.total_bytes).await;
             if pending.notify {
                 let event = self
@@ -14776,6 +14916,13 @@ impl DownloadManager {
         if let Some(entry) = self.active_tasks.remove(task_id) {
             let generation = entry.generation;
             let has_spawned_downloader = entry.handle.is_some();
+            if let Some(control) = &entry.recording {
+                if reconnect {
+                    control.preserve();
+                } else {
+                    control.save();
+                }
+            }
             entry.token.cancel();
 
             // A real downloader must finish flushing before its paused progress
@@ -14788,7 +14935,7 @@ impl DownloadManager {
                         stop: PendingStop::Paused,
                         generation,
                         handle: Some(handle),
-                        hls_discard: entry.hls_discard,
+                        recording: entry.recording,
                         notify,
                         resume_requested: reconnect,
                         queue_id: entry.queue_id.clone(),
@@ -14812,7 +14959,7 @@ impl DownloadManager {
                 // 不因句柄已消失而放弃。
             }
 
-            if let Err(error) = self.db.update_task_status(task_id, 2, "").await {
+            if let Err(error) = self.db.stop_unfinished(task_id, 2, "").await {
                 crate::logger::report_error("download-manager", "persist task state", &error);
                 // 落库失败不代表 writer 已退出，不能让立即恢复跨过屏障。
                 self.drain_queue().await;
@@ -15028,8 +15175,8 @@ impl DownloadManager {
             {
                 tracing::error!(task_id, error = %e, "failed to persist task auto retry");
             }
+            self.resume_task_inner(task_id).await;
         }
-        self.resume_task_inner(task_id).await;
     }
 
     /// Generation the daemon must see finish before committing a redownload.
@@ -15073,6 +15220,9 @@ impl DownloadManager {
             .await?
             .ok_or_else(unavailable)?;
         if !matches!(task.status, 3 | 4) {
+            return Err(unavailable());
+        }
+        if task.record_flv || self.db.recording_journal(task_id).await?.is_some() {
             return Err(unavailable());
         }
         if self.redownload_worker_generation(task_id).is_some()
@@ -15252,6 +15402,7 @@ impl DownloadManager {
     ) -> Result<(), downloader::DownloadError> {
         let unavailable =
             || downloader::DownloadError::Other("Task output is not eligible for cleanup".into());
+        crate::recording::journal::reconcile(&self.db, task_id).await?;
         // A relocation can publish its destination before the stored path is updated.
         if self.edit_jobs.is_running(task_id) {
             return Err(unavailable());
@@ -15544,6 +15695,9 @@ impl DownloadManager {
                 queue_id
             );
             if let Some(t) = task_row {
+                if !self.recording_resume_allowed(task_id).await {
+                    return;
+                }
                 // 排队即 pending：持久化 status=0，让批量操作尾部的
                 // TasksSnapshot（按 DB 生成）不会把排队任务回显成 paused。
                 if let Err(error) = self.db.update_task_status(task_id, 0, "").await {
@@ -15604,8 +15758,27 @@ impl DownloadManager {
         });
     }
 
+    async fn recording_resume_allowed(&self, task_id: &str) -> bool {
+        if let Err(error) = crate::recording::journal::reconcile(&self.db, task_id).await {
+            tracing::warn!(%error, %task_id, "recording delivery blocks resume");
+            if self
+                .db
+                .load_task_by_id(task_id)
+                .await
+                .is_ok_and(|row| row.is_some_and(|t| t.status == 0))
+            {
+                persist_task_failure(task_id, error.to_string(), &self.db, &self.progress_tx).await;
+            }
+            return false;
+        }
+        true
+    }
+
     /// Internal: actually spawn the resume (no concurrency check).
     async fn do_resume_task(&mut self, task_id: &str) {
+        if !self.recording_resume_allowed(task_id).await {
+            return;
+        }
         if self.browser_hosted_tasks.contains_key(task_id) {
             log_info!(
                 "[manager] do_resume_task {}: task is actively hosted by browser",
@@ -15944,11 +16117,17 @@ impl DownloadManager {
             }
         };
 
+        if task.record_flv
+            && let Err(error) = self.db.update_task_status(task_id, 1, "").await
+        {
+            persist_task_failure(task_id, error.to_string(), &self.db, &self.progress_tx).await;
+            return;
+        }
         // Insert placeholder entry (handle filled in after tokio::spawn).
         self.active_tasks.insert(
             task_id.to_string(),
             ActiveTaskEntry {
-                hls_discard: None,
+                recording: None,
                 token: cancel_token.clone(),
                 generation: spawn_gen,
                 handle: None,
@@ -15972,7 +16151,7 @@ impl DownloadManager {
         let panic_db = self.db.clone();
         let task_span = tracing::error_span!("download_task", task_id = %tid);
 
-        let mut hls_discard = None;
+        let mut recording = None;
         let handle = if use_bt {
             // BT 不走 HTTP 出口决策：解析留下的出口一并作废。
             #[cfg(feature = "plugins")]
@@ -16258,7 +16437,7 @@ impl DownloadManager {
             // 在此消费，站点规则 / Auto 决策 / 专属 client 的取舍只有这一份实现。
             let (route_subject, forced_route, overrides, site_user_agent_rules) =
                 self.take_start_route(&tid);
-            let protocol = if html_only {
+            let protocol = if html_only || task.record_flv {
                 DownloadProtocol::Http
             } else if use_ed2k {
                 DownloadProtocol::Ed2k
@@ -16497,7 +16676,7 @@ impl DownloadManager {
                 speed_limiter,
                 cookies: resume_cookies.clone(),
                 referrer: resume_referrer.clone(),
-                hint_file_size: resume_hint,
+                hint_file_size: if task.record_flv { -1 } else { resume_hint },
                 range_verified,
                 proxy_config: task_proxy,
                 sink: self.sink.clone(),
@@ -16578,14 +16757,16 @@ impl DownloadManager {
                 }
                 Some(Arc::clone(claim))
             };
-            hls_discard = (protocol == DownloadProtocol::Hls && !hls_http_fallback)
-                .then(CancellationToken::new);
+            recording = (task.record_flv
+                || (matches!(protocol, DownloadProtocol::Hls | DownloadProtocol::Dash)
+                    && !hls_http_fallback))
+                .then(|| crate::recording::Control::new(task_id));
             tokio::spawn(
                 run_http_family_task(HttpFamilyRun {
                     params,
                     active_identity,
                     protocol,
-                    hls_discard: hls_discard.clone(),
+                    recording: recording.clone(),
                     verify_hls_source,
                     html_only,
                     fresh_download: restart_missing || task.properties.fresh_download,
@@ -16616,7 +16797,7 @@ impl DownloadManager {
         };
         if let Some(entry) = self.active_tasks.get_mut(task_id) {
             entry.handle = Some(handle);
-            entry.hls_discard = hls_discard;
+            entry.recording = recording;
         }
     }
 
@@ -16654,6 +16835,9 @@ impl DownloadManager {
         }
 
         if let Some(entry) = self.active_tasks.remove(task_id) {
+            if let Some(control) = &entry.recording {
+                control.save();
+            }
             entry.token.cancel();
             // For BT tasks, explicitly pause the torrent in the session so
             // that fast-resume data is preserved and the user can resume later.
@@ -16667,14 +16851,14 @@ impl DownloadManager {
             }
             // A cancelled live HLS worker can still be saving its recording. Keep it
             // reachable so a subsequent delete can discard it and wait for it to stop.
-            if let (Some(handle), Some(discard)) = (entry.handle, entry.hls_discard) {
+            if let (Some(handle), Some(discard)) = (entry.handle, entry.recording) {
                 self.pending_pauses.insert(
                     task_id.to_owned(),
                     PendingPause {
                         stop: PendingStop::Cancelled,
                         generation: entry.generation,
                         handle: Some(handle),
-                        hls_discard: Some(discard),
+                        recording: Some(discard),
                         notify: false,
                         resume_requested: false,
                         queue_id: entry.queue_id,
@@ -16683,27 +16867,32 @@ impl DownloadManager {
                 );
             }
         } else if let Some(pending) = self.pending_pauses.get_mut(task_id)
-            && pending.hls_discard.is_some()
+            && pending.recording.is_some()
         {
             pending.stop = PendingStop::Cancelled;
             pending.notify = false;
             pending.resume_requested = false;
         }
 
-        if let Err(error) = self
+        match self
             .db
-            .update_task_status(task_id, 4, CANCELLED_ERROR_MESSAGE)
+            .stop_unfinished(task_id, 4, CANCELLED_ERROR_MESSAGE)
             .await
         {
-            crate::logger::report_error("download-manager", "persist task state", &error);
-            self.drain_queue().await;
-            #[cfg(feature = "bt")]
-            self.maybe_release_bt_session().await;
-            return;
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(error) => {
+                crate::logger::report_error("download-manager", "persist task state", &error);
+                self.drain_queue().await;
+                #[cfg(feature = "bt")]
+                self.maybe_release_bt_session().await;
+                return;
+            }
         }
 
         // Send update with actual task info if available
         let task_info = match self.db.load_task_by_id(task_id).await {
+            Ok(Some(task)) if task.status == 3 => return,
             Ok(task) => task,
             Err(error) => {
                 crate::logger::report_error(
@@ -16759,7 +16948,12 @@ impl DownloadManager {
         // 通知平面：onCancel（fire-and-forget，与 onDone/onError 互斥——只有
         // 未被 on_task_done 抢先处理终态的取消才会走到这里；593#1）。
         #[cfg(feature = "plugins")]
-        if let Some(pm) = &self.plugin_manager {
+        if let Some(pm) = &self.plugin_manager
+            && !self
+                .pending_pauses
+                .get(task_id)
+                .is_some_and(|p| p.recording.is_some())
+        {
             let url = task_info
                 .as_ref()
                 .map(|t| t.url.clone())
@@ -16863,14 +17057,14 @@ impl DownloadManager {
         // to exit, ensuring all network sockets and file handles are closed.
         // Mark this HLS worker for discard before normal cancellation can trigger finalization.
         let handle = if let Some(entry) = self.active_tasks.get_mut(task_id) {
-            if let Some(discard) = &entry.hls_discard {
-                discard.cancel();
+            if let Some(discard) = &entry.recording {
+                discard.delete();
             }
             entry.token.cancel();
             &mut entry.handle
         } else if let Some(pending) = self.pending_pauses.get_mut(task_id) {
-            if let Some(discard) = &pending.hls_discard {
-                discard.cancel();
+            if let Some(discard) = &pending.recording {
+                discard.delete();
             }
             pending.resume_requested = false;
             &mut pending.handle
@@ -16901,6 +17095,9 @@ impl DownloadManager {
             pending.handle = None;
         }
 
+        crate::recording::journal::reconcile(&self.db, task_id)
+            .await
+            .map_err(DeleteTaskError::Cleanup)?;
         // 在 handle 等待之后加载 DB，确保获取到 spawned task 可能更新的最新 file_name。
         let mut cleanup_error: Option<downloader::DownloadError> = None;
         let task = match self.db.load_cleanup_task(task_id).await {
@@ -17335,7 +17532,14 @@ impl DownloadManager {
             task_ids.len(),
             mode
         );
-        let timed_out = self.stop_batch_downloads(task_ids).await;
+        let mut timed_out = self.stop_batch_downloads(task_ids).await;
+        for (key, _) in self.db.list_config_with_prefix("recording_seal_").await? {
+            if let Some(id) = key.strip_prefix("recording_seal_")
+                && let Some(requested) = task_ids.iter().find(|t| t.as_str() == id)
+            {
+                timed_out.insert(requested.as_str());
+            }
+        }
         // 超时未停的任务保留记录：转入暂停流程，避免停在「下载中」却没有 worker（同单删）。
         // 并发槽由批量收尾统一 drain。
         for task_id in &timed_out {
@@ -17671,15 +17875,15 @@ impl DownloadManager {
             self.integrity_checks.cancel(task_id);
             self.file_hash_jobs.cancel(task_id);
             let handle = if let Some(entry) = self.active_tasks.get_mut(task_id) {
-                if let Some(discard) = &entry.hls_discard {
-                    discard.cancel();
+                if let Some(discard) = &entry.recording {
+                    discard.delete();
                 }
                 entry.token.cancel();
                 entry.handle.take()
             } else {
                 self.pending_pauses.get_mut(task_id).and_then(|pending| {
-                    if let Some(discard) = &pending.hls_discard {
-                        discard.cancel();
+                    if let Some(discard) = &pending.recording {
+                        discard.delete();
                     }
                     pending.resume_requested = false;
                     pending.handle.take()
@@ -19119,6 +19323,9 @@ impl DownloadManager {
                 self.max_concurrent,
                 queue_id
             );
+            if !self.recording_resume_allowed(task_id).await {
+                return false;
+            }
             self.pending_queue
                 .push_back(QueuedTask::for_resume(task_row));
             true
@@ -19210,11 +19417,16 @@ impl DownloadManager {
         for tid in &active {
             self.pause_task_silent(tid).await;
         }
-        // 重建连接 flush 窗口内的任务（见 `pending_resume_task_ids`）：暂停 = 撤销挂起的恢复。
+        // A cancelled recording can still commit status 3. Give its pending
+        // generation the pause request, never the bulk status-4 update.
         let reconnecting: Vec<String> = self
-            .pending_resume_task_ids()
-            .into_iter()
-            .filter(|id| idset.contains(id.as_str()))
+            .pending_pauses
+            .iter()
+            .filter(|(id, pending)| {
+                idset.contains(id.as_str())
+                    && (pending.resume_requested || pending.recording.is_some())
+            })
+            .map(|(id, _)| id.clone())
             .collect();
         for tid in &reconnecting {
             self.pause_task_silent(tid).await;
@@ -19369,7 +19581,18 @@ impl DownloadManager {
         self.integrity_checks.cancel_all();
         self.file_hash_jobs.cancel_all();
         let mut handles = Vec::new();
+        for (_, pending) in self.pending_pauses.drain() {
+            if let Some(control) = pending.recording {
+                control.preserve();
+            }
+            if let Some(handle) = pending.handle {
+                handles.push(handle);
+            }
+        }
         for (_task_id, entry) in self.active_tasks.drain() {
+            if let Some(control) = entry.recording {
+                control.preserve();
+            }
             entry.token.cancel();
             if let Some(handle) = entry.handle {
                 handles.push(handle);
@@ -19408,7 +19631,15 @@ impl DownloadManager {
 impl Drop for DownloadManager {
     fn drop(&mut self) {
         // Cancel all active downloads (non-blocking, just sets atomic flags).
+        for pending in self.pending_pauses.values() {
+            if let Some(control) = &pending.recording {
+                control.preserve();
+            }
+        }
         for (_tid, entry) in self.active_tasks.drain() {
+            if let Some(control) = entry.recording {
+                control.preserve();
+            }
             entry.token.cancel();
         }
         self.pending_queue.clear();
@@ -19960,6 +20191,16 @@ impl DownloadManager {
         if t.file_name == new_name {
             return Ok(());
         }
+        if (t.record_flv && t.status != 3)
+            || self
+                .db
+                .recording_journal(task_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+        {
+            return Err("edit-busy".into());
+        }
         self.check_file_clear_path_edit(&t)?;
         recover_offline_audio(&self.db, task_id)
             .await
@@ -20372,6 +20613,16 @@ impl DownloadManager {
         }
         if is_bt_url(&t.url) {
             return Err("bt-unsupported".to_string());
+        }
+        if t.record_flv
+            || self
+                .db
+                .recording_journal(task_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+        {
+            return Err("protocol-unsupported".into());
         }
         let mut decoded_new = if crate::thunder::is_thunder_url(new_url) {
             crate::thunder::decode_thunder_url(new_url)?
@@ -22540,6 +22791,7 @@ mod tests {
                 referrer: String::new(),
                 hint_file_size: 0,
                 hls_hint: false,
+                record_flv: false,
                 torrent_file_bytes: Vec::new(),
                 proxy_url: String::new(),
                 user_agent: String::new(),
@@ -23028,7 +23280,7 @@ mod tests {
         mgr.active_tasks.insert(
             "t-auto-failover".to_string(),
             ActiveTaskEntry {
-                hls_discard: None,
+                recording: None,
                 token: CancellationToken::new(),
                 generation: 7,
                 handle: None,
@@ -23187,7 +23439,7 @@ mod tests {
             mgr.active_tasks.insert(
                 id.to_string(),
                 ActiveTaskEntry {
-                    hls_discard: None,
+                    recording: None,
                     token: CancellationToken::new(),
                     generation,
                     handle: None,
@@ -23556,7 +23808,7 @@ mod tests {
             mgr.active_tasks.insert(
                 id.to_string(),
                 ActiveTaskEntry {
-                    hls_discard: None,
+                    recording: None,
                     token: CancellationToken::new(),
                     generation,
                     handle: None,
@@ -24011,7 +24263,7 @@ mod tests {
         mgr.active_tasks.insert(
             ID.into(),
             ActiveTaskEntry {
-                hls_discard: None,
+                recording: None,
                 token: CancellationToken::new(),
                 generation: 1,
                 handle: None,
@@ -25167,7 +25419,7 @@ mod tests {
         mgr.active_tasks.insert(
             "live".to_string(),
             ActiveTaskEntry {
-                hls_discard: None,
+                recording: None,
                 token: CancellationToken::new(),
                 generation: 1,
                 handle: None,
@@ -25837,6 +26089,7 @@ mod tests {
             referrer: String::new(),
             hint_file_size: 0,
             hls_hint: false,
+            record_flv: false,
             torrent_file_bytes: Vec::new(),
             proxy_url: String::new(),
             user_agent: String::new(),
@@ -27238,7 +27491,7 @@ mod tests {
             ActiveTaskEntry {
                 site_user_agent_rules: None,
                 active_identity: None,
-                hls_discard: None,
+                recording: None,
                 token,
                 generation: 41,
                 handle: Some(handle),
@@ -27320,7 +27573,7 @@ mod tests {
             ActiveTaskEntry {
                 site_user_agent_rules: None,
                 active_identity: None,
-                hls_discard: None,
+                recording: None,
                 token: old_token,
                 generation: 51,
                 handle: Some(old_handle),
@@ -27354,7 +27607,7 @@ mod tests {
             ActiveTaskEntry {
                 site_user_agent_rules: None,
                 active_identity: None,
-                hls_discard: None,
+                recording: None,
                 token: new_token,
                 generation: 52,
                 handle: Some(new_handle),
@@ -28322,7 +28575,7 @@ mod tests {
                 ActiveTaskEntry {
                     site_user_agent_rules: None,
                     active_identity: None,
-                    hls_discard: None,
+                    recording: None,
                     token: CancellationToken::new(),
                     generation: 3,
                     handle: None,
@@ -28365,7 +28618,7 @@ mod tests {
             ActiveTaskEntry {
                 site_user_agent_rules: None,
                 active_identity: None,
-                hls_discard: None,
+                recording: None,
                 token: CancellationToken::new(),
                 generation: 1,
                 handle: None,
@@ -29288,7 +29541,7 @@ mod tests {
             ActiveTaskEntry {
                 site_user_agent_rules: None,
                 active_identity: None,
-                hls_discard: None,
+                recording: None,
                 token,
                 generation,
                 handle: Some(handle),
@@ -29403,6 +29656,103 @@ mod tests {
         assert!(mgr.has_pending_resume("t"));
         assert!(!mgr.has_pending_resume("x"), "Boost 让位必须撤销挂起的恢复");
         assert!(mgr.auto_paused_ids.iter().any(|id| id == "x"));
+    }
+
+    #[tokio::test]
+    async fn recording_cancel_orders_terminal_after_late_baseline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = Db::connect("sqlite::memory:").await?;
+        db.seed_builtin_queues().await?;
+        insert_paused_task_in_queue(&db, "live", "").await;
+        db.update_task_status("live", 1, "").await?;
+        let mut mgr = sched_manager(&db, 2);
+        let mut progress = mgr.take_progress_rx().ok_or("receiver")?;
+        occupy_slot(&mut mgr, "live", 10, "", false);
+        mgr.active_tasks.get_mut("live").ok_or("slot")?.recording =
+            Some(crate::recording::Control::new("live"));
+        mgr.cancel_task("live").await;
+        mgr.progress_tx
+            .send(ProgressUpdate {
+                task_id: "live".into(),
+                status: 1,
+                ..Default::default()
+            })
+            .await?;
+        mgr.on_task_done(&TaskDone::finished("live".into(), 10))
+            .await;
+        assert_eq!(progress.try_recv()?.status, 1);
+        let final_frame = progress.try_recv()?;
+        assert_eq!(final_frame.status, 4);
+        assert_eq!(final_frame.error_message, CANCELLED_ERROR_MESSAGE);
+        mgr.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recording_completion_survives_late_cancel_and_settles_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = Db::connect("sqlite::memory:").await?;
+        db.seed_builtin_queues().await?;
+        insert_paused_task_in_queue(&db, "live", "").await;
+        db.update_task_status("live", 5, "").await?;
+        assert!(db.start_prepared("live").await?);
+        let sink = Arc::new(RecordingSink::new());
+        let mut manager = sched_manager_with_sink(&db, 2, sink.clone());
+        occupy_slot(&mut manager, "live", 10, "", false);
+        manager
+            .active_tasks
+            .get_mut("live")
+            .ok_or("slot")?
+            .recording = Some(crate::recording::Control::new("live"));
+        manager.pause_task("live").await;
+        assert!(!db.start_prepared("live").await?);
+        db.update_task_status("live", 3, "").await?;
+        manager.cancel_task("live").await;
+        manager.batch_pause(&["live".into()]).await;
+        assert!(!db.stop_unfinished("live", 2, "").await?);
+        assert_eq!(db.load_task_by_id("live").await?.ok_or("row")?.status, 3);
+        for generation in [9, 10, 10] {
+            manager
+                .on_task_done(&TaskDone::finished("live".into(), generation))
+                .await;
+        }
+        assert_eq!(sink.events().iter().filter(|event|
+            matches!(event, EngineEvent::TaskChanged(t) if t.task_id == "live" && t.status == 3)
+        ).count(), 1);
+        manager.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recording_unresolved_delivery_blocks_queue_clear_and_delete()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = Db::connect("sqlite::memory:").await?;
+        db.seed_builtin_queues().await?;
+        let dir = FiletrackTestDir::new("isolated-recording");
+        let path = dir.0.join("live.ts");
+        std::fs::write(&path, b"foreign")?;
+        insert_task_at_status(&db, "live", &dir.0.to_string_lossy(), "live.ts", 4).await;
+        db.set_config("recording_seal_live", "unreadable").await?;
+        let mut manager = sched_manager(&db, 1);
+        occupy_slot(&mut manager, "other", 1, "", false);
+        manager.resume_task("live").await;
+        manager.batch_resume(&["live".into()]).await;
+        assert!(manager.pending_queue.is_empty());
+        assert_eq!(db.load_task_by_id("live").await?.ok_or("row")?.status, 4);
+        db.update_task_status("live", 3, "").await?;
+        assert!(manager.clear_task_file("live").await.is_err());
+        assert!(manager.delete_task("live", true).await.is_err());
+        assert_eq!(
+            manager
+                .delete_tasks_batch(&["live".into()], true)
+                .await?
+                .deleted,
+            0
+        );
+        assert_eq!(std::fs::read(path)?, b"foreign");
+        assert!(db.recording_journal("live").await?.is_some());
+        manager.shutdown().await;
+        Ok(())
     }
 
     /// 下载器已写入完成态、TaskDone 尚未消费时，暂停/取消不得把成品改写成
@@ -29755,6 +30105,7 @@ mod tests {
             referrer: String::new(),
             hint_file_size: 0,
             hls_hint: false,
+            record_flv: false,
             torrent_file_bytes: Vec::new(),
             proxy_url: String::new(),
             user_agent: String::new(),
@@ -30207,7 +30558,7 @@ mod tests {
             "boosted".into(),
             PendingPause {
                 stop: PendingStop::Paused,
-                hls_discard: None,
+                recording: None,
                 generation: 1,
                 handle: None,
                 notify: false,
@@ -30269,7 +30620,7 @@ mod tests {
             ActiveTaskEntry {
                 site_user_agent_rules: None,
                 active_identity: None,
-                hls_discard: None,
+                recording: None,
                 token: CancellationToken::new(),
                 generation: 0,
                 handle: None,
@@ -30498,7 +30849,7 @@ mod tests {
             manager.active_tasks.insert(
                 "placeholder".into(),
                 ActiveTaskEntry {
-                    hls_discard: None,
+                    recording: None,
                     token: CancellationToken::new(),
                     generation: 7,
                     handle: None,
@@ -30686,7 +31037,7 @@ mod tests {
             ActiveTaskEntry {
                 site_user_agent_rules: None,
                 active_identity: None,
-                hls_discard: None,
+                recording: None,
                 token: CancellationToken::new(),
                 generation: 0,
                 handle: None,
@@ -30760,7 +31111,7 @@ mod tests {
             ActiveTaskEntry {
                 site_user_agent_rules: None,
                 active_identity: None,
-                hls_discard: None,
+                recording: None,
                 token: CancellationToken::new(),
                 generation: 0,
                 handle: None,
@@ -30829,7 +31180,7 @@ mod tests {
             ActiveTaskEntry {
                 site_user_agent_rules: None,
                 active_identity: None,
-                hls_discard: None,
+                recording: None,
                 token: CancellationToken::new(),
                 generation: 0,
                 handle: None,
@@ -31146,7 +31497,7 @@ mod tests {
             ActiveTaskEntry {
                 site_user_agent_rules: None,
                 active_identity: None,
-                hls_discard: None,
+                recording: None,
                 token: CancellationToken::new(),
                 generation: 0,
                 handle: None,
@@ -31497,7 +31848,7 @@ mod tests {
             ActiveTaskEntry {
                 site_user_agent_rules: None,
                 active_identity: None,
-                hls_discard: None,
+                recording: None,
                 token: CancellationToken::new(),
                 generation: 0,
                 handle: None,
@@ -34138,6 +34489,7 @@ mod tests {
                 parallelism_limit: Some(1),
                 total_bytes: 0,
                 segments: Vec::new(),
+                recording: None,
                 hls_fragments: Some((written, 4)),
                 source_bytes: None,
             };
@@ -34621,6 +34973,7 @@ mod tests {
                 total_bytes: 100,
                 segments: vec![segment],
                 source_bytes: None,
+                recording: None,
                 hls_fragments: None,
             }),
             ..Default::default()

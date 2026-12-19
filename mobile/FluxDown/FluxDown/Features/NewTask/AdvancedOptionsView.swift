@@ -115,7 +115,7 @@ struct AdvancedOptionsView: View {
                 Text(entries.count > 1 ? L("taskCookieBatchDesc") : L("taskCookieDesc"))
             }
 
-            if single {
+            if single && !form.recordFlv {
                 Section {
                     Picker(L("taskChecksum"), selection: $adv.checksumAlgo) {
                         ForEach(hashAlgorithms, id: \.self) { Text($0.uppercased()).tag($0) }

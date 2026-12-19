@@ -1,0 +1,455 @@
+//! An exclusive writer publishes only complete, synced units. A checkpoint binds
+//! the task and track to both a file object and the contents of its exact prefix.
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt as _;
+
+use super::{Claim, Control, journal};
+use crate::db::Db;
+use crate::downloader::{DownloadError, TEMP_EXT};
+use crate::file_hash::PersistentFileVersion as Version;
+use crate::output;
+use crate::temp_file_guard::TempFileGuard;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+pub(crate) use tests::insert_test_task;
+
+fn conflict() -> DownloadError {
+    DownloadError::Other("录制轨道与断点不一致，已保留临时文件".into())
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Position {
+    units: u64,
+    bytes: i64,
+    // Zero is reserved for the initial empty checkpoint, before any advance.
+    next: u64,
+}
+
+impl Position {
+    fn parse(raw: &str) -> Option<(Self, Option<&str>)> {
+        let mut parts = raw.splitn(4, ':');
+        let units = parts.next()?.parse().ok()?;
+        let bytes: i64 = parts.next()?.parse().ok()?;
+        let next = parts.next()?.parse().ok()?;
+        if units > u64::try_from(bytes).ok()? || (units == 0) != (bytes == 0) || units > next {
+            return None;
+        }
+        Some((Self { units, bytes, next }, parts.next()))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Proof {
+    version: Version,
+    created: Option<SystemTime>,
+    prefix: [u8; 32],
+    binding: [u8; 32],
+}
+
+fn binding(task: &str, key: &str, identity: &str, pos: Position) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for field in [task, key, identity] {
+        hash.update((field.len() as u64).to_le_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.update(pos.units.to_le_bytes());
+    hash.update(pos.bytes.to_le_bytes());
+    hash.update(pos.next.to_le_bytes());
+    hash.finalize().into()
+}
+
+fn parse(raw: &str) -> Option<(Position, Proof, &str)> {
+    let (pos, tag) = Position::parse(raw)?;
+    let (encoded, identity) = tag?.strip_prefix("live1|")?.split_once('|')?;
+    let proof: Proof = serde_json::from_str(encoded).ok()?;
+    (proof.version.len() == pos.bytes as u64 && !identity.is_empty())
+        .then_some((pos, proof, identity))
+}
+
+pub(crate) fn identity(checkpoint: &str) -> Option<&str> {
+    parse(checkpoint).map(|(_, _, identity)| identity)
+}
+
+pub(crate) fn committed_version(task: &str, key: &str, raw: &str) -> Option<Version> {
+    let (pos, proof, identity) = parse(raw)?;
+    (proof.binding == binding(task, key, identity, pos)).then_some(proof.version)
+}
+
+fn same_object(a: &Version, b: &Version) -> bool {
+    match (a, b) {
+        (
+            Version::Unix { device, inode, .. },
+            Version::Unix {
+                device: other_device,
+                inode: other_inode,
+                ..
+            },
+        ) => *inode != 0 && (device, inode) == (other_device, other_inode),
+        (
+            Version::Windows { identity, .. },
+            Version::Windows {
+                identity: other, ..
+            },
+        ) => (identity.1 != 0 || identity.2 != 0) && identity == other,
+        _ => false,
+    }
+}
+
+// The HLS adapter resolves legacy live vs VOD and rendition semantics. Never
+// let a malformed or versioned tag through that unversioned migration path.
+fn legacy_position(raw: &str, expected: (u64, i64, u64)) -> Option<Position> {
+    let (pos, tag) = Position::parse(raw)?;
+    if (pos.units, pos.bytes, pos.next) != expected {
+        return None;
+    }
+    if let Some(tag) = tag {
+        let mut fields = tag.splitn(3, '|');
+        fields.next()?.parse::<u64>().ok()?;
+        let resolution = fields.next()?;
+        if resolution != "-" {
+            let (width, height) = resolution.split_once('x')?;
+            width.parse::<u64>().ok()?;
+            height.parse::<u64>().ok()?;
+        }
+        fields.next()?;
+    }
+    Some(pos)
+}
+
+enum Mode {
+    Open { resume: bool },
+    Legacy((u64, i64, u64)),
+}
+
+pub(crate) struct Track {
+    db: Db,
+    control: Control,
+    key: String,
+    identity: String,
+    path: PathBuf,
+    file: File,
+    _lease: TempFileGuard,
+    _claim: Claim,
+    created: Option<SystemTime>,
+    version: Version,
+    hash: Sha256,
+    pos: Position,
+    // Includes dropped futures and ambiguous DB commits. Only reopening can
+    // determine which prefix is durable after an interrupted operation.
+    pending: bool,
+}
+
+pub(crate) struct Batch<'a> {
+    track: &'a mut Track,
+    _permit: super::WritePermit,
+}
+
+impl Batch<'_> {
+    pub(crate) async fn append(
+        self,
+        next: u64,
+        init: &[u8],
+        media: &[u8],
+    ) -> Result<(), DownloadError> {
+        self.track.append_admitted(next, init, media).await
+    }
+}
+
+impl Track {
+    pub(crate) async fn open(
+        db: &Db,
+        control: &Control,
+        path: &Path,
+        key: &str,
+        resume: bool,
+        identity: &str,
+    ) -> Result<Self, DownloadError> {
+        Self::load(db, control, path, key, identity, Mode::Open { resume }).await
+    }
+
+    pub(crate) async fn adopt_legacy(
+        db: &Db,
+        control: &Control,
+        path: &Path,
+        key: &str,
+        identity: &str,
+        position: (u64, i64, u64),
+    ) -> Result<Self, DownloadError> {
+        Self::load(db, control, path, key, identity, Mode::Legacy(position)).await
+    }
+
+    async fn load(
+        db: &Db,
+        control: &Control,
+        path: &Path,
+        key: &str,
+        identity: &str,
+        mode: Mode,
+    ) -> Result<Self, DownloadError> {
+        let task_id = control.id();
+        let audio = key.strip_prefix("hls_audio_resume_") == Some(task_id);
+        if !audio && key.strip_prefix("hls_resume_") != Some(task_id) {
+            return Err(conflict());
+        }
+        let claim = control.claim(db, audio)?;
+        if db.recording_journal(task_id).await?.is_some() {
+            return Err(conflict());
+        }
+        let name = output::file_name(path)?;
+        let base = name.strip_suffix(TEMP_EXT).ok_or_else(conflict)?;
+        if identity.is_empty() || base.is_empty() {
+            return Err(conflict());
+        }
+        let task = db.load_cleanup_task(task_id).await?.ok_or_else(conflict)?;
+        if task.status == 3
+            || Path::new(&task.save_dir).join(name) != path
+            || audio != (task.audio_partial_name == name)
+        {
+            return Err(conflict());
+        }
+        let registered = audio || task.http_partial_name == name;
+        if !audio && !task.http_partial_name.is_empty() && !registered {
+            return Err(conflict());
+        }
+        output::ensure_parent(path).await?;
+        let lease = TempFileGuard::acquire(path, task_id).await?;
+        let raw = db.get_config(key).await?;
+        let (pos, proof) = match (mode, raw.as_deref()) {
+            (Mode::Open { .. }, None) => {
+                if !audio && registered {
+                    return Err(conflict());
+                }
+                (Position::default(), None)
+            }
+            (Mode::Open { resume: true }, Some(raw)) if registered => {
+                let (pos, proof, tag) = parse(raw).ok_or_else(conflict)?;
+                if tag != identity || proof.binding != binding(task_id, key, tag, pos) {
+                    return Err(conflict());
+                }
+                (pos, Some(proof))
+            }
+            (Mode::Legacy(expected), Some(raw)) => {
+                if !task.has_checkpoint || (!registered && base != task.file_name) {
+                    return Err(conflict());
+                }
+                (legacy_position(raw, expected).ok_or_else(conflict)?, None)
+            }
+            _ => return Err(conflict()),
+        };
+        let fresh = raw.is_none();
+        let initial = if fresh {
+            None
+        } else {
+            Some(Version::capture(path).await?.ok_or_else(conflict)?)
+        };
+        let owned_path = path.to_owned();
+        let (file, created, version, hash) = tokio::task::spawn_blocking(move || {
+            open_prefix(&owned_path, initial, proof, pos.bytes as u64)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        let mut track = Self {
+            db: db.clone(),
+            control: control.clone(),
+            key: key.into(),
+            identity: identity.into(),
+            path: path.to_owned(),
+            file: File::from_std(file),
+            _lease: lease,
+            _claim: claim,
+            created,
+            version,
+            hash,
+            pos,
+            pending: false,
+        };
+        if !registered && let Err(error) = db.record_http_partial(task_id, name).await {
+            if fresh && Version::capture(path).await?.as_ref() == Some(&track.version) {
+                drop(track.file);
+                if let Err(cleanup) = tokio::fs::remove_file(path).await {
+                    crate::logger::report_warning(
+                        "recording",
+                        "remove unclaimed partial",
+                        &cleanup,
+                    );
+                }
+            }
+            return Err(error.into());
+        }
+        if track.version.len() > pos.bytes as u64 {
+            track.check_file().await?;
+            track.file.set_len(pos.bytes as u64).await?;
+        }
+        track.file.sync_data().await?;
+        if fresh {
+            journal::sync_parents(path).await?;
+        }
+        track.commit(pos).await?;
+        Ok(track)
+    }
+
+    pub(crate) fn bytes(&self) -> i64 {
+        self.pos.bytes
+    }
+
+    pub(crate) fn next(&self) -> Option<u64> {
+        (self.pos.next != 0).then_some(self.pos.next)
+    }
+
+    pub(crate) fn units(&self) -> u64 {
+        self.pos.units
+    }
+
+    /// Stage the timeline identity for the next watermark. A failed or
+    /// cancelled append cannot publish it separately from the cursor.
+    pub(crate) fn set_next_identity(&mut self, identity: String) -> Result<(), DownloadError> {
+        if self.pending || identity.is_empty() {
+            return Err(conflict());
+        }
+        self.identity = identity;
+        Ok(())
+    }
+
+    async fn check_file(&self) -> Result<(), DownloadError> {
+        if Version::capture(&self.path).await?.as_ref() != Some(&self.version) {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+
+    async fn commit(&mut self, pos: Position) -> Result<(), DownloadError> {
+        let version = Version::capture(&self.path).await?.ok_or_else(conflict)?;
+        if !same_object(&version, &self.version)
+            || version.len() != pos.bytes as u64
+            || (version.len() == self.version.len() && version != self.version)
+        {
+            return Err(conflict());
+        }
+        let proof = Proof {
+            version,
+            created: self.created,
+            prefix: self.hash.clone().finalize().into(),
+            binding: binding(self.control.id(), &self.key, &self.identity, pos),
+        };
+        let encoded = serde_json::to_string(&proof).map_err(io::Error::other)?;
+        let raw = format!(
+            "{}:{}:{}:live1|{encoded}|{}",
+            pos.units, pos.bytes, pos.next, self.identity
+        );
+        self.db.set_config_durable(&self.key, &raw).await?;
+        self.version = proof.version;
+        self.pos = pos;
+        self.pending = false;
+        Ok(())
+    }
+
+    pub(crate) async fn append(
+        &mut self,
+        next: u64,
+        init: &[u8],
+        media: &[u8],
+    ) -> Result<(), DownloadError> {
+        self.batch()?.append(next, init, media).await
+    }
+
+    pub(crate) fn batch(&mut self) -> Result<Batch<'_>, DownloadError> {
+        Ok(Batch {
+            _permit: self.control.writer()?,
+            track: self,
+        })
+    }
+
+    async fn append_admitted(
+        &mut self,
+        next: u64,
+        init: &[u8],
+        media: &[u8],
+    ) -> Result<(), DownloadError> {
+        if self.pending || next <= self.pos.next || media.is_empty() {
+            return Err(conflict());
+        }
+        let added = init.len().checked_add(media.len()).ok_or_else(conflict)?;
+        let bytes = self
+            .pos
+            .bytes
+            .checked_add(i64::try_from(added).map_err(|_| conflict())?)
+            .ok_or_else(conflict)?;
+        let units = self.pos.units.checked_add(1).ok_or_else(conflict)?;
+        self.check_file().await?;
+        self.pending = true;
+        self.file.write_all(init).await?;
+        self.file.write_all(media).await?;
+        self.file.flush().await?;
+        self.file.sync_data().await?;
+        self.hash.update(init);
+        self.hash.update(media);
+        self.commit(Position { units, bytes, next }).await
+    }
+
+    pub(crate) async fn skip(&mut self, next: u64) -> Result<(), DownloadError> {
+        let _permit = self.control.writer()?;
+        if self.pending || next <= self.pos.next {
+            return Err(conflict());
+        }
+        self.pending = true;
+        self.commit(Position { next, ..self.pos }).await
+    }
+}
+
+// Hash once on reopen; subsequent commits extend the in-memory digest. Device
+// and inode alone cannot distinguish a modified prefix from a torn append.
+fn open_prefix(
+    path: &Path,
+    initial: Option<Version>,
+    proof: Option<Proof>,
+    bytes: u64,
+) -> Result<(std::fs::File, Option<SystemTime>, Version, Sha256), DownloadError> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(initial.is_none())
+        .open(path)?;
+    fs2::FileExt::try_lock_exclusive(&file)?;
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
+        return Err(conflict());
+    }
+    let created = match metadata.created() {
+        Ok(time) => Some(time),
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => None,
+        Err(error) => return Err(error.into()),
+    };
+    let version = Version::of(&file)?;
+    if !metadata.is_file()
+        || initial.is_some_and(|expected| version != expected)
+        || version.len() < bytes
+    {
+        return Err(conflict());
+    }
+    match &proof {
+        Some(saved) if !same_object(&saved.version, &version) || created != saved.created => {
+            return Err(conflict());
+        }
+        Some(_) if bytes == 0 && version.len() > 0 && created.is_none() => return Err(conflict()),
+        None if version.len() != bytes => return Err(conflict()),
+        _ => {}
+    }
+    let mut hash = Sha256::new();
+    if io::copy(&mut (&mut file).take(bytes), &mut hash)? != bytes
+        || proof.is_some_and(|saved| saved.prefix != <[u8; 32]>::from(hash.clone().finalize()))
+        || Version::of(&file)? != version
+    {
+        return Err(conflict());
+    }
+    Ok((file, created, version, hash))
+}

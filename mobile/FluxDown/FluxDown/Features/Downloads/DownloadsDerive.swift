@@ -333,7 +333,7 @@ struct DownloadsDeriver {
             visual: visual,
             kind: kind,
             progressBar: Self.progressBar(task: task, visual: visual, runtime: runtime),
-            ring: Self.ring(task: task, visual: visual),
+            ring: runtime?.isRecording(for: task.status) == true ? .stop : Self.ring(task: task, visual: visual),
             ringProgress: Self.ringProgress(task: task, visual: visual),
             eta: visual == .downloading ? Format.etaSeconds(downloaded: task.downloadedBytes, total: task.totalBytes, speed: down) : nil,
             activeTransfers: runtime?.activeTransfers.map { Int($0) },

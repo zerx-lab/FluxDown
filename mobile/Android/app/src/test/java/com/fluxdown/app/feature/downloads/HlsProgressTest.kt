@@ -33,6 +33,46 @@ class HlsProgressTest {
         return derive(input, cache, nowMs = 0, interactionMs = 0).list.entries.filterIsInstance<RowEntry>().single().item
     }
 
+    @Test fun onlyKnownActiveRecordingsChangeRowAndDetailActions() {
+        for (status in TaskStatus.entries) {
+            for (protocol in listOf("hls", "flv", "dash", "unknown", null)) {
+                val sample = runtime.copy(recording = protocol, hlsFragments = null)
+                val current = state.copy(
+                    tasks = listOf(task.copy(status = status)),
+                    runtime = mapOf(task.taskId to sample),
+                )
+                val expected = (status == TaskStatus.Downloading || status == TaskStatus.Preparing) &&
+                    protocol in listOf("flv", "hls", "dash")
+                val item = row(current)
+                assertEquals("$status $protocol", expected, item.isRecording)
+                assertEquals(expected, buildDetailModel(current, task.taskId, CategoryIndexCache())!!.isRecording)
+                if (expected) assertNull(item.eta)
+            }
+        }
+    }
+
+    @Test fun stopAndSaveRequiresEverySelectedIdToBeActivelyRecording() {
+        val flv = task.copy(taskId = "capture", recordFlv = true)
+        val live = state.copy(
+            tasks = listOf(task, flv),
+            runtime = mapOf(
+                task.taskId to runtime.copy(recording = "dash"),
+                flv.taskId to runtime.copy(taskId = flv.taskId, recording = "flv"),
+            ),
+        )
+        val both = setOf(task.taskId, flv.taskId)
+        fun caps(state: HostState, ids: Set<String> = both) = selectionCaps(state, ids, emptyList()) { null }
+        assertEquals(true, caps(live).allRecording)
+        assertEquals(true, caps(live).canPause)
+        assertEquals(false, caps(live, both + (REMOTE_ID_PREFIX + "other")).allRecording)
+        assertEquals(false, caps(live.copy(tasks = listOf(task, flv.copy(status = TaskStatus.Paused)))).allRecording)
+        val mixed = live.copy(runtime = live.runtime - flv.taskId)
+        assertEquals(false, caps(mixed).allRecording)
+        assertEquals(true, caps(mixed).canPause)
+        assertEquals(true, caps(mixed, setOf(task.taskId)).allRecording)
+        assertEquals(false, caps(mixed, setOf(flv.taskId)).allRecording)
+    }
+
     @Test fun fragmentCountTakesPriorityOverAvailableByteRanges() {
         val vod = state.copy(runtime = mapOf(task.taskId to runtime))
         val item = row(vod)

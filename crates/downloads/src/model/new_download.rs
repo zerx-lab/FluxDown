@@ -979,7 +979,14 @@ pub(crate) fn build_requests(entries: &[UrlEntry], options: &DraftOptions) -> Bu
             }
         })
         .collect();
-    let common = CreateTaskRequest {
+    BuiltRequests {
+        common: common_request(options, single),
+        items,
+    }
+}
+
+pub(crate) fn common_request(options: &DraftOptions, single: bool) -> CreateTaskRequest {
+    CreateTaskRequest {
         url: String::new(),
         file_name: String::new(),
         save_dir: options.save_dir.clone(),
@@ -1008,8 +1015,7 @@ pub(crate) fn build_requests(entries: &[UrlEntry], options: &DraftOptions) -> Bu
             String::new()
         },
         save_site_auth: single && options.save_site_auth,
-    };
-    BuiltRequests { common, items }
+    }
 }
 
 /// 离线下载取源请求的表单输入（高级选项里对离线有意义的部分）。

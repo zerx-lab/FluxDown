@@ -137,6 +137,9 @@ impl NewDownloadView {
         } else {
             first.map_or("", |entry| entry.file_name.as_str())
         };
+        if let Some(input) = &self.recording_url {
+            return predict_save_dir(route, name, input.read(cx).value().trim()).map(str::to_owned);
+        }
         let url = first.map_or("", |entry| entry.url.as_str());
         predict_save_dir(route, name, url).map(str::to_owned)
     }

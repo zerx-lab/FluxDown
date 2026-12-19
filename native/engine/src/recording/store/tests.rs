@@ -1,0 +1,394 @@
+use super::*;
+
+const TASK: &str = "record";
+const KEY: &str = "hls_resume_record";
+const ID: &str = "video|640x360|/path:with|pipes";
+
+pub(crate) async fn insert_test_task(db: &Db, task_id: &str, path: &Path) {
+    db.insert_task(
+        task_id,
+        "https://example.invalid/live",
+        output::file_name(path)
+            .unwrap()
+            .strip_suffix(TEMP_EXT)
+            .unwrap(),
+        path.parent().unwrap().to_str().unwrap(),
+        1,
+        0,
+        "",
+        "",
+        "",
+        0,
+    )
+    .await
+    .unwrap();
+}
+
+struct Fixture {
+    db: Db,
+    control: Control,
+    path: PathBuf,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("recording-{}", uuid::Uuid::new_v4()));
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let fixture = Self {
+            db,
+            control: Control::new(TASK),
+            path: dir.join(format!("live.ts{TEMP_EXT}")),
+        };
+        std::fs::create_dir(dir).unwrap();
+        insert_test_task(&fixture.db, TASK, &fixture.path).await;
+        fixture
+    }
+
+    async fn open(&self, resume: bool) -> Result<Track, DownloadError> {
+        Track::open(&self.db, &self.control, &self.path, KEY, resume, ID).await
+    }
+
+    async fn checkpoint(&self) -> String {
+        self.db.get_config(KEY).await.unwrap().unwrap()
+    }
+
+    async fn record(&self) {
+        self.open(false)
+            .await
+            .unwrap()
+            .append(42, b"init", b"one")
+            .await
+            .unwrap();
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(dir) = self.path.parent()
+            && let Err(error) = std::fs::remove_dir_all(dir)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("remove recording fixture {}: {error}", dir.display());
+        }
+    }
+}
+
+#[tokio::test]
+async fn resume_keeps_independent_cursor_and_committed_media() {
+    let f = Fixture::new().await;
+    let mut track = f.open(false).await.unwrap();
+    assert!(
+        f.open(true).await.is_err(),
+        "reentrant lease must not grant a second writer"
+    );
+    assert!(track.append(38, b"init", b"").await.is_err());
+    track.skip(39).await.unwrap();
+    drop(track);
+    let mut track = f.open(true).await.unwrap();
+    assert_eq!(
+        (track.units(), track.bytes(), track.next()),
+        (0, 0, Some(39))
+    );
+    track.append(42, b"init", b"one").await.unwrap();
+    track.skip(45).await.unwrap();
+    assert!(track.append(45, b"", b"repeat").await.is_err());
+    assert!(track.skip(44).await.is_err());
+    drop(track);
+    let raw = f.checkpoint().await;
+    assert_eq!(identity(&raw), Some(ID));
+    assert_eq!(committed_version(TASK, KEY, &raw).unwrap().len(), 7);
+    assert!(committed_version("another", KEY, &raw).is_none());
+    assert!(committed_version(TASK, "hls_audio_resume_record", &raw).is_none());
+    let mut track = f.open(true).await.unwrap();
+    assert_eq!(
+        (track.units(), track.bytes(), track.next()),
+        (1, 7, Some(45))
+    );
+    track.append(u64::MAX, b"", b"two").await.unwrap();
+    drop(track);
+    assert_eq!(std::fs::read(&f.path).unwrap(), b"initonetwo");
+    assert_eq!(f.open(true).await.unwrap().next(), Some(u64::MAX));
+}
+
+#[tokio::test]
+async fn recording_stop_drains_one_admitted_batch_without_accepting_more()
+-> Result<(), DownloadError> {
+    let f = Fixture::new().await;
+    let mut track = f.open(false).await?;
+    let batch = track.batch()?;
+    f.control.save();
+    assert!(f.control.is_saving());
+    assert!(f.control.seal(true).is_err());
+    batch.append(7, b"header", b"tag").await?;
+    assert!(track.batch().is_err());
+    assert_eq!(track.bytes(), 9);
+    assert_eq!(track.next(), Some(7));
+    assert_eq!(std::fs::read(&f.path)?, b"headertag");
+    drop(track);
+    f.control.seal(true)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recording_cursor_and_timeline_identity_commit_together() -> Result<(), DownloadError> {
+    let f = Fixture::new().await;
+    let mut track = f.open(false).await?;
+    track.set_next_identity("dash:track:10".into())?;
+    track.append(20, b"init", b"frame").await?;
+    track.set_next_identity("dash:track:18".into())?;
+    assert!(track.append(20, b"", b"overlap").await.is_err());
+    drop(track);
+    assert_eq!(identity(&f.checkpoint().await), Some("dash:track:10"));
+    let reopened = Track::open(&f.db, &f.control, &f.path, KEY, true, "dash:track:10").await?;
+    assert_eq!(reopened.next(), Some(20));
+    assert_eq!(std::fs::read(&f.path)?, b"initframe");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopped_generation_cannot_write_or_reopen_with_a_replacement_waiting() {
+    for stop in [Control::preserve, Control::delete, Control::save] {
+        let f = Fixture::new().await;
+        let mut track = f.open(false).await.unwrap();
+        let checkpoint = f.checkpoint().await;
+        let replacement = Control::new(TASK);
+        let reopen = || Track::open(&f.db, &replacement, &f.path, KEY, true, ID);
+        stop(&f.control);
+        assert!(reopen().await.is_err());
+        assert!(matches!(
+            track.append(5, b"", b"forbidden").await,
+            Err(DownloadError::Cancelled)
+        ));
+        assert!(matches!(track.skip(5).await, Err(DownloadError::Cancelled)));
+        drop(track);
+        assert!(f.open(true).await.is_err());
+        assert_eq!(f.checkpoint().await, checkpoint);
+        assert_eq!(std::fs::metadata(&f.path).unwrap().len(), 0);
+        reopen()
+            .await
+            .unwrap()
+            .append(5, b"", b"new")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&f.path).unwrap(), b"new");
+    }
+}
+
+#[tokio::test]
+async fn concurrent_primary_paths_share_one_task_claim() {
+    let f = Fixture::new().await;
+    let other = f.path.with_file_name(format!("other.ts{TEMP_EXT}"));
+    let (first, second) = tokio::join!(
+        biased;
+        f.open(false),
+        Track::open(&f.db, &f.control, &other, KEY, false, ID)
+    );
+    let mut track = first.unwrap();
+    assert!(second.is_err());
+    assert!(!other.exists());
+    track.append(1, b"", b"first").await.unwrap();
+    drop(track);
+    assert_eq!(f.open(true).await.unwrap().bytes(), 5);
+    assert_eq!(std::fs::read(&f.path).unwrap(), b"first");
+}
+
+#[tokio::test]
+async fn foreign_or_unrelated_keys_cannot_register_a_partial() {
+    let f = Fixture::new().await;
+    for key in [
+        "unrelated",
+        "hls_resume_other",
+        "hls_audio_resume_other",
+        "hls_resume_record_",
+    ] {
+        assert!(
+            Track::open(&f.db, &f.control, &f.path, key, false, ID)
+                .await
+                .is_err()
+        );
+        assert!(f.db.get_config(key).await.unwrap().is_none());
+    }
+    assert!(!f.path.exists());
+    assert!(
+        f.db.load_cleanup_task(TASK)
+            .await
+            .unwrap()
+            .unwrap()
+            .http_partial_name
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn pending_publication_blocks_resume_before_tail_repair() {
+    let f = Fixture::new().await;
+    f.record().await;
+    let checkpoint = f.checkpoint().await;
+    std::fs::write(&f.path, b"initonetail").unwrap();
+    f.db.set_config("recording_seal_record", "pending")
+        .await
+        .unwrap();
+    assert!(f.open(true).await.is_err());
+    assert_eq!(std::fs::read(&f.path).unwrap(), b"initonetail");
+    assert_eq!(f.checkpoint().await, checkpoint);
+}
+
+#[tokio::test]
+async fn database_failure_leaves_only_a_recoverable_unconfirmed_tail() {
+    let f = Fixture::new().await;
+    f.record().await;
+    let mut track = f.open(true).await.unwrap();
+    let checkpoint = f.checkpoint().await;
+    sqlx::query(
+        "CREATE TRIGGER reject_watermark BEFORE UPDATE ON config
+         BEGIN SELECT RAISE(ABORT, 'checkpoint failure'); END",
+    )
+    .execute(f.db.pool())
+    .await
+    .unwrap();
+    assert!(matches!(
+        track.append(43, b"", b"uncommitted").await,
+        Err(DownloadError::Db(_))
+    ));
+    assert_eq!(
+        (track.units(), track.bytes(), track.next()),
+        (1, 7, Some(42))
+    );
+    assert_eq!(f.checkpoint().await, checkpoint);
+    sqlx::query("DROP TRIGGER reject_watermark")
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    assert!(track.skip(44).await.is_err());
+    drop(track);
+    assert_eq!(std::fs::read(&f.path).unwrap(), b"initoneuncommitted");
+    assert!(
+        Track::open(&f.db, &f.control, &f.path, KEY, true, "other")
+            .await
+            .is_err()
+    );
+    assert!(f.open(false).await.is_err());
+    assert_eq!(std::fs::read(&f.path).unwrap(), b"initoneuncommitted");
+    let mut track = f.open(true).await.unwrap();
+    track.append(43, b"", b"two").await.unwrap();
+    drop(track);
+    assert_eq!(std::fs::read(&f.path).unwrap(), b"initonetwo");
+    assert_eq!(f.open(true).await.unwrap().units(), 2);
+}
+
+#[tokio::test]
+async fn changed_prefix_short_file_and_replaced_object_are_never_truncated() {
+    let f = Fixture::new().await;
+    f.record().await;
+    let checkpoint = f.checkpoint().await;
+    for bytes in [b"initBADtail".as_slice(), b"short"] {
+        std::fs::write(&f.path, bytes).unwrap();
+        assert!(f.open(true).await.is_err());
+        assert_eq!(std::fs::read(&f.path).unwrap(), bytes);
+    }
+    std::fs::rename(&f.path, f.path.with_extension("saved")).unwrap();
+    std::fs::write(&f.path, b"initoneforeign").unwrap();
+    assert!(f.open(true).await.is_err());
+    assert_eq!(std::fs::read(&f.path).unwrap(), b"initoneforeign");
+    assert_eq!(f.checkpoint().await, checkpoint);
+}
+
+#[tokio::test]
+async fn unclaimed_path_or_missing_proof_never_implies_resume_from_zero() {
+    let f = Fixture::new().await;
+    std::fs::write(&f.path, b"existing").unwrap();
+    assert!(f.open(false).await.is_err());
+    assert!(f.open(true).await.is_err());
+    assert!(f.db.get_config(KEY).await.unwrap().is_none());
+    assert!(
+        f.db.load_cleanup_task(TASK)
+            .await
+            .unwrap()
+            .unwrap()
+            .http_partial_name
+            .is_empty()
+    );
+    f.db.record_http_partial(TASK, output::file_name(&f.path).unwrap())
+        .await
+        .unwrap();
+    for bad in ["1:8:5", "1:8:5:live2|unknown|video", "1:-1:5:live1|x|video"] {
+        f.db.set_config(KEY, bad).await.unwrap();
+        assert!(f.open(true).await.is_err());
+        assert_eq!(f.checkpoint().await, bad);
+    }
+    assert_eq!(std::fs::read(&f.path).unwrap(), b"existing");
+}
+
+#[tokio::test]
+async fn unclaimed_audio_is_not_promoted_to_the_primary_track() {
+    let f = Fixture::new().await;
+    f.record().await;
+    let primary = f.checkpoint().await;
+    let path = f.path.with_file_name(format!("live.audio.m4a{TEMP_EXT}"));
+    let key = "hls_audio_resume_record";
+    let open = || Track::open(&f.db, &f.control, &path, key, false, "audio");
+    assert!(open().await.is_err());
+    assert!(!path.exists());
+    f.db.record_audio_partial(TASK, output::file_name(&path).unwrap())
+        .await
+        .unwrap();
+    let _video = f.open(true).await.unwrap();
+    assert!(
+        Track::open(&f.db, &Control::new(TASK), &path, key, false, "audio")
+            .await
+            .is_err()
+    );
+    open()
+        .await
+        .unwrap()
+        .append(3, b"", b"audio")
+        .await
+        .unwrap();
+    let audio = f.db.get_config(key).await.unwrap().unwrap();
+    assert_eq!(identity(&audio), Some("audio"));
+    assert_eq!(f.checkpoint().await, primary);
+    assert_eq!(std::fs::read(&path).unwrap(), b"audio");
+    assert_eq!(std::fs::read(&f.path).unwrap(), b"initone");
+}
+
+#[tokio::test]
+async fn registration_failure_does_not_leave_a_claim_or_a_new_file() {
+    let f = Fixture::new().await;
+    sqlx::query(
+        "CREATE TRIGGER reject_track BEFORE UPDATE OF http_partial_name ON tasks
+         BEGIN SELECT RAISE(ABORT, 'claim rejected'); END",
+    )
+    .execute(f.db.pool())
+    .await
+    .unwrap();
+    assert!(matches!(f.open(false).await, Err(DownloadError::Db(_))));
+    assert!(!f.path.exists());
+    assert!(f.db.get_config(KEY).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn legacy_migration_requires_the_exact_task_checkpoint_and_length() {
+    let f = Fixture::new().await;
+    let adopt = |position| Track::adopt_legacy(&f.db, &f.control, &f.path, KEY, ID, position);
+    std::fs::write(&f.path, b"legacytail").unwrap();
+    f.db.set_config(KEY, "2:6:9:100|640x360|/first")
+        .await
+        .unwrap();
+    assert!(adopt((2, 6, 9)).await.is_err());
+    assert_eq!(std::fs::read(&f.path).unwrap(), b"legacytail");
+    std::fs::write(&f.path, b"legacy").unwrap();
+    assert!(adopt((2, 6, 10)).await.is_err());
+    f.db.set_config(KEY, "2:6:9:vod1|hash|tag").await.unwrap();
+    assert!(adopt((2, 6, 9)).await.is_err());
+    f.db.set_config(KEY, "2:6:9").await.unwrap();
+    let track = adopt((2, 6, 9)).await.unwrap();
+    assert_eq!(
+        (track.units(), track.bytes(), track.next()),
+        (2, 6, Some(9))
+    );
+    drop(track);
+    assert!(adopt((2, 6, 9)).await.is_err());
+    assert_eq!(identity(&f.checkpoint().await), Some(ID));
+    assert_eq!(f.open(true).await.unwrap().next(), Some(9));
+    assert_eq!(std::fs::read(&f.path).unwrap(), b"legacy");
+}

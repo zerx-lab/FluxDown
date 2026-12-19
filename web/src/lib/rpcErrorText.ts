@@ -2,7 +2,7 @@
 // 不把传输层英文诊断串（如 `request timed out: daemon.task.pause`）直接上屏。
 
 import type { TFunction } from '../i18n'
-import { RpcError, UploadError } from './rpc'
+import { METHOD, METHOD_NOT_FOUND_CODE, RpcError, UploadError } from './rpc'
 
 export type RpcErrorKind = 'disconnected' | 'conflict' | 'invalidArgument' | 'failed'
 
@@ -34,6 +34,11 @@ export function rpcErrorKind(error: RpcError): RpcErrorKind {
  */
 export function rpcErrorText(error: unknown, t: TFunction): string {
   if (!(error instanceof RpcError)) return describeUploadError(error, t)
+  // Older gateways may normalize an unknown daemon method to an application error.
+  if (error.method === METHOD.DAEMON_TASK_RECORD_FLV &&
+    (error.code === METHOD_NOT_FOUND_CODE || error.appCode === 'unsupported')) {
+    return t('recordHttpFlvUnsupported')
+  }
   switch (error.data?.reason) {
     case 'gatewayPortInUse': return t('apiServicePortInUse')
     case 'gatewayRestartFailed': return t('apiServiceRestartFailed')

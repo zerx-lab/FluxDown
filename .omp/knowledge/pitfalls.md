@@ -10,6 +10,9 @@
 
 ## 引擎：下载与分段
 
+- **停止请求不是交付结果**：直播取消时不能先发插件 Cancel 再发 Done，批量暂停也不能用失败态批写覆盖同代封卷。由 `native/engine/src/download_manager.rs::finish_pending_pause` 按代结算，终态进度排在写者最后一帧之后；回归 `recording_cancel_orders_terminal_after_late_baseline`、`recording_completion_survives_late_cancel_and_settles_once`。
+- **移动不改名也改变交付路径**：`category_route.rs::relocate_completed` 移动成功就返回最终名与长度。已合并原音轨由 `recording/journal.rs` 对原路径核验，不能当成独立副件阻止归档；`db/recording.rs` 退役时同步撤销临时路径认领，否则后来出现的同名文件可能被任务删除误清。回归 `recording_same_name_category_move_confirms_final_location`、`retirement_releases_replaced_audio_before_later_task_removal`。
+
 另见 AGENTS.md §4：anyhow 错误一律 `{e:#}`、pg 字节列必须 `BIGINT`、一个 data_dir 只有一个引擎写入者、RSS 无人值守链路、宿主下载走统一出口。
 - **RSS 恢复补检按站点排队（#1439）**：启动可读到偏旧的上次检查时间，唤醒也可能发现多条同时到期。共用站点名额并按最早到期补检，抓取结束后至少等 1 秒再派发同站请求。等待中的订阅在派发时读取当前配置 → `native/engine/src/rss/mod.rs::RssManager::tick`。
 - **逐任务「重命名」必须撤销全局覆盖授权**：只写 `exists_decision=rename` 不够，恢复路径还得生成 `OverwritePolicy::Never`，否则序幕和最终占名仍可能覆盖原文件 → `native/engine/src/download_manager.rs`。
@@ -256,6 +259,9 @@
 - **键位上下文覆盖无上下文全局绑定时，单写 `Ctx` 会输**：gpui-fast 的 `Keymap::binding_enabled` 把无谓词绑定的深度记为整条上下文栈长度，`Ctx` 谓词只取到 `Ctx` 所在层；焦点在更深的 `Input` 里时全局绑定胜出（助手面板 cmd-n 曾照样弹新建下载）。覆盖谓词写 `Ctx || (Ctx > !Ctx)` 让面板内任意深度都按最深层匹配，再靠「同深度后装入者胜」→ `crates/app/src/shortcuts.rs::FOLLOWERS`、回归 `assistant_panel_takes_new_download_chord`。
 
 ## Web SPA
+
+- **录制预览不从 URL 猜文件名**：Web `dialogs/model.ts::recordingFileName` 与引擎 `download_manager.rs` 的显式 FLV 命名一致。未改名用 `live.flv`，用户输入缺 `.flv` 时分类按补齐后的名称预测。普通下载的 URL 推名会让预览、分类和成品不一致。
+- **直接运行调试版 headless 要带仓库的栈设置**：从 `target/debug` 启动 agent 不会自动读取 `.cargo/config.toml`，需继承 `RUST_MIN_STACK=8388608` 或从 Cargo 启动。登录报密钥拒绝时先看隔离目录 `fluxdownd.stderr.log` 和 supervisor 日志；daemon 栈溢出反复重启会中断迁移和密钥采纳。
 
 - **新建下载等处生成 UUID 不得用 `crypto.randomUUID()`，一律 `randomUuid()`**：浏览器只在安全上下文（HTTPS / localhost）暴露它，NAS / Docker 经 `http://<局域网 IP>:17800` 访问时缺失，调用即抛错；`getRandomValues` 无此限制 → `web/src/lib/uuid.ts::randomUuid`（使用方 `web/src/pages/downloads/dialogs/importRunner.ts`）。
 - **新增可省略的任务 DTO 字段须同步 Web 归一化契约测试**：Rust `TaskDto.properties` 在全默认时省略，Web `normalizeTask` 会补齐；只更新 `TASK_DEFAULTS` 而漏更新测试的独立期望，会同时破坏任务、快照、事件和转发帧的四个契约用例（#1146 CI）。默认值应对齐 Rust serde，非默认的编辑属性也须验证保留 → `native/protocol/src/task_edit.rs::TaskPropertiesDto`、`web/src/lib/rpc/normalize.ts::TASK_DEFAULTS`、`normalize.test.ts`。

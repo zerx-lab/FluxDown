@@ -389,6 +389,8 @@ pub(crate) struct DownloadTaskView {
     pub(crate) bt_super_seeding: bool,
     /// 浏览器捕获的非 GET HTTP 方法（如 `"POST"`；普通 GET 为空）。
     pub(crate) request_method: String,
+    /// Persisted FLV intent survives completion and failure; it is not an activity signal.
+    pub(crate) record_flv: bool,
     /// 远程任务的目标设备 id（`CloudDevice::device_id`；本地任务为空）。
     pub(crate) to_device: String,
     /// 远程任务的云端原始状态（本地任务为 `None`）；`Canceled` / `Unknown` 无法用
@@ -454,6 +456,7 @@ impl DownloadTaskView {
         view.seed_upload_limit_bps = task.seed_upload_limit_bps;
         view.bt_super_seeding = task.bt_super_seeding;
         view.request_method = task.request_method.clone();
+        view.record_flv = task.record_flv;
         view
     }
 
@@ -565,6 +568,7 @@ impl DownloadTaskView {
             seed_upload_limit_bps: 0,
             bt_super_seeding: false,
             request_method: String::new(),
+            record_flv: false,
             to_device: String::new(),
             remote_status: None,
         }
@@ -649,6 +653,17 @@ impl DownloadTaskView {
     /// 文件扩展名（小写，无点）。
     pub(crate) fn extension(&self) -> Option<&str> {
         (!self.file_extension.is_empty()).then_some(self.file_extension.as_ref())
+    }
+
+    pub(crate) fn is_recording(&self) -> bool {
+        self.runtime_connected
+            && self.state == TaskState::Downloading
+            && matches!(
+                self.runtime
+                    .as_ref()
+                    .and_then(|runtime| runtime.recording.as_deref()),
+                Some("hls" | "flv" | "dash")
+            )
     }
 
     pub(crate) fn active_transfers(&self) -> Option<u32> {

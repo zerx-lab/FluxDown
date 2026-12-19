@@ -274,6 +274,86 @@ struct NewDownloadCategoryMemoryTests {
     }
 }
 
+@MainActor
+struct NewDownloadRecordingTests {
+    @Test func unsupportedRecordingIdentifiesTheOldHostEvenWhenItsMessageWasReplaced() {
+        for message in ["method not found", "agent RPC failed", ""] {
+            let error = HostError(.unsupported, message: message)
+            #expect(ErrorText.creation(error, recordFlv: true) == L("recordHttpFlvUnsupported"))
+            #expect(ErrorText.creation(error, recordFlv: false) == ErrorText.describe(error))
+        }
+        let disconnected = HostError(.unavailable)
+        #expect(ErrorText.creation(disconnected, recordFlv: true) == L("localServiceDisconnected"))
+    }
+
+    @Test func recordingRequiresAnEmptyManualDraft() throws {
+        let url = "https://host.test/video.flv#recordFlv"
+        let prefilled = NewDownloadForm(prefill: url, state: HostState())
+        let capture = ExternalCapture(try #require(URL(string: "fluxdown://download?url=https%3A%2F%2Fhost.test%2Fvideo.flv")))
+        let captured = NewDownloadForm(state: HostState(), confirmation: CaptureConfirmation(capture, sessionGeneration: 1))
+        for form in [prefilled, captured] {
+            form.urlText = ""
+            form.setRecording(true)
+            #expect(!form.recordFlv)
+        }
+        let manual = NewDownloadForm(state: HostState())
+        manual.urlText = url
+        manual.setRecording(true)
+        #expect(!manual.recordFlv)
+        #expect(manual.entries == [UrlEntry(url: url)])
+        manual.urlText = ""
+        manual.targetId = "cloud:other"
+        manual.setRecording(true)
+        #expect(!manual.recordFlv)
+        manual.targetId = nil
+        manual.advanced.checksumHex = "ac"
+        manual.setRecording(true)
+        #expect(!manual.recordFlv)
+    }
+
+    @Test func recordingRejectsWholeInvalidDraftsBeforeDedupe() {
+        let form = NewDownloadForm(state: HostState())
+        form.setRecording(true)
+        let url = "https://host.test/live"
+        for invalid in [
+            "", "http://", "https:///live", "ftp://host.test/file", "magnet:?xt=urn:btih:x",
+            "\(url)\n\(url)", "\(url) https://host.test/other", "\(url)\r\n  out=a.flv", "\(url)\n# comment",
+            "\(url)\n  checksum=sha256=aa", "prefix \(url)"
+        ] {
+            form.urlText = invalid
+            #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").isEmpty)
+        }
+        form.urlText = url
+        form.advanced.checksumHex = String(repeating: "a", count: 64)
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").isEmpty)
+    }
+
+    @Test func oneDirectStreamPreservesSignedURLAndDestination() throws {
+        var state = HostState()
+        state.config["default_segments"] = "8"
+        let form = NewDownloadForm(state: state)
+        form.setRecording(true)
+        let path = "://host.test/live?sig=%2B%2F%3D&token=" + String(repeating: "x", count: 1024)
+        form.appendText("  HTTPS" + path + "\n")
+        form.setRecording(false)
+        #expect(form.recordFlv)
+        #expect(form.dispatchItems().isEmpty)
+        form.saveDir = #"D:\下载  2024\深层目录"#
+        form.advanced.proxyChoice = .direct
+        form.editFilename("بث  直播.flv", for: try #require(form.entries.first))
+        let requests = form.buildRequests(startPaused: true, queue: "later", manualProxy: "")
+        #expect(requests.count == 1)
+        let request = try #require(requests.first)
+        #expect(request.url == "https" + path)
+        #expect(request.fileName == "بث  直播.flv")
+        #expect(request.saveDir == form.saveDir)
+        #expect(request.startPaused && request.queueId == "later")
+        #expect(request.proxyUrl == "direct://")
+        #expect(request.segments == 0)
+        #expect(request.checksum.isEmpty && !request.hlsHint)
+    }
+}
+
 @Suite("New download filename")
 @MainActor
 struct NewDownloadFilenameTests {

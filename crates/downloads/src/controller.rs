@@ -139,6 +139,8 @@ pub enum DownloadsCommand {
     /// Save changed properties in one optimistic transaction.
     EditTask(Box<fluxdown_protocol::EditTaskParams>),
     Create(Box<fluxdown_protocol::DaemonCreateTaskParams>),
+    /// Explicit single-stream recording. Never send through create or createMany.
+    RecordFlv(Box<fluxdown_protocol::DaemonCreateTaskParams>),
     /// 批量建任务（`daemon.task.createMany`）：整块一个事务、按 `batch_id` 幂等，
     /// 结果不确定时可原样重发。
     CreateMany(Box<fluxdown_protocol::DaemonCreateTasksParams>),
@@ -1284,7 +1286,8 @@ impl DownloadsController {
 
     fn stop_runtime(&mut self, task_id: &str) -> bool {
         if let Some(runtime) = self.task_runtime.get_mut(task_id) {
-            if runtime.active_transfers == Some(0)
+            if runtime.recording.is_none()
+                && runtime.active_transfers == Some(0)
                 && runtime.connected_peers == Some(0)
                 && runtime
                     .segments
@@ -1294,6 +1297,7 @@ impl DownloadsController {
                 return false;
             }
             let runtime = Rc::make_mut(runtime);
+            runtime.recording = None;
             runtime.active_transfers = Some(0);
             runtime.connected_peers = Some(0);
             for segment in &mut runtime.segments {
@@ -1662,10 +1666,13 @@ mod tests {
             let mut running = task(id);
             running.status = 1;
             controller.apply_daemon_event(&DaemonEvent::TaskChanged(running.clone()));
-            controller.apply_daemon_event(&DaemonEvent::TaskRuntimeChanged(sampled(id, 1)));
+            let mut live = sampled(id, 1);
+            live.recording = Some("hls".into());
+            controller.apply_daemon_event(&DaemonEvent::TaskRuntimeChanged(live));
             running.status = status;
             controller.apply_daemon_event(&DaemonEvent::TaskChanged(running));
             let runtime = controller.task_runtime(id).expect("runtime kept");
+            assert_eq!(runtime.recording, None);
             assert_eq!(runtime.segments.len(), 1);
             assert_eq!(runtime.active_transfers, Some(0));
         }

@@ -112,6 +112,23 @@ class HostStoreTest {
     }
 
     @Test
+    fun resumingDoesNotReviveRecordingFromPreviousRunOrInactiveSnapshot() = runTest {
+        val s = store()
+        val live = runtime("a", 1, emptyList()).copy(recording = "hls")
+        s.apply(snapshot(task("a", TaskStatus.Downloading), runtime = mapOf("a" to live)))
+        s.apply(progress("a", TaskStatus.Paused, 0))
+        s.apply(HostSignal.Event(HostEvent.TaskRuntimeChanged(live.copy(sampleSequence = 2))))
+        s.apply(progress("a", TaskStatus.Downloading, 0))
+        advanceUntilIdle()
+        assertNull(s.state.value.runtime.getValue("a").recording)
+
+        s.apply(snapshot(task("a", TaskStatus.Failed), runtime = mapOf("a" to live)))
+        s.apply(progress("a", TaskStatus.Preparing, 0))
+        advanceUntilIdle()
+        assertNull(s.state.value.runtime.getValue("a").recording)
+    }
+
+    @Test
     fun completedTasksLeaveNoRuntimeAndLateSamplesCannotReaddIt() = runTest {
         val s = store()
         s.apply(snapshot())
@@ -347,9 +364,15 @@ class HostStoreTest {
     fun fatalBeforeStreamEndKeepsTheRealReason() = runTest {
         val s = store()
         val fatal = HostException(HostErrorCode.Unauthorized, message = "revoked")
-        s.attach(session(flowOf(snapshot(), HostSignal.Fatal(fatal))))
+        val live = runtime("a", 1, emptyList()).copy(recording = "flv")
+        val active = snapshot(task("a", TaskStatus.Downloading), runtime = mapOf("a" to live))
+        s.attach(session(flowOf(active, progress("a", TaskStatus.Downloading, 4096), HostSignal.Fatal(fatal))))
         advanceUntilIdle()
-        assertEquals(Connection.Failed(fatal), s.state.value.connection)
+        val state = s.state.value
+        assertEquals(Connection.Failed(fatal), state.connection)
+        assertEquals(TaskStatus.Downloading, state.task("a")?.status)
+        assertTrue(state.runtime.isEmpty())
+        assertTrue(state.speeds.isEmpty())
     }
 
     @Test

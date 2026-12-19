@@ -123,6 +123,22 @@ describe('apply daemon events', () => {
     expect(applyDaemonEvent(base, { type: 'tasksDeleted', data: { taskIds: ['zzz'] } })).toBe(base)
   })
 
+  test('inactive or late samples cannot relabel a resumed download as a live recording', () => {
+    const live = { ...runtime('a', 1, 0), recording: 'hls', connectedPeers: 0, segments: [] }
+    const initial = applyDaemonEvent(daemon([task('a', 1)]), { type: 'taskRuntimeChanged', data: live })
+    expect(initial.taskRuntime.a?.recording).toBe('hls')
+    for (const status of [0, 2, 4]) {
+      const paused = applyDaemonEvent(initial, { type: 'taskChanged', data: task('a', status) })
+      expect(paused.taskRuntime.a?.recording).toBeNull()
+      const resumed = applyDaemonEvents(paused, [
+        { type: 'taskRuntimeChanged', data: { ...live, sampleSequence: 2 } },
+        { type: 'taskChanged', data: task('a', 1) },
+      ])
+      expect(resumed.taskRuntime.a?.recording).toBeNull()
+      expect(resumed.taskRuntime.a?.sampleSequence).toBe(2)
+    }
+  })
+
   test('未知任务的采样被忽略', () => {
     const snap = daemon([])
     expect(applyDaemonEvent(snap, { type: 'taskRuntimeChanged', data: runtime('x', 1) })).toBe(snap)

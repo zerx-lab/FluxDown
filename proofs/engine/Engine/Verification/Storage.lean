@@ -9,6 +9,11 @@ namespace Engine
 
 open Verification.Scalar
 
+theorem recording_seal_spec (phase : recording.Phase) (busy media : Bool) :
+    recording.decide_seal phase busy media = .ok recording.Decision.Publish ↔
+      (phase = .Running ∨ phase = .Save) ∧ busy = false ∧ media = true := by
+  cases phase <;> cases busy <;> cases media <;> simp [recording.decide_seal]
+
 private theorem sub_val (x y : U64) : (UScalar.saturating_sub x y).val = x.val - y.val := by
   change (BitVec.ofNat 64 (max 0 (x.val - y.val))).toNat = _
   rw [BitVec.toNat_ofNat, Nat.max_eq_right (Nat.zero_le _), Nat.mod_eq_of_lt]

@@ -1116,6 +1116,42 @@ struct DownloadsRowModelTests {
         #expect(try item(makeTask("a", .paused, downloaded: 5, total: 10)).ringProgress == 0.5)
     }
 
+    @Test func missingRecordingDoesNotOfferRedownloadOrVoiceOverReplay() throws {
+        var stream = makeTask("stream", .completed, missing: true)
+        stream.recordFlv = true
+        let item = try firstItem(derive(makeState([stream])))
+        #expect(item.ring == nil)
+        #expect(item.accessibilityRingAction == nil)
+    }
+
+    @Test func selectionOffersStopOnlyForActiveRecordingsAndPreservesMixedPauseTargets() throws {
+        let store = HostStore()
+        let tasks = [makeTask("a", .downloading), makeTask("b", .preparing), makeTask("c", .downloading), makeTask("d", .completed)]
+        var first = runtime("a", [])
+        first.recording = "flv"
+        var second = runtime("b", [])
+        second.recording = "hls"
+        store.apply(.snapshot(HostSnapshot(
+            info: HostInfo(serviceName: "t", serviceVersion: "1", protocolVersion: 17, capabilities: []),
+            tasks: tasks, runtime: ["a": first, "b": second]
+        )))
+        let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
+        let model = DownloadsModel(defaults: defaults)
+        model.bind(store: store, prefs: ViewPrefsStore(defaults: defaults))
+        model.selection = ["a", "b"]
+        #expect(model.selectionCaps.stopsRecordingsOnly)
+        #expect(Set(model.selectionCaps.pauseIds) == ["a", "b"])
+        model.selection.insert("c")
+        #expect(!model.selectionCaps.stopsRecordingsOnly)
+        #expect(model.selectionCaps.hasRecording)
+        #expect(Set(model.selectionCaps.pauseIds) == ["a", "b", "c"])
+        model.selection = ["a", "d"]
+        #expect(!model.selectionCaps.stopsRecordingsOnly)
+        #expect(model.selectionCaps.pauseIds == ["a"])
+        model.selection = ["c"]
+        #expect(!model.selectionCaps.hasRecording)
+    }
+
     @Test func missingFilesOfferRingAndVoiceOverActionsOnlyForReplayableLinks() throws {
         func row(_ url: String, missing: Bool = true) throws -> TaskItem {
             try firstItem(derive(makeState([makeTask("a", .completed, url: url, missing: missing)])))
@@ -1186,6 +1222,43 @@ struct DownloadsRowTextTests {
         var s = makeState([task])
         state(&s)
         return try firstItem(derive(s))
+    }
+
+    @Test func recordingOverridesProgressAndPauseOnlyForActiveKnownProtocols() throws {
+        func row(_ status: TaskStatus, _ recording: String?) throws -> TaskItem {
+            try item(makeTask("a", status, url: "https://host.test/file.flv")) {
+                $0.runtime["a"] = TaskRuntime(
+                    taskId: "a", sampleSequence: 1, activeTransfers: nil, connectedPeers: nil,
+                    totalBytes: 0, segments: [], recording: recording
+                )
+                $0.speeds["a"] = LiveSpeed(down: 2048, up: 0)
+            }
+        }
+        for proto in ["hls", "flv", "dash"] {
+            let active = try row(.downloading, proto)
+            #expect(echo.status(active, fields: allFields).text.hasPrefix("liveRecording · "))
+            #expect(active.accessibilityRingAction == .stop)
+            #expect(!active.allowsLeadingFullSwipe)
+            #expect(active.swipePauseTitle == L("stopAndSaveRecording"))
+            #expect(active.swipePauseSymbol == FluxSymbol.stop)
+            #expect(echo.ringAction(.stop, isLocalHost: false) == "stopAndSaveRecording")
+            let preparing = try row(.preparing, proto)
+            #expect(echo.status(preparing, fields: []).text == "liveRecording")
+            #expect(preparing.ring == .stop)
+            #expect(!preparing.allowsLeadingFullSwipe)
+            #expect(preparing.swipePauseTitle == L("stopAndSaveRecording"))
+        }
+        for proto: String? in [nil, "future", "FLV"] {
+            let plain = try row(.downloading, proto)
+            #expect(echo.status(plain, fields: []).text == "statusDownloading")
+            #expect(plain.ring == .pause)
+            #expect(plain.allowsLeadingFullSwipe)
+            #expect(plain.swipePauseTitle == L("pause"))
+            #expect(plain.swipePauseSymbol == FluxSymbol.pause)
+        }
+        let paused = try row(.paused, "flv")
+        #expect(echo.status(paused, fields: []).text == "statusPaused")
+        #expect(paused.ring == .resume)
     }
 
     @Test func etaFormatting() {

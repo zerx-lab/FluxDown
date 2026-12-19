@@ -66,10 +66,16 @@ internal fun HostState.canCreateFromTorrent(task: Task): Boolean =
         config["bt_enabled"] != "false" &&
         task.canCreateFromTorrent
 
-/** Re-download uses the connected host. Browser-only and torrent-file URLs cannot be replayed. */
+/** A recorded connection cannot be recreated as an ordinary HTTP download. */
 internal val Task.canRedownload: Boolean
     get() = (status == TaskStatus.Completed || status == TaskStatus.Failed) &&
-        requestMethod.isEmpty() && !hasBrowserOnlySource && !url.startsWith("torrent-file://")
+        !recordFlv && requestMethod.isEmpty() && !hasBrowserOnlySource && !url.startsWith("torrent-file://")
+
+internal val Task.canRename: Boolean
+    get() = !status.isActive && (!recordFlv || status == TaskStatus.Completed) && protocol != TaskProtocol.Bt
+
+internal val Task.canChangeSource: Boolean
+    get() = !recordFlv && (status == TaskStatus.Failed || status == TaskStatus.Paused)
 
 /** Recreate from the current source, not the original link retained for sharing. */
 internal fun Task.redownloadRequest(): CreateTaskRequest = CreateTaskRequest(
@@ -238,8 +244,8 @@ class TaskActions(
 
     // ── 单任务 / 批量 ──────────────────────────────────────────────────────
 
-    fun pause(ids: List<String>) = run({
-        if (ids.size > 1) overlays.toast(s(R.string.mobileToastPausedN, "n" to ids.size), FluxToastKind.Info, FluxIcons.Pause)
+    fun pause(ids: List<String>, stoppingRecordings: Boolean = false) = run({
+        if (ids.size > 1 && !stoppingRecordings) overlays.toast(s(R.string.mobileToastPausedN, "n" to ids.size), FluxToastKind.Info, FluxIcons.Pause)
     }) { if (ids.size == 1) pause(ids[0]) else pauseMany(ids) }
 
     fun resume(ids: List<String>) = run({
@@ -340,21 +346,30 @@ class TaskActions(
     }
 
     fun rename(task: Task) {
-        if (!guard()) return
+        if (!task.canRename || !guard()) return
+        val owner = session()
         overlays.showDialog(
             FluxDialogSpec(
                 title = s(R.string.renameTaskTitle),
                 icon = FluxIcons.Pen,
                 buttons = emptyList(),
                 body = { TextPrompt(task.fileName, s(R.string.renameTaskPlaceholder), mono = false) { name ->
-                    run({ overlays.toast(s(R.string.renameTaskSuccess), FluxToastKind.Success) }) { rename(task.taskId, name) }
+                    this@TaskActions.run {
+                        if (this !== owner || store.state.value.task(task.taskId)?.canRename != true) {
+                            haptics.reject()
+                            overlays.toast(s(R.string.localServiceConflict), FluxToastKind.Warn)
+                            return@run
+                        }
+                        rename(task.taskId, name)
+                        overlays.toast(s(R.string.renameTaskSuccess), FluxToastKind.Success)
+                    }
                 } },
             ),
         )
     }
 
     fun changeUrl(task: Task) {
-        if (!guard()) return
+        if (!task.canChangeSource || !guard()) return
         overlays.showDialog(
             FluxDialogSpec(
                 title = s(R.string.mobileChangeUrl),
@@ -491,15 +506,19 @@ class TaskActions(
             add(FluxMenuItem.Action(s(R.string.mobileTaskDetail), { showDetails(task) }, FluxIcons.Info))
         }
         if (task.canResume) add(FluxMenuItem.Action(s(R.string.resume), { resume(listOf(task.taskId)) }, FluxIcons.Play))
-        if (task.canPause) add(FluxMenuItem.Action(s(R.string.pause), { pause(listOf(task.taskId)) }, FluxIcons.Pause))
+        if (task.canPause) {
+            val recording = store.state.value.runtime[task.taskId]?.isRecording(st) == true
+            val label = s(if (recording) R.string.stopAndSaveRecording else R.string.pause)
+            add(FluxMenuItem.Action(label, { pause(listOf(task.taskId)) }, if (recording) FluxIcons.Square else FluxIcons.Pause))
+        }
         // 只有未结束的任务能优先下载（主机对已完成 / 失败任务拒绝 Boost）。
         if (st != TaskStatus.Completed && st != TaskStatus.Failed) {
             add(FluxMenuItem.Action(s(if (boosted) R.string.cancelBoost else R.string.boostDownload), { boost(task, boosted) }, FluxIcons.Zap, checked = boosted))
         }
         add(FluxMenuItem.Divider)
         val beforeEdit = size
-        if (!st.isActive && task.protocol != TaskProtocol.Bt) add(FluxMenuItem.Action(s(R.string.renameTask), { rename(task) }, FluxIcons.Pen))
-        if (st == TaskStatus.Failed || st == TaskStatus.Paused) add(FluxMenuItem.Action(s(R.string.mobileChangeUrl), { changeUrl(task) }, FluxIcons.Link))
+        if (task.canRename) add(FluxMenuItem.Action(s(R.string.renameTask), { rename(task) }, FluxIcons.Pen))
+        if (task.canChangeSource) add(FluxMenuItem.Action(s(R.string.mobileChangeUrl), { changeUrl(task) }, FluxIcons.Link))
         piecePickingState(listOf(task))?.let { picking ->
             if (size > beforeEdit) add(FluxMenuItem.Divider)
             addAll(piecePickingItems(listOf(task), picking))

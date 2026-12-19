@@ -178,6 +178,7 @@ const task = {
   btStatus: (params: TaskIdParams) => call<BtStatusDto>(METHOD.DAEMON_TASK_BT_STATUS, params),
   ed2kStatus: (params: TaskIdParams) => call<Ed2kStatusDto>(METHOD.DAEMON_TASK_ED2K_STATUS, params),
   create: (params: DaemonCreateTaskParams) => call<CreatedTask>(METHOD.DAEMON_TASK_CREATE, params),
+  recordFlv: (params: DaemonCreateTaskParams) => call<CreatedTask>(METHOD.DAEMON_TASK_RECORD_FLV, params),
   /** A client deadline stops waiting, not importing. Callers must not retry automatically. */
   createFromTorrent: (params: DaemonCreateFromTorrentParams) =>
     call<CreatedTask>(METHOD.DAEMON_TASK_CREATE_FROM_TORRENT, params),

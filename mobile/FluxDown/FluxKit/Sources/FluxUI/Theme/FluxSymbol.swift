@@ -48,6 +48,7 @@ public nonisolated enum FluxSymbol {
 
     public static let resume = "play.fill"
     public static let pause = "pause.fill"
+    public static let stop = "stop.fill"
     public static let retry = "arrow.clockwise"
     public static let delete = "trash"
     public static let copy = "document.on.document"

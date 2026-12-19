@@ -2,7 +2,7 @@
 // 列 / 宽度 / 最小宽度 / 排序与 GPUI 一致，分组头，悬停行操作，复选框选择，右键菜单，虚拟化。
 
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Download, Pause, Play, RotateCw } from 'lucide-react'
+import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Download, Pause, Play, RotateCw, Square } from 'lucide-react'
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { MouseEvent, PointerEvent as ReactPointerEvent } from 'react'
 import { useT } from '../../../i18n'
@@ -13,7 +13,7 @@ import type { MenuEntry } from '../../../ui'
 import { downloadViewsFiles, isDownloadable, openGroupFolder, pauseViews, resumeViews } from '../model/actions'
 import { remoteCan } from '../model/batchPlan'
 import { notePointerActivity } from '../model/rowOrder'
-import { canResumeSeeding, formatBytes, formatDateTime, isBrowserOnlyUrl, isSeeding, MAX_ETA_SECS, PROTOCOL_LABEL, sourceSite } from '../model/task'
+import { canResumeSeeding, formatBytes, formatDateTime, isBrowserOnlyUrl, isRecording, isSeeding, MAX_ETA_SECS, PROTOCOL_LABEL, sourceSite } from '../model/task'
 import type { DownloadTaskView } from '../model/task'
 import {
   COLUMN_LABEL_KEY,
@@ -72,7 +72,7 @@ interface RowProps {
   onToggle: (view: DownloadTaskView) => void
   getMenu: (view: DownloadTaskView) => MenuEntry[]
   onContext: (view: DownloadTaskView) => void
-  rowActionLabels: { pause: string; resume: string; download: string; select: string }
+  rowActionLabels: { pause: string; stopRecording: string; resume: string; download: string; select: string }
 }
 
 function renderCell(props: RowProps, column: LayoutColumn, units: FileSizeUnits) {
@@ -83,6 +83,7 @@ function renderCell(props: RowProps, column: LayoutColumn, units: FileSizeUnits)
       return <FileCell t={t} view={view} density={density} conflict={props.conflict} />
     case 'progress': {
       const barWidth = Math.max(0, column.width - 2 * CELL_PADDING_X - PROGRESS_LABEL_WIDTH - PROGRESS_GAP)
+      if (isRecording(view)) return <Meta numeric>{formatBytes(view.downloadedBytes, units)}</Meta>
       return <ProgressCell view={view} barWidth={barWidth} />
     }
     case 'size':
@@ -113,7 +114,7 @@ function renderCell(props: RowProps, column: LayoutColumn, units: FileSizeUnits)
       )
     }
     case 'eta':
-      return downloading && view.etaSeconds !== null && view.etaSeconds <= MAX_ETA_SECS ? (
+      return downloading && !isRecording(view) && view.etaSeconds !== null && view.etaSeconds <= MAX_ETA_SECS ? (
         <Meta numeric>{formatEta(t, view.etaSeconds)}</Meta>
       ) : (
         <Meta numeric tertiary>
@@ -143,7 +144,10 @@ function RowActions({ view, labels, selected }: { view: DownloadTaskView; labels
   switch (view.state) {
     case 'downloading':
     case 'pending':
-      if (remoteCan(view, 'pause')) buttons.push({ key: 'pause', label: labels.pause, icon: Pause, run: () => void pauseViews([view]) })
+      if (remoteCan(view, 'pause')) {
+        const recording = isRecording(view)
+        buttons.push({ key: 'pause', label: recording ? labels.stopRecording : labels.pause, icon: recording ? Square : Pause, run: () => void pauseViews([view]) })
+      }
       break
     case 'paused':
       if (remoteCan(view, 'resume')) buttons.push({ key: 'resume', label: labels.resume, icon: Play, run: () => void resumeViews([view]) })
@@ -328,7 +332,7 @@ export function TaskTable() {
   )
 
   const rowActionLabels = useMemo(
-    () => ({ pause: t('pause'), resume: t('resume'), download: t('webDownloadFile'), select: t('selectTaskTooltip') }),
+    () => ({ pause: t('pause'), stopRecording: t('stopAndSaveRecording'), resume: t('resume'), download: t('webDownloadFile'), select: t('selectTaskTooltip') }),
     [t],
   )
   const groupLabels = useMemo(

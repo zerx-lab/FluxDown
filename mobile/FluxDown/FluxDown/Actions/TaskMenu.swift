@@ -32,7 +32,10 @@ struct TaskMenuItems: View {
                 Button(L("resume"), systemImage: FluxSymbol.resume) { actions.resume([task.taskId]) }
             }
             if status.isActive || status == .pending || task.presentsSeeding {
-                Button(L("pause"), systemImage: FluxSymbol.pause) { actions.pause([task.taskId]) }
+                let recording = container.store.state.runtime[task.taskId]?.isRecording(for: status) == true
+                Button(recording ? L("stopAndSaveRecording") : L("pause"), systemImage: recording ? FluxSymbol.stop : FluxSymbol.pause) {
+                    actions.pause([task.taskId])
+                }
             }
             // 只有未结束的任务能优先下载（主机对已完成 / 失败任务拒绝 Boost）。
             if status != .completed && status != .failed {
@@ -41,12 +44,12 @@ struct TaskMenuItems: View {
                 }
             }
         }
-        if showsEditItems {
+        if task.canRename || task.canChangeUrl {
             Section {
-                if !status.isActive, task.protocol != .bt {
+                if task.canRename {
                     Button(L("renameTask"), systemImage: FluxSymbol.edit) { actions.rename(task) }
                 }
-                if status == .failed || status == .paused {
+                if task.canChangeUrl {
                     Button(L("mobileChangeUrl"), systemImage: FluxSymbol.link) { actions.changeUrl(task) }
                 }
             }
@@ -68,12 +71,6 @@ struct TaskMenuItems: View {
         Section {
             Button(L("delete"), systemImage: FluxSymbol.delete, role: .destructive) { confirmDelete?.confirm([task]) }
         }
-    }
-
-    /// 重命名 / 换链都没有时不留空段（与 Android 编辑项分隔线同条件）。
-    private var showsEditItems: Bool {
-        let status = task.status
-        return (!status.isActive && task.protocol != .bt) || status == .failed || status == .paused
     }
 
     #if FULL_FLAVOR

@@ -240,6 +240,8 @@ pub struct TaskInfo {
     pub html_only: bool,
     /// 捕获方识别或换源后经正文确认的 HLS 清单标记，只对当前来源有效。
     pub hls_hint: bool,
+    /// Explicit HTTP-FLV intent, never inferred from a filename or response.
+    pub record_flv: bool,
     /// 浏览器捕获的非 GET 请求方法（如 `POST`）；空串 = 普通 GET。
     /// 请求体不落库，前端据此在重试 / 恢复前提示用户可能重复提交表单。
     pub request_method: String,

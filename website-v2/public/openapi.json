@@ -7402,6 +7402,10 @@
             "format": "int32",
             "description": "队列内启动顺序（0 = 未显式排序，按创建时间；>0 = 显式顺序）。"
           },
+          "recordFlv": {
+            "type": "boolean",
+            "description": "Single-connection HTTP-FLV recordings cannot be recreated as ordinary downloads."
+          },
           "referrer": {
             "type": "string",
             "description": "Source page URL captured by the browser extension (empty = none)."

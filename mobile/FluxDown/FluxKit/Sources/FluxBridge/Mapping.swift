@@ -92,6 +92,7 @@ extension TaskDto {
             seedUploadLimitBps: seedUploadLimitBps,
             btSuperSeeding: btSuperSeeding,
             duplicateDownload: duplicateDownload,
+            recordFlv: recordFlv,
             requestMethod: requestMethod
         )
     }
@@ -114,6 +115,7 @@ extension TaskRuntimeDto {
                     active: $0.active
                 )
             },
+            recording: recording,
             hlsFragments: hlsFragments.map { HlsFragmentProgress(written: $0.written, total: $0.total) }
         )
     }

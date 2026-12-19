@@ -1274,7 +1274,8 @@ impl ProgressWindowView {
             .into_any_element()
     }
 
-    fn render_progress_footer(&self, active: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_progress_footer(&self, row: &DownloadTaskView, cx: &mut Context<Self>) -> AnyElement {
+        let active = matches!(row.state, TaskState::Downloading | TaskState::Pending);
         let theme = active_theme(cx);
         let tokens = theme.tokens().clone();
         let this = cx.weak_entity();
@@ -1302,14 +1303,16 @@ impl ProgressWindowView {
             )
             .child(self.render_open_main_button(cx))
             .child(self.render_delete_button(cx))
-            .child(
-                Button::new("progress-stop")
-                    .outline()
-                    .control(cx)
-                    .label(self.t(cx, "progressWindowStop"))
-                    .disabled(self.actions_blocked())
-                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
-            )
+            .when(!row.is_recording(), |footer| {
+                footer.child(
+                    Button::new("progress-stop")
+                        .outline()
+                        .control(cx)
+                        .label(self.t(cx, "progressWindowStop"))
+                        .disabled(self.actions_blocked())
+                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                )
+            })
             .child(
                 Button::new("progress-toggle-pause")
                     .primary()
@@ -1320,7 +1323,7 @@ impl ProgressWindowView {
                         FluxIcon::Play
                     })
                     .label(if active {
-                        self.strings.pause.clone()
+                        self.strings.pause_label(row)
                     } else {
                         self.strings.resume.clone()
                     })
@@ -1596,10 +1599,9 @@ impl gpui::Render for ProgressWindowView {
             Some(row) if self.completed.is_none() => {
                 let row = row.clone();
                 let icon = Self::render_icon_tile(&row, window, cx);
-                let active = matches!(row.state, TaskState::Downloading | TaskState::Pending);
                 (
                     self.render_progress(&row, icon, window, cx),
-                    self.render_progress_footer(active, cx),
+                    self.render_progress_footer(&row, cx),
                 )
             }
             Some(_) | None => (div().into_any_element(), div().into_any_element()),

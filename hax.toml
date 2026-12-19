@@ -18,6 +18,7 @@ backend = "lean"
 package = "fluxdown_engine"
 include = [
     "fluxdown_engine::download_manager::task_owns_final_file",
+    "fluxdown_engine::recording::decide_seal",
     "fluxdown_engine::download_manager::normalize_retention_days",
     "fluxdown_engine::segment_coordinator::beneficial_hint_scale",
     "fluxdown_engine::segment_coordinator::buf_writer_capacity_for_segment",

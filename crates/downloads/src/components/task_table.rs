@@ -494,6 +494,9 @@ pub(crate) struct TaskMenuFacts {
     pub(crate) is_torrent_file: bool,
     /// 本地做种中（已完成且 seeding_status 1 / 8）：可暂停（停止做种）。
     pub(crate) is_seeding: bool,
+    is_recording: bool,
+    /// Persistent task kind, independent of whether a writer is currently active.
+    record_flv: bool,
     /// 已完成且做种已停止 / 达标（seeding_status 2..=7）、产物仍在：可继续（恢复做种）。
     pub(crate) can_resume_seeding: bool,
     /// 「复制下载地址」能复制的链接种类（`DownloadTaskView::copyable_share_url`）。
@@ -549,10 +552,14 @@ pub(crate) fn is_browser_only_url(url: &str) -> bool {
 }
 
 impl TaskMenuFacts {
+    pub(crate) fn can_edit(&self) -> bool {
+        self.is_local && (!self.record_flv || self.state == TaskState::Completed)
+    }
+
     /// 「更换链接」可用：本地任务，状态为暂停 / 失败 / 等待（引擎拒绝下载中与已完成），
     /// 且源为 http(s) / ftp。
     pub(crate) fn can_change_url(&self) -> bool {
-        self.is_local
+        self.can_edit()
             && self.url_replaceable
             && matches!(
                 self.state,
@@ -564,12 +571,12 @@ impl TaskMenuFacts {
     /// 活跃任务返回 `task-active`；BT 落盘名由完成布局决定且做种期间持有句柄，返回
     /// `bt-unsupported`）。eD2K 与 HTTP 同样以 `<名>.fdownloading` 续传，可改名。
     pub(crate) fn can_rename(&self) -> bool {
-        self.is_local && !self.is_bt && self.state != TaskState::Downloading && !self.preparing
+        self.can_edit() && !self.is_bt && self.state != TaskState::Downloading && !self.preparing
     }
 
     /// 「修改线程数」可用：本地非 BT、未完成的任务（下载中也可，引擎静默暂停后恢复）。
     pub(crate) fn can_change_segments(&self) -> bool {
-        self.is_local && !self.is_bt && self.state != TaskState::Completed
+        self.can_edit() && !self.is_bt && self.state != TaskState::Completed
     }
 
     /// 「完整性校验」可用：本地已完成、产物仍在的 BT 任务（按种子 piece 表重哈希）。
@@ -579,6 +586,7 @@ impl TaskMenuFacts {
 
     pub(crate) fn can_redownload(&self) -> bool {
         self.is_local
+            && !self.record_flv
             && matches!(self.state, TaskState::Completed | TaskState::Failed)
             && !self.is_torrent_sentinel
             && !self.is_browser_only
@@ -656,6 +664,8 @@ pub(crate) fn task_menu_facts_for(store: &TaskStore, key: &RowKey) -> Option<Tas
         file_missing: row.is_file_missing(),
         is_torrent_file: is_torrent_artifact_name(&row.name),
         is_seeding: row.is_seeding(),
+        is_recording: row.is_recording(),
+        record_flv: row.record_flv,
         can_resume_seeding: row.can_resume_seeding(),
         bt_sequential: row.bt_sequential,
         bt_first_last_pieces_first: row.bt_first_last_pieces_first,
@@ -731,7 +741,7 @@ fn context_menu_items(selection: &[TaskMenuFacts], torrent_import_enabled: bool)
         items.push(MenuEntry::CreateFromTorrent);
     }
     if let [only] = selection
-        && only.is_local
+        && only.can_edit()
     {
         items.push(MenuEntry::EditTask);
     }
@@ -769,10 +779,13 @@ fn resume_applies(task: &TaskMenuFacts) -> bool {
 /// 「暂停」会作用到该任务。失败的本机任务也可暂停：撤销已排程的自动重试，
 /// 任务落为已暂停（#947）。
 fn pause_applies(task: &TaskMenuFacts) -> bool {
-    task.controllable
-        && (task.is_seeding
-            || matches!(task.state, TaskState::Downloading | TaskState::Pending)
-            || (task.is_local && task.state == TaskState::Failed))
+    task.controllable && pause_target(task.state, task.is_local, task.is_seeding)
+}
+
+fn pause_target(state: TaskState, local: bool, seeding: bool) -> bool {
+    seeding
+        || matches!(state, TaskState::Downloading | TaskState::Pending)
+        || (local && state == TaskState::Failed)
 }
 
 /// 「继续」作用的任务全是可恢复做种的已完成任务：菜单项改称「继续做种」。
@@ -784,13 +797,19 @@ pub(crate) fn resume_targets_only_seeds(selection: &[TaskMenuFacts]) -> bool {
     targets.peek().is_some() && targets.all(|task| task.can_resume_seeding)
 }
 
-/// 「暂停」作用的任务全是做种中 / 排队做种的任务：菜单项改称「停止做种」。
-pub(crate) fn pause_targets_only_seeds(selection: &[TaskMenuFacts]) -> bool {
+fn pause_targets_only(
+    selection: &[TaskMenuFacts],
+    matches: impl Fn(&TaskMenuFacts) -> bool,
+) -> bool {
     let mut targets = selection
         .iter()
         .filter(|task| pause_applies(task))
         .peekable();
-    targets.peek().is_some() && targets.all(|task| task.is_seeding)
+    targets.peek().is_some() && targets.all(matches)
+}
+
+pub(crate) fn pause_targets_only_seeds(selection: &[TaskMenuFacts]) -> bool {
+    pause_targets_only(selection, |task| task.is_seeding)
 }
 
 /// 右键菜单完整条目：在删除组前插入「全选」与插件贡献的任务命令（如有）。
@@ -2606,6 +2625,15 @@ impl DownloadTableDelegate {
             .or_else(|| self.selected_keys().into_iter().find(RowKey::is_local))
     }
 
+    fn menu_pause_label(&self, facts: &[TaskMenuFacts]) -> SharedString {
+        if pause_targets_only_seeds(facts) {
+            self.strings.stop_seeding.clone()
+        } else {
+            self.strings
+                .pause_action_label(pause_targets_only(facts, |task| task.is_recording))
+        }
+    }
+
     /// 选中集合投影；划选期间随进入 / 退出选区的任务增量维护。
     pub(crate) fn selection_summary(&self) -> SelectionSummary {
         self.row_sweep
@@ -2690,7 +2718,7 @@ impl DownloadTableDelegate {
             Some(RemoteTaskStatus::Unknown) => return SharedString::from("—"),
             _ => {}
         }
-        if task.state != TaskState::Downloading {
+        if task.state != TaskState::Downloading || task.is_recording() {
             return self.strings.task_state_label(task);
         }
         let speed = task
@@ -3233,7 +3261,7 @@ impl DownloadTableDelegate {
         let selected = self.selected_tasks.contains(&task.key);
         let buttons = actions.map(|action| {
             let (icon, tooltip) = match action {
-                RowAction::Pause => (FluxIcon::Pause, self.strings.pause.clone()),
+                RowAction::Pause => (FluxIcon::Pause, self.strings.pause_label(task)),
                 RowAction::Resume => (FluxIcon::Play, self.strings.resume.clone()),
                 RowAction::Retry => (FluxIcon::RotateCw, self.strings.resume.clone()),
                 RowAction::Open => (FluxIcon::ExternalLink, self.strings.open_file.clone()),
@@ -3445,11 +3473,7 @@ impl DownloadTableDelegate {
                 Box::new(crate::actions::ResumeSelected),
             ),
             MenuEntry::Pause => menu.menu_with_icon(
-                if pause_targets_only_seeds(facts) {
-                    self.strings.stop_seeding.clone()
-                } else {
-                    self.strings.pause.clone()
-                },
+                self.menu_pause_label(facts),
                 FluxIcon::Pause,
                 Box::new(crate::actions::PauseSelected),
             ),
@@ -4332,6 +4356,7 @@ pub(crate) struct SelectionSummary {
     pub(crate) any_local: bool,
     pub(crate) all_openable: bool,
     pub(crate) any_active: bool,
+    pub(crate) only_recordings_active: bool,
     pub(crate) any_resumable: bool,
 }
 
@@ -4341,6 +4366,7 @@ struct SelectionTally {
     local: usize,
     openable: usize,
     active: usize,
+    recording: usize,
     resumable: usize,
 }
 
@@ -4369,12 +4395,10 @@ impl SelectionTally {
         adjust(&mut self.count, true);
         adjust(&mut self.local, local);
         adjust(&mut self.openable, row.has_local_file());
-        adjust(
-            &mut self.active,
-            matches!(row.state, TaskState::Downloading | TaskState::Pending)
-                || row.is_seeding()
-                || (local && row.state == TaskState::Failed),
-        );
+        let active = row.remote_status != Some(RemoteTaskStatus::Unknown)
+            && pause_target(row.state, local, row.is_seeding());
+        adjust(&mut self.active, active);
+        adjust(&mut self.recording, active && row.is_recording());
         adjust(
             &mut self.resumable,
             row.state == TaskState::Paused
@@ -4390,6 +4414,7 @@ impl SelectionTally {
             any_local: self.local != 0,
             all_openable: self.count != 0 && self.openable == self.count,
             any_active: self.active != 0,
+            only_recordings_active: self.active != 0 && self.recording == self.active,
             any_resumable: self.resumable != 0,
         }
     }
@@ -5947,6 +5972,7 @@ mod tests {
                 any_local: true,
                 all_openable: false,
                 any_active: false,
+                only_recordings_active: false,
                 any_resumable: true,
             }
         );
@@ -5961,6 +5987,7 @@ mod tests {
                 any_local: true,
                 all_openable: false,
                 any_active: true,
+                only_recordings_active: false,
                 any_resumable: true,
             }
         );
@@ -7591,6 +7618,153 @@ mod tests {
     }
 
     #[test]
+    fn recording_selection_labels_follow_only_the_actual_pause_targets() -> Result<(), I18nError> {
+        let mut delegate = delegate(&[1, 1, 2, 3, 1, 4])?;
+        for (index, protocol) in ["flv", "dash"].into_iter().enumerate() {
+            let mut row = delegate.store.local()[index].clone();
+            row.runtime_connected = true;
+            row.runtime = Some(Rc::new(fluxdown_protocol::TaskRuntimeDto {
+                recording: Some(protocol.into()),
+                ..Default::default()
+            }));
+            delegate.store.set_local(index, row);
+        }
+        for (indices, only_recordings) in [
+            (&[0, 1][..], true),
+            (&[0, 1, 2, 3], true),
+            (&[0, 1, 4], false),
+            (&[0, 1, 5], false),
+            (&[2, 3], false),
+        ] {
+            delegate.selected_tasks = indices
+                .iter()
+                .map(|i| RowKey::Local(format!("t{i}")))
+                .collect();
+            let summary = delegate.selection_summary();
+            assert_eq!(summary.only_recordings_active, only_recordings);
+            let (_, facts) = delegate.selected_menu_facts().expect("selected rows");
+            let label = delegate.menu_pause_label(&facts);
+            assert_eq!(
+                label,
+                delegate
+                    .strings
+                    .pause_action_label(summary.only_recordings_active)
+            );
+            if only_recordings {
+                assert_eq!(label.as_ref(), "Stop and save recording");
+            } else {
+                assert_eq!(label, delegate.strings.pause);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recording_edits_require_a_completed_artifact_not_a_live_sample() -> Result<(), I18nError> {
+        let delegate = delegate(&[0])?;
+        let key = RowKey::Local("t0".into());
+        for status in [0, 1, 2, 3, 4, 5] {
+            let dto = serde_json::from_value(serde_json::json!({
+                "taskId": "t0", "url": "https://example.test/live",
+                "fileName": "recording.flv", "saveDir": "/tmp", "status": status,
+                "downloadedBytes": 0, "totalBytes": 0, "createdAt": "1",
+                "recordFlv": true
+            }))
+            .expect("task");
+            delegate
+                .store
+                .set_local(0, DownloadTaskView::local(&dto, None, false));
+            let facts = delegate.task_menu_facts(&key).expect("local task");
+            assert_eq!(facts.can_edit(), status == 3);
+            assert_eq!(facts.can_rename(), status == 3);
+            assert!(!facts.can_change_url());
+            assert!(!facts.can_change_segments());
+            assert_eq!(
+                super::context_menu_items(&[facts], false).contains(&super::MenuEntry::EditTask),
+                status == 3
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recording_intent_blocks_redownload_even_after_runtime_is_gone() -> Result<(), I18nError> {
+        let delegate = delegate(&[3])?;
+        let key = RowKey::Local("t0".into());
+        for (status, missing) in [(3, false), (3, true), (4, false)] {
+            for recording in [true, false] {
+                let dto = serde_json::from_value(serde_json::json!({
+                    "taskId": "t0", "url": "https://example.test/movie.flv",
+                    "fileName": "movie.flv", "saveDir": "/tmp", "status": status,
+                    "downloadedBytes": 128, "totalBytes": 128, "createdAt": "1",
+                    "fileMissing": missing, "recordFlv": recording
+                }))
+                .expect("task");
+                delegate
+                    .store
+                    .set_local(0, DownloadTaskView::local(&dto, None, false));
+                let facts = delegate.task_menu_facts(&key).expect("menu facts");
+                assert_eq!(facts.can_redownload(), !recording);
+                assert_eq!(
+                    super::context_menu_items(&[facts], false)
+                        .contains(&super::MenuEntry::Redownload),
+                    !recording
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_recording_labels_require_a_known_active_runtime() -> Result<(), I18nError> {
+        let mut delegate = delegate(&[1])?;
+        let mut task = delegate.store.local()[0].clone();
+        delegate.selected_tasks.insert(task.key.clone());
+        task.runtime_connected = true;
+        task.speed_bytes_per_second = Some(4096);
+        let ordinary = delegate.status_label(&task);
+        for protocol in ["hls", "flv", "dash"] {
+            task.runtime = Some(Rc::new(fluxdown_protocol::TaskRuntimeDto {
+                recording: Some(protocol.into()),
+                ..Default::default()
+            }));
+            delegate.store.set_local(0, task.clone());
+            assert_eq!(delegate.status_label(&task).as_ref(), "Recording");
+            assert_eq!(
+                delegate
+                    .strings
+                    .task_status_text(&task, &delegate.store)
+                    .as_ref(),
+                "Recording"
+            );
+            assert_eq!(
+                delegate
+                    .menu_pause_label(&delegate.selected_menu_facts().unwrap().1)
+                    .as_ref(),
+                "Stop and save recording"
+            );
+            assert!(matches!(
+                task_command(&task, ToolbarCommand::Pause),
+                Some(DownloadsCommand::Pause { .. })
+            ));
+        }
+        task.runtime_connected = false;
+        assert_eq!(delegate.status_label(&task), ordinary);
+        task.runtime_connected = true;
+        task.state = TaskState::Paused;
+        assert_eq!(delegate.status_label(&task), delegate.strings.status_paused);
+        assert_eq!(delegate.strings.pause_label(&task), delegate.strings.pause);
+        task.state = TaskState::Downloading;
+        task.runtime = Some(Rc::new(fluxdown_protocol::TaskRuntimeDto {
+            recording: Some("future".into()),
+            ..Default::default()
+        }));
+        assert_eq!(delegate.status_label(&task), ordinary);
+        assert_eq!(delegate.strings.pause_label(&task), delegate.strings.pause);
+        Ok(())
+    }
+
+    #[test]
     fn duplicate_download_refreshes_completed_status_without_changing_row_order()
     -> Result<(), I18nError> {
         let mut delegate = delegate(&[3, 3, 2])?;
@@ -8527,6 +8701,8 @@ mod context_menu_tests {
             file_missing: false,
             is_torrent_file: false,
             is_seeding: false,
+            is_recording: false,
+            record_flv: false,
             can_resume_seeding: false,
             share_link: ShareLink::Url,
         }
