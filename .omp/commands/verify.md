@@ -1,5 +1,5 @@
 ---
-description: 按改动范围检查 FluxDown 的形式化证明、记忆、镜像、静态检查、精准测试和 CI 路径，报告实际结果
+description: 按改动范围检查 FluxDown 的记忆、镜像、静态检查、精准测试和 CI 路径，报告实际结果
 argument-hint: "[crate / 子项目 / 路径，留空 = 自 origin/main 分叉以来的全部改动]"
 ---
 验证当前 FluxDown 工作区的改动。范围：$ARGUMENTS（留空 = `git merge-base HEAD origin/main` 以来的已提交、暂存、未暂存与未跟踪改动）。
@@ -8,7 +8,6 @@ argument-hint: "[crate / 子项目 / 路径，留空 = 自 origin/main 分叉以
 
 1. 定范围：`git status --short` 与 `git diff --stat $(git merge-base HEAD origin/main)`，列出改动落在哪些 crate（`native/*`、`crates/*`）与子项目（`web/`、`fluxDown/`、`packages/plugin-sdk/`、`website-v2/`、`mobile/Android`、`mobile/FluxDown`、`.omp/`、`.github/`）。
 2. Rust 有改动：
-   - 先运行 `task formal:dev`。输出「待核对验证依据」并以非零退出时，对照 `$ARGUMENTS` 逐项审查。为每处行为改动核对提取目标与 Lean 规格，或记录运行时假设和回归用例。补齐依据后继续。
    - `cargo fmt --check`（失败就 `cargo fmt` 后重跑）。
    - `python3 scripts/lint-changed.py`：改动行 0 条「阻断」；每条「提示」逐一读，能证明下标 / 偏移在范围内才保留，否则改成 `get` / `checked_*` / `split_at_checked`。
    - 每个改动 crate：`cargo clippy -p <crate> --all-targets -- -D warnings`（engine 改了插件相关代码再加 `--features plugins,components`）。
@@ -23,7 +22,7 @@ argument-hint: "[crate / 子项目 / 路径，留空 = 自 origin/main 分叉以
    - `website-v2/`：`bun run test`
 5. 原生移动端有改动：Android `./gradlew :core:testDebugUnitTest :bridge:testDebugUnitTest :app:assembleDebug`；iOS 改了 Rust 先 `scripts/build-core.sh`，再按 AGENTS.md §2 跑 FluxKit `xcodebuild test` 与 App `xcodebuild build` + `python3 scripts/check-i18n.py`。本机缺工具链就明确写「未跑：原因」。
 6. 项目记忆与配置：
-   - 按 `rule://agent-docs-maintenance` 核对保留、替换与撤销。按 `.omp/skills/lean-verify/SKILL.md` 对照改动逐项核实验证范围，运行 `task formal`。指定 `FORMAL_BASE` 时同时检查核心变更覆盖。单列模型假设、未证性质及原因。
+   - 按 `rule://agent-docs-maintenance` 核对保留、替换与撤销，运行 `task check:memory`。
    - `.github/workflows/ci.yml` 或新增跨目录引用 / crate / path 依赖：`python3 .github/scripts/check_ci_paths.py`。
 7. 提交前的全量静态门禁只跑一次：`cargo clippy --workspace --all-targets -- -D warnings`（改动只在单 crate 且第 2 步已过时可跳过并说明）。
 

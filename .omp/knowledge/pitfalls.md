@@ -358,8 +358,6 @@
 
 ## 构建与发布
 
-- **hax 提取同名库和二进制时，后写入的 LLBC 会覆盖库**。`native/agent/Cargo.toml` 用默认特性 `agent-bin` 控制二进制，`hax.toml` 的 `host` 仅提取库。空模块也能构建，验收须核对提取定义与源码坐标（`scripts/formal/main.ts`）。
-
 另见 AGENTS.md §4：`profile.release` 不设 `panic="abort"`、headless Web UI 编译期内嵌、iOS 依赖 dualstack-sockets 补丁。
 
 - **macOS 系统导入要按架构核对**。`quickjs-jit-runtime` 的 pthread 写保护与回调分别始于 11.0、11.4，`third_party/patches/quickjs-jit-runtime` 用 Clang 可用性检查，缺回调时拒绝发布机器码。`librqbit` 经 `nix` 强引入的 `pwritev` 始于 11.0，`third_party/patches/nix` 仅在 Intel macOS 将缓冲区汇集为一次 `pwrite`，单个非空切片免复制。
