@@ -63,7 +63,8 @@ nonisolated struct DiagnosticScope: Equatable {
     let config: UInt64
     let selected: DiagnosticTask?
     let stage: Stage?
-    let queues: [TaskQueue]
+    let queueWatch: DiagnosticQueueWatch?
+    private let queueGeneration: UInt64
     let environmentDirectory: Directory
     private let gameLimitGeneration: UInt64
     let active: UInt32
@@ -80,7 +81,6 @@ nonisolated struct DiagnosticScope: Equatable {
         let status: TaskStatus
         let route: String
         let queue: String
-        let rank: Int
         let selection: SelectionRequest?
         let source: String
         let directory: Directory
@@ -90,14 +90,14 @@ nonisolated struct DiagnosticScope: Equatable {
         let failureRevision: Int64?
     }
 
-    @MainActor init(container: AppContainer, selected: DiagnosticTask?) {
+    @MainActor init(container: AppContainer, selected: DiagnosticTask?, queueWatch: DiagnosticQueueWatch) {
         self.init(state: container.store.state, host: container.host.id, generation: container.sessionGeneration,
                   snapshot: container.store.controlGeneration, switching: container.isSwitching, selected: selected,
-                  gameLimitGeneration: container.store.gameLimitGeneration)
+                  gameLimitGeneration: container.store.gameLimitGeneration, queueWatch: queueWatch)
     }
 
-    init(state: HostState, host: String, generation: UInt64, snapshot: UInt64, switching: Bool,
-         selected: DiagnosticTask?, gameLimitGeneration: UInt64 = 0) {
+    @MainActor init(state: HostState, host: String, generation: UInt64, snapshot: UInt64, switching: Bool,
+                    selected: DiagnosticTask?, gameLimitGeneration: UInt64 = 0, queueWatch: DiagnosticQueueWatch? = nil) {
         hostID = host
         self.generation = generation
         self.snapshot = snapshot
@@ -106,14 +106,15 @@ nonisolated struct DiagnosticScope: Equatable {
         loading = state.tasksLoading
         config = state.configRevision
         self.selected = selected
-        queues = state.queues
+        self.queueWatch = queueWatch
+        queueGeneration = queueWatch?.generation ?? 0
         environmentDirectory = Directory(path: state.stats.saveDir)
         self.gameLimitGeneration = gameLimitGeneration
         active = state.stats.activeTasks
         pending = state.stats.pendingTasks
         retrying = state.stats.retryPendingTasks
         stage = selected?.resolve(in: state, hostID: host).map { task in
-            Stage(status: task.status, route: task.autoRoute, queue: task.queueId, rank: state.queueOrder.rank(of: task.taskId),
+            Stage(status: task.status, route: task.autoRoute, queue: task.queueId,
                   selection: state.selections.first { $0.taskId == task.taskId }, source: task.url,
                   directory: Directory(path: task.saveDir), missing: task.fileMissing, completed: task.completedAt,
                   seeding: task.seedingStatus, failureRevision: task.offlineFailureRevision)
@@ -123,7 +124,8 @@ nonisolated struct DiagnosticScope: Equatable {
     var canRead: Bool { live && supported && !loading && (selected == nil || stage != nil) }
 
     @MainActor func matches(_ container: AppContainer) -> Bool {
-        self == DiagnosticScope(container: container, selected: selected)
+        guard let queueWatch, queueWatch.store === container.store else { return false }
+        return self == DiagnosticScope(container: container, selected: selected, queueWatch: queueWatch)
     }
 }
 
@@ -235,8 +237,8 @@ nonisolated struct DownloadDiagnosticReport: Decodable {
         checks.contains(check.rawValue) && (check == .directory || taskId != nil)
     }
 
-    var blockingCode: String? {
-        findings.first { $0.severity.isIssue }?.code
+    var blockingFinding: DownloadFinding? {
+        findings.first { $0.severity.isIssue }
     }
 }
 
@@ -287,7 +289,18 @@ final class DownloadDiagnostics {
     @ObservationIgnored private var ticket: String?
     @ObservationIgnored private var owner: (any HostSession)?
     private var revision: UInt64 { feedback.revision }
-    @ObservationIgnored private var recheck: String?
+    @ObservationIgnored private var recheck: DownloadFinding?
+    @ObservationIgnored private var queueWatch: DiagnosticQueueWatch?
+
+    func context(container: AppContainer, selected: DiagnosticTask?) -> DiagnosticScope {
+        let store = container.store
+        if let queueWatch, queueWatch.store === store, queueWatch.taskID == selected?.id {
+            return DiagnosticScope(container: container, selected: selected, queueWatch: queueWatch)
+        }
+        let watch = store.watchDiagnosticQueue(taskID: selected?.id)
+        queueWatch = watch
+        return DiagnosticScope(container: container, selected: selected, queueWatch: watch)
+    }
 
     var busy: Bool { running || pending != nil }
     var canCancel: Bool { ticket != nil && running }
@@ -338,13 +351,14 @@ final class DownloadDiagnostics {
 
     func refresh(_ scope: DiagnosticScope, container: AppContainer) {
         let previous = self.scope
-        let previousCode = recheck ?? report?.blockingCode
+        let previousFinding = recheck ?? report?.blockingFinding
         invalidate()
-        if let previous, let previousCode, Self.canRecheck(previousCode, from: previous, to: scope) {
-            recheck = previousCode
+        if let previous, let previousFinding, Self.canRecheck(previousFinding.code, from: previous, to: scope) {
+            recheck = previousFinding
         }
         self.scope = scope
         guard scope.canRead, scope.matches(container) else { return }
+        scope.queueWatch?.scheduled = false
         let session = container.session
         owner = session
         let version = revision
@@ -371,9 +385,10 @@ final class DownloadDiagnostics {
         }
         report = result
         collectedAt = Date()
-        if let code = recheck {
-            feedback.message = Self.recheckMessage(code, in: result)
-            if !Self.needsDirectoryCheck(code) || result.findings.contains(where: { $0.code == "directoryOk" && $0.level == "ok" }) {
+        scope?.queueWatch?.scheduled = result.findings.contains { $0.code == "scheduled" }
+        if let previous = recheck {
+            feedback.message = Self.recheckMessage(previous, in: result)
+            if !Self.needsDirectoryCheck(previous.code) || result.findings.contains(where: { $0.code == "directoryOk" && $0.level == "ok" }) {
                 recheck = nil
             }
         }
@@ -391,7 +406,14 @@ final class DownloadDiagnostics {
         code == "directoryFailed" || code == "directoryCleanup"
     }
 
-    static func recheckMessage(_ code: String, in report: DownloadDiagnosticReport) -> String {
+    static func recheckMessage(_ previous: DownloadFinding, in report: DownloadDiagnosticReport) -> String {
+        let code = previous.code
+        if code == "httpStatus" {
+            guard let status = previous.value, (400..<600).contains(status),
+                  report.findings.contains(where: { $0.code == code && $0.value == status && ($0.severity.isIssue || $0.level == "info") })
+            else { return L("downloadDiagUnknown") }
+            return L("mobileDownloadDiagStill")
+        }
         if report.findings.contains(where: { $0.code == code }) { return L("mobileDownloadDiagStill") }
         let resolved: Bool
         switch code {
@@ -405,7 +427,7 @@ final class DownloadDiagnostics {
         case "failed", "selectionPending", "queueStopped", "queued", "paused",
              "netDns", "netRefused", "netConnectTimeout", "netUnreachable", "netReset", "netTls", "netTimeout",
              "netInterrupted", "netStalled", "netConnect", "http401", "http403", "http404", "http407", "http429",
-             "httpStatus", "checksumMismatch", "ioFailure", "rangeFailure", "versionChanged":
+             "checksumMismatch", "ioFailure", "rangeFailure", "versionChanged":
             resolved = report.findings.contains { ($0.code == "downloading" && $0.level == "info")
                 || ($0.code == "completed" && $0.level == "ok") }
         default:
@@ -418,11 +440,11 @@ final class DownloadDiagnostics {
     func retry(code: String, container: AppContainer) {
         guard !busy, let session = owner, let scope, let task = scope.selected,
               scope.stage?.status == .failed || scope.stage?.status == .paused,
-              report?.findings.contains(where: { $0.known && $0.code == code && $0.action == "retry" }) == true,
+              let finding = report?.findings.first(where: { $0.known && $0.code == code && $0.action == "retry" }),
               valid(revision, container) else { return }
         let version = feedback.begin()
         running = true
-        recheck = code
+        recheck = finding
         operation = Task {
             guard valid(version, container) else { return }
             do {
@@ -491,7 +513,7 @@ final class DownloadDiagnostics {
         operation?.cancel()
         pending = nil
         running = true
-        recheck = recheck ?? report?.blockingCode
+        recheck = recheck ?? report?.blockingFinding
         operation = Task {
             guard valid(version, container) else { return }
             do {

@@ -150,9 +150,33 @@ impl SpeedHistoryLive {
     }
 
     pub(crate) async fn route_changed(&self, id: &str) {
-        if let Some(entry) = self.entries.lock().await.get_mut(id) {
-            entry.route_epoch = entry.route_epoch.wrapping_add(1);
+        self.contexts_changed(std::iter::once(id)).await;
+    }
+
+    pub(crate) async fn contexts_changed<'a>(&self, ids: impl Iterator<Item = &'a str>) {
+        let mut entries = self.entries.lock().await;
+        for id in ids {
+            if let Some(entry) = entries.get_mut(id) {
+                entry.route_epoch = entry.route_epoch.wrapping_add(1);
+            }
         }
+    }
+
+    // Keep the generation check and synchronous event publication ordered with
+    // queue migration. A sample already read by the reporter cannot cross that boundary.
+    pub(crate) async fn publish_window(
+        &self,
+        id: &str,
+        generation: u64,
+        publish: impl FnOnce(bool),
+    ) {
+        let entries = self.entries.lock().await;
+        let policy = self.policy_epoch.load(std::sync::atomic::Ordering::Relaxed);
+        publish(
+            entries
+                .get(id)
+                .is_some_and(|entry| policy.wrapping_add(entry.route_epoch) == generation),
+        );
     }
 }
 

@@ -13,6 +13,7 @@ use gpui_component::{
     WindowExt as _, h_flex,
     input::{Input, InputEvent, InputState},
 };
+use std::hash::{BuildHasher as _, RandomState};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
@@ -48,6 +49,49 @@ fn credential_target(account: Option<&str>, endpoint: &str, model: &str) -> Stri
     target
 }
 
+// Each view owns one immutable account, report id and summary. `valid` rechecks
+// them against the live store. Never retain another copy of the key in a grant.
+#[derive(Clone, PartialEq, Eq)]
+struct Destination {
+    endpoint: SharedString,
+    model: SharedString,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Operation {
+    destination: Destination,
+    revision: u64,
+    key_marker: u64,
+}
+
+struct Approval {
+    operation: Operation,
+    issued: Instant,
+}
+
+impl Approval {
+    fn consume(self, current: &Operation) -> Option<Destination> {
+        (self.issued.elapsed() < Duration::from_secs(60) && self.operation == *current)
+            .then_some(self.operation.destination)
+    }
+}
+
+impl Destination {
+    fn operation(
+        &self,
+        current: Self,
+        composing: bool,
+        revision: u64,
+        key_marker: u64,
+    ) -> Option<Operation> {
+        (!composing && *self == current).then_some(Operation {
+            destination: current,
+            revision,
+            key_marker,
+        })
+    }
+}
+
 struct Explanation {
     store: Entity<SettingsStore>,
     report_id: String,
@@ -57,7 +101,12 @@ struct Explanation {
     endpoint: Entity<InputState>,
     model: Entity<InputState>,
     secret: Entity<InputState>,
-    approval: Option<Instant>,
+    committed: Destination,
+    // View-local equality marker for IME cancellations that alter a selection
+    // without emitting Change. Never persist or log this or the key.
+    markers: RandomState,
+    revision: u64,
+    approval: Option<Approval>,
     job: Option<Task<()>>,
     key_job: Option<Task<()>>,
     result: String,
@@ -80,6 +129,7 @@ pub(crate) fn open(
             cx.subscribe_in(field, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.clear_key(window, cx);
+                    this.committed = this.destination(cx);
                 }
             })
             .detach();
@@ -106,6 +156,12 @@ pub(crate) fn open(
             endpoint,
             model,
             secret,
+            committed: Destination {
+                endpoint: SharedString::default(),
+                model: SharedString::default(),
+            },
+            markers: RandomState::new(),
+            revision: 0,
             approval: None,
             job: None,
             key_job: None,
@@ -140,6 +196,7 @@ impl Explanation {
     }
 
     fn invalidate(&mut self, cx: &mut Context<Self>) {
+        self.revision = self.revision.wrapping_add(1);
         self.job = None;
         self.key_job = None;
         self.approval = None;
@@ -147,18 +204,40 @@ impl Explanation {
         cx.notify();
     }
 
+    fn destination(&self, cx: &App) -> Destination {
+        Destination {
+            endpoint: self.endpoint.read(cx).value(),
+            model: self.model.read(cx).value(),
+        }
+    }
+
+    fn operation(&self, cx: &App) -> Option<Operation> {
+        let composing = [&self.endpoint, &self.model, &self.secret]
+            .iter()
+            .any(|input| input.read(cx).is_composing());
+        self.committed.operation(
+            self.destination(cx),
+            composing,
+            self.revision,
+            self.markers
+                .hash_one(self.secret.read(cx).value().as_bytes()),
+        )
+    }
+
     fn key_action(&mut self, action: KeyAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.job.is_some() || self.key_job.is_some() || !self.valid(cx) {
             return;
         }
         self.invalidate(cx);
-        let endpoint = self.endpoint.read(cx).value();
-        let model = self.model.read(cx).value();
+        let Some(operation) = self.operation(cx) else {
+            return;
+        };
+        let Destination { endpoint, model } = &operation.destination;
         if endpoint.trim().is_empty() || model.trim().is_empty() {
             self.result = self.t("diagAiKeyScopeMissing").to_string();
             return;
         }
-        let target = credential_target(self.account.as_deref(), &endpoint, &model);
+        let target = credential_target(self.account.as_deref(), endpoint, model);
         let task = match action {
             KeyAction::Save => {
                 let key = self.secret.read(cx).value();
@@ -196,9 +275,13 @@ impl Explanation {
                 },
             };
             let Ok(()) = this.update_in(cx, |this, window, cx| {
+                if this.revision != operation.revision {
+                    return;
+                }
                 this.key_job = None;
-                if this.valid(cx) {
+                if this.valid(cx) && this.operation(cx).as_ref() == Some(&operation) {
                     if let Some(value) = replacement {
+                        this.invalidate(cx);
                         this.secret
                             .update(cx, |input, cx| input.set_value(value, window, cx));
                     }
@@ -215,22 +298,21 @@ impl Explanation {
         if self.job.is_some() || self.key_job.is_some() || !self.valid(cx) {
             return;
         }
-        let endpoint = self.endpoint.read(cx).value().to_string();
-        let model = self.model.read(cx).value().to_string();
+        let Some(operation) = self.operation(cx) else {
+            self.invalidate(cx);
+            return;
+        };
+        let Destination { endpoint, model } = &operation.destination;
         if endpoint.trim().is_empty()
             || model.trim().is_empty()
             || self.secret.read(cx).value().is_empty()
         {
             self.result = self.t("diagAiMissing").to_string();
-        } else if self
-            .approval
-            .take()
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
-        {
+        } else if let Some(approved) = self.approval.take().and_then(|a| a.consume(&operation)) {
             let key = self.secret.read(cx).value().as_bytes().to_vec();
             let future = self.store.read(cx).port.explain_download(
-                endpoint,
-                model,
+                approved.endpoint.to_string(),
+                approved.model.to_string(),
                 self.summary.clone(),
                 key,
             );
@@ -241,8 +323,11 @@ impl Explanation {
                     None => None,
                 };
                 let Ok(()) = this.update(cx, |this, cx| {
+                    if this.revision != operation.revision {
+                        return;
+                    }
                     this.job = None;
-                    if this.valid(cx) {
+                    if this.valid(cx) && this.operation(cx).as_ref() == Some(&operation) {
                         this.result = answer.unwrap_or_else(|| this.t("diagAiFailed").to_string());
                     }
                     cx.notify();
@@ -251,7 +336,10 @@ impl Explanation {
                 };
             }));
         } else {
-            self.approval = Some(Instant::now());
+            self.approval = Some(Approval {
+                operation: operation.clone(),
+                issued: Instant::now(),
+            });
             self.result = format!(
                 "{}\n{}\n{}\n{}",
                 self.t("diagAiConfirm"),
@@ -321,7 +409,49 @@ impl Render for Explanation {
 
 #[cfg(test)]
 mod tests {
-    use super::credential_target;
+    use super::{Approval, Destination, Duration, Instant, credential_target};
+
+    #[test]
+    fn preview_and_credential_operations_require_the_committed_destination_and_revision() {
+        let a = Destination {
+            endpoint: "https://a.example/api".into(),
+            model: "m".into(),
+        };
+        let b = Destination {
+            endpoint: "https://b.example/api".into(),
+            model: "m".into(),
+        };
+        use std::hash::{BuildHasher as _, RandomState};
+        let markers = RandomState::new();
+        let key = markers.hash_one(b"before-selection-after".as_slice());
+        assert!(a.operation(b.clone(), true, 1, key).is_none());
+        assert!(a.operation(b.clone(), false, 1, key).is_none());
+        assert!(a.operation(a.clone(), true, 1, key).is_none());
+        let original = a.operation(a.clone(), false, 1, key).expect("committed");
+        let grant = || Approval {
+            operation: original.clone(),
+            issued: Instant::now(),
+        };
+        let cancelled = a
+            .operation(
+                a.clone(),
+                false,
+                1,
+                markers.hash_one(b"before--after".as_slice()),
+            )
+            .expect("composition ended without Change");
+        assert!(grant().consume(&cancelled).is_none());
+        let changed = b
+            .operation(b.clone(), false, 1, key)
+            .expect("other destination");
+        assert!(grant().consume(&changed).is_none());
+        let reloaded = a.operation(a.clone(), false, 3, key).expect("back to A");
+        assert!(grant().consume(&reloaded).is_none());
+        let mut expired = grant();
+        expired.issued -= Duration::from_secs(60);
+        assert!(expired.consume(&original).is_none());
+        assert!(grant().consume(&original).as_ref() == Some(&a));
+    }
 
     #[test]
     fn credential_scopes_remain_distinct_on_case_insensitive_stores() {

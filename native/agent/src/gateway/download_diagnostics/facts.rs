@@ -63,15 +63,20 @@ fn collect(snapshot: &AgentSnapshot, task_id: Option<&str>, now_ms: Option<i64>)
     out
 }
 
-fn queue_overview(out: &mut Vec<Finding>, daemon: &DaemonSnapshot) {
+pub(super) fn queue_counts(queues: &[QueueDto]) -> [u64; 3] {
     let mut stopped = 0;
     let mut limited = 0;
     let mut scheduled = 0;
-    for queue in &daemon.queues {
+    for queue in queues {
         stopped += u64::from(!queue.is_running);
         limited += u64::from(queue.speed_limit_kbps > 0);
         scheduled += u64::from(queue.schedule_enabled);
     }
+    [stopped, limited, scheduled]
+}
+
+fn queue_overview(out: &mut Vec<Finding>, daemon: &DaemonSnapshot) {
+    let [stopped, limited, scheduled] = queue_counts(&daemon.queues);
     for (code, count) in [
         ("stoppedQueues", stopped),
         ("limitedQueues", limited),

@@ -1,11 +1,11 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown } from 'lucide-react'
 import { useT } from '../../../../i18n'
-import { diagnosticContext, diagnosticSettings, invalidatesReview, knownFinding, recheckBaseline, recheckOutcome, taskDisplayName } from '../../../../lib/downloadDiagnostics'
+import { diagnosticSettings, knownFinding, recheckBaseline, recheckMessage, recheckOutcome, reviewProjection, taskDisplayName } from '../../../../lib/downloadDiagnostics'
 import { DiagnosticSession } from '../../../../lib/diagnosticSession'
 import type { DiagnosticState } from '../../../../lib/diagnosticSession'
 import { CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS, MAIN_QUEUE_ID, TASK_STATUS, retryConnection, rpcStore, shallowEqual, subscribeServiceEvents, useRpcSelector } from '../../../../lib/rpc'
-import type { DownloadDiagnosticCheck, DownloadDiagnosticFinding, RpcState } from '../../../../lib/rpc'
+import type { DownloadDiagnosticCheck, DownloadDiagnosticFinding } from '../../../../lib/rpc'
 import { Button, CheckRow, Dialog, DialogFooter } from '../../../../ui'
 import { focusSelection } from '../../../downloads/dialogs/store'
 import { QueueManagerDialog } from '../../../downloads/dialogs/QueueManagerDialog'
@@ -33,7 +33,7 @@ export function DownloadDiagnostics({ initialTaskId, showEnvironment }: { initia
   const previous = useRef<DownloadDiagnosticFinding | undefined>(undefined)
   const previousDirectory = useRef<string | undefined>(undefined)
   const session = useRef<DiagnosticSession | undefined>(undefined)
-  const select = useCallback((state: RpcState) => diagnosticContext(state, taskId), [taskId])
+  const { select, watch, pending } = useMemo(() => reviewProjection(taskId), [taskId, revision])
   const context = useRpcSelector(select, shallowEqual)
   const instance = useRef(context?.hello.instanceId)
   const host = context?.session?.device.name || window.location.host
@@ -71,10 +71,26 @@ export function DownloadDiagnostics({ initialTaskId, showEnvironment }: { initia
     if (taskId && context.connected) setCreatedAt(context.createdAt)
     if (previous.current?.code === 'directoryFailed' && previousDirectory.current !== context.destination) previous.current = undefined
     previousDirectory.current = context.destination
+    const invalidate = () => {
+      active.dispose()
+      setRevision((revision) => revision + 1)
+    }
+    let invalidates = watch(context, rpcStore.peek())
+    // A different scope can replace a scheduled report after the rank changed silently.
+    if (!shallowEqual(select(rpcStore.getPublished()), context)) {
+      setRevision((revision) => revision + 1)
+      return
+    }
     const active = new DiagnosticSession(taskId, () => shallowEqual(select(rpcStore.peek()), context), (next) => {
       setState(next)
-      if (next.phase === 'ready' && next.report && !next.notice) {
+      if (next.phase === 'loading' || next.phase === 'running') {
+        invalidates = pending(context, rpcStore.peek())
+      } else if (next.phase === 'ready' && next.report) {
         const { findings } = next.report
+        const current = rpcStore.peek()
+        invalidates = watch(context, current, findings)
+        if (!shallowEqual(select(current), context)) return invalidate()
+        if (next.notice) return
         setRecheck(previous.current ? { outcome: recheckOutcome(previous.current, findings), previous: previous.current } : undefined)
         previous.current = recheckBaseline(t, previous.current, findings)
       } else if (next.phase === 'failed' && previous.current) setRecheck({ outcome: 'webDiagUnverified', previous: previous.current })
@@ -82,20 +98,19 @@ export function DownloadDiagnostics({ initialTaskId, showEnvironment }: { initia
     session.current = active
     queueMicrotask(() => void active.snapshot())
     const unsubscribe = subscribeServiceEvents(({ event }) => {
-      if (!invalidatesReview(event, context)) return
-      active.dispose()
+      if (!invalidates(event)) return
       const daemon = event.service === 'daemon' ? event.event : event.event.type === 'daemon' ? event.event.data : undefined
       if (taskId && ((daemon?.type === 'taskDeleted' && daemon.data.taskId === taskId)
         || (daemon?.type === 'tasksDeleted' && daemon.data.taskIds.includes(taskId)))) setRemoved(true)
       // The projection may coalesce several frames. A new revision also covers A → B → A.
-      setRevision((revision) => revision + 1)
+      invalidate()
     })
     return () => {
       unsubscribe()
       session.current = undefined
       active.dispose()
     }
-  }, [context, select, taskId, available, missing, revision, t])
+  }, [context, watch, pending, select, taskId, available, missing, revision, t])
 
   if (!context) return (
     <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
@@ -156,7 +171,7 @@ export function DownloadDiagnostics({ initialTaskId, showEnvironment }: { initia
           {busy && phase !== 'confirming' ? <span>{t('doctorRunning')}</span> : null}
           {state.notice ? <span>{t(state.notice)}</span> : null}
           {recheck && phase !== 'loading' ? (
-            <span>{t(recheck.outcome)} · {t(`downloadDiag_${recheck.previous.code}`, { value: recheck.previous.value ?? '—' })}</span>
+            <span>{recheckMessage(t, recheck.outcome, recheck.previous)}</span>
           ) : null}
         </div>
         {report && state.received ? <>

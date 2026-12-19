@@ -104,11 +104,24 @@ class AppNavigator {
     var deferredFileConflicts by mutableStateOf<Set<String>>(emptySet())
         private set
 
+    // Closing a diagnostic prompt must not put its request in the next global bulk action.
+    internal var deferredDiagnosticConflicts by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    internal fun deferDiagnosticConflict(id: String) {
+        deferredDiagnosticConflicts = deferredDiagnosticConflicts + id
+    }
+
+    internal fun retainDiagnosticConflicts(pending: Set<String>) {
+        deferredDiagnosticConflicts = deferredDiagnosticConflicts.intersect(pending)
+    }
+
     fun deferFileConflicts(ids: Set<String>) {
         deferredFileConflicts = ids
     }
 
     fun reopenFileConflicts() {
+        if (deferredDiagnosticConflicts.isNotEmpty()) deferredDiagnosticConflicts = emptySet()
         if (deferredFileConflicts.isNotEmpty()) deferredFileConflicts = emptySet()
     }
 

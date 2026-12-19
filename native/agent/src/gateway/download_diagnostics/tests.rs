@@ -11,13 +11,15 @@ fn review() -> Review {
         task_id: Some("task".into()),
         status: Some(1),
         game_limit: 0,
+        queues: queues::Scope::capture(&Default::default(), Some("task"), &[]),
         directory: "/download".into(),
         changes,
-        ticket: Some((
-            "ticket".into(),
-            Instant::now(),
-            pinned(&std::env::temp_dir()),
-        )),
+        ticket: Some(Pending {
+            id: "ticket".into(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            dir: pinned(&std::env::temp_dir()),
+            _stop_timer: CancellationToken::new().drop_guard(),
+        }),
         running: None,
     }
 }
@@ -31,13 +33,58 @@ fn confirmation_is_single_use_bound_and_cancellable() {
     drop(initial);
     assert!(cancel.is_cancelled());
     let mut review = review();
-    review.ticket.as_mut().expect("planned").1 = Instant::now() - Duration::from_secs(61);
+    review.ticket.as_mut().expect("planned").deadline = Instant::now();
     assert!(review.start("ticket").is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn unused_plan_expires_without_rpc_and_never_closes_replacement_or_running_probe() {
+    let session = Arc::new(Session::default());
+    let issue = || {
+        let mut state = session.state.lock().expect("session");
+        session.issue(
+            state.get_or_insert_with(review),
+            pinned(&std::env::temp_dir()),
+        )
+    };
+    let advance = |seconds| async move {
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::task::yield_now().await;
+    };
+    issue();
+    advance(59).await;
+    let replacement = issue();
+    advance(2).await;
+    let (dir, cancel) = session
+        .state
+        .lock()
+        .expect("state")
+        .as_mut()
+        .expect("review")
+        .start(&replacement)
+        .expect("new ticket survives");
+    advance(60).await;
+    assert!(!cancel.is_cancelled());
+    assert!(dir.dir_metadata().expect("still pinned").is_dir());
+    session.state.lock().expect("state").take();
+    issue();
+    advance(61).await;
+    assert!(
+        session
+            .state
+            .lock()
+            .expect("state")
+            .as_ref()
+            .expect("review")
+            .ticket
+            .is_none()
+    );
 }
 
 #[test]
 fn changes_are_scoped_and_never_ignore_configuration_or_route_changes() {
-    let review = review();
+    let mut review = review();
     let agent = |event| ServiceEvent::Agent(AgentEvent::Daemon(event));
     assert!(!review.invalidated(&agent(DaemonEvent::TaskDeleted {
         task_id: "other".into()

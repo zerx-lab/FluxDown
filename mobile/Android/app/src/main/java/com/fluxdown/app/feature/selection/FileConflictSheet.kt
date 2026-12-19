@@ -15,6 +15,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -24,11 +25,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.fluxdown.app.R
 import com.fluxdown.app.i18n.str
+import com.fluxdown.app.nav.AppNavigator
+import com.fluxdown.app.nav.DiagnosticScope
 import com.fluxdown.app.nav.LocalNavigator
 import com.fluxdown.app.nav.Route
 import com.fluxdown.app.shell.LocalAppContainer
 import com.fluxdown.app.shell.hostState
 import com.fluxdown.core.format.Format
+import com.fluxdown.core.host.HostSession
 import com.fluxdown.core.model.FileConflicts
 import com.fluxdown.core.model.FileExistsAction
 import com.fluxdown.core.model.SelectionKind
@@ -69,39 +73,69 @@ private class Conflict(val request: SelectionRequest, val kind: SelectionKind.Fi
 private fun conflictsOf(requests: List<SelectionRequest>): List<Conflict> =
     requests.mapNotNull { r -> (r.kind as? SelectionKind.FileExists)?.let { Conflict(r, it) } }
 
-/**
- * `file_exists_behavior = ask`：所有待选 fileExists 聚合成一个对话框（单条 = 卡片，多条 = 列表 + 批量按钮）。
- *
- * - 「稍后决定」（关闭钮 / 划走 / 返回 / 按钮）只隐藏，不答复主机；请求照常等到引擎超时（默认重命名）。
- *   新请求到达、回到前台或点任务行「待确认」角标都会重新弹出（[com.fluxdown.app.nav.AppNavigator.deferredFileConflicts]）。
- * - 只有明确点「取消下载」才答复 Cancelled。倒计时只是提示：到期由引擎按重命名处理，客户端不抢答。
- * - [blocked] = 有别的选择请求（BT / HLS / 变体）正在显示：让位，之后自动回来。
- */
-@Composable
-fun FileConflictHost(requests: List<SelectionRequest>, blocked: Boolean) {
-    val nav = LocalNavigator.current
-    val scope = (nav.top as? Route.Settings)?.diagnosticScope
-    if (scope != null) {
-        val container = LocalAppContainer.current
-        if (scope.owner !== container.session || scope.removed) return
-        val selected = FileConflicts.forDiagnosis(requests, scope.taskId, scope.conflictId) ?: return
-        ConflictSheet(listOf(selected), blocked, onLater = { scope.conflictId = null }) {
-            scope.owner === container.session && scope.conflictId == selected.requestId &&
-                FileConflicts.forDiagnosis(container.store.state.value.selections, scope.taskId, scope.conflictId) == selected
+internal class ConflictPresentation(
+    val owner: HostSession,
+    val requests: List<SelectionRequest>,
+    val focus: DiagnosticScope?,
+    val visible: Boolean,
+) {
+    fun current(nav: AppNavigator, session: HostSession, selections: List<SelectionRequest>): Boolean {
+        if (owner !== session || !visible) return false
+        val now = nav.conflictPresentation(session, FileConflicts.pending(selections))
+        return now.visible && now.focus === focus && now.requests == requests
+    }
+
+    fun later(nav: AppNavigator) {
+        if (focus != null) {
+            nav.deferDiagnosticConflict(requests.single().requestId)
+            focus.conflictId = null
+        } else {
+            nav.deferFileConflicts(requests.mapTo(HashSet()) { it.requestId })
         }
-    } else {
-        ConflictSheet(requests, blocked, onLater = null)
+    }
+}
+
+/** Only a live, explicitly opened request takes priority over the normal global batch. */
+internal fun AppNavigator.conflictPresentation(owner: HostSession, pending: List<SelectionRequest>): ConflictPresentation {
+    val scope = (top as? Route.Settings)?.diagnosticScope
+    if (scope != null && scope.owner === owner && !scope.removed) {
+        val selected = FileConflicts.forDiagnosis(pending, scope.taskId, scope.conflictId)
+        if (selected != null) return ConflictPresentation(owner, listOf(selected), scope, true)
+    }
+    val batch = if (deferredDiagnosticConflicts.isEmpty()) pending else pending.filterNot { it.requestId in deferredDiagnosticConflicts }
+    return ConflictPresentation(owner, batch, null, FileConflicts.shouldShow(batch, deferredFileConflicts))
+}
+
+@Composable
+internal fun FileConflictHost(presentation: ConflictPresentation, blocked: Boolean) {
+    val nav = LocalNavigator.current
+    val container = LocalAppContainer.current
+    val scope = (nav.top as? Route.Settings)?.diagnosticScope
+    val id = scope?.conflictId
+    LaunchedEffect(scope, id, presentation.focus) {
+        if (scope != null && id != null && scope.conflictId == id && presentation.focus == null) scope.conflictId = null
+    }
+    // Do not reuse a closing sheet's callbacks or remembered cards for a new owner or focus.
+    key(presentation.owner, presentation.focus, presentation.focus?.conflictId) {
+        val actionable = {
+            val state = container.store.state.value
+            val focus = presentation.focus
+            !blocked && (focus == null || (!state.tasksLoading && state.task(focus.taskId)?.createdAt == focus.createdAt)) &&
+                presentation.current(nav, container.session, state.selections)
+        }
+        ConflictSheet(presentation.requests, !blocked && presentation.visible, {
+            if (actionable()) presentation.later(nav)
+        }, actionable)
     }
 }
 
 @Composable
 private fun ConflictSheet(
     requests: List<SelectionRequest>,
-    blocked: Boolean,
-    onLater: (() -> Unit)?,
-    actionable: () -> Boolean = { true },
+    visible: Boolean,
+    later: () -> Unit,
+    actionable: () -> Boolean,
 ) {
-    val nav = LocalNavigator.current
     val memory = remember { ConflictMemory() }
     val live = remember(requests) { conflictsOf(requests) }
     if (live.isNotEmpty()) memory.last = live
@@ -111,7 +145,6 @@ private fun ConflictSheet(
     val resolver = rememberSelectionResolver()
     val overlays = LocalFluxOverlays.current
     val context = LocalContext.current
-    val visible = !blocked && (onLater != null || FileConflicts.shouldShow(requests, nav.deferredFileConflicts))
 
     // 正在显示的请求不是我们答复的就消失了 → 其它设备已处理（或已到期）
     LaunchedEffect(requests, visible) {
@@ -124,7 +157,6 @@ private fun ConflictSheet(
 
     val deadline = remember(shown) { shown.minOf { it.request.deadlineUnixMs } }
     val countdown = rememberCountdown(deadline, deadline, active = visible)
-    val later = onLater ?: { nav.deferFileConflicts(requests.mapTo(HashSet()) { it.requestId }) }
     val actions = remember(resolver, requests, actionable) { ConflictActions(resolver, requests, actionable) }
     val many = shown.size > 1
     val title = if (many) str(R.string.fileConflictTitleMany, "count" to shown.size) else str(R.string.fileConflictTitle)
@@ -166,11 +198,11 @@ private class ConflictActions(
     }
 
     fun answerAll(action: FileExistsAction) {
-        resolver.resolveAll(requests.map { it to SelectionOutcome.FileExists(action) }, successToast = null, userInitiated = true)
+        if (actionable()) resolver.resolveAll(requests.map { it to SelectionOutcome.FileExists(action) }, successToast = null, userInitiated = true)
     }
 
     fun cancelAll(toast: String) {
-        resolver.resolveAll(requests.map { it to SelectionOutcome.Cancelled }, toast, userInitiated = true)
+        if (actionable()) resolver.resolveAll(requests.map { it to SelectionOutcome.Cancelled }, toast, userInitiated = true)
     }
 
     fun canBulk(action: FileExistsAction): Boolean = FileConflicts.canBulk(requests, action)

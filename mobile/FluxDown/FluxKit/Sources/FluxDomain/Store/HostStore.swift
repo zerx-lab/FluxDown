@@ -115,6 +115,36 @@ public final class HostStore {
     @ObservationIgnored private var nextNoticeId = 0
 
     @ObservationIgnored private var w = Working()
+    @ObservationIgnored private var diagnosticQueues: [WeakQueueWatch] = []
+
+    /// 只为打开的诊断页跟踪队列依赖。事件合帧前比较，防止 A → B → A 复用旧票据。
+    public func watchDiagnosticQueue(taskID: String?) -> DiagnosticQueueWatch {
+        diagnosticQueues.removeAll { $0.watch == nil }
+        let watch = DiagnosticQueueWatch(store: self, taskID: taskID, working: &w)
+        diagnosticQueues.append(WeakQueueWatch(watch: watch))
+        return watch
+    }
+
+    private func updateDiagnosticQueues(for event: HostEvent, structural: Bool) {
+        guard !diagnosticQueues.isEmpty else { return }
+        let target: String?
+        switch event {
+        case .queuesChanged:
+            for entry in diagnosticQueues { entry.watch?.update(&w) }
+            return
+        case .queuePositionsChanged, .queueOrderChanged, .selectionPending, .selectionResolved:
+            target = nil
+        case let .taskChanged(task): target = task.taskId
+        case let .taskDeleted(id): target = id
+        case let .taskProgress(progress) where structural: target = progress.taskId
+        default: return
+        }
+        for entry in diagnosticQueues {
+            guard let watch = entry.watch, let id = watch.taskID, target == nil || id == target else { continue }
+            watch.update(&w)
+        }
+    }
+
     @ObservationIgnored private var publishTask: Task<Void, Never>?
     @ObservationIgnored private var sessionTask: Task<Void, Never>?
     @ObservationIgnored private let clock: @Sendable () -> Int64
@@ -166,12 +196,15 @@ public final class HostStore {
             controlGeneration &+= 1
             w = Working(snapshot: snapshot, previous: w)
             w.connection = .live
+            for entry in diagnosticQueues { entry.watch?.update(&w) }
             publishNow()
         case let .event(.notice(name, json)):
             if name == HostNoticeName.sessionRevoked { controlGeneration &+= 1 }
             recordNotice(name: name, json: json)
         case let .event(event):
-            if applyEvent(event) { publishNow() } else { schedulePublish() }
+            let structural = applyEvent(event)
+            updateDiagnosticQueues(for: event, structural: structural)
+            if structural { publishNow() } else { schedulePublish() }
         case .stale:
             w.connection = .stale
             w.runtime.removeAll()
@@ -353,6 +386,76 @@ public final class HostStore {
         publishTask?.cancel()
         publishTask = nil
         state = w.snapshot()
+    }
+}
+
+private struct WeakQueueWatch {
+    weak var watch: DiagnosticQueueWatch?
+}
+
+@MainActor @Observable
+public final class DiagnosticQueueWatch: Equatable {
+    public nonisolated static func == (lhs: DiagnosticQueueWatch, rhs: DiagnosticQueueWatch) -> Bool { lhs === rhs }
+
+    public let taskID: String?
+    @ObservationIgnored public private(set) weak var store: HostStore?
+    public private(set) var generation: UInt64 = 0
+    /// 移动端没有 scheduledAt；以主机实际返回的 scheduled 为准，不使用客户端时钟。
+    @ObservationIgnored public var scheduled = false
+    @ObservationIgnored private var projection: Projection
+    @ObservationIgnored private var rank: Int
+
+    private struct Policy: Equatable {
+        let running: Bool
+        let scheduled: Bool
+        let concurrent: Int32
+        let limit: Int64
+    }
+
+    private enum Projection: Equatable {
+        case environment(stopped: Int, limited: Int, scheduled: Int)
+        case missing
+        case task(queue: String, created: Int64, status: TaskStatus, policy: Policy?, selecting: Bool)
+
+        func rank(for taskID: String?, in working: inout Working) -> Int {
+            guard let taskID, case let .task(_, _, .pending, policy, false) = self, policy?.running != false else { return 0 }
+            return working.queueOrder.rank(of: taskID)
+        }
+
+        init(_ taskID: String?, _ w: inout Working) {
+            guard let taskID else {
+                var stopped = 0, limited = 0, scheduled = 0
+                for queue in w.queues {
+                    if !queue.isRunning { stopped += 1 }
+                    if queue.speedLimitKbps > 0 { limited += 1 }
+                    if queue.scheduleEnabled { scheduled += 1 }
+                }
+                self = .environment(stopped: stopped, limited: limited, scheduled: scheduled)
+                return
+            }
+            guard let task = w.tasks[taskID] else { self = .missing; return }
+            let policy = task.queueId.isEmpty ? nil : w.queues.first { $0.queueId == task.queueId }.map {
+                Policy(running: $0.isRunning, scheduled: $0.scheduleEnabled, concurrent: $0.maxConcurrent, limit: $0.speedLimitKbps)
+            }
+            let selecting = w.selections.contains { $0.taskId == taskID }
+            self = .task(queue: task.queueId, created: task.createdAt, status: task.status, policy: policy, selecting: selecting)
+        }
+    }
+
+    fileprivate init(store: HostStore, taskID: String?, working: inout Working) {
+        self.store = store
+        self.taskID = taskID
+        let initial = Projection(taskID, &working)
+        projection = initial
+        rank = initial.rank(for: taskID, in: &working)
+    }
+
+    fileprivate func update(_ working: inout Working) {
+        let next = Projection(taskID, &working)
+        let nextRank = next.rank(for: taskID, in: &working)
+        if next != projection || (!scheduled && rank != nextRank) { generation &+= 1 }
+        projection = next
+        rank = nextRank
     }
 }
 

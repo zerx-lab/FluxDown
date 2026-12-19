@@ -1,5 +1,6 @@
 //! Passive reports use only the host projection. Active checks are never inferred from a URL.
 mod facts;
+mod queues;
 #[cfg(test)]
 mod tests;
 
@@ -7,7 +8,8 @@ use cap_std::fs::{Dir, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use fluxdown_protocol::daemon::WsServerMsg;
 use fluxdown_protocol::download_diagnostics::{Finding, Plan, Report};
@@ -29,14 +31,22 @@ pub(super) struct Session {
     closed: std::sync::atomic::AtomicBool,
 }
 
+struct Pending {
+    id: String,
+    deadline: Instant,
+    dir: Dir,
+    _stop_timer: tokio_util::sync::DropGuard,
+}
+
 struct Review {
     report_id: String,
     task_id: Option<String>,
     status: Option<i32>,
     game_limit: u64,
+    queues: queues::Scope,
     directory: String,
     changes: broadcast::Receiver<Arc<EventFrame>>,
-    ticket: Option<(String, Instant, Dir)>,
+    ticket: Option<Pending>,
     running: Option<(String, CancellationToken)>,
 }
 
@@ -80,7 +90,7 @@ fn game_limit(mode: &fluxdown_protocol::GameModeStatusDto) -> u64 {
 }
 
 impl Review {
-    fn invalidated(&self, event: &ServiceEvent) -> bool {
+    fn invalidated(&mut self, event: &ServiceEvent) -> bool {
         let id = self.task_id.as_deref();
         let event = match event {
             ServiceEvent::Agent(
@@ -95,8 +105,16 @@ impl Review {
             _ => return false,
         };
         match event {
+            DaemonEvent::QueuesChanged(queues)
+            | DaemonEvent::Engine(WsServerMsg::QueuesChanged { queues }) => {
+                self.queues.policy_changed(queues)
+            }
+            DaemonEvent::Engine(
+                message @ (WsServerMsg::QueueOrderChanged { .. }
+                | WsServerMsg::QueuePositionsChanged { .. }
+                | WsServerMsg::TaskQueueChanged { .. }),
+            ) => id.is_some_and(|task| self.queues.position_changed(task, message)),
             DaemonEvent::ConfigChanged(_)
-            | DaemonEvent::QueuesChanged(_)
             | DaemonEvent::SnapshotReplaced(_)
             | DaemonEvent::TablesReloading { .. }
             | DaemonEvent::Engine(WsServerMsg::TasksSnapshot { .. }) => true,
@@ -135,6 +153,10 @@ impl Review {
         {
             return Err(stale());
         }
+        self.drain_changes()
+    }
+
+    fn drain_changes(&mut self) -> Result<(), RpcErrorData> {
         loop {
             match self.changes.try_recv() {
                 Ok(frame) if !self.invalidated(&frame.event) => continue,
@@ -148,14 +170,11 @@ impl Review {
     }
 
     fn start(&mut self, ticket: &str) -> Result<(Dir, CancellationToken), RpcErrorData> {
-        let (expected, issued, _) = self.ticket.as_ref().ok_or_else(stale)?;
-        if expected != ticket
-            || issued.elapsed() >= Duration::from_secs(60)
-            || self.running.is_some()
-        {
+        let pending = self.ticket.as_ref().ok_or_else(stale)?;
+        if pending.id != ticket || self.running.is_some() || Instant::now() >= pending.deadline {
             return Err(stale());
         }
-        let (_, _, dir) = self.ticket.take().ok_or_else(stale)?;
+        let dir = self.ticket.take().ok_or_else(stale)?.dir;
         let cancel = CancellationToken::new();
         self.running = Some((ticket.to_owned(), cancel.clone()));
         Ok((dir, cancel))
@@ -183,13 +202,15 @@ fn snapshot(
     extra: Option<Finding>,
 ) -> (Review, Report) {
     let changes = host.events.subscribe();
-    let (directory, status, game_limit, mut findings) = host.events.inspect(|s| {
+    let (directory, status, game_limit, queues, mut findings) = host.events.inspect(|s| {
         let (directory, status) = target(s, task_id.as_deref());
+        let findings = facts::findings(s, task_id.as_deref());
         (
             directory.to_owned(),
             status,
             game_limit(&s.game_mode),
-            facts::findings(s, task_id.as_deref()),
+            queues::Scope::capture(&s.daemon, task_id.as_deref(), &findings),
+            findings,
         )
     });
     if let Some(extra) = extra {
@@ -217,6 +238,7 @@ fn snapshot(
         task_id: task_id.clone(),
         status,
         game_limit,
+        queues,
         directory,
         changes,
         ticket: None,
@@ -244,8 +266,40 @@ impl Session {
             .take();
     }
 
+    fn issue(self: &Arc<Self>, review: &mut Review, dir: Dir) -> String {
+        let id = Uuid::new_v4().to_string();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let stop = CancellationToken::new();
+        review.ticket = Some(Pending {
+            id: id.clone(),
+            deadline,
+            dir,
+            _stop_timer: stop.clone().drop_guard(),
+        });
+        let weak = Arc::downgrade(self);
+        let expected = id.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+            let Some(session) = weak.upgrade() else {
+                return;
+            };
+            // A fresh UUID identifies exactly one plan, even across report replacements.
+            let expired = {
+                let mut state = session.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state
+                    .as_mut()
+                    .and_then(|r| r.ticket.take_if(|p| p.id == expected))
+            };
+            drop(expired);
+        });
+        id
+    }
+
     async fn plan(
-        &self,
+        self: &Arc<Self>,
         host: &GatewayService,
         session: &SessionContext,
         req: RequestPlan,
@@ -285,8 +339,7 @@ impl Session {
             return Err(stale());
         }
         review.validate(host)?;
-        let ticket = Uuid::new_v4().to_string();
-        review.ticket = Some((ticket.clone(), Instant::now(), dir));
+        let ticket = self.issue(review, dir);
         to_value(Plan {
             ticket,
             target: review.directory.clone(),
@@ -295,7 +348,7 @@ impl Session {
     }
 
     pub(super) async fn dispatch(
-        &self,
+        self: &Arc<Self>,
         host: &GatewayService,
         session: &SessionContext,
         request: RpcRequest,
@@ -335,7 +388,7 @@ impl Session {
                     if review
                         .ticket
                         .as_ref()
-                        .is_some_and(|(key, _, _)| *key == ticket)
+                        .is_some_and(|pending| pending.id == ticket)
                     {
                         review.ticket = None;
                     }
@@ -380,8 +433,9 @@ impl Session {
                     result = &mut probe => break result.map_err(|error| internal_error("directory probe", error)),
                     frame = events.recv() => {
                         if frame.is_err() || !host.session_still_valid(&session.auth).await
-                            || self.state.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
-                                .is_none_or(|review| frame.as_ref().is_ok_and(|f| review.invalidated(&f.event)))
+                            // Drain the original subscription exactly once, including rank deltas.
+                            || self.state.lock().unwrap_or_else(PoisonError::into_inner).as_mut()
+                                .is_none_or(|review| review.drain_changes().is_err())
                         {
                             cancel.cancel();
                             return Err(stale());

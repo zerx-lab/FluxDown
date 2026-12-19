@@ -34,7 +34,7 @@ struct DiagnosticsPage: View {
 
     init(task: DiagnosticTask? = nil) { _selected = State(initialValue: task) }
 
-    private var scope: DiagnosticScope { DiagnosticScope(container: container, selected: selected) }
+    private var scope: DiagnosticScope { model.context(container: container, selected: selected) }
 
     var body: some View {
         let context = scope

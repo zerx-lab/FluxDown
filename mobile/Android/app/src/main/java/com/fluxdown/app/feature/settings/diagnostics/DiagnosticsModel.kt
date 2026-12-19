@@ -16,6 +16,7 @@ import com.fluxdown.core.model.Queue
 import com.fluxdown.core.protocol.RecheckResult
 import com.fluxdown.core.protocol.diagnosticQueues
 import com.fluxdown.core.protocol.DiagnosticRecheck
+import com.fluxdown.core.protocol.DiagnosticQueueWatch
 import com.fluxdown.core.protocol.jsonObject
 import com.fluxdown.core.protocol.DaemonDiagnosticsDescribe
 import com.fluxdown.core.protocol.DiagnosticCheckDto
@@ -62,6 +63,58 @@ internal fun diagnosticFailure(error: HostException, taskId: String?): Diagnosti
     else -> DiagnosticFailure(R.string.androidDiagFailed)
 }
 
+/** Page work is replaceable; releasing the original session's ticket is not. Main dispatcher only. */
+internal class DiagnosticOperations(private val current: () -> Boolean) {
+    private var generation = 0L
+    private var job: Job? = null
+    var busy by mutableStateOf(false)
+        private set
+    var notice by mutableStateOf<Int?>(null)
+
+    fun perform(scope: CoroutineScope, onFailure: (HostException) -> Unit, block: suspend () -> Unit) {
+        if (busy || !current()) return
+        val issued = ++generation
+        busy = true
+        notice = null
+        job = scope.launch {
+            try {
+                if (issued == generation && current()) block()
+            } catch (e: HostException) {
+                if (issued == generation && current()) onFailure(e)
+            } finally {
+                if (issued == generation) busy = false
+            }
+        }
+    }
+
+    fun stop() {
+        generation++
+        job?.cancel()
+        job = null
+        busy = false
+    }
+
+    fun revoke(
+        appScope: CoroutineScope,
+        owner: HostSession,
+        session: () -> HostSession,
+        pending: DownloadPlan,
+        log: (HostErrorCode) -> Unit,
+    ) {
+        val issued = generation
+        appScope.launch {
+            // adopt() closes the old UniFFI handle; never send its ticket to a replacement.
+            if (session() !== owner) return@launch
+            try {
+                owner.callUnit(HostMethod.agentDownloadDiagnosticsCancel, pending.params())
+            } catch (e: HostException) {
+                log(e.code)
+                if (issued == generation && current()) notice = R.string.androidDiagFailed
+            }
+        }
+    }
+}
+
 /** One page/scope generation. All RPCs, including cancellation, use the original session. */
 @Stable
 internal class DiagnosticsModel(
@@ -70,16 +123,20 @@ internal class DiagnosticsModel(
     private val owner: HostSession,
     private val scope: CoroutineScope,
     private val taskId: String?,
-    private val current: () -> Boolean,
+    private val queues: DiagnosticQueueWatch,
+    stillBound: () -> Boolean,
 ) {
+    private var disposed = false
+    private val current = { !disposed && stillBound() }
+    private val operations = DiagnosticOperations(current)
     var report by mutableStateOf<DownloadReport?>(null)
         private set
     var collectedAt by mutableStateOf<Long?>(null)
         private set
-    var notice by mutableStateOf<Int?>(null)
-        private set
-    var busy by mutableStateOf(false)
-        private set
+    var notice: Int?
+        get() = operations.notice
+        private set(value) { operations.notice = value }
+    val busy get() = operations.busy
     var plan by mutableStateOf<DownloadPlan?>(null)
         private set
     var prompt by mutableStateOf<DiagnosticPrompt?>(null)
@@ -99,29 +156,19 @@ internal class DiagnosticsModel(
     val hasRun get() = host != null
     val issueCount get() = MobileChecks.issueCount(device.orEmpty()) + (host?.let { DiagnosticsLogic.issueCount(it.checks) } ?: 0)
     val isBusy get() = busy || plan != null || prompt != null
-    private var job: Job? = null
 
     private fun perform(block: suspend () -> Unit) {
-        if (busy || !current()) return
-        busy = true
-        notice = null
-        preview = false
-        job = scope.launch {
-            try {
-                if (current()) block()
-            } catch (e: HostException) {
-                if (current()) {
-                    val failure = diagnosticFailure(e, taskId)
-                    notice = failure.notice
-                    if (failure.retireReport) {
-                        report = null
-                        collectedAt = null
-                        host = null
-                    }
-                }
-            } finally {
-                busy = false
+        operations.perform(scope, { e ->
+            val failure = diagnosticFailure(e, taskId)
+            notice = failure.notice
+            if (failure.retireReport) {
+                report = null
+                collectedAt = null
+                host = null
             }
+        }) {
+            preview = false
+            block()
         }
     }
 
@@ -131,6 +178,7 @@ internal class DiagnosticsModel(
 
     private suspend fun snapshot() {
         report = null
+        queues.beginReport()
         val result = owner.callJson(HostMethod.agentDownloadDiagnosticsSnapshot, jsonObjectOmitNulls("taskId" to taskId))
         accept(result, null)
     }
@@ -139,6 +187,7 @@ internal class DiagnosticsModel(
         if (!current()) return
         val next = DownloadReport.decode(result, taskId) { context.stringByKey("downloadDiag_$it") != null }
             ?: throw HostException(HostErrorCode.Internal)
+        queues.observe(next)
         report = next
         collectedAt = System.currentTimeMillis()
         notice = when (recheck.observe(next, performed)) {
@@ -170,14 +219,18 @@ internal class DiagnosticsModel(
     fun run(pending: DownloadPlan) {
         if (pending !== plan || busy) return
         perform {
+            queues.beginReport()
             try {
                 val result = owner.callJson(HostMethod.agentDownloadDiagnosticsRun, pending.params())
                 if (pending === plan) accept(result, pending)
+            } catch (failure: HostException) {
+                if (pending === plan && current()) report?.let(queues::observe)
+                throw failure
             } catch (cancelled: CancellationException) {
                 if (pending === plan) cancelTicket(pending)
                 throw cancelled
             } finally {
-                plan = null
+                if (pending === plan) plan = null
             }
         }
     }
@@ -185,22 +238,20 @@ internal class DiagnosticsModel(
     fun cancel(expired: Boolean = false) {
         val pending = plan ?: return
         plan = null
-        job?.cancel()
+        operations.stop()
+        if (current()) report?.let(queues::observe)
         notice = if (expired) R.string.androidDiagExpired else R.string.androidDiagCanceled
         cancelTicket(pending)
     }
 
+    fun dispose() {
+        disposed = true
+        if (plan != null) cancel() else operations.stop()
+    }
+
     private fun cancelTicket(pending: DownloadPlan) {
-        // Outlive disposal only to revoke this exact ticket. Never look up the replacement session.
-        container.appScope.launch {
-            // A replaced UniFFI handle has already been disconnected and destroyed by adopt().
-            if (container.session !== owner) return@launch
-            try {
-                owner.callUnit(HostMethod.agentDownloadDiagnosticsCancel, pending.params())
-            } catch (e: HostException) {
-                Log.i("FluxDiagnostics", "ticket cancellation unavailable: ${e.code}")
-                if (current()) notice = R.string.androidDiagFailed
-            }
+        operations.revoke(container.appScope, owner, { container.session }, pending) { code ->
+            Log.i("FluxDiagnostics", "ticket cancellation unavailable: $code")
         }
     }
 

@@ -19588,6 +19588,10 @@ impl DownloadManager {
             }
         };
         // DB 已把任务迁到主队列；调度缓存和事件流必须在同一操作内跟进。
+        self.db
+            .speed_history_live()
+            .contexts_changed(moved_ids.iter().map(String::as_str))
+            .await;
         for entry in self.active_tasks.values_mut() {
             if entry.queue_id == queue_id {
                 entry.queue_id = MAIN_QUEUE_ID.to_owned();
@@ -20820,6 +20824,10 @@ impl DownloadManager {
             log_info!("[manager] move_task_to_queue error: {}", e);
             return;
         }
+        self.db
+            .speed_history_live()
+            .contexts_changed(std::iter::once(task_id.as_str()))
+            .await;
         // If the task is currently active, update its tracked queue.
         // Note: the existing speed limiter runs to completion; the new
         // queue limiter takes effect on next resume.
@@ -22186,13 +22194,6 @@ pub async fn progress_reporter(
                 }
             }
             if let Some(mut runtime) = state.cached_runtime.clone() {
-                if let Some(sample) = state.diagnostics.snapshot(now) {
-                    runtime.diagnostic_rates = Some(sample.rates_bps);
-                    runtime.diagnostic_received = sample.received;
-                    runtime.diagnostic_no_progress = sample.no_progress;
-                    runtime.diagnostic_write_stalled = sample.written_stalled;
-                    runtime.diagnostic_near_limit_bps = sample.max_near_limit_bps;
-                }
                 if is_terminal {
                     runtime.sampled_at_ms = chrono::Utc::now().timestamp_millis();
                     runtime.sample_sequence = crate::transfer_activity::next_sample_sequence();
@@ -22207,7 +22208,22 @@ pub async fn progress_reporter(
                         }
                     }
                 }
-                sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+                if let Some(sample) = state.diagnostics.snapshot(now) {
+                    db.speed_history_live()
+                        .publish_window(&update.task_id, generation, |current| {
+                            if current {
+                                runtime.diagnostic_rates = Some(sample.rates_bps);
+                                runtime.diagnostic_received = sample.received;
+                                runtime.diagnostic_no_progress = sample.no_progress;
+                                runtime.diagnostic_write_stalled = sample.written_stalled;
+                                runtime.diagnostic_near_limit_bps = sample.max_near_limit_bps;
+                            }
+                            sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+                        })
+                        .await;
+                } else {
+                    sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+                }
             }
 
             // Send segment-level progress for IDM-style visualization.

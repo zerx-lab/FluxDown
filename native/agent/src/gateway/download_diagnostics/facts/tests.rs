@@ -34,6 +34,27 @@ fn has(items: &[Finding], code: &str) -> bool {
 }
 
 #[test]
+fn new_volume_stays_unknown_until_the_host_has_matching_free_space() {
+    let mut s = snapshot(1);
+    s.daemon.runtime_stats.save_dir = "/old".into();
+    s.daemon.runtime_stats.disk_free_bytes = Some(100 * 1024 * 1024);
+    assert!(has(&report(&s), "diskUnknown"));
+    s.daemon.runtime_stats.save_dir = "/private-path".into();
+    s.daemon.runtime_stats.disk_free_bytes = None;
+    for task in [None, Some(TASK)] {
+        let findings = collect(&s, task, Some(NOW));
+        assert!(has(&findings, "diskUnknown"));
+        assert!(!has(&findings, "diskFree"));
+    }
+    s.daemon.runtime_stats.disk_free_bytes = Some(9 * 1024 * 1024);
+    assert!(
+        report(&s)
+            .iter()
+            .any(|f| f.code == "diskFree" && f.value == Some(9))
+    );
+}
+
+#[test]
 fn incomplete_or_disconnected_tables_do_not_diagnose_cached_tasks() {
     let mut s = snapshot(4);
     s.daemon.task_total = Some(1);

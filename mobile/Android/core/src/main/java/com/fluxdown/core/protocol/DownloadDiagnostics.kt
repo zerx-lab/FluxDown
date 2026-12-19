@@ -1,10 +1,14 @@
 package com.fluxdown.core.protocol
 
 import com.fluxdown.core.model.Queue
+import com.fluxdown.core.model.QueueOrderEntry
+import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.SeedingStatus
 import com.fluxdown.core.model.TaskStatus
 import com.fluxdown.core.store.Connection
 import com.fluxdown.core.store.HostState
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /** A ticket is always requested for one explicit check. Direct never follows current implicitly. */
 enum class DownloadCheck(val wire: String) {
@@ -71,6 +75,7 @@ class DiagnosticRecheck {
     private val unresolved = mutableSetOf<String>()
 
     private var failedDirectory: String? = null
+    private var httpStatus: ULong? = null
 
     fun observe(report: DownloadReport, performed: DownloadPlan?): RecheckResult? {
         val directory = performed?.takeIf { it.check == DownloadCheck.Directory }?.target
@@ -87,7 +92,11 @@ class DiagnosticRecheck {
                     "hostConnected" -> unresolved.remove("hostOffline")
                 }
             } else if ((finding.level == "warning" || finding.level == "error") && code in unresolved) {
-                if (code != "directoryFailed" || (directory != null && directory == failedDirectory)) persists = true
+                persists = persists || when (code) {
+                    "directoryFailed" -> directory != null && directory == failedDirectory
+                    "httpStatus" -> httpStatus != null && finding.value == httpStatus
+                    else -> true
+                }
             }
         }
         val result = when {
@@ -96,10 +105,12 @@ class DiagnosticRecheck {
             unresolved.isEmpty() -> RecheckResult.Resolved
             else -> RecheckResult.Inconclusive
         }
+        httpStatus = null
         for (finding in report.findings) {
             if (finding.level == "warning" || finding.level == "error") {
                 finding.code?.let(unresolved::add)
                 if (finding.code == "directoryFailed") failedDirectory = directory
+                if (finding.code == "httpStatus") httpStatus = finding.value?.takeIf { it in 400uL..599uL }
             }
         }
         return result
@@ -116,6 +127,64 @@ fun HostState.diagnosticQueues(taskId: String?): List<Queue> {
     return listOf(queue)
 }
 
+/**
+ * One active page. Compare accepted queue events before HostStore conflates frames: even an
+ * immediate revert invalidates the ticket. No queue table scans on progress or runtime updates.
+ */
+class DiagnosticQueueWatch(internal val taskId: String?) {
+    private val changes = MutableStateFlow(0L)
+    val revision = changes.asStateFlow()
+
+    // Scheduling isn't in the mobile task DTO. Once available, use the host's waiting finding.
+    @Volatile private var waiting = true
+
+    /** A reused watcher must cover rank changes between host capture and receipt of a new report. */
+    fun beginReport() {
+        waiting = true
+    }
+
+    fun observe(report: DownloadReport) {
+        waiting = report.findings.any { it.code == "queuePosition" || it.code == "queued" }
+    }
+
+    internal fun invalidate() {
+        changes.value++
+    }
+
+    internal fun policiesChanged(before: List<Queue>, after: List<Queue>, task: Task?) {
+        if (taskId == null) {
+            if (counts(before) != counts(after)) invalidate()
+            return
+        }
+        val id = task?.queueId?.takeIf { it.isNotEmpty() } ?: return
+        val a = before.firstOrNull { it.queueId == id }
+        val b = after.firstOrNull { it.queueId == id }
+        if (a?.isRunning != b?.isRunning || a?.scheduleEnabled != b?.scheduleEnabled ||
+            a?.maxConcurrent != b?.maxConcurrent || a?.speedLimitKbps != b?.speedLimitKbps
+        ) invalidate()
+    }
+
+    internal fun rankChanged(
+        before: List<QueueOrderEntry>, after: List<QueueOrderEntry>, task: Task?, queues: List<Queue>,
+    ) {
+        if (!waiting || task == null || task.status != TaskStatus.Pending) return
+        if (task.queueId.isNotEmpty() && queues.any { it.queueId == task.queueId && !it.isRunning }) return
+        if (before.indexOfFirst { it.taskId == taskId } != after.indexOfFirst { it.taskId == taskId }) invalidate()
+    }
+
+    private fun counts(queues: List<Queue>): Triple<Int, Int, Int> {
+        var stopped = 0
+        var limited = 0
+        var scheduled = 0
+        for (queue in queues) {
+            if (!queue.isRunning) stopped++
+            if (queue.speedLimitKbps > 0) limited++
+            if (queue.scheduleEnabled) scheduled++
+        }
+        return Triple(stopped, limited, scheduled)
+    }
+}
+
 /** Excludes progress counters. A reconnect, policy, pending choice or actual route change retires the report. */
 data class DownloadContext(
     val generation: Long,
@@ -123,7 +192,6 @@ data class DownloadContext(
     val connection: Connection,
     val supported: Boolean,
     val revision: Long,
-    val queues: List<Queue>,
     val loading: Boolean,
     val taskId: String?,
     val status: TaskStatus?,
@@ -147,7 +215,7 @@ data class DownloadContext(
 fun HostState.downloadContext(taskId: String?): DownloadContext {
     val task = taskId?.let { task(it) }
     return DownloadContext(
-        snapshotGeneration, diagnosticGeneration, connection, has(HostCapability.agentDownloadDiagnostics), configRevision, queues,
+        snapshotGeneration, diagnosticGeneration, connection, has(HostCapability.agentDownloadDiagnostics), configRevision,
         tasksLoading, taskId, task?.status, task?.createdAt, task?.fileName, task?.status == TaskStatus.Failed && task.canResume,
         task?.autoRoute, task?.queueId, task?.url,
         if (taskId == null) stats.saveDir else task?.saveDir,

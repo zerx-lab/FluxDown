@@ -182,6 +182,26 @@ class DiagnosticsTest {
     }
 
     @Test
+    fun httpRecheckRequiresTheSameValidStatusAndMovesTheBaseline() {
+        fun report(value: Int?, code: String = "httpStatus") = requireNotNull(DownloadReport.decode(
+            jsonObject("reportId" to "r", "findings" to listOf(jsonObjectOmitNulls(
+                "code" to code, "value" to value, "level" to "error", "layer" to "task",
+            ))), null,
+        ) { true })
+        val history = DiagnosticRecheck()
+        assertNull(history.observe(report(503), null))
+        assertEquals(RecheckResult.Persists, history.observe(report(503), null))
+        assertEquals(RecheckResult.Inconclusive, history.observe(report(502), null))
+        assertEquals(RecheckResult.Persists, history.observe(report(502), null))
+        for (value in listOf(null, null, 200, 200, 600, 600, 502)) {
+            assertEquals(RecheckResult.Inconclusive, history.observe(report(value), null))
+        }
+        val limit = DiagnosticRecheck()
+        assertNull(limit.observe(report(1024, "queueLimit"), null))
+        assertEquals(RecheckResult.Persists, limit.observe(report(2048, "queueLimit"), null))
+    }
+
+    @Test
     fun directoryFailureRequiresNewConfirmedWriteEvidence() {
         fun report(code: String, level: String = "ok") = requireNotNull(DownloadReport.decode(
             jsonObject("reportId" to "r", "findings" to listOf(jsonObject("code" to code, "level" to level, "layer" to "device"))),

@@ -235,7 +235,9 @@ internal fun DiagnosticDialogs(model: DiagnosticsModel, taskId: String?, current
         str(text, "host" to host.localizedName()) + "\n\n" + target
     } else prompt?.message.orEmpty()
     fun dismiss() {
-        if (plan != null) model.cancel() else model.prompt = null
+        if (plan != null) {
+            if (model.plan === plan) model.cancel()
+        } else if (model.prompt === prompt) model.prompt = null
     }
     Dialog(onDismissRequest = ::dismiss) {
         GlassSection(modifier = Modifier.verticalScroll(rememberScrollState())) {

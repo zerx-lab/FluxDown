@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
-import { diagnosticContext, diagnosticSettings, invalidatesReview, recheckBaseline, recheckOutcome, safeDiagnosticSummary, taskDisplayName } from './downloadDiagnostics'
-import type { DownloadDiagnosticFinding, GameModeStatusDto, RpcState, TaskDto } from './rpc'
+import { diagnosticContext, diagnosticSettings, recheckBaseline, recheckMessage, recheckOutcome, reviewInvalidator, reviewProjection, safeDiagnosticSummary, taskDisplayName } from './downloadDiagnostics'
+import type { DownloadDiagnosticFinding, GameModeStatusDto, QueueDto, QueuePositionDto, RpcState, TaskDto } from './rpc'
 import { shallowEqual } from './rpc'
 import { applyAgentEvents } from './rpc/apply'
 
@@ -10,7 +10,7 @@ function reviewState(gameMode?: GameModeStatusDto): RpcState {
     connection: { phase: 'ready' }, hello: { instanceId: 'server' },
     snapshot: {
       daemonConnected: true, gameMode,
-      daemon: { config: { revision: 1 }, runtimeStats: { saveDir: '/default' }, tasks: [task], taskRuntime: {}, pendingSelections: [] },
+      daemon: { config: { revision: 1 }, runtimeStats: { saveDir: '/default' }, tasks: [task], taskRuntime: {}, pendingSelections: [], queues: [], queuePositions: [] },
     },
   } as unknown as RpcState
 }
@@ -36,6 +36,28 @@ test('a recheck needs positive evidence, not a missing finding or successful ret
   expect(recheckOutcome({ ...queued, code: 'directoryFailed' }, [progress])).toBe('webDiagUnverified')
 })
 
+test('HTTP rechecks distinguish specific failures, advance the baseline and never echo a stale status', () => {
+  const http = (value?: number): DownloadDiagnosticFinding => ({ ...queued, code: 'httpStatus', level: 'error', value })
+  const translate = (key: string, params?: Record<string, string | number>) => key === 'downloadDiag_httpStatus' ? `HTTP ${params?.value}` : key
+  const previous = http(503)
+  const next = http(502)
+  expect(recheckOutcome(previous, [previous])).toBe('webDiagPersists')
+  const outcome = recheckOutcome(previous, [next])
+  expect(outcome).toBe('webDiagUnverified')
+  expect(recheckMessage(translate, outcome, previous)).toBe('webDiagUnverified')
+  const baseline = recheckBaseline(translate, previous, [next])!
+  expect(baseline).toBe(next)
+  const repeated = recheckOutcome(baseline, [http(502)])
+  expect(repeated).toBe('webDiagPersists')
+  expect(recheckMessage(translate, repeated, baseline)).toBe('webDiagPersists · HTTP 502')
+  for (const invalid of [undefined, 0, 399, 502.5, 600]) {
+    expect(recheckOutcome(previous, [http(invalid)])).toBe('webDiagUnverified')
+    expect(recheckOutcome(http(invalid), [http(invalid)])).toBe('webDiagUnverified')
+  }
+  const rank = { ...queued, code: 'queuePosition', value: 4 }
+  expect(recheckOutcome(rank, [{ ...rank, value: 2 }])).toBe('webDiagPersists')
+})
+
 test('only an explicit successful write verifies directory recovery after passive snapshots', () => {
   const failure: DownloadDiagnosticFinding = { code: 'directoryFailed', layer: 'device', level: 'error' }
   const passive: DownloadDiagnosticFinding[] = [queued, { ...failure, code: 'hostConnected', level: 'ok' }]
@@ -55,20 +77,145 @@ test('game samples keep reviews unless the effective download limit changes, inc
       const mode = { active, effectiveDownloadLimitBytes: 1024 }
       const state = reviewState(mode)
       const before = diagnosticContext(state, taskId)!
+      const invalidates = reviewInvalidator(before, [])
       const same = sample({ ...mode, effectiveDownloadLimitBytes: active ? 1024 : 2048, currentCpuPercent: 90, effectiveUploadLimitBytes: 512 })
       state.snapshot = applyAgentEvents(state.snapshot!, [same])
       expect(shallowEqual(before, diagnosticContext(state, taskId))).toBe(true)
-      expect(invalidatesReview({ service: 'agent', event: same }, before)).toBe(false)
+      expect(invalidates({ service: 'agent', event: same })).toBe(false)
       const changed = sample({ ...mode, active: !active })
       const batch = [changed, sample(mode)]
       state.snapshot = applyAgentEvents(state.snapshot, batch)
       expect(shallowEqual(before, diagnosticContext(state, taskId))).toBe(true)
-      expect(batch.some((event) => invalidatesReview({ service: 'agent', event }, before))).toBe(true)
+      expect(batch.some((event) => invalidates({ service: 'agent', event }))).toBe(true)
       const newLimit = sample({ active: true, effectiveDownloadLimitBytes: 2048 })
-      expect(invalidatesReview({ service: 'agent', event: newLimit }, before)).toBe(true)
-      expect(invalidatesReview({ service: 'agent', event: sample({ active: true }) }, before)).toBe(active)
+      expect(invalidates({ service: 'agent', event: newLimit })).toBe(true)
+      expect(invalidates({ service: 'agent', event: sample({ active: true }) })).toBe(active)
       state.snapshot = applyAgentEvents(state.snapshot, [newLimit])
       expect(shallowEqual(before, diagnosticContext(state, taskId))).toBe(false)
+    }
+  }
+})
+
+const ownQueue: QueueDto = {
+  queueId: 'own', name: 'Own', isRunning: true, maxConcurrent: 2, speedLimitKbps: 10, uploadLimitKbps: 0,
+  defaultSaveDir: '', position: 0, defaultSegments: 4, defaultUserAgent: '',
+  scheduleEnabled: false, scheduleStart: '', scheduleStop: '', scheduleDays: 127,
+}
+const otherQueue = { ...ownQueue, queueId: 'other', name: 'Other' }
+const position = (taskId: string, position: number, order = position * 10) => ({ taskId, position, order })
+const fullPositions = (...positions: QueuePositionDto[]) => ({ type: 'queuePositionsChanged', positions } as const)
+
+function waitingState() {
+  const state = reviewState()
+  const daemon = state.snapshot!.daemon
+  daemon.tasks = [{ ...daemon.tasks[0]!, status: 0, queueId: ownQueue.queueId }]
+  daemon.queues = [ownQueue, otherQueue]
+  daemon.queuePositions = [position('first', 1), position('a', 2), position('last', 3)]
+  return state
+}
+
+test('queue policy keeps unrelated confirmations and invalidates only the affected task or environment facts', () => {
+  const state = waitingState()
+  const task = diagnosticContext(state, 'a')!
+  const environment = diagnosticContext(state)!
+  const positions = state.snapshot!.daemon.queuePositions
+  const taskChanged = reviewInvalidator(task, positions)
+  const summaryChanged = reviewInvalidator(environment, positions)
+  const cases: [QueueDto[], boolean, boolean][] = [
+    [[otherQueue, { ...ownQueue, name: 'Renamed', uploadLimitKbps: 30 }], false, false],
+    [[ownQueue, { ...otherQueue, maxConcurrent: 3, speedLimitKbps: 20 }], false, false],
+    [[ownQueue, { ...otherQueue, isRunning: false }], false, true],
+    [[ownQueue, { ...otherQueue, scheduleEnabled: true }], false, true],
+    [[ownQueue, { ...otherQueue, speedLimitKbps: 0 }], false, true],
+    [[{ ...ownQueue, speedLimitKbps: 20 }, otherQueue], true, false],
+    [[{ ...ownQueue, maxConcurrent: 5 }, otherQueue], true, false],
+    [[{ ...ownQueue, isRunning: false }, otherQueue], true, true],
+    [[{ ...ownQueue, scheduleEnabled: true }, otherQueue], true, true],
+    [[otherQueue], true, true],
+  ]
+  for (const [queues, changesTask, changesSummary] of cases) {
+    const event = { type: 'queuesChanged', data: queues } as const
+    const engine = { service: 'daemon', event: { type: 'engine', data: { type: 'queuesChanged', queues } } } as const
+    const agent = { service: 'agent', event: { type: 'daemon', data: event } } as const
+    for (const frame of [agent, engine]) {
+      expect(taskChanged(frame)).toBe(changesTask)
+      expect(summaryChanged(frame)).toBe(changesSummary)
+    }
+    state.snapshot = applyAgentEvents(state.snapshot!, [agent.event])
+    expect(shallowEqual(task, diagnosticContext(state, 'a'))).toBe(!changesTask)
+    expect(shallowEqual(environment, diagnosticContext(state))).toBe(!changesSummary)
+  }
+})
+
+test('queue migration and indirect rank changes survive coalesced A → B → A, unlike unrelated order changes', () => {
+  const state = waitingState()
+  const before = diagnosticContext(state, 'a')!
+  const positions = state.snapshot!.daemon.queuePositions
+  const invalidates = reviewInvalidator(before, positions)
+  const environment = reviewInvalidator(diagnosticContext(state)!, positions)
+  const move = (queueId: string) => ({ type: 'daemon', data: { type: 'engine', data: { type: 'taskQueueChanged', taskId: 'a', queueId } } } as const)
+  const delta = (removed: string[], added: { taskId: string; order: number }[]) => ({
+    type: 'daemon', data: { type: 'engine', data: { type: 'queueOrderChanged', removed, added } },
+  } as const)
+  const replace = { type: 'daemon', data: { type: 'engine', data: fullPositions(position('new', 1), position('a', 2), position('last', 3)) } } as const
+  for (const event of [replace, delta(['new'], [{ taskId: 'next', order: 15 }]), delta(['last'], [])]) {
+    state.snapshot = applyAgentEvents(state.snapshot!, [event])
+    expect(shallowEqual(before, diagnosticContext(state, 'a'))).toBe(true)
+    expect(invalidates({ service: 'agent', event })).toBe(false)
+    expect(environment({ service: 'agent', event })).toBe(false)
+  }
+  for (const batch of [
+    [delta(['next'], []), delta([], [{ taskId: 'next', order: 15 }])],
+    [move('other'), move('own')],
+  ]) {
+    state.snapshot = applyAgentEvents(state.snapshot!, batch)
+    expect(shallowEqual(before, diagnosticContext(state, 'a'))).toBe(true)
+    const changes = batch.map((event) => invalidates({ service: 'agent', event }))
+    expect(changes).toEqual([true, false])
+    expect(batch.some((event) => environment({ service: 'agent', event }))).toBe(false)
+  }
+  const removed = fullPositions(position('next', 1))
+  expect(invalidates({ service: 'daemon', event: { type: 'engine', data: removed } })).toBe(true)
+  state.snapshot = applyAgentEvents(state.snapshot!, [{ type: 'daemon', data: { type: 'engine', data: removed } }])
+  expect(shallowEqual(before, diagnosticContext(state, 'a'))).toBe(false)
+})
+
+test('a fresh request observes a hidden rank returning to its scheduled baseline before the reply', () => {
+  const state = waitingState()
+  const { select, watch, pending } = reviewProjection('a')
+  const before = select(state)!
+  const old = watch(before, state, [{ ...queued, code: 'scheduled' }])
+  const first = { type: 'daemon', data: { type: 'engine', data: fullPositions(position('a', 1)) } } as const
+  state.snapshot = applyAgentEvents(state.snapshot!, [first])
+  expect(old({ service: 'agent', event: first })).toBe(false)
+  const inFlight = pending(before, state)
+  const back = { type: 'daemon', data: { type: 'engine', data: fullPositions(position('front', 1), position('a', 2)) } } as const
+  state.snapshot = applyAgentEvents(state.snapshot!, [back])
+  expect(shallowEqual(before, select(state))).toBe(true)
+  expect(inFlight({ service: 'agent', event: back })).toBe(true)
+})
+
+test('rank changes matter only while the agent can display a waiting position', () => {
+  for (const mode of ['waiting', 'scheduled', 'stopped', 'selecting', 'downloading']) {
+    const state = waitingState()
+    const daemon = state.snapshot!.daemon
+    const task = daemon.tasks[0]!
+    if (mode === 'downloading') task.status = 1
+    // The client clock disagrees with the host in both directions.
+    task.properties = { scheduledAt: mode === 'scheduled' ? 1 : 4_102_444_800, authRef: '', downloadLimitBps: 0, userAgent: '', category: '', tags: [] }
+    if (mode === 'stopped') daemon.queues = [{ ...ownQueue, isRunning: false }]
+    if (mode === 'selecting') daemon.pendingSelections = [{ requestId: 'q1', taskId: 'a', deadlineUnixMs: 1234, defaultChoice: { kind: 'cancelled' }, kind: { type: 'bt', files: [] } }]
+    const { select, watch } = reviewProjection('a')
+    const before = select(state)!
+    const invalidates = watch(before, state, [{ ...queued, code: mode === 'waiting' ? 'queuePosition' : mode }])
+    const event = { type: 'daemon', data: { type: 'engine', data: fullPositions(position('a', 1)) } } as const
+    state.snapshot = applyAgentEvents(state.snapshot!, [event])
+    expect(invalidates({ service: 'agent', event })).toBe(mode === 'waiting')
+    expect(shallowEqual(before, select(state))).toBe(mode !== 'waiting')
+    if (mode === 'scheduled') {
+      expect(invalidates({ service: 'daemon', event: { type: 'queuesChanged', data: [{ ...ownQueue, maxConcurrent: 4 }] } })).toBe(true)
+      watch(before, state, [queued])
+      expect(shallowEqual(before, select(state))).toBe(false)
     }
   }
 })
@@ -84,11 +231,12 @@ test('seeding samples retain the task directory and only a real move or status c
   } as const)
   state.snapshot = applyAgentEvents(state.snapshot!, [progress('')])
   expect(shallowEqual(before, diagnosticContext(state, 'a'))).toBe(true)
-  expect(invalidatesReview({ service: 'agent', event: progress('') }, before)).toBe(false)
-  expect(invalidatesReview({ service: 'daemon', event: progress('/task').data }, before)).toBe(false)
-  expect(invalidatesReview({ service: 'agent', event: progress('', 2) }, before)).toBe(true)
-  expect(invalidatesReview({ service: 'agent', event: progress('/other') }, before)).toBe(true)
-  expect(invalidatesReview({ service: 'agent', event: progress('/other') }, diagnosticContext(state)!)).toBe(false)
+  const invalidates = reviewInvalidator(before, [])
+  expect(invalidates({ service: 'agent', event: progress('') })).toBe(false)
+  expect(invalidates({ service: 'daemon', event: progress('/task').data })).toBe(false)
+  expect(invalidates({ service: 'agent', event: progress('', 2) })).toBe(true)
+  expect(invalidates({ service: 'agent', event: progress('/other') })).toBe(true)
+  expect(reviewInvalidator(diagnosticContext(state)!, [])({ service: 'agent', event: progress('/other') })).toBe(false)
 })
 
 test('environment directory rechecks follow the default directory, not a selected task directory', () => {
@@ -96,8 +244,8 @@ test('environment directory rechecks follow the default directory, not a selecte
   const environment = diagnosticContext(state)!
   const task = diagnosticContext(state, 'a')!
   const event = { type: 'runtimeStatsChanged', data: { ...state.snapshot!.daemon.runtimeStats, saveDir: '/other' } } as const
-  expect(invalidatesReview({ service: 'daemon', event }, environment)).toBe(true)
-  expect(invalidatesReview({ service: 'daemon', event }, task)).toBe(false)
+  expect(reviewInvalidator(environment, [])({ service: 'daemon', event })).toBe(true)
+  expect(reviewInvalidator(task, [])({ service: 'daemon', event })).toBe(false)
   state.snapshot = applyAgentEvents(state.snapshot!, [{ type: 'daemon', data: event }])
   expect(diagnosticContext(state)?.destination).toBe('/other')
   expect(shallowEqual(task, diagnosticContext(state, 'a'))).toBe(true)
@@ -121,10 +269,10 @@ test('a route event invalidates even a same-label route and is scoped to one tas
   const route = { type: 'taskRouteChanged', taskId: 'a', route: 'direct' } as const
   const event = { service: 'agent', event: { type: 'daemon', data: { type: 'engine', data: route } } } as const
   const state = reviewState()
-  const other = diagnosticContext(state, 'b')!
-  expect(invalidatesReview(event, diagnosticContext(state, 'a')!)).toBe(true)
-  expect(invalidatesReview(event, other)).toBe(false)
-  expect(invalidatesReview({ service: 'agent', event: { type: 'sessionChanged', data: null } }, other)).toBe(true)
+  const other = reviewInvalidator(diagnosticContext(state, 'b')!, [])
+  expect(reviewInvalidator(diagnosticContext(state, 'a')!, [])(event)).toBe(true)
+  expect(other(event)).toBe(false)
+  expect(other({ service: 'agent', event: { type: 'sessionChanged', data: null } })).toBe(true)
 })
 
 test('speed changes keep a report, while dequeue, route, selection, generation and policy changes invalidate it', () => {

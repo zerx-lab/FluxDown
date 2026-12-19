@@ -51,6 +51,7 @@ import com.fluxdown.app.nav.LocalNavigator
 import com.fluxdown.app.nav.SettingsPage
 import com.fluxdown.app.shell.LocalAppContainer
 import com.fluxdown.app.shell.hostState
+import com.fluxdown.core.protocol.DiagnosticQueueWatch
 import com.fluxdown.core.protocol.downloadContext
 import com.fluxdown.core.protocol.DiagnosticCheckDto
 import com.fluxdown.core.protocol.DiagnosticLevel
@@ -103,18 +104,25 @@ internal fun DiagnosticsPage() {
         container.store.notices.collect { if (it.name == HostNotice.sessionRevoked) revocation++ }
     }
     val networkPermission = rememberLocalNetworkAccess()
-    key(owner, selected, generation, revocation) {
+    DisposableEffect(selected, generation.selection) {
+        onDispose { selected?.conflictId = null }
+    }
+    val queues = remember(owner, selected, generation, revocation) { DiagnosticQueueWatch(taskId) }
+    DisposableEffect(queues) { onDispose(container.store.watchDiagnosticQueues(queues)) }
+    val queueRevision by queues.revision.collectAsStateWithLifecycle()
+    key(owner, selected, generation, revocation, queueRevision) {
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
         val bound = generation
         val issued = revocation
+        val issuedQueues = queueRevision
         val current: () -> Boolean = remember {
             {
-                nav.top === route && container.session === owner && revocation == issued &&
+                nav.top === route && container.session === owner && revocation == issued && queues.revision.value == issuedQueues &&
                     route.diagnosticScope === selected && container.store.state.value.downloadContext(taskId) == bound
             }
         }
-        val model = remember(context) { DiagnosticsModel(context, container, owner, scope, taskId, current) }
+        val model = remember(context) { DiagnosticsModel(context, container, owner, scope, taskId, queues, current) }
         val live = bound.connection == Connection.Live
         val supported = bound.supported
         val loading = bound.loading && taskId != null
@@ -122,7 +130,7 @@ internal fun DiagnosticsPage() {
         LaunchedEffect(missing) { if (missing) selected?.removed = true }
         val ready = live && supported && !missing && !loading
         LaunchedEffect(model, ready) { if (ready) model.refresh() }
-        DisposableEffect(model) { onDispose { model.cancel() } }
+        DisposableEffect(model) { onDispose { model.dispose() } }
         LaunchedEffect(model.plan) {
             if (model.plan != null) {
                 delay(60_000)
@@ -130,9 +138,6 @@ internal fun DiagnosticsPage() {
             }
         }
         DiagnosticDialogs(model, taskId, current)
-        DisposableEffect(selected, bound.selection) {
-            onDispose { selected?.conflictId = null }
-        }
         val gate = rememberFlowInGate()
         val ctx = rememberSettingsCtx { }
         val hostRef by container.host.collectAsStateWithLifecycle()

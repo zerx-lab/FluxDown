@@ -166,6 +166,7 @@ pub struct SettingsStore {
     pub(crate) download_diag: download_diagnostics::Diagnostics,
     pub(crate) download_diag_supported: bool,
     diagnostic_game_limit: u64,
+    diagnostic_order: download_diagnostics::QueueOrder,
     site_auth: Vec<SiteAuthEntryDto>,
     conn_policy: Option<ConnPolicySummaryDto>,
     system_proxy: Option<SystemProxyDto>,
@@ -233,6 +234,7 @@ impl SettingsStore {
             download_diag: Default::default(),
             download_diag_supported: false,
             diagnostic_game_limit: 0,
+            diagnostic_order: Default::default(),
             site_auth: Vec::new(),
             conn_policy: None,
             system_proxy: None,
@@ -262,6 +264,7 @@ impl SettingsStore {
         self.sync.clone_from(&snapshot.sync);
         self.update.clone_from(&snapshot.update);
         self.queues.clone_from(&snapshot.daemon.queues);
+        self.diagnostic_order.replace(&snapshot.daemon);
         self.plugins.clone_from(&snapshot.daemon.plugins);
         self.components.clone_from(&snapshot.daemon.components);
         self.webhook_deliveries
@@ -324,8 +327,13 @@ impl SettingsStore {
                 self.refresh_daemon_baselines();
                 self.overlay_local_edits();
             }
-            AgentEvent::Daemon(DaemonEvent::QueuesChanged(queues)) => {
-                self.queues.clone_from(queues)
+            AgentEvent::Daemon(
+                DaemonEvent::QueuesChanged(queues)
+                | DaemonEvent::Engine(fluxdown_protocol::WsServerMsg::QueuesChanged { queues }),
+            ) => self.queues.clone_from(queues),
+            AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(snapshot)) => {
+                self.queues.clone_from(&snapshot.queues);
+                self.diagnostic_order.replace(snapshot);
             }
             AgentEvent::Daemon(DaemonEvent::PluginsChanged(plugins)) => {
                 self.plugins.clone_from(plugins)
@@ -366,6 +374,7 @@ impl SettingsStore {
                 self.daemon.clone_from(&snapshot.config);
                 self.refresh_daemon_baselines();
                 self.queues.clone_from(&snapshot.queues);
+                self.diagnostic_order.replace(snapshot);
                 self.plugins.clone_from(&snapshot.plugins);
                 self.components.clone_from(&snapshot.components);
                 self.webhook_deliveries
@@ -1666,6 +1675,54 @@ mod tests {
         ) -> PortFuture<serde_json::Value> {
             Box::pin(async { Ok(serde_json::Value::Null) })
         }
+    }
+
+    #[gpui::test]
+    fn queue_counts_revoke_environment_probe_even_after_a_quick_revert(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use fluxdown_protocol::{
+            AgentEvent, DaemonEvent, ServiceEvent,
+            download_diagnostics::{Plan, Report},
+        };
+        use gpui::AppContext as _;
+
+        cx.update(|cx| {
+            let store = cx.new(|_| SettingsStore::new(Arc::new(NullPort)));
+            store.update(cx, |store, cx| {
+                store.stale = false;
+                store.daemon_connected = true;
+                store.download_diag_supported = true;
+                store.download_diag.visible = true;
+                store.download_diag.report = Some(Report {
+                    report_id: "environment".into(),
+                    ..Default::default()
+                });
+                store.download_diag.preview = true;
+                store.download_diag.plan = Some(Plan {
+                    ticket: "pending".into(),
+                    ..Default::default()
+                });
+                let event = |scheduled| {
+                    let queue = serde_json::from_value(json!({
+                        "queueId": "a", "name": "a", "speedLimitKbps": 0, "maxConcurrent": 3,
+                        "defaultSaveDir": "", "position": 0, "defaultSegments": 2,
+                        "defaultUserAgent": "", "isRunning": true, "scheduleEnabled": scheduled
+                    }))
+                    .expect("queue");
+                    ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::QueuesChanged(vec![queue])))
+                };
+                store.apply_event(&event(false), cx);
+                assert!(store.download_diag.preview && store.download_diag.plan.is_some());
+                store.apply_event(&event(true), cx);
+                let scheduled_generation = store.download_diag.generation;
+                store.apply_event(&event(false), cx);
+                assert_ne!(store.download_diag.generation, scheduled_generation);
+                assert!(store.download_diag.plan.is_none());
+                assert!(!store.download_diag.preview);
+                assert!(store.download_diag.report.is_none() && store.download_diag.busy);
+            });
+        });
     }
 
     #[gpui::test]

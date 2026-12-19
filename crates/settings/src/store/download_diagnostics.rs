@@ -1,10 +1,13 @@
 //! Session-bound, passive snapshots and individually confirmed host probes.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use fluxdown_protocol::{
-    AgentEvent, ApplicationErrorCode, DaemonEvent, TaskDto, WsServerMsg,
-    download_diagnostics::{Plan, Report},
+    AgentEvent, ApplicationErrorCode, DaemonEvent, QueueDto, QueuePositionDto, TaskDto,
+    WsServerMsg,
+    download_diagnostics::{Finding, Plan, Report},
+    event::DaemonSnapshot,
     method,
 };
 use gpui::{Context, EventEmitter};
@@ -29,6 +32,111 @@ pub(super) fn game_limit(mode: &fluxdown_protocol::GameModeStatusDto) -> u64 {
     } else {
         0
     }
+}
+
+// A removal delta carries only IDs. Keep the same compact order keys as the
+// downloads view, including while closed; only rank-sensitive reports need a scan.
+#[derive(Default)]
+pub(super) struct QueueOrder {
+    keys: HashMap<String, i64>,
+    loading: bool,
+}
+
+impl QueueOrder {
+    pub(super) fn replace(&mut self, snapshot: &DaemonSnapshot) {
+        self.load(&snapshot.queue_positions);
+        self.loading = snapshot.queue_total.is_some();
+    }
+
+    fn load(&mut self, positions: &[QueuePositionDto]) {
+        self.loading = false;
+        self.keys.clear();
+        self.keys.extend(
+            positions
+                .iter()
+                .filter(|entry| entry.position > 0)
+                .map(|entry| (entry.task_id.clone(), entry.order)),
+        );
+    }
+
+    fn rank(&self, task: &str) -> Option<usize> {
+        let key = self.keys.get(task)?;
+        Some(1 + self.keys.values().filter(|other| *other < key).count())
+    }
+
+    fn update(&mut self, event: &DaemonEvent, diagnostics: &Diagnostics) -> bool {
+        match event {
+            DaemonEvent::TablesReloading { queue: Some(_), .. } => {
+                self.loading = true;
+                self.keys.clear();
+                false
+            }
+            DaemonEvent::Engine(WsServerMsg::QueuePositionsChanged { positions }) => {
+                let task = diagnostics.ranked_task();
+                let previous = task.and_then(|id| self.rank(id));
+                self.load(positions);
+                previous != task.and_then(|id| self.rank(id))
+            }
+            DaemonEvent::Engine(WsServerMsg::QueueOrderChanged { removed, added })
+                if !self.loading =>
+            {
+                let task = diagnostics.ranked_task();
+                let target = task.and_then(|id| self.keys.get(id)).copied();
+                // For a stationary target only crossings of its key can change
+                // rank. Scan the table only if the target itself is reordered.
+                let moved = task.is_some_and(|id| {
+                    removed.iter().any(|item| item == id)
+                        || added.iter().any(|entry| entry.task_id == id)
+                });
+                let previous = task.filter(|_| moved).and_then(|id| self.rank(id));
+                let before = |key: Option<i64>| {
+                    i64::from(matches!((key, target), (Some(k), Some(t)) if k < t))
+                };
+                let mut delta = 0;
+                for id in removed {
+                    delta -= before(self.keys.remove(id));
+                }
+                for entry in added {
+                    let old = if let Some(key) = self.keys.get_mut(&entry.task_id) {
+                        Some(std::mem::replace(key, entry.order))
+                    } else {
+                        self.keys.insert(entry.task_id.clone(), entry.order)
+                    };
+                    delta += before(Some(entry.order)) - before(old);
+                }
+                if moved {
+                    previous != task.and_then(|id| self.rank(id))
+                } else {
+                    delta != 0
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+fn queue_counts(queues: &[QueueDto]) -> [usize; 3] {
+    let mut counts = [0; 3];
+    for q in queues {
+        counts[0] += usize::from(!q.is_running);
+        counts[1] += usize::from(q.speed_limit_kbps > 0);
+        counts[2] += usize::from(q.schedule_enabled);
+    }
+    counts
+}
+
+fn queue_policy(queues: &[QueueDto], id: &str) -> Option<(bool, bool, i32, i64)> {
+    queues
+        .iter()
+        .find(|q| !id.is_empty() && q.queue_id == id)
+        .map(|q| {
+            (
+                q.is_running,
+                q.schedule_enabled,
+                q.max_concurrent,
+                q.speed_limit_kbps,
+            )
+        })
 }
 
 #[derive(Default)]
@@ -57,7 +165,8 @@ pub(crate) struct Diagnostics {
     started: Option<Instant>,
     progress: Option<(i32, i32)>,
     directory: String,
-    previous_issue: Option<String>,
+    queue_id: Option<String>,
+    previous_issue: Option<Finding>,
 }
 
 pub(crate) struct TaskLabel {
@@ -108,13 +217,16 @@ impl Diagnostics {
             self.change_directory(&plan.target);
         }
         self.notice = self.previous_issue.take().map(|issue| {
-            if report
-                .findings
-                .iter()
-                .any(|f| f.code == issue && matches!(f.level.as_str(), "warning" | "error"))
-            {
+            if report.findings.iter().any(|f| {
+                f.code == issue.code
+                    && matches!(f.level.as_str(), "warning" | "error")
+                    && (issue.code != "httpStatus"
+                        || (matches!(issue.value, Some(400..=599)) && f.value == issue.value))
+            }) {
                 "diagPcStill"
-            } else if issue == "directoryFailed" {
+            } else if issue.code == "httpStatus" {
+                "diagPcUnverified"
+            } else if issue.code == "directoryFailed" {
                 if directory_probe.is_some()
                     && report
                         .findings
@@ -129,7 +241,7 @@ impl Diagnostics {
             } else if report
                 .findings
                 .iter()
-                .any(|f| f.code == issue && f.level == "ok")
+                .any(|f| f.code == issue.code && f.level == "ok")
             {
                 "diagPcResolved"
             } else {
@@ -153,8 +265,7 @@ impl Diagnostics {
             self.previous_issue = report
                 .findings
                 .into_iter()
-                .find(|f| matches!(f.level.as_str(), "warning" | "error"))
-                .map(|f| f.code);
+                .find(|f| matches!(f.level.as_str(), "warning" | "error"));
         }
     }
 
@@ -176,13 +287,28 @@ impl Diagnostics {
         if directory.is_empty() || self.directory == directory {
             return;
         }
-        if self.previous_issue.as_deref() == Some("directoryFailed") {
+        if self
+            .previous_issue
+            .as_ref()
+            .is_some_and(|f| f.code == "directoryFailed")
+        {
             self.previous_issue = None;
         }
         directory.clone_into(&mut self.directory);
     }
 
-    fn changed(&mut self, event: &DaemonEvent) -> bool {
+    fn ranked_task(&self) -> Option<&str> {
+        self.task_id.as_deref().filter(|_| {
+            self.report.as_ref().is_none_or(|report| {
+                report
+                    .findings
+                    .iter()
+                    .any(|f| matches!(f.code.as_str(), "queuePosition" | "queued"))
+            })
+        })
+    }
+
+    fn changed(&mut self, event: &DaemonEvent, queues: &[QueueDto]) -> bool {
         let id = self.task_id.as_deref();
         match event {
             DaemonEvent::Engine(WsServerMsg::TaskProgress {
@@ -207,31 +333,50 @@ impl Diagnostics {
             DaemonEvent::Engine(WsServerMsg::PluginHookActivity { task_id, .. }) => {
                 Some(task_id.as_str()) == id
             }
-            DaemonEvent::Engine(
-                WsServerMsg::TaskRouteChanged { task_id, .. }
-                | WsServerMsg::TaskQueueChanged { task_id, .. },
-            ) => Some(task_id.as_str()) == id,
-            DaemonEvent::TaskChanged(task) => id.is_none_or(|id| id == task.task_id),
-            DaemonEvent::TasksChanged(tasks) => {
-                id.is_none_or(|id| tasks.iter().any(|task| task.task_id == id))
+            DaemonEvent::Engine(WsServerMsg::TaskRouteChanged { task_id, .. }) => {
+                Some(task_id.as_str()) == id
             }
-            DaemonEvent::TaskDeleted { task_id } => id.is_none_or(|id| id == task_id),
+            DaemonEvent::Engine(WsServerMsg::TaskQueueChanged { task_id, queue_id })
+                if Some(task_id.as_str()) == id && self.queue_id.as_ref() != Some(queue_id) =>
+            {
+                self.queue_id = Some(queue_id.clone());
+                true
+            }
+            DaemonEvent::QueuesChanged(next)
+            | DaemonEvent::Engine(WsServerMsg::QueuesChanged { queues: next }) => {
+                if id.is_none() {
+                    queue_counts(queues) != queue_counts(next)
+                } else {
+                    // Until task metadata arrives the owner is unknown, not the default queue.
+                    self.queue_id.as_deref().is_none_or(|owner| {
+                        queue_policy(queues, owner) != queue_policy(next, owner)
+                    })
+                }
+            }
+            DaemonEvent::TaskChanged(task) if id == Some(task.task_id.as_str()) => {
+                task.queue_id
+                    .clone_into(self.queue_id.get_or_insert_default());
+                true
+            }
+            DaemonEvent::TasksChanged(tasks) => {
+                let Some(task) = id.and_then(|id| tasks.iter().rev().find(|t| t.task_id == id))
+                else {
+                    return false;
+                };
+                task.queue_id
+                    .clone_into(self.queue_id.get_or_insert_default());
+                true
+            }
+            DaemonEvent::TaskDeleted { task_id } => id == Some(task_id.as_str()),
             DaemonEvent::TasksDeleted { task_ids } => {
-                id.is_none_or(|id| task_ids.iter().any(|item| item == id))
+                id.is_some_and(|id| task_ids.iter().any(|item| item == id))
             }
             DaemonEvent::SelectionPending(request) => Some(request.task_id.as_str()) == id,
             DaemonEvent::SelectionResolved { .. } => id.is_some(),
             DaemonEvent::ConfigChanged(_)
-            | DaemonEvent::QueuesChanged(_)
             | DaemonEvent::TablesReloading { .. }
             | DaemonEvent::SnapshotReplaced(_)
-            | DaemonEvent::Engine(
-                WsServerMsg::TasksSnapshot { .. }
-                | WsServerMsg::QueueOrderChanged { .. }
-                | WsServerMsg::QueuePositionsChanged { .. }
-                | WsServerMsg::QueuesChanged { .. }
-                | WsServerMsg::PriorityTaskChanged { .. },
-            ) => true,
+            | DaemonEvent::Engine(WsServerMsg::TasksSnapshot { .. }) => true,
             _ => false,
         }
     }
@@ -304,6 +449,8 @@ impl SettingsStore {
             }
             return;
         }
+        let rank_changed = matches!(event, AgentEvent::Daemon(event)
+            if self.diagnostic_order.update(event, &self.download_diag));
         if !self.download_diag.visible {
             return;
         }
@@ -325,7 +472,9 @@ impl SettingsStore {
         }
         match event {
             AgentEvent::SessionChanged(_) => self.reset_download_diagnostics(cx),
-            AgentEvent::Daemon(event) if self.download_diag.changed(event) => {
+            AgentEvent::Daemon(event)
+                if rank_changed || self.download_diag.changed(event, &self.queues) =>
+            {
                 self.refresh_download_diagnostics(cx);
             }
             _ => {}
@@ -392,7 +541,8 @@ impl SettingsStore {
                     }
                     match task {
                         Ok(value) => match serde_json::from_value::<TaskDto>(value) {
-                            Ok(task) if d.task_id.as_ref() == Some(&task.task_id) => {
+                            Ok(mut task) if d.task_id.as_ref() == Some(&task.task_id) => {
+                                d.queue_id = Some(std::mem::take(&mut task.queue_id));
                                 d.progress = Some((task.status, task.seeding_status));
                                 d.change_directory(&task.save_dir);
                                 d.selected = Some(task.into());
@@ -641,6 +791,144 @@ mod tests {
     use super::*;
 
     #[test]
+    fn http_rechecks_need_the_same_valid_status_and_advance_the_baseline() {
+        let mut state = Diagnostics {
+            visible: true,
+            ..Default::default()
+        };
+        let mut accept = |code: &str, value| {
+            state.accept(
+                0,
+                Report {
+                    report_id: "report".into(),
+                    findings: vec![Finding {
+                        code: code.into(),
+                        level: "error".into(),
+                        value,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+            state.notice
+        };
+        assert_eq!(accept("httpStatus", Some(503)), None);
+        assert_eq!(accept("httpStatus", Some(503)), Some("diagPcStill"));
+        assert_eq!(accept("httpStatus", Some(502)), Some("diagPcUnverified"));
+        assert_eq!(accept("httpStatus", Some(502)), Some("diagPcStill"));
+        for value in [None, None, Some(600), Some(600), Some(399), Some(399)] {
+            assert_eq!(accept("httpStatus", value), Some("diagPcUnverified"));
+        }
+        assert_eq!(accept("diskLow", Some(100)), Some("diagPcUnverified"));
+        assert_eq!(accept("diskLow", Some(90)), Some("diagPcStill"));
+    }
+
+    #[test]
+    fn queue_policy_changes_are_scoped_to_owner_or_environment_counts() {
+        let queue = |id: &str| -> QueueDto {
+            serde_json::from_value(json!({
+                "queueId": id, "name": id, "speedLimitKbps": 0, "maxConcurrent": 3,
+                "defaultSaveDir": "", "position": 0, "defaultSegments": 2,
+                "defaultUserAgent": "", "isRunning": true
+            }))
+            .expect("queue")
+        };
+        let mut task = Diagnostics {
+            task_id: Some("t".into()),
+            queue_id: Some("a".into()),
+            ..Default::default()
+        };
+        let mut env = Diagnostics::default();
+        let queues = vec![queue("a"), queue("b")];
+        let mut next = queues.clone();
+        next[0].name = "renamed".into();
+        next[1].max_concurrent = 4;
+        let event = DaemonEvent::QueuesChanged(next.clone());
+        assert!(!task.changed(&event, &queues));
+        assert!(!env.changed(&event, &queues));
+        next[1].speed_limit_kbps = 1;
+        let event = DaemonEvent::Engine(WsServerMsg::QueuesChanged {
+            queues: next.clone(),
+        });
+        assert!(!task.changed(&event, &queues));
+        assert!(env.changed(&event, &queues));
+        let mut changed = next.clone();
+        changed[1].speed_limit_kbps = 2;
+        changed[0].max_concurrent = 4;
+        let event = DaemonEvent::QueuesChanged(changed.clone());
+        assert!(task.changed(&event, &next));
+        assert!(!env.changed(&event, &next));
+        assert!(task.changed(&DaemonEvent::QueuesChanged(next), &changed));
+        assert!(task.changed(&DaemonEvent::QueuesChanged(vec![queue("b")]), &queues));
+        let moved = |id: &str| {
+            DaemonEvent::Engine(WsServerMsg::TaskQueueChanged {
+                task_id: "t".into(),
+                queue_id: id.into(),
+            })
+        };
+        assert!(!task.changed(&moved("a"), &queues));
+        assert!(task.changed(&moved("b"), &queues));
+        assert!(task.changed(&moved("a"), &queues));
+        assert!(!env.changed(&moved("b"), &queues));
+    }
+
+    #[test]
+    fn only_displayed_ranks_change_when_other_tasks_leave_or_reenter() {
+        let mut order = QueueOrder::default();
+        let mut state = Diagnostics::default();
+        let full = DaemonEvent::Engine(WsServerMsg::QueuePositionsChanged {
+            positions: ["first", "t", "last"]
+                .into_iter()
+                .zip(1..)
+                .map(|(id, position)| QueuePositionDto {
+                    task_id: id.into(),
+                    position,
+                    order: i64::from(position),
+                })
+                .collect(),
+        });
+        let remove = |id: &str| {
+            DaemonEvent::Engine(WsServerMsg::QueueOrderChanged {
+                removed: vec![id.into()],
+                added: vec![],
+            })
+        };
+        assert!(!order.update(&full, &state));
+        assert!(!order.update(&remove("first"), &state));
+        state.task_id = Some("t".into());
+        let report = |code: &str| Report {
+            findings: vec![Finding {
+                code: code.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        state.report = Some(report("queueStopped"));
+        assert!(!order.update(&full, &state));
+        state.report = Some(report("queuePosition"));
+        let reorder = |task: &str, key| {
+            DaemonEvent::Engine(WsServerMsg::QueueOrderChanged {
+                removed: vec![],
+                added: vec![fluxdown_protocol::QueueOrderEntryDto {
+                    task_id: task.into(),
+                    order: key,
+                }],
+            })
+        };
+        assert!(order.update(&reorder("last", 0), &state));
+        assert!(order.update(&reorder("last", 3), &state));
+        assert!(!order.update(&remove("last"), &state));
+        assert!(!order.update(&reorder("t", 4), &state));
+        assert!(order.update(&remove("first"), &state));
+        assert!(order.update(&full, &state));
+        assert!(order.update(&remove("t"), &state));
+        state.report = Some(report("queued"));
+        assert!(order.update(&full, &state));
+        state.report = Some(report("downloading"));
+        assert!(!order.update(&remove("first"), &state));
+    }
+
+    #[test]
     fn failed_write_needs_a_successful_write_not_a_passive_snapshot() {
         let report = |code: &str, level: &str| Report {
             report_id: "report".into(),
@@ -735,20 +1023,20 @@ mod tests {
                 seeding_time_secs: 0,
             })
         };
-        assert!(state.changed(&progress(1, "/downloads", 0)));
-        assert!(!state.changed(&progress(2, "/downloads", 0)));
-        assert!(state.changed(&progress(2, "", 1)));
-        assert!(!state.changed(&progress(3, "", 1)));
-        assert!(!state.changed(&progress(3, "/downloads", 1)));
-        assert!(state.changed(&progress(3, "/changed", 1)));
+        assert!(state.changed(&progress(1, "/downloads", 0), &[]));
+        assert!(!state.changed(&progress(2, "/downloads", 0), &[]));
+        assert!(state.changed(&progress(2, "", 1), &[]));
+        assert!(!state.changed(&progress(3, "", 1), &[]));
+        assert!(!state.changed(&progress(3, "/downloads", 1), &[]));
+        assert!(state.changed(&progress(3, "/changed", 1), &[]));
         let route = |id: &str| {
             DaemonEvent::Engine(WsServerMsg::TaskRouteChanged {
                 task_id: id.into(),
                 route: "direct".into(),
             })
         };
-        assert!(!state.changed(&route("other")));
-        assert!(state.changed(&route("chosen")));
+        assert!(!state.changed(&route("other"), &[]));
+        assert!(state.changed(&route("chosen"), &[]));
     }
 
     #[test]

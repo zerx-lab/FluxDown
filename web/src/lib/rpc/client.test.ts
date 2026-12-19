@@ -5,6 +5,8 @@ import { METHOD } from './protocol/method'
 import { rpcStore } from './store'
 import { DiagnosticSession } from '../diagnosticSession'
 import type { DiagnosticState } from '../diagnosticSession'
+import { reviewProjection } from '../downloadDiagnostics'
+import { shallowEqual } from './hooks'
 
 type Request = { id: number; method: string; params?: Record<string, unknown> }
 
@@ -124,6 +126,58 @@ describe('diagnostic confirmation boundaries', () => {
     ws.reply(prefix + 'snapshot', report)
     await quick
     return { ws, session, states }
+  }
+
+  for (const action of ['run', 'cancel', 'expire'] as const) {
+    test(`a scheduled confirmation can ${action} after crossing the local deadline without any host event`, async () => {
+      let now = 1_000_000
+      spyOn(Date, 'now').mockImplementation(() => now)
+      const ws = start()
+      await hello(ws)
+      const daemon = {
+        ...snapshot.body.snapshot.daemon, config: { revision: 1 }, queues: [], pendingSelections: [],
+        tasks: [{ taskId: 'task', status: 0, queueId: '', properties: { scheduledAt: 1001 } }],
+        queuePositions: [{ taskId: 'task', position: 1, order: 10 }],
+      }
+      ws.reply('system.snapshot', { ...snapshot, body: { ...snapshot.body, snapshot: { daemonConnected: true, daemon } } })
+      await flush()
+      const { select, watch } = reviewProjection('task')
+      const context = select(rpcStore.peek())!
+      const states: DiagnosticState[] = []
+      const session = new DiagnosticSession('task', () => shallowEqual(select(rpcStore.peek()), context), (state) => {
+        states.push(state)
+        if (state.phase === 'ready' && state.report) watch(context, rpcStore.peek(), state.report.findings)
+      })
+      const quick = session.snapshot()
+      ws.reply(prefix + 'snapshot', { ...report, findings: [{ code: 'scheduled', layer: 'policy', level: 'info' }] })
+      await quick
+      const planning = session.plan('directory')
+      ws.reply(prefix + 'plan', plan)
+      await planning
+      expect(states.at(-1)?.phase).toBe('confirming')
+      now = 1_002_000
+      if (action === 'expire') {
+        for (let interval = 0; interval < 2; interval++) {
+          jest.advanceTimersByTime(25_000)
+          ws.reply('system.ping', {})
+          await flush()
+        }
+        jest.advanceTimersByTime(10_001)
+        expect(ws.sent.at(-1)).toMatchObject({ method: prefix + 'cancel', params: { ticket: 'once' } })
+        ws.reply(prefix + 'cancel', {})
+        await flush()
+        expect(states.at(-1)?.notice).toBe('webDiagExpired')
+      } else {
+        const done = session[action]()
+        expect(ws.sent.at(-1)).toMatchObject({ method: prefix + action, params: { ticket: 'once' } })
+        ws.reply(prefix + action, action === 'run' ? { ...report, reportId: 'checked' } : {})
+        await done
+        expect(states.at(-1)).toMatchObject(action === 'run'
+          ? { phase: 'ready', report: { reportId: 'checked' } }
+          : { phase: 'ready', notice: 'webDiagCancelled' })
+      }
+      session.dispose()
+    })
   }
 
   test('replacing the scope revokes even a plan which arrives after leaving', async () => {

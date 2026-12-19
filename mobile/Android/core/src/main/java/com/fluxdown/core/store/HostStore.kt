@@ -21,6 +21,7 @@ import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskGroup
 import com.fluxdown.core.model.TaskRuntime
 import com.fluxdown.core.model.TaskStatus
+import com.fluxdown.core.protocol.DiagnosticQueueWatch
 import com.fluxdown.core.protocol.HostSection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -35,6 +36,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.CopyOnWriteArrayList
 
 /** 连接状态（UI 的断连横幅 / 只读态据此判定）。 */
 sealed interface Connection {
@@ -144,6 +146,13 @@ class HostStore(
     private var w = Working()
     private var publishJob: Job? = null
     private var sessionJob: Job? = null
+    private val diagnosticQueues = CopyOnWriteArrayList<DiagnosticQueueWatch>()
+
+    /** Pages register on Main; event comparisons and revision increments stay on the store dispatcher. */
+    fun watchDiagnosticQueues(watch: DiagnosticQueueWatch): () -> Unit {
+        diagnosticQueues.add(watch)
+        return { diagnosticQueues.remove(watch) }
+    }
 
     /** 绑定一个主机会话（切换主机时先 [detach] 再绑定新会话）。 */
     fun attach(session: HostSession) {
@@ -212,7 +221,8 @@ class HostStore(
     private fun applyEvent(e: HostEvent): Boolean {
         when (e) {
             is HostEvent.TaskChanged -> {
-                w.tasks[e.task.taskId] = e.task
+                val previous = w.tasks.put(e.task.taskId, e.task)
+                if (previous?.queueId != e.task.queueId) invalidateQueueMembership(e.task.taskId)
                 settleRuntime(e.task.taskId, e.task.status)
                 return true
             }
@@ -223,11 +233,14 @@ class HostStore(
             is HostEvent.TaskProgress -> return applyProgress(e)
             is HostEvent.TaskRuntimeChanged -> applyRuntime(e.runtime)
             is HostEvent.QueuesChanged -> {
+                for (watch in diagnosticQueues) {
+                    watch.policiesChanged(w.queues, e.queues, watch.taskId?.let(w.tasks::get))
+                }
                 w.queues = e.queues
                 return true
             }
-            is HostEvent.QueuePositionsChanged -> w.queueEntries = e.order
-            is HostEvent.QueueOrderChanged -> w.queueEntries = QueueOrder.apply(w.queueEntries, e.removed, e.added)
+            is HostEvent.QueuePositionsChanged -> updateQueueOrder(e.order)
+            is HostEvent.QueueOrderChanged -> updateQueueOrder(QueueOrder.apply(w.queueEntries, e.removed, e.added))
             is HostEvent.GroupsChanged -> {
                 w.groups = e.groups
                 return true
@@ -351,8 +364,23 @@ class HostStore(
         segments = rt.segments.map { if (it.active == false) it else it.copy(active = false) },
     )
 
+    private fun updateQueueOrder(entries: List<QueueOrderEntry>) {
+        if (entries === w.queueEntries) return
+        for (watch in diagnosticQueues) {
+            val id = watch.taskId ?: continue
+            if (w.selections.none { it.taskId == id }) {
+                watch.rankChanged(w.queueEntries, entries, w.tasks[id], w.queues)
+            }
+        }
+        w.queueEntries = entries
+    }
+
+    private fun invalidateQueueMembership(id: String) {
+        for (watch in diagnosticQueues) if (watch.taskId == id) watch.invalidate()
+    }
+
     private fun removeTask(id: String) {
-        w.tasks.remove(id)
+        if (w.tasks.remove(id) != null) invalidateQueueMembership(id)
         w.runtime.remove(id)
         w.speeds.remove(id)
         w.taskHistory.remove(id)

@@ -396,6 +396,24 @@ struct DiagnosticsLogicTests {
         #expect(store.controlGeneration == 0)
     }
 
+    @Test func coalescedQueueChangesInvalidateOnlyAffectedDiagnosticScopes() {
+        let store = HostStore()
+        let task = DownloadTask(taskId: "a", url: "https://host/file", fileName: "file", status: .pending, queueId: "q")
+        store.apply(.event(.taskChanged(task)))
+        let selected = DiagnosticTask(task, hostID: "NAS")
+        let watch = store.watchDiagnosticQueue(taskID: task.taskId)
+        func scope() -> DiagnosticScope {
+            DiagnosticScope(state: store.state, host: "NAS", generation: 1, snapshot: store.controlGeneration,
+                            switching: false, selected: selected, queueWatch: watch)
+        }
+        let original = scope()
+        store.apply(.event(.queuesChanged([TaskQueue(queueId: "other", name: "Other", isRunning: false)])))
+        #expect(original == scope())
+        store.apply(.event(.queuesChanged([TaskQueue(queueId: "q", name: "Q")])))
+        store.apply(.event(.queuesChanged([])))
+        #expect(original != scope())
+    }
+
     @Test func directoryRecheckCannotCrossTaskOrEnvironmentPaths() {
         var state = HostState()
         state.connection = .live
@@ -505,11 +523,34 @@ struct DiagnosticsLogicTests {
         #expect(FileConflictSheet.requests(in: [], focused: selected).isEmpty)
     }
 
+    @Test func httpRecheckRequiresMatchingConcreteStatusAndUsesTheNewBaseline() throws {
+        func report(_ status: UInt64?, code: String = "httpStatus", level: String = "error") -> DownloadDiagnosticReport {
+            let finding = DownloadFinding(code: code, level: level, layer: "task", value: status, action: nil)
+            return DownloadDiagnosticReport(reportId: "a", taskId: "t", findings: [finding], checks: [])
+        }
+        let first = try #require(report(503).blockingFinding)
+        let second = report(502)
+        #expect(DownloadDiagnostics.recheckMessage(first, in: report(503)) == L("mobileDownloadDiagStill"))
+        #expect(DownloadDiagnostics.recheckMessage(first, in: second) == L("downloadDiagUnknown"))
+        let next = try #require(second.blockingFinding)
+        #expect(DownloadDiagnostics.recheckMessage(next, in: report(502)) == L("mobileDownloadDiagStill"))
+        #expect(DownloadDiagnostics.recheckMessage(first, in: report(nil)) == L("downloadDiagUnknown"))
+        #expect(DownloadDiagnostics.recheckMessage(first, in: report(503, level: "ok")) == L("downloadDiagUnknown"))
+        #expect(DownloadDiagnostics.recheckMessage(first, in: report(nil, code: "completed", level: "ok")) == L("downloadDiagUnknown"))
+        for value in [nil, 399, 600, UInt64.max] {
+            let invalid = try #require(report(value).blockingFinding)
+            #expect(DownloadDiagnostics.recheckMessage(invalid, in: report(value)) == L("downloadDiagUnknown"))
+        }
+        let position = try #require(report(3, code: "queuePosition").blockingFinding)
+        #expect(DownloadDiagnostics.recheckMessage(position, in: report(2, code: "queuePosition")) == L("mobileDownloadDiagStill"))
+    }
+
     @Test func directoryRecoveryRequiresAConfirmedSuccessfulWrite() {
         func check(_ code: String, level: String = "ok") -> String {
             let finding = DownloadFinding(code: code, level: level, layer: "device", value: nil, action: nil)
             let report = DownloadDiagnosticReport(reportId: "a", taskId: "t", findings: [finding], checks: ["directory"])
-            return DownloadDiagnostics.recheckMessage("directoryFailed", in: report)
+            let previous = DownloadFinding(code: "directoryFailed", level: "error", layer: "device", value: nil, action: nil)
+            return DownloadDiagnostics.recheckMessage(previous, in: report)
         }
         #expect(check("hostConnected") == L("downloadDiagUnknown"))
         #expect(check("diskFree") == L("downloadDiagUnknown"))
@@ -523,7 +564,8 @@ struct DiagnosticsLogicTests {
         func outcome(_ code: String) -> String {
             let finding = DownloadFinding(code: code, level: "info", layer: "task", value: nil, action: nil)
             let report = DownloadDiagnosticReport(reportId: "a", taskId: "t", findings: [finding], checks: [])
-            return DownloadDiagnostics.recheckMessage("failed", in: report)
+            let previous = DownloadFinding(code: "failed", level: "error", layer: "task", value: nil, action: nil)
+            return DownloadDiagnostics.recheckMessage(previous, in: report)
         }
         #expect(outcome("failed") == L("mobileDownloadDiagStill"))
         #expect(outcome("taskMissing") == L("downloadDiagUnknown"))
