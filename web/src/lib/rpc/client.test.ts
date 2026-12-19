@@ -131,8 +131,10 @@ describe('diagnostic confirmation boundaries', () => {
     const pending = session.plan('directory')
     session.dispose()
     ws.reply(prefix + 'plan', plan)
-    await pending
+    await flush()
     expect(ws.sent.at(-1)).toMatchObject({ method: prefix + 'cancel', params: { ticket: 'once' } })
+    ws.reply(prefix + 'cancel', null)
+    await pending
     expect(states.some((state) => state.plan)).toBe(false)
     expect(ws.sent.some((request) => request.method === prefix + 'run')).toBe(false)
   })
