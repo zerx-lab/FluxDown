@@ -54,6 +54,16 @@ impl DownloadManager {
             return Err("edit-busy".into());
         }
         let edit = task_edit::prepare(&self.db, patch).await?;
+        if (edit.original.record_flv && edit.original.status != 3)
+            || self
+                .db
+                .recording_journal(&id)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+        {
+            return Err("edit-busy".into());
+        }
         #[cfg(feature = "bt")]
         if edit.relocate && super::is_bt_url(&edit.original.url) && self.bt_move_pending(&id).await
         {

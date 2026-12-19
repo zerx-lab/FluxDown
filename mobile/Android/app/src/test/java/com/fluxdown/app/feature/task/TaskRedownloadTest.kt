@@ -1,7 +1,10 @@
 package com.fluxdown.app.feature.task
 
+import com.fluxdown.app.actions.canChangeSource
 import com.fluxdown.app.actions.canRedownload
+import com.fluxdown.app.actions.canRename
 import com.fluxdown.app.actions.redownloadRequest
+import com.fluxdown.app.feature.downloads.hasDownloadRowPrimaryAction
 import com.fluxdown.app.ui.TaskVisualState
 import com.fluxdown.core.host.CreateTaskRequest
 import com.fluxdown.core.model.Task
@@ -56,6 +59,31 @@ class TaskRedownloadTest {
             assertFalse(captured.canRedownload)
             assertFalse(detail(captured.copy(fileMissing = true)).showsMissingFileRedownload)
         }
+    }
+
+    @Test fun explicitRecordingCannotBeRecreatedOrRetargetedEvenWithoutRuntime() {
+        val ordinary = completed("https://example.com/live.flv")
+        val recorded = ordinary.copy(recordFlv = true, fileMissing = true)
+        assertFalse(recorded.hasDownloadRowPrimaryAction())
+        assertFalse(detail(recorded).showsMissingFileRedownload)
+        val failed = recorded.copy(status = TaskStatus.Failed)
+        assertFalse(failed.canChangeSource)
+        assertFalse(recorded.copy(status = TaskStatus.Paused).canChangeSource)
+        assertTrue(failed.canResume)
+        assertEquals(listOf(ordinary), listOf(recorded, ordinary, failed).filter { it.canRedownload })
+        assertTrue(ordinary.copy(status = TaskStatus.Failed).canChangeSource)
+    }
+
+    @Test fun onlyFinalizedFlvRecordingsAllowRename() {
+        val file = completed("https://example.com/live.flv")
+        for (status in TaskStatus.entries) {
+            val recording = file.copy(status = status, recordFlv = true)
+            assertEquals(status.name, status == TaskStatus.Completed, recording.canRename)
+        }
+        assertTrue(file.copy(status = TaskStatus.Paused).canRename)
+        assertTrue(file.copy(status = TaskStatus.Failed).canRename)
+        assertFalse(file.copy(status = TaskStatus.Downloading).canRename)
+        assertFalse(completed("magnet:?xt=urn:btih:abc").canRename)
     }
 
     @Test fun missingDetailPreservesReplayableProtocols() {

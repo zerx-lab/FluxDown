@@ -1,4 +1,4 @@
-import { Copy, Download, FileText, Pause, Play, Trash2, X } from 'lucide-react'
+import { Copy, Download, FileText, Pause, Play, Square, Trash2, X } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { useT } from '../../../i18n'
 import { cn } from '../../../lib/cn'
@@ -6,6 +6,7 @@ import { ActionMenu, Icon, Tooltip } from '../../../ui'
 import type { MenuEntry } from '../../../ui'
 import { confirmDeleteWithFiles, copyTaskInfo, deleteViews, downloadViewsFiles, exportTaskInfo, pauseViews, resumeViews, taskInfoHeader, taskInfoRow } from '../model/actions'
 import { useDownloads } from '../state'
+import { pauseTargetsOnlyRecordings } from '../table/menus'
 
 const BTN =
   'inline-flex h-control min-w-control shrink-0 items-center justify-center gap-1 rounded-md px-1.5 text-sm text-foreground hover:bg-nav-hover active:bg-nav-selected disabled:pointer-events-none disabled:opacity-50 mobile:min-h-touch mobile:min-w-touch'
@@ -44,6 +45,7 @@ function SelectionActions({ inline }: { inline?: boolean }) {
   const t = useT()
   const { summary, selectedViews, selectedViewsInOrder, clearSelection } = useDownloads()
   const btn = inline ? BTN_INLINE : undefined
+  const recording = summary.anyActive && pauseTargetsOnlyRecordings(selectedViews)
 
   const deleteEntries: MenuEntry[] = [
     { type: 'item', key: 'delete-task', label: t('deleteTask'), icon: Trash2, onSelect: () => void deleteViews(selectedViews, false) },
@@ -60,8 +62,8 @@ function SelectionActions({ inline }: { inline?: boolean }) {
         </Action>
       )}
       {summary.anyActive && (
-        <Action label={t('pause')} className={btn} onClick={() => void pauseViews(selectedViews)}>
-          <Icon icon={Pause} size="md" />
+        <Action label={t(recording ? 'stopAndSaveRecording' : 'pause')} className={btn} onClick={() => void pauseViews(selectedViews)}>
+          <Icon icon={recording ? Square : Pause} size="md" />
         </Action>
       )}
       {summary.anyLocal && (

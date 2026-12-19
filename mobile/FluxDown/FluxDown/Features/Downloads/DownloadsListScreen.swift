@@ -429,8 +429,11 @@ struct DownloadsListScreen: View {
                 let caps = model.selectionCaps
                 Button(L("resume"), systemImage: FluxSymbol.resume) { resumeSelected(caps) }
                     .disabled(!caps.canResume)
-                Button(L("pause"), systemImage: FluxSymbol.pause) { pauseSelected(caps) }
-                    .disabled(!caps.canPause)
+                Button(
+                    caps.stopsRecordingsOnly ? L("stopAndSaveRecording") : L("pause"),
+                    systemImage: caps.stopsRecordingsOnly ? FluxSymbol.stop : FluxSymbol.pause
+                ) { pauseSelected(caps) }
+                .disabled(!caps.canPause)
                 Button(L("moveToQueueAction"), systemImage: FluxSymbol.queue) { actions.moveToQueue(caps.moveIds) }
                     .disabled(!caps.canMove)
                 #if FULL_FLAVOR
@@ -529,7 +532,7 @@ struct DownloadsListScreen: View {
 
     private func pauseSelected(_ caps: SelectionCaps) {
         guard actions.guardWritable() else { return }
-        if !caps.pauseIds.isEmpty { actions.pause(caps.pauseIds) }
+        if !caps.pauseIds.isEmpty { actions.pause(caps.pauseIds, includesRecording: caps.hasRecording) }
         runRemote(.pause, ids: caps.remotePauseIds, quietOnSuccess: !caps.pauseIds.isEmpty)
     }
 

@@ -1,16 +1,16 @@
 import { useByteFormatter } from '../../../lib/fileSizeUnits'
-import { Copy, Download, Layers, Link2, Pen } from 'lucide-react'
+import { Copy, Download, Layers, Link2, Pen, Square } from 'lucide-react'
 import { useT } from '../../../i18n'
 import { usePrefBool } from '../../../lib/rpc'
 import { Button, Icon, Tooltip } from '../../../ui'
 import { copyText } from '../../../lib/copy'
 import { useDownloads } from '../state'
 import { taskStateLabel } from '../table/text'
-import { copyUrls, downloadViewsFiles, isDownloadable } from '../model/actions'
-import { MAX_ETA_SECS, PROTOCOL_LABEL, copyableShareUrl, formatBytes, formatDateTime, sourcePageUrl, sourceSite } from '../model/task'
+import { copyUrls, downloadViewsFiles, isDownloadable, pauseViews } from '../model/actions'
+import { MAX_ETA_SECS, PROTOCOL_LABEL, copyableShareUrl, formatBytes, formatDateTime, isRecording, sourcePageUrl, sourceSite } from '../model/task'
 import { localizeTaskError } from '../model/taskError'
 import type { DownloadTaskView, TaskState } from '../model/task'
-import { canChangeSegments, canChangeUrl } from '../model/taskEdit'
+import { canChangeSegments, canChangeUrl, canEditTaskProperties } from '../model/taskEdit'
 import { HIDE_TASK_SOURCE_PREF } from '../model/viewPrefs'
 import { openChangeSegments, openChangeUrl, openGroupDetail, openTaskEdit } from '../dialogs'
 import { routeLabel } from '../../../lib/taskRoute'
@@ -48,6 +48,7 @@ export function GeneralTab({ view }: { view: DownloadTaskView }) {
   const queueLabel = view.queueId === '' ? '' : (queueName(view.queueId) ?? view.queueId)
   const completed = view.state === 'completed'
   const downloading = view.state === 'downloading'
+  const recording = isRecording(view)
 
   // 响应式：宽度够（底部横向面板 / 宽窗口）时信息列与来源构成并排，右侧窄面板时
   // 来源构成按实际可用宽度折到信息列上方（wrap-reverse；反向交叉轴下 items-end 即顶对齐）——与 GPUI 同一规则（300 + 360）。
@@ -74,7 +75,7 @@ export function GeneralTab({ view }: { view: DownloadTaskView }) {
         {view.sizeBytes > 0 ? <DetailRow label={t('infoSize')}>{fmtBytes(view.sizeBytes)}</DetailRow> : null}
         {!completed ? <DetailRow label={t('infoDownloaded')}>{fmtBytes(view.downloadedBytes)}</DetailRow> : null}
         {downloading && view.speed !== null ? <DetailRow label={t('infoSpeed')}>{fmtBytes(view.speed)}/s</DetailRow> : null}
-        {downloading && view.etaSeconds !== null && view.etaSeconds <= MAX_ETA_SECS ? (
+        {downloading && !recording && view.etaSeconds !== null && view.etaSeconds <= MAX_ETA_SECS ? (
           <DetailRow label={t('infoRemaining')}>{formatEta(t, view.etaSeconds)}</DetailRow>
         ) : null}
         {view.createdAtSecs > 0 ? <DetailRow label={t('infoStartedAt')}>{formatDateTime(view.createdAtSecs)}</DetailRow> : null}
@@ -119,6 +120,11 @@ export function GeneralTab({ view }: { view: DownloadTaskView }) {
           </DetailRow>
         ) : null}
         <div className="flex flex-wrap gap-2 pt-3">
+          {recording ? (
+            <Button variant="primary" icon={Square} onClick={() => void pauseViews([view])}>
+              {t('stopAndSaveRecording')}
+            </Button>
+          ) : null}
           {isDownloadable(view) ? (
             <Button variant="primary" icon={Download} disabled={view.fileMissing} onClick={() => downloadViewsFiles([view])}>
               {t('webDownloadFile')}
@@ -130,9 +136,11 @@ export function GeneralTab({ view }: { view: DownloadTaskView }) {
               {t('copyUrl')}
             </Button>
           ) : null}
-          <Button icon={Pen} onClick={() => openTaskEdit(view.taskId)}>
-            {t('taskEditTitle')}
-          </Button>
+          {canEditTaskProperties(view) ? (
+            <Button icon={Pen} onClick={() => openTaskEdit(view.taskId)}>
+              {t('taskEditTitle')}
+            </Button>
+          ) : null}
           {canChangeUrl(view) ? (
             <Button icon={Link2} onClick={() => openChangeUrl(view.taskId)}>
               {t('webChangeUrl')}

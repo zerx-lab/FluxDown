@@ -107,6 +107,10 @@ final class RustHostSession: FluxDomain.HostSession, @unchecked Sendable {
         try await call { try await inner.createTask(request: request.dto) }
     }
 
+    func recordFlv(_ request: CreateTaskRequest) async throws(HostError) -> String {
+        try await call { try await inner.recordFlv(request: request.dto) }
+    }
+
     func redownloadTask(_ taskId: String, request: CreateTaskRequest) async throws(HostError) -> String {
         try await call { try await inner.redownloadTask(taskId: taskId, request: request.dto) }
     }

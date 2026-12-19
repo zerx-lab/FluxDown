@@ -1489,6 +1489,7 @@ mod tests {
             properties: Default::default(),
             html_only: false,
             hls_hint: false,
+            record_flv: false,
             request_method: String::new(),
         }
     }

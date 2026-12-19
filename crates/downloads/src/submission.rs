@@ -121,6 +121,12 @@ pub struct TorrentFileOptions {
 /// 表单确认后的提交内容。
 #[derive(Clone, Debug)]
 pub enum NewDownloadSubmission {
+    RecordFlv {
+        request: Box<CreateTaskRequest>,
+        category_route: Option<CategoryRouteDto>,
+        offered_save_dir: String,
+        last_category_mode: String,
+    },
     /// 一份共享选项 + 逐条链接：普通链接按块 `daemon.task.createMany`，外部捕获条目逐条
     /// `agent.capture.resolve` 确认（捕获带完整请求）。
     Tasks {
@@ -210,6 +216,7 @@ impl NewDownloadSubmission {
                 (items.is_empty() || !common.start_paused)
                     && captures.iter().all(|capture| !capture.request.start_paused)
             }
+            Self::RecordFlv { request, .. } => !request.start_paused,
             Self::Group { request, .. } => !request.start_paused,
             Self::TorrentFiles { options, .. } => !options.start_paused,
             Self::Remote(_) => true,
@@ -227,16 +234,20 @@ impl NewDownloadSubmission {
     pub fn task_count(&self) -> usize {
         match self {
             Self::Tasks { items, .. } => items.len(),
-            Self::Group { .. } | Self::TorrentFiles { .. } | Self::Remote(_) => 0,
+            Self::RecordFlv { .. }
+            | Self::Group { .. }
+            | Self::TorrentFiles { .. }
+            | Self::Remote(_) => 0,
         }
     }
 
     fn remembered_target(&self) -> Option<String> {
         match self {
             Self::Remote(remote) => remote.remember_target.as_ref().map(DispatchTarget::to_pref),
-            Self::Tasks { .. } | Self::Group { .. } | Self::TorrentFiles { .. } => {
-                Some(DispatchTarget::Local.to_pref())
-            }
+            Self::RecordFlv { .. }
+            | Self::Tasks { .. }
+            | Self::Group { .. }
+            | Self::TorrentFiles { .. } => Some(DispatchTarget::Local.to_pref()),
         }
     }
 
@@ -263,6 +274,7 @@ impl NewDownloadSubmission {
                 };
                 source.save_dir.clone()
             }
+            Self::RecordFlv { request, .. } => request.save_dir.clone(),
             Self::Group { request, .. } => request.save_dir.clone(),
             _ => return None,
         };
@@ -319,6 +331,35 @@ impl NewDownloadSubmission {
                             )
                         })
                         .collect(),
+                    best_effort,
+                    last_category_mode: Some(last_category_mode),
+                    remote: None,
+                }
+            }
+            Self::RecordFlv {
+                mut request,
+                category_route,
+                offered_save_dir,
+                last_category_mode,
+            } => {
+                let category_route =
+                    route_for_batch(&mut request, category_route, &offered_save_dir);
+                SubmissionPlan {
+                    batch: None,
+                    commands: vec![DownloadsCommand::RecordFlv(Box::new(
+                        fluxdown_protocol::DaemonCreateTaskParams {
+                            request: *request,
+                            torrent_blob_id: None,
+                            unattended: false,
+                            fresh_download: false,
+                            hint_file_size: None,
+                            hls_hint: false,
+                            name_hint: None,
+                            name_is_hint: false,
+                            browser_source: None,
+                            category_route,
+                        },
+                    ))],
                     best_effort,
                     last_category_mode: Some(last_category_mode),
                     remote: None,
@@ -444,6 +485,7 @@ fn creates_local_task(command: &DownloadsCommand) -> bool {
     matches!(
         command,
         DownloadsCommand::Create(_)
+            | DownloadsCommand::RecordFlv(_)
             | DownloadsCommand::SubmitTorrentFile { .. }
             | DownloadsCommand::SeedLocal(_)
     ) || matches!(
@@ -1678,6 +1720,53 @@ mod tests {
         match command {
             DownloadsCommand::CreateMany(params) => Some(params),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn recording_reports_the_single_receipt_and_never_retries_an_uncertain_creation() {
+        for lost in [false, true] {
+            let mut request = blank_request("/live");
+            request.url = "https://example.test/stream".to_owned();
+            let submission = NewDownloadSubmission::RecordFlv {
+                request: Box::new(request),
+                category_route: None,
+                offered_save_dir: "/downloads".into(),
+                last_category_mode: "auto".into(),
+            };
+            let calls = std::cell::Cell::new(0);
+            let report = block_on(run_submission(
+                submission,
+                |command| match command {
+                    DownloadsCommand::RecordFlv(params) => {
+                        assert_eq!(params.request.url, "https://example.test/stream");
+                        assert_eq!(params.request.save_dir, "/live");
+                        calls.set(calls.get() + 1);
+                        Box::pin(async move {
+                            if lost {
+                                Err(unavailable().with_reason(ErrorReason::RpcReplyLost))
+                            } else {
+                                Ok(DownloadsResult::Value(
+                                    serde_json::json!({"taskId":"live-1"}),
+                                ))
+                            }
+                        })
+                    }
+                    DownloadsCommand::SetLocalPreference { .. } => {
+                        Box::pin(async { Ok(DownloadsResult::Unit) })
+                    }
+                    _ => panic!("a recording cannot use ordinary creation or preview"),
+                },
+                hooks(),
+            ));
+            assert_eq!(calls.get(), 1);
+            assert_eq!(report.outcome_unknown(), lost);
+            if lost {
+                assert!(report.failed());
+                assert!(report.created_task_ids().is_empty());
+            } else {
+                assert_eq!(report.created_task_ids(), ["live-1"]);
+            }
         }
     }
 

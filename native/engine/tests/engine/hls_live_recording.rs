@@ -49,6 +49,12 @@ fn playlist(media_sequence: u64, count: u64, end: bool) -> Vec<u8> {
 
 /// 播放列表按请求次序依次返回 `playlists`(用尽后沿用最后一份);`/segN.ts` 返回固定载荷。
 async fn start_live_server(playlists: Vec<Vec<u8>>) -> String {
+    observed_live_server(playlists).await.0
+}
+
+async fn observed_live_server(playlists: Vec<Vec<u8>>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let observed = requests.clone();
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -62,6 +68,7 @@ async fn start_live_server(playlists: Vec<Vec<u8>>) -> String {
             };
             let playlists = Arc::clone(&playlists);
             let playlist_hits = Arc::clone(&playlist_hits);
+            let observed = observed.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
                 let Ok(n) = socket.read(&mut buf).await else {
@@ -69,6 +76,7 @@ async fn start_live_server(playlists: Vec<Vec<u8>>) -> String {
                 };
                 let request = String::from_utf8_lossy(&buf[..n]).into_owned();
                 let path = request.split_whitespace().nth(1).unwrap_or_default();
+                observed.lock().unwrap().push(path.to_owned());
                 let body = if path == "/live/index.m3u8" {
                     let mut hits = playlist_hits.lock().unwrap();
                     let body = playlists[(*hits).min(playlists.len() - 1)].clone();
@@ -109,7 +117,7 @@ async fn start_live_server(playlists: Vec<Vec<u8>>) -> String {
             });
         }
     });
-    format!("http://{address}/live/index.m3u8")
+    (format!("http://{address}/live/index.m3u8"), requests)
 }
 
 fn make_params(
@@ -184,6 +192,52 @@ async fn setup(tag: &str, url: &str) -> (std::path::PathBuf, Db) {
     (work_dir, db)
 }
 
+// Integration tests cannot call the private recording fixture. Require both
+// the public task's exact Windows error and a denied writable volume handle.
+#[cfg(windows)]
+async fn barrier_denied(db: &Db, id: &str, dir: &std::path::Path) -> bool {
+    use fluxdown_engine::downloader::DownloadError;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    let task = db.load_task_by_id(id).await.unwrap().unwrap();
+    let denied = std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+    if task.status != 4 || task.error_message != DownloadError::Io(denied).to_string() {
+        return false;
+    }
+    let path = dir.canonicalize().unwrap();
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        panic!("missing volume prefix: {path:?}");
+    };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+        panic!("expected a local test volume: {path:?}");
+    };
+    let error = std::fs::OpenOptions::new()
+        .write(true)
+        .open(format!(r"\\.\{}:", char::from(drive)))
+        .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+    assert_eq!(task.downloaded_bytes, 0);
+    for key in [format!("hls_resume_{id}"), format!("recording_seal_{id}")] {
+        assert!(db.get_config(&key).await.unwrap().is_none());
+    }
+    for name in ["live.ts", "live.ts.fdownloading"] {
+        assert!(!dir.join(name).try_exists().unwrap());
+    }
+    eprintln!("verified recording refusal: volume write permission denied");
+    true
+}
+
+#[cfg(windows)]
+async fn refused_recording(db: &Db, dir: &std::path::Path) -> bool {
+    if !barrier_denied(db, "tlive", dir).await {
+        return false;
+    }
+    db.close().await;
+    tokio::fs::remove_dir_all(dir).await.unwrap();
+    true
+}
+
 /// 断言任务以"完成"收尾,返回输出文件字节。
 async fn completed_output(db: &Db, work_dir: &std::path::Path) -> Vec<u8> {
     let task = db.load_task_by_id("tlive").await.unwrap().unwrap();
@@ -214,6 +268,7 @@ async fn hls_live_recording_runs_until_endlist() {
     let collector = tokio::spawn(async move {
         while let Some(update) = rx.recv().await {
             if let Some(runtime) = update.runtime {
+                assert_eq!(runtime.recording, Some("hls"));
                 assert_eq!(
                     runtime.hls_fragments, None,
                     "live recordings have no fixed segment total"
@@ -236,6 +291,10 @@ async fn hls_live_recording_runs_until_endlist() {
         fallback.is_none(),
         "live playlist is not a plain-HTTP fallback"
     );
+    #[cfg(windows)]
+    if refused_recording(&db, &work_dir).await {
+        return;
+    }
     assert_eq!(
         completed_output(&db, &work_dir).await,
         concat_segments(&[0, 1, 2, 3])
@@ -254,6 +313,191 @@ async fn hls_live_recording_runs_until_endlist() {
             "live progress must report an unknown total: {statuses:?}"
         );
     }
+    tokio::fs::remove_dir_all(&work_dir).await.unwrap();
+}
+
+#[tokio::test]
+async fn hls_live_waits_for_parents_and_never_fetches_gap_parts_or_hints() {
+    let head = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:7\n";
+    let parts = "#EXT-X-PART:DURATION=0.5,URI=\"seg20.ts\"\n#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"seg21.ts\"\n";
+    let (url, requests) = observed_live_server(vec![
+        format!("{head}{parts}").into_bytes(),
+        format!("{head}{parts}#EXTINF:1,\nseg7.ts\n#EXTINF:1,\n#EXT-X-GAP\nseg8.ts\n#EXTINF:1,\nseg9.ts\n#EXT-X-ENDLIST\n").into_bytes(),
+    ]).await;
+    let (work_dir, db) = setup("ll", &url).await;
+    let (tx, _rx) = mpsc::channel(128);
+    let fallback = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fluxdown_engine::hls_downloader::run_hls_download(
+            make_params(&url, &work_dir, &db, tx, CancellationToken::new()),
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(fallback.is_none());
+    #[cfg(windows)]
+    if refused_recording(&db, &work_dir).await {
+        assert_eq!(requests.lock().unwrap().as_slice(), ["/live/index.m3u8"]);
+        return;
+    }
+    assert_eq!(
+        completed_output(&db, &work_dir).await,
+        concat_segments(&[7, 9])
+    );
+    let mut paths = requests.lock().unwrap().clone();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "/live/index.m3u8",
+            "/live/index.m3u8",
+            "/live/seg7.ts",
+            "/live/seg9.ts"
+        ]
+    );
+    tokio::fs::remove_dir_all(&work_dir).await.unwrap();
+}
+
+#[tokio::test]
+async fn hls_live_invalid_delta_preserves_prefix_then_endlist_resumes_only_new_media() {
+    let (url, requests) = observed_live_server(vec![
+        playlist(4, 2, false),
+        b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:6\n#EXT-X-SKIP:SKIPPED-SEGMENTS=4\n#EXTINF:1,\nseg10.ts\n".to_vec(),
+        playlist(5, 3, true),
+    ]).await;
+    let (work_dir, db) = setup("resume", &url).await;
+    for resume in [false, true] {
+        let (tx, _rx) = mpsc::channel(128);
+        let mut params = make_params(&url, &work_dir, &db, tx, CancellationToken::new());
+        params.is_resume = resume;
+        let fallback = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            fluxdown_engine::hls_downloader::run_hls_download(params, &CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+        assert!(fallback.is_none());
+        if !resume {
+            #[cfg(windows)]
+            if refused_recording(&db, &work_dir).await {
+                assert_eq!(requests.lock().unwrap().as_slice(), ["/live/index.m3u8"]);
+                return;
+            }
+            assert_eq!(
+                db.load_task_by_id("tlive").await.unwrap().unwrap().status,
+                4
+            );
+            assert_eq!(
+                tokio::fs::read(work_dir.join("live.ts.fdownloading"))
+                    .await
+                    .unwrap(),
+                concat_segments(&[4, 5])
+            );
+            assert!(!work_dir.join("live.ts").exists());
+        }
+    }
+    assert_eq!(
+        completed_output(&db, &work_dir).await,
+        concat_segments(&[4, 5, 6, 7])
+    );
+    let mut media: Vec<_> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|path| path.ends_with(".ts"))
+        .cloned()
+        .collect();
+    media.sort();
+    assert_eq!(
+        media,
+        [
+            "/live/seg4.ts",
+            "/live/seg5.ts",
+            "/live/seg6.ts",
+            "/live/seg7.ts"
+        ]
+    );
+    tokio::fs::remove_dir_all(&work_dir).await.unwrap();
+}
+
+#[tokio::test]
+async fn hls_live_ambiguous_legacy_endlist_preserves_unverified_file() {
+    let (url, requests) = observed_live_server(vec![playlist(5, 3, true)]).await;
+    let (work_dir, db) = setup("ambiguous", &url).await;
+    let temp = work_dir.join("live.ts.fdownloading");
+    tokio::fs::write(&temp, b"old").await.unwrap();
+    db.set_config("hls_resume_tlive", "1:3:5").await.unwrap();
+    let (tx, _rx) = mpsc::channel(128);
+    let mut params = make_params(&url, &work_dir, &db, tx, CancellationToken::new());
+    params.is_resume = true;
+    let fallback =
+        fluxdown_engine::hls_downloader::run_hls_download(params, &CancellationToken::new()).await;
+    assert!(fallback.is_none());
+    assert_eq!(
+        db.load_task_by_id("tlive").await.unwrap().unwrap().status,
+        4
+    );
+    assert_eq!(tokio::fs::read(temp).await.unwrap(), b"old");
+    assert_eq!(
+        db.get_config("hls_resume_tlive").await.unwrap().as_deref(),
+        Some("1:3:5")
+    );
+    assert_eq!(requests.lock().unwrap().as_slice(), ["/live/index.m3u8"]);
+    tokio::fs::remove_dir_all(&work_dir).await.unwrap();
+}
+
+#[tokio::test]
+async fn hls_live_gap_only_stop_does_not_publish_an_empty_file() {
+    let (url, requests) = observed_live_server(vec![
+        b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:7\n#EXTINF:1,\n#EXT-X-GAP\nseg7.ts\n".to_vec()
+    ]).await;
+    let (work_dir, db) = setup("empty", &url).await;
+    let (tx, mut rx) = mpsc::channel(32);
+    let stop = CancellationToken::new();
+    let discard = CancellationToken::new();
+    let run = fluxdown_engine::hls_downloader::run_hls_download(
+        make_params(&url, &work_dir, &db, tx, stop.clone()),
+        &discard,
+    );
+    let observe = async {
+        while let Some(update) = rx.recv().await {
+            if update.runtime.is_some()
+                && db
+                    .get_config("hls_resume_tlive")
+                    .await
+                    .unwrap()
+                    .is_some_and(|raw| raw.starts_with("0:0:8:"))
+            {
+                stop.cancel();
+                break;
+            }
+        }
+    };
+    let (fallback, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(run, observe)
+    })
+    .await
+    .unwrap();
+    assert!(fallback.is_none());
+    #[cfg(windows)]
+    if refused_recording(&db, &work_dir).await {
+        assert_eq!(requests.lock().unwrap().as_slice(), ["/live/index.m3u8"]);
+        return;
+    }
+    assert!(stop.is_cancelled());
+    assert_ne!(
+        db.load_task_by_id("tlive").await.unwrap().unwrap().status,
+        3
+    );
+    assert!(!work_dir.join("live.ts").exists());
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|path| path == "/live/index.m3u8")
+    );
     tokio::fs::remove_dir_all(&work_dir).await.unwrap();
 }
 
@@ -282,6 +526,10 @@ async fn hls_live_user_stop_finalizes_recorded_content() {
     collector.await.unwrap();
 
     assert!(fallback.is_none());
+    #[cfg(windows)]
+    if refused_recording(&db, &work_dir).await {
+        return;
+    }
     assert_eq!(
         completed_output(&db, &work_dir).await,
         concat_segments(&[0, 1])
@@ -344,16 +592,30 @@ async fn assert_live_delete(delete_files: bool, fail_plan: bool) {
         .await
         .expect("start recording");
     let recorded = concat_segments(&[0, 1]);
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let failure = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while let Some(update) = progress.recv().await {
+            if update.status == 4 {
+                return Some(update.error_message);
+            }
             if update.status == 1 && update.downloaded_bytes == recorded.len() as i64 {
-                return;
+                return None;
             }
         }
         panic!("progress channel closed before recording any content");
     })
     .await
     .expect("recorded both segments");
+    if let Some(error) = failure {
+        manager.shutdown().await;
+        drop(manager);
+        #[cfg(windows)]
+        if barrier_denied(&db, &id, &work_dir).await {
+            db.close().await;
+            tokio::fs::remove_dir_all(&work_dir).await.unwrap();
+            return;
+        }
+        panic!("recording failed before deletion: {error}");
+    }
 
     if fail_plan {
         let raw = sqlx::any::AnyPoolOptions::new()

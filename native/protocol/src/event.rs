@@ -997,6 +997,7 @@ pub fn apply_daemon_event(snapshot: &mut DaemonSnapshot, event: &DaemonEvent) {
                 runtime.segments.clone_from(&previous.segments);
             }
             if inactive {
+                runtime.recording = None;
                 runtime.active_transfers = Some(0);
                 for segment in &mut runtime.segments {
                     segment.active = Some(false);
@@ -1236,6 +1237,7 @@ fn settle_runtime(snapshot: &mut DaemonSnapshot, task_id: &str, status: i32) {
 }
 
 fn zero_runtime_activity(runtime: &mut crate::TaskRuntimeDto) {
+    runtime.recording = None;
     runtime.active_transfers = Some(0);
     runtime.connected_peers = Some(0);
     for segment in &mut runtime.segments {
@@ -1581,6 +1583,7 @@ mod tests {
             task_id: id.into(),
             sample_sequence: sequence,
             active_transfers: Some(2),
+            recording: Some("flv".into()),
             total_bytes: 100,
             segments: vec![crate::TaskSegmentDto {
                 index: 0,
@@ -1684,6 +1687,16 @@ mod tests {
         assert_eq!(kept, ["failed", "paused", "run"]);
         assert_eq!(snapshot.task_runtime["run"].active_transfers, Some(2));
         assert_eq!(snapshot.task_runtime["paused"].active_transfers, Some(0));
+        assert_eq!(
+            snapshot.task_runtime["run"].recording.as_deref(),
+            Some("flv")
+        );
+        assert_eq!(snapshot.task_runtime["paused"].recording, None);
+        super::apply_daemon_event(
+            &mut snapshot,
+            &DaemonEvent::TaskRuntimeChanged(runtime_sample("paused", 3)),
+        );
+        assert_eq!(snapshot.task_runtime["paused"].recording, None);
         assert_eq!(
             snapshot.task_runtime["failed"].segments[0].active,
             Some(false)

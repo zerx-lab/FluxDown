@@ -40,6 +40,7 @@ import com.fluxdown.app.ui.ringKind
 import com.fluxdown.app.ui.tileIcon
 import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskStatus
+import com.fluxdown.fluxui.data.RingKind
 import com.fluxdown.fluxui.data.TaskRow
 import com.fluxdown.fluxui.data.TaskRowDensity
 import com.fluxdown.fluxui.data.TaskRowSelection
@@ -176,11 +177,12 @@ internal fun DownloadRow(
     val tryOpenFile = file.canTryOpen
     val hasPrimaryAction = item.task.hasDownloadRowPrimaryAction()
     val canBoost = item.task.status == TaskStatus.Downloading || item.task.status == TaskStatus.Pending
-    val startActions = remember(item.visual, item.boosted, hasPrimaryAction, canBoost, text, actions, tryOpenFile) {
+    val primaryLabel = if (item.isRecording) text.stopRecording else ringLabelOf(text, item.visual, tryOpenFile)
+    val startActions = remember(item.visual, item.boosted, hasPrimaryAction, canBoost, text, actions, tryOpenFile, primaryLabel) {
         buildList {
             if (hasPrimaryAction) {
                 add(
-                    FluxSwipeAction(ringLabelOf(text, item.visual, tryOpenFile), primaryIconOf(item.visual, tryOpenFile), FluxSwipeTone.Accent) {
+                    FluxSwipeAction(primaryLabel, if (item.isRecording) FluxIcons.Square else primaryIconOf(item.visual, tryOpenFile), FluxSwipeTone.Accent) {
                         actions.primary(latest.task, tryOpenFile)
                     },
                 )
@@ -239,9 +241,9 @@ internal fun DownloadRow(
                     meta = meta,
                     tileIcon = item.category.tileIcon(item.task),
                     categoryColor = colors.category(item.category.fileCategory()),
-                    ringKind = item.visual.ringKind(),
+                    ringKind = if (item.isRecording) RingKind.Stop else item.visual.ringKind(),
                     ringProgress = ringProgressOf(item),
-                    ringContentDescription = if (selecting) text.select else ringLabelOf(text, item.visual, tryOpenFile),
+                    ringContentDescription = if (selecting) text.select else primaryLabel,
                     onClick = {
                         when (downloadRowTap(nav.selecting, file)) {
                             DownloadRowTap.ToggleSelection -> {

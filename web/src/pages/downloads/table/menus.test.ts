@@ -67,6 +67,12 @@ describe('buildTaskMenu essential entries', () => {
     ])
   })
 
+  test('only delivered HTTP-FLV recordings expose the properties editor', () => {
+    const recording = { ...view, dto: { recordFlv: true } as DownloadTaskView['dto'] }
+    expect(build([{ ...recording, state: 'paused' }]).includes('edit-task')).toBe(false)
+    expect(build([recording]).includes('edit-task')).toBe(true)
+  })
+
   test('remote task hides local-only edit and detail entries', () => {
     expect(build([bt('a', { source: 'remote', remoteStatus: 'paused' })])).toEqual([
       'resume',
@@ -85,6 +91,12 @@ describe('re-download action', () => {
 
   test('offers re-download for a selection of replayable completed and failed tasks', () => {
     expect(offersRedownload(view, failed)).toBe(true)
+  })
+
+  test('an inactive FLV recording blocks re-download alone and in a mixed selection', () => {
+    const recorded = { ...view, dto: { recordFlv: true } as DownloadTaskView['dto'] }
+    expect(offersRedownload(recorded)).toBe(false)
+    expect(offersRedownload(failed, recorded)).toBe(false)
   })
 
   test('hides re-download when any selected task cannot be replayed', () => {
@@ -116,6 +128,17 @@ describe('buildTaskMenu seeding labels', () => {
     expect(label([stopped, plainDone, seeding], 'resume')).toMatchObject({ label: 'seedingResume' })
     expect(label([stopped, paused], 'resume')).toMatchObject({ label: 'resume' })
     expect(label([paused], 'resume')).toMatchObject({ label: 'resume' })
+  })
+
+  test('only active recordings change the pause action; mixed selections retain batch pause', () => {
+    const live = row('r', { state: 'downloading', runtimeConnected: true, runtime: { recording: 'dash' } as DownloadTaskView['runtime'] })
+    expect(label([live], 'pause')).toMatchObject({ label: 'stopAndSaveRecording' })
+    const other = row('f', { state: 'downloading', runtimeConnected: true, runtime: { recording: 'flv' } as DownloadTaskView['runtime'] })
+    expect(label([live, other], 'pause')).toMatchObject({ label: 'stopAndSaveRecording' })
+    expect(label([live, plainDone], 'pause')).toMatchObject({ label: 'pause' })
+    expect(label([live, downloading], 'pause')).toMatchObject({ label: 'pause' })
+    expect(label([{ ...live, runtimeConnected: false }], 'pause')).toMatchObject({ label: 'pause' })
+    expect(label([{ ...live, state: 'paused' }], 'pause')).toBeUndefined()
   })
 
   test('only live seeds pause as "stop seeding"', () => {

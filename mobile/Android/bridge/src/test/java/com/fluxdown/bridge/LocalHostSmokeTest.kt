@@ -19,6 +19,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -169,6 +170,42 @@ class LocalHostSmokeTest {
             withTimeout(step) { host.signals.first { isCompleted(it, replacement) } }
             assertArrayEquals(payload, File(root, "downloads-a/fresh.bin").readBytes())
             assertArrayEquals(payload, downloaded.readBytes())
+        } finally {
+            host.close()
+        }
+    }
+
+    @Test
+    fun queuedRecordingUsesOneGetAndSavesCompleteFlvThroughTheBindings() = runBlocking {
+        // FLV v1, audio only, one MP3 tag (audio flags + one 128 kbps / 44.1 kHz frame).
+        val stream = byteArrayOf(
+            0x46, 0x4c, 0x56, 1, 4, 0, 0, 0, 9, 0, 0, 0, 0,
+            8, 0, 1, 0xa2.toByte(), 0, 0, 0, 0, 0, 0, 0,
+            0x2f, 0xff.toByte(), 0xfb.toByte(), 0x90.toByte(), 0,
+        ) + ByteArray(413) + byteArrayOf(0, 0, 1, 0xad.toByte())
+        val calls = ConcurrentLinkedQueue<Pair<String, String?>>()
+        server.createContext("/live") { exchange ->
+            exchange.use {
+                calls.add(it.requestMethod to it.requestHeaders.getFirst("Range"))
+                it.responseHeaders.add("Content-Type", "video/x-flv")
+                it.sendResponseHeaders(200, 0)
+                it.responseBody.write(stream)
+            }
+        }
+        val host = openLocal("record")
+        try {
+            withTimeout(step) { host.signals.first() } as HostSignal.Snapshot
+            val request = CreateTaskRequest(
+                url = "http://127.0.0.1:${server.address.port}/live",
+                fileName = "capture.flv",
+                startPaused = true,
+            )
+            val id = host.recordFlv(request)
+            assertTrue(calls.isEmpty())
+            host.resume(id)
+            withTimeout(step) { host.signals.first { isCompleted(it, id) } }
+            assertEquals(listOf("GET" to null), calls.toList())
+            assertArrayEquals(stream, File(root, "downloads-record/capture.flv").readBytes())
         } finally {
             host.close()
         }

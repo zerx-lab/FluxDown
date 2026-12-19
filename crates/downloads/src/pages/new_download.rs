@@ -13,6 +13,7 @@ mod hints;
 mod names;
 mod preview;
 mod probe;
+mod recording;
 mod url_rule;
 mod window_fit;
 
@@ -402,6 +403,8 @@ pub struct NewDownloadView {
     port: Arc<dyn DownloadsPort>,
     on_submit: NewDownloadSubmit,
     urls: Entity<TextareaState>,
+    /// A separate editor has no batch parsing, probe subscriptions or shared undo history.
+    recording_url: Option<Entity<TextareaState>>,
     entries: Vec<UrlEntry>,
     ranges: UrlRangeExpansion,
     /// 可能被误识别成模板的外部链接（捕获、TXT 或拖入），只按字面提交。
@@ -571,6 +574,7 @@ impl NewDownloadView {
             port,
             on_submit,
             urls,
+            recording_url: None,
             entries: Vec::new(),
             ranges: UrlRangeExpansion::default(),
             literal_urls,
@@ -1319,11 +1323,18 @@ impl NewDownloadView {
             || self.checking_subfolder
             || self.preview_gate.is_active()
             || self.manifest.is_some()
-            || self.entries.is_empty()
+            || (self.recording_url.is_none() && self.entries.is_empty())
             || self.ranges.limit_exceeded
             || self.capture_target_block().is_some()
         {
             return false;
+        }
+        if let Some(input) = &self.recording_url {
+            return !self.is_remote()
+                && !self.save_dir.read(cx).value().trim().is_empty()
+                && self.checksum.read(cx).value().trim().is_empty()
+                && recording::valid_url(input.read(cx).value().trim())
+                && !self.recording_header_conflict(cx);
         }
         if self.offline {
             return self.offline_available() && self.offline_unsupported_count() == 0;
@@ -1786,6 +1797,10 @@ impl NewDownloadView {
         cx: &mut Context<Self>,
     ) {
         if !self.can_submit(cx) {
+            return;
+        }
+        if self.recording_url.is_some() {
+            self.submit_recording(later, queue_override, window, cx);
             return;
         }
         // 云端离线与远端目标都没有队列 / 稍后下载：只有立即开始一条路径。
@@ -2316,6 +2331,9 @@ impl NewDownloadView {
         cx.subscribe_in(&key, window, |this, _, event: &InputEvent, window, cx| {
             if let InputEvent::Change = event {
                 this.sync_category(window, cx);
+                if this.is_recording_form() {
+                    cx.notify();
+                }
             }
         })
         .detach();
@@ -2710,7 +2728,10 @@ impl NewDownloadView {
         let unavailable = self.target != DispatchTarget::Local
             && self.target_entry().is_none()
             && self.has_routed_capture();
-        if self.offline || (self.context.targets.is_empty() && !unavailable) {
+        if self.recording_url.is_some()
+            || self.offline
+            || (self.context.targets.is_empty() && !unavailable)
+        {
             return None;
         }
         let mut options = vec![(
@@ -2781,7 +2802,7 @@ impl NewDownloadView {
 
     /// 下载方式（迅雷式一步切换）：直接下载 / 云端离线下载；离线不可用时不显示。
     fn render_mode_switch(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.offline_available() {
+        if self.recording_url.is_some() || !self.offline_available() {
             return None;
         }
         let this = cx.weak_entity();
@@ -3135,8 +3156,26 @@ impl NewDownloadView {
             .children(remaining.map(|text| field_hint(text, cx)))
             .children(route_issue.map(|text| field_error(text, cx)))
             .children(options_issue.map(|text| field_error(text, cx)))
-            .child(self.render_urls(cx))
-            .children(self.render_file_card(window, cx))
+            .children(self.render_recording_switch(cx))
+            .when_some(self.recording_url.as_ref(), |form, input| {
+                form.child(self.render_recording_url(input, cx)).when(
+                    self.recording_header_conflict(cx),
+                    |form| {
+                        form.child(field_error(
+                            format!(
+                                "{}: {} (Range / If-Range)",
+                                self.strings.headers,
+                                self.translator.read(cx).text("localServiceInvalidArgument")
+                            ),
+                            cx,
+                        ))
+                    },
+                )
+            })
+            .when(self.recording_url.is_none(), |form| {
+                form.child(self.render_urls(cx))
+                    .children(self.render_file_card(window, cx))
+            })
             .child(self.render_save_dir(cx))
             .children(
                 (self.offline || self.target_entry().is_none() || !advanced.is_empty())
@@ -3223,7 +3262,11 @@ impl NewDownloadView {
                         .disabled(!enabled)
                         .button(
                             Button::new("new-download-start-main")
-                                .label(self.strings.format_start(self.entries.len()))
+                                .label(if self.recording_url.is_some() {
+                                    self.strings.record_http_flv.clone()
+                                } else {
+                                    self.strings.format_start(self.entries.len())
+                                })
                                 .control(cx)
                                 .tooltip(self.strings.format_start_tooltip(&start_queue))
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {

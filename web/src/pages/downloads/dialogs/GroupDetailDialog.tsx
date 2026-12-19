@@ -1,7 +1,7 @@
 import { useByteFormatter } from '../../../lib/fileSizeUnits'
 // 任务组详情：概览 + 成员表（暂停 / 继续 / 重试失败 / 删除）。对应 GPUI `pages/group_detail.rs`。
 
-import { Copy, Download, MoreHorizontal, Pause, Play, RotateCw, Trash2 } from 'lucide-react'
+import { Copy, Download, MoreHorizontal, Pause, Play, RotateCw, Square, Trash2 } from 'lucide-react'
 import { useEffect, useMemo } from 'react'
 import { useT } from '../../../i18n'
 import { TASK_STATUS, downloadTaskFile, rpc, useDaemon, useTasks, useTasksLoading } from '../../../lib/rpc'
@@ -11,6 +11,8 @@ import { toastRpcError } from '../../../lib/rpcToast'
 import { copyText } from '../../../lib/copy'
 import type { MenuEntry } from '../../../ui'
 import { closeGroupDetail } from './store'
+import { useDaemonReady } from '../statusbar/widget'
+import { knownRecording } from '../model/task'
 import { localizeTaskError } from '../model/taskError'
 import { formatBytes } from './utils'
 
@@ -215,6 +217,7 @@ const STATUS_COLOR: Record<number, string> = {
 
 function MemberTable({ members }: { members: readonly TaskDto[] }) {
   const t = useT()
+  const connected = useDaemonReady()
   return (
     <div className="rounded-md border border-hairline">
       <div className="hidden grid-cols-[minmax(0,1fr)_84px_150px_110px_36px] items-center gap-3 border-b border-hairline px-3 py-1.5 text-caption font-medium text-text-tertiary desktop:grid">
@@ -225,17 +228,19 @@ function MemberTable({ members }: { members: readonly TaskDto[] }) {
         <span />
       </div>
       {members.map((task) => (
-        <MemberRow key={task.taskId} task={task} />
+        <MemberRow key={task.taskId} task={task} connected={connected} />
       ))}
     </div>
   )
 }
 
-function MemberRow({ task }: { task: TaskDto }) {
+function MemberRow({ task, connected }: { task: TaskDto; connected: boolean }) {
   const fmtBytes = useByteFormatter(formatBytes)
   const t = useT()
   const done = task.status === TASK_STATUS.completed
-  const status = t(done && task.duplicateDownload ? 'statusDuplicateDownload' : statusKey(task.status))
+  const active = connected && (task.status === TASK_STATUS.downloading || task.status === TASK_STATUS.preparing)
+  const recording = useDaemon((daemon) => active && knownRecording(daemon.taskRuntime[task.taskId]?.recording), false)
+  const status = t(recording ? 'liveRecording' : done && task.duplicateDownload ? 'statusDuplicateDownload' : statusKey(task.status))
   const progress = done ? 1 : task.totalBytes > 0 ? Math.min(1, task.downloadedBytes / task.totalBytes) : null
   const percent = progress === null ? '' : `${Math.round(progress * 100)}%`
   const size = task.totalBytes > 0 ? fmtBytes(task.totalBytes) : '—'
@@ -249,8 +254,8 @@ function MemberRow({ task }: { task: TaskDto }) {
   }
 
   let action: { label: string; icon: typeof Play; run: () => void } | null = null
-  if (task.status === TASK_STATUS.downloading || task.status === TASK_STATUS.pending) {
-    action = { label: t('pause'), icon: Pause, run: () => void act(() => rpc.daemon.task.pause({ taskId: task.taskId })) }
+  if (recording || task.status === TASK_STATUS.downloading || task.status === TASK_STATUS.pending) {
+    action = { label: t(recording ? 'stopAndSaveRecording' : 'pause'), icon: recording ? Square : Pause, run: () => void act(() => rpc.daemon.task.pause({ taskId: task.taskId })) }
   } else if (task.status === TASK_STATUS.paused) {
     action = { label: t('resume'), icon: Play, run: () => void act(() => rpc.daemon.task.resume({ taskId: task.taskId })) }
   } else if (task.status === TASK_STATUS.error) {

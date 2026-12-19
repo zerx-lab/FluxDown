@@ -361,7 +361,8 @@ impl DaemonService {
                     fluxdown_engine_protocol::task_speed_history_to_dto(query.task_id, history)
                 }))
             }
-            method::DAEMON_TASK_CREATE => self.create_task(params).await,
+            method::DAEMON_TASK_CREATE => self.create_task(params, false).await,
+            method::DAEMON_TASK_RECORD_FLV => self.create_task(params, true).await,
             method::DAEMON_TASK_CREATE_FROM_TORRENT => {
                 #[cfg(feature = "bt")]
                 {
@@ -2371,6 +2372,7 @@ impl DaemonService {
             .execute(ActorOperation::CreateTask {
                 request: Box::new(request),
                 torrent_file_bytes: bytes,
+                record_flv: false,
                 fresh_download: false,
                 hls_hint: false,
                 hint_file_size: 0,
@@ -2420,9 +2422,45 @@ impl DaemonService {
         })
     }
 
-    async fn create_task(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {
+    async fn create_task(
+        &self,
+        params: Option<Value>,
+        record_flv: bool,
+    ) -> Result<Value, RpcErrorObject> {
         let params = parse_params::<DaemonCreateTaskParams>(params)?;
         self.demo_guard(&params.request.url)?;
+        if record_flv {
+            validate_recording_headers(&params)?;
+        }
+        if record_flv
+            && (params.torrent_blob_id.is_some()
+                || params.request.torrent_b64.is_some()
+                || params.request.audio_url.is_some()
+                || params.hls_hint
+                || params.unattended
+                || params.browser_source.is_some()
+                || !params.request.checksum.is_empty()
+                || params.request.body.is_some()
+                || params
+                    .request
+                    .method
+                    .as_deref()
+                    .is_some_and(|m| !m.eq_ignore_ascii_case("GET"))
+                || !params
+                    .request
+                    .url
+                    .split_once("://")
+                    .is_some_and(|(scheme, rest)| {
+                        !rest.is_empty()
+                            && (scheme.eq_ignore_ascii_case("http")
+                                || scheme.eq_ignore_ascii_case("https"))
+                    }))
+        {
+            return Err(invalid_argument(
+                "request",
+                "recording requires one direct HTTP(S) GET",
+            ));
+        }
         if params.torrent_blob_id.is_some()
             || params.request.torrent_b64.is_some()
             || params.request.audio_url.is_some()
@@ -2453,6 +2491,7 @@ impl DaemonService {
             .actor
             .execute(ActorOperation::CreateTask {
                 request: Box::new(params.request),
+                record_flv,
                 torrent_file_bytes: bytes,
                 hint_file_size: params.hint_file_size.filter(|size| *size > 0).unwrap_or(0),
                 hls_hint: params.hls_hint,
@@ -3657,6 +3696,21 @@ fn require_local_agent(is_local_agent: bool) -> Result<(), RpcErrorObject> {
     }
 }
 
+fn validate_recording_headers(params: &DaemonCreateTaskParams) -> Result<(), RpcErrorObject> {
+    if params.request.headers.as_ref().is_some_and(|headers| {
+        headers.keys().any(|name| {
+            name.trim().eq_ignore_ascii_case("range")
+                || name.trim().eq_ignore_ascii_case("if-range")
+        })
+    }) {
+        return Err(invalid_argument(
+            "headers",
+            "HTTP-FLV recording does not support Range or If-Range",
+        ));
+    }
+    Ok(())
+}
+
 fn invalid_argument(field: &str, message: &str) -> RpcErrorObject {
     RpcErrorObject::application(
         message,
@@ -3817,6 +3871,21 @@ mod tests {
         DaemonService, QueueScheduleParams, match_site_auth, validate_create_tasks,
         validate_queue_schedule, validate_queue_stop,
     };
+
+    #[test]
+    fn recording_range_headers_report_invalid_argument_before_creation() {
+        for name in ["rAnGe", "IF-RANGE", " If-Range "] {
+            let params = serde_json::from_value(json!({
+                "request": {"url": "https://example.test/live", "headers": {(name): "bytes=5-"}}
+            }))
+            .expect("valid creation envelope");
+            let error = super::validate_recording_headers(&params).expect_err("partial stream");
+            assert_eq!(
+                serde_json::to_value(error.data).expect("serialize rejection"),
+                json!({"code": "invalidArgument", "retryable": false, "field": "headers"})
+            );
+        }
+    }
 
     #[test]
     fn change_url_rejections_keep_distinct_rpc_causes() {

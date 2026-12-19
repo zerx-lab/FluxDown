@@ -73,6 +73,7 @@ mod task_edit;
 /// actor 领域操作。
 pub enum ActorOperation {
     CreateTask {
+        record_flv: bool,
         request: Box<CreateTaskRequest>,
         torrent_file_bytes: Vec<u8>,
         hint_file_size: i64,
@@ -1467,6 +1468,7 @@ async fn execute_operation(
 ) -> Result<ActorResult, ActorError> {
     match operation {
         ActorOperation::CreateTask {
+            record_flv,
             request,
             mut torrent_file_bytes,
             hint_file_size,
@@ -1508,6 +1510,7 @@ async fn execute_operation(
                     referrer: request.referrer,
                     hint_file_size,
                     hls_hint,
+                    record_flv,
                     name_hint,
                     name_is_hint,
                     browser_source: browser_source.and_then(|source| {
@@ -4109,7 +4112,7 @@ fn restart_file_error(error: fluxdown_engine::downloader::DownloadError) -> Acto
 fn boost_error(error: BoostError) -> ActorError {
     match error {
         BoostError::NotFound => ActorError::NotFound,
-        BoostError::Completed | BoostError::Ended => {
+        BoostError::Completed | BoostError::Ended | BoostError::Recording => {
             ActorError::TaskStateConflict(error.to_string())
         }
         BoostError::Db(error) => ActorError::Operation(format!("{error:#}")),
@@ -4671,6 +4674,7 @@ mod tests {
             crate::event_hub::DaemonEventHub::new(fluxdown_protocol::DaemonSnapshot::default(), 32);
         let magnet = "magnet:?xt=urn:btih:da39a3ee5e6b4b0d3255bfef95601890afd80709&dn=t";
         let create = |url: &str, torrent: Vec<u8>| ActorOperation::CreateTask {
+            record_flv: false,
             request: Box::new(
                 serde_json::from_value(serde_json::json!({ "url": url })).expect("create request"),
             ),

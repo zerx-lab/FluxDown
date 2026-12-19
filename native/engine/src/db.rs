@@ -19,10 +19,12 @@ use crate::rss::model::{RssItemInfo, RssItemStatus, RssSourceInfo};
 mod bt_guard;
 #[cfg(any(target_os = "ios", all(test, unix)))]
 mod ios_paths;
+mod recording;
 pub use bt_guard::{
     BT_GUARD_EVENT_RING, BtGuardBatch, BtGuardEntryOp, BtGuardEntryQuery, BtGuardEntryRow,
     BtGuardEventQuery, BtGuardEventRow, BtGuardLedgerRow, BtGuardPrune, BtGuardStrikeRow,
 };
+pub(crate) use recording::RecordingChange;
 
 const RSS_TASK_REMOVED: &str = "task_removed";
 const CONFIG_UPSERT: &str = "INSERT INTO config (key, value) VALUES ($1, $2)
@@ -164,7 +166,10 @@ macro_rules! select_cleanup_tasks {
     ($where_clause:literal) => {
         concat!(
             "SELECT id, save_dir, file_name, url, status, downloaded_bytes,
-                    exists_decision, file_missing, http_partial_name, audio_partial_name, audio_output_name, ",
+                    exists_decision, file_missing, http_partial_name, audio_partial_name, audio_output_name,
+                    record_flv,
+                    (SELECT value FROM config WHERE key = 'hls_resume_' || tasks.id) AS main_resume,
+                    (SELECT value FROM config WHERE key = 'hls_audio_resume_' || tasks.id) AS audio_resume, ",
             resume_checkpoint_sql!("tasks.id"),
             " AS has_checkpoint FROM tasks ",
             $where_clause
@@ -204,6 +209,9 @@ pub(crate) struct DeletionTask {
     pub status: i32,
     pub downloaded_bytes: i64,
     pub has_checkpoint: bool,
+    pub record_flv: bool,
+    pub main_resume: Option<String>,
+    pub audio_resume: Option<String>,
     pub file_clear_state: FileClearState,
     pub unowned_path: bool,
     pub http_partial_name: String,
@@ -223,6 +231,9 @@ impl DeletionTask {
             status: row.try_get("status")?,
             downloaded_bytes: row.try_get("downloaded_bytes")?,
             has_checkpoint: row.try_get::<i32, _>("has_checkpoint")? != 0,
+            record_flv: row.try_get::<i32, _>("record_flv")? != 0,
+            main_resume: row.try_get("main_resume")?,
+            audio_resume: row.try_get("audio_resume")?,
             file_clear_state: match row.try_get::<i32, _>("file_missing")? {
                 2 => FileClearState::Cleared,
                 3 => FileClearState::Pending,
@@ -1024,6 +1035,7 @@ pub struct Db {
     activity_lock: Arc<tokio::sync::Mutex<()>>,
     // Serializes a verified link with download finalizers that replace existing files.
     reuse_publication: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) recording_claims: crate::recording::Claims,
     pub(crate) intermediate_outputs:
         Arc<crate::download_manager::content_reuse::IntermediateOutputs>,
     pub(crate) moving_outputs: Arc<crate::download_manager::content_reuse::IntermediateOutputs>,
@@ -1177,12 +1189,13 @@ fn task_from_row(row: &AnyRow) -> Result<TaskInfo, sqlx::Error> {
         properties: serde_json::from_str(row.try_get::<&str, _>("edit_properties")?)
             .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
         html_only: row.try_get::<i32, _>("html_only")? != 0,
+        record_flv: row.try_get::<i32, _>("record_flv")? != 0,
         hls_hint: row.try_get::<i32, _>("hls_hint")? != 0,
         request_method: row.try_get("request_method").unwrap_or_default(),
     })
 }
 
-const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, is_directory, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, edit_properties, html_only, hls_hint, exists_decision, request_method, offline_failure_revision";
+const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, is_directory, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, edit_properties, html_only, hls_hint, record_flv, exists_decision, request_method, offline_failure_revision";
 
 /// 新建任务的完整落库行（[`Db::insert_new_tasks`]）。
 ///
@@ -1233,6 +1246,7 @@ pub struct NewTaskRow<'a> {
     pub bt_first_last_pieces_first: bool,
     pub(crate) html_only: bool,
     pub(crate) hls_hint: bool,
+    pub(crate) record_flv: bool,
     pub(crate) edit_properties: Option<&'a str>,
     pub(crate) inline_credentials: Option<&'a crate::auth::AuthProfile>,
 }
@@ -1758,6 +1772,7 @@ impl Db {
             activity_lock: Arc::new(tokio::sync::Mutex::new(())),
             event_order_gate: Arc::new(tokio::sync::Mutex::new(())),
             reuse_publication: Arc::default(),
+            recording_claims: Default::default(),
             intermediate_outputs: Arc::default(),
             moving_outputs: Arc::default(),
             #[cfg(feature = "plugins")]
@@ -2179,6 +2194,8 @@ impl Db {
             .await?;
         self.add_column_if_missing("tasks", "html_only", "INTEGER NOT NULL DEFAULT 0")
             .await?;
+        self.add_column_if_missing("tasks", "record_flv", "INTEGER NOT NULL DEFAULT 0")
+            .await?;
         self.add_column_if_missing("tasks", "hls_hint", "INTEGER NOT NULL DEFAULT 0")
             .await?;
         self.add_column_if_missing("tasks", "manifest_singleton", "INTEGER NOT NULL DEFAULT 0")
@@ -2392,9 +2409,9 @@ impl Db {
                  created_at, proxy_url, queue_id, checksum, ignore_tls_errors, queue_order, cookies, referrer, \
                  extra_headers, origin_url, audio_url, resolver_plugin_id, group_id, resolver_item, unattended, \
                  bt_selected_files, resolver_choice_pending, category_route, request_method, \
-                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, hls_hint, manifest_singleton) \
+                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, hls_hint, manifest_singleton, record_flv) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, \
-                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33)",
+                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)",
             )
             .bind(row.id)
             .bind(row.url)
@@ -2429,6 +2446,7 @@ impl Db {
             .bind(edit_properties)
             .bind(i32::from(row.hls_hint))
             .bind(i32::from(row.manifest_singleton))
+            .bind(i32::from(row.record_flv))
             .execute(&mut *tx)
             .await?;
             if let Some(profile) = row.inline_credentials {
@@ -2778,8 +2796,9 @@ impl Db {
         status: i32,
         error_message: &str,
     ) -> Result<(), DbError> {
-        self.write_task_status(id, status, error_message, None)
+        self.write_task_status(id, status, error_message, None, false)
             .await
+            .map(|_| ())
     }
 
     pub(crate) async fn record_dash_failure(
@@ -2788,7 +2807,18 @@ impl Db {
         error_message: &str,
         failed_audio: bool,
     ) -> Result<(), DbError> {
-        self.write_task_status(id, 4, error_message, Some(failed_audio))
+        self.write_task_status(id, 4, error_message, Some(failed_audio), false)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn stop_unfinished(
+        &self,
+        id: &str,
+        status: i32,
+        message: &str,
+    ) -> Result<bool, DbError> {
+        self.write_task_status(id, status, message, None, true)
             .await
     }
 
@@ -2798,11 +2828,12 @@ impl Db {
         status: i32,
         error_message: &str,
         failed_audio: Option<bool>,
-    ) -> Result<(), DbError> {
+        unfinished_only: bool,
+    ) -> Result<bool, DbError> {
         // Store attribution with the terminal status, never as a live hint
         // that could outlast the failure revision. Zero means unattributed.
         let failure_audio = failed_audio.map_or(0_i32, |audio| if audio { 1 } else { -1 });
-        sqlx::query(
+        let outcome = sqlx::query(
             "UPDATE tasks SET status = $1, error_message = $2,
                  offline_failure_revision = CASE
                      WHEN unattended <> 0 AND $1 = 4 AND (status <> 4 OR error_message <> $2
@@ -2819,18 +2850,18 @@ impl Db {
                      ELSE completed_at
                  END,
                  file_hash = CASE WHEN $1 IN (0, 1, 5) THEN '' ELSE file_hash END
-             WHERE id = $4",
+             WHERE id = $4 AND ($6 = 0 OR status <> 3)",
         )
         .bind(status)
         .bind(error_message)
         .bind(chrono_now())
         .bind(id)
         .bind(failure_audio)
+        .bind(i32::from(unfinished_only))
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(outcome.rows_affected() != 0)
     }
-
     /// Persist the observed kind of the primary artifact without probing during rendering.
     pub async fn update_task_directory(&self, id: &str, is_directory: bool) -> Result<(), DbError> {
         sqlx::query("UPDATE tasks SET is_directory = $1 WHERE id = $2 AND is_directory <> $1")
@@ -3881,7 +3912,7 @@ impl Db {
     /// 内存比较比逐条查询更省 round-trip。
     pub async fn active_task_urls(&self) -> Result<Vec<(String, String)>, DbError> {
         let rows =
-            sqlx::query("SELECT id, url FROM tasks WHERE status IN (0, 1, 2, 5) AND html_only = 0")
+            sqlx::query("SELECT id, url FROM tasks WHERE status IN (0, 1, 2, 5) AND html_only = 0 AND record_flv = 0")
                 .fetch_all(&self.pool)
                 .await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -4954,7 +4985,6 @@ impl Db {
     }
 
     /// Commit a recovery record before the caller discards filesystem proof.
-    #[cfg(feature = "bt")]
     pub(crate) async fn set_config_durable(&self, key: &str, value: &str) -> Result<(), DbError> {
         let mut write = self.durable_storage_write().await?;
         let query = sqlx::query(CONFIG_UPSERT).bind(key).bind(value);

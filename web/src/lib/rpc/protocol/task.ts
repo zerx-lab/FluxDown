@@ -112,6 +112,8 @@ export interface TaskDto {
   status: number;
   /** 自动 SHA-256 去重复用了已有文件；缺省 false，任务仍为已完成。 */
   duplicateDownload: boolean;
+  /** Persistent HTTP-FLV intent; omitted for ordinary tasks. Not a live status signal. */
+  recordFlv?: boolean;
   downloadedBytes: number;
   totalBytes: number;
   errorMessage: string;
@@ -219,6 +221,8 @@ export interface TaskRuntimeDto {
   segments: TaskSegmentDto[];
   /** HLS 点播媒体分片计数；直播与旧主机不提供。 */
   hlsFragments?: { written: number; total: number } | null;
+  /** Active recording protocol: hls, flv or dash. Unknown values are not recording evidence. */
+  recording?: string | null;
   /** 实时累计（含在途）；null = 该协议/路径无归因。 */
   sourceBytes?: TaskSourceBytesDto | null;
 }

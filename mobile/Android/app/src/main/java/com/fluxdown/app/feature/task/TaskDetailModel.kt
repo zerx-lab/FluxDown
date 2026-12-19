@@ -34,6 +34,7 @@ internal data class DetailModel(
     val boosted: Boolean,
 ) {
     val isTransferring: Boolean get() = task.status == TaskStatus.Downloading
+    val isRecording: Boolean get() = runtime?.isRecording(task.status) == true
     val showsMissingFileRedownload: Boolean get() = visual == TaskVisualState.Missing && task.canRedownload
     val hlsFragments get() = runtime?.hlsFragments?.takeIf { it.fraction != null }
     val progress: Float? get() = hlsFragments?.fraction ?: task.progress

@@ -90,6 +90,13 @@ struct RowText {
     func status(_ item: TaskItem, fields: Set<CardField>, queuePosition: Int = 0) -> StatusLine {
         let task = item.task
         if item.awaitingDecision { return StatusLine(text: t("fileConflictPending"), tone: .warning) }
+        if item.ring == .stop {
+            var text = t("liveRecording")
+            if fields.contains(.speed), item.speedDown > 0, let speed = Format.speed(item.speedDown, style: units) {
+                text += " · " + speed.description
+            }
+            return StatusLine(text: text, tone: .accent)
+        }
         switch item.visual {
         case .downloading:
             var parts: [String] = []
@@ -181,6 +188,7 @@ struct RowText {
     func ringAction(_ glyph: RingGlyph, isLocalHost: Bool) -> String {
         switch glyph {
         case .pause, .preparing: t("pause")
+        case .stop: t("stopAndSaveRecording")
         case .resume: t("resume")
         case .retry: t("mobileRetry")
         case .redownload: t("redownloadTask")

@@ -91,6 +91,34 @@ struct LocalHostSmokeTests {
         await FluxBridge.shutdownLocal()
     }
 
+    @Test func flvCreationDoesNotSilentlyUseOrdinaryCreate() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fluxdown-record-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = try await FluxBridge.openLocal(
+            dataDir: root.appendingPathComponent("data").path,
+            saveDir: root.appendingPathComponent("downloads").path,
+            deviceName: nil
+        )
+        var signals = host.signals.makeAsyncIterator()
+        if case .snapshot? = await signals.next() {
+            // A valid checksum is allowed for ordinary paused HTTP tasks, never for a recording.
+            let request = CreateTaskRequest(
+                url: "http://127.0.0.1/live", startPaused: true,
+                checksum: "sha256=" + String(repeating: "a", count: 64)
+            )
+            do {
+                _ = try await host.recordFlv(request)
+                Issue.record("Recording must reject checksums rather than create an ordinary task")
+            } catch {
+                #expect(error.code == .invalidArgument)
+            }
+        } else {
+            Issue.record("first signal must be a snapshot")
+        }
+        host.close()
+        await FluxBridge.shutdownLocal()
+    }
+
     @Test func configConflictCrossesTheBindingsAsTypedError() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("fluxdown-smoke-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }

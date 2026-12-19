@@ -35,6 +35,7 @@ const DEFAULTS = {
   fileMissing: false,
   isDirectory: false,
   duplicateDownload: false,
+  recordFlv: false,
   completedAt: '',
   fileHash: '',
   referrer: '',
@@ -112,6 +113,13 @@ describe('normalizeTask', () => {
     const set = normalizeTask(wire('t', { btDownloadLimitBps: 512_000, btSuperSeeding: true }))
     expect(set.btDownloadLimitBps).toBe(512_000)
     expect(set.btSuperSeeding).toBe(true)
+  })
+
+  test('FLV intent survives a task refresh even after recording stops; a suffix alone is not intent', () => {
+    const recorded = wire('recorded', { status: 3, recordFlv: true })
+    const ordinary = wire('ordinary', { status: 3, url: 'https://example.test/live.flv' })
+    const batch = normalizeDaemonEvent({ type: 'tasksChanged', data: [recorded, ordinary] as never })
+    expect(batch.type === 'tasksChanged' && batch.data.map((task) => task.recordFlv)).toEqual([true, false])
   })
 
   test('directory evidence survives normalization; older hosts never infer it from BT or a suffix', () => {

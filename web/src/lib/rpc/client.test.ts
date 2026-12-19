@@ -3,8 +3,9 @@ import { call, retryConnection, startConnection, stopConnection, subscribeServic
 import { rpc } from './methods'
 import { METHOD } from './protocol/method'
 import { rpcStore } from './store'
+import { describeUploadError } from '../rpcErrorText'
 
-type Request = { id: number; method: string }
+type Request = { id: number; method: string; params?: object }
 
 class MockWebSocket {
   static readonly CONNECTING = 0
@@ -252,6 +253,36 @@ describe('RPC connection lifecycle', () => {
     ws.reply('test.read', 'ok')
     expect(await next).toBe('ok')
     expect(rpcStore.peek().connection.phase).toBe('ready')
+  })
+
+  for (const error of [
+    { code: -32601, message: 'Method not found: daemon.task.recordFlv' },
+    { code: -32000, message: 'agent RPC failed', data: { code: 'unsupported', retryable: false } },
+  ]) {
+    test(`legacy recording rejection (${error.code}) shows the upgrade hint without falling back`, async () => {
+      const ws = start()
+      await ready(ws)
+      const baseline = ws.sent.length
+      const params = {
+        request: { url: 'https://example.test/live', saveDir: '/dl', queueId: 'later', startPaused: true, proxyUrl: 'direct://' },
+      }
+      const pending = rpc.daemon.task.recordFlv(params).catch((error: unknown) => error)
+      const request = ws.sent[baseline]
+      expect(request).toMatchObject({ method: 'daemon.task.recordFlv', params })
+      ws.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', id: request.id, error }) })
+      const failure = await pending
+      expect(failure).toMatchObject(error)
+      expect(describeUploadError(failure, (key) => key)).toBe('recordHttpFlvUnsupported')
+      expect(ws.sent.slice(baseline).map((item) => item.method)).toEqual(['daemon.task.recordFlv'])
+    })
+  }
+
+  test('unsupported ordinary creation does not suggest an FLV upgrade', async () => {
+    const ws = start()
+    await ready(ws)
+    const pending = rpc.daemon.task.create({ request: { url: 'https://example.test/a.flv' } }).catch((error: unknown) => error)
+    ws.fail(METHOD.DAEMON_TASK_CREATE, 'unsupported')
+    expect(describeUploadError(await pending, (key) => key)).toBe('localServiceActionFailed')
   })
 
   test('re-download still accepts a recreation receipt after the normal RPC deadline', async () => {

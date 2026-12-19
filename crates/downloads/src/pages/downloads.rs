@@ -1716,7 +1716,6 @@ impl DownloadView {
         {
             return;
         }
-        let task_id = key.task_id().to_owned();
         let current_name = self
             .controller
             .store()
@@ -1735,11 +1734,12 @@ impl DownloadView {
         });
         let dialog_input = input.clone();
         let this = cx.weak_entity();
+        let key = key.clone();
         window.open_dialog(cx, move |dialog, _, cx| {
             let content_input = dialog_input.clone();
             let ok_input = dialog_input.clone();
             let this = this.clone();
-            let task_id = task_id.clone();
+            let key = key.clone();
             let field_label = field_label.clone();
             dialog
                 .title(fluxdown_ui_components::dialog_title(title.clone(), cx))
@@ -1765,15 +1765,23 @@ impl DownloadView {
                     if file_name.is_empty() {
                         return false;
                     }
-                    let task_id = task_id.clone();
-                    // 页面释放后没有提交命令，不能让确认框报告成功。
+                    // 页面释放或任务已不可改名时，不能让确认框报告成功。
                     this.update(cx, |this, cx| {
+                        if !task_menu_facts_for(this.controller.store(), &key)
+                            .is_some_and(|facts| facts.can_rename())
+                        {
+                            return false;
+                        }
                         this.execute_commands(
-                            vec![DownloadsCommand::Rename { task_id, file_name }],
+                            vec![DownloadsCommand::Rename {
+                                task_id: key.task_id().to_owned(),
+                                file_name,
+                            }],
                             cx,
                         );
+                        true
                     })
-                    .is_ok()
+                    .is_ok_and(|submitted| submitted)
                 })
         });
         input.update(cx, |state, cx| state.focus(window, cx));

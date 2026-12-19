@@ -51,6 +51,7 @@ fn task_dto_json_carries_referrer() -> Result<(), serde_json::Error> {
         properties: Default::default(),
         html_only: false,
         hls_hint: false,
+        record_flv: false,
         request_method: String::new(),
     };
     let dto = fluxdown_engine_protocol::task_info_to_dto(info);
@@ -119,6 +120,7 @@ fn task_dto_json_carries_persisted_source_bytes() -> Result<(), serde_json::Erro
         properties: Default::default(),
         html_only: false,
         hls_hint: false,
+        record_flv: false,
         request_method: String::new(),
     };
     let dto = fluxdown_engine_protocol::task_info_to_dto(info);
@@ -140,9 +142,15 @@ fn runtime_dto_distinguishes_no_attribution_from_zero_attribution() -> Result<()
 {
     let unattributed = fluxdown_engine_protocol::task_runtime_to_dto(TaskRuntime::default());
     assert_eq!(unattributed.source_bytes, None);
+    assert!(
+        serde_json::to_value(&unattributed)?
+            .get("recording")
+            .is_none()
+    );
     assert!(serde_json::to_string(&unattributed)?.contains(r#""sourceBytes":null"#));
 
     let attributed = fluxdown_engine_protocol::task_runtime_to_dto(TaskRuntime {
+        recording: Some("dash"),
         source_bytes: Some(SourceBytes {
             cdn: 5,
             proxy: 0,
@@ -150,6 +158,7 @@ fn runtime_dto_distinguishes_no_attribution_from_zero_attribution() -> Result<()
         }),
         ..TaskRuntime::default()
     });
+    assert_eq!(serde_json::to_value(&attributed)?["recording"], "dash");
     assert_eq!(
         attributed.source_bytes,
         Some(fluxdown_protocol::TaskSourceBytesDto {

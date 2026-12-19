@@ -33,7 +33,7 @@
 //!   按 media sequence 只追加新分片,播放列表出现 ENDLIST / 用户暂停或取消 / 播放列表
 //!   连续拉取失败时,以已录内容走与点播相同的收尾(remux / 音轨 mux)定稿为完成文件
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -41,7 +41,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use reqwest::Client;
-use tokio::fs::{File, OpenOptions};
+use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, OnceCell, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -66,9 +66,11 @@ use crate::media_output::sibling_avoid;
 use crate::model::HlsQualityOption;
 use crate::naming::{extract_from_url, sanitize_filename};
 use crate::output;
+use crate::recording::{Control, journal, store::Track};
 use crate::selection::SelectionOutcome;
 use crate::transfer_activity::{TaskRuntime, TransferTracker};
 
+mod live_resume;
 mod resume;
 mod root;
 mod size_estimate;
@@ -94,6 +96,7 @@ fn hls_runtime(
         total_bytes: 0,
         segments: Vec::new(),
         hls_fragments: fragments,
+        recording: fragments.is_none().then_some("hls"),
         source_bytes: None,
     }
 }
@@ -569,6 +572,8 @@ pub struct HlsSegment {
     /// 绝对 media sequence(播放列表 `MEDIA-SEQUENCE` + 位置);过滤分片后仍保持
     /// 原值,AES-128 隐式 IV 与直播游标都依赖它。
     pub sequence: u64,
+    /// An unavailable parent still occupies its absolute sequence number.
+    gap: bool,
     timing: resume::SegmentTiming,
 }
 
@@ -735,6 +740,33 @@ fn parse_m3u8_bytes(base_url: &str, bytes: &[u8]) -> Result<M3u8Content, Downloa
         }
         m3u8_rs::Playlist::MediaPlaylist(media) => {
             let media_sequence = media.media_sequence;
+            // m3u8-rs ignores delta updates. The omitted prefix may contain
+            // sticky key/map/range state, not just a count of skipped URIs.
+            let mut partial = false;
+            let mut explicit_sequence = false;
+            for line in bytes.split(|&b| b == b'\n').map(<[u8]>::trim_ascii) {
+                if let Some(raw) = line.strip_prefix(b"#EXT-X-MEDIA-SEQUENCE:") {
+                    if explicit_sequence
+                        || std::str::from_utf8(raw)
+                            .ok()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            != Some(media_sequence)
+                    {
+                        return Err(DownloadError::Other("Invalid HLS media sequence".into()));
+                    }
+                    explicit_sequence = true;
+                }
+                if line.starts_with(b"#EXT-X-SKIP:") {
+                    return Err(DownloadError::Other(
+                        "HLS delta playlist requires a full snapshot".into(),
+                    ));
+                }
+                partial |=
+                    line.starts_with(b"#EXT-X-PART:") || line.starts_with(b"#EXT-X-PRELOAD-HINT:");
+            }
+            media_sequence
+                .checked_add(media.segments.len() as u64)
+                .ok_or_else(|| DownloadError::Other("HLS media sequence overflow".into()))?;
             let live = !media.end_list
                 && !matches!(media.playlist_type, Some(m3u8_rs::MediaPlaylistType::Vod));
             let mut total_duration: f32 = 0.0;
@@ -879,7 +911,8 @@ fn parse_m3u8_bytes(base_url: &str, bytes: &[u8]) -> Result<M3u8Content, Downloa
                     bitrate_kbps: current_bitrate.filter(|_| byte_range.is_none()),
                     discontinuity: seg.discontinuity,
                     map: current_map.clone(),
-                    sequence: media_sequence.saturating_add(segments.len() as u64),
+                    sequence: media_sequence + segments.len() as u64,
+                    gap: seg.unknown_tags.iter().any(|tag| tag.tag == "X-GAP"),
                     timing: resume::SegmentTiming {
                         start,
                         discontinuity_sequence,
@@ -889,7 +922,8 @@ fn parse_m3u8_bytes(base_url: &str, bytes: &[u8]) -> Result<M3u8Content, Downloa
                 start += f64::from(seg.duration);
             }
 
-            if segments.is_empty() {
+            let empty_snapshot = live && partial || media.end_list && media.target_duration != 0;
+            if segments.is_empty() && !empty_snapshot {
                 return Err(DownloadError::Other(
                     "M3U8 media playlist has no segments".to_string(),
                 ));
@@ -983,56 +1017,44 @@ async fn fetch_key_with_retry(
     ctx: &HlsRequestCtx<'_>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<u8>, RequestFailure> {
-    let mut attempts = 0u32;
+    let mut attempt = 0;
     loop {
-        match fetch_key_once(client, key_uri, ctx, cancel).await {
-            Ok(key) => return Ok(key),
-            Err(fatal @ RequestFailure::Fatal(_)) => return Err(fatal),
-            Err(RequestFailure::Retryable(DownloadError::Cancelled)) => {
-                return Err(DownloadError::Cancelled.into());
+        attempt += 1;
+        // A 200 with a transient empty/truncated body still has the same retry
+        // budget. An exhausted malformed key is not a recoverable network gap.
+        let (error, malformed) = match ctx.fetch_small(client, key_uri, cancel).await {
+            Ok(response) if response.body.len() == AES_BLOCK_SIZE => {
+                return Ok(response.body.to_vec());
             }
-            Err(RequestFailure::Retryable(e)) => {
-                attempts += 1;
-                if attempts >= MAX_RETRIES {
-                    return Err(DownloadError::Other(format!(
-                        "HLS key fetch failed after {} attempts: {}",
-                        MAX_RETRIES, e
-                    ))
-                    .into());
-                }
-                log_info!(
-                    "[hls-download] key {} attempt {}/{} failed: {}",
-                    key_uri,
-                    attempts,
-                    MAX_RETRIES,
-                    e
-                );
-                let delay = RETRY_BASE_DELAY * 2u32.saturating_pow(attempts - 1);
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err(DownloadError::Cancelled.into()),
-                    _ = tokio::time::sleep(delay) => {}
-                }
+            Ok(response) => (
+                DownloadError::Other(format!(
+                    "AES-128 key must be 16 bytes, got {} bytes",
+                    response.body.len()
+                )),
+                true,
+            ),
+            Err(RequestFailure::Retryable(error)) if !matches!(error, DownloadError::Cancelled) => {
+                (error, false)
             }
+            Err(error) => return Err(error),
+        };
+        if attempt >= MAX_RETRIES {
+            let failure = DownloadError::Other(format!(
+                "HLS key fetch failed after {attempt} attempts: {error}"
+            ));
+            return Err(if malformed {
+                RequestFailure::Fatal(failure)
+            } else {
+                RequestFailure::Retryable(failure)
+            });
+        }
+        log_info!("[hls-download] key attempt {attempt}/{MAX_RETRIES} failed: {error}");
+        let delay = RETRY_BASE_DELAY * 2u32.saturating_pow(attempt - 1);
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(DownloadError::Cancelled.into()),
+            _ = tokio::time::sleep(delay) => {}
         }
     }
-}
-
-async fn fetch_key_once(
-    client: &Client,
-    key_uri: &str,
-    ctx: &HlsRequestCtx<'_>,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Result<Vec<u8>, RequestFailure> {
-    let body = ctx.fetch_small(client, key_uri, cancel).await?.body;
-    if body.len() != 16 {
-        return Err(DownloadError::Other(format!(
-            "AES-128 key must be 16 bytes, got {} bytes from {}",
-            body.len(),
-            key_uri
-        ))
-        .into());
-    }
-    Ok(body.to_vec())
 }
 
 /// Parse an IV hex string (e.g. "0x1234abcd...") into 16 bytes.
@@ -1303,34 +1325,85 @@ fn decrypt_segment(
 ///
 /// `discard` 只属于本次运行；与普通停止不同，取消它会阻止直播定稿。
 pub async fn run_hls_download(
-    params: DownloadParams,
+    mut params: DownloadParams,
     discard: &CancellationToken,
 ) -> Option<DownloadParams> {
-    run_hls_download_with_root(params, discard, RootRequest::Fetch(None)).await
+    // Legacy callers only have tokens. Latch the reason before interrupting
+    // reads, and keep observing deletion while a requested save drains.
+    let control = Control::new(&params.task_id);
+    let stop = std::mem::take(&mut params.cancel_token);
+    let reads = params.cancel_token.clone();
+    let run = run_hls_download_with_root(params, &control, RootRequest::Fetch(None));
+    tokio::pin!(run);
+    let mut stopped = false;
+    let mut fallback = loop {
+        tokio::select! {
+            biased;
+            _ = discard.cancelled() => {
+                control.delete();
+                reads.cancel();
+                break run.await;
+            }
+            _ = stop.cancelled(), if !stopped => {
+                stopped = true;
+                control.save();
+                reads.cancel();
+            }
+            result = &mut run => break result,
+        }
+    };
+    if let Some(params) = &mut fallback {
+        params.cancel_token = stop;
+    }
+    fallback
+}
+
+#[derive(Debug)]
+struct HlsOutput {
+    total: i64,
+    path: Arc<Path>,
+    delivery: Option<journal::Delivery>,
+}
+
+async fn finish_output(
+    p: &DownloadParams,
+    output: HlsOutput,
+) -> Result<(i64, Option<(String, i64)>), DownloadError> {
+    let replaced =
+        crate::downloader::finalize_output(p, ProtocolKind::Hls, Some(output.path)).await?;
+    let recording = output.delivery.is_some();
+    if let Some(delivery) = output.delivery {
+        // A plugin or category route may have moved the output without changing its name.
+        let task =
+            p.db.load_task_by_id(&p.task_id)
+                .await?
+                .ok_or_else(live_resume::conflict)?;
+        let actual = Path::new(&task.save_dir).join(&task.file_name);
+        journal::landed(&p.db, &p.task_id, delivery, &actual).await?;
+        let bytes = replaced.as_ref().map_or(output.total, |(_, size)| *size);
+        if task.total_bytes != bytes {
+            p.db.update_task_file_info(&p.task_id, &task.file_name, bytes)
+                .await?;
+        }
+        if task.downloaded_bytes != bytes {
+            p.db.update_task_progress(&p.task_id, bytes).await?;
+        }
+    }
+    p.db.update_task_status(&p.task_id, 3, "").await?;
+    if recording && let Err(error) = journal::reconcile(&p.db, &p.task_id).await {
+        crate::logger::report_warning("hls-download", "retire delivery", &error);
+    }
+    Ok((output.total, replaced))
 }
 
 pub(crate) async fn run_hls_download_with_root(
     mut params: DownloadParams,
-    discard: &CancellationToken,
+    control: &Control,
     root: RootRequest<'_>,
 ) -> Option<DownloadParams> {
     let task_id_log = params.task_id.clone();
-    let result = run_hls_download_inner(&mut params, discard, root).await;
-    let result = match result {
-        // 完成前先跑插件后处理(未声明 finalize 阶段时零调用)与分类目录复核;成功后才写
-        // 状态 3。转封装已在 inner 内完成,复核看到的是最终的 `.mp4` / `.ts`。
-        Ok((total, landed)) => {
-            match crate::downloader::finalize_output(&params, ProtocolKind::Hls, Some(landed)).await
-            {
-                Ok(replaced) => params
-                    .db
-                    .update_task_status(&params.task_id, 3, "")
-                    .await
-                    .map(|()| (total, replaced))
-                    .map_err(DownloadError::Db),
-                Err(error) => Err(error),
-            }
-        }
+    let result = match run_hls_download_inner(&mut params, control, root).await {
+        Ok(output) => finish_output(&params, output).await,
         Err(error) => Err(error),
     };
 
@@ -1384,12 +1457,14 @@ pub(crate) async fn run_hls_download_with_root(
         Err(e) => {
             let msg = e.to_string();
             crate::logger::report_error("hls-download", "run task", &e);
-            if let Err(db_error) = params.db.update_task_status(&params.task_id, 4, &msg).await {
-                crate::logger::report_error(
+            match params.db.stop_unfinished(&params.task_id, 4, &msg).await {
+                Ok(false) => return None,
+                Ok(true) => {}
+                Err(db_error) => crate::logger::report_error(
                     "hls-download",
                     "persist terminal error status",
                     &db_error,
-                );
+                ),
             }
 
             let (dl, total) = match params.db.load_task_by_id(&params.task_id).await {
@@ -1588,12 +1663,18 @@ fn should_write_init(last_written: Option<&MapKey>, current: Option<&MapKey>) ->
 
 async fn run_hls_download_inner(
     p: &mut DownloadParams,
-    discard: &CancellationToken,
+    control: &Control,
     root: RootRequest<'_>,
-) -> Result<(i64, Arc<Path>), DownloadError> {
+) -> Result<HlsOutput, DownloadError> {
+    if p.db.recording_journal(&p.task_id).await?.is_some() {
+        return Err(live_resume::conflict());
+    }
     tracing::info!(task_id = %p.task_id, resume = p.is_resume, "HLS task starting");
 
     // Transition to status=5 (preparing)
+    if p.cancel_token.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
     p.db.update_task_status(&p.task_id, 5, "").await?;
     if p.progress_tx
         .send(ProgressUpdate {
@@ -1617,24 +1698,29 @@ async fn run_hls_download_inner(
     let ffmpeg = ffmpeg_usable(candidate)
         .await
         .then(|| candidate.to_path_buf());
-    run_hls_download_with_ffmpeg(p, ffmpeg, discard, root).await
+    run_hls_download_with_ffmpeg(p, ffmpeg, control, root).await
 }
 
 async fn run_hls_download_with_ffmpeg(
     p: &mut DownloadParams,
     ffmpeg: Option<PathBuf>,
-    discard: &CancellationToken,
+    control: &Control,
     root: RootRequest<'_>,
-) -> Result<(i64, Arc<Path>), DownloadError> {
+) -> Result<HlsOutput, DownloadError> {
     // 续传检查点先于解析读取:(1) 据此沿用上次所选变体、不再重复弹窗并保证
     // 续传前后是同一画质;(2) 已有检查点说明此 URL 早已确认是 HLS,之后解析
     // 失败必须按真实错误上报,不能退回普通 HTTP 下载把清单文本当文件存下。
     let resume_seg_key = format!("hls_resume_{}", p.task_id);
-    let saved_checkpoint: Option<String> = if p.is_resume {
-        p.db.get_config(&resume_seg_key).await?
-    } else {
-        None
-    };
+    let saved_checkpoint = p.db.get_config(&resume_seg_key).await?;
+    let saved_audio = p.db.get_config(&audio_resume_key(&p.task_id)).await?;
+    let checkpoint = live_resume::Checkpoint::parse(saved_checkpoint.as_deref())?;
+    let audio_checkpoint = live_resume::Checkpoint::parse(saved_audio.as_deref())?;
+    if !p.is_resume && (saved_checkpoint.is_some() || saved_audio.is_some())
+        || saved_checkpoint.is_none()
+            && matches!(audio_checkpoint, live_resume::Checkpoint::Live(_))
+    {
+        return Err(live_resume::conflict());
+    }
     let saved_idx = saved_checkpoint
         .as_deref()
         .map_or(0, |checkpoint| parse_resume_checkpoint(checkpoint).0);
@@ -1697,9 +1783,13 @@ async fn run_hls_download_with_ffmpeg(
         variant_bitrate,
     ) = match content {
         M3u8Content::Master { variants } => {
-            let saved_match = saved_variant
-                .as_ref()
-                .and_then(|s| match_saved_variant(&variants, s));
+            let saved_match = checkpoint
+                .selected(&p.url, &variants, ffmpeg.is_some())?
+                .or_else(|| {
+                    saved_variant
+                        .as_ref()
+                        .and_then(|s| match_saved_variant(&variants, s))
+                });
             let variant_idx = match saved_match {
                 Some(i) => {
                     log_info!(
@@ -1886,10 +1976,37 @@ async fn run_hls_download_with_ffmpeg(
             VariantBitrate::default(),
         ),
     };
+    let recording = checkpoint.is_recording(live.is_some())?;
+    if recording {
+        if p.spec.method != reqwest::Method::GET || p.spec.body.is_some() || p.audio_url.is_some() {
+            return Err(DownloadError::Other(
+                "HLS recording requires a single HTTP(S) GET playlist".into(),
+            ));
+        }
+        // A versioned track authenticates source selectors and rendition on
+        // open. A legacy position cannot prove continuity across replacement.
+        let legacy = matches!(checkpoint, live_resume::Checkpoint::Legacy { .. })
+            || matches!(audio_checkpoint, live_resume::Checkpoint::Legacy { .. });
+        if abandon_resume
+            || replacing && legacy
+            || saved_audio.is_some() && (audio_uri.is_none() || saved_checkpoint.is_none())
+            || audio_uri.is_some() && saved_audio.is_none() && saved_idx != 0
+            || p.is_resume
+                && saved_checkpoint.is_none()
+                && p.db
+                    .load_task_by_id(&p.task_id)
+                    .await?
+                    .is_none_or(|row| row.downloaded_bytes != 0)
+        {
+            return Err(live_resume::conflict());
+        }
+    } else if audio_checkpoint.is_recording(false)? {
+        return Err(live_resume::conflict());
+    }
     tracing::info!(
         task_id = %p.task_id,
         segments = segments.len(),
-        live = live.is_some(),
+        live = recording,
         fragmented_mp4 = is_fmp4,
         separate_audio = audio_uri.is_some(),
         elapsed_ms = playlist_elapsed(),
@@ -1901,7 +2018,7 @@ async fn run_hls_download_with_ffmpeg(
     let mut segments = segments;
     let mut is_fmp4 = is_fmp4;
     let mut video_filter = String::new();
-    if live.is_none() {
+    if !recording {
         let (kept, fingerprint) = filter_vod_track(
             p,
             &task_ctx,
@@ -1920,9 +2037,7 @@ async fn run_hls_download_with_ffmpeg(
     }
 
     // 独立音轨的播放列表在创建任何文件之前解析:拿不到音轨就是真实失败,不能
-    // 静默退化成无声输出。直播视频搭配直播音轨时二者同步录制;点播视频搭配直播
-    // 音轨无法对齐(按点播下载只会得到快照),直接失败;直播视频搭配点播音轨时
-    // 丢弃音轨并留下 warning 活动。
+    // 静默退化成无声输出。直播两轨可独立出现 ENDLIST；点播不能只下载直播音轨的快照。
     let audio_playlist: Option<AudioPlaylist> = match audio_uri {
         Some(uri) => match parse_m3u8(&p.client, &uri, &root_ctx, &p.cancel_token)
             .await
@@ -1950,26 +2065,22 @@ async fn run_hls_download_with_ffmpeg(
                         ..
                     },
                 raw: audio_raw,
-            } => match (live.is_some(), audio_live) {
+            } => match (recording, audio_live) {
                 (false, true) => {
                     return Err(DownloadError::Other(
                         "HLS 独立音轨播放列表缺少 EXT-X-ENDLIST，无法下载".to_string(),
                     ));
                 }
-                (true, false) => {
-                    record_task_warning(
-                        &p.db,
-                        p.sink.as_ref(),
-                        &p.task_id,
-                        "直播流的独立音轨播放列表已有 EXT-X-ENDLIST，无法与直播视频同步录制；仅录制视频流，输出文件可能没有声音",
-                    )
-                    .await;
-                    None
-                }
                 _ => {
                     let mut audio_segments = audio_segments;
                     let mut filter = String::new();
-                    if !audio_live {
+                    if recording {
+                        if !matches!(audio_checkpoint, live_resume::Checkpoint::Fresh)
+                            && !audio_checkpoint.is_recording(audio_live)?
+                        {
+                            return Err(live_resume::conflict());
+                        }
+                    } else {
                         let (kept, fingerprint) = filter_vod_track(
                             p,
                             &task_ctx,
@@ -2007,9 +2118,10 @@ async fn run_hls_download_with_ffmpeg(
         None => None,
     };
 
-    if audio_playlist
-        .as_ref()
-        .is_some_and(|audio| audio.segments.is_empty())
+    if !recording
+        && audio_playlist
+            .as_ref()
+            .is_some_and(|audio| audio.segments.is_empty())
     {
         return Err(DownloadError::Other(
             "HLS audio playlist has no segments".into(),
@@ -2023,7 +2135,7 @@ async fn run_hls_download_with_ffmpeg(
         media_sequence
     );
 
-    if segment_count == 0 {
+    if !recording && segment_count == 0 {
         return Err(DownloadError::Other(
             "HLS playlist has no segments".to_string(),
         ));
@@ -2079,7 +2191,23 @@ async fn run_hls_download_with_ffmpeg(
     }
     output::ensure_parent(&temp_path).await?;
     let _audio_lease = if let Some(track) = &audio_track {
-        let legacy_checkpoint = p.is_resume && p.db.get_config(&track.resume_key).await?.is_some();
+        if recording {
+            let registered = p.db.audio_partial_name(&p.task_id).await?;
+            let expected = output::file_name(&track.temp_path)?;
+            if let live_resume::Checkpoint::Legacy { position, tag } = audio_checkpoint
+                && (tag != Some(track.tag.as_str())
+                    || output::regular_file_bytes(&track.temp_path).await? != Some(position.1))
+            {
+                return Err(live_resume::conflict());
+            }
+            if registered != expected
+                && (!registered.is_empty()
+                    || matches!(audio_checkpoint, live_resume::Checkpoint::Live(_)))
+            {
+                return Err(live_resume::conflict());
+            }
+        }
+        let legacy_checkpoint = saved_audio.is_some();
         Some(
             output::reserve_audio_partial(&p.db, &p.task_id, &track.temp_path, legacy_checkpoint)
                 .await?,
@@ -2089,10 +2217,13 @@ async fn run_hls_download_with_ffmpeg(
     };
 
     // 直播:没有总长度可言,从当前播放列表起持续录制,停止后按点播同一套收尾定稿。
-    if let Some(target_duration) = live {
+    if recording {
         return run_live_recording(
             p,
             LiveRecording {
+                rolling: live.is_some(),
+                checkpoint,
+                audio_checkpoint,
                 segments,
                 media_sequence,
                 target_duration,
@@ -2100,7 +2231,6 @@ async fn run_hls_download_with_ffmpeg(
                 is_fmp4,
                 playlist_raw: media_raw,
                 variant_tag: chosen_variant.as_ref().map(VariantId::encode),
-                abandon_resume,
                 replacing,
                 audio: audio_track,
                 ffmpeg,
@@ -2111,7 +2241,7 @@ async fn run_hls_download_with_ffmpeg(
                 resume_key: resume_seg_key,
                 spec,
             },
-            discard,
+            control,
         )
         .await;
     }
@@ -2212,6 +2342,7 @@ async fn run_hls_download_with_ffmpeg(
         replacing,
         retained,
         prepared_audio.is_some(),
+        None,
     )
     .await?;
     let transfer_started = std::time::Instant::now();
@@ -2701,7 +2832,7 @@ async fn run_hls_download_with_ffmpeg(
         tracing::debug!("download progress receiver closed");
     }
 
-    finalize_recording(
+    let (total, path) = finalize_recording(
         p,
         FinalizeInput {
             temp_path,
@@ -2710,14 +2841,19 @@ async fn run_hls_download_with_ffmpeg(
             audio_temp_path,
             ffmpeg,
             actual_name,
-            resume_key: resume_seg_key,
+            resume_key: Some(resume_seg_key),
             is_fmp4,
             downloaded_bytes,
             audio_bytes,
         },
         &p.cancel_token,
     )
-    .await
+    .await?;
+    Ok(HlsOutput {
+        total,
+        path,
+        delivery: None,
+    })
 }
 
 async fn begin_hls_transfer(
@@ -2726,6 +2862,7 @@ async fn begin_hls_transfer(
     replacing: bool,
     retained: i64,
     has_audio: bool,
+    live_runtime: Option<TaskRuntime>,
 ) -> Result<(), DownloadError> {
     if replacing {
         if !has_audio {
@@ -2735,10 +2872,17 @@ async fn begin_hls_transfer(
     }
     p.db.update_task_file_info(&p.task_id, actual_name, 0)
         .await?;
-    p.db.update_task_status(&p.task_id, 1, "").await?;
+    if live_runtime.is_some() {
+        if p.cancel_token.is_cancelled() || !p.db.start_prepared(&p.task_id).await? {
+            return Err(DownloadError::Cancelled);
+        }
+    } else {
+        p.db.update_task_status(&p.task_id, 1, "").await?;
+    }
     if p.progress_tx
         .send(ProgressUpdate {
             task_id: p.task_id.clone(),
+            runtime: live_runtime,
             downloaded_bytes: retained,
             status: 1,
             file_name: actual_name.to_owned(),
@@ -2760,8 +2904,8 @@ struct FinalizeInput {
     audio_temp_path: Option<PathBuf>,
     ffmpeg: Option<PathBuf>,
     actual_name: String,
-    /// 视频轨续传检查点的 config 键,收尾成功后清理。
-    resume_key: String,
+    /// Only VOD may retire its checkpoints here. Live delivery owns both until reconciliation.
+    resume_key: Option<String>,
     is_fmp4: bool,
     downloaded_bytes: i64,
     audio_bytes: i64,
@@ -2815,7 +2959,9 @@ async fn finalize_recording_inner(
     let _local_work = crate::transfer_activity::LocalWorkGuard::new(p.sink.clone());
 
     // Save final progress
-    let total_written = downloaded_bytes + audio_bytes;
+    let total_written = downloaded_bytes
+        .checked_add(audio_bytes)
+        .ok_or_else(live_resume::conflict)?;
     p.db.update_task_progress(&p.task_id, total_written).await?;
 
     // fMP4/CMAF(#682):`.ts` 临时文件里装的已是分片 MP4;经典 HLS 认不出时按 TS 处理
@@ -2853,8 +2999,13 @@ async fn finalize_recording_inner(
         StageOutcome::Product(product) => {
             let (path, size) =
                 crate::media_output::adopt_product(p, &save_dir, product, None, &avoid).await?;
-            discard_recording_temps(p, &temp_path, audio_temp_path.as_deref(), &resume_seg_key)
-                .await;
+            discard_recording_temps(
+                p,
+                &temp_path,
+                audio_temp_path.as_deref(),
+                resume_seg_key.as_deref(),
+            )
+            .await;
             send_output_frame(p, &path, size).await;
             return Ok((size, path));
         }
@@ -2877,7 +3028,7 @@ async fn finalize_recording_inner(
                 ffmpeg: ffmpeg_bin,
                 steps: &steps,
                 workspace: workspace.as_ref(),
-                video_resume_key: &resume_seg_key,
+                video_resume_key: resume_seg_key.as_deref(),
                 avoid: &avoid,
             },
             cancel,
@@ -2942,7 +3093,9 @@ async fn finalize_recording_inner(
         // path while remux is in progress, not unrelated reuse candidates.
         (chosen, publication.protect_intermediate(path))
     };
-    if let Err(error) = p.db.delete_config(&resume_seg_key).await {
+    if let Some(key) = &resume_seg_key
+        && let Err(error) = p.db.delete_config(key).await
+    {
         crate::logger::report_warning("hls-download", "remove_checkpoint", &error);
     }
     if chosen != actual_name {
@@ -3019,7 +3172,15 @@ async fn finalize_recording_inner(
                 // 这里只更新最终文件名；外层持久化完成状态后才发终帧。
                 send_output_frame(p, &converted.path, out_size).await;
                 if let Some((audio_temp, error)) = separate_audio {
-                    retain_separate_audio(p, audio_temp, &converted.path, &avoid, error).await?;
+                    retain_separate_audio(
+                        p,
+                        audio_temp,
+                        &converted.path,
+                        &avoid,
+                        error,
+                        resume_seg_key.is_some(),
+                    )
+                    .await?;
                 }
                 return Ok((out_size, converted.path));
             }
@@ -3050,7 +3211,15 @@ async fn finalize_recording_inner(
     }
 
     if let Some((audio_temp, error)) = separate_audio {
-        retain_separate_audio(p, audio_temp, &dest_path, &avoid, error).await?;
+        retain_separate_audio(
+            p,
+            audio_temp,
+            &dest_path,
+            &avoid,
+            error,
+            resume_seg_key.is_some(),
+        )
+        .await?;
     }
     Ok((downloaded_bytes, dest_path))
 }
@@ -3080,13 +3249,16 @@ async fn send_output_frame(p: &DownloadParams, path: &Path, size: i64) {
     }
 }
 
-/// 成品已定稿:删除视频 / 音轨 temp 与两个续传检查点。
+/// 点播已经生成替代产物。直播原轨及检查点只由交付日志核验后清理。
 async fn discard_recording_temps(
     p: &DownloadParams,
     video_temp: &Path,
     audio_temp: Option<&Path>,
-    video_resume_key: &str,
+    video_resume_key: Option<&str>,
 ) {
+    let Some(video_resume_key) = video_resume_key else {
+        return;
+    };
     if let Err(error) = tokio::fs::remove_file(video_temp).await
         && error.kind() != std::io::ErrorKind::NotFound
     {
@@ -3113,6 +3285,7 @@ async fn retain_separate_audio(
     video: &Path,
     avoid: &std::collections::HashSet<String>,
     mux_error: DownloadError,
+    clear_vod_checkpoint: bool,
 ) -> Result<(), DownloadError> {
     let desired = build_audio_path(video);
     let (Some(dir), Some(name)) = (
@@ -3127,7 +3300,9 @@ async fn retain_separate_audio(
     let audio =
         output::publish_numbered_audio(&p.db, &p.task_id, audio_temp, dir, name, avoid).await?;
     crate::dash_downloader::record_audio_output(p, &audio).await?;
-    if let Err(error) = p.db.delete_config(&audio_resume_key(&p.task_id)).await {
+    if clear_vod_checkpoint
+        && let Err(error) = p.db.delete_config(&audio_resume_key(&p.task_id)).await
+    {
         crate::logger::report_warning("hls-download", "remove_audio_checkpoint", &error);
     }
     let message = format!(
@@ -3299,21 +3474,42 @@ fn segment_jobs(segments: &[HlsSegment], first_idx: usize) -> Vec<SegmentJob> {
         .iter()
         .enumerate()
         .skip(first_idx)
-        .map(|(idx, segment)| SegmentJob {
-            idx,
-            sequence: segment.sequence,
-            uri: segment.uri.clone(),
-            byte_range: segment.byte_range,
-            // Extract only the encryption fields needed to decrypt this segment.
-            key_info: segment.key.as_ref().and_then(|k| {
-                if k.method == HlsKeyMethod::Aes128 && !k.uri.is_empty() {
-                    Some((k.uri.clone(), k.iv.clone()))
-                } else {
-                    None
-                }
-            }),
+        .map(|(idx, segment)| segment_job(idx, segment, None))
+        .collect()
+}
+
+fn selected_segment_jobs(
+    segments: &[HlsSegment],
+    first_idx: usize,
+    mut decision: SegmentDecision,
+) -> Vec<SegmentJob> {
+    segments
+        .iter()
+        .enumerate()
+        .skip(first_idx)
+        .filter(|(_, segment)| {
+            live_resume::request_segment(segment.gap, decision.dropped.contains(&segment.sequence))
+        })
+        .map(|(idx, segment)| {
+            segment_job(idx, segment, decision.rewrites.remove(&segment.sequence))
         })
         .collect()
+}
+
+fn segment_job(idx: usize, segment: &HlsSegment, rewrite: Option<String>) -> SegmentJob {
+    SegmentJob {
+        idx,
+        sequence: segment.sequence,
+        uri: rewrite.unwrap_or_else(|| segment.uri.clone()),
+        byte_range: segment.byte_range,
+        key_info: segment.key.as_ref().and_then(|k| {
+            if k.method == HlsKeyMethod::Aes128 && !k.uri.is_empty() {
+                Some((k.uri.clone(), k.iv.clone()))
+            } else {
+                None
+            }
+        }),
+    }
 }
 
 /// 把毫秒级精度的 f32 时长转成 f64(避免 `6.006f32 as f64` 的尾数噪声)。
@@ -3413,6 +3609,8 @@ async fn filter_vod_track(
     target_duration: u64,
 ) -> Result<(Vec<HlsSegment>, String), DownloadError> {
     if !wants(p.interceptor.as_ref(), InterceptStage::Segments) {
+        let mut segments = segments;
+        segments.retain(|s| !s.gap);
         return Ok((segments, String::new()));
     }
     let items = segment_items(raw, &segments, 0..segments.len());
@@ -3456,7 +3654,7 @@ async fn filter_vod_track(
     };
     let kept = segments
         .into_iter()
-        .filter(|s| !dropped.contains(&s.sequence))
+        .filter(|s| !s.gap && !dropped.contains(&s.sequence))
         .map(|mut s| {
             if let Some(uri) = rewrites.remove(&s.sequence) {
                 s.uri = uri;
@@ -3826,7 +4024,7 @@ struct MuxPair<'a> {
     ffmpeg: &'a Path,
     steps: &'a [crate::media_output::Step],
     workspace: Option<&'a Arc<crate::media_output::RemuxWorkspace>>,
-    video_resume_key: &'a str,
+    video_resume_key: Option<&'a str>,
     avoid: &'a std::collections::HashSet<String>,
 }
 
@@ -3999,32 +4197,13 @@ struct LivePlan {
 /// - 期望序号已被窗口滚过 → 记录错过的分片数,从窗口首段继续;
 /// - 快照整体早于期望序号 → 标记回退,本轮不下载任何分片。
 fn plan_live_segments(next_seq: Option<u64>, media_sequence: u64, len: usize) -> LivePlan {
-    let Some(next) = next_seq else {
-        return LivePlan {
-            start_idx: 0,
-            missed: 0,
-            regressed: false,
-        };
-    };
-    let end = media_sequence.saturating_add(len as u64);
-    if end < next {
-        return LivePlan {
-            start_idx: len,
-            missed: 0,
-            regressed: true,
-        };
-    }
-    if next < media_sequence {
-        return LivePlan {
-            start_idx: 0,
-            missed: media_sequence - next,
-            regressed: false,
-        };
-    }
+    let (covered, missed, regressed) =
+        live_resume::live_window(next_seq, media_sequence, len as u64);
     LivePlan {
-        start_idx: usize::try_from(next - media_sequence).map_or(len, |n| n.min(len)),
-        missed: 0,
-        regressed: false,
+        // live_window bounds covered by the original slice length.
+        start_idx: covered as usize,
+        missed,
+        regressed,
     }
 }
 
@@ -4045,107 +4224,7 @@ async fn record_task_warning(
     }
 }
 
-/// 已打开的直播录制 temp 文件及其续传位置。
-struct LiveTemp {
-    file: File,
-    /// 已完整落盘的字节数。
-    bytes: i64,
-    /// 已录分片数(检查点 idx 字段)。
-    recorded: usize,
-    /// 下一个期望的 media sequence(检查点第三字段);`None` = 从当前窗口首段开始。
-    next_seq: Option<u64>,
-}
-
-struct LiveTempSpec<'a> {
-    is_resume: bool,
-    temp_path: &'a Path,
-    resume_key: &'a str,
-    /// 写入检查点的变体 / 音轨标识。
-    tag: Option<&'a str>,
-    /// `true`:续传要求检查点标识与 `tag` 一致(音轨);视频的变体匹配由调用方
-    /// 经 `abandon` 表达(清单签名轮换时标识可能不同但仍是同一画质)。
-    strict_tag: bool,
-    abandon: bool,
-    /// 从头录制时写入零进度检查点用的序号。
-    first_sequence: u64,
-}
-
-/// 打开直播录制的 temp 文件。
-///
-/// 直播检查点沿用点播格式 `idx:bytes:seq[:tag]`,其中 `idx` = 已录分片数,`seq` = 下一个
-/// 期望序号。续传时截断到最后一次完整落盘的字节边界并追加;期望序号仍在播放列表窗口内
-/// 则无缝接上,否则按序号跳跃记 warning 并从窗口首段继续(停机期间的内容无法补录)。
-async fn open_live_temp(
-    db: &crate::db::Db,
-    spec: LiveTempSpec<'_>,
-) -> Result<LiveTemp, DownloadError> {
-    output::ensure_parent(spec.temp_path).await?;
-    let saved = if spec.is_resume {
-        db.get_config(spec.resume_key).await?
-    } else {
-        db.delete_config(spec.resume_key).await?;
-        None
-    };
-    let (saved_idx, saved_bytes, saved_seq) = saved
-        .as_deref()
-        .map(parse_resume_checkpoint)
-        .unwrap_or((0, 0, None));
-    let tag_matches = !spec.strict_tag
-        || saved
-            .as_deref()
-            .and_then(parse_checkpoint_variant)
-            .is_some_and(|v| spec.tag == Some(v.encode().as_str()));
-    let file_size = tokio::fs::metadata(spec.temp_path)
-        .await
-        .map(|m| m.len() as i64)
-        .unwrap_or(0);
-    let resume_seq = if !spec.abandon
-        && !saved.as_deref().is_some_and(resume::has_vod_proof)
-        && tag_matches
-        && saved_idx > 0
-        && saved_bytes > 0
-        && file_size >= saved_bytes
-    {
-        saved_seq
-    } else {
-        None
-    };
-
-    match resume_seq {
-        Some(next_seq) => {
-            if saved_bytes < file_size {
-                let truncate_file = OpenOptions::new().write(true).open(spec.temp_path).await?;
-                truncate_file.set_len(saved_bytes as u64).await?;
-            }
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(spec.temp_path)
-                .await?;
-            Ok(LiveTemp {
-                file,
-                bytes: saved_bytes,
-                recorded: saved_idx,
-                next_seq: Some(next_seq),
-            })
-        }
-        None => {
-            db.set_config(
-                spec.resume_key,
-                &format_resume_checkpoint(0, 0, spec.first_sequence, spec.tag),
-            )
-            .await?;
-            Ok(LiveTemp {
-                file: File::create(spec.temp_path).await?,
-                bytes: 0,
-                recorded: 0,
-                next_seq: None,
-            })
-        }
-    }
-}
-
-/// 一条直播轨道(视频或独立音轨)的录制句柄(拥有所有权,供 `tokio::spawn`)。
+/// 一条轨道独占一个写入端口；网络并发不改变写入顺序。
 struct LiveRun {
     /// 日志 / 活动里的轨道名("视频" / "音频")。
     label: &'static str,
@@ -4169,9 +4248,7 @@ struct LiveRun {
     /// 本轨已落盘字节数,供进度采样器汇总。
     written: Arc<AtomicI64>,
     concurrency: usize,
-    temp: LiveTemp,
-    resume_key: String,
-    tag: Option<String>,
+    temp: Track,
     /// `Some(另一轨字节数)`:本轨按 [`DB_SAVE_INTERVAL_SECS`] 把两轨合计字节数落库(视频轨负责)。
     persist_with: Option<Arc<AtomicI64>>,
     /// 插件拦截器与 `liveSegments` 上下文所需的任务信息 / 轨道 / 活动记录。
@@ -4193,39 +4270,8 @@ enum LiveEnd {
 
 struct LiveOutcome {
     bytes: i64,
+    units: u64,
     end: LiveEnd,
-}
-
-/// 追加写入(可选 init 段 + 媒体段),返回写入字节数;任一步失败都回退到写入前的长度。
-/// 限速已在读取 body 时生效,这里整块追加。
-async fn append_live_chunks(
-    file: &mut File,
-    init: Option<&[u8]>,
-    data: &[u8],
-    start_pos: i64,
-) -> Result<i64, DownloadError> {
-    let mut written = 0i64;
-    let mut write_result: Result<(), std::io::Error> = Ok(());
-    for chunk in init.into_iter().chain(std::iter::once(data)) {
-        if let Err(e) = file.write_all(chunk).await {
-            write_result = Err(e);
-            break;
-        }
-        written += chunk.len() as i64;
-    }
-    if let Err(e) = write_result {
-        // 与点播 writer 一致:回退到写入前的长度,避免半截数据污染续传;回退失败
-        // 仅记录,不掩盖原始写入错误。
-        if let Err(trunc_err) = file.set_len(start_pos as u64).await {
-            log_info!(
-                "[hls] live rollback set_len({}) failed: {}",
-                start_pos,
-                trunc_err
-            );
-        }
-        return Err(write_failure(e));
-    }
-    Ok(written)
 }
 
 /// 需要写入 `seg` 的 EXT-X-MAP init 段而缓存里没有时拉取并缓存(只保留最新一份)。
@@ -4256,6 +4302,11 @@ async fn ensure_live_init(
         None,
     )
     .await?;
+    if data.is_empty() {
+        return Err(RequestFailure::Fatal(DownloadError::Other(
+            "Empty HLS initialization segment".into(),
+        )));
+    }
     *cache = Some((key, data));
     Ok(())
 }
@@ -4265,32 +4316,31 @@ async fn refetch_live_playlist(
     shared: &SegmentShared,
     root_ctx: &HlsRequestCtx<'_>,
     label: &str,
-) -> Result<LivePlaylist, LiveEnd> {
+) -> Result<LivePlaylist, RequestFailure> {
     let mut attempts = 0u32;
     loop {
-        let error = match parse_m3u8(
-            &shared.client,
-            &shared.playlist_url,
-            root_ctx,
-            &shared.cancel,
-        )
-        .await
+        let error = match root_ctx
+            .fetch_small(&shared.client, &shared.playlist_url, &shared.cancel)
+            .await
         {
-            Ok(fetched) => match LivePlaylist::from_fetched(fetched) {
-                Ok(playlist) => return Ok(playlist),
-                Err(error) => error,
-            },
-            Err(RequestFailure::Retryable(DownloadError::Cancelled)) => {
-                return Err(LiveEnd::Stopped);
+            Ok(response) => {
+                return response
+                    .playlist()
+                    .and_then(LivePlaylist::from_fetched)
+                    .map_err(reject_not_hls)
+                    .map_err(RequestFailure::Fatal);
             }
-            Err(RequestFailure::Fatal(error)) => return Err(LiveEnd::GaveUp(error.to_string())),
-            Err(RequestFailure::Retryable(error)) => error,
+            Err(RequestFailure::Retryable(error)) if !matches!(error, DownloadError::Cancelled) => {
+                error
+            }
+            Err(error) => return Err(error),
         };
         attempts += 1;
         if attempts >= MAX_RETRIES {
-            return Err(LiveEnd::GaveUp(format!(
+            return Err(DownloadError::Other(format!(
                 "HLS {label}直播播放列表连续 {MAX_RETRIES} 次拉取失败：{error}"
-            )));
+            ))
+            .into());
         }
         log_info!(
             "[hls-download] task {} live {} playlist refresh attempt {}/{} failed: {}",
@@ -4316,7 +4366,7 @@ async fn refetch_live_playlist(
         }
         let delay = RETRY_BASE_DELAY * 2u32.saturating_pow(attempts - 1);
         tokio::select! {
-            _ = shared.cancel.cancelled() => return Err(LiveEnd::Stopped),
+            _ = shared.cancel.cancelled() => return Err(DownloadError::Cancelled.into()),
             _ = tokio::time::sleep(delay) => {}
         }
     }
@@ -4327,8 +4377,7 @@ async fn refetch_live_playlist(
 /// 每一轮:对账快照 → 只下载序号 ≥ 期望序号的新分片(有界并发、按序号顺序落盘)→
 /// 每段落盘后 flush 并写检查点 → 睡到下一个轮询点(只在任务运行期间轮询)→ 重新拉取
 /// 播放列表。序号跳跃(分片滚出窗口)与单个分片下载失败都记 warning 后跳过,连续
-/// `MAX_RETRIES` 个分片失败才放弃。返回 `Err` 只代表无法继续写盘 / 落库(此时 temp 与
-/// 检查点原样保留,可续传)。
+/// `MAX_RETRIES` 个分片失败才放弃。格式、插件与持久化错误直接失败并保留可信前缀。
 async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
     let LiveRun {
         label,
@@ -4345,22 +4394,14 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
         meter,
         written,
         concurrency,
-        temp,
-        resume_key,
-        tag,
+        mut temp,
         persist_with,
         interceptor,
         task,
         track,
         notes,
     } = run;
-    let LiveTemp {
-        mut file,
-        bytes: mut written_bytes,
-        mut recorded,
-        mut next_seq,
-    } = temp;
-    written.store(written_bytes, Ordering::Relaxed);
+    written.store(temp.bytes(), Ordering::Relaxed);
 
     // 播放列表请求沿用首次解析时的上下文(以用户 URL 为源站基准)。
     let root_ctx = HlsRequestCtx {
@@ -4388,6 +4429,9 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
     let mut last_map: Option<MapKey> = None;
     let mut regressions = 0u32;
     let mut failures = 0u32;
+    // Exhausted requests are skipped for this run only. Until a later parent
+    // commits, reopening the track must be able to retry the unavailable tail.
+    let mut attempted_tail = None;
     let started = std::time::Instant::now();
     let mut last_db_save = started;
 
@@ -4397,26 +4441,17 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
             break LiveEnd::Stopped;
         }
 
-        let mut plan =
-            plan_live_segments(next_seq, playlist.media_sequence, playlist.segments.len());
+        let plan = plan_live_segments(
+            attempted_tail.or_else(|| temp.next()),
+            playlist.media_sequence,
+            playlist.segments.len(),
+        );
         if plan.regressed {
             regressions += 1;
-            if regressions >= MAX_RETRIES {
-                record_task_warning(
-                    &db,
-                    sink.as_ref(),
-                    &task_id,
-                    format!(
-                        "HLS {label}直播播放列表序号回退（当前 {}，已录至 {}），按新序号重新开始录制",
-                        playlist.media_sequence,
-                        next_seq.unwrap_or_default()
-                    ),
-                )
-                .await;
-                next_seq = Some(playlist.media_sequence);
-                plan =
-                    plan_live_segments(next_seq, playlist.media_sequence, playlist.segments.len());
-                regressions = 0;
+            if regressions >= MAX_RETRIES || !playlist.live {
+                return Err(DownloadError::Other(format!(
+                    "HLS {label}直播播放列表序号回退，无法确认是否为同一直播，已保留录制断点"
+                )));
             }
         } else {
             regressions = 0;
@@ -4436,9 +4471,8 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
             .await;
         }
 
-        let mut jobs = segment_jobs(&playlist.segments, plan.start_idx);
-        // 插件 `liveSegments` 阶段:按本轮待录分片过滤,被丢弃的分片不下载。
-        let mut dropped: BTreeSet<u64> = BTreeSet::new();
+        // 插件与 GAP 只影响请求；段的绝对序号和 AES IV 不变。
+        let mut decision = SegmentDecision::default();
         let window_len = playlist.segments.len();
         if plan.start_idx < window_len && wants(interceptor.as_ref(), InterceptStage::LiveSegments)
         {
@@ -4461,7 +4495,7 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
                 period_index: None,
                 representation_id: None,
             };
-            let decision = match run_segments(
+            decision = run_segments(
                 interceptor.as_ref(),
                 &notes,
                 &cancel,
@@ -4469,21 +4503,9 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
                 &header,
                 &items,
             )
-            .await
-            {
-                Ok(decision) => decision,
-                Err(abort) => break 'record LiveEnd::GaveUp(abort.to_string()),
-            };
-            dropped = decision.dropped;
-            let mut rewrites = decision.rewrites;
-            jobs.retain(|j| !dropped.contains(&j.sequence));
-            // 改写只换分片下载地址;游标 / 检查点仍按绝对序号推进,与是否改写无关。
-            for job in &mut jobs {
-                if let Some(uri) = rewrites.remove(&job.sequence) {
-                    job.uri = uri;
-                }
-            }
+            .await?;
         }
+        let jobs = selected_segment_jobs(&playlist.segments, plan.start_idx, decision);
         // `buffered` 有界并发且按输入顺序产出,writer 因此按序号顺序落盘。每个 future 自带
         // 所有权(Arc + 分片任务),不借用循环局部变量。
         let mut results = std::pin::pin!(
@@ -4509,16 +4531,13 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
             };
             let data = match prepared {
                 Ok(data) => data,
-                Err(RequestFailure::Fatal(error)) => {
-                    // 凭据刷新被插件判为任务失败:不是坏分片,不跳过,直接放弃录制。
-                    break 'record LiveEnd::GaveUp(error.to_string());
-                }
+                Err(RequestFailure::Fatal(error)) => return Err(error),
                 Err(RequestFailure::Retryable(DownloadError::Cancelled)) => {
                     break 'record LiveEnd::Stopped;
                 }
                 Err(RequestFailure::Retryable(error)) => {
                     // 该分片(或其 init 段)重试用尽:跳过并继续,避免一个坏分片毁掉整场录制。
-                    next_seq = Some(sequence + 1);
+                    attempted_tail = Some(sequence + 1);
                     failures += 1;
                     record_task_warning(
                         &db,
@@ -4552,42 +4571,45 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
             } else {
                 None
             };
-            let chunk_len = append_live_chunks(&mut file, init, &data, written_bytes).await?;
-            if init.is_some() {
-                last_map = current_map;
+            if cancel.is_cancelled() {
+                break 'record LiveEnd::Stopped;
             }
-            written_bytes += chunk_len;
-            recorded += 1;
-            next_seq = Some(sequence + 1);
+            match temp
+                .append(sequence + 1, init.unwrap_or_default(), &data)
+                .await
+            {
+                Ok(()) => {}
+                Err(DownloadError::Cancelled) => break 'record LiveEnd::Stopped,
+                Err(error) => return Err(error),
+            }
+            attempted_tail = None;
+            last_map = current_map;
+            let written_bytes = temp.bytes();
             written.store(written_bytes, Ordering::Relaxed);
-
-            file.flush().await?;
-            db.set_config(
-                &resume_key,
-                &format_resume_checkpoint(recorded, written_bytes, sequence + 1, tag.as_deref()),
-            )
-            .await?;
             if let Some(other) = &persist_with
                 && last_db_save.elapsed().as_secs() >= DB_SAVE_INTERVAL_SECS
             {
-                db.update_task_progress(&task_id, written_bytes + other.load(Ordering::Relaxed))
-                    .await?;
+                db.update_task_progress(
+                    &task_id,
+                    written_bytes.saturating_add(other.load(Ordering::Relaxed)),
+                )
+                .await?;
                 last_db_save = std::time::Instant::now();
             }
             tracing::trace!(%task_id, track = label, sequence, written_bytes, "HLS live segment written");
         }
 
-        // 被插件丢弃的分片永远不会进入写入循环,游标因此不会越过它们:本轮窗口内
-        // 已处理完毕(下载 / 丢弃 / 跳过),下一轮不得重新计划。
-        if let (false, Some(last)) = (dropped.is_empty(), playlist.segments.last()) {
-            let advanced = last.sequence.saturating_add(1);
-            if next_seq.is_none_or(|n| n < advanced) {
-                next_seq = Some(advanced);
-                db.set_config(
-                    &resume_key,
-                    &format_resume_checkpoint(recorded, written_bytes, advanced, tag.as_deref()),
-                )
-                .await?;
+        // Trailing GAPs / plugin drops have no subsequent append to carry
+        // their watermark. Do not advance an empty PART-only snapshot.
+        if let Some(last) = playlist.segments.last() {
+            match live_resume::tail_action(temp.next(), attempted_tail, last.sequence) {
+                live_resume::TailAction::Unchanged => {}
+                live_resume::TailAction::AttemptOnly => attempted_tail = Some(last.sequence + 1),
+                live_resume::TailAction::CommitSkip => match temp.skip(last.sequence + 1).await {
+                    Ok(()) => {}
+                    Err(DownloadError::Cancelled) => break LiveEnd::Stopped,
+                    Err(error) => return Err(error),
+                },
             }
         }
 
@@ -4603,11 +4625,14 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
         }
         match refetch_live_playlist(&shared, &root_ctx, label).await {
             Ok(next) => playlist = next,
-            Err(end) => break end,
+            Err(RequestFailure::Retryable(DownloadError::Cancelled)) => break LiveEnd::Stopped,
+            Err(RequestFailure::Retryable(error)) => break LiveEnd::GaveUp(error.to_string()),
+            Err(RequestFailure::Fatal(error)) => return Err(error),
         }
     };
 
-    file.flush().await.map_err(write_failure)?;
+    let recorded = temp.units();
+    let written_bytes = temp.bytes();
     tracing::info!(
         %task_id,
         track = label,
@@ -4623,6 +4648,7 @@ async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, DownloadError> {
     );
     Ok(LiveOutcome {
         bytes: written_bytes,
+        units: recorded,
         end,
     })
 }
@@ -4644,7 +4670,9 @@ impl ProgressSource {
         match self {
             Self::Vod(progress) => progress.snapshot(),
             Self::Live { video, audio } => (
-                video.load(Ordering::Relaxed) + audio.load(Ordering::Relaxed),
+                video
+                    .load(Ordering::Relaxed)
+                    .saturating_add(audio.load(Ordering::Relaxed)),
                 0,
             ),
         }
@@ -4691,7 +4719,10 @@ fn spawn_progress_sampler(
 }
 
 /// 直播录制所需的全部事实(由 `run_hls_download_inner` 在创建 temp 文件前收集)。
-struct LiveRecording {
+struct LiveRecording<'a> {
+    rolling: bool,
+    checkpoint: live_resume::Checkpoint<'a>,
+    audio_checkpoint: live_resume::Checkpoint<'a>,
     segments: Vec<HlsSegment>,
     media_sequence: u64,
     target_duration: u64,
@@ -4699,7 +4730,6 @@ struct LiveRecording {
     is_fmp4: bool,
     playlist_raw: bytes::Bytes,
     variant_tag: Option<String>,
-    abandon_resume: bool,
     replacing: bool,
     audio: Option<AudioTrack>,
     ffmpeg: Option<PathBuf>,
@@ -4719,19 +4749,50 @@ async fn persist_live_progress(p: &DownloadParams, bytes: i64) {
     }
 }
 
-/// 直播录制:视频(与可选独立音轨并行)持续录制,结束后与点播共用 [`finalize_recording`]
-/// 定稿为完成文件。
-///
-/// 停止语义:播放列表出现 ENDLIST、用户暂停 / 取消(任务令牌取消)、播放列表连续拉取
-/// 失败,三者都以**已录内容定稿并报告完成**,而不是丢弃——直播没有"稍后从断点继续"的
-/// 意义(断点之后的内容已经过去了)。只有一个字节都没录到时才按取消 / 失败上报。
-/// 写盘 / 落库失败仍是任务错误,temp 与检查点保留,恢复时从检查点追加。
+// Keep both writers scoped to the manager's worker. A timeout interrupts reads,
+// not an in-flight commit. Neither track can outlive a dropped parent future.
+async fn record_tracks(
+    video: LiveRun,
+    audio: Option<LiveRun>,
+) -> Result<(LiveOutcome, Option<LiveOutcome>), DownloadError> {
+    let Some(audio) = audio else {
+        return Ok((run_live_track(video).await?, None));
+    };
+    let video_cancel = video.cancel.clone();
+    let audio_cancel = audio.cancel.clone();
+    let video = run_live_track(video);
+    let audio = run_live_track(audio);
+    tokio::pin!(video, audio);
+    let (video, audio) = tokio::select! {
+        result = &mut audio => {
+            if result.is_err() {
+                video_cancel.cancel();
+            }
+            (video.await, result)
+        }
+        result = &mut video => {
+            if matches!(&result, Ok(v) if matches!(v.end, LiveEnd::EndList))
+                && let Ok(ended) = tokio::time::timeout(LIVE_AUDIO_GRACE, &mut audio).await {
+                return Ok((result?, Some(ended?)));
+            }
+            audio_cancel.cancel();
+            (result, audio.await)
+        }
+    };
+    Ok((video?, Some(audio?)))
+}
+
+/// Only natural completion, an explicit save, or salvage after a transport
+/// outage may request a seal. Invalid media and storage failures retain both tracks.
 async fn run_live_recording(
-    p: &DownloadParams,
-    rec: LiveRecording,
-    discard: &CancellationToken,
-) -> Result<(i64, Arc<Path>), DownloadError> {
+    p: &mut DownloadParams,
+    rec: LiveRecording<'_>,
+    control: &Control,
+) -> Result<HlsOutput, DownloadError> {
     let LiveRecording {
+        rolling,
+        checkpoint,
+        audio_checkpoint,
         segments,
         media_sequence,
         target_duration,
@@ -4739,7 +4800,6 @@ async fn run_live_recording(
         is_fmp4,
         playlist_raw,
         variant_tag,
-        abandon_resume,
         replacing,
         audio,
         ffmpeg,
@@ -4763,47 +4823,65 @@ async fn run_live_recording(
     );
     let task_ctx = crate::intercept::ctx::task_ctx(p, ProtocolKind::Hls);
     let notes = ActivityNotes::of(p);
-    let video_temp = open_live_temp(
-        &p.db,
-        LiveTempSpec {
-            is_resume: p.is_resume,
-            temp_path: &temp_path,
-            resume_key: &resume_key,
-            tag: variant_tag.as_deref(),
-            strict_tag: false,
-            // A rolling playlist cannot attest to the already recorded window.
-            abandon: abandon_resume || replacing,
-            first_sequence: media_sequence,
-        },
-    )
-    .await?;
+    let video_identity = live_resume::identity(
+        &p.url,
+        &playlist_url,
+        variant_tag.as_deref(),
+        audio.as_ref().map(|track| track.playlist_url.as_str()),
+    );
+    let video_temp = checkpoint
+        .open(
+            &p.db,
+            control,
+            &temp_path,
+            &resume_key,
+            &video_identity,
+            variant_tag.as_deref(),
+        )
+        .await?;
     let audio_parts = match audio {
         Some(track) => {
-            let temp = open_live_temp(
-                &p.db,
-                LiveTempSpec {
-                    is_resume: p.is_resume,
-                    temp_path: &track.temp_path,
-                    resume_key: &track.resume_key,
-                    tag: Some(&track.tag),
-                    strict_tag: true,
-                    abandon: replacing,
-                    first_sequence: track.media_sequence,
-                },
-            )
-            .await?;
+            let identity =
+                live_resume::identity(&p.url, &track.playlist_url, Some(&track.tag), None);
+            let temp = audio_checkpoint
+                .open(
+                    &p.db,
+                    control,
+                    &track.temp_path,
+                    &track.resume_key,
+                    &identity,
+                    Some(&track.tag),
+                )
+                .await?;
             Some((track, temp))
         }
         None => None,
     };
     let audio_temp_path = audio_parts.as_ref().map(|(t, _)| t.temp_path.clone());
-    let retained = video_temp.bytes + audio_parts.as_ref().map_or(0, |(_, temp)| temp.bytes);
-    begin_hls_transfer(p, &actual_name, replacing, retained, audio_parts.is_some()).await?;
+    let audio_bytes = audio_parts.as_ref().map_or(0, |(_, temp)| temp.bytes());
+    let retained = video_temp
+        .bytes()
+        .checked_add(audio_bytes)
+        .ok_or_else(live_resume::conflict)?;
+    let meter = SegmentMeter::new(p.speed_limiter.clone());
+    begin_hls_transfer(
+        p,
+        &actual_name,
+        replacing,
+        retained,
+        audio_parts.is_some(),
+        Some(hls_runtime(
+            &p.task_id,
+            &meter.tracker,
+            concurrency as u32,
+            None,
+        )),
+    )
+    .await?;
 
     let key_cache: KeyCache = Arc::new(Mutex::new(HashMap::new()));
-    let meter = SegmentMeter::new(p.speed_limiter.clone());
-    let video_written = Arc::new(AtomicI64::new(video_temp.bytes));
-    let audio_written = Arc::new(AtomicI64::new(0));
+    let video_written = Arc::new(AtomicI64::new(video_temp.bytes()));
+    let audio_written = Arc::new(AtomicI64::new(audio_bytes));
     let mut sampler = spawn_progress_sampler(
         p.progress_tx.clone(),
         p.task_id.clone(),
@@ -4815,52 +4893,36 @@ async fn run_live_recording(
         concurrency as u32,
     );
 
-    // 音轨令牌是任务令牌的子令牌:用户停止时随之取消;视频因 ENDLIST/放弃而先结束时
-    // 由本函数单独取消它。音轨的真实错误升级为任务级取消(视频随之以"停止"收尾,
-    // 最终以音轨错误为准),与点播一致。
-    let audio_cancel = p.cancel_token.child_token();
-    let audio_handle = audio_parts.map(|(track, temp)| {
-        let run = LiveRun {
-            label: "音频",
-            client: p.client.clone(),
-            spec: Arc::clone(&spec),
-            header_origin_url: p.url.clone(),
-            playlist_url: track.playlist_url.clone(),
-            playlist: LivePlaylist {
-                segments: track.segments,
-                media_sequence: track.media_sequence,
-                live: true,
-                target_duration: track.live_target.unwrap_or(target_duration),
-                raw: track.raw,
-            },
-            cancel: audio_cancel.clone(),
-            task_id: p.task_id.clone(),
-            db: p.db.clone(),
-            sink: p.sink.clone(),
-            key_cache: key_cache.clone(),
-            meter: meter.clone(),
-            written: Arc::clone(&audio_written),
-            concurrency: concurrency.min(AUDIO_TRACK_MAX_CONCURRENCY),
-            temp,
-            resume_key: track.resume_key,
-            tag: Some(track.tag),
-            persist_with: None,
-            interceptor: Arc::clone(&p.interceptor),
-            task: task_ctx.clone(),
-            track: SegmentTrack::Audio,
-            notes: notes.clone(),
-        };
-        let parent = p.cancel_token.clone();
-        tokio::spawn(async move {
-            let result = run_live_track(run).await;
-            if result.is_err() {
-                parent.cancel();
-            }
-            result
-        })
+    let audio_run = audio_parts.map(|(track, temp)| LiveRun {
+        label: "音频",
+        client: p.client.clone(),
+        spec: Arc::clone(&spec),
+        header_origin_url: p.url.clone(),
+        playlist_url: track.playlist_url,
+        playlist: LivePlaylist {
+            segments: track.segments,
+            media_sequence: track.media_sequence,
+            live: track.live_target.is_some(),
+            target_duration: track.live_target.unwrap_or(target_duration),
+            raw: track.raw,
+        },
+        cancel: p.cancel_token.child_token(),
+        task_id: p.task_id.clone(),
+        db: p.db.clone(),
+        sink: p.sink.clone(),
+        key_cache: key_cache.clone(),
+        meter: meter.clone(),
+        written: Arc::clone(&audio_written),
+        concurrency: concurrency.min(AUDIO_TRACK_MAX_CONCURRENCY),
+        temp,
+        persist_with: None,
+        interceptor: Arc::clone(&p.interceptor),
+        task: task_ctx.clone(),
+        track: SegmentTrack::Audio,
+        notes: notes.clone(),
     });
 
-    let video = run_live_track(LiveRun {
+    let video_run = LiveRun {
         label: "视频",
         client: p.client.clone(),
         spec,
@@ -4869,11 +4931,11 @@ async fn run_live_recording(
         playlist: LivePlaylist {
             segments,
             media_sequence,
-            live: true,
+            live: rolling,
             target_duration,
             raw: playlist_raw,
         },
-        cancel: p.cancel_token.clone(),
+        cancel: p.cancel_token.child_token(),
         task_id: p.task_id.clone(),
         db: p.db.clone(),
         sink: p.sink.clone(),
@@ -4882,86 +4944,55 @@ async fn run_live_recording(
         written: Arc::clone(&video_written),
         concurrency,
         temp: video_temp,
-        resume_key: resume_key.clone(),
-        tag: variant_tag,
         persist_with: Some(Arc::clone(&audio_written)),
         interceptor: Arc::clone(&p.interceptor),
         task: task_ctx,
         track: SegmentTrack::Video,
         notes,
-    })
-    .await;
-
-    // 视频因 ENDLIST 结束时音轨通常只差最后一两个分片:给它一个宽限追平;其余情况
-    // (用户停止 / 放弃 / 写盘失败)立即停音轨。
-    let video_ended_normally = matches!(&video, Ok(o) if matches!(o.end, LiveEnd::EndList));
-    if !video_ended_normally {
-        audio_cancel.cancel();
-    }
-    let audio_result = match audio_handle {
-        Some(mut handle) => {
-            let joined = if video_ended_normally {
-                match tokio::time::timeout(LIVE_AUDIO_GRACE, &mut handle).await {
-                    Ok(joined) => joined,
-                    Err(_) => {
-                        audio_cancel.cancel();
-                        (&mut handle).await
-                    }
-                }
-            } else {
-                (&mut handle).await
-            };
-            Some(match joined {
-                Ok(result) => result,
-                Err(error) => {
-                    crate::logger::report_error("hls-download", "join_live_audio_worker", &error);
-                    Err(DownloadError::Other(format!(
-                        "HLS audio track task failed: {error}"
-                    )))
-                }
-            })
-        }
-        None => None,
     };
+    let recorded = record_tracks(video_run, audio_run).await;
     sampler.abort();
     if let Err(error) = (&mut sampler.0).await
         && !error.is_cancelled()
     {
         crate::logger::report_error("hls-download", "join_progress_sampler", &error);
     }
-    // 批删此时还未读取清理计划：只停止，不定稿或清盘。
-    if discard.is_cancelled() {
-        return Err(DownloadError::Cancelled);
-    }
-
-    let total_so_far =
-        video_written.load(Ordering::Relaxed) + audio_written.load(Ordering::Relaxed);
-    let video = match video {
+    let total_so_far = video_written
+        .load(Ordering::Relaxed)
+        .saturating_add(audio_written.load(Ordering::Relaxed));
+    let (video, audio_outcome) = match recorded {
         Ok(outcome) => outcome,
         Err(error) => {
             persist_live_progress(p, total_so_far).await;
             return Err(error);
         }
     };
-    let audio_outcome = match audio_result {
-        Some(Ok(outcome)) => Some(outcome),
-        Some(Err(error)) => {
-            persist_live_progress(p, total_so_far).await;
-            return Err(error);
-        }
-        None => None,
-    };
-
-    if video.bytes == 0 {
+    if (matches!(video.end, LiveEnd::Stopped) || p.cancel_token.is_cancelled())
+        && !control.is_saving()
+    {
         persist_live_progress(p, total_so_far).await;
-        return Err(match video.end {
-            LiveEnd::Stopped => DownloadError::Cancelled,
-            LiveEnd::GaveUp(message) => DownloadError::Other(message),
-            LiveEnd::EndList => {
-                DownloadError::Other("HLS 直播流结束时没有录到任何分片".to_string())
-            }
-        });
+        return Err(DownloadError::Cancelled);
     }
+    if video.units == 0 {
+        persist_live_progress(p, total_so_far).await;
+        if let LiveEnd::GaveUp(message) = &video.end {
+            return Err(DownloadError::Other(message.clone()));
+        }
+    }
+    let seal = control.seal(video.units != 0)?;
+    // No cancellation may revoke the seal, including during plugin finalization.
+    p.cancel_token = CancellationToken::new();
+    p.overwrite = crate::file_exists::OverwritePolicy::Never;
+    let audio_has_media = audio_outcome.as_ref().is_some_and(|audio| audio.units != 0);
+    let delivery = journal::begin(
+        &p.db,
+        &p.task_id,
+        seal,
+        &temp_path,
+        audio_temp_path.as_deref().filter(|_| audio_has_media),
+        &dest_path,
+    )
+    .await?;
 
     match &video.end {
         LiveEnd::GaveUp(message) => {
@@ -4992,7 +5023,7 @@ async fn run_live_recording(
                 )
                 .await;
             }
-            if audio.bytes > 0 {
+            if audio_has_media {
                 (audio.bytes, Some(audio_temp))
             } else {
                 // 音轨一个分片都没录到:丢弃空音轨,只出视频并留下 warning 活动。
@@ -5003,27 +5034,14 @@ async fn run_live_recording(
                     "未能录到任何音频分片，输出仅含视频，输出文件可能没有声音",
                 )
                 .await;
-                if let Err(error) =
-                    output::remove_muxed_audio(&p.db, &p.task_id, &audio_temp, true).await
-                {
-                    crate::logger::report_warning("hls-download", "remove_temporary_file", &error);
-                }
-                if let Err(error) = p.db.delete_config(&audio_resume_key(&p.task_id)).await {
-                    crate::logger::report_warning(
-                        "hls-download",
-                        "remove_audio_checkpoint",
-                        &error,
-                    );
-                }
+                output::remove_muxed_audio(&p.db, &p.task_id, &audio_temp, true).await?;
                 (0, None)
             }
         }
         _ => (0, None),
     };
 
-    // 定稿期间的 ffmpeg mux / remux 不能沿用任务令牌:暂停 / 取消(= 停止并保存)时它已
-    // 取消,会让已录内容无法定稿。改用丢弃令牌——只有删除才会中断定稿。
-    finalize_recording(
+    let (total, path) = finalize_recording(
         p,
         FinalizeInput {
             temp_path,
@@ -5032,14 +5050,19 @@ async fn run_live_recording(
             audio_temp_path,
             ffmpeg,
             actual_name,
-            resume_key,
+            resume_key: None,
             is_fmp4,
             downloaded_bytes: video.bytes,
             audio_bytes,
         },
-        discard,
+        &p.cancel_token,
     )
-    .await
+    .await?;
+    Ok(HlsOutput {
+        total,
+        path,
+        delivery: Some(delivery),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -5315,12 +5338,12 @@ async fn download_and_decrypt_segment(
     // Determine IV — explicit IV from the playlist, else derived from this
     // segment's own index so concurrency never changes the IV.
     let iv = match iv_str {
-        Some(iv_hex) => parse_iv_hex(iv_hex)?,
+        Some(iv_hex) => parse_iv_hex(iv_hex).map_err(RequestFailure::Fatal)?,
         None => compute_default_iv(job.sequence, 0),
     };
 
     let mut data_buf = seg_data;
-    Ok(decrypt_segment(&mut data_buf, &key_bytes, &iv, job.idx)?)
+    decrypt_segment(&mut data_buf, &key_bytes, &iv, job.idx).map_err(RequestFailure::Fatal)
 }
 
 // ---------------------------------------------------------------------------
@@ -6599,6 +6622,7 @@ v360.m3u8\n\
                 discontinuity: false,
                 map: None,
                 sequence: i as u64,
+                gap: false,
                 timing: super::resume::SegmentTiming::default(),
             })
             .collect();
@@ -7132,6 +7156,7 @@ v360.m3u8\n\
                 discontinuity: false,
                 map: None,
                 sequence: 1000 + i as u64,
+                gap: false,
                 timing: super::resume::SegmentTiming::default(),
             })
             .collect();
@@ -7241,6 +7266,15 @@ v360.m3u8\n\
         Some(live_playlist_text(media_sequence, count, end).into_bytes())
     }
 
+    async fn run_vod(params: &mut super::DownloadParams) -> Result<i64, DownloadError> {
+        let control = super::Control::new(&params.task_id);
+        let output =
+            super::run_hls_download_inner(params, &control, super::RootRequest::Fetch(None))
+                .await?;
+        assert!(output.delivery.is_none());
+        Ok(output.total)
+    }
+
     fn live_task_ctx() -> crate::intercept::TaskCtx {
         crate::intercept::TaskCtx {
             id: "t-live".to_owned(),
@@ -7257,7 +7291,7 @@ v360.m3u8\n\
     async fn live_run_fixture(
         address: std::net::SocketAddr,
         first_playlist: &str,
-        temp: super::LiveTemp,
+        temp: super::Track,
         db: &crate::db::Db,
         cancel: tokio_util::sync::CancellationToken,
         written: std::sync::Arc<std::sync::atomic::AtomicI64>,
@@ -7287,8 +7321,6 @@ v360.m3u8\n\
             written,
             concurrency: 3,
             temp,
-            resume_key: "hls_resume_t-live".to_owned(),
-            tag: None,
             persist_with: None,
             interceptor: crate::intercept::noop(),
             task: live_task_ctx(),
@@ -7301,13 +7333,30 @@ v360.m3u8\n\
         })
     }
 
-    async fn fresh_live_temp(path: &std::path::Path) -> Result<super::LiveTemp, std::io::Error> {
-        Ok(super::LiveTemp {
-            file: super::File::create(path).await?,
-            bytes: 0,
-            recorded: 0,
-            next_seq: None,
-        })
+    async fn live_scratch_dir(tag: &str) -> std::io::Result<Option<std::path::PathBuf>> {
+        let dir = scratch_dir(tag);
+        #[cfg(windows)]
+        if crate::recording::fixtures::barrier_denied(&dir).await {
+            std::fs::remove_dir_all(dir)?;
+            return Ok(None);
+        }
+        Ok(Some(dir))
+    }
+
+    async fn fresh_live_temp(
+        db: &crate::db::Db,
+        path: &std::path::Path,
+    ) -> Result<super::Track, DownloadError> {
+        crate::recording::store::insert_test_task(db, "t-live", path).await;
+        super::Track::open(
+            db,
+            &super::Control::new("t-live"),
+            path,
+            "hls_resume_t-live",
+            false,
+            "hls:video",
+        )
+        .await
     }
 
     fn concat_segments(sequences: &[u64]) -> Vec<u8> {
@@ -7330,14 +7379,16 @@ v360.m3u8\n\
             ],
         ));
         let address = sequenced_server(routes).await?;
-        let dir = scratch_dir("live_append");
+        let Some(dir) = live_scratch_dir("live_append").await? else {
+            return Ok(());
+        };
         let temp = dir.join("live.ts.fdownloading");
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let written = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
         let run = live_run_fixture(
             address,
             &live_playlist_text(5, 2, false),
-            fresh_live_temp(&temp).await?,
+            fresh_live_temp(&db, &temp).await?,
             &db,
             tokio_util::sync::CancellationToken::new(),
             std::sync::Arc::clone(&written),
@@ -7366,7 +7417,10 @@ v360.m3u8\n\
             .get_config("hls_resume_t-live")
             .await?
             .unwrap_or_default();
-        assert_eq!(checkpoint, format!("4:{}:9", expected.len()));
+        assert_eq!(
+            parse_resume_checkpoint(&checkpoint),
+            (4, expected.len() as i64, Some(9))
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -7381,13 +7435,15 @@ v360.m3u8\n\
             vec![live_playlist_body(5, 2, true)],
         ));
         let address = sequenced_server(routes).await?;
-        let dir = scratch_dir("live_gap");
+        let Some(dir) = live_scratch_dir("live_gap").await? else {
+            return Ok(());
+        };
         let temp = dir.join("live.ts.fdownloading");
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let run = live_run_fixture(
             address,
             &live_playlist_text(0, 2, false),
-            fresh_live_temp(&temp).await?,
+            fresh_live_temp(&db, &temp).await?,
             &db,
             tokio_util::sync::CancellationToken::new(),
             std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
@@ -7406,6 +7462,152 @@ v360.m3u8\n\
         Ok(())
     }
 
+    #[test]
+    fn live_window_rejects_delta_and_unrepresentable_next_sequence() {
+        let base = "https://example.com/index.m3u8";
+        for sequence in [
+            "5\n#EXT-X-SKIP:SKIPPED-SEGMENTS=2",
+            "5\n#EXT-X-MEDIA-SEQUENCE:5",
+            "18446744073709551615",
+        ] {
+            let raw = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n#EXTINF:1,\ns.ts\n"
+            );
+            assert!(
+                parse_m3u8_bytes(base, raw.as_bytes()).is_err(),
+                "{sequence}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn live_part_only_waits_for_parent_and_commits_trailing_gap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let initial = format!(
+            "{}#EXT-X-PART:DURATION=0.5,URI=\"part.ts\"\n#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"hint.ts\"\n",
+            live_playlist_text(5, 0, false)
+        );
+        let end = live_playlist_text(5, 2, true).replace("s6.ts", "#EXT-X-GAP\ns6.ts");
+        let (address, hits) = static_server(vec![
+            ("/live/index.m3u8", end.into_bytes()),
+            ("/live/s5.ts", live_segment_body(5)),
+        ])
+        .await?;
+        let Some(dir) = live_scratch_dir("live_parent").await? else {
+            assert!(hits.lock().map_err(|e| e.to_string())?.is_empty());
+            return Ok(());
+        };
+        let path = dir.join("live.ts.fdownloading");
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let run = live_run_fixture(
+            address,
+            &initial,
+            fresh_live_temp(&db, &path).await?,
+            &db,
+            super::CancellationToken::new(),
+            std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
+        )
+        .await?;
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::run_live_track(run),
+        )
+        .await??;
+        assert!(matches!(outcome.end, super::LiveEnd::EndList));
+        assert_eq!(std::fs::read(&path)?, live_segment_body(5));
+        let raw = db
+            .get_config("hls_resume_t-live")
+            .await?
+            .ok_or("missing cursor")?;
+        assert_eq!(parse_resume_checkpoint(&raw), (1, outcome.bytes, Some(7)));
+        assert_eq!(
+            hits.lock().map_err(|e| e.to_string())?.as_slice(),
+            ["/live/index.m3u8", "/live/s5.ts"]
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_failed_tail_before_gap_is_retried_on_reopen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut responses = vec![None; super::MAX_RETRIES as usize];
+        responses.push(Some(live_segment_body(5)));
+        let address = sequenced_server(vec![("/live/s5.ts".into(), responses)]).await?;
+        let Some(dir) = live_scratch_dir("live_failed_tail").await? else {
+            return Ok(());
+        };
+        let path = dir.join("live.ts.fdownloading");
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let playlist = format!(
+            "{}#EXTINF:1,\n#EXT-X-GAP\ns6.ts\n#EXT-X-ENDLIST\n",
+            live_playlist_text(5, 1, false)
+        );
+        let mut track = fresh_live_temp(&db, &path).await?;
+        for retry in [false, true] {
+            let run = live_run_fixture(
+                address,
+                &playlist,
+                track,
+                &db,
+                super::CancellationToken::new(),
+                std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            )
+            .await?;
+            let outcome = super::run_live_track(run).await?;
+            if retry {
+                assert_eq!(outcome.units, 1);
+                assert_eq!(std::fs::read(&path)?, live_segment_body(5));
+                break;
+            }
+            assert_eq!(outcome.units, 0);
+            track = super::Track::open(
+                &db,
+                &super::Control::new("t-live"),
+                &path,
+                "hls_resume_t-live",
+                true,
+                "hls:video",
+            )
+            .await?;
+            assert_eq!(track.next(), None);
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_exhausted_bad_key_cannot_salvage_a_malformed_stream()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut routes = live_segment_routes(5..7);
+        routes.push(("/live/key.bin".into(), vec![Some(Vec::new())]));
+        let address = sequenced_server(routes).await?;
+        let Some(dir) = live_scratch_dir("live_bad_key").await? else {
+            return Ok(());
+        };
+        let path = dir.join("live.ts.fdownloading");
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let playlist = format!(
+            "{}#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:1,\ns6.ts\n#EXT-X-ENDLIST\n",
+            live_playlist_text(5, 1, false)
+        );
+        let run = live_run_fixture(
+            address,
+            &playlist,
+            fresh_live_temp(&db, &path).await?,
+            &db,
+            super::CancellationToken::new(),
+            std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
+        )
+        .await?;
+        assert!(
+            matches!(super::run_live_track(run).await, Err(DownloadError::Other(message)) if message.contains("AES-128 key"))
+        );
+        assert_eq!(std::fs::read(&path)?, live_segment_body(5));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn live_track_stop_keeps_recorded_segments() -> Result<(), Box<dyn std::error::Error>> {
         // 播放列表永不结束;录到两个分片后用户停止。
@@ -7415,7 +7617,9 @@ v360.m3u8\n\
             vec![live_playlist_body(0, 2, false)],
         ));
         let address = sequenced_server(routes).await?;
-        let dir = scratch_dir("live_stop");
+        let Some(dir) = live_scratch_dir("live_stop").await? else {
+            return Ok(());
+        };
         let temp = dir.join("live.ts.fdownloading");
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -7423,7 +7627,7 @@ v360.m3u8\n\
         let run = live_run_fixture(
             address,
             &live_playlist_text(0, 2, false),
-            fresh_live_temp(&temp).await?,
+            fresh_live_temp(&db, &temp).await?,
             &db,
             cancel.clone(),
             std::sync::Arc::clone(&written),
@@ -7455,13 +7659,15 @@ v360.m3u8\n\
         let mut routes = live_segment_routes(0..2);
         routes.push(("/live/index.m3u8".to_owned(), vec![None]));
         let address = sequenced_server(routes).await?;
-        let dir = scratch_dir("live_give_up");
+        let Some(dir) = live_scratch_dir("live_give_up").await? else {
+            return Ok(());
+        };
         let temp = dir.join("live.ts.fdownloading");
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let run = live_run_fixture(
             address,
             &live_playlist_text(0, 2, false),
-            fresh_live_temp(&temp).await?,
+            fresh_live_temp(&db, &temp).await?,
             &db,
             tokio_util::sync::CancellationToken::new(),
             std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
@@ -7491,8 +7697,8 @@ v360.m3u8\n\
     #[tokio::test]
     async fn live_temp_resume_continues_from_saved_sequence()
     -> Result<(), Box<dyn std::error::Error>> {
-        // 上次已录序号 3、4 并写了检查点(下一个期望序号 5),temp 末尾还有半截脏数据;
-        // 续传后截到检查点字节边界,只追加 5、6。
+        // Only adopt an exact legacy prefix. After migration a torn append
+        // can be truncated using the persisted identity and prefix proof.
         let address = sequenced_server({
             let mut routes = live_segment_routes(3..7);
             routes.push((
@@ -7502,34 +7708,38 @@ v360.m3u8\n\
             routes
         })
         .await?;
-        let dir = scratch_dir("live_resume");
+        let Some(dir) = live_scratch_dir("live_resume").await? else {
+            return Ok(());
+        };
         let temp = dir.join("live.ts.fdownloading");
         let prefix = concat_segments(&[3, 4]);
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        crate::recording::store::insert_test_task(&db, "t-live", &temp).await;
+        let key = "hls_resume_t-live";
+        let legacy = super::format_resume_checkpoint(2, prefix.len() as i64, 5, None);
+        db.set_config(key, &legacy).await?;
+        let control = super::Control::new("t-live");
+        let checkpoint = super::live_resume::Checkpoint::parse(Some(&legacy))?;
         let mut on_disk = prefix.clone();
         on_disk.extend_from_slice(b"partial-garbage");
         std::fs::write(&temp, &on_disk)?;
-        let db = crate::db::Db::connect("sqlite::memory:").await?;
-        db.set_config(
-            "hls_resume_t-live",
-            &super::format_resume_checkpoint(2, prefix.len() as i64, 5, None),
-        )
-        .await?;
-
-        let opened = super::open_live_temp(
-            &db,
-            super::LiveTempSpec {
-                is_resume: true,
-                temp_path: &temp,
-                resume_key: "hls_resume_t-live",
-                tag: None,
-                strict_tag: false,
-                abandon: false,
-                first_sequence: 3,
-            },
-        )
-        .await?;
-        assert_eq!(opened.next_seq, Some(5));
-        assert_eq!(opened.recorded, 2);
+        assert!(
+            checkpoint
+                .open(&db, &control, &temp, key, "hls:video", None)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&temp)?, on_disk);
+        std::fs::write(&temp, &prefix)?;
+        drop(
+            checkpoint
+                .open(&db, &control, &temp, key, "hls:video", None)
+                .await?,
+        );
+        std::fs::write(&temp, &on_disk)?;
+        let opened = super::Track::open(&db, &control, &temp, key, true, "hls:video").await?;
+        assert_eq!(opened.next(), Some(5));
+        assert_eq!(opened.units(), 2);
         let run = live_run_fixture(
             address,
             &live_playlist_text(3, 4, false),
@@ -7621,6 +7831,345 @@ v360.m3u8\n\
     }
 
     #[tokio::test]
+    async fn live_resume_rejects_ambiguous_ended_and_vod_rolling_before_media()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (address, hits) = static_server(vec![
+            ("/ended.m3u8", live_playlist_text(4, 2, true).into_bytes()),
+            (
+                "/rolling.m3u8",
+                live_playlist_text(4, 2, false).into_bytes(),
+            ),
+        ])
+        .await?;
+        let dir = scratch_dir("live_mode_conflict");
+        let temp = dir.join("v.ts.fdownloading");
+        std::fs::write(&temp, b"prefix")?;
+        // Equality at the legacy lower bound still permits a live cursor.
+        // Below that bound the same three fields can only represent VOD.
+        for (id, manifest, checkpoint) in
+            [("legacy", "ended", "5:6:5"), ("vod", "rolling", "5:6:4")]
+        {
+            let url = format!("http://{address}/{manifest}.m3u8");
+            let db = crate::db::Db::connect("sqlite::memory:").await?;
+            db.insert_task(
+                id,
+                &url,
+                "v.ts",
+                &dir.to_string_lossy(),
+                0,
+                0,
+                "",
+                "",
+                "",
+                0,
+            )
+            .await?;
+            db.update_task_status(id, 5, "").await?;
+            let key = format!("hls_resume_{id}");
+            db.set_config(&key, checkpoint).await?;
+            let mut params = vod_params(id, &url, &dir, &db, crate::intercept::noop())?;
+            params.is_resume = true;
+            let result = super::run_hls_download_with_ffmpeg(
+                &mut params,
+                None,
+                &super::Control::new(id),
+                super::RootRequest::Fetch(None),
+            )
+            .await;
+            assert!(matches!(result, Err(DownloadError::Other(message))
+                if message.contains("断点或轨道身份不匹配")));
+            assert_eq!(db.get_config(&key).await?.as_deref(), Some(checkpoint));
+            assert_eq!(std::fs::read(&temp)?, b"prefix");
+            assert!(db.recording_journal(id).await?.is_none());
+            assert!(!dir.join("v.ts").exists());
+        }
+        assert_eq!(
+            hits.lock().map_err(|e| e.to_string())?.as_slice(),
+            ["/ended.m3u8", "/rolling.m3u8"]
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_preserve_keeps_independent_cursors_when_audio_ends_first()
+    -> Result<(), Box<dyn std::error::Error>> {
+        preserve_live_pair(live_playlist_text(4, 1, false), 5, 20).await
+    }
+
+    #[tokio::test]
+    async fn live_video_gap_does_not_suppress_overlapping_audio()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let video = live_playlist_text(4, 2, false).replace("s4.ts", "#EXT-X-GAP\ns4.ts");
+        preserve_live_pair(video, 6, 4).await
+    }
+
+    async fn preserve_live_pair(
+        video: String,
+        video_next: u64,
+        audio_start: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let master = b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"audio\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO=\"a\"\nvideo.m3u8\n";
+        let audio = live_playlist_text(audio_start, 1, true)
+            .replace(&format!("s{audio_start}.ts"), "audio.ts");
+        let (address, hits) = static_server(vec![
+            ("/master.m3u8", master.to_vec()),
+            ("/video.m3u8", video.into_bytes()),
+            ("/audio.m3u8", audio.into_bytes()),
+            ("/s4.ts", b"video".to_vec()),
+            ("/s5.ts", b"video".to_vec()),
+            ("/audio.ts", b"audio".to_vec()),
+        ])
+        .await?;
+        let Some(dir) = live_scratch_dir("live_audio_preserve").await? else {
+            assert!(hits.lock().map_err(|e| e.to_string())?.is_empty());
+            return Ok(());
+        };
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let id = "live-pair";
+        let url = format!("http://{address}/master.m3u8");
+        db.insert_task(
+            id,
+            &url,
+            "v.ts",
+            &dir.to_string_lossy(),
+            0,
+            0,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await?;
+        let mut params = vod_params(id, &url, &dir, &db, crate::intercept::noop())?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        params.progress_tx = tx;
+        let cancel = params.cancel_token.clone();
+        db.update_task_status(id, 5, "").await?;
+        let control = super::Control::new(id);
+        let preserve = async {
+            while let Some(update) = rx.recv().await {
+                if update.downloaded_bytes == 10 {
+                    control.preserve();
+                    cancel.cancel();
+                    break;
+                }
+            }
+        };
+        // After capability selection, preservation must skip mux entirely.
+        let run = super::run_hls_download_with_ffmpeg(
+            &mut params,
+            Some("ffmpeg".into()),
+            &control,
+            super::RootRequest::Fetch(None),
+        );
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(run, preserve)
+        })
+        .await?;
+        assert!(matches!(result, Err(DownloadError::Cancelled)));
+        assert_eq!(std::fs::read(dir.join("v.ts.fdownloading"))?, b"video");
+        assert_eq!(
+            std::fs::read(dir.join("v.audio.m4a.fdownloading"))?,
+            b"audio"
+        );
+        for (key, next) in [
+            ("hls_resume_live-pair", video_next),
+            ("hls_audio_resume_live-pair", audio_start + 1),
+        ] {
+            let raw = db
+                .get_config(key)
+                .await?
+                .ok_or("missing recording checkpoint")?;
+            assert_eq!(parse_resume_checkpoint(&raw), (1, 5, Some(next)));
+        }
+        let mut media: Vec<_> = hits
+            .lock()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .filter(|path| path.ends_with(".ts"))
+            .cloned()
+            .collect();
+        media.sort();
+        assert_eq!(
+            media,
+            ["/audio.ts".to_owned(), format!("/s{}.ts", video_next - 1)]
+        );
+        assert!(db.recording_journal(id).await?.is_none());
+        assert!(!dir.join("v.ts").exists());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_save_runs_finalize_after_stop_and_quarantines_plugin_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (address, requests) = static_server(vec![
+            ("/live.m3u8", live_playlist_text(4, 1, false).into_bytes()),
+            ("/s4.ts", b"video".to_vec()),
+        ])
+        .await?;
+        let Some(dir) = live_scratch_dir("live_finalize").await? else {
+            return Ok(());
+        };
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let id = "live-finish";
+        let url = format!("http://{address}/live.m3u8");
+        db.insert_task(
+            id,
+            &url,
+            "v.ts",
+            &dir.to_string_lossy(),
+            0,
+            0,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await?;
+        let mut params = vod_params(
+            id,
+            &url,
+            &dir,
+            &db,
+            scripted(
+                InterceptStage::Finalize,
+                r#"{"fail":"reject saved recording"}"#,
+            ),
+        )?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        params.progress_tx = tx;
+        let cancel = params.cancel_token.clone();
+        db.update_task_status(id, 5, "").await?;
+        let control = super::Control::new(id);
+        let stop = async {
+            while let Some(update) = rx.recv().await {
+                if update.downloaded_bytes == 5 {
+                    control.save();
+                    cancel.cancel();
+                    break;
+                }
+            }
+        };
+        let run = super::run_hls_download_with_ffmpeg(
+            &mut params,
+            None,
+            &control,
+            super::RootRequest::Fetch(None),
+        );
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(run, stop)
+        })
+        .await?;
+        let output = result?;
+        control.delete();
+        assert!(matches!(
+            super::finish_output(&params, output).await,
+            Err(DownloadError::PluginAbort(_))
+        ));
+        assert!(db.recording_journal(id).await?.is_some());
+        assert!(db.get_config("hls_resume_live-finish").await?.is_some());
+        let before = requests.lock().map_err(|e| e.to_string())?.clone();
+        params.is_resume = true;
+        assert!(
+            super::run_hls_download_inner(
+                &mut params,
+                &super::Control::new(id),
+                super::RootRequest::Fetch(None)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            requests.lock().map_err(|e| e.to_string())?.as_slice(),
+            before
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replacement_live_accepts_rotated_signature_but_not_a_different_resource()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let end = live_playlist_text(4, 2, true);
+        let (address, hits) = static_server(vec![
+            ("/v.m3u8?id=other&sig=new", end.as_bytes().to_vec()),
+            ("/v.m3u8?id=main&sig=new", end.into_bytes()),
+            ("/s5.ts", b"suffix".to_vec()),
+        ])
+        .await?;
+        let Some(dir) = live_scratch_dir("live_replace").await? else {
+            return Ok(());
+        };
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let id = "live-replace";
+        let old = format!("http://{address}/v.m3u8?id=main&sig=old");
+        db.insert_task(
+            id,
+            &old,
+            "v.ts",
+            &dir.to_string_lossy(),
+            0,
+            0,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await?;
+        let temp = dir.join("v.ts.fdownloading");
+        let key = format!("hls_resume_{id}");
+        let identity = super::live_resume::identity(&old, &old, None, None);
+        let mut track =
+            super::Track::open(&db, &super::Control::new(id), &temp, &key, false, &identity)
+                .await?;
+        track.append(5, &[], b"prefix").await?;
+        drop(track);
+        let original = db.get_config(&key).await?;
+        for resource in ["other", "main"] {
+            let url = format!("http://{address}/v.m3u8?id={resource}&sig=new");
+            db.update_task_url(id, &url).await?;
+            db.update_task_status(id, 5, "").await?;
+            let mut params = vod_params(id, &url, &dir, &db, crate::intercept::noop())?;
+            params.is_resume = true;
+            let root = super::RootRequest::replacement(&mut params, None)
+                .await?
+                .ok_or("missing playlist")?;
+            let output = super::run_hls_download_with_ffmpeg(
+                &mut params,
+                None,
+                &super::Control::new(id),
+                root,
+            )
+            .await;
+            if resource == "other" {
+                assert!(output.is_err());
+                assert!(db.task_source_changed(id).await?);
+                assert_eq!(db.get_config(&key).await?, original);
+                assert_eq!(std::fs::read(&temp)?, b"prefix");
+            } else {
+                let output = output?;
+                assert_eq!(std::fs::read(&output.path)?, b"prefixsuffix");
+                let (bytes, _) = super::finish_output(&params, output).await?;
+                assert_eq!(bytes, 12);
+                assert!(!db.task_source_changed(id).await?);
+                assert!(db.get_config(&key).await?.is_none());
+            }
+        }
+        assert_eq!(
+            hits.lock().map_err(|e| e.to_string())?.as_slice(),
+            [
+                "/v.m3u8?id=other&sig=new",
+                "/v.m3u8?id=main&sig=new",
+                "/s5.ts"
+            ]
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn replacement_vod_reuses_only_verified_prefix() -> Result<(), Box<dyn std::error::Error>>
     {
         for (tag, first_duration, new_init, expected_first_request) in [
@@ -7679,7 +8228,7 @@ v360.m3u8\n\
                 0,
             )
             .await?;
-            let discard = tokio_util::sync::CancellationToken::new();
+            let control = super::Control::new(tag);
             let mut first = vod_params(tag, &old_url, &dir, &db, crate::intercept::noop())?;
             let (tx, mut rx) = tokio::sync::mpsc::channel(64);
             first.progress_tx = tx;
@@ -7699,7 +8248,7 @@ v360.m3u8\n\
             let download = super::run_hls_download_with_ffmpeg(
                 &mut first,
                 None,
-                &discard,
+                &control,
                 super::RootRequest::Fetch(None),
             );
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -7724,7 +8273,7 @@ v360.m3u8\n\
                 .await?
                 .ok_or("expected HLS master response")?;
             assert!(
-                super::run_hls_download_with_ffmpeg(&mut broken, None, &discard, root)
+                super::run_hls_download_with_ffmpeg(&mut broken, None, &control, root)
                     .await
                     .is_err()
             );
@@ -7742,7 +8291,7 @@ v360.m3u8\n\
             let root = super::RootRequest::replacement(&mut next, None)
                 .await?
                 .ok_or("expected HLS media response")?;
-            super::run_hls_download_with_ffmpeg(&mut next, None, &discard, root).await?;
+            super::run_hls_download_with_ffmpeg(&mut next, None, &control, root).await?;
             let task = db.load_task_by_id(tag).await?.ok_or("missing task")?;
             let first_bytes = if expected_first_request {
                 b"new-first"
@@ -7839,11 +8388,11 @@ v360.m3u8\n\
         };
         // Exercise the two-track path after capability detection; cancellation
         // during prefetch means no mux process is needed by this test.
-        let discard = tokio_util::sync::CancellationToken::new();
+        let control = super::Control::new(task_id);
         let download = super::run_hls_download_with_ffmpeg(
             &mut params,
             Some("ffmpeg".into()),
-            &discard,
+            &control,
             super::RootRequest::Fetch(None),
         );
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -7906,7 +8455,7 @@ v360.m3u8\n\
                 audio_temp_path: None,
                 ffmpeg: None,
                 actual_name: "v.ts".into(),
-                resume_key: format!("hls_resume_{task_id}"),
+                resume_key: Some(format!("hls_resume_{task_id}")),
                 is_fmp4: true,
                 downloaded_bytes: 8,
                 audio_bytes: 0,
@@ -7996,6 +8545,52 @@ v360.m3u8\n\
     }
 
     #[tokio::test]
+    async fn vod_retries_short_aes_key_before_decrypting() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let key = [7_u8; 16];
+        let encrypted =
+            encrypt_pkcs7(b"video", &key, &compute_default_iv(0, 0)).ok_or("encryption failed")?;
+        let manifest = b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:1,\ns0.ts\n#EXT-X-ENDLIST\n";
+        let address = sequenced_server(vec![
+            ("/v.m3u8".into(), vec![Some(manifest.to_vec())]),
+            ("/s0.ts".into(), vec![Some(encrypted)]),
+            (
+                "/key.bin".into(),
+                vec![Some(Vec::new()), Some(key.to_vec())],
+            ),
+        ])
+        .await?;
+        let dir = scratch_dir("vod_key_retry");
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let url = format!("http://{address}/v.m3u8");
+        let id = "vod-key";
+        db.insert_task(
+            id,
+            &url,
+            "v.ts",
+            &dir.to_string_lossy(),
+            0,
+            0,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await?;
+        let mut params = vod_params(id, &url, &dir, &db, crate::intercept::noop())?;
+        let output = super::run_hls_download_with_ffmpeg(
+            &mut params,
+            None,
+            &super::Control::new(id),
+            super::RootRequest::Fetch(None),
+        )
+        .await?;
+        assert_eq!(std::fs::read(&output.path)?, b"video");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn filtered_aes_playlist_decrypts_with_original_sequence_iv()
     -> Result<(), Box<dyn std::error::Error>> {
         // 无显式 IV 的 AES-128:IV 来自绝对序号(5、6、7)。丢弃序号 6 后,序号 7 的分片
@@ -8033,15 +8628,8 @@ v360.m3u8\n\
             scripted(InterceptStage::Segments, r#"{"drop":[6]}"#),
         )?;
 
-        let (total, _) = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            super::run_hls_download_inner(
-                &mut params,
-                &super::CancellationToken::new(),
-                super::RootRequest::Fetch(None),
-            ),
-        )
-        .await??;
+        let total = tokio::time::timeout(std::time::Duration::from_secs(30), run_vod(&mut params))
+            .await??;
 
         let task = db
             .load_task_by_id("t-aes")
@@ -8184,14 +8772,7 @@ v360.m3u8\n\
         // 两条连接:旧调度下队首卡住时最多只能再下一个分片。
         params.segment_count = 2;
         params.progress_tx = progress_tx;
-        let download = tokio::spawn(async move {
-            super::run_hls_download_inner(
-                &mut params,
-                &super::CancellationToken::new(),
-                super::RootRequest::Fetch(None),
-            )
-            .await
-        });
+        let download = tokio::spawn(async move { run_vod(&mut params).await });
 
         let later: Vec<String> = (1..SEGMENTS).map(|i| format!("/s{i}.ts")).collect();
         let all_later_requested = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -8222,8 +8803,7 @@ v360.m3u8\n\
         .await
         .ok();
         head_gate.add_permits(1);
-        let (total, _) =
-            tokio::time::timeout(std::time::Duration::from_secs(30), download).await???;
+        let total = tokio::time::timeout(std::time::Duration::from_secs(30), download).await???;
 
         assert!(
             all_later_requested,
@@ -8301,15 +8881,8 @@ v360.m3u8\n\
         params.speed_limiter = crate::speed_limiter::SpeedLimiter::new(65_536);
         params.speed_limiter.spawn_refill_task();
         params.progress_tx = progress_tx;
-        let (result, _) = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            super::run_hls_download_inner(
-                &mut params,
-                &super::CancellationToken::new(),
-                super::RootRequest::Fetch(None),
-            ),
-        )
-        .await??;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), run_vod(&mut params))
+            .await??;
         drop(params);
         tokio::time::timeout(std::time::Duration::from_secs(5), collector).await??;
 
@@ -8379,6 +8952,7 @@ v360.m3u8\n\
                 discontinuity: false,
                 map: None,
                 sequence: n,
+                gap: false,
                 timing: super::resume::SegmentTiming::default(),
             })
             .collect();
@@ -8446,15 +9020,8 @@ v360.m3u8\n\
             scripted(InterceptStage::Segments, &rewrite),
         )?;
 
-        let (total, _) = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            super::run_hls_download_inner(
-                &mut params,
-                &super::CancellationToken::new(),
-                super::RootRequest::Fetch(None),
-            ),
-        )
-        .await??;
+        let total = tokio::time::timeout(std::time::Duration::from_secs(30), run_vod(&mut params))
+            .await??;
 
         let task = db
             .load_task_by_id("t-rw")
@@ -8495,6 +9062,7 @@ v360.m3u8\n\
                     discontinuity: false,
                     map: None,
                     sequence: n,
+                    gap: false,
                     timing: super::resume::SegmentTiming::default(),
                 })
                 .collect()
@@ -8701,15 +9269,8 @@ v360.m3u8\n\
             Some(r#"{"setHeaders":{"X-Token":"new"}}"#),
         )?;
 
-        let (total, _) = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            super::run_hls_download_inner(
-                &mut params,
-                &super::CancellationToken::new(),
-                super::RootRequest::Fetch(None),
-            ),
-        )
-        .await??;
+        let total = tokio::time::timeout(std::time::Duration::from_secs(30), run_vod(&mut params))
+            .await??;
 
         let task = db
             .load_task_by_id("t-rf")
@@ -8752,15 +9313,8 @@ v360.m3u8\n\
             .await?;
         let (mut params, interceptor) = token_params("t-rd", &url, &dir, &db, None)?;
 
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            super::run_hls_download_inner(
-                &mut params,
-                &super::CancellationToken::new(),
-                super::RootRequest::Fetch(None),
-            ),
-        )
-        .await?;
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(60), run_vod(&mut params)).await?;
 
         assert!(
             result.is_err(),
@@ -8790,13 +9344,15 @@ v360.m3u8\n\
             vec![live_playlist_body(7, 2, true)],
         ));
         let address = sequenced_server(routes).await?;
-        let dir = scratch_dir("live_filter");
+        let Some(dir) = live_scratch_dir("live_filter").await? else {
+            return Ok(());
+        };
         let temp = dir.join("live.ts.fdownloading");
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let mut run = live_run_fixture(
             address,
             &live_playlist_text(5, 2, false),
-            fresh_live_temp(&temp).await?,
+            fresh_live_temp(&db, &temp).await?,
             &db,
             tokio_util::sync::CancellationToken::new(),
             std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
@@ -8821,7 +9377,10 @@ v360.m3u8\n\
             .get_config("hls_resume_t-live")
             .await?
             .unwrap_or_default();
-        assert_eq!(checkpoint, format!("3:{}:9", expected.len()));
+        assert_eq!(
+            parse_resume_checkpoint(&checkpoint),
+            (3, expected.len() as i64, Some(9))
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -8835,13 +9394,15 @@ v360.m3u8\n\
         routes.retain(|(path, _)| path != "/live/s6.ts");
         routes.push(("/signed/s6.ts".to_owned(), vec![Some(live_segment_body(6))]));
         let address = sequenced_server(routes).await?;
-        let dir = scratch_dir("live_rewrite");
+        let Some(dir) = live_scratch_dir("live_rewrite").await? else {
+            return Ok(());
+        };
         let temp = dir.join("live.ts.fdownloading");
         let db = crate::db::Db::connect("sqlite::memory:").await?;
         let mut run = live_run_fixture(
             address,
             &live_playlist_text(5, 3, true),
-            fresh_live_temp(&temp).await?,
+            fresh_live_temp(&db, &temp).await?,
             &db,
             tokio_util::sync::CancellationToken::new(),
             std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
@@ -8863,7 +9424,10 @@ v360.m3u8\n\
             .get_config("hls_resume_t-live")
             .await?
             .unwrap_or_default();
-        assert_eq!(checkpoint, format!("3:{}:8", expected.len()));
+        assert_eq!(
+            parse_resume_checkpoint(&checkpoint),
+            (3, expected.len() as i64, Some(8))
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

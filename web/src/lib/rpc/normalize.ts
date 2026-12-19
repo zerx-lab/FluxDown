@@ -33,6 +33,7 @@ const TASK_DEFAULTS: Omit<TaskDto, TaskDtoRequiredKey> = Object.freeze({
   fileMissing: false,
   isDirectory: false,
   duplicateDownload: false,
+  recordFlv: false,
   completedAt: '',
   fileHash: '',
   referrer: '',

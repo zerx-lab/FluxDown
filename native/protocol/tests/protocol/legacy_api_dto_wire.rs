@@ -162,6 +162,7 @@ fn task_dto_serializes_camel_case_with_correct_values() {
         bt_first_last_pieces_first: false,
         bt_download_limit_bps: 0,
         bt_super_seeding: false,
+        record_flv: false,
         request_method: String::new(),
     };
     let v = serde_json::to_value(&dto).unwrap();
@@ -198,6 +199,7 @@ fn task_dto_serializes_camel_case_with_correct_values() {
         "seedUploadLimitBps",
         "btSequential",
         "btFirstLastPiecesFirst",
+        "recordFlv",
     ] {
         assert!(v.get(absent).is_none(), "{absent} must be omitted");
     }
@@ -207,11 +209,17 @@ fn task_dto_serializes_camel_case_with_correct_values() {
     let custom = TaskDto {
         seed_ratio_limit_milli: 0,
         error_message: "boom".to_string(),
+        record_flv: true,
         ..dto
     };
     let v = serde_json::to_value(&custom).unwrap();
     assert_eq!(v["seedRatioLimitMilli"], 0);
     assert_eq!(v["errorMessage"], "boom");
+    assert_eq!(v["recordFlv"], true);
+    assert_eq!(
+        serde_json::from_value::<TaskDto>(v.clone()).unwrap(),
+        custom
+    );
     // 蛇形字段名不应残留（防止漏掉 rename_all）。
     assert!(v.get("task_id").is_none());
     assert!(v.get("file_name").is_none());

@@ -52,7 +52,7 @@ fn hash_bytes(hash: &mut Sha256, value: &[u8]) {
 
 // Ignore signing parameters, but retain resource selectors such as id, version, and range.
 // Unknown query parameters are identity evidence too. They must match to reuse bytes.
-fn hash_uri(hash: &mut Sha256, uri: &str) {
+pub(super) fn hash_uri(hash: &mut Sha256, uri: &str) {
     let uri = uri.split('#').next().unwrap_or(uri);
     let (resource, query) = uri.split_once('?').unwrap_or((uri, ""));
     hash_bytes(hash, resource.as_bytes());

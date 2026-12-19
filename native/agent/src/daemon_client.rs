@@ -486,11 +486,16 @@ impl DaemonClient {
         method: &str,
         params: Option<P>,
     ) -> Result<R, RpcErrorData> {
-        self.call_detailed(method, params)
-            .await
-            .map_err(|error| error.data.unwrap_or_else(internal_error))
+        self.call_detailed(method, params).await.map_err(|error| {
+            error.data.unwrap_or_else(|| {
+                if error.code == METHOD_NOT_FOUND_CODE {
+                    RpcErrorData::new(ApplicationErrorCode::Unsupported, false)
+                } else {
+                    internal_error()
+                }
+            })
+        })
     }
-
     /// 同 [`Self::call`]，但失败时保留 daemon 返回的完整 JSON-RPC 错误对象（含 `message`）。
     pub async fn call_detailed<P: Serialize, R: DeserializeOwned>(
         &self,

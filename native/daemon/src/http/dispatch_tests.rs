@@ -138,6 +138,19 @@ async fn ordinary_actor_wait_drains_events_without_reordering_commands() {
         let paused = read_message(&mut socket).await;
         assert_eq!(paused["id"], 3);
         assert!(paused.get("error").is_none(), "{paused}");
+        write_request(&mut socket, 4, method::DAEMON_TASK_RECORD_FLV, json!({
+            "request": {"url":"https://example.test/live", "method":"POST"}
+        })).await;
+        assert!(read_message(&mut socket).await.get("error").is_some());
+        assert!(commands.try_recv().is_err());
+        write_request(&mut socket, 5, method::DAEMON_TASK_RECORD_FLV, json!({
+            "request": {"url":"HTTP://example.test/live", "startPaused":true}
+        })).await;
+        let Some(DaemonCommand::Execute { operation: ActorOperation::CreateTask { record_flv: true, .. }, ack }) = commands.recv().await else {
+            panic!("missing recording intent");
+        };
+        assert!(ack.send(Ok(ActorResult::Created("live".into()))).is_ok());
+        assert_eq!(read_message(&mut socket).await["result"]["taskId"], "live");
 
         drop(socket);
         cancel.cancel();

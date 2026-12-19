@@ -1070,7 +1070,7 @@ impl TaskDetailView {
 
     /// 同时连接来源数：乐观更新 → `daemon.task.setSegments` → 成功补拉 / 失败回滚。
     fn ed2k_set_segments(&mut self, segments: i32, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ed2k.segments.as_ref().is_some_and(Pending::in_flight) {
+        if !self.ed2k_editable() || self.ed2k.segments.as_ref().is_some_and(Pending::in_flight) {
             return;
         }
         self.ed2k.segments = Some(Pending {

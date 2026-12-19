@@ -64,6 +64,8 @@ internal class RowText(c: Context) {
     private val laterQueue = c.str(R.string.downloadLater)
 
     val ringPause = c.str(R.string.pause)
+    val recording = c.str(R.string.liveRecording)
+    val stopRecording = c.str(R.string.stopAndSaveRecording)
     val ringResume = c.str(R.string.resume)
     val ringRetry = c.str(R.string.mobileRetry)
     val ringRedownload = c.str(R.string.redownloadTask)
@@ -164,10 +166,11 @@ internal fun buildRowMeta(
     val totalSize = if (showSize && total > 0) Format.bytes(total, sizeUnits).toString() else ""
     val upText = Format.speed(item.speedUp, sizeUnits)?.let { "↑ $it" }.orEmpty()
 
+    if (item.isRecording) part(t.recording, MetaTone.Accent)
     when (item.visual) {
         TaskVisualState.Downloading -> {
             if (showSpeed) Format.speed(item.speedDown, sizeUnits)?.let { part(it.toString(), MetaTone.Accent) }
-            if (showEta && fragments == null) part(item.eta?.let(t::eta) ?: "—")
+            if (showEta && fragments == null && !item.isRecording) part(item.eta?.let(t::eta) ?: "—")
             part(progressText)
             part(doneOfTotal)
             if (showSpeed) part(upText)
@@ -188,11 +191,11 @@ internal fun buildRowMeta(
             if (showSize) part(totalSize)
         }
         TaskVisualState.Preparing -> {
-            part(t.preparing)
+            if (!item.isRecording) part(t.preparing)
             if (fragments != null) part(progressText)
         }
         TaskVisualState.Verifying -> {
-            part(t.verifying)
+            if (!item.isRecording) part(t.verifying)
             if (fragments != null) part(progressText)
         }
         TaskVisualState.Failed -> {

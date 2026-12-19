@@ -67,6 +67,8 @@ pub(crate) struct DownloadStrings {
     eta_hours: SharedString,
     pub(crate) later_queue: SharedString,
     pub(crate) pause: SharedString,
+    live_recording: SharedString,
+    stop_and_save_recording: SharedString,
     pub(crate) pause_all: SharedString,
     pub(crate) resume: SharedString,
     pub(crate) resume_all: SharedString,
@@ -283,6 +285,8 @@ impl DownloadStrings {
             too_many_windows_hint: shared(translator.text("tooManyWindowsHint")),
             main_queue: shared(translator.text(keys::MAIN_QUEUE)),
             pause: shared(translator.text(keys::PAUSE)),
+            live_recording: shared(translator.text("liveRecording")),
+            stop_and_save_recording: shared(translator.text("stopAndSaveRecording")),
             pause_all: shared(translator.text("pauseAll")),
             resume: shared(translator.text(keys::RESUME)),
             resume_all: shared(translator.text("resumeAll")),
@@ -561,7 +565,9 @@ impl DownloadStrings {
     /// 行级状态名：已完成但产物已不在下载目录时显示「文件已删除」，引擎 status 5（探测 /
     /// 插件解析）显示「准备中」。所有按任务展示状态名的地方都走这里，不得直接 `state_label`。
     pub(crate) fn task_state_label(&self, task: &crate::model::DownloadTaskView) -> SharedString {
-        if task.is_file_missing() {
+        if task.is_recording() {
+            self.live_recording.clone()
+        } else if task.is_file_missing() {
             self.status_file_missing.clone()
         } else if task.state == crate::model::TaskState::Pending && task.preparing {
             self.metadata_loading.clone()
@@ -576,6 +582,18 @@ impl DownloadStrings {
             self.status_duplicate_download.clone()
         } else {
             self.state_label(task.state)
+        }
+    }
+
+    pub(crate) fn pause_label(&self, task: &crate::model::DownloadTaskView) -> SharedString {
+        self.pause_action_label(task.is_recording())
+    }
+
+    pub(crate) fn pause_action_label(&self, recording: bool) -> SharedString {
+        if recording {
+            self.stop_and_save_recording.clone()
+        } else {
+            self.pause.clone()
         }
     }
 
@@ -741,6 +759,8 @@ impl DownloadStrings {
 pub(crate) struct NewDownloadStrings {
     pub(crate) subtitle: SharedString,
     pub(crate) url_label: SharedString,
+    pub(crate) record_http_flv: SharedString,
+    pub(crate) record_http_flv_hint: SharedString,
     pub(crate) url_placeholder: SharedString,
     url_count: SharedString,
     pub(crate) url_range_hint: SharedString,
@@ -858,6 +878,8 @@ impl NewDownloadStrings {
         Self {
             subtitle: shared(translator.text("batchDownloadDesc")),
             url_label: shared(translator.text("downloadUrl")),
+            record_http_flv: shared(translator.text("recordHttpFlv")),
+            record_http_flv_hint: shared(translator.text("recordHttpFlvHint")),
             url_placeholder: shared(translator.text("newDownloadUrlPlaceholder")),
             url_count: shared(translator.text("urlCount")),
             url_range_hint: shared(translator.text("urlRangeHint")),
@@ -1143,6 +1165,22 @@ pub(crate) fn error_text(
     error: &fluxdown_protocol::RpcErrorData,
 ) -> String {
     use fluxdown_protocol::{ApplicationErrorCode, ErrorReason};
+    if error.field.as_deref() == Some(fluxdown_protocol::method::DAEMON_TASK_RECORD_FLV) {
+        match error.code {
+            ApplicationErrorCode::Unsupported => {
+                return translator.text("recordHttpFlvUnsupported").to_owned();
+            }
+            ApplicationErrorCode::NotFound => {
+                return format!(
+                    "{} ({}: {})",
+                    translator.text("recordHttpFlvUnsupported"),
+                    fluxdown_protocol::method::DAEMON_TASK_RECORD_FLV,
+                    fluxdown_protocol::METHOD_NOT_FOUND_CODE,
+                );
+            }
+            _ => {}
+        }
+    }
     let reason_key = error.reason.and_then(|reason| match reason {
         ErrorReason::TargetDeviceOffline => Some("errReasonTargetDeviceOffline"),
         ErrorReason::DispatchDeliveryUncertain => Some("dispatchDeliveryUncertain"),
@@ -1292,6 +1330,23 @@ mod tests {
     use chrono::{Local, TimeZone};
 
     use super::DownloadStrings;
+
+    #[test]
+    fn recording_old_host_refusals_recommend_upgrade_without_inventing_a_wire_code() {
+        use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, method};
+        let catalog = fluxdown_ui_i18n::I18nCatalog::load_embedded().expect("translations");
+        for locale in ["en", "zh"] {
+            let translator = catalog.translator(locale);
+            let mut error = RpcErrorData::new(ApplicationErrorCode::Unsupported, false);
+            let upgrade = translator.text("recordHttpFlvUnsupported");
+            assert_ne!(super::error_text(&translator, &error), upgrade);
+            error.field = Some(method::DAEMON_TASK_RECORD_FLV.into());
+            assert_eq!(super::error_text(&translator, &error), upgrade);
+            error.code = ApplicationErrorCode::NotFound;
+            let message = super::error_text(&translator, &error);
+            assert!(message.contains(upgrade) && message.contains("-32601"));
+        }
+    }
 
     #[test]
     fn group_record_delete_names_the_group_and_its_member_records() {

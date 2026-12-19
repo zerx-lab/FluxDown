@@ -419,6 +419,95 @@ fn capture_submission(name: &str) -> NewDownloadSubmission {
 }
 
 #[test]
+fn recording_is_gated_and_old_agent_rejection_never_falls_back_to_create() {
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, mut command_rx) = test_client(&runtime);
+            let port = AgentDownloadsPort::new(client.clone());
+            let (events, _events_rx) = mpsc::channel(64);
+            let (socket, mut peer) = connected_pair().await;
+            client.submissions.set_ready(true);
+            let mut transport = SubmissionTransport::new(client.submissions.clone());
+            let connection = tokio::spawn(async move {
+                run_connected(
+                    socket,
+                    &mut command_rx,
+                    &events,
+                    Bootstrap::at("agent", 0),
+                    PreferenceWrites::new(0),
+                    &mut transport,
+                )
+                .await
+            });
+            let pause = tokio::spawn(port.execute(DownloadsCommand::PauseAll));
+            let sent = request(&mut peer, method::DAEMON_TASK_PAUSE_ALL).await;
+            reply(&mut peer, &sent, json!({"ok":true})).await;
+            assert!(pause.await.unwrap().is_ok());
+
+            let DownloadsCommand::Create(params) = create_command("live") else {
+                panic!("expected single request")
+            };
+            let mut recording = port.execute(DownloadsCommand::RecordFlv(params));
+            assert!(futures_util::poll!(&mut recording).is_pending());
+            assert_no_request(&mut peer).await;
+            let resume = tokio::spawn(port.execute(DownloadsCommand::ResumeAll));
+            let sent = request(&mut peer, method::DAEMON_TASK_RESUME_ALL).await;
+            reply(&mut peer, &sent, json!({"ok":true})).await;
+            assert!(resume.await.unwrap().is_ok());
+            let sent = request(&mut peer, method::DAEMON_TASK_RECORD_FLV).await;
+            assert_eq!(
+                sent["params"]["request"]["url"],
+                "https://example.test/live"
+            );
+            peer.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0", "id": sent["id"],
+                    "error": { "code": -32601, "message": "Method not found" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("reject method");
+            let Err(error) = recording.await else {
+                panic!("old host must reject recording")
+            };
+            assert_eq!(error.code, ApplicationErrorCode::NotFound);
+            assert_eq!(error.field.as_deref(), Some(method::DAEMON_TASK_RECORD_FLV));
+            assert_no_request(&mut peer).await;
+
+            let DownloadsCommand::Create(params) = create_command("live-via-gateway") else {
+                panic!("expected single request")
+            };
+            let recording = tokio::spawn(port.execute(DownloadsCommand::RecordFlv(params)));
+            let sent = request(&mut peer, method::DAEMON_TASK_RECORD_FLV).await;
+            let rejection = fluxdown_protocol::RpcErrorObject::application(
+                "agent RPC failed",
+                RpcErrorData::new(ApplicationErrorCode::Unsupported, false),
+            );
+            peer.send(Message::Text(
+                json!({"jsonrpc":"2.0", "id":sent["id"], "error": rejection})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("relay daemon refusal");
+            let Err(error) = recording.await.expect("recording caller") else {
+                panic!("unsupported daemon must reject recording")
+            };
+            assert_eq!(error.code, ApplicationErrorCode::Unsupported);
+            assert_eq!(error.field.as_deref(), Some(method::DAEMON_TASK_RECORD_FLV));
+            assert_no_request(&mut peer).await;
+            drop(peer);
+            assert!(connection.await.unwrap().is_err());
+        })
+        .await
+        .expect("recording gate deadline");
+    });
+}
+
+#[test]
 fn structured_uncertain_capture_receipt_pauses_only_local_creation() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
     runtime.block_on(async {

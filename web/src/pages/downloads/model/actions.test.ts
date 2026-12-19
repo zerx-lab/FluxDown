@@ -130,6 +130,26 @@ describe('Re-download', () => {
     for (const item of readToasts()) dismissToast(item.id)
   })
 
+  test('finished or failed HTTP-FLV tasks block the entire re-download selection before any RPC', async () => {
+    const calls: string[] = []
+    for (const method of ['redownloadInfo', 'restartFile', 'create'] as const) {
+      spyOn(rpc.daemon.task, method).mockImplementation(() => {
+        calls.push(method)
+        throw new Error(`Unexpected RPC: ${method}`)
+      })
+    }
+    for (const state of ['completed', 'failed'] as const) {
+      const recording = view({
+        taskId: 'recorded', state, url: dto.url, originUrl: '',
+        dto: { ...dto, taskId: 'recorded', status: state === 'completed' ? 3 : 4, recordFlv: true },
+      })
+      expect(canRedownload(recording)).toBe(false)
+      expect(await redownloadViews([recording])).toBe(false)
+      expect(await redownloadViews([finished, recording])).toBe(false)
+    }
+    expect(calls).toEqual([])
+  })
+
   for (const { receipt, success } of [
     { receipt: false, success: true },
     { receipt: { ok: true }, success: true },
