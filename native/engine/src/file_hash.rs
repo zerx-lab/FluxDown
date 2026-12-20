@@ -818,17 +818,35 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn published_version_follows_only_the_pinned_rename() {
+        fn change_time(file: &std::fs::File) -> (i64, i64) {
+            match super::PersistentFileVersion::of(file).unwrap() {
+                super::PersistentFileVersion::Unix { changed, .. } => changed,
+                super::PersistentFileVersion::Windows { changed, .. } => (changed, 0),
+            }
+        }
+
         let (dir, path) = temp_file(b"abc");
         let (_, verified) =
             super::hash_verified_file(&path, HashAlgorithm::Sha256, || false).unwrap();
         let published = dir.0.join("published");
         std::fs::rename(&path, &published).unwrap();
-        assert_eq!(
-            verified.published_version(&published).unwrap(),
-            super::output_version(&published).unwrap()
-        );
         let bound = verified.published_version(&published).unwrap();
+        assert_eq!(bound, super::output_version(&published).unwrap());
         let old = std::fs::metadata(&published).unwrap().modified().unwrap();
+
+        // Linux can give several writes the same ctime even with nanosecond fields.
+        // Observe a new filesystem tick on a sibling before the single in-place edit.
+        let published_at = change_time(&verified.file);
+        let probe = std::fs::File::create(dir.0.join("clock")).unwrap();
+        let start = std::time::Instant::now();
+        while change_time(&probe) == published_at {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "filesystem change time did not advance"
+            );
+            std::thread::yield_now();
+            probe.set_modified(std::time::SystemTime::now()).unwrap();
+        }
         std::fs::write(&published, b"xyz").unwrap();
         std::fs::File::options()
             .write(true)
@@ -836,6 +854,10 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
+        let edited = std::fs::metadata(&published).unwrap();
+        assert_eq!(edited.modified().unwrap(), old);
+        assert_eq!(edited.len(), bound.1);
+        assert_ne!(change_time(&verified.file), published_at);
         assert_ne!(super::output_version(&published).unwrap(), bound);
         std::fs::write(&path, b"abc").unwrap();
         assert_eq!(verified.published_version(&path), Err(FileHashError::Stale));

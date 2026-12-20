@@ -41,10 +41,7 @@ use crate::link::LinkService;
 use crate::task_events::TaskEventHub;
 
 pub(crate) const fn supports_feed_discovery(server_mode: bool) -> bool {
-    match server_mode {
-        true => cfg!(target_os = "linux"),
-        false => cfg!(target_os = "macos"),
-    }
+    (server_mode && cfg!(target_os = "linux")) || (!server_mode && cfg!(target_os = "macos"))
 }
 
 pub(crate) fn directory_provider(provider: &str) -> bool {

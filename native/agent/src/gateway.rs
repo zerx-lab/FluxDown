@@ -6870,8 +6870,12 @@ mod tests {
             .filter(|name| name.starts_with("agent."))
             .enumerate()
         {
-            // 版本检查会真的访问官方站点；用非法渠道让它在触网前返回 InvalidArgument。
-            let params = if method_name == fluxdown_protocol::method::AGENT_UPDATE_CHECK {
+            // 订阅分支先校验具名参数，再检查宿主支持；用数组区分平台限制与分发缺失。
+            let subscription = method_name.starts_with("agent.subscription.");
+            let params = if subscription {
+                serde_json::json!([])
+            } else if method_name == fluxdown_protocol::method::AGENT_UPDATE_CHECK {
+                // 版本检查会真的访问官方站点；用非法渠道让它在触网前返回 InvalidArgument。
                 serde_json::json!({ "channel": "offline-test" })
             } else if method_name == fluxdown_protocol::method::AGENT_CLOUD_ENDPOINT_SET {
                 serde_json::json!({ "baseUrl": &cloud_base })
@@ -6891,7 +6895,18 @@ mod tests {
             )
             .await
             .unwrap_or_else(|_| panic!("{method_name} dispatch timed out"));
-            if let RpcResponse::Failure(failure) = response
+            if subscription {
+                let RpcResponse::Failure(failure) = response else {
+                    panic!("{method_name} accepted positional parameters");
+                };
+                let data = failure.error.data.expect("subscription error data");
+                assert_eq!(
+                    data.code,
+                    ApplicationErrorCode::InvalidArgument,
+                    "{method_name}"
+                );
+                assert_eq!(data.field.as_deref(), Some("params"), "{method_name}");
+            } else if let RpcResponse::Failure(failure) = response
                 && failure.error.data.as_ref().map(|data| data.code)
                     == Some(ApplicationErrorCode::Unsupported)
             {

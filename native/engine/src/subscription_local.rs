@@ -24,8 +24,10 @@ pub(crate) use scan::materialize;
 
 pub const FOLDER: &str = "fluxdown.folder";
 pub const FTP: &str = "fluxdown.ftp";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const DAV: &str = "fluxdown.dav";
 pub(crate) const SFTP: &str = "fluxdown.sftp";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const FTPS: &str = "fluxdown.ftps";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const PROVIDERS: [&str; 5] = [FOLDER, FTP, DAV, SFTP, FTPS];
