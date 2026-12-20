@@ -118,7 +118,7 @@ fn open_on(cx: &mut App, display_id: Option<DisplayId>) {
     options.display_id = display_id;
     options.window_bounds = Some(WindowBounds::Windowed(bounds));
 
-    WindowRegistry::open_or_focus(cx, WindowKey::FileConflicts, options, move |window, cx| {
+    let build = move |window: &mut Window, cx: &mut App| {
         let port = Arc::new(AgentDownloadsPort::new(client));
         let view = cx.new(|cx| FileConflictView::new(translator.clone(), port, window, cx));
         let window_view = cx.new(|cx| {
@@ -137,10 +137,22 @@ fn open_on(cx: &mut App, display_id: Option<DisplayId>) {
         // 订阅就绪后再灌入当前快照：此时若已无请求，`Close` 不会丢。
         attach(&session, &view, cx);
         root
-    });
+    };
 
     // 新请求要被看到：连同应用一起置前（已开则也置前）。
-    if let Some(handle) = WindowRegistry::handle(cx, &WindowKey::FileConflicts)
+    let opened = WindowRegistry::open_or_focus_then(
+        cx,
+        WindowKey::FileConflicts,
+        options,
+        build,
+        |handle, cx| {
+            if let Err(error) = handle.update(cx, |_, window, cx| bring_to_front(window, cx)) {
+                log::debug!("view or window released before lifecycle update: {error:#}");
+            }
+        },
+    );
+    if !opened
+        && let Some(handle) = WindowRegistry::handle(cx, &WindowKey::FileConflicts)
         && let Err(error) = handle.update(cx, |_, window, cx| bring_to_front(window, cx))
     {
         log::debug!("view or window released before lifecycle update: {error:#}");

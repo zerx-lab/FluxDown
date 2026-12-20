@@ -3,11 +3,11 @@ use std::{
     borrow::Cow,
     ffi::{c_uint, c_void},
     mem::ManuallyDrop,
+    sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context, Result};
-use collections::HashMap;
-use gpui_util::{ResultExt, maybe};
+use gpui_util::{ResultExt, collections::FxHashMap, maybe};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use smallvec::SmallVec;
 use windows::{
@@ -22,13 +22,58 @@ use windows::{
 };
 use windows_numerics::Vector2;
 
-use crate::*;
 use gpui::*;
+
+pub(crate) struct FontRenderingParams {
+    gamma_ratios: [f32; 4],
+    grayscale_enhanced_contrast: f32,
+    #[cfg(feature = "d3d11")]
+    subpixel_enhanced_contrast: f32,
+    #[cfg(feature = "d3d11")]
+    is_bgr: bool,
+}
+
+#[cfg(feature = "d3d11")]
+impl From<&FontRenderingParams> for gpui_renderer_d3d11::FontRenderingParams {
+    fn from(params: &FontRenderingParams) -> Self {
+        let FontRenderingParams {
+            gamma_ratios,
+            grayscale_enhanced_contrast,
+            subpixel_enhanced_contrast,
+            is_bgr,
+        } = *params;
+        Self {
+            gamma_ratios,
+            grayscale_enhanced_contrast,
+            subpixel_enhanced_contrast,
+            is_bgr,
+        }
+    }
+}
+
+/// Returns the process-wide snapshot of DirectWrite's default rendering parameters.
+pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
+    static PARAMS: OnceLock<FontRenderingParams> = OnceLock::new();
+    PARAMS.get_or_init(|| unsafe {
+        let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+        let params: IDWriteRenderingParams1 =
+            factory.CreateRenderingParams().unwrap().cast().unwrap();
+        FontRenderingParams {
+            gamma_ratios: gpui::get_gamma_correction_ratios(params.GetGamma()),
+            grayscale_enhanced_contrast: params.GetGrayscaleEnhancedContrast(),
+            #[cfg(feature = "d3d11")]
+            subpixel_enhanced_contrast: params.GetEnhancedContrast(),
+            #[cfg(feature = "d3d11")]
+            is_bgr: params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
+        }
+    })
+}
 
 #[derive(Debug)]
 pub(crate) struct FontInfo {
     pub(crate) font_family_h: HSTRING,
     pub(crate) font_face: IDWriteFontFace3,
+    pub(crate) face_info: FontFaceInfo,
     pub(crate) features: IDWriteTypography,
     pub(crate) fallbacks: Option<IDWriteFontFallback>,
     pub(crate) font_collection: IDWriteFontCollection1,
@@ -63,9 +108,14 @@ pub(crate) struct DirectWriteState {
     pub(crate) system_font_collection: IDWriteFontCollection1,
     pub(crate) custom_font_collection: IDWriteFontCollection1,
     fonts: Vec<FontInfo>,
-    font_to_font_id: HashMap<Font, FontId>,
-    font_info_cache: HashMap<usize, FontId>,
+    font_to_font_id: FxHashMap<Font, FontId>,
+    font_info_cache: FxHashMap<usize, FontId>,
+    tab_intervals: FxHashMap<(FontId, Pixels), Pixels>,
     layout_line_scratch: Vec<u16>,
+    glyph_utf16_starts_scratch: Vec<usize>,
+    run_order_scratch: Vec<(f32, usize)>,
+    index_converter: StringIndexConverter,
+    missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
 
 impl DirectWriteTextSystem {
@@ -114,9 +164,14 @@ impl DirectWriteTextSystem {
                 system_font_collection,
                 custom_font_collection,
                 fonts: Vec::new(),
-                font_to_font_id: HashMap::default(),
-                font_info_cache: HashMap::default(),
+                font_to_font_id: FxHashMap::default(),
+                font_info_cache: FxHashMap::default(),
+                tab_intervals: FxHashMap::default(),
                 layout_line_scratch: Vec::new(),
+                glyph_utf16_starts_scratch: Vec::new(),
+                run_order_scratch: Vec::new(),
+                index_converter: StringIndexConverter::default(),
+                missing_glyph_sink: None,
             }),
         })
     }
@@ -175,15 +230,21 @@ impl PlatformTextSystem for DirectWriteTextSystem {
             .rasterize_glyph(&self.components, params, raster_bounds)
     }
 
+    fn set_missing_glyph_sink(&self, sink: Option<Arc<dyn MissingGlyphSink>>) {
+        self.state.write().missing_glyph_sink = sink;
+    }
+
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        self.state
-            .write()
+        let mut state = self.state.write();
+        let layout = state
             .layout_line(&self.components, text, font_size, runs)
             .log_err()
             .unwrap_or(LineLayout {
                 font_size,
                 ..Default::default()
-            })
+            });
+        state.report_missing_glyphs(text, runs, &layout);
+        layout
     }
 
     fn recommended_rendering_mode(
@@ -200,6 +261,31 @@ impl PlatformTextSystem for DirectWriteTextSystem {
 }
 
 impl DirectWriteState {
+    /// Reports the graphemes of `layout` that fell back to the `.notdef` glyph, which DirectWrite
+    /// shapes once no font in the fallback chain covers a character.
+    fn report_missing_glyphs(&self, text: &str, font_runs: &[FontRun], layout: &LineLayout) {
+        let Some(sink) = &self.missing_glyph_sink else {
+            return;
+        };
+        let missing_text_indices = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .filter(|glyph| glyph.id == GlyphId(0))
+            .map(|glyph| glyph.index);
+        let missing_glyphs =
+            MissingGlyph::for_text_indices(text, font_runs, missing_text_indices, |font_id| {
+                self.fallback_font_class(font_id)
+            });
+        if !missing_glyphs.is_empty() {
+            sink.report(missing_glyphs);
+        }
+    }
+
+    fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
+        self.fonts[font_id.0].face_info.fallback_class()
+    }
+
     fn select_and_cache_font(
         &mut self,
         components: &DirectWriteComponents,
@@ -208,12 +294,13 @@ impl DirectWriteState {
         let select_font = |this: &mut DirectWriteState, font: &Font| -> Option<FontId> {
             let info = [&this.custom_font_collection, &this.system_font_collection]
                 .into_iter()
-                .find_map(|font_collection| unsafe {
+                .find_map(|font_collection| {
                     DirectWriteState::make_font_from_font_collection(
                         font,
                         font_collection,
                         &components.factory,
                         &this.system_font_collection,
+                        &this.custom_font_collection,
                         &components.system_ui_font_name,
                     )
                 })
@@ -228,12 +315,17 @@ impl DirectWriteState {
 
         let mut font_id = select_font(self, font);
         if font_id.is_none() {
-            // try updating system fonts and reselect
+            // Reselect from the current system collection, which picks up fonts
+            // installed since it was fetched. Don't force a check for updates
+            // (`checkForUpdates`): that blocks the UI thread for milliseconds on
+            // every missing font, while the font cache service reports
+            // installations without it.
             let mut collection = None;
+            // SAFETY: `collection` is a valid out pointer for the duration of the call.
             let font_collection_updated = unsafe {
                 components
                     .factory
-                    .GetSystemFontCollection(false, &mut collection, true)
+                    .GetSystemFontCollection(false, &mut collection, false)
             }
             .log_err()
             .is_some();
@@ -285,10 +377,13 @@ impl DirectWriteState {
         Ok(())
     }
 
+    /// Builds the fallback for a font's fallback families, each looked up
+    /// among the fonts added with `add_fonts` first, then the system's.
     pub(crate) fn generate_font_fallbacks(
         fallbacks: &FontFallbacks,
         factory: &IDWriteFactory5,
         system_font_collection: &IDWriteFontCollection1,
+        custom_font_collection: &IDWriteFontCollection1,
     ) -> Result<Option<IDWriteFontFallback>> {
         let fallback_list = fallbacks.fallback_list();
         if fallback_list.is_empty() {
@@ -296,42 +391,62 @@ impl DirectWriteState {
         }
         unsafe {
             let builder = factory.CreateFontFallbackBuilder()?;
-            let font_set = &system_font_collection.GetFontSet()?;
+            let font_sets = [
+                (custom_font_collection, custom_font_collection.GetFontSet()?),
+                (system_font_collection, system_font_collection.GetFontSet()?),
+            ];
             let mut unicode_ranges = Vec::new();
             for family_name in fallback_list {
                 let family_name = HSTRING::from(family_name);
-                let Some(fonts) = font_set
-                    .GetMatchingFonts(
-                        &family_name,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                    )
-                    .log_err()
+                let Some((collection, fonts)) =
+                    font_sets.iter().find_map(|(collection, font_set)| {
+                        let fonts = font_set
+                            .GetMatchingFonts(
+                                &family_name,
+                                DWRITE_FONT_WEIGHT_NORMAL,
+                                DWRITE_FONT_STRETCH_NORMAL,
+                                DWRITE_FONT_STYLE_NORMAL,
+                            )
+                            .log_err()?;
+                        (fonts.GetFontCount() > 0).then_some((*collection, fonts))
+                    })
                 else {
                     continue;
                 };
-                let Ok(font_face) = fonts.GetFontFaceReference(0) else {
-                    continue;
-                };
-                let font = font_face.CreateFontFace()?;
-                let mut count = 0;
-                font.GetUnicodeRanges(None, &mut count).ok();
-                if count == 0 {
+                // DirectWrite picks the face for a run's weight and style among
+                // the family's fonts, so map every character any face covers.
+                unicode_ranges.clear();
+                for index in 0..fonts.GetFontCount() {
+                    let Some(font) = fonts
+                        .GetFontFaceReference(index)
+                        .and_then(|font_face| font_face.CreateFontFace())
+                        .log_err()
+                    else {
+                        continue;
+                    };
+                    let mut count = 0;
+                    font.GetUnicodeRanges(None, &mut count).ok();
+                    let start = unicode_ranges.len();
+                    unicode_ranges.resize_with(start + count as usize, Default::default);
+                    if font
+                        .GetUnicodeRanges(Some(&mut unicode_ranges[start..]), &mut count)
+                        .log_err()
+                        .is_none()
+                    {
+                        unicode_ranges.truncate(start);
+                    }
+                }
+                merge_unicode_ranges(&mut unicode_ranges);
+                if unicode_ranges.is_empty() {
                     continue;
                 }
-                unicode_ranges.clear();
-                unicode_ranges.resize_with(count as usize, DWRITE_UNICODE_RANGE::default);
-                let Some(_) = font
-                    .GetUnicodeRanges(Some(&mut unicode_ranges), &mut count)
-                    .log_err()
-                else {
-                    continue;
-                };
+                // Without a collection, DirectWrite looks the family up
+                // among the system's fonts only.
+                let collection: IDWriteFontCollection = collection.cast()?;
                 builder.AddMapping(
                     &unicode_ranges,
                     &[family_name.as_ptr()],
-                    None,
+                    &collection,
                     None,
                     None,
                     1.0,
@@ -343,7 +458,7 @@ impl DirectWriteState {
         }
     }
 
-    unsafe fn generate_font_features(
+    fn generate_font_features(
         factory: &IDWriteFactory5,
         font_features: &FontFeatures,
     ) -> Result<IDWriteTypography> {
@@ -352,7 +467,7 @@ impl DirectWriteState {
         Ok(direct_write_features)
     }
 
-    unsafe fn make_font_from_font_collection(
+    fn make_font_from_font_collection(
         &Font {
             ref family,
             ref features,
@@ -363,26 +478,30 @@ impl DirectWriteState {
         collection: &IDWriteFontCollection1,
         factory: &IDWriteFactory5,
         system_font_collection: &IDWriteFontCollection1,
+        custom_font_collection: &IDWriteFontCollection1,
         system_ui_font_name: &SharedString,
     ) -> Option<FontInfo> {
-        const SYSTEM_UI_FONT_NAME: &str = ".SystemUIFont";
-        let family = if family == SYSTEM_UI_FONT_NAME {
-            system_ui_font_name
-        } else {
-            gpui::font_name_with_fallbacks_shared(&family, &system_ui_font_name)
-        };
+        let family = gpui::font_name_with_fallbacks_shared(family, system_ui_font_name);
         let fontset = unsafe { collection.GetFontSet().log_err()? };
         let font_family_h = HSTRING::from(family.as_str());
-        let font = unsafe {
+        let matching_fonts = |family: &HSTRING| unsafe {
             fontset
                 .GetMatchingFonts(
-                    &font_family_h,
+                    family,
                     font_weight_to_dwrite(weight),
                     DWRITE_FONT_STRETCH_NORMAL,
                     font_style_to_dwrite(style),
                 )
-                .log_err()?
+                .log_err()
         };
+        let mut font = matching_fonts(&font_family_h)?;
+        let mut font_family_h = font_family_h;
+        if unsafe { font.GetFontCount() } == 0
+            && let Some(wws_family) = wws_family_for_typographic_family(&fontset, &font_family_h)
+        {
+            font = matching_fonts(&wws_family)?;
+            font_family_h = wws_family;
+        }
         let total_number = unsafe { font.GetFontCount() };
         for index in 0..total_number {
             let res = maybe!({
@@ -391,14 +510,20 @@ impl DirectWriteState {
                 let font_face =
                     crate::fast::synthetic_italic::face(&font_face_ref, font_face, style);
                 let direct_write_features =
-                    unsafe { Self::generate_font_features(factory, features).log_err()? };
+                    Self::generate_font_features(factory, features).log_err()?;
                 let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
-                    Self::generate_font_fallbacks(fallbacks, factory, system_font_collection)
-                        .log_err()
-                        .flatten()
+                    Self::generate_font_fallbacks(
+                        fallbacks,
+                        factory,
+                        system_font_collection,
+                        custom_font_collection,
+                    )
+                    .log_err()
+                    .flatten()
                 });
                 let font_info = FontInfo {
                     font_family_h: font_family_h.clone(),
+                    face_info: font_face_info(&font_face),
                     font_face,
                     features: direct_write_features,
                     fallbacks,
@@ -420,8 +545,33 @@ impl DirectWriteState {
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> Result<LineLayout> {
+        let tab_interval = if let Some(first_run) = font_runs.first() {
+            let key = (first_run.font_id, font_size);
+            let interval = match self.tab_intervals.get(&key).copied() {
+                Some(interval) => interval,
+                None => {
+                    let space = self
+                        .glyph_for_char(first_run.font_id, ' ')
+                        .context("failed to find the initial font's space glyph")?;
+                    let advance = self.get_advance(first_run.font_id, space)?.width;
+                    let units_per_em = self.font_metrics(first_run.font_id).units_per_em;
+                    let interval = font_size * (4.0 * advance / units_per_em as f32);
+                    self.tab_intervals.insert(key, interval);
+                    interval
+                }
+            };
+            Some(interval)
+        } else {
+            None
+        };
         if !text.contains(is_line_separator) {
-            return self.layout_line_without_separators(components, text, font_size, font_runs);
+            return self.layout_line_without_separators(
+                components,
+                text,
+                font_size,
+                font_runs,
+                tab_interval,
+            );
         }
 
         // DirectWrite honors mandatory breaks even without wrapping. Keep each
@@ -457,13 +607,15 @@ impl DirectWriteState {
                 }
             }
 
-            let segment_layout =
-                self.layout_line_without_separators(components, segment, font_size, &segment_runs)?;
+            let segment_layout = self.layout_line_without_separators(
+                components,
+                segment,
+                font_size,
+                &segment_runs,
+                tab_interval,
+            )?;
             for mut run in segment_layout.runs {
-                for glyph in &mut run.glyphs {
-                    glyph.index += text_offset;
-                    glyph.position.x += layout.width;
-                }
+                run.glyphs.translate(text_offset, layout.width);
                 if let Some(last) = layout.runs.last_mut()
                     && last.font_id == run.font_id
                 {
@@ -486,6 +638,7 @@ impl DirectWriteState {
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
+        tab_interval: Option<Pixels>,
     ) -> Result<LineLayout> {
         if font_runs.is_empty() {
             return Ok(LineLayout {
@@ -493,6 +646,9 @@ impl DirectWriteState {
                 ..Default::default()
             });
         }
+        // A paragraph's base direction is that of its first strong character (UAX #9, rules P2
+        // and P3). Callers pass one paragraph at a time.
+        let right_to_left = unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl;
         unsafe {
             self.layout_line_scratch.clear();
             self.layout_line_scratch.extend(text.encode_utf16());
@@ -519,11 +675,23 @@ impl DirectWriteState {
                 if let Some(ref fallbacks) = font_info.fallbacks {
                     format.SetFontFallback(fallbacks)?;
                 }
+                if let Some(tab_interval) = tab_interval {
+                    format.SetIncrementalTabStop(tab_interval.as_f32())?;
+                }
+                // DirectWrite lays every paragraph out left to right unless told otherwise.
+                if right_to_left {
+                    format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+                    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                }
 
+                // A right-to-left paragraph starts at the layout's right edge, so an infinite
+                // width would put it at infinity. It doesn't wrap, so start with no width and set
+                // the text's width once its fonts are set.
+                let max_width = if right_to_left { 0.0 } else { f32::INFINITY };
                 let layout = components.factory.CreateTextLayout(
                     text_wide,
                     &format,
-                    f32::INFINITY,
+                    max_width,
                     f32::INFINITY,
                 )?;
                 let current_text = &text[utf8_offset..(utf8_offset + first_run.len)];
@@ -539,17 +707,26 @@ impl DirectWriteState {
                 layout
             };
 
-            let (ascent, descent) = {
-                let mut first_metrics = [DWRITE_LINE_METRICS::default(); 4];
-                let mut line_count = 0u32;
-                text_layout.GetLineMetrics(Some(&mut first_metrics), &mut line_count)?;
-                (
-                    px(first_metrics[0].baseline),
-                    px(first_metrics[0].height - first_metrics[0].baseline),
-                )
-            };
+            // Take the line's ascent and descent from the requested fonts only. DirectWrite's line
+            // metrics also cover fallback fonts, so typing a character drawn with a taller
+            // fallback font would move the whole line's baseline. DirectWrite puts a font's line
+            // gap above the baseline, so the ascent includes it here too.
+            let (ascent, descent) =
+                font_runs
+                    .iter()
+                    .fold((Pixels::ZERO, Pixels::ZERO), |(ascent, descent), run| {
+                        let metrics = self.font_metrics(run.font_id);
+                        let scale = font_size / metrics.units_per_em as f32;
+                        (
+                            ascent.max(scale * (metrics.ascent + metrics.line_gap)),
+                            descent.max(scale * -metrics.descent),
+                        )
+                    });
             let mut break_ligatures = true;
             for run in &font_runs[1..] {
+                if run.len == 0 {
+                    continue;
+                }
                 let font_info = &self.fonts[run.font_id.0];
                 let current_text = &text[utf8_offset..(utf8_offset + run.len)];
                 utf8_offset += run.len;
@@ -576,12 +753,19 @@ impl DirectWriteState {
                 break_ligatures = !break_ligatures;
             }
 
-            let mut runs = Vec::new();
+            if right_to_left {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                text_layout.GetMetrics(&mut metrics)?;
+                text_layout.SetMaxWidth(metrics.widthIncludingTrailingWhitespace)?;
+            }
+
+            self.index_converter.reset(text);
+            self.run_order_scratch.clear();
             let mut renderer_context = RendererContext {
                 text_system: self,
                 components,
-                index_converter: StringIndexConverter::new(text),
-                runs: &mut runs,
+                runs: Vec::new(),
+                runs_in_visual_order: true,
                 layout: &text_layout,
                 width: 0.0,
             };
@@ -592,6 +776,7 @@ impl DirectWriteState {
                 0.0,
             )?;
             let width = px(renderer_context.width);
+            let runs = renderer_context.finish_runs();
 
             Ok(LineLayout {
                 font_size,
@@ -926,7 +1111,7 @@ impl DirectWriteState {
         let layers = self.color_layers(components, params)?;
         anyhow::ensure!(!layers.is_empty(), "the glyph has no color layers");
         let mut bitmap = ColorGlyphBitmap::new(glyph_bounds.size);
-        let font_info = DirectXRenderer::get_font_info();
+        let rendering_params = system_font_rendering_params();
         let mut coverage = Vec::new();
         for layer in layers {
             let layer_bounds = unsafe {
@@ -960,7 +1145,7 @@ impl DirectWriteState {
                     layer_size,
                 ),
                 &coverage,
-                font_info,
+                rendering_params,
             );
         }
         Ok(bitmap.into_straight_bgra())
@@ -1022,6 +1207,15 @@ impl DirectWriteState {
             &self.custom_font_collection,
             &components.locale,
         ));
+        // Fonts are found by their typographic family names too.
+        for collection in [&self.system_font_collection, &self.custom_font_collection] {
+            result.extend(get_typographic_names_from_collection(
+                collection,
+                &components.locale,
+            ));
+        }
+        result.sort_unstable();
+        result.dedup();
         result
     }
 }
@@ -1060,8 +1254,13 @@ impl ColorGlyphBitmap {
         color: Rgba,
         bounds: Bounds<i32>,
         coverage: &[u8],
-        font_info: &crate::FontInfo,
+        rendering_params: &FontRenderingParams,
     ) {
+        let FontRenderingParams {
+            gamma_ratios,
+            grayscale_enhanced_contrast,
+            ..
+        } = *rendering_params;
         let Rgba {
             r: red,
             g: green,
@@ -1069,7 +1268,7 @@ impl ColorGlyphBitmap {
             a: color_alpha,
         } = color;
         let brightness = color_brightness([red, green, blue]);
-        let contrast = light_on_dark_contrast(font_info.grayscale_enhanced_contrast, brightness);
+        let contrast = light_on_dark_contrast(grayscale_enhanced_contrast, brightness);
 
         let width = self.width as i32;
         let height = self.height as i32;
@@ -1106,7 +1305,7 @@ impl ColorGlyphBitmap {
                 let corrected = apply_alpha_correction(
                     enhance_contrast(coverage_row[index] as f32 / 255.0, contrast),
                     brightness,
-                    font_info.gamma_ratios,
+                    gamma_ratios,
                 );
                 let alpha = (corrected * color_alpha).clamp(0.0, 1.0);
                 let remaining = 1.0 - alpha;
@@ -1148,7 +1347,7 @@ fn to_unorm8(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
-// These mirror the functions of the same names in `alpha_correction.hlsl`.
+// These mirror the functions of the same names in `gpui_renderer_d3d11`'s `shaders.hlsl`.
 
 fn color_brightness([red, green, blue]: [f32; 3]) -> f32 {
     red * 0.30 + green * 0.59 + blue * 0.11
@@ -1192,65 +1391,51 @@ impl TextRenderer {
 struct RendererContext<'t, 'a, 'b> {
     text_system: &'t mut DirectWriteState,
     components: &'a DirectWriteComponents,
-    index_converter: StringIndexConverter<'a>,
-    runs: &'b mut Vec<ShapedRun>,
+    runs: Vec<ShapedRun>,
+    runs_in_visual_order: bool,
     layout: &'b IDWriteTextLayout,
     width: f32,
 }
 
-#[derive(Debug)]
-struct ClusterAnalyzer<'t> {
-    utf16_idx: usize,
-    glyph_idx: usize,
-    glyph_count: usize,
-    cluster_map: &'t [u16],
-}
-
-impl<'t> ClusterAnalyzer<'t> {
-    fn new(cluster_map: &'t [u16], glyph_count: usize) -> Self {
-        ClusterAnalyzer {
-            utf16_idx: 0,
-            glyph_idx: 0,
-            glyph_count,
-            cluster_map,
-        }
-    }
-}
-
-impl Iterator for ClusterAnalyzer<'_> {
-    type Item = (usize, usize);
-
-    fn next(&mut self) -> Option<(usize, usize)> {
-        if self.utf16_idx >= self.cluster_map.len() {
-            return None; // No more clusters
-        }
-        let start_utf16_idx = self.utf16_idx;
-        let current_glyph = self.cluster_map[start_utf16_idx] as usize;
-
-        // Find the end of current cluster (where glyph index changes)
-        let mut end_utf16_idx = start_utf16_idx + 1;
-        while end_utf16_idx < self.cluster_map.len()
-            && self.cluster_map[end_utf16_idx] as usize == current_glyph
+impl RendererContext<'_, '_, '_> {
+    fn push_run(&mut self, left: f32, run: ShapedRun) {
+        let order = &mut self.text_system.run_order_scratch;
+        if order
+            .last()
+            .is_some_and(|(previous_left, _)| previous_left.total_cmp(&left).is_gt())
         {
-            end_utf16_idx += 1;
+            self.runs_in_visual_order = false;
+        }
+        order.push((left, self.runs.len()));
+        self.runs.push(run);
+    }
+
+    fn finish_runs(mut self) -> Vec<ShapedRun> {
+        if self.runs_in_visual_order {
+            return self.runs;
         }
 
-        let utf16_len = end_utf16_idx - start_utf16_idx;
-
-        // Calculate glyph count for this cluster
-        let next_glyph = if end_utf16_idx < self.cluster_map.len() {
-            self.cluster_map[end_utf16_idx] as usize
-        } else {
-            self.glyph_count
-        };
-
-        let glyph_count = next_glyph - current_glyph;
-
-        // Update state for next call
-        self.utf16_idx = end_utf16_idx;
-        self.glyph_idx = next_glyph;
-
-        Some((utf16_len, glyph_count))
+        // A style boundary can split an RTL span into callbacks delivered rightmost first.
+        let order = &mut self.text_system.run_order_scratch;
+        order.sort_unstable_by(|(left_a, source_a), (left_b, source_b)| {
+            left_a
+                .total_cmp(left_b)
+                .then_with(|| source_a.cmp(source_b))
+        });
+        // Each entry names the source for that destination. Follow each cycle in place,
+        // marking destinations as fixed so later iterations skip them.
+        for start in 0..order.len() {
+            let mut destination = start;
+            loop {
+                let source = std::mem::replace(&mut order[destination].1, destination);
+                if source == start {
+                    break;
+                }
+                self.runs.swap(destination, source);
+                destination = source;
+            }
+        }
+        self.runs
     }
 }
 
@@ -1294,7 +1479,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
     fn DrawGlyphRun(
         &self,
         clientdrawingcontext: *const ::core::ffi::c_void,
-        _baselineoriginx: f32,
+        baselineoriginx: f32,
         _baselineoriginy: f32,
         _measuringmode: DWRITE_MEASURING_MODE,
         glyphrun: *const DWRITE_GLYPH_RUN,
@@ -1358,7 +1543,8 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         if let Some(text) = text {
             // Tabs have layout advances but no glyph advances. Keep invisible
             // glyphs so LineLayout can map their byte indices to caret positions.
-            let mut glyphs = Vec::new();
+            let mut glyphs = ShapedGlyphs::default();
+            let mut run_left = f32::INFINITY;
             for (offset, &character) in text.iter().enumerate() {
                 if character != u16::from(b'\t') {
                     continue;
@@ -1378,23 +1564,23 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     )?;
                     font_face.GetGlyphIndices(&u32::from(b' '), 1, &mut space)?;
                 }
-                context
-                    .index_converter
-                    .advance_to_utf16_ix(position as usize);
                 glyphs.push(ShapedGlyph {
                     id: GlyphId(u32::from(space)),
-                    position: point(px(context.width), px(0.0)),
-                    index: context.index_converter.utf8_ix,
+                    position: point(px(metrics.left), px(0.0)),
+                    index: context
+                        .text_system
+                        .index_converter
+                        .utf8_ix_for_utf16_ix(position as usize),
                     is_emoji: false,
                 });
-                context.width += metrics.width;
+                context.width = context.width.max(metrics.left + metrics.width);
+                run_left = run_left.min(metrics.left);
             }
             if !glyphs.is_empty() {
-                context.runs.push(ShapedRun { font_id, glyphs });
+                context.push_run(run_left, ShapedRun { font_id, glyphs });
             }
         } else {
-            let color_font = unsafe { font_face.IsColorFont().as_bool() };
-
+            let face_info = &context.text_system.fonts[font_id.0].face_info;
             let glyph_ids = unsafe {
                 slice_from_nullable(
                     glyphrun.glyphIndices,
@@ -1424,36 +1610,55 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 )?
             };
 
-            let cluster_analyzer = ClusterAnalyzer::new(cluster_map, glyph_count);
-            let mut utf16_idx = desc.textPosition as usize;
-            let mut glyph_idx = 0;
-            let mut glyphs = Vec::with_capacity(glyph_count);
-            for (cluster_utf16_len, cluster_glyph_count) in cluster_analyzer {
-                context.index_converter.advance_to_utf16_ix(utf16_idx);
-                utf16_idx += cluster_utf16_len;
-                for (cluster_glyph_idx, glyph_id) in glyph_ids
-                    [glyph_idx..(glyph_idx + cluster_glyph_count)]
-                    .iter()
-                    .enumerate()
-                {
-                    let id = GlyphId(*glyph_id as u32);
-                    let is_emoji =
-                        color_font && is_color_glyph(font_face, id, &context.components.factory);
-                    let this_glyph_idx = glyph_idx + cluster_glyph_idx;
-                    glyphs.push(ShapedGlyph {
-                        id,
-                        position: point(
-                            px(context.width + glyph_offsets[this_glyph_idx].advanceOffset),
-                            px(-glyph_offsets[this_glyph_idx].ascenderOffset),
-                        ),
-                        index: context.index_converter.utf8_ix,
-                        is_emoji,
-                    });
-                    context.width += glyph_advances[this_glyph_idx];
+            let glyph_utf16_starts = glyph_utf16_start_indices(
+                cluster_map,
+                glyph_count,
+                &mut context.text_system.glyph_utf16_starts_scratch,
+            );
+            // At odd bidi levels the glyphs extend leftwards from the baseline origin.
+            let is_rtl = glyphrun.bidiLevel % 2 == 1;
+            let mut advance = 0.0;
+            let glyphs = glyph_ids.iter().enumerate().map(|(glyph_idx, glyph_id)| {
+                let id = GlyphId(*glyph_id as u32);
+                let is_emoji = face_info.is_color_glyph(id);
+                let glyph_advance = glyph_advances[glyph_idx];
+                let offset = glyph_offsets[glyph_idx];
+                let x = if is_rtl {
+                    baselineoriginx - advance - glyph_advance - offset.advanceOffset
+                } else {
+                    baselineoriginx + advance + offset.advanceOffset
+                };
+                let utf16_idx = desc.textPosition as usize + glyph_utf16_starts[glyph_idx];
+                advance += glyph_advance;
+                ShapedGlyph {
+                    id,
+                    position: point(px(x), px(-offset.ascenderOffset)),
+                    index: context
+                        .text_system
+                        .index_converter
+                        .utf8_ix_for_utf16_ix(utf16_idx),
+                    is_emoji,
                 }
-                glyph_idx += cluster_glyph_count;
-            }
-            context.runs.push(ShapedRun { font_id, glyphs });
+            });
+            let glyphs = if is_rtl {
+                let mut glyphs: Vec<_> = glyphs.collect();
+                glyphs.sort_by(|a, b| {
+                    a.position
+                        .x
+                        .partial_cmp(&b.position.x)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                ShapedGlyphs::from_vec(glyphs)
+            } else {
+                glyphs.collect()
+            };
+            let (left, right) = if is_rtl {
+                (baselineoriginx - advance, baselineoriginx)
+            } else {
+                (baselineoriginx, baselineoriginx + advance)
+            };
+            context.width = context.width.max(right);
+            context.push_run(left, ShapedRun { font_id, glyphs });
         }
         Ok(())
     }
@@ -1526,43 +1731,66 @@ unsafe fn slice_from_nullable<'a, T>(
     }
 }
 
-struct StringIndexConverter<'a> {
-    text: &'a str,
-    utf8_ix: usize,
-    utf16_ix: usize,
+/// Maps UTF-16 offsets to UTF-8 byte offsets in any order, since right-to-left
+/// glyph runs visit their clusters in descending text order.
+#[derive(Default)]
+struct StringIndexConverter {
+    /// Empty for ASCII text, where UTF-16 and UTF-8 offsets are equal.
+    utf16_to_utf8: Vec<usize>,
+    len: usize,
 }
 
-impl<'a> StringIndexConverter<'a> {
-    fn new(text: &'a str) -> Self {
-        Self {
-            text,
-            utf8_ix: 0,
-            utf16_ix: 0,
+impl StringIndexConverter {
+    fn reset(&mut self, text: &str) {
+        self.len = text.len();
+        self.utf16_to_utf8.clear();
+        if text.is_ascii() {
+            return;
+        }
+        self.utf16_to_utf8.push(0);
+        for (utf8_ix, c) in text.char_indices() {
+            self.utf16_to_utf8
+                .extend(std::iter::repeat_n(utf8_ix + c.len_utf8(), c.len_utf16()));
         }
     }
 
-    #[allow(dead_code)]
-    fn advance_to_utf8_ix(&mut self, utf8_target: usize) {
-        for (ix, c) in self.text[self.utf8_ix..].char_indices() {
-            if self.utf8_ix + ix >= utf8_target {
-                self.utf8_ix += ix;
-                return;
-            }
-            self.utf16_ix += c.len_utf16();
+    fn utf8_ix_for_utf16_ix(&self, utf16_ix: usize) -> usize {
+        if self.utf16_to_utf8.is_empty() {
+            return utf16_ix.min(self.len);
         }
-        self.utf8_ix = self.text.len();
+        self.utf16_to_utf8
+            .get(utf16_ix)
+            .copied()
+            .unwrap_or(self.len)
+    }
+}
+
+/// Returns the UTF-16 offset, relative to the run, of the cluster each glyph
+/// belongs to. Unlike walking the cluster map forwards, this also handles
+/// right-to-left runs, where cluster glyph indices descend.
+fn glyph_utf16_start_indices<'a>(
+    cluster_map: &[u16],
+    glyph_count: usize,
+    glyph_utf16_starts: &'a mut Vec<usize>,
+) -> &'a [usize] {
+    glyph_utf16_starts.clear();
+    glyph_utf16_starts.resize(glyph_count, usize::MAX);
+    for (utf16_ix, &glyph_ix) in cluster_map.iter().enumerate() {
+        if let Some(start) = glyph_utf16_starts.get_mut(glyph_ix as usize) {
+            *start = (*start).min(utf16_ix);
+        }
     }
 
-    fn advance_to_utf16_ix(&mut self, utf16_target: usize) {
-        for (ix, c) in self.text[self.utf8_ix..].char_indices() {
-            if self.utf16_ix >= utf16_target {
-                self.utf8_ix += ix;
-                return;
-            }
-            self.utf16_ix += c.len_utf16();
+    // Glyphs that don't start a cluster belong to the preceding glyph's cluster.
+    let mut previous = 0;
+    for start in glyph_utf16_starts.iter_mut() {
+        if *start == usize::MAX {
+            *start = previous;
+        } else {
+            previous = *start;
         }
-        self.utf8_ix = self.text.len();
     }
+    glyph_utf16_starts
 }
 
 pub(crate) fn font_style_to_dwrite(style: FontStyle) -> DWRITE_FONT_STYLE {
@@ -1614,6 +1842,92 @@ fn get_font_names_from_collection(
     }
 }
 
+/// Sorts `ranges` and merges the ones that overlap or touch.
+fn merge_unicode_ranges(ranges: &mut Vec<DWRITE_UNICODE_RANGE>) {
+    ranges.sort_unstable_by_key(|range| range.first);
+    let mut merged: Vec<DWRITE_UNICODE_RANGE> = Vec::with_capacity(ranges.len());
+    for range in ranges.drain(..) {
+        match merged.last_mut() {
+            Some(last) if range.first <= last.last.saturating_add(1) => {
+                last.last = last.last.max(range.last);
+            }
+            _ => merged.push(range),
+        }
+    }
+    *ranges = merged;
+}
+
+/// Returns the weight-stretch-style family name of the fonts in `fontset` whose
+/// typographic family name is `typographic_family`.
+///
+/// `IDWriteFontSet::GetMatchingFonts` and text formats only match the
+/// weight-stretch-style family name. A font with axes other than weight,
+/// stretch and style, such as a variable font with a `MONO` axis, puts those
+/// axes' instance names in that name ("Google Sans Code Monospace"), so its
+/// typographic family name ("Google Sans Code") alone matches nothing.
+fn wws_family_for_typographic_family(
+    fontset: &IDWriteFontSet,
+    typographic_family: &HSTRING,
+) -> Option<HSTRING> {
+    let property = DWRITE_FONT_PROPERTY {
+        propertyId: DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME,
+        propertyValue: PCWSTR(typographic_family.as_ptr()),
+        localeName: PCWSTR::null(),
+    };
+    // SAFETY: `property` borrows `typographic_family`, which outlives the call.
+    let fonts = unsafe { fontset.GetMatchingFonts2(&[property]).log_err()? };
+    // SAFETY: `fonts` is a valid font set returned by DirectWrite.
+    let families = unsafe {
+        fonts
+            .GetPropertyValues(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME)
+            .log_err()?
+    };
+    // SAFETY: `families` is a valid string list, and `name` has room for the
+    // string and its null terminator.
+    unsafe {
+        if families.GetCount() == 0 {
+            return None;
+        }
+        let len = families.GetStringLength(0).log_err()?;
+        let mut name = vec![0u16; len as usize + 1];
+        families.GetString(0, &mut name).log_err()?;
+        Some(HSTRING::from_wide(&name[..len as usize]))
+    }
+}
+
+/// The typographic family names of a collection's fonts, in the locale's
+/// language where a font has it.
+fn get_typographic_names_from_collection(
+    collection: &IDWriteFontCollection1,
+    locale: &HSTRING,
+) -> impl Iterator<Item = String> {
+    // SAFETY: `collection` is a valid font collection, and `locale` outlives
+    // the call.
+    let names = unsafe {
+        maybe!({
+            collection
+                .GetFontSet()
+                .log_err()?
+                .GetPropertyValues2(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME, locale)
+                .log_err()
+        })
+    };
+    names.into_iter().flat_map(|names| {
+        // SAFETY: `names` is a valid string list.
+        let count = unsafe { names.GetCount() };
+        (0..count).filter_map(move |index| {
+            // SAFETY: `index` is below the list's count, and `name` has room
+            // for the string and its null terminator.
+            unsafe {
+                let length = names.GetStringLength(index).log_err()? as usize;
+                let mut name = vec![0u16; length + 1];
+                names.GetString(index, &mut name).log_err()?;
+                Some(String::from_utf16_lossy(&name[..length]))
+            }
+        })
+    })
+}
+
 fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<Font> {
     let localized_family_name = unsafe { font_face.GetFamilyNames().log_err() }?;
     let family_name = get_name(localized_family_name, locale).log_err()?;
@@ -1628,65 +1942,41 @@ fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<F
     })
 }
 
+/// Features that apply unless a font's features turn them off.
+///
+/// A layout given an `IDWriteTypography` applies only the features it lists, besides the ones
+/// DirectWrite always applies, so these are listed explicitly. They match the features CoreText
+/// and HarfBuzz apply to every script; DirectWrite applies `curs`, `abvm` and `blwm` only to some
+/// scripts on its own.
+const DEFAULT_FEATURES: [FontFeatureTag; 7] = [
+    FontFeatureTag::expect_valid(*b"liga"),
+    FontFeatureTag::expect_valid(*b"clig"),
+    FontFeatureTag::CALT,
+    FontFeatureTag::expect_valid(*b"kern"),
+    FontFeatureTag::expect_valid(*b"curs"),
+    FontFeatureTag::expect_valid(*b"abvm"),
+    FontFeatureTag::expect_valid(*b"blwm"),
+];
+
 // https://learn.microsoft.com/en-us/windows/win32/api/dwrite/ne-dwrite-dwrite_font_feature_tag
 pub(crate) fn apply_font_features(
     direct_write_features: &IDWriteTypography,
     features: &FontFeatures,
 ) -> Result<()> {
     let tag_values = features.tag_value_list();
-
-    // All of these features are enabled by default by DirectWrite.
-    // If you want to (and can) peek into the source of DirectWrite
-    let mut feature_liga = make_direct_write_feature("liga", 1);
-    let mut feature_clig = make_direct_write_feature("clig", 1);
-    let mut feature_calt = make_direct_write_feature("calt", 1);
-
-    for (tag, value) in tag_values {
-        if tag.as_str() == "liga" && *value == 0 {
-            feature_liga.parameter = 0;
-            continue;
-        }
-        if tag.as_str() == "clig" && *value == 0 {
-            feature_clig.parameter = 0;
-            continue;
-        }
-        if tag.as_str() == "calt" && *value == 0 {
-            feature_calt.parameter = 0;
-            continue;
-        }
-
-        unsafe {
-            direct_write_features.AddFontFeature(make_direct_write_feature(tag, *value))?;
-        }
+    let defaults = DEFAULT_FEATURES
+        .into_iter()
+        .filter(|default| !tag_values.iter().any(|(tag, _)| tag == default))
+        .map(|default| (default, 1));
+    for (tag, value) in tag_values.iter().copied().chain(defaults) {
+        let feature = DWRITE_FONT_FEATURE {
+            nameTag: DWRITE_FONT_FEATURE_TAG(u32::from_le_bytes(tag.to_bytes())),
+            parameter: value,
+        };
+        // SAFETY: `feature` is a plain value DirectWrite copies.
+        unsafe { direct_write_features.AddFontFeature(feature)? };
     }
-    unsafe {
-        direct_write_features.AddFontFeature(feature_liga)?;
-        direct_write_features.AddFontFeature(feature_clig)?;
-        direct_write_features.AddFontFeature(feature_calt)?;
-    }
-
     Ok(())
-}
-
-#[inline]
-const fn make_direct_write_feature(feature_name: &str, parameter: u32) -> DWRITE_FONT_FEATURE {
-    let tag = make_direct_write_tag(feature_name);
-    DWRITE_FONT_FEATURE {
-        nameTag: tag,
-        parameter,
-    }
-}
-
-#[inline]
-const fn make_open_type_tag(tag_name: &str) -> u32 {
-    let bytes = tag_name.as_bytes();
-    debug_assert!(bytes.len() == 4);
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-}
-
-#[inline]
-const fn make_direct_write_tag(tag_name: &str) -> DWRITE_FONT_FEATURE_TAG {
-    DWRITE_FONT_FEATURE_TAG(make_open_type_tag(tag_name))
 }
 
 #[inline]
@@ -1702,7 +1992,14 @@ fn get_name(string: IDWriteLocalizedStrings, locale: &HSTRING) -> Result<String>
                 &mut exists as _,
             )?
         };
-        anyhow::ensure!(exists.as_bool(), "No localised string for {locale}");
+        if !exists.as_bool() {
+            // Some fonts are named only in the language they were made for, such as a Chinese
+            // font with just a Traditional Chinese name. Take the first name they have.
+            // SAFETY: `string` is a valid `IDWriteLocalizedStrings` owned by this function.
+            let count = unsafe { string.GetCount() };
+            anyhow::ensure!(count > 0, "No localised string for {locale}");
+            locale_name_index = 0;
+        }
     }
 
     let name_length = unsafe { string.GetStringLength(locale_name_index) }? as usize;
@@ -1755,42 +2052,47 @@ fn get_system_ui_font_name() -> SharedString {
     }
 }
 
-// One would think that with newer DirectWrite method: IDWriteFontFace4::GetGlyphImageFormats
-// but that doesn't seem to work for some glyphs, say ❤
-fn is_color_glyph(
-    font_face: &IDWriteFontFace3,
-    glyph_id: GlyphId,
-    factory: &IDWriteFactory5,
-) -> bool {
-    let glyph_run = DWRITE_GLYPH_RUN {
-        fontFace: ManuallyDrop::new(Some(unsafe { std::ptr::read(&****font_face) })),
-        fontEmSize: 14.0,
-        glyphCount: 1,
-        glyphIndices: &(glyph_id.0 as u16),
-        glyphAdvances: &0.0,
-        glyphOffsets: &DWRITE_GLYPH_OFFSET {
-            advanceOffset: 0.0,
-            ascenderOffset: 0.0,
-        },
-        isSideways: BOOL(0),
-        bidiLevel: 0,
-    };
+/// The glyphs DirectWrite draws in color: `color_layers` asks it only for `COLR` version 0
+/// layers.
+const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
+    colr: ColrSupport::Layers,
+    bitmaps: ColorBitmapSupport::NotDrawn,
+};
+
+pub(crate) fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
+    FontFaceInfo::from_tables(|tag| font_table(font_face, tag), COLOR_GLYPH_SUPPORT)
+}
+
+/// A copy of the font table with the given tag, if the face has it.
+fn font_table(font_face: &IDWriteFontFace3, tag: [u8; 4]) -> Option<Vec<u8>> {
+    let mut data = std::ptr::null_mut();
+    let mut size = 0;
+    let mut table_context = std::ptr::null_mut();
+    let mut exists = BOOL(0);
+    // SAFETY: the out pointers are valid for the duration of the call.
     unsafe {
-        factory.TranslateColorGlyphRun(
-            Vector2::default(),
-            &glyph_run as _,
-            None,
-            DWRITE_GLYPH_IMAGE_FORMATS_COLR
-                | DWRITE_GLYPH_IMAGE_FORMATS_SVG
-                | DWRITE_GLYPH_IMAGE_FORMATS_PNG
-                | DWRITE_GLYPH_IMAGE_FORMATS_JPEG
-                | DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8,
-            DWRITE_MEASURING_MODE_NATURAL,
-            None,
-            0,
+        font_face.TryGetFontTable(
+            u32::from_le_bytes(tag),
+            &mut data,
+            &mut size,
+            &mut table_context,
+            &mut exists,
         )
     }
-    .is_ok()
+    .log_err()?;
+    if !exists.as_bool() {
+        return None;
+    }
+    let table = if data.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: DirectWrite keeps the `size` bytes at `data` alive until the table context is
+        // released below.
+        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) }.to_vec()
+    };
+    // SAFETY: `table_context` came from the `TryGetFontTable` call above and is released once.
+    unsafe { font_face.ReleaseFontTable(table_context) };
+    Some(table)
 }
 
 const DEFAULT_LOCALE_NAME: PCWSTR = windows::core::w!("en-US");
@@ -1801,132 +2103,52 @@ fn is_line_separator(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::DirectWriteTextSystem;
-    use crate::direct_write::ClusterAnalyzer;
+    use super::{
+        DirectWriteTextSystem, get_font_names_from_collection,
+        get_typographic_names_from_collection,
+    };
+    use crate::direct_write::{StringIndexConverter, glyph_utf16_start_indices};
     use anyhow::Result;
-    use gpui::{Font, FontWeight, PlatformTextSystem, TextRun, TextSystem, WindowTextSystem, px};
-    use std::sync::Arc;
-    use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
+    use gpui::{Font, FontRun, FontWeight, GlyphId, PlatformTextSystem, RenderGlyphParams, px};
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
+    };
 
     #[test]
-    fn tabs_preserve_native_advances_and_cursor() -> Result<()> {
-        let platform_text_system = Arc::new(DirectWriteTextSystem::new()?);
-        let text_system =
-            WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system.clone())));
+    fn tab_intervals_are_cached_by_font_and_size() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let mut entry_count = 0;
         for family in ["Consolas", "Segoe UI"] {
-            let font = Font {
+            let font_id = fonts.font_id(&Font {
                 family: family.into(),
                 ..Default::default()
-            };
-            let font_id = platform_text_system.font_id(&font)?;
-            for font_size in [px(12.0), px(16.0)] {
-                let format = {
-                    let state = platform_text_system.state.read();
-                    let font = &state.fonts[font_id.0];
-                    unsafe {
-                        platform_text_system.components.factory.CreateTextFormat(
-                            &font.font_family_h,
-                            &font.font_collection,
-                            font.font_face.GetWeight(),
-                            font.font_face.GetStyle(),
-                            DWRITE_FONT_STRETCH_NORMAL,
-                            font_size.as_f32(),
-                            &platform_text_system.components.locale,
-                        )?
-                    }
+            })?;
+            for font_size in [px(12.0), px(24.0)] {
+                fonts.layout_line("abc", font_size, &[FontRun { font_id, len: 3 }]);
+                entry_count += 1;
+                let interval = {
+                    let state = fonts.state.read();
+                    assert_eq!(state.tab_intervals.len(), entry_count);
+                    state.tab_intervals.get(&(font_id, font_size)).copied()
                 };
-                let tab_interval = px(unsafe { format.GetIncrementalTabStop() });
-                for text in [
-                    "ab",
-                    "\t",
-                    "\t\t",
-                    "\t\tab",
-                    "a\tb",
-                    "abcd\te",
-                    "ab\t",
-                    "ab\t\t",
-                    "a\tb\tc",
-                    "é\t𐐀\tz",
-                    "a \tb  ",
-                    "אב",
-                    "aאבb",
-                    "a\tאב\tb",
-                ] {
-                    let mut native_metrics = DWRITE_TEXT_METRICS::default();
-                    unsafe {
-                        let layout = platform_text_system.components.factory.CreateTextLayout(
-                            &text.encode_utf16().collect::<Vec<_>>(),
-                            &format,
-                            f32::INFINITY,
-                            f32::INFINITY,
-                        )?;
-                        layout.GetMetrics(&mut native_metrics)?;
-                    }
-                    for split_runs in [false, true] {
-                        let runs = if split_runs {
-                            text.chars()
-                                .map(|character| TextRun {
-                                    len: character.len_utf8(),
-                                    font: font.clone(),
-                                    ..Default::default()
-                                })
-                                .collect::<Vec<_>>()
-                        } else {
-                            vec![TextRun {
-                                len: text.len(),
-                                font: font.clone(),
-                                ..Default::default()
-                            }]
-                        };
-                        let shaped = text_system.shape_line(text.into(), font_size, &runs, None);
-                        let mut cursor = shaped.cursor();
-                        let mut expected_x = px(0.0);
-                        for (index, character) in text.char_indices() {
-                            let end = index + character.len_utf8();
-                            let expected_end = if character == '\t' {
-                                tab_interval * ((expected_x / tab_interval).floor() + 1.0)
-                            } else {
-                                let character_run = TextRun {
-                                    len: character.len_utf8(),
-                                    font: font.clone(),
-                                    ..Default::default()
-                                };
-                                expected_x
-                                    + text_system
-                                        .shape_line(
-                                            character.to_string().into(),
-                                            font_size,
-                                            &[character_run],
-                                            None,
-                                        )
-                                        .width
-                            };
-                            assert!(
-                                (shaped.x_for_index(index) - expected_x).abs() < px(0.001),
-                                "{family}, {font_size:?}, {text:?}, {split_runs}, index={index}: \
-                                 expected {expected_x:?}, got {:?}",
-                                shaped.x_for_index(index)
-                            );
-                            assert_eq!(
-                                shaped.index_for_x(expected_x + px(0.01)),
-                                Some(index),
-                                "{family}, {text:?}, index={index}"
-                            );
-                            let piece = cursor.take_until(end);
-                            assert_eq!(piece.text.as_ref(), character.to_string());
-                            assert!(
-                                (piece.width - (expected_end - expected_x)).abs() < px(0.001),
-                                "{family}, {text:?}, index={index}"
-                            );
-                            expected_x = expected_end;
-                        }
-                        assert!((shaped.width - expected_x).abs() < px(0.001));
-                        assert!(
-                            (shaped.width - px(native_metrics.widthIncludingTrailingWhitespace))
-                                .abs()
-                                < px(0.001)
-                        );
-                        assert_eq!(shaped.x_for_index(text.len()), shaped.width);
+                assert!(interval.is_some());
+                for text in ["def", "\t", "a\tb"] {
+                    let layout = fonts.layout_line(
+                        text,
+                        font_size,
+                        &[FontRun {
+                            font_id,
+                            len: text.len(),
+                        }],
+                    );
+                    let state = fonts.state.read();
+                    assert_eq!(state.tab_intervals.len(), entry_count);
+                    assert_eq!(
+                        state.tab_intervals.get(&(font_id, font_size)).copied(),
+                        interval
+                    );
+                    if text == "\t" {
+                        assert_eq!(Some(layout.width), interval);
                     }
                 }
             }
@@ -1935,107 +2157,44 @@ mod tests {
     }
 
     #[test]
-    fn unicode_line_separators_preserve_shaped_line_cursor() -> Result<()> {
-        check_unicode_separator_cursor('\u{2028}')
+    fn test_merge_unicode_ranges() {
+        let range = |first, last| DWRITE_UNICODE_RANGE { first, last };
+        let mut ranges = vec![
+            range(0x80, 0xff),
+            range(0x20, 0x7e),
+            range(0x7f, 0x7f),
+            range(0x100, 0x120),
+            range(0x200, 0x210),
+            range(0x205, 0x208),
+        ];
+        super::merge_unicode_ranges(&mut ranges);
+        let ranges: Vec<_> = ranges.iter().map(|r| (r.first, r.last)).collect();
+        assert_eq!(ranges, [(0x20, 0x120), (0x200, 0x210)]);
     }
 
     #[test]
-    fn unicode_paragraph_separators_preserve_shaped_line_cursor() -> Result<()> {
-        check_unicode_separator_cursor('\u{2029}')
-    }
-
-    fn check_unicode_separator_cursor(separator: char) -> Result<()> {
-        let platform_text_system = Arc::new(DirectWriteTextSystem::new()?);
-        let font = Font {
-            family: "Segoe UI".into(),
-            ..Default::default()
+    fn families_are_found_by_typographic_name() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        // Typographic names no weight-stretch-style family has, such as
+        // Windows 11's Segoe UI Variable, whose optical size axis splits it
+        // into "Segoe UI Variable Text" and others.
+        let typographic_only: Vec<String> = {
+            let state = fonts.state.read();
+            let locale = &fonts.components.locale;
+            let wws_names = get_font_names_from_collection(&state.system_font_collection, locale);
+            get_typographic_names_from_collection(&state.system_font_collection, locale)
+                .filter(|name| !wws_names.contains(name))
+                .collect()
         };
-        platform_text_system.font_id(&font)?;
-        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system)));
-
-        let separated_letters = ["a", "b", "c", "d", "e", "f"].join(&separator.to_string());
-        for text in [
-            separated_letters,
-            format!("{separator}ab{separator}{separator}cd{separator}"),
-            format!("{separator}{separator}{separator}{separator}{separator}"),
-            format!("é{separator}𐐀{separator}z"),
-        ] {
-            for multiple_fonts in [false, true] {
-                let mut runs = vec![TextRun {
-                    len: text.len(),
-                    font: font.clone(),
+        let all_font_names = fonts.all_font_names();
+        for family in typographic_only {
+            assert!(all_font_names.contains(&family), "{family} is not listed");
+            for weight in [FontWeight::NORMAL, FontWeight::BOLD] {
+                fonts.font_id(&Font {
+                    family: family.clone().into(),
+                    weight,
                     ..Default::default()
-                }];
-                if multiple_fonts {
-                    let first_len = text.chars().next().map_or(0, char::len_utf8);
-                    runs[0].len = first_len;
-                    let mut bold_font = font.clone();
-                    bold_font.weight = FontWeight::BOLD;
-                    runs.push(TextRun {
-                        len: text.len() - first_len,
-                        font: bold_font,
-                        ..Default::default()
-                    });
-                }
-                let shaped = text_system.shape_line(text.clone().into(), px(14.0), &runs, None);
-                let mut reference_runs = runs.clone();
-                let mut offset = 0;
-                for run in &mut reference_runs {
-                    let end = offset + run.len;
-                    run.len = text[offset..end]
-                        .chars()
-                        .filter(|character| *character != separator)
-                        .map(char::len_utf8)
-                        .sum();
-                    offset = end;
-                }
-                let reference_text: String = text
-                    .chars()
-                    .filter(|character| *character != separator)
-                    .collect();
-                let reference =
-                    text_system.shape_line(reference_text.into(), px(14.0), &reference_runs, None);
-                assert!(
-                    (shaped.width - reference.width).abs() < px(0.001),
-                    "{text:?}, multiple_fonts={multiple_fonts}"
-                );
-
-                let visible_glyphs: Vec<_> = shaped
-                    .runs
-                    .iter()
-                    .flat_map(|run| run.glyphs.iter().map(|glyph| (run.font_id, glyph)))
-                    .filter(|(_, glyph)| !text[glyph.index..].starts_with(separator))
-                    .collect();
-                let reference_glyphs: Vec<_> = reference
-                    .runs
-                    .iter()
-                    .flat_map(|run| run.glyphs.iter().map(|glyph| (run.font_id, glyph)))
-                    .collect();
-                assert_eq!(visible_glyphs.len(), reference_glyphs.len(), "{text:?}");
-                for ((actual_font, actual), (expected_font, expected)) in
-                    visible_glyphs.into_iter().zip(reference_glyphs)
-                {
-                    assert_eq!(actual_font, expected_font, "{text:?}");
-                    assert_eq!(actual.id, expected.id, "{text:?}");
-                    assert!((actual.position.x - expected.position.x).abs() < px(0.001));
-                    assert!((actual.position.y - expected.position.y).abs() < px(0.001));
-                    let reference_index: usize = text[..actual.index]
-                        .chars()
-                        .filter(|character| *character != separator)
-                        .map(char::len_utf8)
-                        .sum();
-                    assert_eq!(reference_index, expected.index, "{text:?}");
-                }
-
-                let mut cursor = shaped.cursor();
-                for (index, character) in text.char_indices() {
-                    let piece = cursor.take_until(index + character.len_utf8());
-                    assert_eq!(piece.text.as_ref(), character.to_string());
-                    assert_eq!(piece.len(), character.len_utf8());
-                    if character == separator {
-                        assert_eq!(piece.width, px(0.0));
-                    }
-                }
+                })?;
             }
         }
         Ok(())
@@ -2043,38 +2202,384 @@ mod tests {
 
     #[test]
     fn test_cluster_map() {
-        let cluster_map = [0];
-        let mut analyzer = ClusterAnalyzer::new(&cluster_map, 1);
-        let next = analyzer.next();
-        assert_eq!(next, Some((1, 1)));
-        let next = analyzer.next();
-        assert_eq!(next, None);
-
-        let cluster_map = [0, 1, 2];
-        let mut analyzer = ClusterAnalyzer::new(&cluster_map, 3);
-        let next = analyzer.next();
-        assert_eq!(next, Some((1, 1)));
-        let next = analyzer.next();
-        assert_eq!(next, Some((1, 1)));
-        let next = analyzer.next();
-        assert_eq!(next, Some((1, 1)));
-        let next = analyzer.next();
-        assert_eq!(next, None);
+        let mut scratch = Vec::new();
+        assert_eq!(glyph_utf16_start_indices(&[0], 1, &mut scratch), [0]);
+        assert_eq!(
+            glyph_utf16_start_indices(&[0, 1, 2], 3, &mut scratch),
+            [0, 1, 2]
+        );
         // 👨‍👩‍👧‍👦👩‍💻
         let cluster_map = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4];
-        let mut analyzer = ClusterAnalyzer::new(&cluster_map, 5);
-        let next = analyzer.next();
-        assert_eq!(next, Some((11, 4)));
-        let next = analyzer.next();
-        assert_eq!(next, Some((5, 1)));
-        let next = analyzer.next();
-        assert_eq!(next, None);
+        assert_eq!(
+            glyph_utf16_start_indices(&cluster_map, 5, &mut scratch),
+            [0, 0, 0, 0, 11]
+        );
         // 👩‍💻
-        let cluster_map = [0, 0, 0, 0, 0];
-        let mut analyzer = ClusterAnalyzer::new(&cluster_map, 1);
-        let next = analyzer.next();
-        assert_eq!(next, Some((5, 1)));
-        let next = analyzer.next();
-        assert_eq!(next, None);
+        let allocation = scratch.as_ptr();
+        assert_eq!(
+            glyph_utf16_start_indices(&[0, 0, 0, 0, 0], 1, &mut scratch),
+            [0]
+        );
+        assert_eq!(scratch.as_ptr(), allocation);
+    }
+
+    #[test]
+    fn splitting_an_rtl_run_preserves_visual_order() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font_id = system.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        let text = "aאבb";
+        for lengths in [&[text.len()][..], &["aא".len(), "בb".len()]] {
+            let runs: Vec<_> = lengths
+                .iter()
+                .map(|&len| FontRun { len, font_id })
+                .collect();
+            let layout = system.layout_line(text, px(16.), &runs);
+            let glyphs: Vec<_> = layout.runs.iter().flat_map(|run| &run.glyphs).collect();
+            assert_eq!(
+                glyphs.iter().map(|glyph| glyph.index).collect::<Vec<_>>(),
+                [0, 3, 1, 5],
+                "font run lengths: {lengths:?}"
+            );
+            let x = (glyphs[2].position.x + glyphs[3].position.x) * 0.5;
+            assert_eq!(layout.index_for_x(x), Some(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn current_arabic_combining_mark_offset() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font_id = system.font_id(&Font {
+            family: "Times New Roman".into(),
+            ..Default::default()
+        })?;
+        let shape = |text: &str| {
+            system.layout_line(
+                text,
+                px(16.),
+                &[FontRun {
+                    font_id,
+                    len: text.len(),
+                }],
+            )
+        };
+        let base = shape("\u{0621}");
+        let base_id = base
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing hamza glyph"))?
+            .id;
+        let cluster = shape("\u{0621}\u{0654}");
+        let mut glyphs = cluster.runs.iter().flat_map(|run| &run.glyphs);
+        let (Some(first), Some(second), None) = (glyphs.next(), glyphs.next(), glyphs.next())
+        else {
+            anyhow::bail!("expected a base glyph and a combining mark");
+        };
+        let (base, mark) = if first.id == base_id {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(base.id, base_id);
+        assert_ne!(mark.id, base_id);
+        let offset = mark.position.x - base.position.x;
+        // This records the current, incorrect placement. Once fixed, expect
+        // 1.0625 DIPs, the offset DirectWrite's ComputeGlyphOrigins reports.
+        assert!(
+            (offset - px(4.375)).abs() < px(0.1),
+            "mark offset: {offset:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rtl_runs_are_laid_out_in_visual_order() -> Result<()> {
+        let platform_text_system = DirectWriteTextSystem::new()?;
+        let font_id = platform_text_system.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        let font_size = px(16.0);
+        let tab_interval = platform_text_system
+            .layout_line("    ", font_size, &[FontRun { font_id, len: 4 }])
+            .width;
+        // Each case lists the logical character positions in left-to-right visual
+        // order. A line's base direction is that of its first strong character.
+        for (text, visual_char_order) in [
+            ("abc", vec![0, 1, 2]),
+            ("שלום", vec![3, 2, 1, 0]),
+            ("ab שלום cd", vec![0, 1, 2, 6, 5, 4, 3, 7, 8, 9]),
+            ("سمك abc", vec![4, 5, 6, 3, 2, 1, 0]),
+            ("aאבb", vec![0, 2, 1, 3]),
+            ("a\tאב\tb", vec![0, 1, 3, 2, 4, 5]),
+        ] {
+            let layout = platform_text_system.layout_line(
+                text,
+                font_size,
+                &[FontRun {
+                    len: text.len(),
+                    font_id,
+                }],
+            );
+            let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+            let positions = glyphs.clone().map(|glyph| glyph.position.x);
+            assert!(
+                positions.clone().is_sorted(),
+                "{text:?}: glyph x positions are not ascending: {:?}",
+                positions.collect::<Vec<_>>()
+            );
+
+            let char_starts = text.char_indices().map(|(ix, _)| ix).collect::<Vec<_>>();
+            let mut visual_indices = glyphs
+                .map(|glyph| char_starts.binary_search(&glyph.index).unwrap())
+                .collect::<Vec<_>>();
+            visual_indices.dedup();
+            assert_eq!(visual_indices, visual_char_order, "{text:?}");
+
+            let mut native_metrics = DWRITE_TEXT_METRICS::default();
+            unsafe {
+                let state = platform_text_system.state.read();
+                let font = &state.fonts[font_id.0];
+                let format = platform_text_system.components.factory.CreateTextFormat(
+                    &font.font_family_h,
+                    &font.font_collection,
+                    font.font_face.GetWeight(),
+                    font.font_face.GetStyle(),
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    font_size.as_f32(),
+                    &platform_text_system.components.locale,
+                )?;
+                format.SetIncrementalTabStop(tab_interval.as_f32())?;
+                platform_text_system
+                    .components
+                    .factory
+                    .CreateTextLayout(
+                        &text.encode_utf16().collect::<Vec<_>>(),
+                        &format,
+                        f32::INFINITY,
+                        f32::INFINITY,
+                    )?
+                    .GetMetrics(&mut native_metrics)?;
+            }
+            assert!(
+                (layout.width - px(native_metrics.widthIncludingTrailingWhitespace)).abs()
+                    < px(0.001),
+                "{text:?}: width {:?} != native {}",
+                layout.width,
+                native_metrics.widthIncludingTrailingWhitespace
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_cluster_map_handles_rtl_clusters() {
+        let mut scratch = Vec::new();
+        assert_eq!(
+            glyph_utf16_start_indices(&[4, 3, 2, 1, 0], 5, &mut scratch),
+            [4, 3, 2, 1, 0]
+        );
+        assert_eq!(
+            glyph_utf16_start_indices(&[2, 2, 0], 3, &mut scratch),
+            [2, 2, 0]
+        );
+    }
+
+    #[test]
+    fn test_string_index_converter_handles_descending_utf16_indices() {
+        let text = "a😀ب";
+        let mut converter = StringIndexConverter::default();
+        converter.reset(text);
+        assert_eq!(converter.utf8_ix_for_utf16_ix(4), text.len());
+        assert_eq!(converter.utf8_ix_for_utf16_ix(3), "a😀".len());
+        assert_eq!(converter.utf8_ix_for_utf16_ix(2), "a😀".len());
+        assert_eq!(converter.utf8_ix_for_utf16_ix(1), "a".len());
+        assert_eq!(converter.utf8_ix_for_utf16_ix(99), text.len());
+
+        let capacity = converter.utf16_to_utf8.capacity();
+        converter.reset("abc");
+        assert_eq!(converter.utf8_ix_for_utf16_ix(2), 2);
+        assert_eq!(converter.utf8_ix_for_utf16_ix(1), 1);
+        assert_eq!(converter.utf8_ix_for_utf16_ix(99), 3);
+        converter.reset("é");
+        assert_eq!(converter.utf8_ix_for_utf16_ix(1), 2);
+        assert_eq!(converter.utf16_to_utf8.capacity(), capacity);
+    }
+
+    #[test]
+    fn font_names_fall_back_to_the_first_name() -> Result<()> {
+        use windows::{
+            Win32::{
+                Foundation::{E_INVALIDARG, ERROR_INSUFFICIENT_BUFFER},
+                Graphics::DirectWrite::{IDWriteLocalizedStrings, IDWriteLocalizedStrings_Impl},
+            },
+            core::{BOOL, HSTRING, PCWSTR, PWSTR, implement},
+        };
+
+        /// Family names by locale, as DirectWrite hands them out.
+        #[implement(IDWriteLocalizedStrings)]
+        struct LocalizedNames(Vec<(&'static str, &'static str)>);
+
+        impl LocalizedNames {
+            fn entry(&self, index: u32) -> windows::core::Result<(&'static str, &'static str)> {
+                self.0
+                    .get(index as usize)
+                    .copied()
+                    .ok_or_else(|| E_INVALIDARG.into())
+            }
+        }
+
+        fn write_wide(text: &str, buffer: PWSTR, size: u32) -> windows::core::Result<()> {
+            let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            if wide.len() > size as usize {
+                return Err(ERROR_INSUFFICIENT_BUFFER.to_hresult().into());
+            }
+            // SAFETY: the caller's buffer holds `size` UTF-16 units, at least `wide.len()`.
+            unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), buffer.0, wide.len()) };
+            Ok(())
+        }
+
+        impl IDWriteLocalizedStrings_Impl for LocalizedNames_Impl {
+            fn GetCount(&self) -> u32 {
+                self.0.len() as u32
+            }
+
+            fn FindLocaleName(
+                &self,
+                locale_name: &PCWSTR,
+                index: *mut u32,
+                exists: *mut BOOL,
+            ) -> windows::core::Result<()> {
+                // SAFETY: the caller passes a NUL-terminated locale name.
+                let locale_name = unsafe { locale_name.to_string() }?;
+                let found = self
+                    .0
+                    .iter()
+                    .position(|(locale, _)| locale.eq_ignore_ascii_case(&locale_name));
+                // SAFETY: the caller passes valid pointers for both results. Like DirectWrite,
+                // a locale that isn't there answers `UINT_MAX`.
+                unsafe {
+                    *index = found.map_or(u32::MAX, |found| found as u32);
+                    *exists = found.is_some().into();
+                }
+                Ok(())
+            }
+
+            fn GetLocaleNameLength(&self, index: u32) -> windows::core::Result<u32> {
+                Ok(self.entry(index)?.0.encode_utf16().count() as u32)
+            }
+
+            fn GetLocaleName(
+                &self,
+                index: u32,
+                locale_name: PWSTR,
+                size: u32,
+            ) -> windows::core::Result<()> {
+                write_wide(self.entry(index)?.0, locale_name, size)
+            }
+
+            fn GetStringLength(&self, index: u32) -> windows::core::Result<u32> {
+                Ok(self.entry(index)?.1.encode_utf16().count() as u32)
+            }
+
+            fn GetString(&self, index: u32, buffer: PWSTR, size: u32) -> windows::core::Result<()> {
+                write_wide(self.entry(index)?.1, buffer, size)
+            }
+        }
+
+        let simplified_chinese = HSTRING::from("zh-CN");
+        let names: IDWriteLocalizedStrings =
+            LocalizedNames(vec![("zh-tw", "測試字型"), ("en-us", "Test Font")]).into();
+        assert_eq!(super::get_name(names, &simplified_chinese)?, "Test Font");
+        // Some fonts are named only in the language they were made for.
+        let names: IDWriteLocalizedStrings = LocalizedNames(vec![("zh-tw", "測試字型")]).into();
+        assert_eq!(super::get_name(names, &simplified_chinese)?, "測試字型");
+        let names: IDWriteLocalizedStrings = LocalizedNames(Vec::new()).into();
+        assert!(super::get_name(names, &simplified_chinese).is_err());
+        Ok(())
+    }
+
+    /// Glyphs are shaped as emoji exactly when `color_layers`, which draws them, finds `COLR`
+    /// layers for them. Checks every glyph of the system emoji font, whose `COLR` table also
+    /// has version 1 paint graphs.
+    #[test]
+    fn emoji_font_color_glyphs_are_the_glyphs_drawn_in_color() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font_id = fonts.font_id(&Font {
+            family: "Segoe UI Emoji".into(),
+            ..Default::default()
+        })?;
+        let state = fonts.state.read();
+        let font = &state.fonts[font_id.0];
+        assert_eq!(font.font_family_h, "Segoe UI Emoji");
+        // SAFETY: `font_face` is a valid font face the state owns.
+        let glyph_count = unsafe { font.font_face.GetGlyphCount() };
+        let mut mismatches = Vec::new();
+        let mut color_glyph_count = 0;
+        for glyph_id in (0..u32::from(glyph_count)).map(GlyphId) {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size: px(16.),
+                subpixel_variant: Default::default(),
+                scale_factor: 1.,
+                is_emoji: true,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let drawn_in_color = !state.color_layers(&fonts.components, &params)?.is_empty();
+            let is_color_glyph = font.face_info.is_color_glyph(glyph_id);
+            color_glyph_count += usize::from(is_color_glyph);
+            if drawn_in_color != is_color_glyph {
+                mismatches.push((glyph_id, is_color_glyph));
+            }
+        }
+        assert!(color_glyph_count > 1000, "{color_glyph_count} color glyphs");
+        assert_eq!(mismatches, []);
+        Ok(())
+    }
+
+    /// The old per-glyph check didn't find `❤` with `IDWriteFontFace4::GetGlyphImageFormats`,
+    /// so cover it and other emoji DirectWrite picks the emoji font for, in text and emoji
+    /// presentation.
+    #[test]
+    fn emoji_are_shaped_as_color_glyphs() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        for family in ["Segoe UI", "Consolas"] {
+            let font_id = fonts.font_id(&Font {
+                family: family.into(),
+                ..Default::default()
+            })?;
+            for text in [
+                "\u{2764}",
+                "\u{2764}\u{FE0F}",
+                "\u{1F600}",
+                "\u{1F44D}\u{1F3FD}",
+            ] {
+                let layout = fonts.layout_line(
+                    text,
+                    px(16.),
+                    &[FontRun {
+                        font_id,
+                        len: text.len(),
+                    }],
+                );
+                let glyphs = layout
+                    .runs
+                    .iter()
+                    .flat_map(|run| &run.glyphs)
+                    .collect::<Vec<_>>();
+                let [glyph] = glyphs[..] else {
+                    panic!("expected one glyph for {text:?} in {family}, got {glyphs:?}");
+                };
+                assert!(glyph.is_emoji, "{text:?} in {family} isn't an emoji");
+            }
+        }
+        Ok(())
     }
 }

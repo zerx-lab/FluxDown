@@ -1,7 +1,7 @@
 // bun .github/scripts/check_memory.ts — 只校验仓库内可判定的结构，不执行规则、hook 或文档中的命令。
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { Glob, TOML, YAML } from "bun";
+import { Glob, YAML } from "bun";
 
 const root = resolve(import.meta.dir, "../..");
 const files = (pattern: string) => [...new Glob(pattern).scanSync({ cwd: root, dot: true })]
@@ -42,67 +42,11 @@ function section(text: string, heading: string) {
   return text.slice(start + prefix.length).split(/^## /m, 1)[0];
 }
 
-// 只传整数给 Lean。两侧共用同一编号表，顺序不影响主题身份。
-const pairs: number[][][] = [];
-function paired(label: string, index: string[], entries: string[]) {
-  same(label, index, entries);
-  const ids = new Map(index.map((key, i) => [key, i]));
-  pairs.push([index.map(key => ids.get(key)!), entries.map(key => ids.get(key)!)]);
-}
-
-export type Scenario = { name: string; dir: string; mod: string; targets: string[]; specs: string[] };
-export function proofPlan(): Scenario[] {
-  const load = (path: string) => readFileSync(resolve(root, path), "utf8");
-  const config = TOML.parse(load("hax.toml")) as {
-    scenario: Record<string, { backend: string; package: string; include: string[]; "output-dir": string }>;
-    versions: { lean: string };
-  };
-  const names = Object.keys(config.scenario);
-  const packages = files("{native,crates,scripts}/*/Cargo.toml");
-  check(names.length, "hax.toml 缺少验证场景");
-  paired("hax 场景与证明目录", ["foundation", ...names],
-    files("proofs/*/lakefile.toml").map(path => path.split("/")[1]));
-  check(load("proofs/foundation/lean-toolchain").trim() === config.versions.lean, "Foundation 工具链不一致");
-  const rows = [];
-  const registered = new Set<string>();
-  for (const [name, scenario] of Object.entries(config.scenario)) {
-    check(/^[a-z][a-z0-9-]*$/.test(name) && scenario.backend === "lean", `${name} 不是 Lean 场景`);
-    const dir = `proofs/${name}`;
-    const pkg = packages.find(path => {
-      const meta = TOML.parse(load(path)).package;
-      return meta && typeof meta === "object" && "name" in meta && meta.name === scenario.package;
-    });
-    check(pkg && resolve(root, pkg, "..", scenario["output-dir"]) === resolve(root, dir),
-      `${name} 提取目录必须指向 ${dir}，不能使用旧提取物`);
-    const mod = TOML.parse(load(`${dir}/lakefile.toml`)).name;
-    check(typeof mod === "string" && /^[A-Z][A-Za-z0-9]*$/.test(mod), `${dir} 模块名无效`);
-    check(load(`${dir}/lean-toolchain`).trim() === config.versions.lean, `${dir} Lean 版本与 hax.toml 不一致`);
-    check(Array.isArray(scenario.include) && scenario.include.length, `${name} 缺少显式提取目标`);
-    check(new Set(scenario.include).size === scenario.include.length, `${name} 重复提取目标`);
-    const targets = scenario.include.map(target => {
-      check(typeof target === "string" && /^[a-zA-Z_]\w*(?:::[a-zA-Z_]\w*)+$/.test(target)
-        && target.split("::")[0] === scenario.package, `${name} 需要包内完整函数路径：${target}`);
-      check(!registered.has(target), `跨场景重复提取 ${target}`);
-      registered.add(target);
-      return target.replaceAll("::", ".");
-    });
-    check(files(`${dir}/${mod}/Verification/**/*.lean`).length, `${name} 缺少证明文件`);
-    const specs = files(`${dir}/${mod}/Spec/**/*.lean`).sort().map(path => {
-      const module = path.slice(dir.length + 1, -5).replaceAll("/", ".");
-      check(/^[A-Za-z][A-Za-z0-9.]*$/.test(module), `非法规格模块 ${path}`);
-      return module;
-    });
-    check(specs.length, `${name} 缺少独立规格`);
-    rows.push({ name, dir, mod, targets, specs });
-  }
-  return rows;
-}
-
 function checkKnowledge(core: string) {
   const index = read(".omp/knowledge/README.md");
   const names = files(".omp/knowledge/*.md").map(path => path.slice(".omp/knowledge/".length));
-  paired("AGENTS.md 附录索引", names, captures(core, /\|`\.omp\/knowledge\/([\w-]+\.md)`\|/g));
-  paired("README.md 附录索引", names, captures(section(index, "附录索引"), /^\| `([\w-]+\.md)`/gm));
+  same("AGENTS.md 附录索引", names, captures(core, /\|`\.omp\/knowledge\/([\w-]+\.md)`\|/g));
+  same("README.md 附录索引", names, captures(section(index, "附录索引"), /^\| `([\w-]+\.md)`/gm));
   const sticky = read(".omp/RULES.md");
   check(Buffer.byteLength(sticky) <= 3072, ".omp/RULES.md 超过 3 KiB，请将细则下沉至附录");
   const keys = section(sticky, "决定").split("\n").filter(line => line.trim()).map(line => {
@@ -116,7 +60,7 @@ function checkKnowledge(core: string) {
     return key.trim();
   });
   check(keys.length, "常驻决定为空");
-  paired("常驻决定与细则", keys, details);
+  same("常驻决定与细则", keys, details);
   return { decisions: keys.length, appendices: names.length };
 }
 
@@ -193,23 +137,7 @@ function checkReferences() {
   }
 }
 
-export function memory() {
-  const core = read("AGENTS.md");
-  const summary = { ...checkKnowledge(core), ...checkAdapters(core) };
-  checkReferences();
-  const plan = proofPlan();
-  const lean = `theorem answer : ${pairs.map(([a, b]) =>
-    `Aligned ${JSON.stringify(a)} ${JSON.stringify(b)}`).join(" ∧ ")} := by
-  repeat' first | apply aligned_of_check | apply And.intro | decide`;
-  return { plan, summary, lean };
-}
-
-if (import.meta.main) {
-  const { plan, summary, lean } = memory();
-  switch (process.argv[2]) {
-    case undefined: console.log("Project memory OK", { ...summary, scenarios: plan.length }); break;
-    case "--plan": console.log(plan.map(row => `${row.name} ${row.mod} ${row.targets.join(" ")}`).join("\n")); break;
-    case "--lean": console.log(lean); break;
-    default: throw Error("usage: bun .github/scripts/check_memory.ts [--plan|--lean]");
-  }
-}
+const core = read("AGENTS.md");
+const summary = { ...checkKnowledge(core), ...checkAdapters(core) };
+checkReferences();
+console.log("Project memory OK", summary);

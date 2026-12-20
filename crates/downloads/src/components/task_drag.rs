@@ -2,7 +2,7 @@
 //!
 //! 已完成且文件仍在下载目录时，按住文件名列即可拖动（任意方向，包括窗口上沿或下沿
 //! 之外的文件夹），不用修饰键。其他列是划选。拖拽离开窗口时 gpui 把它提升为平台原生文件拖拽
-//! （`external_drag_payload`）。macOS、Windows（`third_party/gpui-fast-windows` 补丁）与
+//! （`external_drag_payload`）。macOS、Windows 与
 //! Linux Wayland 实现了该能力；X11 拖出窗口无动作，窗口内拖拽也不改变任何状态。
 
 use std::path::PathBuf;

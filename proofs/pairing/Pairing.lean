@@ -1,2 +1,0 @@
-import Pairing.Extraction
-import Pairing.Verification.ProofObligations

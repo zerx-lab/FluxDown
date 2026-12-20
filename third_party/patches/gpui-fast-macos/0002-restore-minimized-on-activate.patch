@@ -1,9 +1,10 @@
 Subject: fix(macos): restore minimized windows on activation
 
 diff --git a/src/window.rs b/src/window.rs
+index 08b03d1a3512e226db39d76a8f3aed7adcc5c684..1b3254235e40e07300236e428708660d324d09d6 100644
 --- a/src/window.rs
 +++ b/src/window.rs
-@@ -1873,6 +1873,13 @@ impl PlatformWindow for MacWindow {
+@@ -1922,6 +1922,13 @@ impl PlatformWindow for MacWindow {
              .spawn(async move {
                  if !closed.load(Ordering::Acquire) {
                      let window = unsafe { &*window.cast::<NSWindow>() };

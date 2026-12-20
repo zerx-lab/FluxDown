@@ -42,7 +42,7 @@
 
 import type { APIRoute } from "astro";
 import { GITHUB_TOKEN, GITHUB_REPO } from "astro:env/server";
-import { getCached, setCached } from "../../lib/api-cache";
+import { cacheGeneration, getCached, setCached } from "../../lib/api-cache";
 import { withBase } from "@/lib/base";
 import { getClientIp } from "@/lib/client-ip";
 import { markReleaseViewer, recordUpdateAssets } from "@/lib/download-gate";
@@ -88,6 +88,7 @@ export const GET: APIRoute = async ({ url, request, clientAddress }) => {
       },
     });
   }
+  const generation = cacheGeneration();
 
   if (!GITHUB_TOKEN) {
     return new Response(
@@ -485,7 +486,7 @@ export const GET: APIRoute = async ({ url, request, clientAddress }) => {
     ]);
 
     // 更新缓存
-    setCached(cacheKey, data);
+    setCached(cacheKey, data, generation);
 
     return new Response(JSON.stringify(data), {
       status: 200,

@@ -15,10 +15,20 @@ impl Render for TestView {
     }
 }
 
-fn open(cx: &mut App, key: WindowKey) -> Option<WindowHandle<TestView>> {
+fn request(cx: &mut App, key: WindowKey) -> bool {
     WindowRegistry::open_or_focus(cx, key, WindowOptions::default(), |_, cx| {
         cx.new(|_| TestView)
     })
+}
+
+/// Request a window and let GPUI build it; `None` when the key was already open.
+fn open(app: &mut TestApp, key: WindowKey) -> Option<WindowHandle<TestView>> {
+    if !app.update(|cx| request(cx, key.clone())) {
+        return None;
+    }
+    app.run_until_parked();
+    app.read(|cx| WindowRegistry::handle(cx, &key))
+        .and_then(|handle| handle.downcast::<TestView>())
 }
 
 fn app_with_registry(main: bool) -> TestApp {
@@ -29,6 +39,7 @@ fn app_with_registry(main: bool) -> TestApp {
         let closed_sub = cx.on_window_closed(WindowRegistry::on_window_closed);
         cx.set_global(WindowRegistry {
             open: HashMap::new(),
+            opening: HashSet::new(),
             ids: HashMap::new(),
             confirming: HashSet::new(),
             bounds: Rc::new(RefCell::new(BoundsMemory::default())),
@@ -36,11 +47,11 @@ fn app_with_registry(main: bool) -> TestApp {
             // These tests do not persist bounds or connect to an agent.
             _quit_sub: Subscription::new(|| {}),
         });
-        if main {
-            // Keep a user window alive so closing settings does not exit the app.
-            assert!(open(cx, WindowKey::Main).is_some());
-        }
     });
+    if main {
+        // Keep a user window alive so closing settings does not exit the app.
+        assert!(open(&mut app, WindowKey::Main).is_some());
+    }
     app
 }
 
@@ -51,16 +62,17 @@ fn app() -> TestApp {
 #[test]
 fn repeated_settings_open_from_its_own_window_keeps_one_instance() {
     let mut app = app();
-    let settings = app.update(|cx| open(cx, WindowKey::Settings).unwrap());
+    let settings = open(&mut app, WindowKey::Settings).unwrap();
 
     for _ in 0..3 {
         app.update(|cx| {
             settings
                 .update(cx, |_, _, cx| {
-                    assert!(open(cx, WindowKey::Settings).is_none());
+                    assert!(!request(cx, WindowKey::Settings));
                 })
                 .unwrap();
         });
+        app.run_until_parked();
         app.read(|cx| {
             assert_eq!(cx.windows().len(), 2);
             assert_eq!(WindowRegistry::open_count(cx), 2);
@@ -80,15 +92,16 @@ fn repeated_settings_open_from_its_own_window_keeps_one_instance() {
 #[test]
 fn settings_open_from_another_window_focuses_existing_instance() {
     let mut app = app();
-    let settings = app.update(|cx| open(cx, WindowKey::Settings).unwrap());
+    let settings = open(&mut app, WindowKey::Settings).unwrap();
     app.update(|cx| {
         let main = WindowRegistry::handle(cx, &WindowKey::Main).unwrap();
         main.update(cx, |_, window, cx| {
             window.activate_window();
-            assert!(open(cx, WindowKey::Settings).is_none());
+            assert!(!request(cx, WindowKey::Settings));
         })
         .unwrap();
     });
+    app.run_until_parked();
     app.read(|cx| {
         assert_eq!(cx.windows().len(), 2);
         assert_eq!(cx.active_window(), Some(settings.into()));
@@ -98,28 +111,42 @@ fn settings_open_from_another_window_focuses_existing_instance() {
 #[test]
 fn background_main_open_does_not_take_focus_from_a_selection() {
     let mut app = app_with_registry(false);
+    let selection = open(&mut app, WindowKey::Selection("pending".into())).unwrap();
     app.update(|cx| {
-        let selection = open(cx, WindowKey::Selection("pending".into())).unwrap();
         selection
             .update(cx, |_, window, _| window.activate_window())
             .unwrap();
         assert_eq!(cx.active_window(), Some(selection.into()));
         assert!(!WindowRegistry::is_open(cx, &WindowKey::Main));
-        assert!(
-            super::main::open_main_window(cx, false, |_, _| {}, |_, cx| cx.new(|_| TestView))
-                .is_some()
-        );
-        assert!(
-            super::main::open_main_window(
-                cx,
-                false,
-                |_, _| {},
-                |_, _| -> gpui::Entity<TestView> {
-                    panic!("a background open must not recreate an existing main window")
-                }
-            )
-            .is_none()
-        );
+        assert!(super::main::open_main_window(
+            cx,
+            false,
+            |_, _| {},
+            |_, cx| cx.new(|_| TestView),
+            |_, _| {}
+        ));
+        // Still being built: a second background open must not start another window.
+        assert!(!super::main::open_main_window(
+            cx,
+            false,
+            |_, _| {},
+            |_, _| -> gpui::Entity<TestView> {
+                panic!("a background open must not recreate a pending main window")
+            },
+            |_, _| {}
+        ));
+    });
+    app.run_until_parked();
+    app.update(|cx| {
+        assert!(!super::main::open_main_window(
+            cx,
+            false,
+            |_, _| {},
+            |_, _| -> gpui::Entity<TestView> {
+                panic!("a background open must not recreate an existing main window")
+            },
+            |_, _| {}
+        ));
     });
     app.read(|cx| {
         assert_eq!(
@@ -161,22 +188,23 @@ fn capture_receipt_activates_a_hidden_toast_window(cx: &mut gpui::TestAppContext
 #[test]
 fn closing_settings_before_deferred_focus_allows_clean_reopen() {
     let mut app = app();
-    let settings = app.update(|cx| open(cx, WindowKey::Settings).unwrap());
+    let settings = open(&mut app, WindowKey::Settings).unwrap();
     app.update(|cx| {
         settings
             .update(cx, |_, window, cx| {
-                assert!(open(cx, WindowKey::Settings).is_none());
+                assert!(!request(cx, WindowKey::Settings));
                 window.remove_window();
             })
             .unwrap();
     });
+    app.run_until_parked();
     app.read(|cx| {
         assert_eq!(cx.windows().len(), 1);
         assert!(!WindowRegistry::is_open(cx, &WindowKey::Settings));
         assert_eq!(WindowRegistry::key_of(cx, settings.window_id()), None);
     });
 
-    let reopened = app.update(|cx| open(cx, WindowKey::Settings).unwrap());
+    let reopened = open(&mut app, WindowKey::Settings).unwrap();
     assert_ne!(settings.window_id(), reopened.window_id());
     app.read(|cx| {
         assert_eq!(cx.windows().len(), 2);

@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::{marker::PhantomData, sync::OnceLock};
 
 use gpui_util::ResultExt;
 use windows::{
@@ -6,7 +6,15 @@ use windows::{
         Color,
         ViewManagement::{UIColorType, UISettings},
     },
-    Win32::{Foundation::*, Graphics::Dwm::*, UI::WindowsAndMessaging::*},
+    Win32::{
+        Foundation::*,
+        Graphics::Dwm::*,
+        System::{
+            Com::{COINIT, CoInitializeEx, CoUninitialize},
+            SystemInformation::OSVERSIONINFOW,
+        },
+        UI::WindowsAndMessaging::*,
+    },
     core::BOOL,
 };
 
@@ -56,11 +64,14 @@ impl HiLoWord for LPARAM {
     }
 }
 
-pub(crate) unsafe fn get_window_long(hwnd: HWND, nindex: WINDOW_LONG_PTR_INDEX) -> isize {
+pub(crate) fn get_window_long(hwnd: HWND, nindex: WINDOW_LONG_PTR_INDEX) -> isize {
+    // SAFETY: reading a window value only fails, returning 0, for an invalid window or
+    // index; the value is returned as an integer and never dereferenced here.
     #[cfg(target_pointer_width = "64")]
     unsafe {
         GetWindowLongPtrW(hwnd, nindex)
     }
+    // SAFETY: as above.
     #[cfg(target_pointer_width = "32")]
     unsafe {
         GetWindowLongW(hwnd, nindex) as isize
@@ -168,4 +179,39 @@ pub(crate) fn system_appearance() -> Result<WindowAppearance> {
 #[inline(always)]
 fn is_color_light(color: &Color) -> bool {
     ((5 * color.G as u32) + (2 * color.R as u32) + color.B as u32) > (8 * 128)
+}
+
+/// Returns the build number of the running Windows OS, or 0 if it can't be determined.
+pub(crate) fn windows_build_number() -> u32 {
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    // `RtlGetVersion` is used over `GetVersionEx`, which lies about the version for
+    // applications that aren't manifested for it.
+    let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
+    if let Err(error) = status.ok() {
+        log::error!("Failed to query the Windows version: {error}");
+        return 0;
+    }
+    version.dwBuildNumber
+}
+
+/// Initializes COM on the current thread for as long as the guard lives.
+pub(crate) struct ComApartment(PhantomData<*const ()>);
+
+impl ComApartment {
+    pub(crate) fn new(model: COINIT) -> windows::core::Result<Self> {
+        // SAFETY: the matching `CoUninitialize` runs on drop, and the guard is
+        // `!Send`, so it runs on the thread that initialized COM.
+        unsafe { CoInitializeEx(None, model).ok()? };
+        Ok(Self(PhantomData))
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        // SAFETY: `new` initialized COM on this thread.
+        unsafe { CoUninitialize() };
+    }
 }

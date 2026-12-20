@@ -1,7 +1,7 @@
 //! 为 GPUI 桌面客户端嵌入 Windows 程序资源。
 
 const WINDOWS_APP_ICON: &str = "../../assets/logo/windows/app_icon.ico";
-/// gpui-kit 0.12 以 `windows-manifest-provided-by-host` 关闭 gpui 自带清单，宿主必须自己嵌入：
+/// 工作区给 gpui-fast-platform 开 `windows-manifest-provided-by-host` 关闭 GPUI 自带清单，宿主必须自己嵌入：
 /// 缺 Common-Controls v6 时 GPUI 静态导入的 `TaskDialogIndirect` 无法解析，exe 启动即报「无法找到入口」。
 /// 内容与 gpui-fast `resources/windows/gpui.manifest.xml` 一致（asInvoker、PerMonitorV2）。
 const WINDOWS_APP_MANIFEST: &str = "windows/fluxdown-desktop.manifest.xml";

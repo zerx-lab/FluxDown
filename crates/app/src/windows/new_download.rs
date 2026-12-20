@@ -585,6 +585,10 @@ fn refresh_dialog_context(cx: &mut App, snapshot: &AgentSnapshot) {
 /// 对齐 agent 的待确认列表：移除已消失的捕获，新事务追加进现有表单并置前；没有表单
 /// 时以快照投影的环境开一个。
 fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
+    // 窗口已请求但 GPUI 尚未建好：此时不认领事务，建好后由 `open_with` 的回调按最新列表补投。
+    if WindowRegistry::is_opening(cx, &WindowKey::NewDownload) {
+        return;
+    }
     let form = cx
         .global::<CaptureDispatch>()
         .form
@@ -659,8 +663,11 @@ fn open_with(
     options.window_min_size = Some(NEW_DOWNLOAD_WINDOW_MIN_SIZE);
     options.is_resizable = true;
 
-    let handle =
-        WindowRegistry::open_or_focus(cx, WindowKey::NewDownload, options, move |window, cx| {
+    let opened = WindowRegistry::open_or_focus_then(
+        cx,
+        WindowKey::NewDownload,
+        options,
+        move |window, cx| {
             let port = Arc::new(AgentDownloadsPort::new(client.clone()));
             let submit_port = Arc::clone(&port);
             let offline_port = Arc::clone(&port);
@@ -723,15 +730,29 @@ fn open_with(
                     .content_paints_panes()
             });
             cx.new(|cx| Root::new(window_view, window, cx))
-        });
-    // 菜单入口与外部捕获都是需要用户立即处理的操作：macOS 后台时也要将窗口及应用置前。
-    if let Some(handle) = handle {
-        if let Err(error) = handle.update(cx, |_, window, cx| {
-            crate::windows::bring_to_front(window, cx)
-        }) {
-            log::debug!("view or window released before lifecycle update: {error:#}");
-        }
-    } else if let Some(handle) = WindowRegistry::handle(cx, &WindowKey::NewDownload) {
+        },
+        |handle, cx| {
+            // 菜单入口与外部捕获都是需要用户立即处理的操作：macOS 后台时也要将窗口及应用置前。
+            if let Err(error) = handle.update(cx, |_, window, cx| {
+                crate::windows::bring_to_front(window, cx)
+            }) {
+                log::debug!("view or window released before lifecycle update: {error:#}");
+            }
+            // 开窗期间到达的捕获未被认领（见 `sync_captures`），按最新列表补投进新表单。
+            let pending = Desktop::global(cx)
+                .session
+                .read(cx)
+                .current_agent_snapshot()
+                .map(|snapshot| snapshot.pending_captures.clone());
+            if let Some(pending) = pending {
+                sync_captures(cx, &pending);
+            }
+        },
+    );
+    if opened {
+        return;
+    }
+    if let Some(handle) = WindowRegistry::handle(cx, &WindowKey::NewDownload) {
         // 窗口已开：新建流程不会重建表单，拖入的链接追加进已有表单（去重、保留已输入内容）。
         let form = cx
             .global::<CaptureDispatch>()

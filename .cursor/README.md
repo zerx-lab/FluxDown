@@ -26,7 +26,7 @@
 5. **改** 命令守卫判定 → 只改 `.omp/hooks/lib/check_bash.mjs`；若改 hook 协议面，omp `pre/guard.ts` 与本目录 `hooks/omp-guard.mjs` / `hooks.json` 一起看（`pre/` 下只能有扩展工厂）。
 6. **改** `.omp/RULES.md` 或 `config.yml` 的 `additionalDirectories` → 同步 `rules/sticky-redlines.mdc`。
 
-细则与同改矩阵见 `rule://agent-docs-maintenance`（`.omp/rules/agent-docs-maintenance.md`）。运行 `bun .github/scripts/check_memory.ts` 校验结构。
+细则与同改矩阵见 `rule://agent-docs-maintenance`（`.omp/rules/agent-docs-maintenance.md`）。运行 `task check:memory` 校验结构。
 
 ## 刻意不对齐
 

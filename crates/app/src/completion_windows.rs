@@ -306,13 +306,15 @@ fn flush(generation: u64, cx: &mut App) {
     }
     let session = Desktop::global(cx).session.clone();
     let loading = session.read(cx).tables_loading();
+    let opening = WindowRegistry::is_opening(cx, &WindowKey::Completion);
     let state = cx.global_mut::<CompletionWindows>();
     if state.generation != generation {
         return;
     }
-    if loading {
+    if loading || (state.view.is_none() && opening) {
         // The projection's task table is a placeholder while it pages in: judging "completed"
-        // against it would drop the whole batch. Keep the batch and look again shortly.
+        // against it would drop the whole batch. A window GPUI has not built yet cannot take
+        // the batch either. Keep it and look again shortly.
         state.model.defer(Instant::now());
         return;
     }
@@ -342,8 +344,10 @@ fn flush(generation: u64, cx: &mut App) {
     }
     if let Some(view) = cx.global::<CompletionWindows>().view.clone() {
         view.update(cx, |view, cx| view.append_completed(ids, count, cx));
-    } else if let Some(view) = crate::windows::progress::open_completion(cx, ids, count) {
-        cx.global_mut::<CompletionWindows>().view = Some(view);
+    } else {
+        crate::windows::progress::open_completion(cx, ids, count, |view, cx| {
+            cx.global_mut::<CompletionWindows>().view = Some(view);
+        });
     }
 }
 
