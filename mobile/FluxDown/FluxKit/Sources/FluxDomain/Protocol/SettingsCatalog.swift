@@ -482,6 +482,14 @@ public enum SettingsCatalog {
                     return fail("must not contain control characters")
                 }
                 return .success(trimmed)
+            case "bt_file_rule_policy":
+                if value.isEmpty { return .success("") }
+                let scalars = value.unicodeScalars
+                guard let first = scalars.firstIndex(where: { !$0.properties.isWhitespace }),
+                      let last = scalars.lastIndex(where: { !$0.properties.isWhitespace }) else {
+                    return fail("expected a BT file rule object or an empty string")
+                }
+                return .success(String(scalars[first...last]))
             default:
                 return .success(value.trimmingCharacters(in: .whitespacesAndNewlines))
             }

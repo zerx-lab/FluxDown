@@ -6,6 +6,53 @@ use crate::downloader::DownloadError;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
+async fn confirmed_magnet_reuses_verified_bytes_but_still_rejects_unsafe_metadata() {
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let policy = Policy::parse(r#"{"enabled":true,"includeExtensions":["mkv"],"excludeExtensions":[],"minSizeMiB":0,"keepSubtitles":true}"#).unwrap();
+    let mut snapshot: Snapshot =
+        serde_json::from_str(&new_state(Some(&policy), false).unwrap()).unwrap();
+    snapshot.result = Outcome::Selected;
+    for (id, component) in [("valid", "ok"), ("unsafe", "..")] {
+        let bytes = format!(
+            "d4:infod5:filesld6:lengthi1e4:pathl2:{component}5:a.mkveee4:name1:t12:piece lengthi16384e6:pieces20:01234567890123456789ee"
+        );
+        let hash = librqbit::torrent_from_bytes(bytes.as_bytes())
+            .unwrap()
+            .info_hash
+            .as_string();
+        let url = format!("magnet:?xt=urn:btih:{hash}");
+        snapshot.verified = Some(super::Identity {
+            v1: Some(hash),
+            v2: None,
+        });
+        sqlx::query("INSERT INTO tasks (id,url,file_name,save_dir,created_at,status,bt_rule_state,bt_selected_files) VALUES ($1,$2,'a.mkv','save','2026-01-01',2,$3,'0')")
+            .bind(id)
+            .bind(&url)
+            .bind(serde_json::to_string(&snapshot).unwrap())
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.save_torrent_file_bytes(id, bytes.as_bytes())
+            .await
+            .unwrap();
+        let result = admission(&db, id).await;
+        if id == "unsafe" {
+            assert!(matches!(result, Err(DbError::InvalidConfig(_))));
+            continue;
+        }
+        let mut selected = result.unwrap();
+        assert!(!selected.needs_decision());
+        assert_eq!(selected.indices, [0]);
+        let TorrentSource::TorrentFileBytes(saved) = selected.source(TorrentSource::Magnet(url))
+        else {
+            panic!("confirmed magnet must reuse its verified metadata");
+        };
+        assert_eq!(saved, bytes.as_bytes());
+    }
+    db.close().await;
+}
+
+#[tokio::test]
 async fn bt_rule_completed_private_probe_pause_delete_and_failed_save_survive_restart() {
     let work = tempfile::tempdir().unwrap();
     let database = crate::db::sqlite_url(&work.path().join("tasks.db"));

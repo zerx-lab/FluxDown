@@ -60,6 +60,20 @@ fn safe_component(name: &str) -> bool {
 }
 
 pub(crate) fn inspect(bytes: &[u8], magnet: Option<&str>) -> Result<Metadata, String> {
+    inspect_inner(bytes, magnet, true)
+}
+
+/// Confirmed selections still require the same metadata and path checks, but
+/// no longer need a second copy of every file name for the picker.
+pub(crate) fn validate_magnet(bytes: &[u8], magnet: &str) -> Result<(), String> {
+    inspect_inner(bytes, Some(magnet), false).map(|_| ())
+}
+
+fn inspect_inner(
+    bytes: &[u8],
+    magnet: Option<&str>,
+    collect_files: bool,
+) -> Result<Metadata, String> {
     let torrent = librqbit::torrent_from_bytes(bytes).map_err(|_| "invalid torrent metadata")?;
     if let Some(magnet) = magnet {
         verified_magnet(magnet, &torrent)?;
@@ -99,6 +113,7 @@ pub(crate) fn inspect(bytes: &[u8], magnet: Option<&str>) -> Result<Metadata, St
         return Err("torrent symlinks are not supported".into());
     }
     let mut files = Vec::new();
+    let mut has_files = false;
     let mut total = 0i64;
     for (index, file) in info.iter_file_details().enumerate() {
         let attrs = file.attrs();
@@ -110,7 +125,7 @@ pub(crate) fn inspect(bytes: &[u8], magnet: Option<&str>) -> Result<Metadata, St
             if !safe_component(&part) {
                 return Err("unsafe torrent file path".into());
             }
-            if !attrs.padding {
+            if collect_files && !attrs.padding {
                 if !path.is_empty() {
                     path.push('/');
                 }
@@ -124,13 +139,13 @@ pub(crate) fn inspect(bytes: &[u8], magnet: Option<&str>) -> Result<Metadata, St
         total = total
             .checked_add(size)
             .ok_or("torrent file size overflow")?;
-        files.push(BtFileEntry {
-            index: i32::try_from(index).map_err(|_| "too many torrent files")?,
-            path,
-            size,
-        });
+        let index = i32::try_from(index).map_err(|_| "too many torrent files")?;
+        has_files = true;
+        if collect_files {
+            files.push(BtFileEntry { index, path, size });
+        }
     }
-    if files.is_empty() {
+    if !has_files {
         return Err("torrent contains no downloadable files".into());
     }
     Ok(Metadata {

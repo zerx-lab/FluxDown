@@ -458,6 +458,11 @@ object SettingsCatalog {
                     if (trimmed.any { (it.code < 32 && it != '\t') || it.code == 127 }) fail("must not contain control characters")
                     else Normalized.Ok(trimmed)
                 }
+                key == "bt_file_rule_policy" -> {
+                    val trimmed = AccountRules.trimmed(value)
+                    if (value.isNotEmpty() && trimmed.isEmpty()) fail("expected a BT file rule object or an empty string")
+                    else Normalized.Ok(trimmed)
+                }
                 else -> Normalized.Ok(value.trim())
             }
         }

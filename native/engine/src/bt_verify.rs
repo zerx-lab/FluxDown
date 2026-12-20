@@ -146,16 +146,27 @@ fn load_metadata(sources: &MetadataSources) -> Option<Bytes> {
         && let Ok(known) = snapshot.validate_with_known_piece_layers()
         && !known.has_all_piece_layers()
         && let Some(bytes) = cached_metadata(path, expected_hash)
-        && let Ok(cached) = librqbit::torrent_from_bytes(&bytes)
-        && cached.info.raw_bytes.as_ref() == snapshot.info.raw_bytes.as_ref()
-        && let Ok(updated) = cached.validate_with_known_piece_layers()
-        && updated
-            .missing_piece_layers()
-            .all(|i| known.piece_layer(i).is_none())
+        && matching_layer_update(&snapshot, &bytes, |i| known.piece_layer(i).is_none())
     {
         return Some(bytes);
     }
     Some(stored.clone())
+}
+
+/// 校验只要求不丢失已知层；导出则不允许缺少任何一层。两者都必须
+/// 核对原始 info 字节，不能仅信任缓存文件名或截断的 v2 hash。
+pub(crate) fn matching_layer_update(
+    snapshot: &librqbit::TorrentMetaV1<librqbit::ByteBuf<'_>>,
+    bytes: &[u8],
+    allow_missing: impl Fn(usize) -> bool,
+) -> bool {
+    let Ok(candidate) = librqbit::torrent_from_bytes(bytes) else {
+        return false;
+    };
+    candidate.info.raw_bytes.as_ref() == snapshot.info.raw_bytes.as_ref()
+        && candidate
+            .validate_with_known_piece_layers()
+            .is_ok_and(|updated| updated.missing_piece_layers().all(allow_missing))
 }
 
 fn cached_metadata(path: &std::path::Path, expected_hash: &str) -> Option<Bytes> {

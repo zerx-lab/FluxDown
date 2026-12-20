@@ -228,6 +228,21 @@ async fn v2_magnet_retries_info_only_snapshot_and_verifies_after_cold_restart() 
             .unwrap()
             .has_all_piece_layers()
     );
+    let (link, bytes) = leech
+        .engine
+        .manager
+        .torrent_share(&id, false)
+        .await
+        .unwrap();
+    assert_eq!(link.info_hash_v2, share.info_hash_v2);
+    assert!(bytes.is_none());
+    let error = leech
+        .engine
+        .manager
+        .torrent_share(&id, true)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("piece layers"), "{error}");
     let mut leech = leech.restart(&tracker).await;
     select_extension(&leech, "bin").await;
     assert!(
@@ -241,6 +256,15 @@ async fn v2_magnet_retries_info_only_snapshot_and_verifies_after_cold_restart() 
     let task = leech.wait_done(&id).await;
     assert_eq!(task.status, 3, "{}", task.error_message);
     let leech = leech.restart(&tracker).await;
+    let (link, bytes) = leech.engine.manager.torrent_share(&id, true).await.unwrap();
+    assert_eq!(link.info_hash_v2, share.info_hash_v2);
+    let bytes = bytes.expect("export completed v2 torrent after restart");
+    let exported = librqbit::torrent_from_bytes(&bytes).unwrap();
+    assert_eq!(
+        exported.info.raw_bytes.as_ref(),
+        torrent.info.raw_bytes.as_ref()
+    );
+    exported.validate_with_piece_layers().unwrap();
     let check = leech
         .engine
         .manager
@@ -250,6 +274,22 @@ async fn v2_magnet_retries_info_only_snapshot_and_verifies_after_cold_restart() 
     let report = check.await.unwrap();
     assert_eq!(report.status, BtIntegrityStatus::Intact, "{report:?}");
     assert_eq!((report.verified_pieces, report.skipped_pieces), (8, 0));
+
+    // An unchanged info hash does not authenticate a corrupt top-level layer.
+    let layer = exported.piece_layers.as_ref().unwrap().0[0].1.as_ref();
+    let offset = bytes.windows(layer.len()).position(|w| w == layer).unwrap();
+    let mut corrupted = bytes;
+    corrupted[offset] ^= 1;
+    let cache = fluxdown_engine::bt_partfile::persistence_dir(&leech.work.to_string_lossy())
+        .join(format!("{}.torrent", link.info_hash));
+    std::fs::write(cache, corrupted).unwrap();
+    let error = leech
+        .engine
+        .manager
+        .torrent_share(&id, true)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("piece layers"), "{error}");
     leech.shutdown().await;
     seeder.session.stop().await;
 }

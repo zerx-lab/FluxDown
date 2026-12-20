@@ -51,6 +51,8 @@ mod boost;
 mod bt_archive;
 mod bt_rules;
 #[cfg(feature = "bt")]
+mod bt_share;
+#[cfg(feature = "bt")]
 mod bt_storage_ops;
 pub(crate) mod content_reuse;
 mod group_dirs;
@@ -3307,6 +3309,23 @@ struct HttpFamilyRun {
     resolver_patch: Option<(String, crate::intercept::RequestPatch)>,
     /// 系统 PAC 路由（见 [`crate::pac_route`]）；每次运行起跑前按链接修正出口。
     pac_routing: crate::pac_route::PacRouting,
+}
+
+// The actor can be joining this worker while the bounded lane is full of
+// unacknowledged BT decisions. Never make its join depend on draining that lane.
+#[cfg(feature = "bt")]
+fn finish_bt_worker(tx: mpsc::Sender<TaskDone>, done: TaskDone) {
+    match tx.try_send(done) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            tracing::debug!("BT completion receiver closed")
+        }
+        Err(mpsc::error::TrySendError::Full(done)) => {
+            tokio::spawn(async move {
+                send_task_done(&tx, done).await;
+            });
+        }
+    }
 }
 
 async fn send_task_done(done_tx: &mpsc::Sender<TaskDone>, done: TaskDone) -> bool {
@@ -11114,8 +11133,8 @@ impl DownloadManager {
         for mut task in candidates {
             let id = task.task_id.clone();
             let Some(admission) = self.reseed_admission(&id).await else {
-                // Preserve an unreadable future receipt through startup retention.
-                unmarked.push(id);
+                // Retain the future receipt across subsequent cleanup and restarts.
+                unmarked.extend(self.mark_pending_reseed(std::slice::from_ref(&id)).await);
                 continue;
             };
             if !unavailable
@@ -14363,18 +14382,7 @@ impl DownloadManager {
                             }
                         }
 
-                        if done_tx
-                            .send(TaskDone {
-                                task_id: panic_task_id,
-                                generation: spawn_gen,
-                                phase: TaskDonePhase::Finished,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
-                            tracing::debug!("download-manager notification receiver closed");
-                        }
+                        finish_bt_worker(done_tx, TaskDone::finished(panic_task_id, spawn_gen));
                     }
                     .instrument(task_span),
                 )
@@ -16266,18 +16274,7 @@ impl DownloadManager {
                             }
                         }
 
-                        if done_tx
-                            .send(TaskDone {
-                                task_id: panic_task_id,
-                                generation: spawn_gen,
-                                phase: TaskDonePhase::Finished,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
-                            tracing::debug!("download-manager notification receiver closed");
-                        }
+                        finish_bt_worker(done_tx, TaskDone::finished(panic_task_id, spawn_gen));
                     }
                     .instrument(task_span),
                 )
@@ -18671,7 +18668,7 @@ impl DownloadManager {
     /// 优先用库里持久化的种子字节；纯磁力任务只有磁力链接，不返回种子字节。
     ///
     /// # Errors
-    /// 任务不存在、不是 BT 任务或读库失败。
+    /// 任务不存在、不是 BT 任务、导出的 v2 种子元数据不完整或读库失败。
     #[cfg(feature = "bt")]
     pub async fn torrent_share(
         &self,
@@ -18698,7 +18695,14 @@ impl DownloadManager {
             .filter(|bytes| !bytes.is_empty());
         if let Some(bytes) = bytes {
             let share = torrent_share(&bytes, &extras)?;
-            return Ok((share, include_torrent.then_some(bytes)));
+            let torrent = if !include_torrent {
+                None
+            } else if share.info_hash_v2.is_empty() {
+                Some(bytes)
+            } else {
+                Some(self.export_torrent_bytes(task_id, &task.url, bytes).await?)
+            };
+            return Ok((share, torrent));
         }
         if is_magnet(&task.url) {
             let info_hash = TorrentSource::Magnet(task.url.clone())
@@ -25103,6 +25107,46 @@ mod tests {
             && error.kind() != std::io::ErrorKind::NotFound
         {
             crate::logger::report_warning("download-manager-test", "remove test directory", &error);
+        }
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn saturated_decision_lane_does_not_block_bt_worker_join() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(super::TaskDone::finished("first".into(), 1))
+            .expect("fill");
+        let worker = tokio::spawn(async move {
+            super::finish_bt_worker(tx, super::TaskDone::finished("second".into(), 2));
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), worker)
+            .await
+            .expect("join")
+            .expect("worker");
+        assert_eq!(rx.recv().await.expect("first").task_id, "first");
+        assert_eq!(rx.recv().await.expect("terminal").task_id, "second");
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn future_reseed_receipt_survives_repeated_startup_cleanup() {
+        let db = Db::connect("sqlite::memory:").await.expect("db");
+        let save_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        insert_task_at_status(&db, "future", &save_dir, "seed.bin", 3).await;
+        sqlx::query("UPDATE tasks SET url='torrent-file://local',bt_rule_state='{\"formatVersion\":999}' WHERE id='future'")
+            .execute(db.pool()).await.expect("future receipt");
+        db.update_task_seeding_status("future", SEEDING_STATUS_ACTIVE, "")
+            .await
+            .expect("seeding");
+        db.set_config("bt_auto_reseed", "true")
+            .await
+            .expect("config");
+        for _ in 0..2 {
+            let mut manager = retention_test_manager(db.clone(), &save_dir);
+            manager.set_completed_record_retention_days(-1);
+            manager.load_and_send_all_tasks().await;
+            manager.purge_expired_completed_records(true).await;
+            assert!(db.load_task_by_id("future").await.expect("load").is_some());
         }
     }
 

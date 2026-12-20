@@ -102,14 +102,16 @@ pub(super) use runtime::{Admission, Decision, run};
 
 #[cfg(feature = "bt")]
 mod runtime {
-    use super::super::{DownloadManager, TaskDone, TaskDonePhase, publish_task_failure};
+    use super::super::{
+        DownloadManager, PendingPause, PendingStop, TaskDone, TaskDonePhase, publish_task_failure,
+    };
     use super::{
         Db, DbError, Identity, KEY, Outcome, Policy, Snapshot, Source, current_policy,
         select_policy, snapshot_version,
     };
     use crate::bt_downloader::rule_discovery::{self, Discovery, Resolved};
     use crate::bt_downloader::{self, BtDownloadParams, TorrentSource};
-    use crate::bt_rule_metadata::{Metadata, inspect};
+    use crate::bt_rule_metadata::{Metadata, inspect, validate_magnet};
     use crate::downloader::DownloadError;
     use crate::selection::{BtFileChoice, SelectionOutcome};
     use std::sync::Mutex;
@@ -177,13 +179,23 @@ mod runtime {
                     .fetch_one(db.pool())
                     .await?;
                 if super::super::is_magnet(&url) {
-                    verified_magnet = db.load_torrent_file_bytes(id).await?;
-                    if let Some(bytes) = &verified_magnet {
-                        let metadata =
-                            crate::bt_rule_metadata::inspect(bytes, Some(&url)).map_err(invalid)?;
-                        if matches!(snapshot.result, Outcome::Pending | Outcome::Discovering) {
-                            cached_metadata = Some(metadata);
-                        }
+                    if let Some(bytes) = db.load_torrent_file_bytes(id).await? {
+                        let needs_files =
+                            matches!(snapshot.result, Outcome::Pending | Outcome::Discovering);
+                        let (bytes, metadata) = tokio::task::spawn_blocking(move || {
+                            let metadata = if needs_files {
+                                Some(inspect(&bytes, Some(&url))?)
+                            } else {
+                                validate_magnet(&bytes, &url)?;
+                                None
+                            };
+                            Ok::<_, String>((bytes, metadata))
+                        })
+                        .await
+                        .map_err(|error| DbError::Io(error.into()))?
+                        .map_err(invalid)?;
+                        verified_magnet = Some(bytes);
+                        cached_metadata = metadata;
                     } else if snapshot.verified.is_some()
                         || matches!(snapshot.result, Outcome::Discovering)
                     {
@@ -353,14 +365,40 @@ mod runtime {
                 .get(id)
                 .is_some_and(|entry| entry.generation == generation && !entry.token.is_cancelled());
             let result = if live {
-                self.store_bt_rule(
-                    id,
-                    &decision.before,
-                    submission.identity,
-                    submission.choice.as_ref(),
-                )
-                .await
-                .map(|accepted| if accepted { submission.choice } else { None })
+                let stored = self
+                    .store_bt_rule(
+                        id,
+                        &decision.before,
+                        submission.identity,
+                        submission.choice.as_ref(),
+                    )
+                    .await;
+                // The worker is waiting for this acknowledgement and cannot
+                // write payload data. Transfer its join handle before replying;
+                // Finished publishes the pause and replays any intervening resume.
+                if stored.is_ok()
+                    && submission.choice.is_none()
+                    && let Some((key, entry)) = self.active_tasks.remove_entry(id)
+                {
+                    self.pending_pauses.insert(
+                        key,
+                        PendingPause {
+                            stop: PendingStop::Paused,
+                            generation,
+                            handle: entry.handle,
+                            hls_discard: entry.hls_discard,
+                            notify: false,
+                            resume_requested: false,
+                            queue_id: entry.queue_id,
+                            is_bt: entry.is_bt,
+                        },
+                    );
+                    if self.priority_task_id.as_deref() == Some(id) {
+                        self.clear_priority().await;
+                    }
+                    self.sync_queue_occupancy();
+                }
+                stored.map(|accepted| if accepted { submission.choice } else { None })
             } else {
                 Ok(None)
             };
@@ -387,7 +425,6 @@ mod runtime {
             state.verified = Some(identity);
             let Some(choice) = choice else {
                 self.db.update_task_status(id, 2, "").await?;
-                self.emit_progress_from_db(id, 2, 0, "", 0).await;
                 return Ok(false);
             };
             // Reserve the SQLite writer before reading the current rule. A

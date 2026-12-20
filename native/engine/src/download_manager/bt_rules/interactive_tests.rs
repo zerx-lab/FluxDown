@@ -192,6 +192,25 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn resume_between_cancelled_decision_and_finished_reopens_the_picker() {
+    let mut f = Fixture::start(true).await;
+    f.answer(BtFileChoice::default()).await;
+    assert!(matches!(
+        f.dispatch().await,
+        TaskDonePhase::BtRuleDecision(_)
+    ));
+    f.assert_unconfirmed(2, true).await;
+    f.manager.resume_task(&f.id).await;
+    f.assert_unconfirmed(2, true).await;
+    assert!(matches!(f.dispatch().await, TaskDonePhase::Finished));
+
+    f.answer(BtFileChoice::default()).await;
+    f.finish().await;
+    f.assert_unconfirmed(2, true).await;
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn zero_matches_cancel_and_empty_answer_pause_until_manual_subset() {
     let mut f = Fixture::start(true).await;
     for indices in [vec![-1], vec![], vec![2], vec![0, 0]] {

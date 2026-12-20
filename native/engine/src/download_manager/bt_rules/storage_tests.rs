@@ -228,7 +228,15 @@ async fn exercise_storage(url: &str, work: &Path) {
     let task = db.load_task_by_id("import").await.unwrap().unwrap();
     assert!(active.try_resume_seeding("import", &task).await);
     assert!(db.list_seed_limits_exempt_ids().await.unwrap().is_empty());
-    assert_eq!(active.auto_reseed_on_start(vec![task]).await, ["import"]);
+    assert!(active.auto_reseed_on_start(vec![task]).await.is_empty());
+    assert_eq!(
+        db.load_task_by_id("import")
+            .await
+            .unwrap()
+            .unwrap()
+            .seeding_status,
+        crate::bt_seeding::SEEDING_STATUS_QUEUED
+    );
     assert!(!active.bt_port_status().running);
     active.shutdown().await;
     sqlx::query(
