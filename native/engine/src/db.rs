@@ -1083,10 +1083,17 @@ impl Drop for EngineWriteGuard {
 }
 
 pub(crate) fn sqlite_url(path: &Path) -> String {
-    format!(
-        "sqlite:{}?mode=rwc",
-        path.to_string_lossy().replace('\\', "/")
-    )
+    // SQLx Any parses a URL before SQLite decodes the filename. Keep even the
+    // Windows verbatim prefix (\\?\) out of the authority and query components.
+    let path = path.to_string_lossy();
+    let mut url = String::with_capacity(path.len() + 24);
+    url.push_str("sqlite:");
+    for part in url::form_urlencoded::byte_serialize(path.as_bytes()) {
+        // SQLite percent-decodes filenames, but does not decode form-style '+'.
+        url.push_str(if part == "+" { "%20" } else { part });
+    }
+    url.push_str("?mode=rwc");
+    url
 }
 
 fn acquire_engine_file_lease(data_dir: &Path) -> Result<EngineWriteGuard, DbError> {
@@ -11428,6 +11435,23 @@ mod tests {
     // -----------------------------------------------------------------------
     // sqlx 双后端专项
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn sqlite_url_preserves_verbatim_and_reserved_filename_bytes() -> anyhow::Result<()> {
+        use sqlx::ConnectOptions;
+
+        for raw in [
+            r"\\?\C:\Users\测试 用户\data\flux_down.db",
+            r"\\?\UNC\server\share\file%20+name.db",
+            r"C:\Users\user\data\flux_down.db",
+            "/tmp/data ?#%20+/flux_down.db",
+        ] {
+            let url = url::Url::parse(&sqlite_url(Path::new(raw)))?;
+            let options = sqlx::sqlite::SqliteConnectOptions::from_url(&url)?;
+            assert_eq!(options.get_filename().as_os_str(), raw);
+        }
+        Ok(())
+    }
 
     /// `sqlite::memory:` 路径（服务器测试常用）——须建库成功且读写一致。
     #[tokio::test]
