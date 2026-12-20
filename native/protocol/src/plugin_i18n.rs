@@ -32,12 +32,14 @@ impl MarketEntryDto {
                 continue;
             };
             if let Some(name) = text.name.as_deref().filter(|s| !s.trim().is_empty())
-                && result.name == self.name && name != self.name
+                && result.name == self.name
+                && name != self.name
             {
                 result.to_mut().name = name.to_owned();
             }
             if let Some(description) = text.description.as_deref().filter(|s| !s.trim().is_empty())
-                && result.description == self.description && description != self.description
+                && result.description == self.description
+                && description != self.description
             {
                 result.to_mut().description = description.to_owned();
             }
@@ -178,7 +180,8 @@ mod tests {
                 "ru": { "name": "Название", "description": "Описание" },
                 "ru-RU": { "name": " " }
             }
-        })).unwrap();
+        }))
+        .unwrap();
         let display = entry.localized("ru-RU");
         assert_eq!(display.name, "Название");
         assert_eq!(display.description, "Описание");

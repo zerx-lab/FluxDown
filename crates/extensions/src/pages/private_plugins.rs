@@ -530,6 +530,7 @@ mod tests {
             min_app_version: String::new(),
             name: String::new(),
             description: String::new(),
+            localizations: Default::default(),
             author: String::new(),
             homepage: String::new(),
             mirrors: Vec::new(),
