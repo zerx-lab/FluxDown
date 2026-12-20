@@ -105,6 +105,41 @@ impl Db {
 }
 
 impl DownloadManager {
+    async fn available_drop_slots(&self) -> Result<usize, DbError> {
+        let mut free = self.db.drop_slots().await?;
+        if free == 0 {
+            return Ok(0);
+        }
+        // A worker can publish status 4 before the actor schedules its retry.
+        // Keep its reservation across both phases, without counting live rows twice.
+        let pending: Vec<_> = self
+            .retry_scheduled
+            .keys()
+            .chain(self.active_tasks.iter().filter_map(|(id, entry)| {
+                (entry.is_bt && !self.retry_scheduled.contains_key(id)).then_some(id)
+            }))
+            .collect();
+        for ids in pending.chunks(256) {
+            let params = (1..=ids.len())
+                .map(|i| format!("${i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT COUNT(*) FROM tasks t WHERE t.status=4 AND t.id IN ({params}) AND EXISTS (SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=t.id AND r.bt=1 AND r.conflict=0)"
+            );
+            let mut query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql));
+            for id in ids {
+                query = query.bind(id.as_str());
+            }
+            let reserved = query.fetch_one(self.db.pool()).await?;
+            free = free.saturating_sub(usize::try_from(reserved).unwrap_or(free));
+            if free == 0 {
+                break;
+            }
+        }
+        Ok(free)
+    }
+
     /// Page durable rejections, including duplicates whose placeholder was removed.
     pub async fn drop_refusals(
         &self,
@@ -153,7 +188,7 @@ impl DownloadManager {
         task: &str,
         revision: u64,
     ) -> Result<bool, DbError> {
-        if self.rejects_new_bt_task("magnet:?", &[]) || self.db.drop_slots().await? == 0 {
+        if self.rejects_new_bt_task("magnet:?", &[]) || self.available_drop_slots().await? == 0 {
             return Ok(false);
         }
         let owned=sqlx::query_scalar::<_,i64>("SELECT seq FROM drop_folder_receipts WHERE target=$1 AND task_id=$2 AND bt=1 AND conflict=2").bind(target).bind(task).fetch_optional(self.db.pool()).await?;
@@ -179,7 +214,7 @@ impl DownloadManager {
         }
         let mut seen = self.db.imported_keys(target, &items).await?;
         let mut slots = if items.iter().any(|(_, i)| i.bt) {
-            self.db.drop_slots().await?
+            self.available_drop_slots().await?
         } else {
             0
         };

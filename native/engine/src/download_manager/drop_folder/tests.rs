@@ -174,6 +174,31 @@ async fn permanent_receipts_survive_deletion_old_batches_and_restart() {
 
 #[cfg(feature = "bt")]
 #[tokio::test]
+async fn rescan_keeps_the_fourth_slot_during_retry_backoff() {
+    let work = tempfile::tempdir().unwrap();
+    let db = Db::open(work.path()).await.unwrap();
+    let mut manager =
+        super::super::tests::bt_test_manager(db.clone(), work.path(), Default::default());
+    for id in ["a", "b", "c", "d"] {
+        insert(&db, "out", &digest(id.as_bytes()), id, None)
+            .await
+            .unwrap();
+    }
+    db.update_task_status("d", 4, "timeout").await.unwrap();
+    manager.retry_schedule("d", String::new());
+    assert_eq!(manager.available_drop_slots().await.unwrap(), 0);
+    db.update_task_status("d", 1, "").await.unwrap();
+    manager.retry_unschedule("d");
+    assert_eq!(manager.available_drop_slots().await.unwrap(), 0);
+    db.update_task_status("d", 4, "terminal").await.unwrap();
+    manager.retry_schedule("unrelated", String::new());
+    assert_eq!(manager.available_drop_slots().await.unwrap(), 1);
+    manager.shutdown().await;
+    db.close().await;
+}
+
+#[cfg(feature = "bt")]
+#[tokio::test]
 async fn hybrid_magnets_have_one_winner_and_paused_refusals_release_capacity() {
     let work = tempfile::tempdir().unwrap();
     let db = Db::open(work.path()).await.unwrap();
