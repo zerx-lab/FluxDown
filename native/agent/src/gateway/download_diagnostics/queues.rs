@@ -1,7 +1,7 @@
 //! Only retain rank history for a task whose report actually depends on its queue position.
 use super::facts::queue_counts;
 use fluxdown_protocol::{
-    QueuePositionDto,
+    QueuePositionDto, TaskRuntimeDto,
     daemon::{QueueDto, WsServerMsg},
     download_diagnostics::Finding,
     event::DaemonSnapshot,
@@ -12,24 +12,51 @@ struct Policy {
     running: bool,
     scheduled: bool,
     concurrent: i32,
-    limit: i64,
 }
 
-fn policy(queues: &[QueueDto], id: &str) -> Option<Policy> {
-    queues
-        .iter()
-        .find(|q| !id.is_empty() && q.queue_id == id)
-        .map(|q| Policy {
-            running: q.is_running,
-            scheduled: q.schedule_enabled,
-            concurrent: q.max_concurrent,
-            limit: q.speed_limit_kbps,
-        })
+pub(super) fn queue<'a>(queues: &'a [QueueDto], id: &str) -> Option<&'a QueueDto> {
+    if id.is_empty() {
+        return None;
+    }
+    queues.iter().find(|q| q.queue_id == id)
+}
+
+fn policy(queue: Option<&QueueDto>) -> Option<Policy> {
+    queue.map(|q| Policy {
+        running: q.is_running,
+        scheduled: q.schedule_enabled,
+        concurrent: q.max_concurrent,
+    })
+}
+
+// Omitted bindings use the scheduling queue. An explicit empty ID means global only.
+pub(super) fn limiter_override<'a>(
+    sample: Option<&'a TaskRuntimeDto>,
+    owner: &str,
+) -> Option<&'a str> {
+    sample?
+        .diagnostic_limiter_queue_id
+        .as_deref()
+        .filter(|id| *id != owner)
+}
+
+fn policies(
+    queues: &[QueueDto],
+    owner: &str,
+    limiter: Option<&str>,
+) -> (Option<Policy>, Option<i64>) {
+    let scheduling = queue(queues, owner);
+    let bound = match limiter {
+        Some(id) => queue(queues, id),
+        None => scheduling,
+    };
+    (policy(scheduling), bound.map(|q| q.speed_limit_kbps))
 }
 
 pub(super) struct Scope {
     owner: Option<String>,
-    policy: Option<Policy>,
+    limiter: Option<String>,
+    policies: (Option<Policy>, Option<i64>),
     counts: [u64; 3],
     rank: Rank,
 }
@@ -46,9 +73,11 @@ impl Scope {
         task: Option<&str>,
         findings: &[Finding],
     ) -> Self {
-        let owner = task
-            .and_then(|id| daemon.task(id))
-            .map(|t| t.queue_id.clone());
+        let target = task.and_then(|id| daemon.task(id));
+        let owner = target.map(|t| t.queue_id.clone());
+        let limiter = target
+            .filter(|t| t.status == 1)
+            .and_then(|t| limiter_override(super::facts::sample(daemon, &t.task_id), &t.queue_id));
         let rank = findings
             .iter()
             .find_map(|finding| match finding.code.as_str() {
@@ -59,7 +88,12 @@ impl Scope {
                 _ => None,
             });
         Self {
-            policy: owner.as_deref().and_then(|id| policy(&daemon.queues, id)),
+            policies: policies(
+                &daemon.queues,
+                owner.as_deref().unwrap_or_default(),
+                limiter,
+            ),
+            limiter: limiter.map(str::to_owned),
             counts: if task.is_none() {
                 queue_counts(&daemon.queues)
             } else {
@@ -72,9 +106,15 @@ impl Scope {
 
     pub(super) fn policy_changed(&self, queues: &[QueueDto]) -> bool {
         match &self.owner {
-            Some(id) => policy(queues, id) != self.policy,
+            Some(id) => policies(queues, id, self.limiter.as_deref()) != self.policies,
             None => queue_counts(queues) != self.counts,
         }
+    }
+
+    pub(super) fn binding_changed(&self, daemon: &DaemonSnapshot, task: &str) -> bool {
+        self.owner.as_deref().is_some_and(|owner| {
+            limiter_override(super::facts::sample(daemon, task), owner) != self.limiter.as_deref()
+        })
     }
 
     pub(super) fn position_changed(
@@ -116,14 +156,91 @@ mod tests {
         serde_json::from_value(json!({"queueId":id,"name":id,"speedLimitKbps":0,"maxConcurrent":1,"defaultSaveDir":"","position":0,"defaultSegments":0,"defaultUserAgent":""})).expect("queue")
     }
 
-    #[test]
-    fn only_relevant_policy_and_indirect_rank_changes_retire_a_confirmation() {
+    fn initial(status: i32) -> AgentSnapshot {
         let mut snapshot = AgentSnapshot {
             daemon_connected: true,
             ..Default::default()
         };
-        snapshot.daemon.tasks.push(serde_json::from_value(json!({"taskId":"t","url":"https://example.org/file","fileName":"file","saveDir":"/dir","createdAt":"1","status":0,"downloadedBytes":0,"totalBytes":-1,"queueId":"q"})).expect("task"));
+        snapshot.daemon.tasks.push(serde_json::from_value(json!({"taskId":"t","url":"https://example.org/file","fileName":"file","saveDir":"/dir","createdAt":"1","status":status,"downloadedBytes":0,"totalBytes":-1,"queueId":"q"})).expect("task"));
         snapshot.daemon.queues = vec![queue("q"), queue("other")];
+        snapshot
+    }
+
+    #[test]
+    fn moved_download_tracks_the_bound_limit_and_destination_scheduling() {
+        use super::super::{AgentEvent, AgentEventHub, DaemonEvent, snapshot};
+        use fluxdown_protocol::TaskRuntimeDto;
+
+        let state = initial(1);
+        let mut queues = state.daemon.queues.clone();
+        queues[1].speed_limit_kbps = 10;
+        let hub = AgentEventHub::new(state);
+        let runtime = |sample_sequence, binding: Option<&str>| {
+            AgentEvent::Daemon(DaemonEvent::TaskRuntimeChanged(TaskRuntimeDto {
+                task_id: "t".into(),
+                sample_sequence,
+                diagnostic_limiter_queue_id: binding.map(str::to_owned),
+                ..Default::default()
+            }))
+        };
+        let refresh = |queues: &[QueueDto]| {
+            hub.publish(AgentEvent::Daemon(DaemonEvent::QueuesChanged(
+                queues.to_vec(),
+            )));
+        };
+        let planned = || {
+            let (mut review, _) = snapshot(&hub, Some("t".into()), None);
+            review.ticket = super::super::tests::review().ticket.take();
+            review
+        };
+        refresh(&queues);
+        hub.publish(runtime(1, Some("other")));
+        let mut moved = planned();
+        queues[0].speed_limit_kbps = 10;
+        queues[1].max_concurrent = 3;
+        refresh(&queues);
+        hub.publish(runtime(2, Some("other")));
+        hub.publish(runtime(1, Some("q")));
+        assert!(!moved.scope.retired.is_cancelled());
+        queues[1].speed_limit_kbps = 20;
+        refresh(&queues);
+        assert!(moved.scope.retired.is_cancelled());
+        assert!(moved.start("ticket").is_err());
+
+        let mut deleted = planned();
+        refresh(&queues[..1]);
+        assert!(deleted.start("ticket").is_err());
+        queues[1].speed_limit_kbps = 10;
+        refresh(&queues);
+        let mut rebound = planned();
+        hub.publish(runtime(3, None));
+        assert!(rebound.start("ticket").is_err());
+        let mut fallback = planned();
+        hub.publish(runtime(4, Some("q")));
+        assert!(!fallback.scope.retired.is_cancelled());
+        hub.publish(runtime(5, Some("")));
+        assert!(fallback.start("ticket").is_err());
+
+        let mut global = planned();
+        queues[0].speed_limit_kbps = 20;
+        refresh(&queues);
+        assert!(!global.scope.retired.is_cancelled());
+        queues[0].max_concurrent = 2;
+        refresh(&queues);
+        assert!(global.start("ticket").is_err());
+
+        let mut global = planned();
+        let mut config = hub.inspect(|s| s.daemon.config.clone());
+        config
+            .values
+            .insert("speed_limit_bytes".into(), "1024".into());
+        hub.publish(AgentEvent::Daemon(DaemonEvent::ConfigChanged(config)));
+        assert!(global.start("ticket").is_err());
+    }
+
+    #[test]
+    fn only_relevant_policy_and_indirect_rank_changes_retire_a_confirmation() {
+        let mut snapshot = initial(0);
         snapshot.daemon.queue_positions = ["before", "t", "after"]
             .into_iter()
             .zip(1..)

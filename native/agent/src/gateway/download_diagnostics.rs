@@ -12,7 +12,7 @@ use tokio::time::Instant;
 use fluxdown_protocol::daemon::WsServerMsg;
 use fluxdown_protocol::download_diagnostics::{Finding, Plan, Report};
 use fluxdown_protocol::event::{AgentEvent, AgentSnapshot, DaemonEvent};
-use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, RpcRequest, method};
+use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, RpcErrorData, RpcRequest, method};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -113,6 +113,18 @@ fn stale() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
 }
 
+fn directory_open_error(error: RpcErrorData) -> RpcErrorData {
+    // Never forward a daemon field or detail that could reveal a host path.
+    let public = RpcErrorData::new(error.code, error.retryable);
+    if error.code == ApplicationErrorCode::Unavailable
+        && error.reason == Some(ErrorReason::SaveDirUnavailable)
+    {
+        public.with_reason(ErrorReason::SaveDirUnavailable)
+    } else {
+        public
+    }
+}
+
 fn game_limit(mode: &fluxdown_protocol::GameModeStatusDto) -> u64 {
     if mode.active {
         mode.effective_download_limit_bytes
@@ -164,6 +176,13 @@ impl ReviewScope {
                 self.queues
                     .position_changed(task, message, &snapshot.daemon.queue_positions)
             }),
+            DaemonEvent::TaskRuntimeChanged(runtime) => {
+                self.status == Some(1)
+                    && Some(runtime.task_id.as_str()) == id
+                    && self
+                        .queues
+                        .binding_changed(&snapshot.daemon, &runtime.task_id)
+            }
             DaemonEvent::RuntimeStatsChanged(stats) => {
                 id.is_none() && stats.save_dir != self.directory
             }
@@ -373,7 +392,7 @@ impl Session {
             review.ticket = None;
             review.scope.directory.clone()
         };
-        let key = tokio::time::timeout(
+        let opened = tokio::time::timeout(
             Duration::from_secs(5),
             host.daemon.call(
                 method::DAEMON_DIAGNOSTICS_DIRECTORY,
@@ -381,11 +400,11 @@ impl Session {
             ),
         )
         .await
-        .map_err(|_| RpcErrorData::new(ApplicationErrorCode::Timeout, true))??;
-        let dir = Dir {
+        .map_err(|_| RpcErrorData::new(ApplicationErrorCode::Timeout, true))?
+        .map(|key| Dir {
             key,
             daemon: Arc::downgrade(&host.daemon),
-        };
+        });
         if !host.session_still_valid(&session.auth).await {
             return Err(stale());
         }
@@ -396,7 +415,7 @@ impl Session {
             return Err(stale());
         }
         review.validate(host)?;
-        let ticket = self.issue(review, dir);
+        let ticket = self.issue(review, opened.map_err(directory_open_error)?);
         to_value(Plan {
             ticket,
             target: review.scope.directory.clone(),

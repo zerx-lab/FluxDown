@@ -204,6 +204,7 @@ pub fn task_runtime_to_dto(
         diagnostic_write_stalled: runtime.diagnostic_write_stalled,
         diagnostic_no_progress: runtime.diagnostic_no_progress,
         diagnostic_near_limit_bps: runtime.diagnostic_near_limit_bps,
+        diagnostic_limiter_queue_id: runtime.diagnostic_limiter_queue_id,
     }
 }
 

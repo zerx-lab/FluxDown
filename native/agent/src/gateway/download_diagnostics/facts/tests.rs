@@ -1,5 +1,5 @@
 use fluxdown_protocol::daemon::{SelectionKind, SelectionOutcome, SelectionRequestDto};
-use fluxdown_protocol::task_activity::{HlsFragmentProgress, TaskRuntimeDto, TaskSegmentDto};
+use fluxdown_protocol::task_activity::{HlsFragmentProgress, TaskSegmentDto};
 use serde_json::json;
 
 use super::*;
@@ -69,6 +69,98 @@ fn incomplete_or_disconnected_tables_do_not_diagnose_cached_tasks() {
     assert_eq!(report(&s)[0].code, "taskMissing");
 }
 
+fn queue(id: &str, limit: i64) -> QueueDto {
+    serde_json::from_value(json!({
+        "queueId": id, "name": "private-name", "speedLimitKbps": limit,
+        "maxConcurrent": 3, "defaultSaveDir": "", "position": 0, "defaultSegments": 2,
+        "defaultUserAgent": "", "isRunning": true
+    }))
+    .expect("queue fixture")
+}
+
+#[test]
+fn moving_a_download_keeps_its_limiter_but_uses_destination_scheduling() {
+    let mut s = snapshot(1);
+    let mut destination = queue("private-queue", 10);
+    destination.schedule_enabled = true;
+    destination.max_concurrent = 7;
+    s.daemon.queues.extend([queue("source", 20), destination]);
+    s.daemon.task_runtime.insert(
+        TASK.into(),
+        TaskRuntimeDto {
+            task_id: TASK.into(),
+            sampled_at_ms: NOW,
+            diagnostic_limiter_queue_id: Some("source".into()),
+            ..TaskRuntimeDto::default()
+        },
+    );
+    let items = report(&s);
+    assert!(has(&items, "queueSchedule"));
+    for (code, value) in [("queueLimit", 20), ("queueConcurrency", 7)] {
+        let mut matches = items.iter().filter(|f| f.code == code);
+        assert_eq!(matches.next().and_then(|f| f.value), Some(value));
+        assert!(matches.next().is_none());
+    }
+    s.daemon.tasks[0].queue_id.clear();
+    let items = report(&s);
+    assert!(!has(&items, "queueSchedule"));
+    assert!(!has(&items, "queueConcurrency"));
+    assert!(
+        items
+            .iter()
+            .any(|f| f.code == "queueLimit" && f.value == Some(20))
+    );
+    s.daemon.tasks[0].queue_id = "private-queue".into();
+    s.daemon.queues[0].speed_limit_kbps = 0;
+    let zeroed = report(&s);
+    assert!(has(&zeroed, "queueLimiterGlobal"));
+    assert!(!has(&zeroed, "queueLimit"));
+    assert!(!has(&zeroed, "queueLimiterRetained"));
+    s.daemon.tasks[0].properties.download_limit_bps = 300;
+    let overridden = report(&s);
+    assert!(has(&overridden, "taskLimit"));
+    assert!(!has(&overridden, "queueLimiterGlobal"));
+    s.daemon.tasks[0].properties.download_limit_bps = 0;
+
+    s.daemon.queues.remove(0);
+    let deleted = report(&s);
+    assert!(has(&deleted, "queueLimiterRetained"));
+    assert!(!has(&deleted, "queueLimiterGlobal"));
+    assert!(!has(&deleted, "queueLimit"));
+    assert!(has(&deleted, "queueSchedule"));
+    s.daemon.tasks[0].properties.download_limit_bps = 300;
+    assert!(!has(&report(&s), "queueLimiterRetained"));
+    s.daemon.tasks[0].properties.download_limit_bps = 0;
+    s.daemon.task_runtime.clear();
+    let restarted = report(&s);
+    assert!(!has(&restarted, "queueLimiterRetained"));
+    assert!(
+        restarted
+            .iter()
+            .any(|f| f.code == "queueLimit" && f.value == Some(10))
+    );
+}
+
+#[test]
+fn global_binding_survives_a_move_until_the_next_start() {
+    let mut s = snapshot(1);
+    s.daemon.queues.push(queue("private-queue", 10));
+    for (status, binding, expected) in [(1, Some(""), false), (1, None, true), (0, Some(""), true)]
+    {
+        s.daemon.tasks[0].status = status;
+        s.daemon.task_runtime.insert(
+            TASK.into(),
+            TaskRuntimeDto {
+                task_id: TASK.into(),
+                sampled_at_ms: NOW,
+                diagnostic_limiter_queue_id: binding.map(String::from),
+                ..TaskRuntimeDto::default()
+            },
+        );
+        assert_eq!(has(&report(&s), "queueLimit"), expected);
+    }
+}
+
 #[test]
 fn selection_precedes_waiting_and_limits_keep_their_scope() {
     let mut s = snapshot(0);
@@ -79,14 +171,7 @@ fn selection_precedes_waiting_and_limits_keep_their_scope() {
         default_choice: SelectionOutcome::Cancelled,
         deadline_unix_ms: i64::MAX,
     });
-    s.daemon.queues.push(
-        serde_json::from_value(json!({
-            "queueId": "private-queue", "name": "private-name", "speedLimitKbps": 10,
-            "maxConcurrent": 3, "defaultSaveDir": "", "position": 0, "defaultSegments": 2,
-            "defaultUserAgent": "", "isRunning": true
-        }))
-        .expect("queue fixture"),
-    );
+    s.daemon.queues.push(queue("private-queue", 10));
     s.daemon.tasks[0].properties.download_limit_bps = 100;
     s.daemon
         .config

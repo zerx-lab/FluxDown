@@ -333,6 +333,14 @@ struct DiagnosticsLogicTests {
         #endif
     }
 
+    @Test func onlyDirectoryPlanningReportsAnInaccessibleFolder() {
+        let inaccessible = HostError(.unavailable, reason: "saveDirUnavailable")
+        #expect(DiagnosticCheck.directory.planFailureKey(inaccessible) == "diagDirectoryUnavailable")
+        #expect(DiagnosticCheck.current.planFailureKey(inaccessible) == "mobileDownloadDiagFailed")
+        #expect(DiagnosticCheck.directory.planFailureKey(HostError(.unavailable)) == "mobileDownloadDiagFailed")
+        #expect(DiagnosticCheck.directory.planFailureKey(HostError(.conflict)) == "mobileDownloadDiagFailed")
+    }
+
     @Test func plannedCheckMustBeExactlyTheRequestedRoute() {
         let target = #"\\nas\下载  目录\new"#
         let plan = DownloadDiagnosticPlan(ticket: "a", target: target, checks: ["current"])

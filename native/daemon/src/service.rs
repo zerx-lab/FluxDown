@@ -2222,7 +2222,18 @@ impl DaemonService {
                         self.directory_checks
                             .open(field("path").into())
                             .await
-                            .ok_or_else(stale)?,
+                            .map_err(|error| match error {
+                                crate::directory_check::OpenError::Busy => stale(),
+                                crate::directory_check::OpenError::Unavailable => {
+                                    RpcErrorObject::application(
+                                        "download directory unavailable",
+                                        RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
+                                            .with_reason(
+                                                fluxdown_protocol::ErrorReason::SaveDirUnavailable,
+                                            ),
+                                    )
+                                }
+                            })?,
                     ),
                     "run" => to_value(
                         self.directory_checks

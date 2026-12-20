@@ -142,6 +142,8 @@ pub struct SpeedHistoryLive {
 struct WindowEpochs {
     last: u64,
     active: HashMap<Arc<str>, u64>,
+    // The worker keeps its bucket across queue moves, until the next spawn.
+    limiters: HashMap<Arc<str>, String>,
 }
 
 impl WindowEpochs {
@@ -184,11 +186,41 @@ impl SpeedHistoryLive {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    pub(crate) fn policy_changed(&self, affected: impl Fn(&str) -> bool) {
+    pub(crate) fn bind_limiter(&self, id: Arc<str>, queue: &str) {
         let mut epochs = self.epochs();
         let generation = epochs.next_generation();
-        for (id, epoch) in &mut epochs.active {
-            if affected(id) {
+        if let Some(epoch) = epochs.active.get_mut(&id) {
+            *epoch = generation;
+        }
+        epochs.limiters.insert(id, queue.to_owned());
+    }
+
+    pub(crate) fn limiter_queue_id(&self, id: &str) -> Option<String> {
+        self.epochs().limiters.get(id).cloned()
+    }
+
+    pub(crate) fn unbind_limiter(&self, id: &str) {
+        let mut epochs = self.epochs();
+        if epochs.limiters.remove(id).is_some() {
+            let generation = epochs.next_generation();
+            if let Some(epoch) = epochs.active.get_mut(id) {
+                *epoch = generation;
+            }
+        }
+    }
+
+    pub(crate) fn policy_changed(&self, affected: impl Fn(&str) -> bool) {
+        self.limiter_policy_changed(|id, _| affected(id));
+    }
+
+    pub(crate) fn limiter_policy_changed(&self, affected: impl Fn(&str, Option<&str>) -> bool) {
+        let mut epochs = self.epochs();
+        let generation = epochs.next_generation();
+        let WindowEpochs {
+            active, limiters, ..
+        } = &mut *epochs;
+        for (id, epoch) in active {
+            if affected(id, limiters.get(id).map(String::as_str)) {
                 *epoch = generation;
             }
         }
@@ -215,11 +247,14 @@ impl SpeedHistoryLive {
         &self,
         id: &str,
         generation: u64,
-        publish: impl FnOnce(bool),
+        publish: impl FnOnce(bool, Option<&str>),
     ) {
         let _entries = self.entries.lock().await;
         let epochs = self.epochs();
-        publish(epochs.active.get(id) == Some(&generation));
+        publish(
+            epochs.active.get(id) == Some(&generation),
+            epochs.limiters.get(id).map(String::as_str),
+        );
     }
 }
 
@@ -451,9 +486,9 @@ mod tests {
         let first = observe(&db, "first", true, 10, start).await;
         let other = observe(&db, "other", true, 20, start).await;
         live.policy_changed(|id| id == "first");
-        live.publish_window("first", first, |current| assert!(!current))
+        live.publish_window("first", first, |current, _| assert!(!current))
             .await;
-        live.publish_window("other", other, |current| assert!(current))
+        live.publish_window("other", other, |current, _| assert!(current))
             .await;
 
         let now = start + Duration::from_secs(1);
@@ -468,9 +503,9 @@ mod tests {
         assert_eq!(history.points(), vec![30]);
 
         live.policy_changed(|_| true);
-        live.publish_window("first", next, |current| assert!(!current))
+        live.publish_window("first", next, |current, _| assert!(!current))
             .await;
-        live.publish_window("other", other, |current| assert!(!current))
+        live.publish_window("other", other, |current, _| assert!(!current))
             .await;
     }
 
@@ -482,9 +517,9 @@ mod tests {
         db.reset_task_speed_history("task").await.expect("reset");
         let new = observe(&db, "task", true, 20, now).await;
         let live = db.speed_history_live();
-        live.publish_window("task", old, |current| assert!(!current))
+        live.publish_window("task", old, |current, _| assert!(!current))
             .await;
-        live.publish_window("task", new, |current| assert!(current))
+        live.publish_window("task", new, |current, _| assert!(current))
             .await;
     }
 

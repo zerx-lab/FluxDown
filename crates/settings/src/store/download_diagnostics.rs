@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 
 use fluxdown_protocol::{
-    AgentEvent, ApplicationErrorCode, DaemonEvent, QueueDto, QueuePositionDto, TaskDto,
-    WsServerMsg,
+    AgentEvent, ApplicationErrorCode, DaemonEvent, ErrorReason, QueueDto, QueuePositionDto,
+    RpcErrorData, TaskDto, WsServerMsg,
     download_diagnostics::{Finding, Plan, Report},
     event::DaemonSnapshot,
     method,
@@ -58,12 +58,34 @@ pub(super) fn game_limit(mode: &fluxdown_protocol::GameModeStatusDto) -> u64 {
 pub(super) struct QueueOrder {
     keys: HashMap<String, i64>,
     loading: bool,
+    // task.get only returns scheduling metadata. Track active tasks even while
+    // closed so a late runtime frame cannot restore a paused or failed binding.
+    limiters: HashMap<String, Option<String>>,
 }
 
 impl QueueOrder {
     pub(super) fn replace(&mut self, snapshot: &DaemonSnapshot) {
         self.load(&snapshot.queue_positions);
         self.loading = snapshot.queue_total.is_some();
+        self.limiters.clear();
+        for task in &snapshot.tasks {
+            if matches!(task.status, 1 | 5) {
+                let binding = snapshot
+                    .task_runtime
+                    .get(&task.task_id)
+                    .filter(|runtime| runtime.task_id == task.task_id)
+                    .and_then(|runtime| runtime.diagnostic_limiter_queue_id.clone());
+                self.limiters.insert(task.task_id.clone(), binding);
+            }
+        }
+    }
+
+    fn settle_limiter(&mut self, id: &str, status: i32) {
+        if !matches!(status, 1 | 5) {
+            self.limiters.remove(id);
+        } else if !self.limiters.contains_key(id) {
+            self.limiters.insert(id.to_owned(), None);
+        }
     }
 
     fn load(&mut self, positions: &[QueuePositionDto]) {
@@ -84,6 +106,58 @@ impl QueueOrder {
 
     fn update(&mut self, event: &DaemonEvent, diagnostics: &Diagnostics) -> bool {
         match event {
+            DaemonEvent::TaskRuntimeChanged(runtime) => {
+                let id = &runtime.task_id;
+                let Some(previous) = self.limiters.get_mut(id) else {
+                    return false;
+                };
+                let binding = &runtime.diagnostic_limiter_queue_id;
+                if previous == binding {
+                    return false;
+                }
+                let owner = diagnostics.queue_id.as_deref();
+                let changed = diagnostics.task_id.as_ref() == Some(id)
+                    && diagnostics.progress.is_none_or(|(status, _)| status == 1)
+                    && previous.as_deref().or(owner) != binding.as_deref().or(owner);
+                previous.clone_from(binding);
+                changed
+            }
+            DaemonEvent::TaskDeleted { task_id } => {
+                self.limiters.remove(task_id);
+                false
+            }
+            DaemonEvent::Engine(WsServerMsg::TaskProgress {
+                task_id, status, ..
+            }) => {
+                self.settle_limiter(task_id, *status);
+                false
+            }
+            DaemonEvent::TasksDeleted { task_ids } => {
+                for id in task_ids {
+                    self.limiters.remove(id);
+                }
+                false
+            }
+            DaemonEvent::TaskChanged(task) => {
+                self.settle_limiter(&task.task_id, task.status);
+                false
+            }
+            DaemonEvent::TasksChanged(tasks) => {
+                for task in tasks {
+                    self.settle_limiter(&task.task_id, task.status);
+                }
+                false
+            }
+            DaemonEvent::Engine(WsServerMsg::TasksSnapshot { tasks }) => {
+                let mut old = std::mem::take(&mut self.limiters);
+                for task in tasks.iter().filter(|task| matches!(task.status, 1 | 5)) {
+                    let (id, binding) = old
+                        .remove_entry(&task.task_id)
+                        .unwrap_or_else(|| (task.task_id.clone(), None));
+                    self.limiters.insert(id, binding);
+                }
+                false
+            }
             DaemonEvent::TablesReloading { queue: Some(_), .. } => {
                 self.loading = true;
                 self.keys.clear();
@@ -143,18 +217,27 @@ fn queue_counts(queues: &[QueueDto]) -> [usize; 3] {
     counts
 }
 
-fn queue_policy(queues: &[QueueDto], id: &str) -> Option<(bool, bool, i32, i64)> {
-    queues
-        .iter()
-        .find(|q| !id.is_empty() && q.queue_id == id)
-        .map(|q| {
-            (
-                q.is_running,
-                q.schedule_enabled,
-                q.max_concurrent,
-                q.speed_limit_kbps,
-            )
-        })
+fn queue_policy(
+    queues: &[QueueDto],
+    owner: &str,
+    bound: &str,
+) -> (Option<(bool, bool, i32)>, Option<i64>) {
+    let find = |id: &str| {
+        if id.is_empty() {
+            return None;
+        }
+        queues.iter().find(|q| q.queue_id == id)
+    };
+    let schedule = find(owner);
+    let limiter = if bound == owner {
+        schedule
+    } else {
+        find(bound)
+    };
+    (
+        schedule.map(|q| (q.is_running, q.schedule_enabled, q.max_concurrent)),
+        limiter.map(|q| q.speed_limit_kbps),
+    )
 }
 
 #[derive(Default)]
@@ -344,6 +427,20 @@ impl Diagnostics {
         }
     }
 
+    fn reject_plan(&mut self, error: Option<&RpcErrorData>) {
+        let inaccessible = self.checks == ["directory"]
+            && error.is_some_and(|error| {
+                error.code == ApplicationErrorCode::Unavailable
+                    && error.reason == Some(ErrorReason::SaveDirUnavailable)
+            });
+        self.revoke();
+        self.notice = Some(if inaccessible {
+            "diagDirectoryUnavailable"
+        } else {
+            "diagPcPlanFailed"
+        });
+    }
+
     fn valid_plan(&self, plan: &Plan) -> bool {
         !plan.target.trim().is_empty()
             && !plan.ticket.is_empty()
@@ -383,7 +480,7 @@ impl Diagnostics {
         })
     }
 
-    fn changed(&mut self, event: &DaemonEvent, queues: &[QueueDto]) -> bool {
+    fn changed(&mut self, event: &DaemonEvent, queues: &[QueueDto], order: &QueueOrder) -> bool {
         let id = self.task_id.as_deref();
         match event {
             DaemonEvent::Engine(WsServerMsg::TaskProgress {
@@ -419,28 +516,35 @@ impl Diagnostics {
             }
             DaemonEvent::QueuesChanged(next)
             | DaemonEvent::Engine(WsServerMsg::QueuesChanged { queues: next }) => {
-                if id.is_none() {
-                    queue_counts(queues) != queue_counts(next)
-                } else {
-                    // Until task metadata arrives the owner is unknown, not the default queue.
-                    self.queue_id.as_deref().is_none_or(|owner| {
-                        queue_policy(queues, owner) != queue_policy(next, owner)
-                    })
-                }
+                let Some(id) = id else {
+                    return queue_counts(queues) != queue_counts(next);
+                };
+                // Until task metadata arrives the owner is unknown, not the default queue.
+                self.queue_id.as_deref().is_none_or(|owner| {
+                    let bound = order
+                        .limiters
+                        .get(id)
+                        .filter(|_| self.progress.is_some_and(|(status, _)| status == 1))
+                        .and_then(Option::as_deref)
+                        .unwrap_or(owner);
+                    queue_policy(queues, owner, bound) != queue_policy(next, owner, bound)
+                })
             }
             DaemonEvent::TaskChanged(task) if id == Some(task.task_id.as_str()) => {
-                task.queue_id
-                    .clone_into(self.queue_id.get_or_insert_default());
+                self.observe_task(task);
                 true
             }
-            DaemonEvent::TasksChanged(tasks) => {
-                let Some(task) = id.and_then(|id| tasks.iter().rev().find(|t| t.task_id == id))
-                else {
-                    return false;
-                };
-                task.queue_id
-                    .clone_into(self.queue_id.get_or_insert_default());
-                true
+            DaemonEvent::TasksChanged(tasks)
+            | DaemonEvent::Engine(WsServerMsg::TasksSnapshot { tasks }) => {
+                if let Some(task) = id.and_then(|id| tasks.iter().rev().find(|t| t.task_id == id)) {
+                    self.observe_task(task);
+                    true
+                } else {
+                    matches!(
+                        event,
+                        DaemonEvent::Engine(WsServerMsg::TasksSnapshot { .. })
+                    )
+                }
             }
             DaemonEvent::TaskDeleted { task_id } => id == Some(task_id.as_str()),
             DaemonEvent::TasksDeleted { task_ids } => {
@@ -450,10 +554,15 @@ impl Diagnostics {
             DaemonEvent::SelectionResolved { .. } => id.is_some(),
             DaemonEvent::ConfigChanged(_)
             | DaemonEvent::TablesReloading { .. }
-            | DaemonEvent::SnapshotReplaced(_)
-            | DaemonEvent::Engine(WsServerMsg::TasksSnapshot { .. }) => true,
+            | DaemonEvent::SnapshotReplaced(_) => true,
             _ => false,
         }
+    }
+
+    fn observe_task(&mut self, task: &TaskDto) {
+        self.progress = Some((task.status, task.seeding_status));
+        task.queue_id
+            .clone_into(self.queue_id.get_or_insert_default());
     }
 }
 
@@ -567,7 +676,10 @@ impl SettingsStore {
             }
             return;
         }
-        let rank_changed = matches!(event, AgentEvent::Daemon(event)
+        if matches!(event, AgentEvent::DaemonConnectionChanged(false)) {
+            self.diagnostic_order.limiters.clear();
+        }
+        let queue_changed = matches!(event, AgentEvent::Daemon(event)
             if self.diagnostic_order.update(event, &self.download_diag));
         if !self.download_diag.visible {
             return;
@@ -591,7 +703,10 @@ impl SettingsStore {
         match event {
             AgentEvent::SessionChanged(_) => self.reset_download_diagnostics(cx),
             AgentEvent::Daemon(event)
-                if rank_changed || self.download_diag.changed(event, &self.queues) =>
+                if queue_changed
+                    || self
+                        .download_diag
+                        .changed(event, &self.queues, &self.diagnostic_order) =>
             {
                 self.refresh_download_diagnostics(cx);
             }
@@ -815,9 +930,10 @@ impl SettingsStore {
         cx.spawn(async move |this, cx| {
             let result = future.await;
             let Ok(()) = this.update(cx, |store, cx| {
-                let plan = result
-                    .ok()
-                    .and_then(|v| serde_json::from_value::<Plan>(v).ok());
+                let (plan, error) = match result {
+                    Ok(value) => (serde_json::from_value::<Plan>(value).ok(), None),
+                    Err(error) => (None, Some(error)),
+                };
                 let d = &mut store.download_diag;
                 if d.generation == generation {
                     d.busy = false;
@@ -826,8 +942,7 @@ impl SettingsStore {
                         d.plan = plan;
                         return;
                     }
-                    d.revoke();
-                    d.notice = Some("diagPcPlanFailed");
+                    d.reject_plan(error.as_ref());
                 }
                 if let Some(plan) = plan {
                     store.cancel_ticket(plan.ticket, None, cx);
@@ -945,6 +1060,27 @@ impl SettingsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inaccessible_directory_retires_the_plan_without_reporting_expiry() {
+        let stale = RpcErrorData::new(ApplicationErrorCode::Unavailable, false);
+        let inaccessible = stale.clone().with_reason(ErrorReason::SaveDirUnavailable);
+        for (check, error, notice) in [
+            ("directory", &inaccessible, "diagDirectoryUnavailable"),
+            ("directory", &stale, "diagPcPlanFailed"),
+            ("current", &inaccessible, "diagPcPlanFailed"),
+        ] {
+            let mut state = Diagnostics {
+                report: Some(Report::default()),
+                checks: vec![check.into()],
+                ..Default::default()
+            };
+            state.reject_plan(Some(error));
+            assert_eq!(state.notice, Some(notice));
+            assert!(state.report.is_none());
+            assert!(state.checks.is_empty());
+        }
+    }
 
     #[test]
     fn http_rechecks_need_the_same_valid_status_and_advance_the_baseline() {
@@ -1195,53 +1331,241 @@ mod tests {
         }
     }
 
+    fn queue(id: &str) -> QueueDto {
+        serde_json::from_value(json!({
+            "queueId": id, "name": id, "speedLimitKbps": 0, "maxConcurrent": 3,
+            "defaultSaveDir": "", "position": 0, "defaultSegments": 2,
+            "defaultUserAgent": "", "isRunning": true
+        }))
+        .expect("queue")
+    }
+
+    fn moved_task(status: i32) -> TaskDto {
+        serde_json::from_value(json!({
+            "taskId": "t", "url": "u", "fileName": "", "saveDir": "/tmp", "status": status,
+            "downloadedBytes": 0, "totalBytes": 0, "createdAt": "1", "queueId": "b"
+        }))
+        .expect("task")
+    }
+
+    #[test]
+    fn inactive_task_discards_old_limiter_before_retry_even_with_late_runtime() {
+        let progress = |status| {
+            DaemonEvent::Engine(WsServerMsg::TaskProgress {
+                task_id: "t".into(),
+                status,
+                downloaded_bytes: 0,
+                total_bytes: 100,
+                speed: 0,
+                upload_speed: 0,
+                file_name: String::new(),
+                save_dir: String::new(),
+                url: String::new(),
+                error_message: String::new(),
+                uploaded_bytes: 0,
+                seeding_status: 0,
+                seeding_message: String::new(),
+                seeding_time_secs: 0,
+            })
+        };
+        let sample = |sample_sequence| fluxdown_protocol::TaskRuntimeDto {
+            task_id: "t".into(),
+            sample_sequence,
+            diagnostic_limiter_queue_id: Some("a".into()),
+            ..Default::default()
+        };
+        let runtime = |sequence| DaemonEvent::TaskRuntimeChanged(sample(sequence));
+        let queues = vec![queue("a"), queue("b")];
+        let changed = |index: usize| {
+            let mut next = queues.clone();
+            next[index].speed_limit_kbps = 10;
+            DaemonEvent::QueuesChanged(next)
+        };
+        for inactive in [
+            progress(2),
+            DaemonEvent::TaskChanged(moved_task(4)),
+            DaemonEvent::TasksChanged(vec![moved_task(0)]),
+            DaemonEvent::Engine(WsServerMsg::TasksSnapshot {
+                tasks: vec![moved_task(4)],
+            }),
+        ] {
+            let mut order = QueueOrder::default();
+            let mut d = Diagnostics {
+                task_id: Some("t".into()),
+                progress: Some((1, 0)),
+                queue_id: Some("b".into()),
+                ..Default::default()
+            };
+            order.update(&progress(1), &d);
+            assert!(order.update(&runtime(1), &d));
+            order.update(&progress(5), &d);
+            order.update(&progress(1), &d);
+            assert!(d.changed(&changed(0), &queues, &order));
+            order.update(&inactive, &d);
+            assert!(d.changed(&inactive, &queues, &order));
+            assert!(!order.update(&runtime(2), &d));
+            order.update(&progress(1), &d);
+            assert!(d.changed(&progress(1), &queues, &order));
+            assert!(!d.changed(&changed(0), &queues, &order));
+            assert!(d.changed(&changed(1), &queues, &order));
+        }
+
+        let mut snapshot = DaemonSnapshot::default();
+        snapshot.tasks.push(moved_task(4));
+        snapshot.task_runtime.insert("t".into(), sample(3));
+        let mut order = QueueOrder::default();
+        order.replace(&snapshot);
+        let mut d = Diagnostics {
+            task_id: Some("t".into()),
+            queue_id: Some("a".into()),
+            progress: Some((4, 0)),
+            ..Default::default()
+        };
+        let moved = DaemonEvent::Engine(WsServerMsg::TaskQueueChanged {
+            task_id: "t".into(),
+            queue_id: "b".into(),
+        });
+        assert!(d.changed(&moved, &queues, &order));
+        assert!(!order.update(&runtime(4), &d));
+        let retry = DaemonEvent::TaskChanged(moved_task(1));
+        order.update(&retry, &d);
+        assert!(d.changed(&retry, &queues, &order));
+        assert!(d.changed(&changed(1), &queues, &order));
+        assert!(!d.changed(&changed(0), &queues, &order));
+    }
+
+    #[gpui::test]
+    fn moved_download_revokes_confirmation_for_live_limiter_changes(cx: &mut gpui::TestAppContext) {
+        use fluxdown_protocol::ServiceEvent;
+        use gpui::AppContext as _;
+
+        let store = cx.new(|_| SettingsStore::new(std::sync::Arc::new(crate::store::NullPort)));
+        store.update(cx, |store, cx| {
+            let runtime = |binding: Option<&str>| fluxdown_protocol::TaskRuntimeDto {
+                task_id: "t".into(),
+                diagnostic_limiter_queue_id: binding.map(String::from),
+                ..Default::default()
+            };
+            let mut snapshot = DaemonSnapshot::default();
+            snapshot.tasks.push(moved_task(1));
+            snapshot.task_runtime.insert("t".into(), runtime(Some("a")));
+            store.diagnostic_order.replace(&snapshot);
+            store.queues = vec![queue("a"), queue("b")];
+            store.queues[0].speed_limit_kbps = 10;
+            let d = &mut store.download_diag;
+            d.visible = true;
+            d.task_id = Some("t".into());
+            d.queue_id = Some("b".into());
+            d.progress = Some((1, 0));
+            let arm = |d: &mut Diagnostics| {
+                d.report = Some(Report {
+                    task_id: Some("t".into()),
+                    report_id: "old".into(),
+                    ..Default::default()
+                });
+                d.plan = Some(Plan {
+                    ticket: "approved".into(),
+                    checks: vec!["directory".into()],
+                    target: "/downloads".into(),
+                });
+            };
+            arm(d);
+            let mut send = |store: &mut SettingsStore, event| {
+                store.apply_event(&ServiceEvent::Agent(AgentEvent::Daemon(event)), cx);
+            };
+            let mut next = store.queues.clone();
+            next[0].max_concurrent = 1;
+            next[1].speed_limit_kbps = 20;
+            send(store, DaemonEvent::QueuesChanged(next.clone()));
+            send(store, DaemonEvent::TaskRuntimeChanged(runtime(Some("a"))));
+            assert!(store.download_diag.report.is_some() && store.download_diag.plan.is_some());
+
+            next[0].speed_limit_kbps = 30;
+            send(store, DaemonEvent::QueuesChanged(next));
+            assert!(store.download_diag.report.is_none() && store.download_diag.plan.is_none());
+
+            arm(&mut store.download_diag);
+            send(store, DaemonEvent::TaskRuntimeChanged(runtime(Some(""))));
+            assert!(store.download_diag.report.is_none() && store.download_diag.plan.is_none());
+
+            arm(&mut store.download_diag);
+            let mut next = store.queues.clone();
+            next[1].speed_limit_kbps = 40;
+            send(store, DaemonEvent::QueuesChanged(next.clone()));
+            assert!(store.download_diag.plan.is_some());
+            next[1].is_running = false;
+            send(store, DaemonEvent::QueuesChanged(next));
+            assert!(store.download_diag.plan.is_none());
+
+            arm(&mut store.download_diag);
+            send(store, DaemonEvent::TaskRuntimeChanged(runtime(None)));
+            assert!(store.download_diag.plan.is_none());
+            arm(&mut store.download_diag);
+            let mut next = store.queues.clone();
+            next[1].speed_limit_kbps = 50;
+            send(store, DaemonEvent::QueuesChanged(next));
+            assert!(store.download_diag.plan.is_none());
+
+            send(store, DaemonEvent::TaskRuntimeChanged(runtime(Some("a"))));
+            for speed in [0, -1] {
+                arm(&mut store.download_diag);
+                let mut next = store.queues.clone();
+                next[0].speed_limit_kbps = speed;
+                send(store, DaemonEvent::QueuesChanged(next));
+                assert!(store.download_diag.plan.is_none());
+            }
+            arm(&mut store.download_diag);
+            let remaining = vec![store.queues[1].clone()];
+            send(store, DaemonEvent::QueuesChanged(remaining));
+            assert!(store.download_diag.report.is_none() && store.download_diag.plan.is_none());
+        });
+        cx.run_until_parked();
+    }
+
     #[test]
     fn queue_policy_changes_are_scoped_to_owner_or_environment_counts() {
-        let queue = |id: &str| -> QueueDto {
-            serde_json::from_value(json!({
-                "queueId": id, "name": id, "speedLimitKbps": 0, "maxConcurrent": 3,
-                "defaultSaveDir": "", "position": 0, "defaultSegments": 2,
-                "defaultUserAgent": "", "isRunning": true
-            }))
-            .expect("queue")
-        };
         let mut task = Diagnostics {
             task_id: Some("t".into()),
             queue_id: Some("a".into()),
             ..Default::default()
         };
         let mut env = Diagnostics::default();
+        let order = QueueOrder::default();
         let queues = vec![queue("a"), queue("b")];
         let mut next = queues.clone();
         next[0].name = "renamed".into();
         next[1].max_concurrent = 4;
         let event = DaemonEvent::QueuesChanged(next.clone());
-        assert!(!task.changed(&event, &queues));
-        assert!(!env.changed(&event, &queues));
+        assert!(!task.changed(&event, &queues, &order));
+        assert!(!env.changed(&event, &queues, &order));
         next[1].speed_limit_kbps = 1;
         let event = DaemonEvent::Engine(WsServerMsg::QueuesChanged {
             queues: next.clone(),
         });
-        assert!(!task.changed(&event, &queues));
-        assert!(env.changed(&event, &queues));
+        assert!(!task.changed(&event, &queues, &order));
+        assert!(env.changed(&event, &queues, &order));
         let mut changed = next.clone();
         changed[1].speed_limit_kbps = 2;
         changed[0].max_concurrent = 4;
         let event = DaemonEvent::QueuesChanged(changed.clone());
-        assert!(task.changed(&event, &next));
-        assert!(!env.changed(&event, &next));
-        assert!(task.changed(&DaemonEvent::QueuesChanged(next), &changed));
-        assert!(task.changed(&DaemonEvent::QueuesChanged(vec![queue("b")]), &queues));
+        assert!(task.changed(&event, &next, &order));
+        assert!(!env.changed(&event, &next, &order));
+        assert!(task.changed(&DaemonEvent::QueuesChanged(next), &changed, &order));
+        assert!(task.changed(
+            &DaemonEvent::QueuesChanged(vec![queue("b")]),
+            &queues,
+            &order
+        ));
         let moved = |id: &str| {
             DaemonEvent::Engine(WsServerMsg::TaskQueueChanged {
                 task_id: "t".into(),
                 queue_id: id.into(),
             })
         };
-        assert!(!task.changed(&moved("a"), &queues));
-        assert!(task.changed(&moved("b"), &queues));
-        assert!(task.changed(&moved("a"), &queues));
-        assert!(!env.changed(&moved("b"), &queues));
+        assert!(!task.changed(&moved("a"), &queues, &order));
+        assert!(task.changed(&moved("b"), &queues, &order));
+        assert!(task.changed(&moved("a"), &queues, &order));
+        assert!(!env.changed(&moved("b"), &queues, &order));
     }
 
     #[test]
@@ -1398,20 +1722,21 @@ mod tests {
                 seeding_time_secs: 0,
             })
         };
-        assert!(state.changed(&progress(1, "/downloads", 0), &[]));
-        assert!(!state.changed(&progress(2, "/downloads", 0), &[]));
-        assert!(state.changed(&progress(2, "", 1), &[]));
-        assert!(!state.changed(&progress(3, "", 1), &[]));
-        assert!(!state.changed(&progress(3, "/downloads", 1), &[]));
-        assert!(state.changed(&progress(3, "/changed", 1), &[]));
+        let order = QueueOrder::default();
+        assert!(state.changed(&progress(1, "/downloads", 0), &[], &order));
+        assert!(!state.changed(&progress(2, "/downloads", 0), &[], &order));
+        assert!(state.changed(&progress(2, "", 1), &[], &order));
+        assert!(!state.changed(&progress(3, "", 1), &[], &order));
+        assert!(!state.changed(&progress(3, "/downloads", 1), &[], &order));
+        assert!(state.changed(&progress(3, "/changed", 1), &[], &order));
         let route = |id: &str| {
             DaemonEvent::Engine(WsServerMsg::TaskRouteChanged {
                 task_id: id.into(),
                 route: "direct".into(),
             })
         };
-        assert!(!state.changed(&route("other"), &[]));
-        assert!(state.changed(&route("chosen"), &[]));
+        assert!(!state.changed(&route("other"), &[], &order));
+        assert!(state.changed(&route("chosen"), &[], &order));
     }
 
     #[test]

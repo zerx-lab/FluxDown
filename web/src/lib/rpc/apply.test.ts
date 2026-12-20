@@ -108,15 +108,39 @@ describe('diagnostic windows', () => {
     expect(applyDaemonEvent(base, { type: 'tablesReloading', data: { queue: 1 } }).taskRuntime).toBe(base.taskRuntime)
   })
 
+  test('仅变更 BT 任务下载限速时，增量改限速和整表解除限速都清除旧窗口', () => {
+    const bt = { ...current, url: 'magnet:?xt=urn:btih:abc', btDownloadLimitBps: 111 }
+    const initial = daemon([bt], { t: sample })
+    const changed = applyDaemonEvent(initial, { type: 'taskChanged', data: { ...bt, btDownloadLimitBps: 222 } })
+    const replaced = installTasks(initial, [{ ...bt, btDownloadLimitBps: 0 }])
+    for (const next of [changed, replaced]) {
+      expect(next.taskRuntime.t?.diagnosticRates).toBeNull()
+      expect(next.taskRuntime.t?.diagnosticNearLimitBps).toBe(0)
+      expect(next.taskRuntime.t?.segments).toBe(sample.segments)
+    }
+    expect(installTasks(initial, [bt]).taskRuntime.t).toBe(sample)
+  })
+
   test('暂停时读数即使已为零也不能保留窗口；迟到采样不能恢复旧窗口', () => {
     const quiet = { ...sample, activeTransfers: 0, connectedPeers: 0, segments: [] }
     const next = applyDaemonEvents(daemon([current], { t: quiet }), [
       { type: 'taskChanged', data: { ...current, status: 2 } },
-      { type: 'taskRuntimeChanged', data: sample },
+      { type: 'taskRuntimeChanged', data: { ...sample, sampleSequence: 8, connectedPeers: 3 } },
     ])
-    expect(next.taskRuntime.t?.diagnosticRates).toBeNull()
-    expect(next.taskRuntime.t?.diagnosticNoProgress).toBe(false)
-    expect(next.taskRuntime.t?.sampleSequence).toBe(7)
+    expect(next.taskRuntime.t).toMatchObject({
+      sampleSequence: 8, activeTransfers: 0, connectedPeers: 0,
+      diagnosticRates: null, diagnosticReceived: false, diagnosticNoProgress: false,
+      diagnosticWriteStalled: false, diagnosticNearLimitBps: 0,
+    })
+    const resumed = applyDaemonEvent(next, {
+      type: 'engine', data: {
+        type: 'taskProgress', taskId: 't', status: 1, downloadedBytes: 5, totalBytes: 10, speed: 0, fileName: '',
+        saveDir: '', uploadSpeed: 0, url: '', errorMessage: '', uploadedBytes: 0, seedingStatus: 0, seedingMessage: '', seedingTimeSecs: 0,
+      },
+    })
+    expect(resumed.taskRuntime.t?.diagnosticRates).toBeNull()
+    const fresh = { ...sample, sampleSequence: 9 }
+    expect(applyDaemonEvent(resumed, { type: 'taskRuntimeChanged', data: fresh }).taskRuntime.t).toBe(fresh)
   })
 
   const queue = { queueId: 'q', speedLimitKbps: 10 } as QueueDto
@@ -155,6 +179,68 @@ describe('diagnostic windows', () => {
       expect(next.taskRuntime.t?.diagnosticRates).toBeNull()
       expect(next.taskRuntime.global).toBe(policy.taskRuntime.global)
     }
+  })
+
+  test('活跃任务移到独立队列后，策略失效仍按采样绑定的原队列判断', () => {
+    const destination = { ...queue, queueId: 'b', speedLimitKbps: 20 }
+    const bound = { ...sample, diagnosticLimiterQueueId: 'q' }
+    const initial = { ...policy, taskRuntime: { t: bound }, queues: [queue, destination] }
+    const moved = applyDaemonEvent(initial, {
+      type: 'engine', data: { type: 'taskQueueChanged', taskId: 't', queueId: 'b' },
+    })
+    expect(moved.taskRuntime.t?.diagnosticRates).toBeNull()
+    expect(moved.taskRuntime.t?.diagnosticLimiterQueueId).toBe('q')
+    const refreshed = { ...bound, sampleSequence: 8 }
+    const active = applyDaemonEvent(moved, { type: 'taskRuntimeChanged', data: refreshed })
+    expect(active.taskRuntime.t).toBe(refreshed)
+    const global = applyDaemonEvent(active, {
+      type: 'configChanged', data: { revision: 2, values: { speed_limit_bytes: '512' } },
+    })
+    expect(global.taskRuntime.t).toBe(refreshed)
+    for (const engine of [false, true]) {
+      for (const changedId of ['q', 'b']) {
+        const queues = active.queues.map((item) => item.queueId === changedId
+          ? { ...item, speedLimitKbps: item.speedLimitKbps + 1 } : item)
+        const next = applyDaemonEvent(active, engine
+          ? { type: 'engine', data: { type: 'queuesChanged', queues } }
+          : { type: 'queuesChanged', data: queues })
+        if (changedId === 'q') expect(next.taskRuntime.t?.diagnosticRates).toBeNull()
+        else expect(next.taskRuntime.t).toBe(refreshed)
+      }
+    }
+    const zeroed = { ...active, queues: [{ ...queue, speedLimitKbps: 0 }, destination] }
+    const followsGlobal = applyDaemonEvent(zeroed, {
+      type: 'configChanged', data: { revision: 2, values: { speed_limit_bytes: '512' } },
+    })
+    expect(followsGlobal.taskRuntime.t?.diagnosticRates).toBeNull()
+  })
+
+  test('全局绑定不因当前独立队列而漏掉全局失效，也不受该队列变更影响', () => {
+    const globalOnly = { ...sample, diagnosticLimiterQueueId: '' }
+    const initial = { ...policy, taskRuntime: { t: globalOnly } }
+    const changed = applyDaemonEvent(initial, {
+      type: 'configChanged', data: { revision: 2, values: { speed_limit_bytes: '512' } },
+    })
+    expect(changed.taskRuntime.t?.diagnosticRates).toBeNull()
+    expect(changed.taskRuntime.t?.diagnosticLimiterQueueId).toBe('')
+    const queues = [{ ...queue, speedLimitKbps: 20 }]
+    for (const event of [
+      { type: 'queuesChanged', data: queues },
+      { type: 'engine', data: { type: 'queuesChanged', queues } },
+    ] satisfies DaemonEvent[]) {
+      expect(applyDaemonEvent(initial, event).taskRuntime.t).toBe(globalOnly)
+    }
+  })
+
+  test('旧主机的 null 绑定仍按当前队列失效', () => {
+    const legacy = { ...sample, diagnosticLimiterQueueId: null }
+    const initial = { ...policy, taskRuntime: { t: legacy } }
+    expect(applyDaemonEvent(initial, {
+      type: 'configChanged', data: { revision: 2, values: { speed_limit_bytes: '512' } },
+    }).taskRuntime.t).toBe(legacy)
+    expect(applyDaemonEvent(initial, {
+      type: 'queuesChanged', data: [{ ...queue, speedLimitKbps: 20 }],
+    }).taskRuntime.t?.diagnosticRates).toBeNull()
   })
 
   test('游戏限速覆盖独立队列，CPU 采样不失效；策略恢复后接受新采样', () => {

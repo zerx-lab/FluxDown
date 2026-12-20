@@ -180,6 +180,131 @@ test('queue policy keeps unrelated confirmations and invalidates only the affect
   }
 })
 
+test('a moved download reviews the original limiter and the destination scheduler independently', () => {
+  const state = waitingState()
+  const daemon = state.snapshot!.daemon
+  daemon.tasks[0]!.status = 1
+  const runtime = {
+    taskId: 'a', sampleSequence: 7, sampledAtMs: 1, segments: [], totalBytes: 10,
+    activeTransfers: 1, connectedPeers: null, parallelismLimit: null, diagnosticLimiterQueueId: ownQueue.queueId,
+  }
+  daemon.taskRuntime.a = runtime
+  state.snapshot = applyAgentEvents(state.snapshot!, [{
+    type: 'daemon', data: { type: 'engine', data: { type: 'taskQueueChanged', taskId: 'a', queueId: otherQueue.queueId } },
+  }])
+  const { select, watch, pending } = reviewProjection('a')
+  const before = select(state)!
+  const invalidates = watch(before, state)
+  const inFlight = pending(before, state)
+  const cases: [QueueDto[], boolean][] = [
+    [[{ ...ownQueue, isRunning: false, maxConcurrent: 5 }, { ...otherQueue, speedLimitKbps: 40 }], false],
+    [[{ ...ownQueue, speedLimitKbps: 20 }, otherQueue], true],
+    [[otherQueue], true],
+    [[ownQueue, { ...otherQueue, scheduleEnabled: true }], true],
+    [[ownQueue, otherQueue], false],
+  ]
+  for (const [queues, changed] of cases) {
+    const event = { type: 'daemon', data: { type: 'queuesChanged', data: queues } } as const
+    expect(invalidates({ service: 'agent', event })).toBe(changed)
+    expect(inFlight({ service: 'daemon', event: { type: 'engine', data: { type: 'queuesChanged', queues } } })).toBe(changed)
+    state.snapshot = applyAgentEvents(state.snapshot!, [event])
+    expect(shallowEqual(before, select(state))).toBe(!changed)
+  }
+  const sample = (sampleSequence: number, diagnosticLimiterQueueId: string | null) => ({
+    type: 'daemon', data: { type: 'taskRuntimeChanged', data: { ...runtime, sampleSequence, diagnosticLimiterQueueId } },
+  } as const)
+  for (const check of [invalidates, inFlight]) {
+    expect(check({ service: 'agent', event: sample(6, '') })).toBe(false)
+    expect(check({ service: 'agent', event: sample(9, ownQueue.queueId) })).toBe(false)
+    expect(check({ service: 'agent', event: sample(8, null) })).toBe(false)
+    expect(check({ service: 'agent', event: sample(10, null) })).toBe(true)
+  }
+  state.snapshot = applyAgentEvents(state.snapshot!, [sample(10, null)])
+  expect(shallowEqual(before, select(state))).toBe(false)
+  state.snapshot = applyAgentEvents(state.snapshot, [sample(11, '')])
+  const global = select(state)!
+  const queues = [ownQueue, { ...otherQueue, speedLimitKbps: 80 }]
+  expect(watch(global, state)({ service: 'daemon', event: { type: 'queuesChanged', data: queues } })).toBe(false)
+  expect(watch(global, state)({ service: 'agent', event: sample(12, otherQueue.queueId) })).toBe(true)
+})
+
+test('paused and preparing reviews disregard old runtime bindings and follow the destination queue', () => {
+  for (const status of [2, 5]) {
+    const state = waitingState()
+    const daemon = state.snapshot!.daemon
+    daemon.tasks = [{ ...daemon.tasks[0]!, status, queueId: otherQueue.queueId }]
+    const runtime = {
+      taskId: 'a', sampleSequence: 7, sampledAtMs: 1, segments: [], totalBytes: 10,
+      activeTransfers: 0, connectedPeers: 0, parallelismLimit: null, diagnosticLimiterQueueId: ownQueue.queueId,
+    }
+    daemon.taskRuntime.a = runtime
+    const { select, watch } = reviewProjection('a')
+    const before = select(state)!
+    const invalidates = watch(before, state)
+    expect(invalidates({ service: 'daemon', event: { type: 'taskRuntimeChanged', data: { ...runtime, sampleSequence: 8 } } })).toBe(false)
+    daemon.queues = [{ ...ownQueue, speedLimitKbps: 20 }, otherQueue]
+    expect(invalidates({ service: 'daemon', event: { type: 'queuesChanged', data: daemon.queues } })).toBe(false)
+    expect(shallowEqual(before, select(state))).toBe(true)
+    daemon.queues = [ownQueue, { ...otherQueue, speedLimitKbps: 20 }]
+    expect(invalidates({ service: 'daemon', event: { type: 'queuesChanged', data: daemon.queues } })).toBe(true)
+    expect(shallowEqual(before, select(state))).toBe(false)
+  }
+})
+
+test('reviews distinguish missing, zero and negative bound limits without resetting valid windows', () => {
+  const state = waitingState()
+  const daemon = state.snapshot!.daemon
+  daemon.tasks = [{ ...daemon.tasks[0]!, status: 1, queueId: otherQueue.queueId }]
+  daemon.queues = [otherQueue]
+  daemon.taskRuntime.a = {
+    taskId: 'a', sampleSequence: 7, sampledAtMs: 1, segments: [], totalBytes: 10,
+    activeTransfers: 1, connectedPeers: null, parallelismLimit: null, diagnosticLimiterQueueId: ownQueue.queueId,
+    diagnosticRates: [100, 120, 110],
+  }
+  const { select, watch } = reviewProjection('a')
+  for (const queues of [[otherQueue, { ...ownQueue, speedLimitKbps: 0 }], [otherQueue, { ...ownQueue, speedLimitKbps: -1 }], [otherQueue]]) {
+    const before = select(state)!
+    const event = { type: 'daemon', data: { type: 'queuesChanged', data: queues } } as const
+    expect(watch(before, state)({ service: 'agent', event })).toBe(true)
+    state.snapshot = applyAgentEvents(state.snapshot!, [event])
+    expect(shallowEqual(before, select(state))).toBe(false)
+    expect(state.snapshot.daemon.taskRuntime.a?.diagnosticRates).toEqual([100, 120, 110])
+  }
+})
+
+test('retry after failure and a queue move follows the new queue before a fresh runtime arrives', () => {
+  const state = waitingState()
+  const daemon = state.snapshot!.daemon
+  const active = { ...daemon.tasks[0]!, status: 1 }
+  daemon.tasks = [active]
+  const quiet = {
+    taskId: 'a', sampleSequence: 7, sampledAtMs: 1, segments: [], totalBytes: 10,
+    activeTransfers: 0, connectedPeers: 0, parallelismLimit: null, diagnosticLimiterQueueId: ownQueue.queueId,
+  }
+  daemon.taskRuntime.a = quiet
+  state.snapshot = applyAgentEvents(state.snapshot!, [
+    { type: 'daemon', data: { type: 'taskChanged', data: { ...active, status: 4 } } },
+    { type: 'daemon', data: { type: 'engine', data: { type: 'taskQueueChanged', taskId: 'a', queueId: otherQueue.queueId } } },
+  ])
+  expect(state.snapshot.daemon.taskRuntime.a?.diagnosticLimiterQueueId).toBeNull()
+  const { select, watch } = reviewProjection('a')
+  const failed = select(state)!
+  const late = { type: 'daemon', data: { type: 'taskRuntimeChanged', data: { ...quiet, sampleSequence: 8, activeTransfers: 1 } } } as const
+  expect(watch(failed, state)({ service: 'agent', event: late })).toBe(false)
+  state.snapshot = applyAgentEvents(state.snapshot, [late, {
+    type: 'daemon', data: { type: 'engine', data: {
+      type: 'taskProgress', taskId: 'a', status: 1, downloadedBytes: 1, totalBytes: 10, speed: 0, fileName: '',
+      saveDir: '', uploadSpeed: 0, url: '', errorMessage: '', uploadedBytes: 0, seedingStatus: 0, seedingMessage: '', seedingTimeSecs: 0,
+    } },
+  }])
+  const retry = select(state)!
+  expect(retry.status).toBe(1)
+  expect(retry.limiterId).toBe(otherQueue.queueId)
+  const invalidates = watch(retry, state)
+  expect(invalidates({ service: 'daemon', event: { type: 'queuesChanged', data: [{ ...ownQueue, speedLimitKbps: 20 }, otherQueue] } })).toBe(false)
+  expect(invalidates({ service: 'daemon', event: { type: 'queuesChanged', data: [ownQueue, { ...otherQueue, speedLimitKbps: 20 }] } })).toBe(true)
+})
+
 test('queue migration and indirect rank changes survive coalesced A → B → A, unlike unrelated order changes', () => {
   const state = waitingState()
   const before = diagnosticContext(state, 'a')!

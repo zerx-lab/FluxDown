@@ -18,27 +18,52 @@ struct Pin {
     deadline: Instant,
     wall: SystemTime,
     stop: tokio_util::sync::DropGuard,
+    permit: tokio::sync::OwnedSemaphorePermit,
 }
-#[derive(Default, Clone)]
-pub(crate) struct Checks(Arc<Mutex<HashMap<String, Pin>>>);
-impl Checks {
-    pub(crate) async fn open(&self, path: PathBuf) -> Option<String> {
-        if !path.is_absolute() {
-            return None;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OpenError {
+    Unavailable,
+    Busy,
+}
+
+#[derive(Clone)]
+pub(crate) struct Checks {
+    pins: Arc<Mutex<HashMap<String, Pin>>>,
+    capacity: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for Checks {
+    fn default() -> Self {
+        Self {
+            pins: Default::default(),
+            capacity: Arc::new(tokio::sync::Semaphore::new(128)),
         }
-        let (path, dir) = tokio::task::spawn_blocking(move || {
-            Dir::open_ambient_dir(&path, cap_std::ambient_authority()).map(|dir| (path, dir))
+    }
+}
+
+impl Checks {
+    pub(crate) async fn open(&self, path: PathBuf) -> Result<String, OpenError> {
+        if !path.is_absolute() {
+            return Err(OpenError::Unavailable);
+        }
+        // A timed-out RPC cannot stop an in-flight filesystem operation.
+        let permit = self
+            .capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| OpenError::Busy)?;
+        let (path, dir, permit) = tokio::task::spawn_blocking(move || {
+            Dir::open_ambient_dir(&path, cap_std::ambient_authority())
+                .map(|dir| (path, dir, permit))
         })
         .await
-        .ok()?
-        .ok()?;
+        .map_err(|_| OpenError::Busy)?
+        .map_err(|_| OpenError::Unavailable)?;
         let key = Uuid::new_v4().to_string();
         let deadline = Instant::now() + Duration::from_secs(60);
         let stop = CancellationToken::new();
-        let mut pins = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if pins.len() >= 128 {
-            return None;
-        }
+        let mut pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
         pins.insert(
             key.clone(),
             Pin {
@@ -47,26 +72,27 @@ impl Checks {
                 deadline,
                 wall: SystemTime::now(),
                 stop: stop.clone().drop_guard(),
+                permit,
             },
         );
-        let weak = Arc::downgrade(&self.0);
+        let weak = Arc::downgrade(&self.pins);
         let expired = key.clone();
         tokio::spawn(async move {
             tokio::select! { ()=stop.cancelled()=>{}, ()=tokio::time::sleep_until(deadline)=>{
                 if let Some(pins)=weak.upgrade(){pins.lock().unwrap_or_else(PoisonError::into_inner).remove(&expired);}
             }}
         });
-        Some(key)
+        Ok(key)
     }
     pub(crate) fn discard(&self, key: &str) {
-        self.0
+        self.pins
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(key);
     }
     pub(crate) async fn run(&self, key: &str) -> Option<Finding> {
         let pin = self
-            .0
+            .pins
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(key)?;
@@ -74,6 +100,7 @@ impl Checks {
         let cancel = CancellationToken::new();
         let _cancel = cancel.clone().drop_guard();
         tokio::task::spawn_blocking(move || {
+            let _permit = pin.permit;
             if Instant::now() >= pin.deadline || pin.wall.elapsed().ok()? >= Duration::from_secs(60)
             {
                 return None;
@@ -225,6 +252,23 @@ mod tests {
             0
         );
         std::fs::remove_dir(&directory).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn capacity_precedes_io_and_missing_paths_do_not_issue_pins() {
+        let checks = Checks {
+            capacity: Arc::new(tokio::sync::Semaphore::new(1)),
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir();
+        let missing = dir.join(Uuid::new_v4().to_string());
+        let key = checks.open(dir.clone()).await.expect("open");
+        assert_eq!(checks.open(missing.clone()).await, Err(OpenError::Busy));
+        checks.discard(&key);
+        assert_eq!(checks.open(missing).await, Err(OpenError::Unavailable));
+        let key = checks.open(dir).await.expect("slot released");
+        assert_eq!(checks.run(&key).await.expect("probe").code, "directoryOk");
+        assert_eq!(checks.capacity.available_permits(), 1);
     }
 
     #[tokio::test]

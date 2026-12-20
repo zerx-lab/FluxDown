@@ -339,7 +339,7 @@ impl DownloadManager {
         } = session;
         let id = edit.updated.task_id.clone();
         let cancelled = guard.token().is_cancelled();
-        if let Some(limiter) = self.task_limiters.get(&id) {
+        if let Some(limiter) = self.task_limiters.get(id.as_str()) {
             self.db.speed_history_live().route_changed(&id).await;
             limiter.set_task_override(edit.updated.properties.download_limit_bps as u64);
         }
@@ -650,6 +650,14 @@ impl DownloadManager {
         Ok(())
     }
 
+    pub(super) fn take_active_task(&mut self, task_id: &str) -> Option<super::ActiveTaskEntry> {
+        let active = self.active_tasks.remove(task_id)?;
+        if self.task_limiters.remove(task_id).is_some() {
+            self.db.speed_history_live().unbind_limiter(task_id);
+        }
+        Some(active)
+    }
+
     pub(super) fn limiter_for_task(
         &mut self,
         task_id: &str,
@@ -659,8 +667,24 @@ impl DownloadManager {
         let limiter = self
             .queue_limiter_for(queue_id)
             .with_task_override(limit.max(0) as u64);
-        self.task_limiters
-            .insert(task_id.to_owned(), limiter.clone());
+        let id: std::sync::Arc<str> = task_id.into();
+        if !self
+            .active_tasks
+            .get(task_id)
+            .is_some_and(|task| task.is_bt)
+        {
+            let bound = if self
+                .queues
+                .get(queue_id)
+                .is_some_and(|queue| queue.speed_limit_kbps > 0)
+            {
+                queue_id
+            } else {
+                ""
+            };
+            self.db.speed_history_live().bind_limiter(id.clone(), bound);
+        }
+        self.task_limiters.insert(id, limiter.clone());
         limiter
     }
 }

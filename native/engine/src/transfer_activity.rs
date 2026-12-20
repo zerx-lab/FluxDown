@@ -49,6 +49,8 @@ pub struct TaskRuntime {
     pub diagnostic_no_progress: bool,
     /// Largest limit for which every window reached at least 90% of the limit.
     pub diagnostic_near_limit_bps: u64,
+    /// Actual queue bucket of this generation; the empty ID denotes the global limiter.
+    pub diagnostic_limiter_queue_id: Option<String>,
 }
 
 /// Count body reads, not worker slots, pending permits, or retry backoff.

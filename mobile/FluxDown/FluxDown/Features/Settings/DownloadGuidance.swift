@@ -18,7 +18,8 @@ extension DownloadFinding {
         case "paused", "queued", "preparing", "downloading": ("task", "info", false)
         case "completed": ("task", "ok", false)
         case "queueStopped": ("policy", "warning", false)
-        case "scheduled", "queueSchedule", "nearTaskLimit": ("policy", "info", false)
+        case "scheduled", "queueSchedule", "nearTaskLimit", "queueLimiterRetained", "queueLimiterGlobal":
+            ("policy", "info", false)
         case "queuePosition", "activeTasks", "pendingTasks", "retriesPending", "globalConcurrency", "globalLimit",
              "queueLimit", "queueConcurrency", "taskLimit", "gameLimit", "stoppedQueues", "limitedQueues", "scheduledQueues":
             ("policy", "info", true)

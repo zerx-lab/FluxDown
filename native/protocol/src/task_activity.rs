@@ -66,6 +66,9 @@ pub struct TaskRuntimeDto {
     pub diagnostic_no_progress: bool,
     #[serde(default)]
     pub diagnostic_near_limit_bps: u64,
+    /// Bound limiter, not scheduling queue. Empty means global; absent on older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_limiter_queue_id: Option<String>,
     pub total_bytes: i64,
     pub segments: Vec<TaskSegmentDto>,
     /// 与字节区间分段无关；直播与旧主机不提供。

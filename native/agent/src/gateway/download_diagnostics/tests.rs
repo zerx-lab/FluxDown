@@ -1,5 +1,24 @@
 use super::*;
 
+#[test]
+fn directory_open_failure_exposes_only_the_controlled_reason() {
+    let unavailable = RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
+        .with_reason(ErrorReason::SaveDirUnavailable);
+    let mut error = unavailable.clone();
+    error.field = Some("/private/downloads".into());
+    assert_eq!(directory_open_error(error), unavailable);
+    let conflict = RpcErrorData::new(ApplicationErrorCode::Conflict, false);
+    assert_eq!(
+        directory_open_error(
+            conflict
+                .clone()
+                .with_reason(ErrorReason::SaveDirUnavailable)
+        ),
+        conflict
+    );
+    assert_eq!(directory_open_error(stale()), stale());
+}
+
 fn pinned() -> Dir {
     Dir {
         key: Uuid::new_v4().to_string(),
@@ -19,7 +38,7 @@ fn scope() -> ReviewScope {
     }
 }
 
-fn review() -> Review {
+pub(super) fn review() -> Review {
     Review {
         report_id: "report".into(),
         scope: Arc::new(scope()),

@@ -47,7 +47,15 @@ pub(crate) fn valid(f: &Finding) -> bool {
         | ("task", "error", "taskMissing" | "checksumMismatch" | "versionChanged" | "failed")
         | ("task", "info", "downloading" | "preparing" | "queued" | "paused")
         | ("task", "ok", "completed" | "seeding" | "seedQueued")
-        | ("policy", "info", "scheduled" | "nearTaskLimit" | "queueSchedule")
+        | (
+            "policy",
+            "info",
+            "scheduled"
+            | "nearTaskLimit"
+            | "queueSchedule"
+            | "queueLimiterRetained"
+            | "queueLimiterGlobal",
+        )
         | ("policy", "warning", "queueStopped")
         | ("network", "warning", "tlsIgnored")
         | ("network", "unknown", "proxyUnknown" | "routeUnknown")

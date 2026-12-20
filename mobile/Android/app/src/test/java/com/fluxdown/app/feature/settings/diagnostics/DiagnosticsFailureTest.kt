@@ -94,6 +94,18 @@ class DiagnosticsFailureTest {
     }
 
     @Test
+    fun onlyDirectoryPlanningReportsAnInaccessibleDirectory() {
+        val error = HostException(HostErrorCode.Unavailable, reason = "saveDirUnavailable")
+        val failure = diagnosticFailure(error, "task", DownloadCheck.Directory)
+        assertEquals(R.string.diagDirectoryUnavailable, failure.notice)
+        assertTrue(failure.retireReport)
+        assertEquals(R.string.androidDiagExpired, diagnosticFailure(error, null, DownloadCheck.Current).notice)
+        assertEquals(R.string.androidDiagExpired, diagnosticFailure(error, null).notice)
+        val stale = HostException(HostErrorCode.Unavailable)
+        assertEquals(R.string.androidDiagExpired, diagnosticFailure(stale, null, DownloadCheck.Directory).notice)
+    }
+
+    @Test
     fun unavailableReportRequiresRefreshRatherThanReconnect() {
         for (taskId in listOf(null, "task")) {
             val stale = diagnosticFailure(HostException(HostErrorCode.Unavailable, retryable = false), taskId)

@@ -1,4 +1,4 @@
-import { rpc, rpcStore } from './rpc'
+import { rpc, RpcError, rpcStore } from './rpc'
 import type { DownloadDiagnosticCheck, DownloadDiagnosticPlan, DownloadDiagnosticReport } from './rpc'
 
 // A failed plan must expose quick diagnosis, never a stale report whose actions no longer work.
@@ -91,8 +91,11 @@ export class DiagnosticSession {
       }
       this.timer = setTimeout(() => void this.cancel('webDiagExpired'), this.deadline - performance.now())
       this.update({ phase: 'confirming', plan })
-    } catch {
-      if (this.live(sequence)) this.update({ phase: 'failed', notice: 'webDiagFailed' })
+    } catch (error) {
+      if (!this.live(sequence)) return
+      const inaccessible = check === 'directory' && error instanceof RpcError &&
+        error.appCode === 'unavailable' && error.reason === 'saveDirUnavailable'
+      this.update({ phase: 'failed', notice: inaccessible ? 'diagDirectoryUnavailable' : 'webDiagFailed' })
     }
   }
 

@@ -50,16 +50,21 @@ internal class DiagnosticPrompt(val title: String, val message: String, val conf
 
 internal class DiagnosticFailure(val notice: Int, val retireReport: Boolean = false)
 
-internal fun diagnosticFailure(error: HostException, taskId: String?): DiagnosticFailure = when (error.code) {
+internal fun diagnosticFailure(
+    error: HostException,
+    taskId: String?,
+    planning: DownloadCheck? = null,
+): DiagnosticFailure = when (error.code) {
     HostErrorCode.Conflict -> DiagnosticFailure(R.string.androidDiagExpired, retireReport = true)
     HostErrorCode.NotFound -> DiagnosticFailure(
         if (taskId != null) R.string.androidDiagMissing else R.string.androidDiagFailed, retireReport = true,
     )
     HostErrorCode.Unauthorized -> DiagnosticFailure(R.string.androidDiagOffline, retireReport = true)
-    HostErrorCode.Unavailable -> if (error.retryable) {
-        DiagnosticFailure(R.string.androidDiagOffline)
-    } else {
-        DiagnosticFailure(R.string.androidDiagExpired, retireReport = true)
+    HostErrorCode.Unavailable -> when {
+        planning == DownloadCheck.Directory && error.reason == "saveDirUnavailable" ->
+            DiagnosticFailure(R.string.diagDirectoryUnavailable, retireReport = true)
+        error.retryable -> DiagnosticFailure(R.string.androidDiagOffline)
+        else -> DiagnosticFailure(R.string.androidDiagExpired, retireReport = true)
     }
     HostErrorCode.Unsupported -> DiagnosticFailure(R.string.androidDiagLegacy)
     else -> DiagnosticFailure(R.string.androidDiagFailed)
@@ -160,9 +165,9 @@ internal class DiagnosticsModel(
     val issueCount get() = MobileChecks.issueCount(device.orEmpty()) + (host?.let { DiagnosticsLogic.issueCount(it.checks) } ?: 0)
     val isBusy get() = busy || plan != null || prompt != null
 
-    private fun perform(block: suspend () -> Unit) {
+    private fun perform(planning: DownloadCheck? = null, block: suspend () -> Unit) {
         operations.perform(scope, { e ->
-            val failure = diagnosticFailure(e, taskId)
+            val failure = diagnosticFailure(e, taskId, planning)
             notice = failure.notice
             if (failure.retireReport) {
                 retireReport()
@@ -223,7 +228,7 @@ internal class DiagnosticsModel(
 
     fun prepare(source: DownloadReport, check: DownloadCheck) {
         if (source !== report || isBusy || check !in source.checks) return
-        perform {
+        perform(planning = check) {
             val response = owner.callJson(HostMethod.agentDownloadDiagnosticsPlan, check.plan(source.id))
             val pending = DownloadPlan.decode(response, check) ?: throw HostException(HostErrorCode.Internal)
             if (current() && source === report) plan = pending else cancelTicket(pending)

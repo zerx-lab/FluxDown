@@ -43,7 +43,7 @@ private fun DownloadFinding.valid(): Boolean {
         "downloading", "paused", "queued", "preparing" -> matches("task", "info")
         "seeding", "seedQueued", "completed" -> matches("task", "ok")
         "queueStopped" -> matches("policy", "warning")
-        "queueSchedule", "scheduled", "nearTaskLimit" -> matches("policy", "info")
+        "queueSchedule", "scheduled", "nearTaskLimit", "queueLimiterRetained", "queueLimiterGlobal" -> matches("policy", "info")
         "queuePosition", "queueConcurrency", "globalConcurrency", "globalLimit", "queueLimit", "btLimit", "gameLimit",
         "taskLimit", "stoppedQueues", "limitedQueues", "scheduledQueues", "retriesPending" -> matches("policy", "info") && (value ?: 0uL) > 0uL
         "activeTasks", "pendingTasks" -> matches("policy", "info") && value != null
