@@ -10,6 +10,7 @@
 //! `task_speed_history`；只在任务下载期间写库，不破坏空闲静默。
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use sqlx::Row as _;
@@ -131,12 +132,45 @@ impl SpeedHistory {
 /// 都在同一把锁内完成，过期的落库不会让已清空的历史复活。
 #[derive(Default)]
 pub struct SpeedHistoryLive {
-    policy_epoch: std::sync::atomic::AtomicU64,
-    entries: tokio::sync::Mutex<HashMap<String, LiveEntry>>,
+    // Synchronous limiter changes must not wait for SQLite. Share task keys with
+    // entries and always take entries first when both locks are needed.
+    epochs: Arc<Mutex<WindowEpochs>>,
+    entries: tokio::sync::Mutex<HashMap<Arc<str>, LiveEntry>>,
+}
+
+#[derive(Default)]
+struct WindowEpochs {
+    last: u64,
+    active: HashMap<Arc<str>, u64>,
+}
+
+impl WindowEpochs {
+    // Never reuse a stopped task's generation on restart.
+    fn next_generation(&mut self) -> u64 {
+        self.last = self.last.wrapping_add(1);
+        self.last
+    }
+}
+
+// Register before the first database read: a policy change while it is pending
+// must invalidate that frame too. Cancellation and every removal unregister it.
+struct WindowRegistration {
+    epochs: Arc<Mutex<WindowEpochs>>,
+    id: Arc<str>,
+}
+
+impl Drop for WindowRegistration {
+    fn drop(&mut self) {
+        self.epochs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active
+            .remove(&self.id);
+    }
 }
 
 struct LiveEntry {
-    route_epoch: u64,
+    _registration: WindowRegistration,
     history: SpeedHistory,
     /// 已计入历史的最后一秒边界。
     last_tick: Instant,
@@ -144,9 +178,20 @@ struct LiveEntry {
 }
 
 impl SpeedHistoryLive {
-    pub(crate) fn policy_changed(&self) {
-        self.policy_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fn epochs(&self) -> MutexGuard<'_, WindowEpochs> {
+        self.epochs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(crate) fn policy_changed(&self, affected: impl Fn(&str) -> bool) {
+        let mut epochs = self.epochs();
+        let generation = epochs.next_generation();
+        for (id, epoch) in &mut epochs.active {
+            if affected(id) {
+                *epoch = generation;
+            }
+        }
     }
 
     pub(crate) async fn route_changed(&self, id: &str) {
@@ -154,10 +199,12 @@ impl SpeedHistoryLive {
     }
 
     pub(crate) async fn contexts_changed<'a>(&self, ids: impl Iterator<Item = &'a str>) {
-        let mut entries = self.entries.lock().await;
+        let _entries = self.entries.lock().await;
+        let mut epochs = self.epochs();
+        let generation = epochs.next_generation();
         for id in ids {
-            if let Some(entry) = entries.get_mut(id) {
-                entry.route_epoch = entry.route_epoch.wrapping_add(1);
+            if let Some(epoch) = epochs.active.get_mut(id) {
+                *epoch = generation;
             }
         }
     }
@@ -170,13 +217,9 @@ impl SpeedHistoryLive {
         generation: u64,
         publish: impl FnOnce(bool),
     ) {
-        let entries = self.entries.lock().await;
-        let policy = self.policy_epoch.load(std::sync::atomic::Ordering::Relaxed);
-        publish(
-            entries
-                .get(id)
-                .is_some_and(|entry| policy.wrapping_add(entry.route_epoch) == generation),
-        );
+        let _entries = self.entries.lock().await;
+        let epochs = self.epochs();
+        publish(epochs.active.get(id) == Some(&generation));
     }
 }
 
@@ -222,16 +265,27 @@ pub(crate) async fn observe(
 ) -> u64 {
     let live = db.speed_history_live();
     let mut entries = live.entries.lock().await;
-    let policy = live.policy_epoch.load(std::sync::atomic::Ordering::Relaxed);
     if !downloading {
-        if let Some(entry) = entries.remove(task_id)
-            && let Err(error) = save(db, task_id, &entry.history).await
+        if let Some(history) = entries.remove(task_id).map(|entry| entry.history)
+            && let Err(error) = save(db, task_id, &history).await
         {
             crate::logger::report_error("speed-history", "persist on stop", &error);
         }
-        return policy;
+        return 0;
     }
     let Some(entry) = entries.get_mut(task_id) else {
+        let registration = WindowRegistration {
+            epochs: Arc::clone(&live.epochs),
+            id: Arc::from(task_id),
+        };
+        let generation = {
+            let mut epochs = live.epochs();
+            let generation = epochs.next_generation();
+            epochs
+                .active
+                .insert(Arc::clone(&registration.id), generation);
+            generation
+        };
         // 读失败（含损坏数据）时从空历史起步并上报；后续落库覆盖不可读的旧行。
         let history = match load(db, task_id).await {
             Ok(history) => history.unwrap_or_default(),
@@ -241,17 +295,17 @@ pub(crate) async fn observe(
             }
         };
         entries.insert(
-            task_id.to_owned(),
+            Arc::clone(&registration.id),
             LiveEntry {
-                route_epoch: 0,
+                _registration: registration,
                 history,
                 last_tick: now,
                 last_saved: now,
             },
         );
-        return policy;
+        return generation;
     };
-    let generation = policy.wrapping_add(entry.route_epoch);
+    let generation = live.epochs().active[task_id];
     let elapsed = now.saturating_duration_since(entry.last_tick).as_secs();
     if elapsed == 0 {
         return generation;
@@ -273,7 +327,7 @@ pub(crate) async fn observe(
 pub(crate) async fn forget(db: &Db, task_ids: &[String]) {
     let mut entries = db.speed_history_live().entries.lock().await;
     for task_id in task_ids {
-        entries.remove(task_id);
+        entries.remove(task_id.as_str());
     }
 }
 
@@ -387,6 +441,51 @@ mod tests {
         windows.observe(now, Some(310), 0, epoch, false);
         assert!(windows.snapshot(now).is_none());
         assert_eq!(observe(&db, "other", true, 10, now).await, other);
+    }
+
+    #[tokio::test]
+    async fn policy_change_rejects_only_affected_windows_and_preserves_history() {
+        let db = Db::connect("sqlite::memory:").await.expect("db");
+        let live = db.speed_history_live();
+        let start = Instant::now();
+        let first = observe(&db, "first", true, 10, start).await;
+        let other = observe(&db, "other", true, 20, start).await;
+        live.policy_changed(|id| id == "first");
+        live.publish_window("first", first, |current| assert!(!current))
+            .await;
+        live.publish_window("other", other, |current| assert!(current))
+            .await;
+
+        let now = start + Duration::from_secs(1);
+        let next = observe(&db, "first", true, 30, now).await;
+        assert_ne!(first, next);
+        assert_eq!(other, observe(&db, "other", true, 20, now).await);
+        let history = db
+            .task_speed_history("first")
+            .await
+            .expect("query")
+            .expect("live");
+        assert_eq!(history.points(), vec![30]);
+
+        live.policy_changed(|_| true);
+        live.publish_window("first", next, |current| assert!(!current))
+            .await;
+        live.publish_window("other", other, |current| assert!(!current))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn reset_rejects_old_windows_even_after_new_samples_arrive() {
+        let db = Db::connect("sqlite::memory:").await.expect("db");
+        let now = Instant::now();
+        let old = observe(&db, "task", true, 10, now).await;
+        db.reset_task_speed_history("task").await.expect("reset");
+        let new = observe(&db, "task", true, 20, now).await;
+        let live = db.speed_history_live();
+        live.publish_window("task", old, |current| assert!(!current))
+            .await;
+        live.publish_window("task", new, |current| assert!(current))
+            .await;
     }
 
     #[tokio::test]

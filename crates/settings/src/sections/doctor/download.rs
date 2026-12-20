@@ -560,38 +560,6 @@ fn actions(store: &Entity<SettingsStore>, tr: &Translator, report: &Report, cx: 
         let copy = store.clone();
         let save = store.clone();
         let export_text = text.clone();
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if !text.is_empty() {
-            let store = store.clone();
-            let report_id = report.report_id.clone();
-            let summary = text.clone();
-            let translator = tr.clone();
-            panel = panel.child(
-                h_flex().child(
-                    button(
-                        "diag-explain",
-                        tr.text("downloadDiagExplain").to_owned(),
-                        ButtonVariant::Secondary,
-                        cx,
-                    )
-                    .on_click(move |_, window, cx| {
-                        if store
-                            .read(cx)
-                            .download_diagnostics_current(&report_id, &summary)
-                        {
-                            crate::explanation::open(
-                                report_id.clone(),
-                                summary.to_string(),
-                                store.clone(),
-                                translator.clone(),
-                                window,
-                                cx,
-                            );
-                        }
-                    }),
-                ),
-            );
-        }
         panel = panel
             .child(meta_text(cx).child(tr.text("diagPcPrivacy").to_owned()))
             .child(body_text(cx).child(text.clone()))

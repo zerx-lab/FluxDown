@@ -60,11 +60,14 @@ pub enum WindowKey {
     Plugin(String),
 }
 
+type SettingsReveal = Box<dyn FnOnce(AnyWindowHandle, &mut App)>;
+
 pub struct WindowRegistry {
     open: HashMap<WindowKey, AnyWindowHandle>,
     /// 已请求、GPUI 尚未建好的窗口（`App::open_window` 延后到下一轮执行）：同键重复打开不叠第二个，
     /// 也不让「最后一个窗口关闭」在新窗口到来前退出界面。
     opening: HashSet<WindowKey>,
+    pending_settings: Option<SettingsReveal>,
     ids: HashMap<WindowId, WindowKey>,
     /// 正在显示「下载仍在进行」确认框的窗口：重复 ⌘W / ⌘Q 不叠第二个对话框。
     confirming: HashSet<WindowId>,
@@ -100,6 +103,7 @@ impl WindowRegistry {
         cx.set_global(Self {
             open: HashMap::new(),
             opening: HashSet::new(),
+            pending_settings: None,
             ids: HashMap::new(),
             confirming: HashSet::new(),
             bounds,
@@ -190,6 +194,11 @@ impl WindowRegistry {
             cx.update(|cx| {
                 let registry = cx.global_mut::<Self>();
                 registry.opening.remove(&key);
+                let reveal = if key == WindowKey::Settings {
+                    registry.pending_settings.take()
+                } else {
+                    None
+                };
                 match result {
                     Ok(handle) => {
                         let any: AnyWindowHandle = handle.into();
@@ -199,6 +208,9 @@ impl WindowRegistry {
                         #[cfg(windows)]
                         crate::app_icon::sync_window_icons(cx);
                         on_opened(handle, cx);
+                        if let Some(reveal) = reveal {
+                            reveal(any, cx);
+                        }
                     }
                     Err(error) => {
                         log::error!("failed to open FluxDown window {key:?}: {error:#}");
@@ -208,6 +220,16 @@ impl WindowRegistry {
         })
         .detach();
         true
+    }
+
+    // Opening is asynchronous. Only the most recent navigation request should
+    // select a page when a pending Settings window becomes available.
+    fn reveal_settings(cx: &mut App, reveal: impl FnOnce(AnyWindowHandle, &mut App) + 'static) {
+        if let Some(handle) = Self::handle(cx, &WindowKey::Settings) {
+            reveal(handle, cx);
+        } else if Self::is_opening(cx, &WindowKey::Settings) {
+            cx.global_mut::<Self>().pending_settings = Some(Box::new(reveal));
+        }
     }
 
     pub fn close(cx: &mut App, key: &WindowKey) {

@@ -116,7 +116,7 @@ pub struct SettingsError {
 }
 
 pub struct SettingsStore {
-    pub(crate) port: Arc<dyn SettingsPort>,
+    port: Arc<dyn SettingsPort>,
     daemon: DaemonConfigSnapshot,
     gateway: GatewayStatusDto,
     shell: ShellStatusDto,
@@ -827,14 +827,6 @@ impl SettingsStore {
     pub fn pref_f64(&self, key: &str, default: f64) -> f64 {
         self.pref(key).and_then(Value::as_f64).unwrap_or(default)
     }
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(crate) fn confirmed_direct_connection(&self) -> bool {
-        // An optimistic proxy edit overlays every incoming snapshot until its acknowledgement.
-        self.daemon_connected()
-            && !self.baseline_daemon.contains_key("proxy_mode")
-            && self.daemon_str("proxy_mode") == "none"
-    }
-
     /// Whether a preference mutation is still queued or awaiting its agent acknowledgement.
     #[must_use]
     pub fn preference_pending(&self, key: &str) -> bool {
@@ -1930,37 +1922,6 @@ mod tests {
         store.daemon.values.insert(WIRE.to_owned(), "3".to_owned());
         store.overlay_local_edits();
         assert_eq!(wire(&store), Some("8"));
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    #[test]
-    fn explanation_requires_confirmed_direct_mode() {
-        let mut store = SettingsStore::new(Arc::new(NullPort));
-        store.stale = false;
-        store.daemon_connected = true;
-        for accepted in [false, true] {
-            store
-                .daemon
-                .values
-                .insert("proxy_mode".into(), "manual".into());
-            store.capture_baselines("proxy.mode", Some("proxy_mode"));
-            store
-                .pending_prefs
-                .insert("proxy.mode".into(), (json!("none"), true));
-            store.overlay_local_edits();
-            assert_eq!(store.daemon_str("proxy_mode"), "none");
-            assert!(!store.confirmed_direct_connection());
-            store.inflight_prefs = std::mem::take(&mut store.pending_prefs);
-            assert!(!store.confirmed_direct_connection());
-            if accepted {
-                store.settle_inflight();
-            } else {
-                store.rollback_inflight();
-            }
-            assert_eq!(store.confirmed_direct_connection(), accepted);
-        }
-        store.stale = true;
-        assert!(!store.confirmed_direct_connection());
     }
 
     #[test]

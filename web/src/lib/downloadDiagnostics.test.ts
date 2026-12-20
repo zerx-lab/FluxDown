@@ -54,8 +54,14 @@ test('HTTP rechecks distinguish specific failures, advance the baseline and neve
     expect(recheckOutcome(previous, [http(invalid)])).toBe('webDiagUnverified')
     expect(recheckOutcome(http(invalid), [http(invalid)])).toBe('webDiagUnverified')
   }
+})
+
+test('a recheck after moving from fourth to second never labels the old rank as current', () => {
   const rank: DownloadDiagnosticFinding = { ...queued, code: 'queuePosition', layer: 'policy', value: 4 }
-  expect(recheckOutcome(rank, [{ ...rank, value: 2 }])).toBe('webDiagPersists')
+  const translate = (key: string, params?: Record<string, string | number>) => key === 'downloadDiag_queuePosition' ? `Position: ${params?.value}` : key
+  const outcome = recheckOutcome(rank, [{ ...rank, value: 2 }])
+  expect(outcome).toBe('webDiagPersists')
+  expect(recheckMessage(translate, outcome, rank)).toBe('webDiagPersists')
 })
 
 test('only an explicit successful write verifies directory recovery after passive snapshots', () => {
@@ -205,6 +211,44 @@ test('queue migration and indirect rank changes survive coalesced A → B → A,
   expect(invalidates({ service: 'daemon', event: { type: 'engine', data: removed } })).toBe(true)
   state.snapshot = applyAgentEvents(state.snapshot!, [{ type: 'daemon', data: { type: 'engine', data: removed } }])
   expect(shallowEqual(before, diagnosticContext(state, 'a'))).toBe(false)
+})
+
+test('a burst behind the reviewed task indexes the queue once, then only crossings affect rank', () => {
+  const state = waitingState()
+  const daemon = state.snapshot!.daemon
+  let reads = 0
+  const positions = Array.from({ length: 1024 }, (_, index) => ({
+    taskId: index === 512 ? 'a' : `row-${index}`,
+    position: index + 1,
+    get order() { reads++; return index - 512 },
+  }))
+  daemon.queuePositions = positions
+  const invalidates = reviewInvalidator(diagnosticContext(state, 'a')!, positions)
+  const change = (removed: string[], added: { taskId: string; order: number }[]) => invalidates({
+    service: 'daemon', event: { type: 'engine', data: { type: 'queueOrderChanged', removed, added } },
+  })
+  for (let i = 0; i < 64; i++) {
+    expect(change([`row-${513 + i}`], [{ taskId: `tail-${i}`, order: 1000 + i }])).toBe(false)
+  }
+  expect(reads).toBeLessThanOrEqual(positions.length * 2)
+  expect(change([], [{ taskId: 'tail-0', order: -900 }, { taskId: 'tail-0', order: 900 }])).toBe(false)
+  expect(change(['row-0'], [{ taskId: 'tail-1', order: -901 }])).toBe(false)
+  expect(change([], [{ taskId: 'tail-1', order: 901 }])).toBe(true)
+  expect(change([], [{ taskId: 'tail-1', order: -901 }])).toBe(false)
+  expect(change(['a'], [])).toBe(true)
+  expect(change([], [{ taskId: 'a', order: 0 }])).toBe(false)
+})
+
+test('a waiting task with no published rank invalidates only when it enters the queue', () => {
+  const state = waitingState()
+  const positions = [position('other', 1)]
+  state.snapshot!.daemon.queuePositions = positions
+  const invalidates = reviewInvalidator(diagnosticContext(state, 'a')!, positions)
+  const enqueue = (taskId: string, order: number) => invalidates({
+    service: 'daemon', event: { type: 'engine', data: { type: 'queueOrderChanged', removed: [], added: [{ taskId, order }] } },
+  })
+  expect(enqueue('unrelated', 20)).toBe(false)
+  expect(enqueue('a', 30)).toBe(true)
 })
 
 test('a fresh request observes a hidden rank returning to its scheduled baseline before the reply', () => {

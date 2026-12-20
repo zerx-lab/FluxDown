@@ -202,6 +202,7 @@ public enum HostMethod {
     /// Doctor 动态探测：在 daemon 进程内真实写入各下载目录 / 数据目录并运行外部组件，
     /// 验证下载链路实际拥有的权限（agent 只读配置判断不出 TCC、只读挂载、隔离属性等）。
     public static let daemonDiagnosticsProbe = "daemon.diagnostics.probe"
+    public static let daemonDiagnosticsDirectory = "daemon.diagnostics.directory"
     /// Doctor 修复：补上托管组件（daemon 数据目录内）缺失的执行权限并重新探测，返回 `ComponentProbeDto`。
     public static let daemonDiagnosticsFixComponent = "daemon.diagnostics.fixComponent"
     public static let daemonMigrationLinkExport = "daemon.migration.linkExport"

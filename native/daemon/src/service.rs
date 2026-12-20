@@ -95,6 +95,7 @@ pub struct DaemonService {
     bt_guard: Option<Arc<fluxdown_engine::bt_guard::BtGuardHost>>,
     /// 各连接施加的纯内存临时限速租约（连接断开时自动清除）。
     throttle_overrides: Mutex<HashMap<String, ThrottleOverrideParams>>,
+    directory_checks: crate::directory_check::Checks,
 }
 
 impl DaemonService {
@@ -140,6 +141,7 @@ impl DaemonService {
             #[cfg(feature = "bt")]
             bt_guard: None,
             throttle_overrides: Mutex::new(HashMap::new()),
+            directory_checks: Default::default(),
         }
     }
 
@@ -2208,6 +2210,32 @@ impl DaemonService {
                     "logDir": fluxdown_engine::logger::log_dir().display().to_string(),
                     "components": components,
                 }))
+            }
+            method::DAEMON_DIAGNOSTICS_DIRECTORY => {
+                require_local_agent(is_local_agent)?;
+                self.demo_forbid("directory diagnostics")?;
+                let params = params.unwrap_or_default();
+                let field = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default();
+                let stale = || conflict_error("directory check expired or unavailable");
+                match field("action") {
+                    "open" => to_value(
+                        self.directory_checks
+                            .open(field("path").into())
+                            .await
+                            .ok_or_else(stale)?,
+                    ),
+                    "run" => to_value(
+                        self.directory_checks
+                            .run(field("key"))
+                            .await
+                            .ok_or_else(stale)?,
+                    ),
+                    "discard" => {
+                        self.directory_checks.discard(field("key"));
+                        Ok(Value::Null)
+                    }
+                    _ => Err(invalid_argument("action", "invalid directory check")),
+                }
             }
             method::DAEMON_DIAGNOSTICS_PROBE => {
                 require_local_agent(is_local_agent)?;

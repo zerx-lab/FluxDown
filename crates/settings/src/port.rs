@@ -6,18 +6,6 @@ pub type PortFuture<T> =
     Pin<Box<dyn Future<Output = Result<T, fluxdown_protocol::RpcErrorData>> + Send + 'static>>;
 
 pub trait SettingsPort: Send + Sync {
-    /// Optional controller-local transport. Never forward a provider secret over host RPC.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn explain_download(
-        &self,
-        _target: String,
-        _model: String,
-        _summary: String,
-        _key: Vec<u8>,
-    ) -> Option<PortFuture<String>> {
-        None
-    }
-
     fn call(
         &self,
         method: &'static str,

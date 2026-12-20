@@ -961,7 +961,23 @@ pub fn apply_agent_event(snapshot: &mut AgentSnapshot, event: &AgentEvent) {
         }
         AgentEvent::ShellChanged(shell) => snapshot.shell.clone_from(shell),
         AgentEvent::PowerChanged(power) => snapshot.power = *power,
-        AgentEvent::GameModeChanged(game_mode) => snapshot.game_mode = *game_mode,
+        AgentEvent::GameModeChanged(game_mode) => {
+            let cap = |mode: &crate::GameModeStatusDto| {
+                if mode.active {
+                    mode.effective_download_limit_bytes
+                } else {
+                    0
+                }
+            };
+            if cap(&snapshot.game_mode) != cap(game_mode) {
+                snapshot
+                    .daemon
+                    .task_runtime
+                    .values_mut()
+                    .for_each(clear_windows);
+            }
+            snapshot.game_mode = *game_mode;
+        }
         AgentEvent::UpdateChanged(update) => snapshot.update.clone_from(update),
         AgentEvent::CloudNotifyChanged(state) => snapshot.cloud_notify.clone_from(state),
         AgentEvent::AssistantChanged(state) => snapshot.assistant.clone_from(state),
@@ -1050,9 +1066,28 @@ pub fn apply_daemon_event(snapshot: &mut DaemonSnapshot, event: &DaemonEvent) {
             snapshot.task_runtime.remove(task_id);
         }
         DaemonEvent::TasksDeleted { task_ids } => snapshot.remove_tasks(task_ids),
-        DaemonEvent::QueuesChanged(queues) => snapshot.queues.clone_from(queues),
+        DaemonEvent::QueuesChanged(queues) => apply_queues(snapshot, queues),
         DaemonEvent::GroupsChanged(groups) => snapshot.groups.clone_from(groups),
-        DaemonEvent::ConfigChanged(config) => snapshot.config.clone_from(config),
+        DaemonEvent::ConfigChanged(config) => {
+            let limit = |cfg: &DaemonConfigSnapshot| {
+                cfg.values
+                    .get("speed_limit_bytes")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or_default()
+            };
+            if limit(&snapshot.config) != limit(config) {
+                let independent = positive_limits(&snapshot.queues);
+                invalidate_policy(&snapshot.tasks, &mut snapshot.task_runtime, |task| {
+                    !independent.contains_key(task.queue_id.as_str())
+                        || ["magnet:", "torrent-file://"].iter().any(|prefix| {
+                            task.url
+                                .get(..prefix.len())
+                                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+                        })
+                });
+            }
+            snapshot.config.clone_from(config);
+        }
         DaemonEvent::RssChanged {
             source_id,
             item_revision,
@@ -1080,6 +1115,39 @@ pub fn apply_daemon_event(snapshot: &mut DaemonSnapshot, event: &DaemonEvent) {
                 .retain(|item| item.request_id != *request_id);
         }
     }
+}
+
+fn positive_limits(queues: &[QueueDto]) -> HashMap<&str, i64> {
+    queues
+        .iter()
+        .filter(|q| q.speed_limit_kbps > 0)
+        .map(|q| (q.queue_id.as_str(), q.speed_limit_kbps))
+        .collect()
+}
+
+fn invalidate_policy(
+    tasks: &[TaskDto],
+    runtimes: &mut BTreeMap<String, crate::TaskRuntimeDto>,
+    affected: impl Fn(&TaskDto) -> bool,
+) {
+    for task in tasks {
+        if let Some(runtime) = runtimes.get_mut(&task.task_id)
+            && affected(task)
+        {
+            clear_windows(runtime);
+        }
+    }
+}
+
+fn apply_queues(snapshot: &mut DaemonSnapshot, queues: &[QueueDto]) {
+    let old = positive_limits(&snapshot.queues);
+    let new = positive_limits(queues);
+    if old != new {
+        invalidate_policy(&snapshot.tasks, &mut snapshot.task_runtime, |task| {
+            old.get(task.queue_id.as_str()) != new.get(task.queue_id.as_str())
+        });
+    }
+    queues.clone_into(&mut snapshot.queues);
 }
 
 fn clear_windows(runtime: &mut crate::TaskRuntimeDto) {
@@ -1223,7 +1291,7 @@ fn apply_engine_message(snapshot: &mut DaemonSnapshot, message: &WsServerMsg) {
                 task.auto_route.clone_from(route);
             }
         }
-        WsServerMsg::QueuesChanged { queues } => snapshot.queues.clone_from(queues),
+        WsServerMsg::QueuesChanged { queues } => apply_queues(snapshot, queues),
         WsServerMsg::QueuePositionsChanged { positions } => {
             snapshot.queue_positions.clone_from(positions);
             snapshot.queue_total = None;
@@ -1673,6 +1741,25 @@ mod tests {
                 downloaded_bytes: 100,
             }],
         })
+    }
+
+    #[test]
+    fn global_limit_invalidates_only_changed_samples() -> Result<(), serde_json::Error> {
+        let mut snapshot = super::DaemonSnapshot::default();
+        snapshot.install_tasks(vec![sample_task("t", 1)?]);
+        let mut sample = runtime_sample("t", 1);
+        sample.diagnostic_rates = Some([7; 3]);
+        super::apply_daemon_event(&mut snapshot, &DaemonEvent::TaskRuntimeChanged(sample));
+        let mut config = snapshot.config.clone();
+        config.revision += 1;
+        super::apply_daemon_event(&mut snapshot, &DaemonEvent::ConfigChanged(config.clone()));
+        assert_eq!(snapshot.task_runtime["t"].diagnostic_rates, Some([7; 3]));
+        config
+            .values
+            .insert("speed_limit_bytes".into(), "1024".into());
+        super::apply_daemon_event(&mut snapshot, &DaemonEvent::ConfigChanged(config));
+        assert!(snapshot.task_runtime["t"].diagnostic_rates.is_none());
+        Ok(())
     }
 
     #[test]

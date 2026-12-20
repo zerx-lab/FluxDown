@@ -33,10 +33,17 @@ struct DiagnosticsPage: View {
         case tools, repair(DiagnosticCheckDto, String)
     }
 
-    private struct GuideRoute: Identifiable {
+    struct GuideRoute: Identifiable {
         let id: UUID
         let scope: DiagnosticScope
         let destination: DiagnosticDestination
+
+        // 代理表单会分次自动保存。打开后由主机、会话与任务持有，不跟随报告换代。
+        func keepsNetworkEditor(in current: DiagnosticScope) -> Bool {
+            destination == .settings && current.canRead && scope.selected != nil &&
+                scope.hostID == current.hostID && scope.generation == current.generation &&
+                scope.snapshot == current.snapshot && scope.selected == current.selected
+        }
     }
 
     init(task: DiagnosticTask? = nil) { _selected = State(initialValue: task) }
@@ -70,7 +77,7 @@ struct DiagnosticsPage: View {
             if phase == .active { model.expireSample() }
         }
         .onChange(of: model.inspection?.id) { _, id in
-            if route?.id != id { route = nil }
+            if let route, route.id != id, !route.keepsNetworkEditor(in: scope) { self.route = nil }
         }
         .onChange(of: focus.revision) { revealTools() }
         .onChange(of: model.accessDenied) { _, denied in
@@ -85,7 +92,7 @@ struct DiagnosticsPage: View {
         }
         .onChange(of: context) { old, next in
             guard visible else { return }
-            route = nil
+            if let route, !route.keepsNetworkEditor(in: next) { self.route = nil }
             exporting = false
             tools.clear()
             prompt = nil
@@ -111,7 +118,7 @@ struct DiagnosticsPage: View {
         }
         .sheet(isPresented: $picker) { DiagnosticTaskPicker(hostID: context.hostID, selected: $selected) }
         .sheet(item: $route) { target in
-            if accepts(target) {
+            if target.keepsNetworkEditor(in: scope) || accepts(target) {
                 switch target.destination {
                 case .settings:
                     NavigationStack {

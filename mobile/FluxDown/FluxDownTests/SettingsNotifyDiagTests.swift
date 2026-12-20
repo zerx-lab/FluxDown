@@ -414,6 +414,59 @@ struct DiagnosticsLogicTests {
         #expect(original != scope())
     }
 
+    @Test func unrelatedTaskCountsPreserveTaskAndEnvironmentConfirmations() {
+        var state = HostState()
+        state.connection = .live
+        state.info = HostInfo(serviceName: "host", serviceVersion: "1", protocolVersion: 1,
+                              capabilities: [HostCapability.agentDownloadDiagnostics])
+        let task = DownloadTask(taskId: "a", url: "https://host/file", fileName: "file", status: .downloading)
+        state.tasks = [task]
+        let selected = DiagnosticTask(task, hostID: "NAS")
+        func scope(_ selection: DiagnosticTask?) -> DiagnosticScope {
+            DiagnosticScope(state: state, host: "NAS", generation: 1, snapshot: 1, switching: false, selected: selection)
+        }
+        state.stats.activeTasks = 2
+        state.stats.pendingTasks = 1
+        state.stats.retryPendingTasks = 1
+        let original = scope(selected)
+        let environment = scope(nil)
+        state.stats.activeTasks = 1
+        state.stats.pendingTasks = 0
+        state.stats.retryPendingTasks = 0
+        #expect(original == scope(selected))
+        #expect(environment == scope(nil))
+    }
+
+    @Test func proxyEditorOutlivesConfigSavesButNotItsSessionOrTask() {
+        var state = HostState()
+        state.connection = .live
+        state.info = HostInfo(serviceName: "host", serviceVersion: "1", protocolVersion: 1,
+                              capabilities: [HostCapability.agentDownloadDiagnostics])
+        let task = DownloadTask(taskId: "a", url: "https://host/file", fileName: "file", status: .failed, createdAt: 7)
+        state.tasks = [task]
+        let selected = DiagnosticTask(task, hostID: "NAS")
+        func scope(generation: UInt64 = 1, snapshot: UInt64 = 1) -> DiagnosticScope {
+            DiagnosticScope(state: state, host: "NAS", generation: generation, snapshot: snapshot,
+                            switching: false, selected: selected)
+        }
+        let original = scope()
+        let editor = DiagnosticsPage.GuideRoute(id: UUID(), scope: original, destination: .settings)
+        let queue = DiagnosticsPage.GuideRoute(id: UUID(), scope: original, destination: .queue("q"))
+        state.configRevision += 1
+        #expect(original != scope())
+        #expect(editor.keepsNetworkEditor(in: scope()))
+        #expect(!queue.keepsNetworkEditor(in: scope()))
+        state.configRevision += 1
+        #expect(editor.keepsNetworkEditor(in: scope()))
+        #expect(!editor.keepsNetworkEditor(in: scope(generation: 2)))
+        #expect(!editor.keepsNetworkEditor(in: scope(snapshot: 2)))
+        state.connection = .stale
+        #expect(!editor.keepsNetworkEditor(in: scope()))
+        state.connection = .live
+        state.tasks[0].createdAt += 1
+        #expect(!editor.keepsNetworkEditor(in: scope()))
+    }
+
     @Test func directoryRecheckCannotCrossTaskOrEnvironmentPaths() {
         var state = HostState()
         state.connection = .live

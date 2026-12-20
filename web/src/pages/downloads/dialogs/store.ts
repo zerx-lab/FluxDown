@@ -122,6 +122,14 @@ export function focusSelection(target: SelectionFocus | null) {
   publish({ focusedSelection: target && { ...target, nonce: ++counter } })
 }
 
+/** 旧对话框的关闭或回答回执不能结束后来重新打开的会话。 */
+export function clearSelectionFocus(requestId: string, nonce: number): boolean {
+  const focus = state.focusedSelection
+  if (!focus || focus.request.requestId !== requestId || focus.nonce !== nonce) return false
+  focusSelection(null)
+  return true
+}
+
 export function openQueueManager(queueId?: string): void {
   counter += 1
   publish({ queueManager: { queueId, nonce: counter } })

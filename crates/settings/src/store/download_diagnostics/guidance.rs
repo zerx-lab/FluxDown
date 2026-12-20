@@ -15,9 +15,9 @@ pub(crate) fn valid(f: &Finding) -> bool {
     let code = f.code.as_str();
     match (f.layer.as_str(), f.level.as_str(), code) {
         ("task", "error", "http401" | "http403" | "http404" | "http429")
-        | ("network", "error", "http407") => f
-            .value
-            .is_none_or(|status| code[4..].parse::<u64>() == Ok(status)),
+        | ("network", "error", "http407") => f.value.is_none_or(|status| {
+            code.strip_prefix("http").and_then(|s| s.parse().ok()) == Some(status)
+        }),
         ("task", "error", "httpStatus") => matches!(f.value, Some(400..=599)),
         ("policy", "info", "queuePosition") => f.value.is_some_and(|n| n > 0),
         (

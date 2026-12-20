@@ -493,19 +493,6 @@ impl SettingsStore {
             })
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(crate) fn download_diagnostics_current(&self, report_id: &str, summary: &str) -> bool {
-        let d = &self.download_diag;
-        self.download_diag_supported
-            && self.daemon_connected()
-            && d.visible
-            && d.preview
-            && !summary.is_empty()
-            && d.report
-                .as_ref()
-                .is_some_and(|report| report.report_id == report_id && report.summary == summary)
-    }
-
     pub fn set_download_diagnostics_supported(&mut self, supported: bool, cx: &mut Context<Self>) {
         if self.download_diag_supported != supported {
             self.download_diag_supported = supported;
@@ -748,15 +735,31 @@ impl SettingsStore {
         .detach();
     }
 
-    fn cancel_ticket(&self, ticket: String, cx: &mut Context<Self>) {
+    fn cancel_ticket(&self, ticket: String, generation: Option<u64>, cx: &mut Context<Self>) {
         let request = self.raw_call(
             method::AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL,
             json!({"ticket":ticket}),
         );
-        cx.spawn(async move |_, _| {
-            if let Err(error) = request.await {
-                eprintln!("diagnostics cancellation: {:?}", error.code);
-            }
+        cx.spawn(async move |this, cx| {
+            let notice = match request.await {
+                Ok(_) => "diagPcCancelled",
+                Err(error) => {
+                    eprintln!("diagnostics cancellation: {:?}", error.code);
+                    "diagPcCancelFailed"
+                }
+            };
+            let Some(generation) = generation else {
+                return;
+            };
+            let Ok(()) = this.update(cx, |store, cx| {
+                let d = &mut store.download_diag;
+                if d.generation == generation && d.notice == Some("diagPcCancelPending") {
+                    d.notice = Some(notice);
+                    cx.notify();
+                }
+            }) else {
+                return;
+            };
         })
         .detach();
     }
@@ -767,8 +770,8 @@ impl SettingsStore {
             self.download_diag.running = false;
             self.download_diag.busy = false;
             self.download_diag.revoke();
-            self.download_diag.notice = Some("diagPcCancelled");
-            self.cancel_ticket(plan.ticket, cx);
+            self.download_diag.notice = Some("diagPcCancelPending");
+            self.cancel_ticket(plan.ticket, Some(self.download_diag.generation), cx);
             cx.notify();
         }
     }
@@ -806,7 +809,7 @@ impl SettingsStore {
                     d.notice = Some("diagPcPlanFailed");
                 }
                 if let Some(plan) = plan {
-                    store.cancel_ticket(plan.ticket, cx);
+                    store.cancel_ticket(plan.ticket, None, cx);
                 }
             }) else {
                 return;
@@ -1075,38 +1078,98 @@ mod tests {
     ) {
         use gpui::AppContext as _;
 
+        let store = cx.new(|_| SettingsStore::new(std::sync::Arc::new(crate::store::NullPort)));
+        store.update(cx, |store, cx| {
+            let d = &mut store.download_diag;
+            d.visible = true;
+            let report = Report {
+                report_id: "old".into(),
+                findings: vec![Finding {
+                    code: "directoryCleanup".into(),
+                    layer: "device".into(),
+                    level: "error".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            d.accept(0, report.clone());
+            d.plan = Some(Plan {
+                ticket: "approved".into(),
+                checks: vec!["directory".into()],
+                target: "/downloads".into(),
+            });
+            d.preview = true;
+            d.show_details = true;
+            d.running = true;
+            store.cancel_probe(cx);
+            let d = &mut store.download_diag;
+            d.accept(0, report);
+            assert!(d.report.is_none() && d.plan.is_none() && d.previous_issue.is_none());
+            assert!(!d.preview && !d.show_details && !d.running);
+            assert_eq!(d.notice, Some("diagPcCancelPending"));
+        });
+        cx.run_until_parked();
         cx.update(|cx| {
-            let store = cx.new(|_| SettingsStore::new(std::sync::Arc::new(crate::store::NullPort)));
+            assert_eq!(store.read(cx).download_diag.notice, Some("diagPcCancelled"));
+        });
+    }
+
+    #[gpui::test]
+    fn cancellation_failure_only_updates_the_pending_check(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        struct FailingPort;
+        impl crate::port::SettingsPort for FailingPort {
+            fn call(
+                &self,
+                method: &'static str,
+                _: serde_json::Value,
+            ) -> crate::port::PortFuture<serde_json::Value> {
+                assert_eq!(method, method::AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL);
+                Box::pin(async {
+                    Err(fluxdown_protocol::RpcErrorData::new(
+                        ApplicationErrorCode::Unavailable,
+                        false,
+                    ))
+                })
+            }
+        }
+
+        for replace in [false, true] {
+            let store = cx.new(|_| SettingsStore::new(std::sync::Arc::new(FailingPort)));
             store.update(cx, |store, cx| {
                 let d = &mut store.download_diag;
                 d.visible = true;
-                let report = Report {
-                    report_id: "old".into(),
-                    findings: vec![Finding {
-                        code: "directoryCleanup".into(),
-                        layer: "device".into(),
-                        level: "error".into(),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                };
-                d.accept(0, report.clone());
                 d.plan = Some(Plan {
                     ticket: "approved".into(),
                     checks: vec!["directory".into()],
                     target: "/downloads".into(),
                 });
-                d.preview = true;
-                d.show_details = true;
-                d.running = true;
                 store.cancel_probe(cx);
-                let d = &mut store.download_diag;
-                d.accept(0, report);
-                assert!(d.report.is_none() && d.plan.is_none() && d.previous_issue.is_none());
-                assert!(!d.preview && !d.show_details && !d.running);
-                assert_eq!(d.notice, Some("diagPcCancelled"));
+                assert_eq!(store.download_diag.notice, Some("diagPcCancelPending"));
+                if replace {
+                    store.refresh_download_diagnostics(cx);
+                    let d = &mut store.download_diag;
+                    d.accept(
+                        d.generation,
+                        Report {
+                            report_id: "next".into(),
+                            ..Default::default()
+                        },
+                    );
+                }
             });
-        });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let d = &store.read(cx).download_diag;
+                if replace {
+                    assert_eq!(d.report.as_ref().unwrap().report_id, "next");
+                    assert_eq!(d.notice, None);
+                } else {
+                    assert_eq!(d.notice, Some("diagPcCancelFailed"));
+                }
+            });
+        }
     }
 
     #[test]

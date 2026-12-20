@@ -26,22 +26,21 @@ import {
 import type { FileConflict, FileExistsKind } from './fileConflict'
 import { useFileSizeUnits, type FileSizeUnits } from '../../../lib/fileSizeUnits'
 import { formatBytes, useNow } from './utils'
-import { focusSelection } from './store'
+import { clearSelectionFocus, type DialogsState } from './store'
 
 const ACTION_ICON: Record<FileExistsAction, LucideIcon> = { rename: Copy, overwrite: Replace, skip: SkipForward }
 
 /** 宿主挂载一次；无可见请求时不渲染（也就没有倒计时定时器）。 */
-export function FileConflictDialog({ focusedId }: { focusedId?: string }) {
+export function FileConflictDialog({ focus }: { focus: DialogsState['focusedSelection'] }) {
   const conflicts = useFileConflicts()
   const dismissed = useDismissedFileConflicts()
   const [resolved, setResolved] = useState<ReadonlySet<string>>(new Set())
   const pending = conflicts.filter((conflict) => !resolved.has(conflict.requestId))
-  const target = focusedId ? pending.find((conflict) => conflict.requestId === focusedId) : undefined
-  if (target) return (
-    <ConflictDialogBody key={target.requestId} conflicts={[target]} onLater={() => focusSelection(null)}
+  const target = focus ? pending.find((conflict) => conflict.requestId === focus.request.requestId) : undefined
+  if (focus && target) return (
+    <ConflictDialogBody key={focus.nonce} conflicts={[target]} onLater={() => clearSelectionFocus(target.requestId, focus.nonce)}
       onResolved={(ids) => {
-        setResolved((current) => new Set([...current, ...ids]))
-        focusSelection(null)
+        if (clearSelectionFocus(target.requestId, focus.nonce)) setResolved((current) => new Set([...current, ...ids]))
       }} />
   )
   if (pending.length === 0 || !hasUndismissed(pending, dismissed)) return null

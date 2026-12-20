@@ -16,7 +16,7 @@ import { FileConflictDialog } from '../pages/downloads/dialogs/FileConflictDialo
 import { NewDownloadDialog } from '../pages/downloads/dialogs/NewDownloadDialog'
 import { SeedLocalDialog } from '../pages/downloads/dialogs/SeedLocalDialog'
 import { SelectionHost } from '../pages/downloads/dialogs/SelectionDialogs'
-import { capturesShown, focusSelection, openNewDownload, useDialogsState } from '../pages/downloads/dialogs/store'
+import { capturesShown, clearSelectionFocus, openNewDownload, useDialogsState } from '../pages/downloads/dialogs/store'
 import { isPluginEntryActive } from '../pages/plugins/contributions'
 import { usePluginActivityEntries, usePluginShellBridge } from '../pages/plugins/usePluginContributions'
 import { useIsMobile } from '../ui'
@@ -104,7 +104,7 @@ function DownloadCreationHost() {
   const focused = ready && focusedSelection?.current() && selections.includes(focusedSelection.request)
     ? focusedSelection.request : undefined
   useEffect(() => {
-    if (focusedSelection && !focused) focusSelection(null)
+    if (focusedSelection && !focused) clearSelectionFocus(focusedSelection.request.requestId, focusedSelection.nonce)
   }, [focusedSelection, focused])
   const hasFreshCapture = captures.some((capture) => !capturesShown.has(capture.transactionId))
   useEffect(() => {
@@ -117,7 +117,7 @@ function DownloadCreationHost() {
       {!focusedSelection ? <SelectionHost requests={selections} /> : focused && focused.kind.type !== 'fileExists'
         ? <SelectionHost key={focusedSelection.nonce} requests={[focused]} /> : null}
       {!focusedSelection || focused?.kind.type === 'fileExists'
-        ? <FileConflictDialog focusedId={focused?.requestId} /> : null}
+        ? <FileConflictDialog focus={focusedSelection} /> : null}
     </>
   )
 }

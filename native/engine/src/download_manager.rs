@@ -7845,7 +7845,6 @@ impl DownloadManager {
     }
 
     fn apply_effective_speed_limits(&mut self) {
-        self.db.speed_history_live().policy_changed();
         let effective_dl = self.effective_download_limit_bps();
         self.speed_limiter.set_limit(effective_dl);
         // 全部队列 limiter（含独立限速队列）均受全局临时上限夹紧；
@@ -7864,6 +7863,17 @@ impl DownloadManager {
     /// Update global speed limit (bytes/sec).  Takes effect immediately on
     /// all active and future HTTP/FTP/BT downloads.  0 = unlimited.
     pub fn set_speed_limit(&mut self, bps: u64) {
+        if self.base_speed_limit_bps != bps {
+            self.db.speed_history_live().policy_changed(|id| {
+                self.active_tasks.get(id).is_none_or(|task| {
+                    task.is_bt
+                        || self
+                            .queues
+                            .get(&task.queue_id)
+                            .is_none_or(|q| q.speed_limit_kbps <= 0)
+                })
+            });
+        }
         self.base_speed_limit_bps = bps;
         self.apply_effective_speed_limits();
     }
@@ -7880,7 +7890,11 @@ impl DownloadManager {
     ///
     /// 传入 `None` 或 `Some(0)` 表示该方向不施加临时上限；热生效到所有在跑任务与 BT 会话。
     pub fn set_throttle_override(&mut self, download_bps: Option<u64>, upload_bps: Option<u64>) {
-        self.throttle_download_limit_bps = download_bps.filter(|&v| v > 0);
+        let download_bps = download_bps.filter(|&v| v > 0);
+        if self.throttle_download_limit_bps != download_bps {
+            self.db.speed_history_live().policy_changed(|_| true);
+        }
+        self.throttle_download_limit_bps = download_bps;
         self.throttle_upload_limit_bps = upload_bps.filter(|&v| v > 0);
         self.apply_effective_speed_limits();
     }
@@ -19551,6 +19565,13 @@ impl DownloadManager {
         }
         // Sync in-memory cache.
         if let Some(q) = self.queues.get_mut(&queue_id) {
+            if q.speed_limit_kbps.max(0) != speed_limit_kbps.max(0) {
+                self.db.speed_history_live().policy_changed(|id| {
+                    self.active_tasks
+                        .get(id)
+                        .is_some_and(|task| task.queue_id == queue_id)
+                });
+            }
             q.name = name;
             q.speed_limit_kbps = speed_limit_kbps;
             q.upload_limit_kbps = upload_limit_kbps;
@@ -19559,7 +19580,6 @@ impl DownloadManager {
             q.default_segments = default_segments;
             q.default_user_agent = default_user_agent;
         }
-        self.db.speed_history_live().policy_changed();
         // If a per-queue limiter already exists, update its limit in place.
         if let Some(limiter) = self.queue_limiters.get(&queue_id) {
             limiter.set_limit(self.queue_limit_bps(speed_limit_kbps));

@@ -4,26 +4,26 @@ mod queues;
 #[cfg(test)]
 mod tests;
 
-use cap_std::fs::{Dir, OpenOptions};
-use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
 
 use fluxdown_protocol::daemon::WsServerMsg;
 use fluxdown_protocol::download_diagnostics::{Finding, Plan, Report};
-use fluxdown_protocol::event::{AgentEvent, AgentSnapshot, DaemonEvent, ServiceEvent};
-use fluxdown_protocol::{ApplicationErrorCode, EventFrame, RpcErrorData, RpcRequest, method};
+use fluxdown_protocol::event::{AgentEvent, AgentSnapshot, DaemonEvent};
+use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, RpcRequest, method};
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::broadcast;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{
-    GatewayService, SessionContext, internal_error, invalid_field, parse_params, to_value,
-};
+use super::{GatewayService, SessionContext, invalid_field, parse_params, to_value};
+
+use crate::event_hub::{AgentEventHub, ProjectionObserver};
+
+const TICKET_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(super) struct Session {
@@ -31,21 +31,53 @@ pub(super) struct Session {
     closed: std::sync::atomic::AtomicBool,
 }
 
+struct Dir {
+    key: String,
+    daemon: std::sync::Weak<crate::daemon_client::DaemonClient>,
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        if let Some(daemon) = self.daemon.upgrade()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let key = std::mem::take(&mut self.key);
+            runtime.spawn(async move {
+                if let Err(error) = daemon
+                    .call::<_, ()>(
+                        method::DAEMON_DIAGNOSTICS_DIRECTORY,
+                        Some(serde_json::json!({"action":"discard","key":key})),
+                    )
+                    .await
+                {
+                    tracing::debug!(?error, "directory check will expire on daemon");
+                }
+            });
+        }
+    }
+}
+
 struct Pending {
     id: String,
     deadline: Instant,
+    wall_deadline: SystemTime,
     dir: Dir,
     _stop_timer: tokio_util::sync::DropGuard,
 }
 
-struct Review {
-    report_id: String,
+struct ReviewScope {
     task_id: Option<String>,
     status: Option<i32>,
     game_limit: u64,
     queues: queues::Scope,
     directory: String,
-    changes: broadcast::Receiver<Arc<EventFrame>>,
+    retired: CancellationToken,
+    reauthorize: Notify,
+}
+
+struct Review {
+    report_id: String,
+    scope: Arc<ReviewScope>,
     ticket: Option<Pending>,
     running: Option<(String, CancellationToken)>,
 }
@@ -89,19 +121,34 @@ fn game_limit(mode: &fluxdown_protocol::GameModeStatusDto) -> u64 {
     }
 }
 
-impl Review {
-    fn invalidated(&mut self, event: &ServiceEvent) -> bool {
+impl ProjectionObserver for ReviewScope {
+    fn observe(&self, snapshot: &AgentSnapshot, event: &AgentEvent) -> bool {
+        if self.invalidated(snapshot, event) {
+            self.retired.cancel();
+            return false;
+        }
+        if matches!(
+            event,
+            AgentEvent::GatewayChanged(_)
+                | AgentEvent::LinkedDevicesChanged(_)
+                | AgentEvent::PreferencesChanged(_)
+        ) {
+            self.reauthorize.notify_one();
+        }
+        true
+    }
+}
+
+impl ReviewScope {
+    fn invalidated(&self, snapshot: &AgentSnapshot, event: &AgentEvent) -> bool {
         let id = self.task_id.as_deref();
         let event = match event {
-            ServiceEvent::Agent(
-                AgentEvent::DaemonSnapshotReplaced(_)
-                | AgentEvent::DaemonConnectionChanged(_)
-                | AgentEvent::SessionChanged(_),
-            ) => return true,
-            ServiceEvent::Agent(AgentEvent::GameModeChanged(mode)) => {
-                return game_limit(mode) != self.game_limit;
-            }
-            ServiceEvent::Agent(AgentEvent::Daemon(event)) | ServiceEvent::Daemon(event) => event,
+            AgentEvent::DaemonSnapshotReplaced(_)
+            | AgentEvent::DaemonConnectionChanged(_)
+            | AgentEvent::SessionChanged(_)
+            | AgentEvent::SessionRevoked(_) => return true,
+            AgentEvent::GameModeChanged(mode) => return game_limit(mode) != self.game_limit,
+            AgentEvent::Daemon(event) => event,
             _ => return false,
         };
         match event {
@@ -113,7 +160,13 @@ impl Review {
                 message @ (WsServerMsg::QueueOrderChanged { .. }
                 | WsServerMsg::QueuePositionsChanged { .. }
                 | WsServerMsg::TaskQueueChanged { .. }),
-            ) => id.is_some_and(|task| self.queues.position_changed(task, message)),
+            ) => id.is_some_and(|task| {
+                self.queues
+                    .position_changed(task, message, &snapshot.daemon.queue_positions)
+            }),
+            DaemonEvent::RuntimeStatsChanged(stats) => {
+                id.is_none() && stats.save_dir != self.directory
+            }
             DaemonEvent::ConfigChanged(_)
             | DaemonEvent::SnapshotReplaced(_)
             | DaemonEvent::TablesReloading { .. }
@@ -144,38 +197,39 @@ impl Review {
             _ => false,
         }
     }
+}
 
-    fn validate(&mut self, host: &GatewayService) -> Result<(), RpcErrorData> {
-        if self.directory.is_empty()
-            || !host
-                .events
-                .inspect(|s| target(s, self.task_id.as_deref()).0 == self.directory)
+impl Review {
+    fn validate(&self, host: &GatewayService) -> Result<(), RpcErrorData> {
+        // Synchronize with any publication in progress, including A → B → A.
+        if self.scope.directory.is_empty()
+            || !host.events.inspect(|snapshot| {
+                !self.scope.retired.is_cancelled()
+                    && target(snapshot, self.scope.task_id.as_deref())
+                        == (self.scope.directory.as_str(), self.scope.status)
+            })
         {
             return Err(stale());
         }
-        self.drain_changes()
-    }
-
-    fn drain_changes(&mut self) -> Result<(), RpcErrorData> {
-        loop {
-            match self.changes.try_recv() {
-                Ok(frame) if !self.invalidated(&frame.event) => continue,
-                Err(broadcast::error::TryRecvError::Empty) => return Ok(()),
-                _ => {
-                    self.directory.clear();
-                    return Err(stale());
-                }
-            }
-        }
+        Ok(())
     }
 
     fn start(&mut self, ticket: &str) -> Result<(Dir, CancellationToken), RpcErrorData> {
         let pending = self.ticket.as_ref().ok_or_else(stale)?;
-        if pending.id != ticket || self.running.is_some() || Instant::now() >= pending.deadline {
+        if pending.id != ticket || self.running.is_some() {
+            return Err(stale());
+        }
+        // A monotonic deadline alone can outlive a Linux suspend. Drop the
+        // matching handle immediately on a late confirmation, even before the timer wakes.
+        if self.scope.retired.is_cancelled()
+            || Instant::now() >= pending.deadline
+            || SystemTime::now() >= pending.wall_deadline
+        {
+            self.ticket = None;
             return Err(stale());
         }
         let dir = self.ticket.take().ok_or_else(stale)?.dir;
-        let cancel = CancellationToken::new();
+        let cancel = self.scope.retired.child_token();
         self.running = Some((ticket.to_owned(), cancel.clone()));
         Ok((dir, cancel))
     }
@@ -197,21 +251,23 @@ fn target<'a>(snapshot: &'a AgentSnapshot, id: Option<&str>) -> (&'a str, Option
 }
 
 fn snapshot(
-    host: &GatewayService,
+    events: &AgentEventHub,
     task_id: Option<String>,
     extra: Option<Finding>,
 ) -> (Review, Report) {
-    let changes = host.events.subscribe();
-    let (directory, status, game_limit, queues, mut findings) = host.events.inspect(|s| {
+    let (scope, mut findings) = events.inspect_and_observe(|s| {
         let (directory, status) = target(s, task_id.as_deref());
         let findings = facts::findings(s, task_id.as_deref());
-        (
-            directory.to_owned(),
+        let scope = Arc::new(ReviewScope {
+            task_id: task_id.clone(),
             status,
-            game_limit(&s.game_mode),
-            queues::Scope::capture(&s.daemon, task_id.as_deref(), &findings),
-            findings,
-        )
+            game_limit: game_limit(&s.game_mode),
+            queues: queues::Scope::capture(&s.daemon, task_id.as_deref(), &findings),
+            directory: directory.to_owned(),
+            retired: CancellationToken::new(),
+            reauthorize: Notify::new(),
+        });
+        (scope, findings)
     });
     if let Some(extra) = extra {
         if extra.level == "ok" {
@@ -227,7 +283,8 @@ fn snapshot(
         .collect::<Vec<_>>()
         .join("\n");
     let report_id = Uuid::new_v4().to_string();
-    let checks = if Path::new(&directory).is_absolute() && !directory.chars().any(char::is_control)
+    let checks = if Path::new(&scope.directory).is_absolute()
+        && !scope.directory.chars().any(char::is_control)
     {
         vec!["directory".to_owned()]
     } else {
@@ -235,12 +292,7 @@ fn snapshot(
     };
     let review = Review {
         report_id: report_id.clone(),
-        task_id: task_id.clone(),
-        status,
-        game_limit,
-        queues,
-        directory,
-        changes,
+        scope,
         ticket: None,
         running: None,
     };
@@ -268,11 +320,12 @@ impl Session {
 
     fn issue(self: &Arc<Self>, review: &mut Review, dir: Dir) -> String {
         let id = Uuid::new_v4().to_string();
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + TICKET_TTL;
         let stop = CancellationToken::new();
         review.ticket = Some(Pending {
             id: id.clone(),
             deadline,
+            wall_deadline: SystemTime::now() + TICKET_TTL,
             dir,
             _stop_timer: stop.clone().drop_guard(),
         });
@@ -312,23 +365,27 @@ impl Session {
             }
             review.validate(host)?;
             if req.checks != ["directory"]
-                || !Path::new(&review.directory).is_absolute()
-                || review.directory.chars().any(char::is_control)
+                || !Path::new(&review.scope.directory).is_absolute()
+                || review.scope.directory.chars().any(char::is_control)
             {
                 return Err(invalid_field("checks"));
             }
             review.ticket = None;
-            review.directory.clone()
+            review.scope.directory.clone()
         };
-        // Resolve once, off the gateway thread. No file is created until confirmation.
-        let open = tokio::task::spawn_blocking(move || {
-            Dir::open_ambient_dir(directory, cap_std::ambient_authority())
-        });
-        let dir = tokio::time::timeout(Duration::from_secs(5), open)
-            .await
-            .map_err(|_| RpcErrorData::new(ApplicationErrorCode::Timeout, true))?
-            .map_err(|error| internal_error("open diagnostic directory", error))?
-            .map_err(|_| stale())?;
+        let key = tokio::time::timeout(
+            Duration::from_secs(5),
+            host.daemon.call(
+                method::DAEMON_DIAGNOSTICS_DIRECTORY,
+                Some(serde_json::json!({"action":"open","path":directory})),
+            ),
+        )
+        .await
+        .map_err(|_| RpcErrorData::new(ApplicationErrorCode::Timeout, true))??;
+        let dir = Dir {
+            key,
+            daemon: Arc::downgrade(&host.daemon),
+        };
         if !host.session_still_valid(&session.auth).await {
             return Err(stale());
         }
@@ -342,7 +399,7 @@ impl Session {
         let ticket = self.issue(review, dir);
         to_value(Plan {
             ticket,
-            target: review.directory.clone(),
+            target: review.scope.directory.clone(),
             checks: req.checks,
         })
     }
@@ -378,7 +435,7 @@ impl Session {
                 }) {
                     return Err(invalid_field("taskId"));
                 }
-                let (review, report) = snapshot(host, scope.task_id, None);
+                let (review, report) = snapshot(&host.events, scope.task_id, None);
                 *state = Some(review);
                 to_value(report)
             }
@@ -416,34 +473,31 @@ impl Session {
         {
             return Err(stale());
         }
-        let mut events = host.events.subscribe();
-        let (directory, (dir, cancel)) = {
+        let (scope, (dir, cancel)) = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let review = state.as_mut().ok_or_else(stale)?;
             review.validate(host)?;
-            (review.directory.clone(), review.start(&ticket)?)
+            (Arc::clone(&review.scope), review.start(&ticket)?)
         };
-        let worker = cancel.clone();
         let _cancel_on_drop = cancel.clone().drop_guard();
-        let mut probe =
-            tokio::task::spawn_blocking(move || write_probe(&dir, Path::new(&directory), &worker));
+        let mut probe = std::pin::pin!(host.daemon.call::<_, Finding>(
+            method::DAEMON_DIAGNOSTICS_DIRECTORY,
+            Some(serde_json::json!({"action":"run","key":dir.key})),
+        ));
         let result = await_probe(&cancel, async {
             loop {
                 tokio::select! {
-                    result = &mut probe => break result.map_err(|error| internal_error("directory probe", error)),
-                    frame = events.recv() => {
-                        if frame.is_err() || !host.session_still_valid(&session.auth).await
-                            // Drain the original subscription exactly once, including rank deltas.
-                            || self.state.lock().unwrap_or_else(PoisonError::into_inner).as_mut()
-                                .is_none_or(|review| review.drain_changes().is_err())
-                        {
+                    result = &mut probe => return result,
+                    () = scope.reauthorize.notified() => {
+                        if !host.session_still_valid(&session.auth).await {
                             cancel.cancel();
                             return Err(stale());
                         }
                     }
                 }
             }
-        }).await;
+        })
+        .await;
         let authorized = result.is_err() || host.session_still_valid(&session.auth).await;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let review = state.as_mut().ok_or_else(stale)?;
@@ -455,6 +509,9 @@ impl Session {
             return Err(stale());
         }
         review.running = None;
+        if scope.retired.is_cancelled() {
+            return Err(stale());
+        }
         let result = result?;
         if !authorized {
             return Err(stale());
@@ -462,10 +519,10 @@ impl Session {
         if cancel.is_cancelled() {
             return Err(RpcErrorData::new(ApplicationErrorCode::Cancelled, false));
         }
-        // Keep the original subscription through the projection read, including A → B → A.
-        let (next, report) = snapshot(host, review.task_id.clone(), Some(result));
+        // Keep the original scope alive through the replacement projection read.
+        let (next, report) = snapshot(&host.events, scope.task_id.clone(), Some(result));
         review.validate(host)?;
-        if next.directory != review.directory || next.status != review.status {
+        if next.scope.directory != scope.directory || next.scope.status != scope.status {
             return Err(stale());
         }
         *state = Some(next);
@@ -488,79 +545,4 @@ async fn await_probe(
         }
         result = probe => result,
     }
-}
-
-#[cfg(unix)]
-fn same_directory(dir: &Dir, path: &Path) -> std::io::Result<bool> {
-    use cap_std::fs::MetadataExt;
-    let original = dir.dir_metadata()?;
-    let current = Dir::open_ambient_dir(path, cap_std::ambient_authority())?.dir_metadata()?;
-    Ok(original.dev() == current.dev() && original.ino() == current.ino())
-}
-
-#[cfg(windows)]
-fn same_directory(dir: &Dir, path: &Path) -> std::io::Result<bool> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{
-        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-    };
-
-    fn identity(dir: &Dir) -> std::io::Result<FILE_ID_INFO> {
-        // Stable cap-std metadata does not expose Windows volume and 128-bit file IDs.
-        let handle = HANDLE(dir.as_raw_handle());
-        let mut info = FILE_ID_INFO::default();
-        let output = std::ptr::from_mut(&mut info).cast();
-        let size = std::mem::size_of::<FILE_ID_INFO>() as u32;
-        // SAFETY: dir owns the live handle for this synchronous call. FileIdInfo writes
-        // exactly one properly aligned FILE_ID_INFO, which is used only after success.
-        unsafe { GetFileInformationByHandleEx(handle, FileIdInfo, output, size) }
-            .map_err(std::io::Error::other)?;
-        Ok(info)
-    }
-
-    let current = Dir::open_ambient_dir(path, cap_std::ambient_authority())?;
-    Ok(identity(dir)? == identity(&current)?)
-}
-
-fn write_probe(dir: &Dir, directory: &Path, cancel: &CancellationToken) -> Finding {
-    let path = format!(".fluxdown-probe-{}", Uuid::new_v4());
-    let mut result = Finding {
-        code: "directoryFailed".into(),
-        layer: "device".into(),
-        level: "error".into(),
-        ..Finding::default()
-    };
-    if cancel.is_cancelled()
-        || !matches!(same_directory(dir, directory), Ok(true))
-        || cancel.is_cancelled()
-    {
-        return result;
-    }
-    let mut file = match dir.open_with(&path, OpenOptions::new().create_new(true).write(true)) {
-        Ok(file) => file,
-        Err(error) => {
-            tracing::debug!(kind = ?error.kind(), "directory probe creation failed");
-            return result;
-        }
-    };
-    let written = if cancel.is_cancelled() {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "cancelled",
-        ))
-    } else {
-        file.write_all(b"FluxDown").and_then(|()| file.flush())
-    };
-    drop(file);
-    if let Err(error) = dir.remove_file(&path) {
-        tracing::warn!(kind = ?error.kind(), "directory probe cleanup failed");
-        result.code = "directoryCleanup".into();
-    } else if let Err(error) = written {
-        tracing::debug!(kind = ?error.kind(), "directory probe write failed");
-    } else if !cancel.is_cancelled() && matches!(same_directory(dir, directory), Ok(true)) {
-        result.code = "directoryOk".into();
-        result.level = "ok".into();
-    }
-    result
 }

@@ -127,11 +127,15 @@ fn reveal_with(
     cx: &mut App,
     reveal: impl FnOnce(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
 ) {
-    cx.defer(move |cx| {
-        open(cx);
-        let Some(handle) = WindowRegistry::handle(cx, &WindowKey::Settings) else {
-            return;
-        };
+    cx.defer(move |cx| reveal_now(cx, reveal));
+}
+
+fn reveal_now(
+    cx: &mut App,
+    reveal: impl FnOnce(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
+) {
+    open(cx);
+    WindowRegistry::reveal_settings(cx, move |handle, cx| {
         let Some(view) = Desktop::global(cx)
             .settings_view
             .as_ref()

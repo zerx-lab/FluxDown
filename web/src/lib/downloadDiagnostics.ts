@@ -1,6 +1,6 @@
 import type { TFunction } from '../i18n'
-import type { AgentSnapshot, DownloadDiagnosticFinding, DownloadDiagnosticReport, GameModeStatusDto, QueueDto, QueuePositionDto, RpcState, ServiceEvent, ServiceHello, TaskDto } from './rpc'
-import { applyQueueOrder, tablesLoading, taskById } from './rpc/apply'
+import type { AgentSnapshot, DownloadDiagnosticFinding, DownloadDiagnosticReport, GameModeStatusDto, QueueDto, QueueOrderEntryDto, QueuePositionDto, RpcState, ServiceEvent, ServiceHello, TaskDto } from './rpc'
+import { tablesLoading, taskById } from './rpc/apply'
 import { TASK_STATUS } from './rpc/protocol/task'
 import { validFinding } from './downloadGuidance'
 
@@ -125,9 +125,58 @@ interface ReviewScope {
   rank: number | undefined
 }
 
+/** The publisher keeps the order key of every retained task stable. Index once on
+ * the first delta, then count only changes on the near side of the reviewed task. */
+class ReviewRank {
+  private orders?: Map<string, number>
+  private rank: number
+
+  constructor(private readonly taskId: string, private positions: readonly QueuePositionDto[]) {
+    this.rank = queueRank(positions, taskId)
+  }
+
+  replace(positions: readonly QueuePositionDto[]) {
+    this.positions = positions
+    this.orders = undefined
+    this.rank = queueRank(positions, this.taskId)
+    return this.rank
+  }
+
+  update(removed: readonly string[], added: readonly QueueOrderEntryDto[]) {
+    if (!this.orders) {
+      this.orders = new Map()
+      for (const entry of this.positions) this.orders.set(entry.taskId, entry.order)
+      this.positions = []
+    }
+    const orders = this.orders
+    const target = orders.get(this.taskId)
+    for (const id of removed) {
+      const old = orders.get(id)
+      if (target !== undefined && old !== undefined && old < target) this.rank--
+      orders.delete(id)
+    }
+    for (const { taskId, order } of added) {
+      const old = orders.get(taskId)
+      if (target !== undefined) {
+        if (old !== undefined && old < target) this.rank--
+        if (order < target) this.rank++
+      }
+      orders.set(taskId, order)
+    }
+    const next = orders.get(this.taskId)
+    if (next === undefined) this.rank = 0
+    else if (next !== target) {
+      // A newly enqueued target has no previous rank to adjust.
+      this.rank = 1
+      for (const order of orders.values()) if (order < next) this.rank++
+    }
+    return this.rank
+  }
+}
+
 /** Compare every frame with the original review, not the final projection of a coalesced batch. */
 export function reviewInvalidator(context: ReviewScope, initialPositions: readonly QueuePositionDto[]) {
-  const cursor = { positions: context.rank === undefined ? undefined : initialPositions }
+  const cursor = context.rank !== undefined && context.taskId ? new ReviewRank(context.taskId, initialPositions) : undefined
   return (frame: ServiceEvent) => invalidatesReview(frame, context, cursor)
 }
 
@@ -151,7 +200,7 @@ export function reviewProjection(taskId?: string) {
   }
 }
 
-function invalidatesReview(frame: ServiceEvent, context: ReviewScope, cursor: { positions?: readonly QueuePositionDto[] }) {
+function invalidatesReview(frame: ServiceEvent, context: ReviewScope, cursor?: ReviewRank) {
   const { taskId, status, destination, gameLimit, queueId, rank } = context
   if (frame.service === 'agent' && frame.event.type !== 'daemon') {
     if (frame.event.type === 'gameModeChanged') return gameDownloadLimit(frame.event.data) !== gameLimit
@@ -173,12 +222,8 @@ function invalidatesReview(frame: ServiceEvent, context: ReviewScope, cursor: { 
         case 'tasksSnapshot': return true
         case 'queuesChanged': return queuePolicy(message.queues, taskId ? queueId ?? '' : undefined).key !== context.policy
         case 'taskQueueChanged': return message.taskId === taskId && message.queueId !== queueId
-        case 'queuePositionsChanged': case 'queueOrderChanged':
-          if (!cursor.positions || !taskId) return false
-          // Even an unchanged rank can have different predecessors for the next delta.
-          cursor.positions = message.type === 'queuePositionsChanged' ? message.positions
-            : applyQueueOrder(cursor.positions, message.removed, message.added)
-          return queueRank(cursor.positions, taskId) !== rank
+        case 'queuePositionsChanged': return !!cursor && cursor.replace(message.positions) !== rank
+        case 'queueOrderChanged': return !!cursor && cursor.update(message.removed, message.added) !== rank
         case 'taskRouteChanged': return message.taskId === taskId
         case 'taskProgress': return message.taskId === taskId
           && (message.status !== status || (message.saveDir !== '' && message.saveDir !== destination))

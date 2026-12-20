@@ -3586,6 +3586,7 @@ fn internal_daemon_method(method_name: &str) -> bool {
             | method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET
             | method::DAEMON_NET_MEASURE_ROUTES
             | method::DAEMON_DIAGNOSTICS_PROBE
+            | method::DAEMON_DIAGNOSTICS_DIRECTORY
             | method::DAEMON_DIAGNOSTICS_FIX_COMPONENT
     )
 }
@@ -6784,6 +6785,7 @@ mod tests {
             method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET,
             method::DAEMON_NET_MEASURE_ROUTES,
             method::DAEMON_DIAGNOSTICS_PROBE,
+            method::DAEMON_DIAGNOSTICS_DIRECTORY,
             method::DAEMON_DIAGNOSTICS_FIX_COMPONENT,
         ];
         let forwarded = [

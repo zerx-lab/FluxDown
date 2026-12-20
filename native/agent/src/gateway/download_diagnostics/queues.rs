@@ -1,7 +1,7 @@
 //! Only retain rank history for a task whose report actually depends on its queue position.
 use super::facts::queue_counts;
 use fluxdown_protocol::{
-    QueuePositionDto, apply_queue_order,
+    QueuePositionDto,
     daemon::{QueueDto, WsServerMsg},
     download_diagnostics::Finding,
     event::DaemonSnapshot,
@@ -31,15 +31,13 @@ pub(super) struct Scope {
     owner: Option<String>,
     policy: Option<Policy>,
     counts: [u64; 3],
-    positions: Option<Vec<QueuePositionDto>>,
-    rank: Option<i32>,
+    rank: Rank,
 }
 
-fn rank(positions: &[QueuePositionDto], task: &str) -> Option<i32> {
-    positions
-        .iter()
-        .find(|entry| entry.task_id == task && entry.position > 0)
-        .map(|entry| entry.position)
+enum Rank {
+    Untracked,
+    Absent,
+    At(usize),
 }
 
 impl Scope {
@@ -51,11 +49,15 @@ impl Scope {
         let owner = task
             .and_then(|id| daemon.task(id))
             .map(|t| t.queue_id.clone());
-        let track = task.is_some()
-            && daemon.queue_total.is_none()
-            && findings
-                .iter()
-                .any(|f| matches!(f.code.as_str(), "queuePosition" | "queued"));
+        let rank = findings
+            .iter()
+            .find_map(|finding| match finding.code.as_str() {
+                "queuePosition" => finding.value.and_then(|position| {
+                    usize::try_from(position).ok()?.checked_sub(1).map(Rank::At)
+                }),
+                "queued" if daemon.queue_total.is_none() => Some(Rank::Absent),
+                _ => None,
+            });
         Self {
             policy: owner.as_deref().and_then(|id| policy(&daemon.queues, id)),
             counts: if task.is_none() {
@@ -64,10 +66,7 @@ impl Scope {
                 [0; 3]
             },
             owner,
-            positions: track.then(|| daemon.queue_positions.clone()),
-            rank: task
-                .filter(|_| track)
-                .and_then(|id| rank(&daemon.queue_positions, id)),
+            rank: rank.unwrap_or(Rank::Untracked),
         }
     }
 
@@ -78,21 +77,32 @@ impl Scope {
         }
     }
 
-    pub(super) fn position_changed(&mut self, task: &str, message: &WsServerMsg) -> bool {
+    pub(super) fn position_changed(
+        &self,
+        task: &str,
+        message: &WsServerMsg,
+        positions: &[QueuePositionDto],
+    ) -> bool {
         if let WsServerMsg::TaskQueueChanged { task_id, queue_id } = message {
             return task_id == task && self.owner.as_ref() != Some(queue_id);
         }
-        let Some(positions) = &mut self.positions else {
-            return false;
-        };
-        match message {
-            WsServerMsg::QueuePositionsChanged { positions: next } => positions.clone_from(next),
-            WsServerMsg::QueueOrderChanged { removed, added } => {
-                apply_queue_order(positions, removed, added)
-            }
-            _ => return false,
+        // The hub has already applied this exact delta. The old 1-based position
+        // is still valid iff the same task occupies its slot in the projection.
+        match self.rank {
+            Rank::Untracked => false,
+            Rank::At(index) => positions
+                .get(index)
+                .is_none_or(|entry| entry.task_id != task),
+            Rank::Absent => match message {
+                WsServerMsg::QueueOrderChanged { added, .. } => {
+                    added.iter().any(|entry| entry.task_id == task)
+                }
+                WsServerMsg::QueuePositionsChanged { .. } => {
+                    positions.iter().any(|entry| entry.task_id == task)
+                }
+                _ => false,
+            },
         }
-        rank(positions, task) != self.rank
     }
 }
 
@@ -124,7 +134,7 @@ mod tests {
             })
             .collect();
         let findings = super::super::facts::findings(&snapshot, Some("t"));
-        let mut task = Scope::capture(&snapshot.daemon, Some("t"), &findings);
+        let task = Scope::capture(&snapshot.daemon, Some("t"), &findings);
         let env = Scope::capture(&snapshot.daemon, None, &[]);
         let queues = &mut snapshot.daemon.queues;
         queues[0].name = "renamed".into();
@@ -139,7 +149,10 @@ mod tests {
             removed: vec![id.into()],
             added: vec![],
         };
-        assert!(!task.position_changed("t", &remove("after")));
-        assert!(task.position_changed("t", &remove("before")));
+        let positions = &mut snapshot.daemon.queue_positions;
+        positions.pop();
+        assert!(!task.position_changed("t", &remove("after"), positions));
+        fluxdown_protocol::apply_queue_order(positions, &["before".into()], &[]);
+        assert!(task.position_changed("t", &remove("before"), positions));
     }
 }

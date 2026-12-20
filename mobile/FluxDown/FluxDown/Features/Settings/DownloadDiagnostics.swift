@@ -52,7 +52,7 @@ nonisolated struct DiagnosticTask: Hashable {
     }
 }
 
-/// 仅结构性状态失效，速度与采样序号不参与。HostStore 重同步与替换会话分别计代。
+/// 仅结构性状态失效，全局任务计数、速度与采样序号不参与。HostStore 重同步与替换会话分别计代。
 nonisolated struct DiagnosticScope: Equatable {
     let hostID: String
     let generation: UInt64
@@ -67,9 +67,6 @@ nonisolated struct DiagnosticScope: Equatable {
     private let queueGeneration: UInt64
     let environmentDirectory: Directory
     private let gameLimitGeneration: UInt64
-    let active: UInt32
-    let pending: UInt32
-    let retrying: UInt32
 
     // 远端文件系统可能区分规范等价但字节不同的路径。
     nonisolated struct Directory: Equatable {
@@ -110,9 +107,6 @@ nonisolated struct DiagnosticScope: Equatable {
         queueGeneration = queueWatch?.generation ?? 0
         environmentDirectory = Directory(path: state.stats.saveDir)
         self.gameLimitGeneration = gameLimitGeneration
-        active = state.stats.activeTasks
-        pending = state.stats.pendingTasks
-        retrying = state.stats.retryPendingTasks
         stage = selected?.resolve(in: state, hostID: host).map { task in
             Stage(status: task.status, route: task.autoRoute, queue: task.queueId,
                   selection: state.selections.first { $0.taskId == task.taskId }, source: task.url,

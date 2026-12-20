@@ -17,7 +17,6 @@ async-trait = "0.1.89"
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.22"
 blake3 = { version = "1.8.7", optional = true }
-cap-std = "4.0.3"
 directories = "6"
 ed25519-dalek = "3"
 flate2 = "1"
