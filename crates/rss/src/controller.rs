@@ -78,6 +78,8 @@ pub struct RssController {
     pub(crate) loading: bool,
     pub(crate) refresh_busy: bool,
     pub(crate) read_busy: bool,
+    pub(crate) disabling: Option<String>,
+    disable_epoch: u64,
     pub(crate) delete_busy: bool,
     pub(crate) reorder_busy: bool,
     pub(crate) stale: bool,
@@ -103,6 +105,8 @@ impl RssController {
             loading: false,
             refresh_busy: false,
             read_busy: false,
+            disabling: None,
+            disable_epoch: 0,
             delete_busy: false,
             reorder_busy: false,
             stale: true,
@@ -117,6 +121,7 @@ impl RssController {
     }
 
     fn absorb_snapshot(&mut self, snapshot: &DaemonSnapshot) {
+        self.disabling = None;
         #[cfg(target_os = "macos")]
         self.reset_actions();
         self.tasks_loading = snapshot.task_total.is_some();
@@ -192,10 +197,10 @@ impl RssController {
                 true
             }
             AgentEvent::DaemonConnectionChanged(connected) => {
-                self.stale = !connected;
-                if !connected {
-                    self.reset_actions();
-                    self.invalidate_items();
+                if *connected {
+                    self.stale = false;
+                } else {
+                    self.mark_stale();
                 }
                 true
             }
@@ -313,6 +318,7 @@ impl RssController {
 
     pub fn mark_stale(&mut self) {
         self.stale = true;
+        self.disabling = None;
         self.reset_actions();
         self.invalidate_items();
     }
@@ -322,6 +328,40 @@ impl RssController {
     }
     pub fn is_stale(&self) -> bool {
         self.stale
+    }
+
+    pub(crate) fn begin_disable(
+        &mut self,
+        source_id: &str,
+        updated_at: i64,
+    ) -> Option<(u64, PortFuture<serde_json::Value>)> {
+        if self.stale || self.delete_busy || self.disabling.is_some() {
+            return None;
+        }
+        if !self.sources.iter().any(|source| {
+            source.source_id == source_id && source.enabled && source.updated_at == updated_at
+        }) {
+            return None;
+        }
+        self.disabling = Some(source_id.to_owned());
+        self.disable_epoch = self.disable_epoch.wrapping_add(1);
+        let future = self.port.call(
+            method::DAEMON_RSS_DISABLE_SOURCE,
+            serde_json::json!({"sourceId": source_id}),
+        );
+        Some((self.disable_epoch, future))
+    }
+
+    pub(crate) fn finish_disable(&mut self, epoch: u64, updated_at: i64) -> bool {
+        if self.disable_epoch != epoch {
+            return false;
+        }
+        let Some(id) = self.disabling.take() else {
+            return false;
+        };
+        self.sources.iter().any(|source| {
+            source.source_id == id && source.enabled && source.updated_at == updated_at
+        })
     }
 
     pub fn delete(&self, source_id: String) -> PortFuture<serde_json::Value> {
@@ -722,6 +762,54 @@ mod tests {
 
     fn source(id: &str) -> Result<RssSourceDto, serde_json::Error> {
         serde_json::from_value(json!({"sourceId": id, "url": format!("https://example.org/{id}")}))
+    }
+
+    #[test]
+    fn disabling_failed_sources_waits_for_daemon_and_rejects_stale_actions()
+    -> Result<(), serde_json::Error> {
+        struct DisablePort;
+        impl RssPort for DisablePort {
+            fn call(
+                &self,
+                method: &'static str,
+                params: serde_json::Value,
+            ) -> PortFuture<serde_json::Value> {
+                assert_eq!(method, fluxdown_protocol::method::DAEMON_RSS_DISABLE_SOURCE);
+                assert_eq!(params, json!({"sourceId": "a"}));
+                Box::pin(async { Ok(json!({"ok": false})) })
+            }
+
+            fn image(&self, id: String, guid: String, index: usize) -> PortFuture<Vec<u8>> {
+                Port.image(id, guid, index)
+            }
+        }
+
+        let mut controller = RssController::new(Arc::new(DisablePort));
+        let mut initial = snapshot()?;
+        let source = &mut initial.daemon.rss_sources[0];
+        source.provider_config = r#"{"password":"private"}"#.to_owned();
+        source.enabled = true;
+        source.updated_at = 15;
+        source.last_error = "remoteAuth".to_owned();
+        controller.replace_snapshot(&initial);
+        assert!(controller.begin_disable("missing", 15).is_none());
+        assert!(controller.begin_disable("a", 14).is_none());
+        let (epoch, _request) = controller.begin_disable("a", 15).unwrap();
+        assert!(controller.begin_disable("a", 15).is_none());
+        assert!(controller.sources[0].enabled);
+        assert!(controller.finish_disable(epoch, 15));
+        let (old, _retry) = controller.begin_disable("a", 15).unwrap();
+        controller.mark_stale();
+        assert!(controller.begin_disable("a", 15).is_none());
+        controller.replace_snapshot(&initial);
+        let (current, _after_reconnect) = controller.begin_disable("a", 15).unwrap();
+        assert!(!controller.finish_disable(old, 15));
+        assert!(controller.begin_disable("a", 15).is_none());
+        initial.daemon.rss_sources[0].enabled = false;
+        controller.absorb_sources(&initial.daemon.rss_sources);
+        assert!(!controller.finish_disable(current, 15));
+        assert!(controller.begin_disable("a", 15).is_none());
+        Ok(())
     }
 
     #[test]

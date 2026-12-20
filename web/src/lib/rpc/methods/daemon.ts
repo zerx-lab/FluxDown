@@ -352,6 +352,8 @@ const rss = {
   /** 必须带非空 `sourceId`。 */
   updateSource: (params: RssSourceInput & { sourceId: string }) =>
     call<OkResult>(METHOD.DAEMON_RSS_UPDATE_SOURCE, params),
+  disableSource: ({ sourceId }: RssSourceIdParams) =>
+    call<OkResult>(METHOD.DAEMON_RSS_DISABLE_SOURCE, { sourceId }),
   deleteSource: (params: RssSourceIdParams) =>
     call<OkResult>(METHOD.DAEMON_RSS_DELETE_SOURCE, params),
   refreshSource: (params: RssSourceIdParams) =>

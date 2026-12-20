@@ -1569,6 +1569,12 @@ impl DaemonService {
                 self.execute_unit(ActorOperation::RssReorder(params.source_ids))
                     .await
             }
+            method::DAEMON_RSS_DISABLE_SOURCE => {
+                self.demo_forbid("RSS sources")?;
+                let params = parse_params::<RssSourceIdParams>(params)?;
+                self.rss_boolean_operation(ActorOperation::RssDisable(params.source_id))
+                    .await
+            }
             method::DAEMON_RSS_DELETE_SOURCE => {
                 let sync_only = sync_only(&params);
                 let params = parse_params::<RssSourceIdParams>(params)?;

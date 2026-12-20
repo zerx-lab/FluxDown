@@ -1,7 +1,21 @@
 import { expect, test } from 'bun:test'
 import { CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS, RSS_ITEM_STATUS, TASK_STATUS } from '../../lib/rpc/protocol'
 import type { RpcState, RssItemDto } from '../../lib/rpc'
-import { awaitingRefresh, failedTaskCreatedAt, matchesDiagnosis, type DiagnosisTarget } from './health'
+import { awaitingRefresh, canDisableSource, failedTaskCreatedAt, matchesDiagnosis, type DiagnosisTarget } from './health'
+
+test('a failed subscription can be disabled only on the current connected host and revision', () => {
+  const source = { sourceId: 's', updatedAt: 15, enabled: true, lastError: 'remoteAuth' }
+  const snapshot = { daemonConnected: true, daemon: { rssSources: [source] } }
+  const ready = { connection: { phase: 'ready' }, hello: { instanceId: 'host' }, snapshot }
+  const canDisable = (change: object) => canDisableSource({ ...ready, ...change } as unknown as RpcState, 'host', source)
+  expect(canDisable({})).toBe(true)
+  expect(canDisable({ connection: { phase: 'reconnecting' } })).toBe(false)
+  expect(canDisable({ hello: { instanceId: 'replacement' } })).toBe(false)
+  expect(canDisable({ snapshot: { ...snapshot, daemonConnected: false } })).toBe(false)
+  for (const rssSources of [[], [{ ...source, updatedAt: 16 }], [{ ...source, enabled: false }]]) {
+    expect(canDisable({ snapshot: { ...snapshot, daemon: { rssSources } } })).toBe(false)
+  }
+})
 
 test('acceptance and starting another fetch are not success; both outcome types retire the request receipt', () => {
   const prior = { failCount: 1, lastSuccessAt: 30, lastFetchAt: 60 }

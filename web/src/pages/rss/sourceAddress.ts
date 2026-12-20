@@ -76,6 +76,7 @@ export function sourceAddress(form: AddressForm, grants: readonly SubscriptionFo
   const url = form.url.trim()
   const builtin = form.providerId === BUILTIN_PROVIDER_ID
   if (builtin && form.folderId) {
+    if (!remoteDirectories) return null
     const folder = grants.find((entry) => entry.id === form.folderId && entry.saveDir.trim() !== '')
     if (!folder) return null
     const watchable = canWatch(folder.path)
@@ -84,7 +85,7 @@ export function sourceAddress(form: AddressForm, grants: readonly SubscriptionFo
   }
   if (!url || /^(?:[\\/]|[a-z]:[\\/]|(?:folder|file|smb):)/i.test(url)) return null
   const remote = remoteProvider(url)
-  if (builtin && remote && remote !== FTP_PROVIDER_ID && !remoteDirectories) return null
+  if (builtin && remote && !remoteDirectories) return null
   if (remote || builtin) {
     if (!/^(?:https?|ftps?|sftp|davs?):\/\/[^/\\]/i.test(url) || /[\r\n\t\\]/.test(url)) return null
     try {

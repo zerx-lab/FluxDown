@@ -14,7 +14,6 @@ interface AddressProps {
   choices: readonly ProviderChoice[]
   folders: readonly SubscriptionFolder[] | null
   foldersFailed: boolean
-  loadingFolders: boolean
   refreshFolders: () => void
   existing: boolean
   saving: boolean
@@ -27,7 +26,7 @@ interface AddressProps {
   validate: (pending?: PendingHost) => void
 }
 
-export function SourceAddressFields({ form, address, choices, folders, foldersFailed, loadingFolders, refreshFolders,
+export function SourceAddressFields({ form, address, choices, folders, foldersFailed, refreshFolders,
   existing, saving, validating, retry, feeds, patch, pending, remoteDirectories, validate }: AddressProps) {
   const t = useT()
   const builtin = form.providerId === BUILTIN_PROVIDER_ID
@@ -37,8 +36,11 @@ export function SourceAddressFields({ form, address, choices, folders, foldersFa
   const ftp = address?.providerId === FTP_PROVIDER_ID
   const remote = !!address && isRemoteProvider(address.providerId)
   const sftp = address?.providerId === SFTP_PROVIDER_ID
-  const hint = !builtin ? 'rssSourcePlugin' : form.folderId && !address ? 'rssFolderUnavailable'
-    : !form.url.trim() && !form.folderId ? remoteDirectories ? 'rssRemoteSourceHint' : 'rssSourceHint'
+  const label = !builtin ? 'rssProviderUrlLabel' : remoteDirectories ? 'rssSourceAddress' : 'rssUrlLabel'
+  const hint = !builtin ? 'rssSourcePlugin'
+    : !remoteDirectories ? address?.label ?? (form.url.trim() ? 'webChangeUrlErrInvalidUrl' : 'rssUrlHint')
+    : form.folderId && !address ? 'rssFolderUnavailable'
+    : !form.url.trim() && !form.folderId ? 'rssRemoteSourceHint'
     : address?.label ?? (remoteProvider(form.url.trim()) ? 'rssRemoteUrlInvalid' : 'rssSourceInvalid')
   const preview = (
     <Button variant="outline" loading={validating} disabled={busy || !address || pluginUnavailable || (!!feeds && !feeds.selected)} onClick={() => validate()}>
@@ -54,19 +56,25 @@ export function SourceAddressFields({ form, address, choices, folders, foldersFa
             onValueChange={(providerId) => patch(providerChange(feeds ? { ...form, url: feeds.page } : form, providerId))} />
         </FormField>
       )}
-      <FormField label={t(builtin ? 'rssSourceAddress' : 'rssProviderUrlLabel')} hint={t(hint)}>
-        <InputWithAction input={form.folderId ? (
+      <FormField label={t(label)} hint={t(hint)}>
+        <InputWithAction input={remoteDirectories && form.folderId ? (
           <div className="flex min-w-0 flex-1 items-center gap-1">
             {address?.folder && <PathText className="flex-1 text-sm" path={address.folder.path} />}
             <Button variant="ghost" disabled={busy} onClick={() => patch(addressChange(form, ''))}>{t('rssChangeAddress')}</Button>
           </div>
         ) : (
-          <Input value={form.url} aria-label={t(builtin ? 'rssSourceAddress' : 'rssProviderUrlLabel')}
+          <Input value={form.url} aria-label={t(label)}
             autoCapitalize="off" autoCorrect="off" spellCheck={false} autoFocus={!existing} disabled={saving}
             onChange={(event) => patch(addressChange(form, event.target.value))} />
         )} action={preview} />
       </FormField>
-      {builtin && (!form.url.trim() || !address) && (
+      {builtin && foldersFailed && (
+        <div>
+          <FieldHint>{t('rssFoldersFailed')}</FieldHint>
+          <Button variant="ghost" disabled={busy} onClick={refreshFolders}>{t('rssEmptyRetry')}</Button>
+        </div>
+      )}
+      {builtin && remoteDirectories && (!form.url.trim() || !address) && (
         <details className="min-w-0 text-xs text-muted-foreground" open={!!form.folderId && !address}>
           <summary className="cursor-pointer text-primary">{t('rssFolderAuthorized')}</summary>
           <div className="mt-1 flex max-h-40 flex-col gap-1 overflow-y-auto">
@@ -79,9 +87,9 @@ export function SourceAddressFields({ form, address, choices, folders, foldersFa
               </button>
             ))}
           </div>
-          {!loadingFolders && !folders?.length && <FieldHint>{t(foldersFailed ? 'rssFoldersFailed' : 'rssFolderUnavailable')}</FieldHint>}
-          <Button variant="ghost" loading={loadingFolders} disabled={busy || loadingFolders} onClick={refreshFolders}>
-            {t(foldersFailed ? 'rssEmptyRetry' : 'rssFoldersRefresh')}
+          {!folders?.length && <FieldHint>{t('rssFolderUnavailable')}</FieldHint>}
+          <Button variant="ghost" disabled={busy} onClick={refreshFolders}>
+            {t('rssFoldersRefresh')}
           </Button>
         </details>
       )}

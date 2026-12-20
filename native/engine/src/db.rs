@@ -8031,7 +8031,7 @@ impl Db {
         let failures = previous.unwrap_or(0).saturating_add(1);
         sqlx::query(
             "UPDATE rss_items SET status = $1, reason = $2, fetch_failures = $3, retry_after = $4 \
-             WHERE source_id = $5 AND guid = $6",
+             WHERE source_id = $5 AND guid = $6 AND status = $1",
         )
         .bind(RssItemStatus::New.as_i32())
         .bind(reason)

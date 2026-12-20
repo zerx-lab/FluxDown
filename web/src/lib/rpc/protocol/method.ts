@@ -124,6 +124,7 @@ export const METHOD = {
   DAEMON_RSS_CREATE_SOURCE: 'daemon.rss.createSource',
   DAEMON_RSS_UPDATE_SOURCE: 'daemon.rss.updateSource',
   DAEMON_RSS_REORDER_SOURCES: 'daemon.rss.reorderSources',
+  DAEMON_RSS_DISABLE_SOURCE: 'daemon.rss.disableSource',
   DAEMON_RSS_DELETE_SOURCE: 'daemon.rss.deleteSource',
   DAEMON_RSS_REFRESH_SOURCE: 'daemon.rss.refreshSource',
   DAEMON_RSS_ITEM_ACTION: 'daemon.rss.itemAction',

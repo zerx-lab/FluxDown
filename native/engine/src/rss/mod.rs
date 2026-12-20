@@ -691,6 +691,38 @@ impl RssManager {
         Ok(true)
     }
 
+    /// Stop fetching without revalidating an unreachable source or replacing its credentials.
+    pub async fn disable_source(&mut self, id: &str) -> Result<bool, crate::db::DbError> {
+        let Some(source) = self
+            .sources
+            .iter_mut()
+            .find(|source| source.source_id == id)
+        else {
+            return Ok(false);
+        };
+        let now = unix_now();
+        let result =
+            sqlx::query("UPDATE rss_sources SET enabled = 0, updated_at = $1 WHERE id = $2")
+                .bind(now)
+                .bind(id)
+                .execute(self.db.pool())
+                .await?;
+        if result.rows_affected() == 0 {
+            return Ok(false);
+        }
+        source.enabled = false;
+        source.updated_at = now;
+        if source.provider_id == crate::subscription_local::FOLDER {
+            self.db.subscriptions.changes.notify_one();
+        }
+        if let Some(active) = self.in_flight.get_mut(id) {
+            active.discard_result = true;
+        }
+        self.pending_refreshes.retain(|(queued, _)| queued != id);
+        self.emit_sources_snapshot();
+        Ok(true)
+    }
+
     /// 原子重排全部订阅源。成员缺失、重复或列表已过期返回 `false`。
     pub async fn reorder_sources(&mut self, ids: &[String]) -> Result<bool, crate::db::DbError> {
         if ids.len() != self.sources.len() || i32::try_from(ids.len()).is_err() {
@@ -2531,6 +2563,26 @@ mod tests {
 
     async fn subscribe(m: &mut RssManager, source: RssSourceInfo) -> String {
         m.create_source(source, None).await.expect("create source")
+    }
+
+    #[tokio::test]
+    async fn disable_offline_source_preserves_credentials_and_history() {
+        let mut m = manager().await;
+        let mut offline = source("offline", 30, 0);
+        offline.cookies = "session=retained".into();
+        offline.last_error = "HTTP 401".into();
+        let id = subscribe(&mut m, offline).await;
+        let before = m.source(&id).unwrap().clone();
+        m.pending_refreshes.push_back((id.clone(), true));
+        assert!(m.disable_source(&id).await.unwrap());
+        assert!(m.pending_refreshes.is_empty());
+        assert!(!m.source(&id).unwrap().enabled);
+        m.load().await;
+        let saved = m.source(&id).unwrap();
+        assert!(!saved.enabled);
+        assert_eq!(saved.cookies, before.cookies);
+        assert_eq!(saved.last_error, before.last_error);
+        assert!(!m.disable_source("absent").await.unwrap());
     }
 
     #[tokio::test]

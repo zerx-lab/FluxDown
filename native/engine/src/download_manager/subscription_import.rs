@@ -267,3 +267,63 @@ impl DownloadManager {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db::Db, download_manager::DownloadManagerConfig, subscription_local::FTP};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn failed_manual_child_retry_preserves_download_receipt() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let dir = tempfile::tempdir()?;
+        let mut source = RssSourceInfo {
+            source_id: "ftp".into(),
+            provider_id: FTP.into(),
+            provider_config: r#"{"recursive":true}"#.into(),
+            url: "ftp://example.org/files/".into(),
+            save_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        db.insert_rss_source(&source).await?;
+        sqlx::query(
+            "INSERT INTO rss_items (source_id, guid, enclosure_url, status, task_id) VALUES \
+             ('ftp','done','ftp://example.org/files/sub/done.txt',1,'original'), \
+             ('ftp','new','ftp://example.org/files/sub/new.txt',0,'')",
+        )
+        .execute(db.pool())
+        .await?;
+        source.provider_config = "{}".into();
+        db.update_rss_source(&source, None).await?;
+        let mut manager = DownloadManager::new(
+            db.clone(),
+            DownloadManagerConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: source.save_dir,
+                app_data_dir: String::new(),
+                data_dir: dir.path().to_owned(),
+                bt_config: Default::default(),
+                proxy_config: Default::default(),
+                user_agent: String::new(),
+            },
+            Arc::new(crate::NoopSink),
+            Arc::new(crate::NoopSelection),
+        )
+        .expect("construct manager");
+        manager.rss.load().await;
+        manager.download_rss_item("ftp", "done").await;
+        manager.download_rss_item("ftp", "new").await;
+        let done = db.rss_item("ftp", "done").await?.expect("receipt");
+        assert_eq!(done.status, RssItemStatus::Downloaded);
+        assert_eq!(done.task_id, "original");
+        assert!(done.reason.is_empty());
+        let pending = db.rss_item("ftp", "new").await?.expect("pending child");
+        assert_eq!(pending.status, RssItemStatus::New);
+        assert!(!pending.reason.is_empty());
+        db.close().await;
+        Ok(())
+    }
+}

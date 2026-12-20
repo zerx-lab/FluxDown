@@ -2873,6 +2873,8 @@
   "rssDesktopNoMatches": "No matching items in this preview.",
   "rssEditorAuthHint": "For feeds requiring cookies or a proxy, configure them under Advanced before verifying.",
   "rssManageTitle": "Manage subscription",
+  "rssDisableSource": "Disable subscription",
+  "rssSourceDisabled": "Disabled",
   "rssDeleteSource": "Delete subscription",
   "rssDeleteConfirmDesc": "Delete \"{name}\"? Its item history is removed, but downloads already created are kept.",
   "rssRefreshNow": "Fetch now",

@@ -2873,6 +2873,8 @@
   "rssDesktopNoMatches": "本次预览没有匹配的条目。",
   "rssEditorAuthHint": "需要 Cookie 或代理的订阅源，可先在「高级」中配置后再验证。",
   "rssManageTitle": "管理订阅",
+  "rssDisableSource": "停用订阅",
+  "rssSourceDisabled": "已停用",
   "rssDeleteSource": "删除订阅",
   "rssDeleteConfirmDesc": "删除「{name}」？条目记录会一并清除，已创建的下载任务保留。",
   "rssRefreshNow": "立即抓取",

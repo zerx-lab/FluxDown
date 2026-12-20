@@ -24,6 +24,15 @@ pub(super) enum Kind {
 
 impl Kind {
     pub(super) fn detect(address: &str, provider: &str) -> Self {
+        let kind = Self::classify(address, provider);
+        if kind.directory() && !cfg!(target_os = "macos") {
+            Self::Invalid
+        } else {
+            kind
+        }
+    }
+
+    fn classify(address: &str, provider: &str) -> Self {
         let address = address.trim();
         if address.is_empty() {
             return Self::Invalid;
@@ -57,13 +66,6 @@ impl Kind {
         }
         if authority.contains('@') || rest.contains(['?', '#', '\\']) {
             return Self::Invalid;
-        }
-        if !cfg!(target_os = "macos") {
-            return if scheme.eq_ignore_ascii_case("ftp") {
-                Self::Ftp
-            } else {
-                Self::Invalid
-            };
         }
         let Some(port) = remote_port(authority) else {
             return Self::Invalid;
@@ -339,7 +341,7 @@ pub(super) fn unchanged(source: &RssSourceDto, request: &RssValidateRequest) -> 
             Directory::new(Some(source)).config(if id == FOLDER {
                 Kind::Folder
             } else {
-                Kind::detect(&request.url, BUILTIN_PROVIDER_ID)
+                Kind::classify(&request.url, BUILTIN_PROVIDER_ID)
             }) == request.provider_config
                 || source.provider_config == request.provider_config
         }
@@ -357,11 +359,6 @@ mod tests {
     fn recognition_keeps_plugin_opt_in_and_rejects_embedded_ftp_credentials() {
         for (text, kind) in [
             ("HTTPS://feed.example/列表.json", Kind::Feed),
-            ("/Users/名字/  inbox", Kind::Folder),
-            (r"D:\下载 2024\  深层\Programs", Kind::Folder),
-            (r"\\nas\共享\inbox", Kind::Share),
-            ("/mnt/共享目录", Kind::Share),
-            ("FTP://[::1]:2121/dir/", Kind::Ftp),
             ("ftp://alice:secret@host/", Kind::Invalid),
             ("ftp://host/?password=secret", Kind::Invalid),
             ("folder://unlisted", Kind::Invalid),
@@ -370,6 +367,26 @@ mod tests {
             assert_eq!(Kind::detect(text, "rss"), kind, "{text}");
         }
         assert_eq!(Kind::detect("channel:science", "plugin"), Kind::Plugin);
+        assert_eq!(Kind::detect("ftp://host/", "plugin"), Kind::Plugin);
+    }
+
+    #[test]
+    fn directory_addresses_require_a_macos_desktop() {
+        for (text, kind) in [
+            ("/Users/名字/  inbox", Kind::Folder),
+            (r"D:\下载 2024\  深层\Programs", Kind::Folder),
+            (r"\\nas\共享\inbox", Kind::Share),
+            ("//nas/share", Kind::Share),
+            ("/mnt/共享目录", Kind::Share),
+            ("FTP://[::1]:2121/dir/", Kind::Ftp),
+        ] {
+            let expected = if cfg!(target_os = "macos") {
+                kind
+            } else {
+                Kind::Invalid
+            };
+            assert_eq!(Kind::detect(text, "rss"), expected, "{text}");
+        }
     }
 
     #[cfg(target_os = "macos")]

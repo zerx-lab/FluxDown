@@ -119,6 +119,7 @@ public enum HostMethod {
     public static let daemonRssGetImage = "daemon.rss.getImage"
     public static let daemonRssCreateSource = "daemon.rss.createSource"
     public static let daemonRssUpdateSource = "daemon.rss.updateSource"
+    public static let daemonRssDisableSource = "daemon.rss.disableSource"
     public static let daemonRssDeleteSource = "daemon.rss.deleteSource"
     public static let daemonRssRefreshSource = "daemon.rss.refreshSource"
     public static let daemonRssItemAction = "daemon.rss.itemAction"

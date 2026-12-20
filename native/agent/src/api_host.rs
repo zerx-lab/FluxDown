@@ -47,6 +47,13 @@ pub(crate) const fn supports_feed_discovery(server_mode: bool) -> bool {
     }
 }
 
+pub(crate) fn directory_provider(provider: &str) -> bool {
+    matches!(
+        provider.trim(),
+        "fluxdown.folder" | "fluxdown.ftp" | "fluxdown.dav" | "fluxdown.sftp" | "fluxdown.ftps"
+    )
+}
+
 pub struct AgentApiHost {
     daemon: Arc<DaemonClient>,
     events: AgentEventHub,
@@ -64,12 +71,7 @@ pub struct AgentApiHost {
 
 impl AgentApiHost {
     fn check_directory_provider(&self, provider: &str) -> Result<(), ApiError> {
-        if !supports_feed_discovery(self.server_mode)
-            && matches!(
-                provider.trim(),
-                "fluxdown.dav" | "fluxdown.sftp" | "fluxdown.ftps"
-            )
-        {
+        if !supports_feed_discovery(self.server_mode) && directory_provider(provider) {
             return Err(ApiError::BadRequest(
                 "Remote directories are unavailable on this host".into(),
             ));

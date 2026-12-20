@@ -88,9 +88,9 @@ export function sourceStatusLine(
         : t('rssUpdatedNever'),
     )
   }
-  parts.push(source.providerId === FOLDER_PROVIDER_ID && directoryConfig(source)?.watch
-    ? t('rssWatch')
-    : t('rssEveryMinutes', { n: effectiveInterval(source) }))
+  if (!source.enabled) parts.unshift(t('rssSourceDisabled'))
+  else if (source.providerId === FOLDER_PROVIDER_ID && directoryConfig(source)?.watch) parts.push(t('rssWatch'))
+  else parts.push(t('rssEveryMinutes', { n: effectiveInterval(source) }))
   if (refreshing) {
     parts.push(t('rssRefreshing'))
   } else if (source.lastError !== '') {
@@ -103,7 +103,7 @@ export function sourceStatusLine(
   } else {
     parts.push(t('rssNeverFetched'))
   }
-  parts.push(t(source.autoDownload ? 'rssAutoDownloadOn' : 'rssCollectMode'))
+  if (source.enabled) parts.push(t(source.autoDownload ? 'rssAutoDownloadOn' : 'rssCollectMode'))
   return parts.join(' · ')
 }
 

@@ -551,7 +551,11 @@ impl RssView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.controller.stale {
+        if !self.controller.stale
+            && !source.as_ref().is_some_and(|source| {
+                self.controller.disabling.as_deref() == Some(source.source_id.as_str())
+            })
+        {
             editor::open_editor(
                 self.translator.clone(),
                 self.controller.port.clone(),
@@ -813,13 +817,39 @@ impl RssView {
         });
     }
 
+    fn disable_source(&mut self, id: &str, updated_at: i64, cx: &mut Context<Self>) {
+        let Some((epoch, future)) = self.controller.begin_disable(id, updated_at) else {
+            return;
+        };
+        self.last_error = None;
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let result = future.await;
+            let Ok(()) = view.update(cx, |this, cx| {
+                if this.controller.finish_disable(epoch, updated_at)
+                    && !result.is_ok_and(|value| value.get("ok") == Some(&Value::Bool(true)))
+                {
+                    this.fail(cx);
+                }
+                cx.notify();
+            }) else {
+                // 订阅视图已释放，停止回写。
+                return;
+            };
+        })
+        .detach();
+    }
+
     fn confirm_delete(
         &mut self,
         source: RssSourceDto,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.controller.stale || self.controller.delete_busy {
+        if self.controller.stale
+            || self.controller.delete_busy
+            || self.controller.disabling.is_some()
+        {
             return;
         }
         let title = self.t("rssDeleteSource", cx);
@@ -843,7 +873,10 @@ impl RssView {
                 .on_ok(move |_, _, cx| {
                     // 已释放或不可提交的订阅页不能让确认框报告成功。
                     view.update(cx, |this, cx| {
-                        if this.controller.stale || this.controller.delete_busy {
+                        if this.controller.stale
+                            || this.controller.delete_busy
+                            || this.controller.disabling.is_some()
+                        {
                             return false;
                         }
                         this.controller.delete_busy = true;
@@ -941,6 +974,9 @@ impl RssView {
             BUILTIN_PROVIDER_ID => "rssSourceFeed",
             _ => "rssSourcePlugin",
         };
+        if !source.enabled {
+            parts.push(self.t("rssSourceDisabled", cx).to_string());
+        }
         parts.push(self.t(label, cx).to_string());
         if self.source_sort == SourceSortKey::UpdatedAt {
             if source.updated_at > 0 {
@@ -951,12 +987,13 @@ impl RssView {
                 parts.push(self.t("rssUpdatedNever", cx).to_string());
             }
         }
-        if provider == FOLDER
+        if source.enabled
+            && provider == FOLDER
             && serde_json::from_str::<Value>(&source.provider_config)
                 .is_ok_and(|config| config.get("watch").and_then(Value::as_bool) == Some(true))
         {
             parts.push(self.t("rssWatch", cx).to_string());
-        } else {
+        } else if source.enabled {
             parts.push(self.with("rssEveryMinutes", &[("n", &interval.to_string())], cx));
         }
         if self.controller.refresh_busy
@@ -991,17 +1028,14 @@ impl RssView {
         } else {
             parts.push(self.t("rssNeverFetched", cx).to_string());
         }
-        parts.push(
-            self.t(
-                if source.auto_download {
-                    "rssAutoDownloadOn"
-                } else {
-                    "rssCollectMode"
-                },
-                cx,
-            )
-            .to_string(),
-        );
+        if source.enabled {
+            let mode = if source.auto_download {
+                "rssAutoDownloadOn"
+            } else {
+                "rssCollectMode"
+            };
+            parts.push(self.t(mode, cx).to_string());
+        }
         parts.join(" · ")
     }
 
@@ -1257,20 +1291,38 @@ impl RssView {
                         }
                     })
                 };
-            menu.item(
+            let disabling = this.controller.disabling.as_deref();
+            let busy = stale || this.controller.delete_busy || disabling.is_some();
+            let mut menu = menu.item(
                 PopupMenuItem::new(this.t("rssManageTitle", cx))
                     .icon(FluxIcon::Settings)
-                    .disabled(stale)
+                    .disabled(stale || disabling == Some(id.as_ref()))
                     .on_click(for_source(|this, source, window, cx| {
                         this.open_editor(Some(source), window, cx);
                     })),
-            )
-            .separator()
-            .item(
+            );
+            if let Some(source) = this
+                .controller
+                .sources
+                .iter()
+                .find(|s| s.source_id == id.as_ref() && s.enabled)
+            {
+                let id = id.clone();
+                let updated_at = source.updated_at;
+                menu = menu.item(
+                    PopupMenuItem::new(this.t("rssDisableSource", cx))
+                        .icon(FluxIcon::Power)
+                        .disabled(busy)
+                        .on_click(window.listener_for(&view, move |this, _, _, cx| {
+                            this.disable_source(id.as_ref(), updated_at, cx);
+                        })),
+                );
+            }
+            menu.separator().item(
                 PopupMenuItem::new(this.t("rssDeleteSource", cx))
                     .icon(FluxIcon::Trash2)
                     .danger()
-                    .disabled(stale || this.controller.delete_busy)
+                    .disabled(busy)
                     .on_click(for_source(Self::confirm_delete)),
             )
         }
@@ -2233,13 +2285,16 @@ impl Render for RssView {
             let title = SharedString::from(display_name(&source));
             let unhealthy = !source.last_error.is_empty();
             #[cfg(target_os = "macos")]
-            let status = if unhealthy {
+            let status = if unhealthy && source.enabled {
                 self.health_history(&source, cx)
             } else {
                 self.status_line(&source, cx)
             };
             #[cfg(not(target_os = "macos"))]
             let status = self.status_line(&source, cx);
+            let disabling = self.controller.disabling.as_deref() == Some(source.source_id.as_str());
+            let mutation_busy =
+                stale || self.controller.delete_busy || self.controller.disabling.is_some();
             let source_for_manage = source.clone();
             let source_for_delete = source.clone();
             let tooltip_title = title.clone();
@@ -2312,18 +2367,31 @@ impl Render for RssView {
                                 self.t("rssManageTitle", cx),
                                 Self::tool_icon(FluxIcon::Settings, false, cx),
                                 false,
-                                stale,
+                                stale || disabling,
                                 move |this, window, cx| {
                                     this.open_editor(Some(source_for_manage.clone()), window, cx)
                                 },
                                 cx,
                             ))
+                            .when(source.enabled, |bar| {
+                                let id = source.source_id.clone();
+                                let updated_at = source.updated_at;
+                                bar.child(Self::tool_button(
+                                    "rss-disable",
+                                    self.t("rssDisableSource", cx),
+                                    Self::tool_icon(FluxIcon::Power, disabling, cx),
+                                    false,
+                                    mutation_busy,
+                                    move |this, _, cx| this.disable_source(&id, updated_at, cx),
+                                    cx,
+                                ))
+                            })
                             .child(Self::tool_button(
                                 "rss-delete",
                                 self.t("rssDeleteSource", cx),
                                 Self::tool_icon(FluxIcon::Trash2, self.controller.delete_busy, cx),
                                 true,
-                                stale || self.controller.delete_busy,
+                                mutation_busy,
                                 move |this, window, cx| {
                                     this.confirm_delete(source_for_delete.clone(), window, cx)
                                 },
@@ -2614,7 +2682,7 @@ impl Render for RssView {
                                         .outline()
                                         .label(self.t("rssCheckConfig", cx))
                                         .control(cx)
-                                        .disabled(stale)
+                                        .disabled(stale || disabling)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.open_editor(
                                                 Some(source_for_manage.clone()),

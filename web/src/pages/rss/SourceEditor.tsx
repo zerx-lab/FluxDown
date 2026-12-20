@@ -153,7 +153,7 @@ export function SourceEditor({
   const [folders, setFolders] = useState<SubscriptionFolder[] | null>(null)
   const [foldersFailed, setFoldersFailed] = useState(false)
   const [folderLoad, setFolderLoad] = useState(0)
-  const [remoteDirectories, setRemoteDirectories] = useState(false)
+  const remoteDirectories = folders !== null
   const [dirty, setDirty] = useState(false)
   const [draft] = useState(() => new RemoteDraft(rpc.agent.subscription.credential))
   const [pending, setPending] = useState<PendingHost | null>(null)
@@ -173,11 +173,14 @@ export function SourceEditor({
     rpc.agent.subscription.folders().then(
       (result) => {
         if (active) {
-          setFolders(result.folders)
-          setRemoteDirectories(result.remoteDirectories === true)
+          setFolders(result.remoteDirectories === true ? result.folders : null)
         }
       },
-      () => { if (active) setFoldersFailed(true) },
+      (error) => {
+        if (!active) return
+        setFolders(null)
+        setFoldersFailed(!(error instanceof RpcError && error.appCode === 'unsupported'))
+      },
     )
     return () => { active = false }
   }, [folderLoad])
@@ -281,7 +284,7 @@ export function SourceEditor({
 
   const validate = async (challenge?: PendingHost) => {
     if (saving || validating || pluginUnavailable || (feeds && !feeds.selected)) return
-    if (!address) return fail('basic', form.folderId ? 'rssFolderUnavailable' : 'rssSourceInvalid')
+    if (!address) return fail('basic', !remoteDirectories ? 'webChangeUrlErrInvalidUrl' : form.folderId ? 'rssFolderUnavailable' : 'rssSourceInvalid')
     if (form.providerId !== BUILTIN_PROVIDER_ID && validateProviderConfig(form.providerConfig) === null) {
       return fail('basic', 'rssProviderConfigInvalid')
     }
@@ -423,7 +426,7 @@ export function SourceEditor({
   const basicForm = (
     <>
       <SourceAddressFields form={form} address={address} choices={choices} folders={folders}
-        foldersFailed={foldersFailed} loadingFolders={!folders && !foldersFailed} refreshFolders={refreshFolders}
+        foldersFailed={foldersFailed} refreshFolders={refreshFolders}
         existing={existing} validating={validating} saving={saving} retry={!!error || !!diagnosis} feeds={feeds}
         patch={patchRequest} pending={pending} remoteDirectories={remoteDirectories} validate={(challenge) => void validate(challenge)} />
       {feeds && (

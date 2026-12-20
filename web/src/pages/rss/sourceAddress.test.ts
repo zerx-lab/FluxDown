@@ -28,12 +28,12 @@ describe('subscription addresses', () => {
   test('only an explicit selection from the current accessible list may reach a folder', () => {
     const form = addressForm(null)
     for (const url of ['/home/资料', 'file:///etc', 'smb://nas/private', 'D:\\Downloads', folder.path, `folder://${folder.id}`, '../other']) {
-      expect(sourceAddress({ ...form, url }, [folder])).toBeNull()
+      expect(sourceAddress({ ...form, url }, [folder], true)).toBeNull()
     }
     form.folderId = folder.id
-    expect(sourceAddress(form, [])).toBeNull()
-    expect(sourceAddress(form, [{ ...folder, saveDir: ' ' }])).toBeNull()
-    expect(sourceAddress(form, [{ ...folder, id: 'replacement' }])).toBeNull()
+    expect(sourceAddress(form, [], true)).toBeNull()
+    expect(sourceAddress(form, [{ ...folder, saveDir: ' ' }], true)).toBeNull()
+    expect(sourceAddress(form, [{ ...folder, id: 'replacement' }], true)).toBeNull()
     const { request, address } = resolve({ folderId: folder.id, allowBt: true, watch: true, cookies: 'secret', proxyUrl: 'private' })
     expect(address.folder?.saveDir).toBe(folder.saveDir)
     expect(address.label).toBe('rssSourceShare')
@@ -75,7 +75,7 @@ describe('subscription addresses', () => {
     const form = addressForm(null)
     for (const url of ['ftp://name:pass@host/files', 'ftp://name@host/', 'ftp://@host/', 'ftp:host', 'ftp:///dir',
       'ftp://host/?token=secret', 'ftp://host/#key', 'ftp://host:70000/', 'ftps://host:0/', 'file://host/', 'https:opaque']) {
-      expect(sourceAddress({ ...form, url }, [])).toBeNull()
+      expect(sourceAddress({ ...form, url }, [], true)).toBeNull()
     }
   })
 
@@ -110,14 +110,28 @@ describe('subscription addresses', () => {
     }
   })
 
-  test('new remote protocols require a supported host capability rather than the browser operating system', () => {
-    for (const scheme of ['dav', 'davs', 'sftp', 'ftps']) {
+  test('all directory protocols require an explicit host capability, including FTP', () => {
+    for (const scheme of ['ftp', 'dav', 'davs', 'sftp', 'ftps']) {
       const draft = { ...addressForm(null), url: `${scheme}://host/files/` }
       expect(sourceAddress(draft, [])).toBeNull()
       expect(sourceAddress(draft, [], false)).toBeNull()
       expect(sourceAddress(draft, [], true)?.providerId).toBe(`fluxdown.${scheme === 'davs' ? 'dav' : scheme}`)
     }
-    expect(sourceAddress({ ...addressForm(null), url: 'ftp://host/' }, [])?.providerId).toBe('fluxdown.ftp')
+  })
+
+  test('unsupported hosts reject saved local and shared grants but retain feeds and plugins', () => {
+    const saved = addressForm({ sourceId: 'saved', providerId: 'fluxdown.folder', url: `folder://${folder.id}`, providerConfig: '{}' })
+    for (const path of ['/home/资料', folder.path]) {
+      const grants = [{ ...folder, path }]
+      expect(sourceAddress(saved, grants)).toBeNull()
+      expect(sourceAddress(saved, grants, false)).toBeNull()
+      expect(sourceAddress(saved, grants, true)?.folder?.path).toBe(path)
+    }
+    const form = addressForm(null)
+    expect(sourceAddress({ ...form, url: 'https://host/feed' }, [], false)?.providerId).toBe('rss')
+    for (const url of ['channel:science', 'ftp://host/']) {
+      expect(sourceAddress({ ...form, providerId: 'plugin', url }, [], false)?.providerId).toBe('plugin')
+    }
   })
 
   test('remote roots reject embedded credentials, ambiguous ports and path escapes before account entry', () => {

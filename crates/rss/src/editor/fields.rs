@@ -119,17 +119,16 @@ impl Editor {
                 } else {
                     "rssRemoteSourceHint"
                 }
-            } else if address
-                .trim()
-                .get(..4)
-                .is_some_and(|s| s.eq_ignore_ascii_case("ftp:"))
-            {
-                "rssFtpUrlInvalid"
+            } else if address.trim().is_empty() {
+                "rssUrlHint"
             } else {
-                "rssDesktopSourceHint"
+                "webChangeUrlErrInvalidUrl"
             };
             let input = Input::new(&self.url).control(cx).w_full().disabled(busy);
-            let action = if builtin && (kind.local() || kind == Kind::Invalid) {
+            let action = if cfg!(target_os = "macos")
+                && builtin
+                && (kind.local() || kind == Kind::Invalid)
+            {
                 Button::new("rss-pick-input")
                     .outline()
                     .icon(FluxIcon::FolderOpen)
@@ -144,10 +143,12 @@ impl Editor {
             };
             body = body.child(form_field(
                 self.t(
-                    if builtin {
+                    if !builtin {
+                        "rssProviderUrlLabel"
+                    } else if cfg!(target_os = "macos") {
                         "rssSourceAddress"
                     } else {
-                        "rssProviderUrlLabel"
+                        "rssUrlLabel"
                     },
                     cx,
                 ),
@@ -193,7 +194,7 @@ impl Editor {
                 cx,
             ));
         }
-        if !bound && (kind == Kind::Invalid || kind.local()) {
+        if cfg!(target_os = "macos") && !bound && (kind == Kind::Invalid || kind.local()) {
             body = body.child(self.folder_choices(cx));
         }
         if kind.directory() {

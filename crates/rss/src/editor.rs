@@ -178,7 +178,7 @@ impl Editor {
             if cfg!(target_os = "macos") {
                 "rssRemoteAddressHint"
             } else {
-                "rssDesktopAddressHint"
+                "rssUrlHint"
             },
             cx,
         );
@@ -314,7 +314,7 @@ impl Editor {
         cx.on_release(|this: &mut Self, cx| this.discard_temporary(cx))
             .detach();
         cx.observe(&translator, |_, _, cx| cx.notify()).detach();
-        let directory = Directory::new(source);
+        let directory = Directory::new(source.filter(|_| cfg!(target_os = "macos")));
         let provider_id =
             match normalize_provider_id(source.map_or("", |s| s.provider_id.as_str())) {
                 id if directory_provider(id) => BUILTIN_PROVIDER_ID,
@@ -488,8 +488,10 @@ impl Editor {
             self.fail(
                 if kind.local() {
                     "rssFolderUnavailable"
-                } else {
+                } else if cfg!(target_os = "macos") {
                     "rssSourceInvalid"
+                } else {
+                    "webChangeUrlErrInvalidUrl"
                 },
                 cx,
             );

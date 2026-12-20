@@ -391,6 +391,7 @@ pub enum ActorOperation {
         synced_position: Option<i32>,
     },
     RssReorder(Vec<String>),
+    RssDisable(String),
     RssDelete {
         sync_only: bool,
         source_id: String,
@@ -2533,6 +2534,15 @@ async fn execute_operation(
                 engine.manager.schedule_rss_refresh(&id);
             }
             return Ok(ActorResult::Boolean(updated));
+        }
+        ActorOperation::RssDisable(id) => {
+            let disabled = engine
+                .manager
+                .rss
+                .disable_source(&id)
+                .await
+                .map_err(|error| ActorError::Operation(format!("{error:#}")))?;
+            return Ok(ActorResult::Boolean(disabled));
         }
         ActorOperation::RssReorder(source_ids) => {
             if !engine

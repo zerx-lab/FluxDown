@@ -489,12 +489,11 @@ impl Db {
         }
         Ok(updated)
     }
-    pub(crate) async fn ftp_task_login(
+    pub(crate) async fn ftp_task_subscription(
         &self,
         task: &str,
         url: &str,
-        proxy: &crate::proxy_config::ProxyConfig,
-    ) -> Result<Option<(String, String)>, String> {
+    ) -> Result<Option<FtpSubscription>, String> {
         let row:Option<(String,String,String,String)>=sqlx::query_as("SELECT credential_ref,original_url,directory_url,version_id FROM subscription_tasks WHERE task_id=$1").bind(task).fetch_optional(self.pool()).await.map_err(|_|STORAGE)?;
         let Some((id, original, directory, version)) = row else {
             return Ok(None);
@@ -508,23 +507,39 @@ impl Db {
             Some(self.login(&id, &directory).await?)
         };
         let parent = crate::ftp_downloader::entry_parent(&directory, url, true).ok_or(DENIED)?;
+        Ok(Some(FtpSubscription {
+            parent,
+            version,
+            login,
+        }))
+    }
+}
+
+pub(crate) struct FtpSubscription {
+    parent: String,
+    version: String,
+    pub(crate) login: Option<(String, String)>,
+}
+
+impl FtpSubscription {
+    pub(crate) async fn matches(
+        &self,
+        url: &str,
+        proxy: &crate::proxy_config::ProxyConfig,
+    ) -> Result<bool, String> {
         let entries = crate::ftp_downloader::list_directory(
-            &parent,
+            &self.parent,
             proxy.is_active().then(|| proxy.clone()),
-            login.clone(),
+            self.login.clone(),
             false,
         )
         .await?;
-        if !entries
+        Ok(entries
             .iter()
-            .any(|entry| entry.url == url && ftp_version(entry) == version)
-        {
-            return Err("FTP file changed since discovery".into());
-        }
-        Ok(login)
+            .any(|entry| entry.url == url && ftp_version(entry) == self.version))
     }
 }
-fn ftp_version(f: &crate::ftp_downloader::FtpEntry) -> String {
+pub(crate) fn ftp_version(f: &crate::ftp_downloader::FtpEntry) -> String {
     digest(format!("{}\0{}\0{}", f.url, f.identity, f.revision).as_bytes())
 }
 #[cfg(test)]

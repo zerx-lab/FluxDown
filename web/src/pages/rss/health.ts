@@ -20,6 +20,16 @@ export interface DiagnosisTarget {
   createdAt: string
 }
 
+export function canDisableSource(
+  { snapshot, connection, hello }: RpcState,
+  instanceId: string | undefined,
+  { sourceId, updatedAt }: Pick<RssSourceDto, 'sourceId' | 'updatedAt'>,
+): boolean {
+  return connection.phase === 'ready' && !!snapshot?.daemonConnected && hello?.instanceId === instanceId &&
+    snapshot.daemon.rssSources.some((source) =>
+      source.sourceId === sourceId && source.updatedAt === updatedAt && source.enabled)
+}
+
 export function canDiagnose(hello: ServiceHello | null) {
   return !!hello?.instanceId && hello.capabilities?.includes(CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS)
 }

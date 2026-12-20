@@ -1125,63 +1125,26 @@ impl GatewayService {
             | method::DAEMON_RSS_VALIDATE
             | method::DAEMON_RSS_CREATE_SOURCE
             | method::DAEMON_RSS_UPDATE_SOURCE => {
-                let desktop = !self.server_mode
+                let desktop = cfg!(target_os = "macos")
+                    && !self.server_mode
                     && session.allow_local_platform
-                    && matches!(session.auth.credential(), RpcCredential::Agent)
-                    && cfg!(any(target_os = "macos", target_os = "linux", windows));
-                if !desktop
-                    && matches!(
-                        request.method.as_str(),
-                        method::AGENT_SUBSCRIPTION_AUTHORIZE | method::AGENT_SUBSCRIPTION_REVOKE
-                    )
-                {
-                    return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
-                }
+                    && matches!(session.auth.credential(), RpcCredential::Agent);
+                let server = cfg!(target_os = "linux")
+                    && self.server_mode
+                    && !matches!(session.auth.credential(), RpcCredential::Device { .. });
                 let mut params = request.params.unwrap_or_else(|| serde_json::json!({}));
-                if let Some(obj) = params.as_object_mut() {
-                    obj.remove("_subscriptionSession");
-                    obj.remove("_remoteSession");
-                    let remote = (desktop && cfg!(target_os = "macos"))
-                        || (self.server_mode
-                            && cfg!(target_os = "linux")
-                            && !matches!(session.auth.credential(), RpcCredential::Device { .. }));
-                    if remote && request.method == method::AGENT_SUBSCRIPTION_CREDENTIAL {
-                        obj.insert(
-                            "_remoteSession".into(),
-                            serde_json::json!(session.subscription_session),
-                        );
-                    }
-                    if !remote
-                        && (matches!(
-                            obj.get("providerId")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::trim),
-                            Some("fluxdown.dav" | "fluxdown.sftp" | "fluxdown.ftps")
-                        ) || (request.method == method::AGENT_SUBSCRIPTION_CREDENTIAL
-                            && obj
-                                .get("url")
-                                .and_then(serde_json::Value::as_str)
-                                .is_some_and(|s| !s.to_ascii_lowercase().starts_with("ftp://"))))
-                    {
-                        return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
-                    }
-                    if request.method == method::DAEMON_RSS_VALIDATE
-                        && !crate::api_host::supports_feed_discovery(self.server_mode)
-                    {
-                        if obj.get("discoveryPage").is_some_and(|page| !page.is_null()) {
-                            return Err(RpcErrorData::new(
-                                ApplicationErrorCode::Unsupported,
-                                false,
-                            ));
-                        }
-                        obj.remove("discover");
-                    }
-                    if desktop {
-                        obj.insert(
-                            "_subscriptionSession".into(),
-                            serde_json::json!(session.subscription_session),
-                        );
-                    }
+                let obj = subscription_params(&mut params, &request.method, desktop, server)?;
+                if request.method == method::AGENT_SUBSCRIPTION_CREDENTIAL {
+                    obj.insert(
+                        "_remoteSession".into(),
+                        serde_json::json!(session.subscription_session),
+                    );
+                }
+                if desktop {
+                    obj.insert(
+                        "_subscriptionSession".into(),
+                        serde_json::json!(session.subscription_session),
+                    );
                 }
                 let mut result = self
                     .daemon
@@ -2409,6 +2372,40 @@ fn sound_preview_error(error: crate::sound::PreviewError) -> RpcErrorData {
                 .with_reason(fluxdown_protocol::ErrorReason::SoundUnplayable)
         }
     }
+}
+
+fn subscription_params<'a>(
+    params: &'a mut serde_json::Value,
+    name: &str,
+    desktop: bool,
+    server: bool,
+) -> Result<&'a mut serde_json::Map<String, serde_json::Value>, RpcErrorData> {
+    let obj = params
+        .as_object_mut()
+        .ok_or_else(|| invalid_field("params"))?;
+    obj.remove("_subscriptionSession");
+    obj.remove("_remoteSession");
+    let local_grant = matches!(
+        name,
+        method::AGENT_SUBSCRIPTION_AUTHORIZE | method::AGENT_SUBSCRIPTION_REVOKE
+    );
+    let directory = matches!(
+        name,
+        method::AGENT_SUBSCRIPTION_CREDENTIAL | method::AGENT_SUBSCRIPTION_FOLDERS
+    ) || obj
+        .get("providerId")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(crate::api_host::directory_provider);
+    if (!desktop && local_grant) || (!desktop && !server && directory) {
+        return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
+    }
+    if name == method::DAEMON_RSS_VALIDATE && !desktop && !server {
+        if obj.get("discoveryPage").is_some_and(|page| !page.is_null()) {
+            return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
+        }
+        obj.remove("discover");
+    }
+    Ok(obj)
 }
 
 fn invalid_field(field: &str) -> RpcErrorData {
@@ -4051,6 +4048,38 @@ mod tests {
         GatewayService, GatewayShell, Lane, ensure_exposed_auth_token, lane_for,
         load_or_create_bearer,
     };
+    #[test]
+    fn subscription_parameters_require_named_fields_and_an_authorized_host() {
+        use super::{method, subscription_params};
+        for name in [
+            method::DAEMON_RSS_VALIDATE,
+            method::DAEMON_RSS_CREATE_SOURCE,
+            method::DAEMON_RSS_UPDATE_SOURCE,
+        ] {
+            let mut array = serde_json::json!(["fluxdown.ftp", "ftp://example.test/"]);
+            assert!(subscription_params(&mut array, name, true, false).is_err());
+            for provider in [
+                "fluxdown.ftp",
+                "fluxdown.folder",
+                "fluxdown.sftp",
+                "fluxdown.dav",
+                "fluxdown.ftps",
+            ] {
+                let mut params = serde_json::json!({"providerId": provider, "_subscriptionSession":"fake", "_remoteSession":"fake"});
+                assert!(subscription_params(&mut params, name, false, false).is_err());
+                assert!(subscription_params(&mut params, name, false, true).is_ok());
+                assert_eq!(params, serde_json::json!({"providerId":provider}));
+            }
+        }
+        let mut feed = serde_json::json!({"url":"https://example.test/rss", "discover":true});
+        assert!(subscription_params(&mut feed, method::DAEMON_RSS_VALIDATE, false, false).is_ok());
+        assert!(feed.get("discover").is_none());
+        assert!(
+            subscription_params(&mut feed, method::AGENT_SUBSCRIPTION_AUTHORIZE, false, true)
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn service_bearer_is_exact_stable_and_private() {
         let dir = std::env::temp_dir().join(format!(

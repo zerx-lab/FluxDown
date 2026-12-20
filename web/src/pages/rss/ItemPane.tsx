@@ -2,8 +2,8 @@
 // 「选择可见」+ 批量条 / 虚拟列表 / 空状态。桌面批量按钮在「选择可见」行内；
 // 移动端批量条吸在内容区底部（内容区之下就是底部标签栏，天然避开）。
 
-import { ArrowUpDown, Check, CircleAlert, RotateCw, Rss, Search, Settings, Trash2 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { ArrowUpDown, Check, CircleAlert, Power, RotateCw, Rss, Search, Settings, Trash2 } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useT } from '../../i18n'
 import { cn } from '../../lib/cn'
@@ -11,7 +11,7 @@ import { RSS_ITEM_STATUS, rpc, rpcStore, useRpcSelector } from '../../lib/rpc'
 import type { RssItemDto, RssSourceDto, ServiceHello } from '../../lib/rpc'
 import { Button, Checkbox, Dialog, DialogFooter, EmptyState, Icon, Input, Tooltip, confirmDialog } from '../../ui'
 import { TaskDiagnosticSurface } from '../../shell/DiagnosticSurface'
-import { canDiagnose, failedTaskCreatedAt, matchesDiagnosis, type DiagnosisTarget } from './health'
+import { canDiagnose, canDisableSource, failedTaskCreatedAt, matchesDiagnosis, type DiagnosisTarget } from './health'
 import { sourceDisplayName } from './filter'
 import { PathText } from '../../ui/PathText'
 import { BUILTIN_PROVIDER_ID, FOLDER_PROVIDER_ID, isDirectoryProvider, isRemoteProvider, normalizeProviderId, remoteLabel } from './provider'
@@ -83,6 +83,14 @@ export function ItemPane({
   const state: RssItemsState = useRssItems(source, stale, !!healthHost)
   const { items, selected, busy, refreshBusy, readBusy } = state
   const [deleteBusy, setDeleteBusy] = useState(false)
+  const instanceId = useRpcSelector((snapshot) => snapshot.hello?.instanceId)
+  const [disableState, setDisableState] = useState<'idle' | 'busy' | 'failed'>('idle')
+  const disableBusy = disableState === 'busy'
+  const pendingDisable = useRef<symbol | null>(null)
+  useEffect(() => {
+    if (stale || !source.enabled) setDisableState('idle')
+    return () => { pendingDisable.current = null }
+  }, [stale, source.enabled])
   const [imageItem, setImageItem] = useState<RssItemDto | null>(null)
   const [target, setTarget] = useState<DiagnosisTarget>()
   const createdAt = useRpcSelector((snapshot) => target && failedTaskCreatedAt(snapshot, target))
@@ -129,10 +137,27 @@ export function ItemPane({
   const providerLabel = providerId === FOLDER_PROVIDER_ID ? 'rssFolderAuthorized' : isRemoteProvider(providerId)
     ? remoteLabel(providerId, source.url) : providerId === BUILTIN_PROVIDER_ID ? 'rssSourceFeed' : 'rssSourcePlugin'
   const name = sourceDisplayName(source)
-  const error = stale ? t('localServiceDisconnected') : state.actionError
+  const error = stale ? t('localServiceDisconnected')
+    : disableState === 'failed' && source.enabled ? t('localServiceActionFailed') : state.actionError
+
+  const disable = async () => {
+    if (stale || deleteBusy || pendingDisable.current || !canDisableSource(rpcStore.peek(), instanceId, source)) return
+    const request = Symbol()
+    pendingDisable.current = request
+    setDisableState('busy')
+    let ok: boolean
+    try {
+      ok = (await rpc.daemon.rss.disableSource({ sourceId: source.sourceId })).ok
+    } catch {
+      ok = false
+    }
+    if (pendingDisable.current !== request) return
+    pendingDisable.current = null
+    setDisableState(!ok && canDisableSource(rpcStore.peek(), instanceId, source) ? 'failed' : 'idle')
+  }
 
   const confirmDelete = async () => {
-    if (stale || deleteBusy) return
+    if (stale || deleteBusy || pendingDisable.current) return
     const title = t('rssDeleteSource')
     const ok = await confirmDialog({ title, description: t('rssDeleteConfirmDesc', { name }), okLabel: title, intent: 'destructive' })
     if (!ok) return
@@ -175,7 +200,7 @@ export function ItemPane({
               <Button variant="outline" disabled={stale || refreshBusy} onClick={() => void (state.loadError ? state.reload() : state.refresh())}>
                 {t('rssEmptyRetry')}
               </Button>
-              <Button variant="outline" disabled={stale} onClick={() => onEdit(source)}>
+              <Button variant="outline" disabled={stale || disableBusy} onClick={() => onEdit(source)}>
                 {t('rssCheckConfig')}
               </Button>
             </div>
@@ -235,19 +260,33 @@ export function ItemPane({
               iconOnly
               aria-label={t('rssManageTitle')}
               className="text-muted-foreground hover:text-foreground"
-              disabled={stale}
+              disabled={stale || disableBusy}
               onClick={() => onEdit(source)}
             >
               <Icon icon={Settings} size="md" />
             </Button>
           </Tooltip>
+          {source.enabled && (
+            <Tooltip content={t('rssDisableSource')}>
+              <Button
+                variant="ghost"
+                iconOnly
+                aria-label={t('rssDisableSource')}
+                aria-busy={disableBusy}
+                disabled={stale || deleteBusy || disableBusy}
+                onClick={() => void disable()}
+              >
+                <Icon icon={Power} size="md" />
+              </Button>
+            </Tooltip>
+          )}
           <Tooltip content={t('rssDeleteSource')}>
             <Button
               variant="ghost"
               iconOnly
               aria-label={t('rssDeleteSource')}
               className="text-destructive"
-              disabled={stale || deleteBusy}
+              disabled={stale || deleteBusy || disableBusy}
               onClick={() => void confirmDelete()}
             >
               <Icon icon={Trash2} size="md" />

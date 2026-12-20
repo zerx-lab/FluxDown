@@ -119,6 +119,7 @@ object HostMethod {
     const val daemonRssGetImage = "daemon.rss.getImage"
     const val daemonRssCreateSource = "daemon.rss.createSource"
     const val daemonRssUpdateSource = "daemon.rss.updateSource"
+    const val daemonRssDisableSource = "daemon.rss.disableSource"
     const val daemonRssDeleteSource = "daemon.rss.deleteSource"
     const val daemonRssRefreshSource = "daemon.rss.refreshSource"
     const val daemonRssItemAction = "daemon.rss.itemAction"

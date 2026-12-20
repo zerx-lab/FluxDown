@@ -29,19 +29,6 @@ pub(crate) async fn configure(
     source: &RssSourceInfo,
 ) -> Result<(), DbError> {
     let id = &source.source_id;
-    if !is_local(&source.provider_id) {
-        let removed = sqlx::query("DELETE FROM subscription_scopes WHERE source_id = $1")
-            .bind(id)
-            .execute(&mut **tx)
-            .await?;
-        if removed.rows_affected() != 0 {
-            clear_members(tx, id).await?;
-        }
-        return Ok(());
-    }
-    let recursive = Config::parse(&source.provider_config)
-        .map_err(DbError::InvalidConfig)?
-        .recursive;
     let previous = sqlx::query_as::<_, (String, String, i32)>(
         "SELECT r.provider_id, r.url, COALESCE(s.recursive_enabled, -1) FROM rss_sources r \
          LEFT JOIN subscription_scopes s ON s.source_id = r.id WHERE r.id = $1",
@@ -49,6 +36,33 @@ pub(crate) async fn configure(
     .bind(id)
     .fetch_optional(&mut **tx)
     .await?;
+    if !is_local(&source.provider_id) {
+        if let Some((provider, _, scope)) = previous {
+            // Removing the scope makes every New row dispatchable, even children
+            // missing from the latest listing. Legacy directories had no scope.
+            if scope != -1 || is_local(&provider) {
+                sqlx::query(
+                    "UPDATE rss_items SET status = $2, reason = $3 WHERE source_id = $1 AND status = 0",
+                )
+                .bind(id)
+                .bind(RssItemStatus::SeedSkipped.as_i32())
+                .bind(REASON_SEED_SKIPPED)
+                .execute(&mut **tx)
+                .await?;
+            }
+            if scope != -1 {
+                clear_members(tx, id).await?;
+                sqlx::query("DELETE FROM subscription_scopes WHERE source_id = $1")
+                    .bind(id)
+                    .execute(&mut **tx)
+                    .await?;
+            }
+        }
+        return Ok(());
+    }
+    let recursive = Config::parse(&source.provider_config)
+        .map_err(DbError::InvalidConfig)?
+        .recursive;
     let same_root = previous
         .as_ref()
         .is_some_and(|(provider, url, _)| *provider == source.provider_id && *url == source.url);
@@ -275,6 +289,51 @@ mod tests {
         listing(&db, &tree, &[]).await?;
         assert!(pending(&db).await?.is_empty());
         assert!(known(&db, "s", &items).await?.contains("z"));
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn switching_to_feed_retires_directory_backlog_atomically() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let tree = source(true);
+        db.insert_rss_source(&tree).await?;
+        sqlx::query(
+            "INSERT INTO rss_items (source_id, guid, status) VALUES \
+             ('s','root',0), ('s','child',0), ('s','done',1)",
+        )
+        .execute(db.pool())
+        .await?;
+        listing(&db, &tree, &[item("root", false), item("child", true)]).await?;
+        db.update_rss_source(&source(false), None).await?;
+        let feed = RssSourceInfo {
+            source_id: "s".into(),
+            provider_id: crate::rss::RSS_PROVIDER_ID.into(),
+            url: "https://example.org/feed".into(),
+            ..Default::default()
+        };
+        let mut tx = db.pool().begin().await?;
+        configure(&mut tx, &feed).await?;
+        tx.rollback().await?;
+        assert_eq!(pending(&db).await?, ["root"]);
+
+        db.update_rss_source(&feed, None).await?;
+        assert!(pending(&db).await?.is_empty());
+        for guid in ["root", "child"] {
+            assert_eq!(
+                db.rss_item("s", guid).await?.map(|item| item.status),
+                Some(RssItemStatus::SeedSkipped)
+            );
+        }
+        assert_eq!(
+            db.rss_item("s", "done").await?.map(|item| item.status),
+            Some(RssItemStatus::Downloaded)
+        );
+        sqlx::query("INSERT INTO rss_items (source_id, guid) VALUES ('s','fresh')")
+            .execute(db.pool())
+            .await?;
+        db.update_rss_source(&feed, None).await?;
+        assert_eq!(pending(&db).await?, ["fresh"]);
         db.close().await;
         Ok(())
     }

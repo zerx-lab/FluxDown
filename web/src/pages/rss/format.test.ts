@@ -55,6 +55,17 @@ test('failed attempts never replace the successful timestamp and successful reco
   expect(recovered.includes('rssFailedTimes')).toBe(false)
 })
 
+test('disabling a failed subscription replaces scheduled activity but preserves its failure history', () => {
+  const source = { enabled: false, providerId: 'fluxdown.sftp', lastError: 'remoteAuth', failCount: 2, autoDownload: true } as RssSourceDto
+  const line = sourceStatusLine((key) => key, source, false, 120, 'updatedAt')
+  expect(line.startsWith('rssSourceDisabled · ')).toBe(true)
+  expect(line.includes('remoteErrorAuth')).toBe(true)
+  expect(line.includes('rssEveryMinutes')).toBe(false)
+  expect(line.includes('rssAutoDownloadOn')).toBe(false)
+  const enabled = sourceStatusLine((key) => key, { ...source, enabled: true }, false, 120)
+  expect(enabled.includes('rssEveryMinutes')).toBe(true)
+})
+
 test('legacy directory enqueue failures are not torrent download or task failures', () => {
   expect(reasonKey('torrent_fetch_failed', true)).toBe('rssDirectoryTaskFailed')
   expect(reasonKey('torrent_fetch_failed', false)).toBe('rssReasonTorrentFetchFailed')
