@@ -9,10 +9,16 @@ import com.fluxdown.core.host.HostSnapshot
 import com.fluxdown.core.model.HostInfo
 import com.fluxdown.core.model.RuntimeStats
 import com.fluxdown.core.model.Segment
+import com.fluxdown.core.model.Queue
 import com.fluxdown.core.model.QueueOrderEntry
 import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskRuntime
 import com.fluxdown.core.model.TaskStatus
+import com.fluxdown.core.protocol.DiagnosticQueueWatch
+import com.fluxdown.core.protocol.DownloadReport
+import com.fluxdown.core.protocol.jsonObject
+import com.fluxdown.core.protocol.HostSection
+import com.fluxdown.core.protocol.downloadContext
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -68,6 +74,172 @@ class HostStoreTest {
         assertFalse(refreshed.isCompleted)
         s.apply(current)
         assertEquals(Connection.Live, withTimeout(1_000) { refreshed.await() }.connection)
+    }
+
+    @Test
+    fun daemonReconnectRetiresBothScopesWithoutWakingSnapshotWaiters() = runTest {
+        val s = store()
+        s.apply(snapshot(task("a", TaskStatus.Downloading)))
+        val before = s.state.value
+        s.apply(HostSignal.Event(HostEvent.DaemonConnectionChanged(false)))
+        val disconnected = s.state.value
+        s.apply(HostSignal.Event(HostEvent.DaemonConnectionChanged(true)))
+        val after = s.state.value
+        assertEquals(Connection.Live, disconnected.connection)
+        assertEquals(before.snapshotGeneration, after.snapshotGeneration)
+        for (id in listOf(null, "a")) {
+            assertFalse(before.downloadContext(id) == disconnected.downloadContext(id))
+            assertFalse(disconnected.downloadContext(id) == after.downloadContext(id))
+            assertFalse(before.downloadContext(id) == after.downloadContext(id))
+        }
+    }
+
+    @Test
+    fun onlyChangedEffectiveGameLimitRetiresDiagnosticsEvenAcrossFastReverts() = runTest {
+        val s = store()
+        s.apply(snapshot(task("a", TaskStatus.Downloading)))
+        val before = s.state.value
+        fun limit(value: String) = HostSignal.Event(HostEvent.SectionChanged(HostSection.agentGameMode, value))
+        s.apply(limit("0"))
+        assertEquals(before.downloadContext("a"), s.state.value.downloadContext("a"))
+        s.apply(limit("18446744073709551615"))
+        val limited = s.state.value
+        assertFalse(before.downloadContext(null) == limited.downloadContext(null))
+        s.apply(limit("18446744073709551615"))
+        assertEquals(limited.downloadContext("a"), s.state.value.downloadContext("a"))
+        s.apply(limit("0"))
+        assertFalse(before.downloadContext("a") == s.state.value.downloadContext("a"))
+    }
+
+    @Test
+    fun queueChangesRetireOnlyRelevantReviewsEvenWhenRevertedBeforePublication() = runTest {
+        val s = store()
+        val original = task("a", TaskStatus.Pending).copy(queueId = "first")
+        s.apply(snapshot(original))
+        val first = Queue("first", "one")
+        val other = Queue("other", "two", speedLimitKbps = 1)
+        fun queues(vararg rows: Queue) = s.apply(HostSignal.Event(HostEvent.QueuesChanged(rows.toList())))
+        queues(first, other)
+        val environment = DiagnosticQueueWatch(null)
+        val target = DiagnosticQueueWatch("a")
+        val stopEnvironment = s.watchDiagnosticQueues(environment)
+        val stopTarget = s.watchDiagnosticQueues(target)
+        queues(other.copy(speedLimitKbps = 2, maxConcurrent = 3), first.copy(name = "renamed", uploadLimitKbps = 2))
+        assertEquals(0L, environment.revision.value)
+        assertEquals(0L, target.revision.value)
+        queues(first, other.copy(isRunning = false, scheduleEnabled = true))
+        queues(first, other)
+        assertEquals(2L, environment.revision.value)
+        assertEquals(0L, target.revision.value)
+        for (changed in listOf(
+            first.copy(isRunning = false), first.copy(maxConcurrent = 3),
+            first.copy(scheduleEnabled = true), first.copy(speedLimitKbps = 1),
+        )) {
+            val before = target.revision.value
+            queues(changed, other)
+            queues(first, other)
+            assertEquals(before + 2, target.revision.value)
+        }
+        val before = target.revision.value
+        queues(other)
+        queues(first, other)
+        assertEquals(before + 2, target.revision.value)
+        val counts = environment.revision.value
+        s.apply(HostSignal.Event(HostEvent.TaskChanged(original.copy(queueId = "other"))))
+        s.apply(HostSignal.Event(HostEvent.TaskChanged(original)))
+        assertEquals(before + 4, target.revision.value)
+        assertEquals(counts, environment.revision.value)
+        stopTarget()
+        stopEnvironment()
+        queues(first.copy(isRunning = false))
+        assertEquals(before + 4, target.revision.value)
+        assertEquals(counts, environment.revision.value)
+    }
+
+    @Test
+    fun onlyDisplayedWaitingRankChangesRetireATicketIncludingIndirectMoves() = runTest {
+        val s = store()
+        val original = task("a", TaskStatus.Pending).copy(queueId = "q")
+        s.apply(snapshot(original))
+        val a = QueueOrderEntry("a", 20)
+        val b = QueueOrderEntry("b", 10)
+        fun order(vararg entries: QueueOrderEntry) =
+            s.apply(HostSignal.Event(HostEvent.QueuePositionsChanged(entries.toList())))
+        fun delta(removed: List<String>, added: List<QueueOrderEntry>) =
+            s.apply(HostSignal.Event(HostEvent.QueueOrderChanged(removed, added)))
+        order(b, a)
+        val environment = DiagnosticQueueWatch(null)
+        val target = DiagnosticQueueWatch("a")
+        val stopEnvironment = s.watchDiagnosticQueues(environment)
+        val stopTarget = s.watchDiagnosticQueues(target)
+        fun finding(code: String) = target.observe(requireNotNull(DownloadReport.decode(
+            jsonObject("taskId" to "a", "reportId" to "r", "findings" to listOf(
+                jsonObject("code" to code, "level" to "info", "layer" to "task"),
+            )), "a",
+        ) { true }))
+        finding("queuePosition")
+        delta(emptyList(), listOf(QueueOrderEntry("c", 30)))
+        order(b, a.copy(order = 25))
+        assertEquals(0L, target.revision.value)
+        delta(listOf("b"), emptyList())
+        delta(emptyList(), listOf(b))
+        assertEquals(2L, target.revision.value)
+        finding("scheduled")
+        order(a)
+        assertEquals(2L, target.revision.value)
+        finding("queued")
+        order(b, a)
+        assertEquals(3L, target.revision.value)
+        s.apply(HostSignal.Event(HostEvent.QueuesChanged(listOf(Queue("q", "queue", isRunning = false)))))
+        val stopped = target.revision.value
+        val counts = environment.revision.value
+        order(a)
+        assertEquals(stopped, target.revision.value)
+        assertEquals(counts, environment.revision.value)
+
+        // Queue start reuses this watcher. A predecessor leaves after host capture, before the RPC returns.
+        finding("queueStopped")
+        order(b, a)
+        s.apply(HostSignal.Event(HostEvent.QueuesChanged(listOf(Queue("q", "queue")))))
+        target.beginReport()
+        val issued = target.revision.value
+        delta(listOf("b"), emptyList())
+        assertFalse(issued == target.revision.value)
+        target.beginReport()
+        finding("scheduled")
+        val scheduled = target.revision.value
+        order(b, a)
+        assertEquals(scheduled, target.revision.value)
+        target.beginReport()
+        order(a)
+        assertFalse(scheduled == target.revision.value)
+
+        s.apply(HostSignal.Event(HostEvent.QueuesChanged(emptyList())))
+        s.apply(HostSignal.Event(HostEvent.TaskChanged(original.copy(status = TaskStatus.Downloading))))
+        val running = target.revision.value
+        order(b, a)
+        assertEquals(running, target.revision.value)
+        stopTarget()
+        stopEnvironment()
+    }
+
+    @Test
+    fun progressKeepsDirectoryAndOnlyTheChangedTargetRetiresDiagnostics() = runTest {
+        val s = store()
+        val original = task("a", TaskStatus.Downloading)
+        s.apply(snapshot(original))
+        val before = s.state.value
+        s.apply(progress("a", TaskStatus.Downloading, 99))
+        advanceUntilIdle()
+        assertEquals(before.downloadContext("a"), s.state.value.downloadContext("a"))
+        s.apply(HostSignal.Event(HostEvent.RuntimeStatsChanged(RuntimeStats(saveDir = "/default"))))
+        advanceUntilIdle()
+        val changed = s.state.value
+        assertFalse(before.downloadContext(null) == changed.downloadContext(null))
+        assertEquals(before.downloadContext("a"), changed.downloadContext("a"))
+        s.apply(HostSignal.Event(HostEvent.TaskChanged(original.copy(saveDir = "/other"))))
+        assertFalse(changed.downloadContext("a") == s.state.value.downloadContext("a"))
+        assertEquals(changed.downloadContext(null), s.state.value.downloadContext(null))
     }
 
     @Test

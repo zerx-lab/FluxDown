@@ -54,6 +54,7 @@ nonisolated enum SheetRoute: Identifiable, Hashable {
     case addHost
     /// D5：移动到队列。
     case moveToQueue([String])
+    case diagnostics(DiagnosticTask)
     /// X1–X3：引擎发起的选择请求（由 shell 依据 `HostState.selections` 排队呈现）。
     case selection(requestId: String)
     /// X4：文件已存在询问（所有待答的 `fileExists` 请求聚合在同一个 Sheet）。
@@ -72,6 +73,7 @@ nonisolated enum SheetRoute: Identifiable, Hashable {
         case .activity: "activity"
         case .addHost: "addHost"
         case let .moveToQueue(ids): "move:\(ids.joined(separator: ","))"
+        case let .diagnostics(task): "diagnostics:\(task.hostID):\(task.id):\(task.createdAt)"
         case let .selection(requestId): "selection:\(requestId)"
         case .fileConflicts: "fileConflicts"
         case .search: "search"

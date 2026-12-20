@@ -1,12 +1,11 @@
 //! Doctor：环境自检报告与就地修复。检查项 `id`/`hint`/`repair.action` 由 agent 给出。
 
 use fluxdown_protocol::{ApplicationErrorCode, DiagnosticLevel, ErrorReason, RpcErrorData};
-use fluxdown_ui_components::{ButtonVariant, FluxIcon, button, loading_button};
+use fluxdown_ui_components::{ButtonVariant, DialogIntent, FluxIcon, dialog_title, loading_button};
+use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
-use gpui::{
-    App, ClipboardItem, FontWeight, IntoElement as _, ParentElement, SharedString, Styled, div,
-};
-use gpui_component::{h_flex, v_flex};
+use gpui::{App, FontWeight, IntoElement as _, ParentElement, SharedString, Styled, Window, div};
+use gpui_component::{WindowExt as _, h_flex, v_flex};
 use serde_json::Value;
 
 use super::{SectionContext, camel};
@@ -14,18 +13,26 @@ use crate::ui::{
     SettingsPage, SettingsRow, SettingsSection, body_text, meta_text, row_loading_button,
 };
 
+mod download;
+pub(crate) use download::summary;
+
 pub(crate) fn page(ctx: &SectionContext, _cx: &mut App) -> SettingsPage {
     SettingsPage::new(
         "doctor",
-        ctx.t("settingsCatDoctor"),
-        ctx.t("settingsCatDoctorDesc"),
+        ctx.t("downloadDiagTitle"),
+        ctx.t("diagPcDesc"),
         FluxIcon::Gauge,
     )
-    .sections([SettingsSection::new()
-        .title(ctx.t("doctorTitle"))
-        .subtitle(ctx.t("doctorDesc"))
-        .row(toolbar_item(ctx))
-        .row(report_item(ctx))])
+    .sections([
+        SettingsSection::new()
+            .title(ctx.t("diagPcHost"))
+            .row(download::panel(ctx)),
+        SettingsSection::new()
+            .title(ctx.t("diagPcOther"))
+            .subtitle(ctx.t("doctorDesc"))
+            .row(toolbar_item(ctx))
+            .row(report_item(ctx)),
+    ])
 }
 
 fn toolbar_item(ctx: &SectionContext) -> SettingsRow {
@@ -33,7 +40,6 @@ fn toolbar_item(ctx: &SectionContext) -> SettingsRow {
     let translator = ctx.translator.clone();
     let run = ctx.t("doctorRun");
     let running = ctx.t("doctorRunning");
-    let copy = ctx.t("doctorCopyReport");
     let never = ctx.t("doctorNeverRun");
     SettingsRow::custom(move |disabled, _key, _window, cx: &mut App| {
         let tokens = active_theme(cx).tokens();
@@ -41,7 +47,7 @@ fn toolbar_item(ctx: &SectionContext) -> SettingsRow {
         let busy = store.read(cx).is_busy("diagnostics");
         // 修复动作同样占用 `diagnostics`，只有「运行检测」本身才让该按钮转圈。
         let running_check = store.read(cx).is_busy_untagged("diagnostics");
-        let report = store.read(cx).diagnostics().cloned();
+        let report = store.read(cx).diagnostics();
         let outcome = store
             .read(cx)
             .transient(crate::store::DOCTOR_REPAIR_OUTCOME)
@@ -68,8 +74,8 @@ fn toolbar_item(ctx: &SectionContext) -> SettingsRow {
             },
         );
         let run_store = store.clone();
-        let copy_report = report.clone();
-        let copy_translator = translator.clone();
+        let confirm_translator = translator.clone();
+        let session = store.read(cx).download_diag.session;
         h_flex()
             .w_full()
             .items_center()
@@ -95,43 +101,42 @@ fn toolbar_item(ctx: &SectionContext) -> SettingsRow {
                     })),
             )
             .child(
-                h_flex()
-                    .gap(tokens.spacing.sm)
-                    .child(
-                        button("doctor-copy", copy.clone(), ButtonVariant::Secondary, cx)
-                            .disabled(disabled || copy_report.is_none())
-                            .on_click(move |_, _, cx| {
-                                if let Some(report) = &copy_report {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        render_report(report, &copy_translator),
-                                    ));
-                                }
-                            }),
+                h_flex().gap(tokens.spacing.sm).child(
+                    loading_button(
+                        "doctor-run",
+                        if running_check {
+                            running.clone()
+                        } else {
+                            run.clone()
+                        },
+                        ButtonVariant::Primary,
+                        running_check,
+                        cx,
                     )
-                    .child(
-                        loading_button(
-                            "doctor-run",
-                            if running_check {
-                                running.clone()
-                            } else {
-                                run.clone()
-                            },
-                            ButtonVariant::Primary,
-                            running_check,
-                            cx,
-                        )
-                        .disabled(disabled || busy)
-                        .on_click(move |_, _, cx| {
-                            run_store.update(cx, |store, cx| {
+                    .disabled(disabled || busy)
+                    .on_click(move |_, window, cx| {
+                        let store = run_store.clone();
+                        confirm_environment(&confirm_translator, None, window, cx, move |cx| {
+                            store.update(cx, |store, cx| {
+                                if store.download_diag.session != session
+                                    || store.is_busy("diagnostics")
+                                {
+                                    return;
+                                }
                                 store.clear_repair_outcome(cx);
                                 store.run_diagnostics(cx);
                             });
-                        }),
-                    ),
+                        });
+                    }),
+                ),
             )
             .into_any_element()
     })
-    .keywords([ctx.t("doctorRun"), ctx.t("doctorCopyReport")])
+    .keywords([
+        ctx.t("doctorRun"),
+        ctx.t("doctorTitle"),
+        ctx.t("settingsCatDoctor"),
+    ])
 }
 
 fn report_item(ctx: &SectionContext) -> SettingsRow {
@@ -141,7 +146,7 @@ fn report_item(ctx: &SectionContext) -> SettingsRow {
         let theme = active_theme(cx);
         let tokens = theme.tokens();
         let extended = theme.extended().colors;
-        let Some(report) = store.read(cx).diagnostics().cloned() else {
+        let Some(report) = store.read(cx).diagnostics() else {
             return div().into_any_element();
         };
         let busy = store.read(cx).is_busy("diagnostics");
@@ -204,6 +209,13 @@ fn report_item(ctx: &SectionContext) -> SettingsRow {
                 let action_key = format!("doctorAction{}", camel(&repair.action));
                 let label = SharedString::from(translator.text(&action_key).to_owned());
                 let repair_store = store.clone();
+                let confirm_translator = translator.clone();
+                let confirm_label = if repair.target.is_empty() {
+                    label.clone()
+                } else {
+                    SharedString::from(format!("{label} · {}", repair.target))
+                };
+                let session = store.read(cx).download_diag.session;
                 let params = repair.clone();
                 // 同名队列 / RSS 源 / 分类会产生相同的 id·target，按行序区分按钮与忙碌标签。
                 let tag = SharedString::from(format!("{index}-{}-{}", check.id, check.target));
@@ -217,13 +229,27 @@ fn report_item(ctx: &SectionContext) -> SettingsRow {
                         cx,
                     )
                     .disabled(disabled || busy)
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         let params = params.clone();
                         let tag = tag.clone();
-                        repair_store.update(cx, |store, cx| {
-                            store.repair_diagnostics(params, cx);
-                            store.tag_busy("diagnostics", tag);
-                        });
+                        let store = repair_store.clone();
+                        confirm_environment(
+                            &confirm_translator,
+                            Some(confirm_label.clone()),
+                            window,
+                            cx,
+                            move |cx| {
+                                store.update(cx, |store, cx| {
+                                    if store.download_diag.session != session
+                                        || store.is_busy("diagnostics")
+                                    {
+                                        return;
+                                    }
+                                    store.repair_diagnostics(params.clone(), cx);
+                                    store.tag_busy("diagnostics", tag.clone());
+                                });
+                            },
+                        );
                     }),
                 );
             }
@@ -264,37 +290,38 @@ pub(crate) fn repair_outcome(
     }
 }
 
-/// 纯文本报告（供复制到反馈）。
-fn render_report(
-    report: &fluxdown_protocol::DiagnosticsReportDto,
-    translator: &fluxdown_ui_i18n::Translator,
-) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "FluxDown {} · {} · {}\nagent data dir: {}\ndaemon connected: {}\n\n",
-        report.app_version,
-        report.platform,
-        report.generated_at_unix_ms,
-        report.agent_data_dir,
-        report.daemon_connected
-    ));
-    for check in &report.checks {
-        let level = match check.level {
-            DiagnosticLevel::Ok => "OK",
-            DiagnosticLevel::Warn => "WARN",
-            DiagnosticLevel::Error => "ERROR",
-            DiagnosticLevel::Info => "INFO",
-        };
-        let label_key = format!("doctorCheck{}", camel(&check.id));
-        let label = translator.text(&label_key);
-        out.push_str(&format!("[{level}] {label}"));
-        if !check.target.is_empty() {
-            out.push_str(&format!(" ({})", check.target));
-        }
-        out.push_str(&format!(": {}\n", check.detail));
-        if !check.hint.is_empty() {
-            out.push_str(&format!("  hint: {}\n", check.hint));
-        }
-    }
-    out
+fn confirm_environment(
+    translator: &Translator,
+    action: Option<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+    confirmed: impl Fn(&mut App) + 'static,
+) {
+    let description = translator
+        .text(if action.is_some() {
+            "diagPcRepair"
+        } else {
+            "diagPcLegacy"
+        })
+        .to_owned();
+    let title = action.unwrap_or_else(|| translator.text("doctorRun").to_owned().into());
+    let cancel = SharedString::from(translator.text("cancel").to_owned());
+    let confirm = SharedString::from(translator.text("confirm").to_owned());
+    let confirmed = std::rc::Rc::new(confirmed);
+    window.open_alert_dialog(cx, move |alert, _, cx| {
+        let confirmed = confirmed.clone();
+        alert
+            .title(dialog_title(title.clone(), cx))
+            .description(description.clone())
+            .footer(fluxdown_ui_components::dialog_footer(
+                Some(cancel.clone()),
+                confirm.clone(),
+                DialogIntent::Confirm,
+                cx,
+            ))
+            .on_ok(move |_, _, cx| {
+                confirmed(cx);
+                true
+            })
+    });
 }

@@ -15,7 +15,7 @@ nonisolated struct NotificationEvent: Equatable, Sendable {
     var kind: Kind
     var taskId: String
     var fileName: String
-    var errorMessage: String
+    var diagnosticCreatedAt: Int64?
 }
 
 /// 一次 `ingest` 的结果。
@@ -89,13 +89,14 @@ nonisolated struct NotificationTracker: Equatable, Sendable {
             case .completed:
                 if previous == nil, !Self.isFresh(task.completedAt, now: now) { continue }
                 delta.events.append(NotificationEvent(
-                    kind: .completed, taskId: task.taskId, fileName: task.fileName, errorMessage: ""
+                    kind: .completed, taskId: task.taskId, fileName: task.fileName
                 ))
             case .failed:
                 guard task.errorMessage != "deleted" else { continue }
                 if previous == nil, !Self.isFresh(task.createdAt, now: now) { continue }
                 delta.events.append(NotificationEvent(
-                    kind: .failed, taskId: task.taskId, fileName: task.fileName, errorMessage: task.errorMessage
+                    kind: .failed, taskId: task.taskId, fileName: DiagnosticTask.title(task),
+                    diagnosticCreatedAt: DiagnosticTask.allowed(task) ? task.createdAt : nil
                 ))
             default:
                 break
@@ -157,6 +158,9 @@ nonisolated enum NotificationIDs {
     static let completedOpen = "fluxdown.completed.open"
     static let completedOpenShare = "fluxdown.completed.openShare"
     static let failed = "fluxdown.failed"
+    static let failedDiagnose = "fluxdown.failed.diagnose"
+    static let actionDiagnose = "fluxdown.action.diagnose"
+    static let keyCreatedAt = "createdAt"
     static let selection = "fluxdown.selection"
     static let fileConflict = "fluxdown.fileConflict"
     static let test = "fluxdown.test"
@@ -204,12 +208,16 @@ extension NotificationSpec {
                     title: L("downloadCompleted"), body: event.fileName, category: category, userInfo: info
                 )
             case .failed:
-                let reason = TaskErrorMessage.displayText(event.errorMessage).trimmingCharacters(in: .whitespacesAndNewlines)
-                return NotificationSpec(
+                // 不把可能含签名链接 / 请求头的原始错误带到锁屏。
+                var failure = NotificationSpec(
                     identifier: "fail.\(hostID).\(event.taskId)", threadID: thread,
-                    title: L("subtitleError"), body: reason.isEmpty ? event.fileName : "\(event.fileName)\n\(reason)",
-                    category: NotificationIDs.failed, userInfo: info
+                    title: L("subtitleError"), body: event.fileName, category: NotificationIDs.failed, userInfo: info
                 )
+                if actions, let createdAt = event.diagnosticCreatedAt {
+                    failure.category = NotificationIDs.failedDiagnose
+                    failure.userInfo[NotificationIDs.keyCreatedAt] = String(createdAt)
+                }
+                return failure
             }
         case let .summary(kind, count, names):
             let tail = count > names.count ? "…" : ""
@@ -263,6 +271,7 @@ extension NotificationSpec {
 nonisolated enum NotificationIntent: Equatable, Sendable {
     case openDownloads(hostID: String)
     case openTask(taskId: String, hostID: String)
+    case diagnose(taskId: String, hostID: String, createdAt: Int64)
     case openSelection(requestId: String, hostID: String)
     case shareTask(taskId: String, hostID: String)
     case resolveDefault(requestId: String, hostID: String)
@@ -277,6 +286,10 @@ nonisolated enum NotificationIntent: Equatable, Sendable {
             if !request.isEmpty { return .openSelection(requestId: request, hostID: host) }
             if !task.isEmpty { return .openTask(taskId: task, hostID: host) }
             return .openDownloads(hostID: host)
+        case NotificationIDs.actionDiagnose:
+            guard !task.isEmpty, !host.isEmpty, let raw = userInfo[NotificationIDs.keyCreatedAt],
+                  let created = Int64(raw) else { return nil }
+            return .diagnose(taskId: task, hostID: host, createdAt: created)
         case NotificationIDs.actionShare:
             return task.isEmpty ? nil : .shareTask(taskId: task, hostID: host)
         case NotificationIDs.actionUseDefault:
@@ -289,7 +302,8 @@ nonisolated enum NotificationIntent: Equatable, Sendable {
     /// 前台展示策略：只有失败 / 选择请求在前台弹横幅（完成已经体现在列表里，前台不重复打扰）。
     static func foregroundPresentation(category: String) -> UNNotificationPresentationOptions {
         switch category {
-        case NotificationIDs.failed, NotificationIDs.selection, NotificationIDs.fileConflict, NotificationIDs.test: [.banner, .list, .sound]
+        case NotificationIDs.failed, NotificationIDs.failedDiagnose, NotificationIDs.selection, NotificationIDs.fileConflict,
+             NotificationIDs.test: [.banner, .list, .sound]
         default: []
         }
     }
@@ -386,6 +400,7 @@ final class NotificationService: NSObject {
     private func registerCategories() {
         let open = UNNotificationAction(identifier: NotificationIDs.actionOpen, title: L("mobileNotifActionOpen"), options: [.foreground])
         let share = UNNotificationAction(identifier: NotificationIDs.actionShare, title: L("mobileNotifActionShare"), options: [.foreground])
+        let diagnose = UNNotificationAction(identifier: NotificationIDs.actionDiagnose, title: L("downloadDiagTitle"), options: [.foreground])
         let useDefault = UNNotificationAction(identifier: NotificationIDs.actionUseDefault, title: L("mobileNotifActionUseDefault"), options: [])
         // 文件已存在：默认答复恒为「重命名」，按钮直接写明（同一动作标识，另一类别里用不同标题）。
         let renameDefault = UNNotificationAction(identifier: NotificationIDs.actionUseDefault, title: L("fileExistsRename"), options: [])
@@ -394,6 +409,7 @@ final class NotificationService: NSObject {
             UNNotificationCategory(identifier: NotificationIDs.completedOpen, actions: [open], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: NotificationIDs.completedOpenShare, actions: [open, share], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: NotificationIDs.failed, actions: [], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: NotificationIDs.failedDiagnose, actions: [diagnose], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: NotificationIDs.selection, actions: [useDefault], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: NotificationIDs.fileConflict, actions: [renameDefault], intentIdentifiers: [], options: []),
         ])
@@ -413,7 +429,6 @@ final class NotificationService: NSObject {
     }
 
     private func process(state: HostState, hostID: String) {
-        DiagnosticsSummary.shared.reset(ifHostIsNot: hostID)
         // 任务表分页载入中视同未就绪：空表 / 半份表不是「任务被删除 / 新出现」，丢弃基线，载入完成后静默重新播种。
         let delta = tracker.ingest(
             hostID: hostID, isLive: state.connection == .live && !state.tasksLoading, tasks: state.tasks,
@@ -538,7 +553,7 @@ final class NotificationService: NSObject {
         switch intent {
         case let .openDownloads(hostID) where !hostID.isEmpty:
             container.supersedeHostRestore()
-        case .openTask, .openSelection, .shareTask:
+        case .openTask, .diagnose, .openSelection, .shareTask:
             container.supersedeHostRestore()
         case .resolveDefault:
             await handle(intent)
@@ -558,6 +573,10 @@ final class NotificationService: NSObject {
         case let .openTask(taskId, hostID):
             guard await ensureHost(hostID) else { return }
             container.router.showTask(taskId)
+        case let .diagnose(taskId, hostID, createdAt):
+            guard await ensureHost(hostID), container.host.id == hostID else { return }
+            let target = DiagnosticTask(hostID: hostID, id: taskId, createdAt: createdAt)
+            container.router.sheet = .diagnostics(target)
         case let .openSelection(requestId, hostID):
             guard await ensureHost(hostID) else { return }
             await waitUntilLive()

@@ -247,6 +247,15 @@ impl DaemonEventHub {
         now: Instant,
     ) -> Arc<EventFrame> {
         state.accounting.apply(&event, now);
+        if let DaemonEvent::ConfigChanged(config) = &event {
+            let configured = config.values.get("default_save_dir");
+            if configured != state.snapshot.config.values.get("default_save_dir")
+                && configured.is_none_or(|path| path.trim().is_empty())
+            {
+                let dir = crate::disk_free::stats_save_dir(None);
+                set_stats_directory(&mut state.snapshot.runtime_stats, &dir);
+            }
+        }
         apply_daemon_event(&mut state.snapshot, &event);
         update_runtime_stats(state, now);
         if let DaemonEvent::RuntimeStatsChanged(stats) = &mut event {
@@ -734,6 +743,14 @@ fn runtime_measurements(stats: &fluxdown_protocol::DaemonRuntimeStatsDto) -> (u3
     )
 }
 
+fn set_stats_directory(stats: &mut fluxdown_protocol::DaemonRuntimeStatsDto, dir: &str) {
+    if stats.save_dir != dir {
+        stats.save_dir.clear();
+        stats.save_dir.push_str(dir);
+        stats.disk_free_bytes = None;
+    }
+}
+
 fn update_runtime_stats(state: &mut EventState, now: Instant) {
     state.snapshot.runtime_stats.active_tasks = state.accounting.active;
     state.snapshot.runtime_stats.pending_tasks = state.accounting.pending;
@@ -747,7 +764,7 @@ fn update_runtime_stats(state: &mut EventState, now: Instant) {
         .get("default_save_dir")
         .filter(|path| !path.trim().is_empty() && **path != state.snapshot.runtime_stats.save_dir)
     {
-        state.snapshot.runtime_stats.save_dir.clone_from(save_dir);
+        set_stats_directory(&mut state.snapshot.runtime_stats, save_dir);
     }
 }
 

@@ -6,6 +6,7 @@ import {
   applyDaemonEvent,
   applyDaemonEvents,
   applyQueueOrder,
+  installTasks,
 } from './apply'
 import { EMPTY_ASSISTANT_STATE } from './protocol'
 import type {
@@ -16,6 +17,7 @@ import type {
   AssistantStateDto,
   DaemonEvent,
   DaemonSnapshot,
+  QueueDto,
   QueuePositionDto,
   TaskDto,
   TaskRuntimeDto,
@@ -59,6 +61,121 @@ function runtime(taskId: string, sampleSequence: number, active = 2): TaskRuntim
 function daemon(tasks: TaskDto[], taskRuntime: Record<string, TaskRuntimeDto> = {}): DaemonSnapshot {
   return { tasks, taskRuntime, pendingSelections: [], rssItemRevisions: {}, priority: [], plugins: [] } as unknown as DaemonSnapshot
 }
+
+describe('diagnostic windows', () => {
+  const current = { ...task('t', 1), queueId: 'q', autoRoute: 'direct' }
+  const sample: TaskRuntimeDto = {
+    ...runtime('t', 7),
+    diagnosticRates: [100, 100, 100],
+    diagnosticReceived: true,
+    diagnosticWriteStalled: true,
+    diagnosticNoProgress: true,
+    diagnosticNearLimitBps: 111,
+  }
+  const base = daemon([current], { t: sample })
+  const limited = {
+    ...current,
+    properties: { downloadLimitBps: 100, userAgent: '', authRef: '', category: '', tags: [], scheduledAt: 0 },
+  }
+
+  test('策略或线路切换清除全部窗口，不动分段、采样序号和原快照', () => {
+    const unchanged = applyDaemonEvent(base, { type: 'taskChanged', data: { ...current, downloadedBytes: 9 } })
+    expect(unchanged.taskRuntime).toBe(base.taskRuntime)
+    expect(installTasks(base, [current]).taskRuntime.t).toBe(sample)
+    const events: DaemonEvent[] = [
+      { type: 'taskChanged', data: limited },
+      { type: 'tasksChanged', data: [limited, current] },
+      { type: 'engine', data: { type: 'tasksSnapshot', tasks: [limited] } },
+      { type: 'taskChanged', data: { ...current, autoRoute: 'proxy' } },
+      { type: 'taskChanged', data: { ...current, queueId: 'b' } },
+      { type: 'taskChanged', data: { ...current, status: 5 } },
+      { type: 'engine', data: { type: 'taskRouteChanged', taskId: 't', route: 'direct' } },
+      { type: 'engine', data: { type: 'taskQueueChanged', taskId: 't', queueId: 'b' } },
+      { type: 'tablesReloading', data: { tasks: 1 } },
+    ]
+    for (const next of [installTasks(base, [limited]), ...events.map((event) => applyDaemonEvent(base, event))]) {
+      expect(next.taskRuntime.t).toEqual({
+        ...sample,
+        diagnosticRates: null,
+        diagnosticReceived: false,
+        diagnosticWriteStalled: false,
+        diagnosticNoProgress: false,
+        diagnosticNearLimitBps: 0,
+      })
+      expect(next.taskRuntime.t?.segments).toBe(sample.segments)
+    }
+    expect(sample.diagnosticRates).toEqual([100, 100, 100])
+    expect(applyDaemonEvent(base, { type: 'tablesReloading', data: { queue: 1 } }).taskRuntime).toBe(base.taskRuntime)
+  })
+
+  test('暂停时读数即使已为零也不能保留窗口；迟到采样不能恢复旧窗口', () => {
+    const quiet = { ...sample, activeTransfers: 0, connectedPeers: 0, segments: [] }
+    const next = applyDaemonEvents(daemon([current], { t: quiet }), [
+      { type: 'taskChanged', data: { ...current, status: 2 } },
+      { type: 'taskRuntimeChanged', data: sample },
+    ])
+    expect(next.taskRuntime.t?.diagnosticRates).toBeNull()
+    expect(next.taskRuntime.t?.diagnosticNoProgress).toBe(false)
+    expect(next.taskRuntime.t?.sampleSequence).toBe(7)
+  })
+
+  const queue = { queueId: 'q', speedLimitKbps: 10 } as QueueDto
+  const policy = {
+    ...daemon(
+      [current, task('global', 1), { ...current, taskId: 'bt', url: 'magnet:?xt=urn:btih:abc' }],
+      { t: sample, global: { ...sample, taskId: 'global' }, bt: { ...sample, taskId: 'bt' } },
+    ),
+    config: { revision: 1, values: {} },
+    queues: [queue],
+  }
+
+  test('全局限速只影响跟随全局的任务和 BT；上传或等效变更保留窗口', () => {
+    const next = applyDaemonEvent(policy, {
+      type: 'configChanged', data: { revision: 2, values: { speed_limit_bytes: '512' } },
+    })
+    expect(next.taskRuntime.t).toBe(sample)
+    expect(next.taskRuntime.global?.diagnosticRates).toBeNull()
+    expect(next.taskRuntime.bt?.diagnosticRates).toBeNull()
+    expect(next.taskRuntime.bt?.segments).toBe(sample.segments)
+    const same = applyDaemonEvent(policy, {
+      type: 'configChanged', data: { revision: 2, values: { speed_limit_bytes: '0', upload_limit_bytes: '99' } },
+    })
+    expect(same.taskRuntime).toBe(policy.taskRuntime)
+  })
+
+  test('两种队列事件都只清除限速变化的队列；删除独立限速也失效', () => {
+    const same = applyDaemonEvent(policy, { type: 'queuesChanged', data: [{ ...queue, name: 'new' }] })
+    expect(same.taskRuntime).toBe(policy.taskRuntime)
+    const events: DaemonEvent[] = [
+      { type: 'queuesChanged', data: [{ ...queue, speedLimitKbps: 20 }] },
+      { type: 'engine', data: { type: 'queuesChanged', queues: [] } },
+    ]
+    for (const event of events) {
+      const next = applyDaemonEvent(policy, event)
+      expect(next.taskRuntime.t?.diagnosticRates).toBeNull()
+      expect(next.taskRuntime.global).toBe(policy.taskRuntime.global)
+    }
+  })
+
+  test('游戏限速覆盖独立队列，CPU 采样不失效；策略恢复后接受新采样', () => {
+    const gameMode = { active: true, effectiveDownloadLimitBytes: 100 }
+    const agent = { daemon: policy, gameMode } as unknown as AgentSnapshot
+    const same = applyAgentEvent(agent, { type: 'gameModeChanged', data: { ...gameMode, currentCpuPercent: 80 } })
+    expect(same.daemon).toBe(policy)
+    const next = applyAgentEvents(agent, [
+      { type: 'gameModeChanged', data: { ...gameMode, effectiveDownloadLimitBytes: 200 } },
+      { type: 'gameModeChanged', data: gameMode },
+    ])
+    expect(next.daemon.taskRuntime.t?.diagnosticRates).toBeNull()
+    expect(next.daemon.taskRuntime.global?.diagnosticRates).toBeNull()
+    const fresh = { ...sample, sampleSequence: 8 }
+    const resumed = applyAgentEvents(next, [
+      { type: 'gameModeChanged', data: { active: false } },
+      { type: 'daemon', data: { type: 'taskRuntimeChanged', data: fresh } },
+    ])
+    expect(resumed.daemon.taskRuntime.t).toBe(fresh)
+  })
+})
 
 describe('apply daemon events', () => {
   test('过期采样被丢弃；分段沿用上次；非活跃任务清零活跃读数', () => {

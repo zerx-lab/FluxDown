@@ -163,6 +163,7 @@ pub(crate) struct DownloadStrings {
     pub(crate) select_task_tooltip: SharedString,
     /// 右键「详情」：在停靠面板中查看。
     pub(crate) detail: SharedString,
+    pub(crate) download_diagnostics: SharedString,
     /// 详情面板头部「在独立窗口打开」。
     pub(crate) open_in_window: SharedString,
     pub(crate) group_pause_all: SharedString,
@@ -374,6 +375,7 @@ impl DownloadStrings {
             url_copied: shared(translator.text("urlCopied")),
             select_task_tooltip: shared(translator.text("selectTaskTooltip")),
             detail: shared(translator.text("detail")),
+            download_diagnostics: shared(translator.text("downloadDiagTitle")),
             open_in_window: shared(translator.text("menuOpenInWindow")),
             group_pause_all: shared(translator.text("groupPauseAll")),
             group_resume_all: shared(translator.text("groupResumeAll")),

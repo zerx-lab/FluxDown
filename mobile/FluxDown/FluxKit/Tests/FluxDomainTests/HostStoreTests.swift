@@ -33,6 +33,124 @@ struct HostStoreTests {
     /// 合帧间隔设为一小时：非结构性事件只能经 `flush()` 发布，测试不依赖时序。
     private func store() -> HostStore { HostStore(clock: { 1_000_000 }, publishInterval: .seconds(3600)) }
 
+    @Test func diagnosticQueueDependenciesSurviveUnrelatedEditsButNotFastReverts() {
+        let s = store()
+        var target = task("a", .pending)
+        target.queueId = "q"
+        s.apply(snapshot([target, task("other", .pending)]))
+        var queue = TaskQueue(queueId: "q", name: "Downloads")
+        var other = TaskQueue(queueId: "x", name: "Other", speedLimitKbps: 10)
+        func publish() { s.apply(.event(.queuesChanged([other, queue]))) }
+        publish()
+        let selected = s.watchDiagnosticQueue(taskID: "a")
+        let environment = s.watchDiagnosticQueue(taskID: nil)
+        let noQueue = s.watchDiagnosticQueue(taskID: "other")
+        let baseline = selected.generation
+        let counts = environment.generation
+        let unassigned = noQueue.generation
+
+        queue.name = "Renamed"
+        queue.uploadLimitKbps = 5
+        other.speedLimitKbps = 20
+        other.maxConcurrent = 4
+        publish()
+        #expect(environment.generation == counts)
+        #expect(selected.generation == baseline)
+        other.isRunning = false
+        publish()
+        other.isRunning = true
+        publish()
+        #expect(environment.generation != counts)
+        #expect(selected.generation == baseline)
+
+        let running = environment.generation
+        other.speedLimitKbps = 0
+        queue.speedLimitKbps = 10
+        publish()
+        #expect(environment.generation == running)
+        #expect(selected.generation != baseline)
+        let limited = selected.generation
+        queue.maxConcurrent = 1
+        publish()
+        queue.maxConcurrent = 0
+        publish()
+        #expect(selected.generation != limited)
+        let beforeMove = selected.generation
+        target.queueId = "x"
+        s.apply(.event(.taskChanged(target)))
+        target.queueId = "q"
+        s.apply(.event(.taskChanged(target)))
+        #expect(selected.generation != beforeMove)
+        let beforeRemoval = selected.generation
+        s.apply(.event(.queuesChanged([TaskQueue(queueId: "", name: "Empty", isRunning: false)])))
+        publish()
+        #expect(selected.generation != beforeRemoval)
+        #expect(noQueue.generation == unassigned)
+    }
+
+    @Test func diagnosticQueueRankUsesVisiblePositionBeforeBatching() {
+        let s = store()
+        defer { s.flush() }
+        var target = task("a", .pending)
+        target.queueId = "q"
+        s.apply(snapshot([target]))
+        let row = QueueOrderEntry(taskId: "a", order: 10)
+        s.apply(.event(.queuePositionsChanged([row])))
+        s.flush()
+        let selected = s.watchDiagnosticQueue(taskID: "a")
+        let environment = s.watchDiagnosticQueue(taskID: nil)
+        let initial = selected.generation
+        let counts = environment.generation
+        func insert(_ order: Int64) {
+            s.apply(.event(.queueOrderChanged(removed: [], added: [QueueOrderEntry(taskId: "b", order: order)])))
+        }
+        insert(20)
+        #expect(selected.generation == initial)
+        insert(5)
+        s.apply(.event(.queuePositionsChanged([row])))
+        #expect(selected.generation != initial)
+        #expect(environment.generation == counts)
+        func hiddenRank() {
+            let before = selected.generation
+            insert(5)
+            #expect(selected.generation == before)
+            s.apply(.event(.queuePositionsChanged([row])))
+            #expect(selected.generation == before)
+        }
+        selected.scheduled = true
+        hiddenRank()
+        selected.scheduled = false
+        s.apply(.event(.queuesChanged([TaskQueue(queueId: "q", name: "Stopped", isRunning: false)])))
+        hiddenRank()
+        s.apply(.event(.queuesChanged([])))
+        s.apply(.event(.selectionPending(SelectionRequest(requestId: "r", taskId: "a", kind: .hls([]),
+                                                         defaultChoice: .cancelled, deadlineUnixMs: 0))))
+        hiddenRank()
+        s.apply(.event(.selectionResolved(requestId: "r")))
+        target.status = .downloading
+        s.apply(.event(.taskChanged(target)))
+        hiddenRank()
+    }
+
+    @Test func resyncInvalidatesOperationsEvenWithIdenticalVisibleState() {
+        let s = store()
+        let initial = snapshot([task("a", .downloading)])
+        s.apply(initial)
+        let baseline = s.controlGeneration
+        s.apply(progress("a", .downloading, speed: 1024))
+        s.flush()
+        #expect(s.controlGeneration == baseline)
+        for event in [
+            initial, .event(.daemonConnectionChanged(connected: false)), .event(.daemonConnectionChanged(connected: true)),
+            .event(.sectionChanged(name: HostSection.agentSession, json: Data("null".utf8))),
+            .event(.notice(name: HostNoticeName.sessionRevoked, json: Data(#""sessionExpired""#.utf8))),
+        ] {
+            let generation = s.controlGeneration
+            s.apply(event)
+            #expect(s.controlGeneration != generation)
+        }
+    }
+
     @Test func progressWithDeletedSentinelRemovesTaskAndRuntime() {
         let s = store()
         s.apply(snapshot([task("a", .downloading)], runtime: ["a": runtime("a", 1, [seg(0, true)])]))
@@ -121,6 +239,18 @@ struct HostStoreTests {
         #expect(st.runtime.isEmpty)
         #expect(st.speeds.isEmpty)
         #expect(st.tasks.count == 1)
+    }
+
+    @Test func progressPreservesDirectoryUntilFullTaskChange() {
+        let s = store()
+        var download = task("a", .downloading)
+        s.apply(snapshot([download]))
+        s.apply(progress("a", .downloading, speed: 100))
+        s.flush()
+        #expect(s.state.task("a")?.saveDir == "/d")
+        download.saveDir = #"\\nas\下载  目录"#
+        s.apply(.event(.taskChanged(download)))
+        #expect(s.state.task("a")?.saveDir == download.saveDir)
     }
 
     @Test func highFrequencyProgressIsCoalescedIntoOnePublish() {

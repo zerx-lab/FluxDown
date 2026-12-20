@@ -127,6 +127,7 @@ struct RootView: View {
         case .fileConflicts: FileConflictSheet()
         case .search: GlobalSearchScreen()
         case .queues: QueueManagerSheet()
+        case let .diagnostics(task): TaskDiagnosticsSheet(task: task, container: container)
         case let .btTaskLimits(taskId):
             #if FULL_FLAVOR
             BtTaskLimitsSheet(taskId: taskId)

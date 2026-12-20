@@ -3921,6 +3921,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
 /// byte delta, which naturally aggregates multi-segment updates and
 /// eliminates noise from interleaved worker reports.
 struct TaskSpeedState {
+    diagnostics: crate::diagnostic_windows::DiagnosticWindows,
     /// EMA-smoothed speed in bytes/sec.
     ema_speed: f64,
     /// Speed counter at the start of the current sampling window (see
@@ -7899,6 +7900,17 @@ impl DownloadManager {
     /// Update global speed limit (bytes/sec).  Takes effect immediately on
     /// all active and future HTTP/FTP/BT downloads.  0 = unlimited.
     pub fn set_speed_limit(&mut self, bps: u64) {
+        if self.base_speed_limit_bps != bps {
+            self.db.speed_history_live().policy_changed(|id| {
+                self.active_tasks.get(id).is_none_or(|task| {
+                    task.is_bt
+                        || self
+                            .queues
+                            .get(&task.queue_id)
+                            .is_none_or(|q| q.speed_limit_kbps <= 0)
+                })
+            });
+        }
         self.base_speed_limit_bps = bps;
         self.apply_effective_speed_limits();
     }
@@ -7915,7 +7927,11 @@ impl DownloadManager {
     ///
     /// 传入 `None` 或 `Some(0)` 表示该方向不施加临时上限；热生效到所有在跑任务与 BT 会话。
     pub fn set_throttle_override(&mut self, download_bps: Option<u64>, upload_bps: Option<u64>) {
-        self.throttle_download_limit_bps = download_bps.filter(|&v| v > 0);
+        let download_bps = download_bps.filter(|&v| v > 0);
+        if self.throttle_download_limit_bps != download_bps {
+            self.db.speed_history_live().policy_changed(|_| true);
+        }
+        self.throttle_download_limit_bps = download_bps;
         self.throttle_upload_limit_bps = upload_bps.filter(|&v| v > 0);
         self.apply_effective_speed_limits();
     }
@@ -9210,6 +9226,11 @@ impl DownloadManager {
         self.db
             .set_task_bt_limits(task_id, download_limit_bps, upload_limit_bps)
             .await?;
+        if download_limit_bps.is_some_and(|bps| bps.max(0) != task.bt_download_limit_bps.max(0)) {
+            self.db
+                .speed_history_live()
+                .policy_changed(|id| id == task_id);
+        }
         #[cfg(feature = "bt")]
         if let Some(task) = self.db.load_task_by_id(task_id).await? {
             self.apply_task_bt_limits(&task).await;
@@ -19631,6 +19652,13 @@ impl DownloadManager {
         }
         // Sync in-memory cache.
         if let Some(q) = self.queues.get_mut(&queue_id) {
+            if q.speed_limit_kbps.max(0) != speed_limit_kbps.max(0) {
+                self.db.speed_history_live().policy_changed(|id| {
+                    self.active_tasks
+                        .get(id)
+                        .is_some_and(|task| task.queue_id == queue_id)
+                });
+            }
             q.name = name;
             q.speed_limit_kbps = speed_limit_kbps;
             q.upload_limit_kbps = upload_limit_kbps;
@@ -19667,6 +19695,10 @@ impl DownloadManager {
             }
         };
         // DB 已把任务迁到主队列；调度缓存和事件流必须在同一操作内跟进。
+        self.db
+            .speed_history_live()
+            .contexts_changed(moved_ids.iter().map(String::as_str))
+            .await;
         for entry in self.active_tasks.values_mut() {
             if entry.queue_id == queue_id {
                 entry.queue_id = MAIN_QUEUE_ID.to_owned();
@@ -20899,6 +20931,10 @@ impl DownloadManager {
             log_info!("[manager] move_task_to_queue error: {}", e);
             return;
         }
+        self.db
+            .speed_history_live()
+            .contexts_changed(std::iter::once(task_id.as_str()))
+            .await;
         // If the task is currently active, update its tracked queue.
         // Note: the existing speed limiter runs to completion; the new
         // queue limiter takes effect on next resume.
@@ -21923,6 +21959,7 @@ pub async fn progress_reporter(
         // Latch file_name: once we get a non-empty name, remember it.
         let state = states.entry(update.task_id.clone()).or_insert_with(|| {
             TaskSpeedState {
+                diagnostics: Default::default(),
                 ema_speed: 0.0,
                 sample_bytes: speed_counter,
                 sample_time: now,
@@ -22149,7 +22186,7 @@ pub async fn progress_reporter(
 
         let smoothed_speed = state.ema_speed as i64;
         // 任务速度曲线：下载态逐秒累计平滑速度（与界面显示同源），离开下载态落库。
-        crate::speed_history::observe(
+        let generation = crate::speed_history::observe(
             &db,
             &update.task_id,
             update.status == 1,
@@ -22157,6 +22194,20 @@ pub async fn progress_reporter(
             now,
         )
         .await;
+        if update.status == 1
+            && let Some(runtime) = &state.cached_runtime
+        {
+            state.diagnostics.observe_progress(
+                now,
+                runtime,
+                update.transfer_bytes,
+                update.downloaded_bytes,
+                generation,
+                update.download_baseline.is_some(),
+            );
+        } else {
+            state.diagnostics.reset();
+        }
         let resolved_name = state.file_name.clone();
 
         // For terminal states (completed / error / paused) always send immediately.
@@ -22267,7 +22318,22 @@ pub async fn progress_reporter(
                         }
                     }
                 }
-                sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+                if let Some(sample) = state.diagnostics.snapshot(now) {
+                    db.speed_history_live()
+                        .publish_window(&update.task_id, generation, |current| {
+                            if current {
+                                runtime.diagnostic_rates = Some(sample.rates_bps);
+                                runtime.diagnostic_received = sample.received;
+                                runtime.diagnostic_no_progress = sample.no_progress;
+                                runtime.diagnostic_write_stalled = sample.written_stalled;
+                                runtime.diagnostic_near_limit_bps = sample.max_near_limit_bps;
+                            }
+                            sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+                        })
+                        .await;
+                } else {
+                    sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+                }
             }
 
             // Send segment-level progress for IDM-style visualization.
@@ -26161,6 +26227,45 @@ mod tests {
             Arc::new(crate::NoopSelection),
         )
         .expect("construct manager")
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn live_bt_download_cap_invalidates_only_download_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.insert_task(
+            "bt",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "a",
+            ".",
+            1,
+            0,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+        let manager = bt_test_manager(db.clone(), dir.path(), bt_test_config(0));
+        let observe =
+            || crate::speed_history::observe(&db, "bt", true, 12, std::time::Instant::now());
+        let initial = observe().await;
+        assert!(
+            manager
+                .set_task_bt_limits("bt", None, Some(100))
+                .await
+                .unwrap()
+        );
+        assert_eq!(initial, observe().await);
+        assert!(
+            manager
+                .set_task_bt_limits("bt", Some(200), None)
+                .await
+                .unwrap()
+        );
+        assert_ne!(initial, observe().await);
     }
 
     #[cfg(feature = "bt")]
@@ -34266,6 +34371,7 @@ mod tests {
                 segments: Vec::new(),
                 hls_fragments: Some((written, 4)),
                 source_bytes: None,
+                ..Default::default()
             };
             for update in [
                 ProgressUpdate {
@@ -34748,6 +34854,7 @@ mod tests {
                 segments: vec![segment],
                 source_bytes: None,
                 hls_fragments: None,
+                ..Default::default()
             }),
             ..Default::default()
         })

@@ -3633,6 +3633,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "cap-std",
  "fluxdown_engine",
  "fluxdown_engine_protocol",
  "fluxdown_protocol",

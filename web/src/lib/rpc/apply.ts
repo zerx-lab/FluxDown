@@ -49,6 +49,24 @@ export function mergeWebhookDeliveries(
   return merged.slice(0, WEBHOOK_DELIVERY_LIMIT)
 }
 
+const EMPTY_WINDOWS = {
+  diagnosticRates: null,
+  diagnosticReceived: false,
+  diagnosticNoProgress: false,
+  diagnosticWriteStalled: false,
+  diagnosticNearLimitBps: 0,
+}
+
+function hasWindows(runtime: TaskRuntimeDto): boolean {
+  return runtime.diagnosticRates != null || !!runtime.diagnosticReceived || !!runtime.diagnosticNoProgress ||
+    !!runtime.diagnosticWriteStalled || (runtime.diagnosticNearLimitBps ?? 0) !== 0
+}
+
+function windowContextChanged(old: TaskDto, next: TaskDto): boolean {
+  return (old.properties?.downloadLimitBps ?? 0) !== (next.properties?.downloadLimitBps ?? 0) ||
+    old.autoRoute !== next.autoRoute || old.queueId !== next.queueId || old.status !== next.status
+}
+
 /** 读数已清零时为 true，可复用原引用。 */
 function isRuntimeCleared(runtime: TaskRuntimeDto): boolean {
   return (
@@ -60,9 +78,10 @@ function isRuntimeCleared(runtime: TaskRuntimeDto): boolean {
 
 /** 清零传输活跃读数（对应 Rust `clear_active_runtime`）。 */
 function clearedRuntime(runtime: TaskRuntimeDto): TaskRuntimeDto {
-  if (isRuntimeCleared(runtime)) return runtime
+  if (isRuntimeCleared(runtime)) return hasWindows(runtime) ? { ...runtime, ...EMPTY_WINDOWS } : runtime
   return {
     ...runtime,
+    ...EMPTY_WINDOWS,
     activeTransfers: 0,
     connectedPeers: 0,
     segments: runtime.segments.map((segment) => ({ ...segment, active: false })),
@@ -396,15 +415,21 @@ class DaemonDraft {
    * 单遍 O(N)：新 taskRuntime 只分配一次，不活跃任务就地写入清零值。
    */
   installTasks(tasks: TaskDto[]): void {
-    const statuses = new Map<string, number>()
-    for (const task of tasks) statuses.set(task.taskId, task.status)
+    const index = buildTaskIndex(tasks)
     const taskRuntime: Record<string, TaskRuntimeDto> = {}
     for (const [id, runtime] of Object.entries(this.snapshot.taskRuntime)) {
-      const status = statuses.get(id)
-      if (status === undefined || !runtimeRetained(status)) continue
-      taskRuntime[id] = isActiveStatus(status) ? runtime : clearedRuntime(runtime)
+      const position = index.slots.get(id)
+      if (position === undefined) continue
+      const task = tasks[position] as TaskDto
+      if (!runtimeRetained(task.status)) continue
+      if (!isActiveStatus(task.status)) {
+        taskRuntime[id] = clearedRuntime(runtime)
+        continue
+      }
+      const old = runtime.diagnosticRates != null ? this.taskAt(id) : undefined
+      taskRuntime[id] = old && windowContextChanged(old, task) ? { ...runtime, ...EMPTY_WINDOWS } : runtime
     }
-    TASK_INDEX.set(tasks, buildTaskIndex(tasks))
+    TASK_INDEX.set(tasks, index)
     this.own().tasks = tasks
     this.tasksOwned = false
     this.tasksReset = true
@@ -421,6 +446,7 @@ class DaemonDraft {
   /** 服务端宣告表需重新载入（`tablesReloading`）：清空对应表并标记待载入（对应 Rust `begin_reload`）。 */
   beginReload(tasks: number | undefined, queue: number | undefined): void {
     if (tasks !== undefined) {
+      this.clearWindows()
       this.own().tasks = []
       this.tasksOwned = false
       this.tasksReset = true
@@ -447,6 +473,9 @@ class DaemonDraft {
     const tasks = this.writableTasks()
     this.touched.add(task.taskId)
     if (position >= 0) {
+      if (isActiveStatus(task.status) && windowContextChanged(tasks[position] as TaskDto, task)) {
+        this.clearTaskWindows(task.taskId)
+      }
       tasks[position] = task
       return
     }
@@ -519,6 +548,52 @@ class DaemonDraft {
   deleteRuntime(taskId: string): void {
     if (!Object.hasOwn(this.snapshot.taskRuntime, taskId)) return
     delete this.writableRuntime()[taskId]
+  }
+
+  clearTaskWindows(taskId: string): void {
+    const runtime = this.runtimeOf(taskId)
+    if (runtime && hasWindows(runtime)) this.setRuntime(taskId, { ...runtime, ...EMPTY_WINDOWS })
+  }
+
+  /** 只遍历有运行时的任务；策略失效不影响传输读数、采样序号或分段。 */
+  clearWindows(affected?: (task: TaskDto) => boolean): void {
+    const samples = this.snapshot.taskRuntime
+    for (const id in samples) {
+      const runtime = samples[id]
+      if (!runtime || !hasWindows(runtime)) continue
+      if (affected) {
+        const task = this.taskAt(id)
+        if (!task || !affected(task)) continue
+      }
+      this.setRuntime(id, { ...runtime, ...EMPTY_WINDOWS })
+    }
+  }
+
+  setConfig(config: DaemonSnapshot['config']): void {
+    if (Number(this.snapshot.config.values.speed_limit_bytes ?? 0) !== Number(config.values.speed_limit_bytes ?? 0)) {
+      // 正限速队列独立于全局限速；BT 会话始终受全局上限约束。
+      const independent = new Set<string>()
+      for (const queue of this.snapshot.queues) {
+        if (queue.speedLimitKbps > 0) independent.add(queue.queueId)
+      }
+      this.clearWindows((task) => !independent.has(task.queueId) || /^(magnet:|torrent-file:\/\/)/i.test(task.url))
+    }
+    this.set('config', config)
+  }
+
+  setQueues(queues: DaemonSnapshot['queues']): void {
+    // 只有正值启用独立限速；缺失、零或负值都跟随全局。
+    const changed = new Map<string, number>()
+    for (const queue of this.snapshot.queues) {
+      if (queue.speedLimitKbps > 0) changed.set(queue.queueId, queue.speedLimitKbps)
+    }
+    for (const queue of queues) {
+      if (queue.speedLimitKbps <= 0) continue
+      if (changed.get(queue.queueId) === queue.speedLimitKbps) changed.delete(queue.queueId)
+      else changed.set(queue.queueId, queue.speedLimitKbps)
+    }
+    if (changed.size) this.clearWindows((task) => changed.has(task.queueId))
+    this.set('queues', queues)
   }
 
   /** 清零传输活跃读数（对应 Rust `clear_active_runtime`）。 */
@@ -637,13 +712,15 @@ function applyEngineMessage(draft: DaemonDraft, message: WsServerMsg): void {
       }))
       return
     case 'taskQueueChanged':
+      draft.clearTaskWindows(message.taskId)
       draft.patchTask(message.taskId, (task) => ({ ...task, queueId: message.queueId }))
       return
     case 'taskRouteChanged':
+      draft.clearTaskWindows(message.taskId)
       draft.patchTask(message.taskId, (task) => ({ ...task, autoRoute: message.route }))
       return
     case 'queuesChanged':
-      draft.set('queues', message.queues)
+      draft.setQueues(message.queues)
       return
     case 'queuePositionsChanged':
       draft.setQueuePositions(message.positions)
@@ -743,13 +820,13 @@ function applyDaemonEventTo(draft: DaemonDraft, event: DaemonEvent): void {
       draft.deleteRuntime(event.data.taskId)
       return
     case 'queuesChanged':
-      draft.set('queues', event.data)
+      draft.setQueues(event.data)
       return
     case 'groupsChanged':
       draft.set('groups', event.data)
       return
     case 'configChanged':
-      draft.set('config', event.data)
+      draft.setConfig(event.data)
       return
     case 'rssChanged':
       draft.set('rssItemRevisions', { ...draft.snapshot.rssItemRevisions, [event.data.sourceId]: event.data.itemRevision })
@@ -957,8 +1034,14 @@ function applyNonDaemonAgentEvent(snapshot: AgentSnapshot, event: Exclude<AgentE
       return { ...snapshot, shell: event.data }
     case 'powerChanged':
       return { ...snapshot, power: event.data }
-    case 'gameModeChanged':
-      return { ...snapshot, gameMode: event.data }
+    case 'gameModeChanged': {
+      const before = snapshot.gameMode?.active ? snapshot.gameMode.effectiveDownloadLimitBytes ?? 0 : 0
+      const after = event.data.active ? event.data.effectiveDownloadLimitBytes ?? 0 : 0
+      if (before === after) return { ...snapshot, gameMode: event.data }
+      const draft = new DaemonDraft(snapshot.daemon)
+      draft.clearWindows()
+      return { ...snapshot, gameMode: event.data, daemon: draft.finish() }
+    }
     case 'cloudNotifyChanged':
       return { ...snapshot, cloudNotify: event.data }
     case 'assistantChanged':

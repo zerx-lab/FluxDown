@@ -193,6 +193,7 @@ object HostMethod {
     const val daemonDiagnosticsPrepareLogExport = "daemon.diagnostics.prepareLogExport"
     /** Doctor 动态探测：在 daemon 进程内真实写入各下载目录 / 数据目录并运行外部组件， 验证下载链路实际拥有的权限（agent 只读配置判断不出 TCC、只读挂载、隔离属性等）。 */
     const val daemonDiagnosticsProbe = "daemon.diagnostics.probe"
+    const val daemonDiagnosticsDirectory = "daemon.diagnostics.directory"
     /** Doctor 修复：补上托管组件（daemon 数据目录内）缺失的执行权限并重新探测，返回 `ComponentProbeDto`。 */
     const val daemonDiagnosticsFixComponent = "daemon.diagnostics.fixComponent"
     const val daemonMigrationLinkExport = "daemon.migration.linkExport"
@@ -338,6 +339,10 @@ object HostMethod {
     const val agentCaptureCreateGroup = "agent.capture.createGroup"
     /** 从本机插件包安装：agent 读文件、上传 daemon blob 后调用 `daemon.plugin.install`。 */
     const val agentPluginInstallFile = "agent.plugin.installFile"
+    const val agentDownloadDiagnosticsSnapshot = "agent.downloadDiagnostics.snapshot"
+    const val agentDownloadDiagnosticsPlan = "agent.downloadDiagnostics.plan"
+    const val agentDownloadDiagnosticsRun = "agent.downloadDiagnostics.run"
+    const val agentDownloadDiagnosticsCancel = "agent.downloadDiagnostics.cancel"
     const val agentDiagnosticsRun = "agent.diagnostics.run"
     const val agentDiagnosticsRepair = "agent.diagnostics.repair"
     const val agentDiagnosticsLogPaths = "agent.diagnostics.logPaths"
@@ -382,6 +387,7 @@ object HostMethod {
 
 /** 主机握手声明的能力标识（`HostInfo.capabilities` 的成员）。 */
 object HostCapability {
+    const val agentDownloadDiagnostics = "agent.downloadDiagnostics"
     const val daemonTasks = "daemon.tasks"
     const val daemonQueues = "daemon.queues"
     const val daemonGroups = "daemon.groups"

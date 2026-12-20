@@ -116,7 +116,7 @@ impl ToolExecutor for ClientTools {
 }
 
 /// 本机已知的只读工具：不改本机状态、不访问外网，免确认。
-const READ_ONLY_TOOLS: [&str; 12] = [
+const READ_ONLY_TOOLS: &[&str] = &[
     "fd_get_app_info",
     "fd_get_settings",
     "fd_list_tasks",
@@ -126,7 +126,6 @@ const READ_ONLY_TOOLS: [&str; 12] = [
     "fd_get_network_status",
     "fd_list_plugins",
     "fd_list_components",
-    "fd_run_diagnostics",
     "fd_get_logs",
     "fd_get_net_interfaces",
 ];
@@ -134,9 +133,7 @@ const READ_ONLY_TOOLS: [&str; 12] = [
 /// 本机对工具副作用的最低判定：云端声明的等级低于它时按它处理（需要确认）。只有明确列为只读的工具
 /// 免确认，未列出的名字（含日后新增的写入类工具）一律按写入处理——宁可多确认，不可漏确认。
 fn effect_floor(name: &str) -> AssistantToolEffect {
-    if name == "fd_measure_routes" {
-        AssistantToolEffect::Network
-    } else if READ_ONLY_TOOLS.contains(&name) {
+    if READ_ONLY_TOOLS.contains(&name) {
         AssistantToolEffect::Read
     } else {
         AssistantToolEffect::Write

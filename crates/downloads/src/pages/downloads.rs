@@ -141,6 +141,7 @@ pub struct PluginTaskTab {
 pub struct DownloadHostActions {
     pub open_new_download: Option<NewDownloadOpener>,
     pub open_task_window: Option<IdOpener>,
+    pub open_download_diagnostics: Option<IdOpener>,
     pub open_group_window: Option<IdOpener>,
     pub open_queue_manager: Option<PlainOpener>,
     /// 侧栏「设备」区标题上的「添加设备」入口；`None` 时不显示按钮。
@@ -1339,6 +1340,15 @@ impl DownloadView {
         self.bind_detail(key, window, cx);
         if !self.table_state.read(cx).delegate().prefs().detail_open {
             self.mutate_prefs(|prefs| prefs.detail_open = true, cx);
+        }
+    }
+
+    pub(crate) fn diagnose_task(&self, key: &RowKey, window: &mut Window, cx: &mut App) {
+        if let RowKey::Local(id) = key
+            && let Some(open) = &self.host.open_download_diagnostics
+            && self.controller.store().get(key).is_some()
+        {
+            open(id.clone(), window, cx);
         }
     }
 

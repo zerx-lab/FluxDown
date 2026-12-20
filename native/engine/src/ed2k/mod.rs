@@ -1519,8 +1519,7 @@ fn spawn_progress_reporter(context: ProgressReporterContext) -> tokio::task::Joi
                         active: s.active,
                     })
                     .collect(),
-                source_bytes: None,
-                hls_fragments: None,
+                ..Default::default()
             };
             if progress_tx
                 .send(ProgressUpdate {

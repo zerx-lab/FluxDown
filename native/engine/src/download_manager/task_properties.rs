@@ -340,6 +340,7 @@ impl DownloadManager {
         let id = edit.updated.task_id.clone();
         let cancelled = guard.token().is_cancelled();
         if let Some(limiter) = self.task_limiters.get(&id) {
+            self.db.speed_history_live().route_changed(&id).await;
             limiter.set_task_override(edit.updated.properties.download_limit_bps as u64);
         }
         #[cfg(feature = "bt")]

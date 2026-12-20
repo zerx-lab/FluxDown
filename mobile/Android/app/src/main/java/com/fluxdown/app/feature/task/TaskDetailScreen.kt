@@ -35,6 +35,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -71,6 +72,8 @@ import com.fluxdown.app.actions.TaskActions
 import com.fluxdown.app.actions.rememberLocalFileAvailability
 import com.fluxdown.app.i18n.localizedTaskError
 import com.fluxdown.app.i18n.str
+import com.fluxdown.app.nav.LocalNavigator
+import com.fluxdown.app.nav.Route
 import com.fluxdown.app.shell.LocalAppContainer
 import com.fluxdown.app.shell.hostState
 import com.fluxdown.app.ui.TaskVisualState
@@ -203,8 +206,13 @@ private fun DetailBody(taskId: String, modelOf: () -> DetailModel?, listState: L
             add(DetailTab.Advanced)
         }
     }
-    var tab by rememberSaveable(taskId) { mutableStateOf(DetailTab.General) }
+    val nav = LocalNavigator.current
+    val route = remember(taskId) { (nav.top as? Route.TaskDetail)?.takeIf { it.taskId == taskId } }
+    var tab by rememberSaveable(taskId) {
+        mutableStateOf(tabs.firstOrNull { it.name == route?.selectedTab } ?: DetailTab.General)
+    }
     if (tab !in tabs) tab = DetailTab.General
+    SideEffect { route?.selectedTab = tab.name }
     val options = tabs.map { SegOption(it, tabLabel(it)) }
     val gate = rememberFlowInGate()
     val files = rememberBtFilesState(taskId, visible = isBt && tab == DetailTab.Files)
@@ -357,6 +365,10 @@ private fun DetailHero(modelOf: () -> DetailModel?, gate: FlowInGate) {
 
         Spacer(Modifier.height(18.dp))
         ActionRow(model, remoteHost, actions)
+        val diagnosticOwner = LocalAppContainer.current.session
+        if (model.visual != TaskVisualState.Failed) {
+            FluxButton(str(R.string.downloadDiagTitle), { actions.diagnose(task, diagnosticOwner) }, size = ButtonSize.Sm, icon = FluxIcons.Stethoscope)
+        }
 
         when (model.visual) {
             TaskVisualState.Failed -> {
@@ -366,9 +378,12 @@ private fun DetailHero(modelOf: () -> DetailModel?, gate: FlowInGate) {
                     kind = FluxBannerKind.Error,
                     title = str(R.string.subtitleError),
                     actions = {
-                        FluxButton(str(R.string.mobileRetry), { actions.resume(listOf(task.taskId)) }, variant = ButtonVariant.Primary, size = ButtonSize.Xs, icon = FluxIcons.RotateCw)
-                        if (task.protocol != TaskProtocol.Bt) {
-                            FluxButton(str(R.string.mobileChangeUrl), { actions.changeUrl(task) }, size = ButtonSize.Xs, icon = FluxIcons.Link)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FluxButton(str(R.string.downloadDiagTitle), { actions.diagnose(task, diagnosticOwner) }, size = ButtonSize.Xs, icon = FluxIcons.Stethoscope)
+                            FluxButton(str(R.string.mobileRetry), { actions.resume(listOf(task.taskId)) }, variant = ButtonVariant.Primary, size = ButtonSize.Xs, icon = FluxIcons.RotateCw)
+                            if (task.protocol != TaskProtocol.Bt) {
+                                FluxButton(str(R.string.mobileChangeUrl), { actions.changeUrl(task) }, size = ButtonSize.Xs, icon = FluxIcons.Link)
+                            }
                         }
                     },
                 )

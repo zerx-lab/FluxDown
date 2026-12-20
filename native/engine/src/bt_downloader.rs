@@ -8312,11 +8312,13 @@ fn bt_runtime(
         sample_sequence: crate::transfer_activity::next_sample_sequence(),
         active_transfers: None,
         connected_peers,
+        display_only_progress: true,
         parallelism_limit: None,
         total_bytes,
         segments: Vec::new(),
         source_bytes: None,
         hls_fragments: None,
+        ..Default::default()
     }
 }
 
@@ -17750,6 +17752,20 @@ mod tests {
         // catches up, further progress tracks verified bytes directly.
         assert_eq!(tracker.update(4096, 20000, 0, 0, false), 12345);
         assert_eq!(tracker.update(16384, 50000, 0, 0, false), 16384);
+    }
+
+    #[test]
+    fn slow_first_piece_never_reports_display_bytes_as_writes_or_stalls() {
+        let mut tracker = BtDisplayProgress::default();
+        let mut windows = crate::diagnostic_windows::DiagnosticWindows::default();
+        let runtime = super::bt_runtime("slow", 8192, None);
+        let start = std::time::Instant::now();
+        for tick in 0..=6 {
+            let now = start + std::time::Duration::from_secs(tick * 10);
+            let displayed = tracker.update(0, tick as i64 * 1024, 8192, 4096, false);
+            windows.observe_progress(now, &runtime, None, displayed, 1, false);
+            assert!(windows.snapshot(now).is_none());
+        }
     }
 
     #[test]

@@ -17,6 +17,8 @@ import { HIDE_TASK_SOURCE_PREF } from '../model/viewPrefs'
 import { useDownloads } from '../state'
 import { useConflictTaskIds } from '../dialogs/fileConflict'
 import { ConflictBadge, KindGlyph } from './cells'
+import { FailureDiagnosis } from '../dialogs/DiagnosticOverlay'
+import { useDiagnose } from '../dialogs/useDiagnose'
 import { cardMeta, STATUS_TEXT, statusDetail, statusLabel, taskStatusClass } from './text'
 import type { Translate } from './text'
 import { usePluginTaskCommands } from '../../plugins/usePluginContributions'
@@ -99,6 +101,7 @@ const TaskCard = memo(function TaskCard({ t, view, depth, conflict, selected, an
           ) : null}
           <div className="tabular mt-1 flex min-w-0 items-center gap-1.5 text-xs">
             <span className={cn('shrink-0', taskStatusClass(view))}>{statusLabel(t, view, units)}</span>
+            {view.state === 'failed' && view.source === 'local' ? <FailureDiagnosis taskId={view.taskId} /> : null}
             {conflict ? <ConflictBadge t={t} /> : null}
             {view.state === 'completed' ? (
               <span className="truncate text-text-tertiary">{meta}</span>
@@ -235,6 +238,7 @@ function DirCard({ t, row, onToggle }: { t: Translate; row: DirRow; onToggle: (g
 }
 
 export function TaskCards() {
+  const diagnose = useDiagnose()
   const t = useT()
   const ctx = useDownloads()
   const conflictTaskIds = useConflictTaskIds()
@@ -264,9 +268,10 @@ export function TaskCards() {
         t,
         views: selected.has(view.key) ? selectedViews : [view],
         showDetail: ctx.showDetail,
+        diagnose,
         pluginCommands,
       }),
-    [t, selected, selectedViews, ctx.showDetail, pluginCommands],
+    [t, selected, selectedViews, ctx.showDetail, pluginCommands, diagnose],
   )
   const getGroupMenu = (row: GroupFolderRow) =>
     buildGroupMenu(t, row.group, row.name, ctx.groupTotals(row.groupId)?.counts, ctx.allViews)

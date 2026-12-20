@@ -8337,6 +8337,9 @@ impl Db {
     /// `auto_proxy::route`；空 = 非 Auto 模式）。任务启动时由 manager
     /// 重写基线，运行中主导链路变化由 coordinator 多路径调度更新。
     pub async fn set_task_auto_route(&self, task_id: &str, route: &str) -> Result<(), DbError> {
+        // All route publishers, including live multipath changes, pass this boundary.
+        // A failed persistence attempt does not undo the transport switch.
+        self.speed_history_live().route_changed(task_id).await;
         sqlx::query("UPDATE tasks SET auto_route = $1 WHERE id = $2")
             .bind(route)
             .bind(task_id)

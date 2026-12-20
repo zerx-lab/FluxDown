@@ -20,6 +20,7 @@ pub use drop_folder::{
     DropFolderStatus,
 };
 mod digest;
+pub mod download_diagnostics;
 pub mod error;
 pub mod event;
 #[path = "../../file_name.rs"]

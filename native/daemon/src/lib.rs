@@ -6,6 +6,7 @@
 pub mod actor;
 pub mod blob_store;
 pub mod config;
+mod directory_check;
 mod disk_free;
 mod doctor_probe;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

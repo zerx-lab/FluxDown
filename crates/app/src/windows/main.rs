@@ -389,6 +389,9 @@ fn open_with(
                     open_task_window: Some(Rc::new(|task_id, _, cx| {
                         crate::windows::task_detail::open(cx, task_id);
                     })),
+                    open_download_diagnostics: Some(Rc::new(|task_id, _, cx| {
+                        crate::windows::settings::reveal_download_diagnostics(cx, task_id);
+                    })),
                     open_group_window: Some(Rc::new(|group_id, _, cx| {
                         crate::windows::group_detail::open(cx, group_id);
                     })),

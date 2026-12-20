@@ -195,6 +195,48 @@ async fn slow_queue(manager: &mut DownloadManager) -> String {
         .expect("slow queue exists")
 }
 
+#[tokio::test]
+async fn queue_migrations_reject_in_flight_evidence_and_require_fresh_windows() {
+    use crate::{diagnostic_windows::DiagnosticWindows, speed_history::observe};
+    use std::time::{Duration, Instant};
+
+    let (mut manager, dir) = fixture(1).await;
+    occupy(&mut manager, "busy", MAIN_QUEUE_ID);
+    let slow = slow_queue(&mut manager).await;
+    let id = create(&mut manager, &dir, "moved.bin", MAIN_QUEUE_ID).await;
+    let other = create(&mut manager, &dir, "untouched.bin", MAIN_QUEUE_ID).await;
+    let start = Instant::now();
+    let unchanged = observe(&manager.db, &other, true, 10, start).await;
+    let mut windows = DiagnosticWindows::default();
+    for round in 0..2 {
+        let mut generation = 0;
+        for tick in 0..=3 {
+            let elapsed = round * 40 + tick * 10;
+            let now = start + Duration::from_secs(elapsed);
+            generation = observe(&manager.db, &id, true, 10, now).await;
+            windows.observe(now, Some(elapsed as i64 * 10), 0, generation, elapsed == 0);
+            assert_eq!(windows.snapshot(now).is_some(), tick == 3);
+        }
+        if round == 0 {
+            manager.move_task_to_queue(id.clone(), slow.clone()).await;
+        } else {
+            manager.delete_queue(slow.clone()).await;
+        }
+        let live = manager.db.speed_history_live();
+        live.publish_window(&id, generation, |current| assert!(!current))
+            .await;
+        live.publish_window(&other, unchanged, |current| assert!(current))
+            .await;
+        let elapsed = round * 40 + 31;
+        let now = start + Duration::from_secs(elapsed);
+        let next = observe(&manager.db, &id, true, 10, now).await;
+        windows.observe(now, Some(elapsed as i64 * 10), 0, next, false);
+        assert!(windows.snapshot(now).is_none());
+    }
+    manager.shutdown().await;
+    std::fs::remove_dir_all(dir).expect("isolated fixture");
+}
+
 /// 入队 / 暂停 / 删除 / 迁移队列 / 起跑 / 完成之后，增量计数与全量重算一致，
 /// `queue.drained` 判定所用的占用集与真实占用一致。
 #[tokio::test]
