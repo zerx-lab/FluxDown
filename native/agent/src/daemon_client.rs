@@ -488,7 +488,7 @@ impl DaemonClient {
     ) -> Result<R, RpcErrorData> {
         self.call_detailed(method, params)
             .await
-            .map_err(|error| error.data.unwrap_or_else(internal_error))
+            .map_err(application_error)
     }
 
     /// 同 [`Self::call`]，但失败时保留 daemon 返回的完整 JSON-RPC 错误对象（含 `message`）。
@@ -1832,6 +1832,16 @@ async fn await_page(socket: &mut Socket, link: &mut Link, id: i64) -> Result<Tab
     }
 }
 
+fn application_error(error: RpcErrorObject) -> RpcErrorData {
+    error.data.unwrap_or_else(|| {
+        if error.code == METHOD_NOT_FOUND_CODE {
+            RpcErrorData::new(ApplicationErrorCode::Unsupported, false)
+        } else {
+            internal_error()
+        }
+    })
+}
+
 async fn call_on_socket(
     socket: &mut Socket,
     id: i64,
@@ -1876,13 +1886,7 @@ async fn call_on_socket(
             RpcResponse::Failure(failure) if failure.id == Some(RequestId::Integer(id)) => {
                 // method-not-found 不带应用错误详情：归一为 `Unsupported`，调用方据此识别
                 // 「对端不认识这个方法」。
-                let data = failure.error.data.unwrap_or_else(|| {
-                    if failure.error.code == METHOD_NOT_FOUND_CODE {
-                        RpcErrorData::new(ApplicationErrorCode::Unsupported, false)
-                    } else {
-                        internal_error()
-                    }
-                });
+                let data = application_error(failure.error);
                 return Err(ConnectError::Fatal(data));
             }
             _ => {}
@@ -2067,6 +2071,30 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
         };
         (client, receiver, super::SettleOnExit { settled, ready })
+    }
+
+    #[tokio::test]
+    async fn drop_folder_legacy_daemon_reports_unsupported_to_gateway() {
+        let (client, mut commands, settle) = pending_client();
+        client
+            .connected
+            .store(true, std::sync::atomic::Ordering::Release);
+        settle.settle();
+        let call = client.call::<(), Value>(method::DAEMON_DROP_FOLDER_STATUS, None);
+        tokio::pin!(call);
+        assert!(futures_util::poll!(&mut call).is_pending());
+        let cmd = commands.try_recv().unwrap();
+        cmd.ack
+            .send(Err(super::DaemonCallFailure::Rejected(RpcErrorObject {
+                code: METHOD_NOT_FOUND_CODE,
+                message: "method not found".into(),
+                data: None,
+            })))
+            .unwrap();
+        assert_eq!(
+            call.await.unwrap_err().code,
+            ApplicationErrorCode::Unsupported
+        );
     }
 
     #[tokio::test]

@@ -38,6 +38,10 @@ import type {
   DaemonPreflightCreateParams,
   DaemonPreflightCreateResult,
   DaemonRuntimeStatsDto,
+  DropFolderConfigure,
+  DropFolderQuery,
+  DropFolderRetry,
+  DropFolderStatus,
   Ed2kServerSubRefreshResponse,
   FsDefaultFileExistsParams,
   FsListParams,
@@ -278,6 +282,13 @@ const group = {
   delete: (params: GroupDeleteParams) => call<OkResult>(METHOD.DAEMON_GROUP_DELETE, params),
 };
 
+const dropFolder = {
+  status: (params: DropFolderQuery = {}) => call<DropFolderStatus>(METHOD.DAEMON_DROP_FOLDER_STATUS, params),
+  configure: (params: DropFolderConfigure) => call<DropFolderStatus>(METHOD.DAEMON_DROP_FOLDER_CONFIGURE, params),
+  rescan: () => call<DropFolderStatus>(METHOD.DAEMON_DROP_FOLDER_RESCAN, {}),
+  retry: (params: DropFolderRetry) => call<DropFolderStatus>(METHOD.DAEMON_DROP_FOLDER_RETRY, params),
+};
+
 const config = {
   get: () => call<DaemonConfigSnapshot>(METHOD.DAEMON_CONFIG_GET),
   /** 乐观并发：`expectedRevision` 落后时 conflict，`error.data.revision` 为当前版本。 */
@@ -490,6 +501,7 @@ export const daemon = {
   queue,
   group,
   config,
+  dropFolder,
   siteAuth,
   runtime,
   fs,

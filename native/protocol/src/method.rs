@@ -144,6 +144,11 @@ pub const DAEMON_GROUP_PAUSE: &str = "daemon.group.pause";
 pub const DAEMON_GROUP_RESUME: &str = "daemon.group.resume";
 pub const DAEMON_GROUP_DELETE: &str = "daemon.group.delete";
 
+pub const DAEMON_DROP_FOLDER_STATUS: &str = "daemon.dropFolder.status";
+pub const DAEMON_DROP_FOLDER_CONFIGURE: &str = "daemon.dropFolder.configure";
+pub const DAEMON_DROP_FOLDER_RESCAN: &str = "daemon.dropFolder.rescan";
+pub const DAEMON_DROP_FOLDER_RETRY: &str = "daemon.dropFolder.retry";
+
 pub const DAEMON_CONFIG_GET: &str = "daemon.config.get";
 pub const DAEMON_CONFIG_PATCH: &str = "daemon.config.patch";
 /// `ThrottleOverrideParams`：设置 / 清除纯内存临时限速上限（不写 `config` 表，断连自动清除）。
@@ -695,6 +700,10 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_GROUP_PAUSE,
     DAEMON_GROUP_RESUME,
     DAEMON_GROUP_DELETE,
+    DAEMON_DROP_FOLDER_STATUS,
+    DAEMON_DROP_FOLDER_CONFIGURE,
+    DAEMON_DROP_FOLDER_RESCAN,
+    DAEMON_DROP_FOLDER_RETRY,
     DAEMON_CONFIG_GET,
     DAEMON_CONFIG_PATCH,
     DAEMON_THROTTLE_SET,
@@ -957,6 +966,10 @@ pub const ALL_METHODS: &[&str] = &[
 /// 会等待网络、下载或外部 IO 的 daemon 方法。daemon 对这些方法按请求并发处理，
 /// agent 网关也把它们放到独立于普通 daemon 命令的通道，避免长耗时调用堵住暂停/恢复/设置写入。
 pub const SLOW_DAEMON_METHODS: &[&str] = &[
+    DAEMON_DROP_FOLDER_STATUS,
+    DAEMON_DROP_FOLDER_CONFIGURE,
+    DAEMON_DROP_FOLDER_RESCAN,
+    DAEMON_DROP_FOLDER_RETRY,
     DAEMON_RSS_GET_IMAGE,
     DAEMON_COMPONENT_LIST_VERSIONS,
     DAEMON_COMPONENT_INSTALL,

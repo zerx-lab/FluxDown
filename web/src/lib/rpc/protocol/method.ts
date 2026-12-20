@@ -91,6 +91,11 @@ export const METHOD = {
   DAEMON_GROUP_RESUME: 'daemon.group.resume',
   DAEMON_GROUP_DELETE: 'daemon.group.delete',
 
+  DAEMON_DROP_FOLDER_STATUS: 'daemon.dropFolder.status',
+  DAEMON_DROP_FOLDER_CONFIGURE: 'daemon.dropFolder.configure',
+  DAEMON_DROP_FOLDER_RESCAN: 'daemon.dropFolder.rescan',
+  DAEMON_DROP_FOLDER_RETRY: 'daemon.dropFolder.retry',
+
   DAEMON_CONFIG_GET: 'daemon.config.get',
   DAEMON_CONFIG_PATCH: 'daemon.config.patch',
   DAEMON_CONFIG_ARIA2_OPTIONS: 'daemon.config.aria2Options',

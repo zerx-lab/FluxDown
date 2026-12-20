@@ -72,6 +72,8 @@ mod task_edit;
 
 /// actor 领域操作。
 pub enum ActorOperation {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    DropFolder(Box<crate::drop_folder::Command>),
     CreateTask {
         request: Box<CreateTaskRequest>,
         torrent_file_bytes: Vec<u8>,
@@ -420,6 +422,8 @@ pub enum ActorOperation {
 
 /// actor 操作结果。
 pub enum ActorResult {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    DropFolder(crate::drop_folder::Reply),
     Unit,
     CleanedUnfinished(usize),
     Created(String),
@@ -1447,7 +1451,17 @@ async fn dispatch_operation(
             });
         }
         operation => {
-            let result = execute_operation(operation, engine, events).await;
+            // Poll the import pipeline beside, not inside, the large general RPC future.
+            // Otherwise even a consent read adds its frame to the entire creation stack.
+            let result = match operation {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                ActorOperation::DropFolder(command) => {
+                    let job: std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>> =
+                        Box::pin(execute_drop_folder(*command, engine));
+                    job.await
+                }
+                other => execute_operation(other, engine, events).await,
+            };
             if let Err(result) = ack.send(result) {
                 match result {
                     Err(ActorError::Operation(error)) => {
@@ -1460,12 +1474,30 @@ async fn dispatch_operation(
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn execute_drop_folder(
+    command: crate::drop_folder::Command,
+    engine: &mut Engine,
+) -> Result<ActorResult, ActorError> {
+    let queue = if matches!(command, crate::drop_folder::Command::Page { .. }) {
+        resolve_queue_id(&engine.db, String::new()).await?
+    } else {
+        String::new()
+    };
+    command
+        .run(engine, &queue)
+        .await
+        .map(ActorResult::DropFolder)
+}
+
 async fn execute_operation(
     operation: ActorOperation,
     engine: &mut Engine,
     events: &crate::event_hub::DaemonEventHub,
 ) -> Result<ActorResult, ActorError> {
     match operation {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        ActorOperation::DropFolder(_) => unreachable!("handled by dispatch_operation"),
         ActorOperation::CreateTask {
             request,
             mut torrent_file_bytes,

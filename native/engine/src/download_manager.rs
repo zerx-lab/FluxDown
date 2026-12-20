@@ -55,7 +55,9 @@ mod bt_share;
 #[cfg(feature = "bt")]
 mod bt_storage_ops;
 pub(crate) mod content_reuse;
+pub mod drop_folder;
 mod group_dirs;
+pub(crate) mod import_receipt;
 mod rename;
 #[cfg(feature = "plugins")]
 mod resolve_route;
@@ -4421,6 +4423,7 @@ enum PrepareOutcome {
 
 /// 一次创建调用内共享的只读/累积上下文：去重候选与站点凭据库各只读一次。
 struct CreateBatchContext {
+    folder_import: bool,
     bt_rule: Result<crate::bt_file_rule::Policy, String>,
     /// 归一化 URL → 活跃任务 ID；`None` = 去重关闭（或本批无可比较 URL）。
     /// 新接受的任务即时并入，批内重复链接因此解析为首项的 ID。
@@ -12534,6 +12537,7 @@ impl DownloadManager {
             Ok(crate::bt_file_rule::Policy::default())
         };
         Ok(CreateBatchContext {
+            folder_import: false,
             bt_rule,
             dedup,
             site_auth: SiteAuthSession::default(),
@@ -12680,15 +12684,17 @@ impl DownloadManager {
         // （覆盖捕获到的同名头）并按需保存到站点凭据库；未显式提供且头中
         // 无 Authorization → 自动套用该站点已保存的凭据。注入发生在请求
         // 上下文持久化之前，resume / probe 全链路自动携带。
-        self.apply_site_auth(
-            &mut context.site_auth,
-            &url,
-            &mut extra_headers,
-            &http_user,
-            &http_password,
-            save_site_auth,
-        )
-        .await;
+        if !context.folder_import {
+            self.apply_site_auth(
+                &mut context.site_auth,
+                &url,
+                &mut extra_headers,
+                &http_user,
+                &http_password,
+                save_site_auth,
+            )
+            .await;
+        }
         // 单任务 UA 也属于请求身份。将显式覆盖值并入已持久化请求头，使暂停、
         // 进程重启后的 resume 与首次请求一致；调用方已捕获的 User-Agent 优先。
         if !user_agent.is_empty()
@@ -12773,9 +12779,12 @@ impl DownloadManager {
                 }
             }
         };
-        let (resolver_plugin_id, choice_pending, resolver_fail_closed) = self
-            .plugin_bind_resolver(&url, &explicit_resolver, &group_id, &resolver_item)
-            .await;
+        let (resolver_plugin_id, choice_pending, resolver_fail_closed) = if context.folder_import {
+            (String::new(), false, false)
+        } else {
+            self.plugin_bind_resolver(&url, &explicit_resolver, &group_id, &resolver_item)
+                .await
+        };
         // 二段解析任务（resolver_item 非空）不进入多插件选择：组成员由预览同款规则 / 显式
         // 绑定定案，RSS 条目沿用 `route_resolver` 的首选。
         let resolver_choice_pending = choice_pending && resolver_item.is_empty();
@@ -13860,6 +13869,20 @@ impl DownloadManager {
     ) -> Arc<dyn crate::intercept::TaskInterceptor> {
         #[cfg(feature = "plugins")]
         if let Some(pm) = &self.plugin_manager {
+            if !task_id.is_empty() {
+                match self.db.is_folder_import(task_id).await {
+                    Ok(false) => {}
+                    Ok(true) => return crate::intercept::noop(),
+                    Err(error) => {
+                        crate::logger::report_error(
+                            "download-manager",
+                            "check import origin",
+                            &error,
+                        );
+                        return crate::intercept::noop();
+                    }
+                }
+            }
             return pm.task_interceptor(task_id, source_url, current_url).await;
         }
         #[cfg(not(feature = "plugins"))]

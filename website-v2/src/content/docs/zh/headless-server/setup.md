@@ -3,7 +3,7 @@ title: 服务器部署
 description: 从源码构建并运行 headless FluxDown 服务器(fluxdown-agent --server + fluxdownd),了解全部环境变量并安全地对外暴露。
 section: headless-server
 order: 1
-sourceHash: "09c1dd32afb3"
+sourceHash: "dc55b7532888"
 ---
 
 headless 服务器 = `fluxdown-agent --server` 加上同级的 `fluxdownd` 下载守护进程:没有桌面界面、托盘或文件关联。它把同一套 Rust 引擎(HTTP/HTTPS、FTP、BitTorrent、HLS、DASH)通过编译进 `fluxdown-agent` 的 Web 界面和 JSON-RPC 端点(`/rpc`,与桌面客户端同一协议)暴露出来,因此你可以把它跑在 NAS、家庭服务器或 VPS 上,在浏览器里远程管理下载。发行版是**同一目录下的两个二进制**——`fluxdown-agent`(内嵌 Web 界面)与 `fluxdownd`。请把它们放在同一目录:agent 会把 `fluxdownd` 作为子进程拉起,并在收到 `SIGTERM`/`SIGINT` 时一并关停它。
@@ -57,6 +57,8 @@ cargo build --release -p fluxdown_agent --features web-ui   # 把 web/dist 嵌�
 | `FLUXDOWN_BIND` | `[::]:17800` | HTTP/WebSocket 服务监听的 TCP 地址。`[::]` 同时接收 IPv4 与 IPv6（IPv6 DDNS、飞牛 FN Connect 需要），系统不支持 IPv6 时自动退回 `0.0.0.0`；显式写 `0.0.0.0:<端口>` 则只监听 IPv4。 |
 | `FLUXDOWN_DATA_DIR` | 平台自动探测(见下表) | 数据根目录。daemon/引擎数据(数据库、日志)直接放在其中,agent 自己的状态放在 `<根目录>/agent`。 |
 | `FLUXDOWN_SAVE_DIR` | 未设置——平台下载目录 | 首次启动时播种的默认保存目录(仅在尚无 `default_save_dir` 时由 daemon 写入)。之后在设置页选过的目录永远优先。群晖套件用它指向安装向导里选定的共享文件夹。 |
+| `FLUXDOWN_DROP_FOLDER` | 未设置 | macOS 或 Linux 上专用的只读投递目录。须同时配置 `FLUXDOWN_DROP_OUTPUT`。 |
+| `FLUXDOWN_DROP_OUTPUT` | 未设置 | 通过投递目录创建的下载任务使用的固定可写目录。 |
 | `FLUXDOWN_DATABASE_URL` | 未设置——使用数据目录下的 SQLite 文件 | 显式连接串:`sqlite:/path/to/file.db` 或 `postgres://user:pass@host/db`。 |
 | `FLUXDOWN_WEBROOT` | 未设置——托管内嵌的 Web 界面 | 可选覆盖:改从该目录托管 SPA,而不用内嵌那份(自定义前端,或热替换 `bun run build` 产物)。**不再**隐式探测可执行文件同级的 `./web`。 |
 | `FLUXDOWN_TOKEN` | 未设置——走 Web 首次运行向导 | 可选的预置管理访问密钥(即 Web 界面与 API 使用的 gateway 用户密钥)。仅当尚未设置密钥时采纳(会 trim 首尾空白;须满足下文密钥规则,否则忽略并打警告)。用于 docker-compose / k8s / CI 等无人值守部署跳过向导。若要覆盖已存在的密钥,见下方 `FLUXDOWN_TOKEN_FORCE`。 |
@@ -89,6 +91,25 @@ FLUXDOWN_BIND=0.0.0.0:8080 \
 FLUXDOWN_DATA_DIR=/srv/fluxdown/data \
 ./fluxdown-agent --server
 ```
+
+## 通过共享目录投递下载
+
+**只允许可信人员写入**：写入者能让主机发起网络请求，包括访问内网。不要投递密钥或私密链接。升级前请备份；旧引擎不能执行待定的 BT 选片规则，降级须停机恢复备份。
+
+1. 将以上两个变量设置为已存在、不含符号链接的绝对路径。投递、输出、数据目录不能互相嵌套，须保护其父目录。使用只读挂载或单独的投递账号，守护进程须可读、不可写投递目录及文件。输出目录专用于下载，内部不要挂载其他目录的别名。
+2. 重启服务，进入**设置 → 下载 → 共享目录投递**，开启自动导入。有控制权限的会话可查看路径、切换开关及复扫，不能授权其他目录。BT 还需单独确认并开启 BT 文件选择规则。规则变化或零命中时，任务在下载文件内容前停止；请查看拒绝原因后手动重试。
+3. 在投递目录内写完并关闭临时文件，再原子改名为 `links.txt`（UTF-8，每行一条 HTTP(S) GET 地址或磁力链接）或 `.torrent` 文件。用同样方式发布 `links.txt.ready` 或 `name.torrent.ready`，内容为文件的 SHA-256 摘要（64 个十六进制字符，末尾可换行）。例如投递者在 macOS 上运行：
+
+```sh
+printf '%s\n' 'https://example.org/file.zip' > links.tmp
+mv links.tmp links.txt
+shasum -a 256 links.txt | cut -d ' ' -f 1 > ready.tmp
+mv ready.tmp links.txt.ready
+```
+
+导入统计只表示建单结果，下载进度请看下载列表。可按投递编号和文本原始行号对照 BT 拒绝记录与扫描结果。编号取自文件名而非内容（`printf %s links.txt | shasum -a 256 | cut -c1-12`）。如果重复使用同一文件名，请核对任务 ID 再重试。
+
+刷新查看结果。网络挂载未通知变化时，请手动复扫。原件不会删除，请自行归档旧文件：目录最多 2048 项、128 对已发布文件、合计 32 MiB；文本最多 256 KiB、256 条链接、每行 8 KiB，种子最多 4 MiB。超过 1024 条请分批投递。BT 投递有 4 个在途名额，用完后等任务结束再复扫。系统按输出目录与完整链接或种子哈希永久记录成功建单，删任务也不会再次导入。如需重新下载，请手动新建任务。
 
 ## 首次运行:在 Web 界面设置访问密钥
 

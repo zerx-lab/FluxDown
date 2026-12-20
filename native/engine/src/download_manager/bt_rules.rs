@@ -44,6 +44,7 @@ enum Outcome {
     Selected,
     NoMatch,
     Changed,
+    Duplicate,
 }
 
 #[cfg(feature = "bt")]
@@ -52,6 +53,7 @@ impl Outcome {
         match self {
             Self::NoMatch => Some("bt_rule_no_match"),
             Self::Changed => Some("bt_rule_changed"),
+            Self::Duplicate => Some("duplicate_torrent"),
             _ => None,
         }
     }
@@ -336,12 +338,15 @@ mod runtime {
                 .checked_add(1)
                 .ok_or_else(|| invalid("BT decision revision overflow"))?;
             s.result = Outcome::Pending;
+            let mut tx = self.db.begin_write().await?;
             let changed = sqlx::query("UPDATE tasks SET bt_rule_state=$1,status=2,error_message='' WHERE id=$2 AND bt_rule_state=$3 AND bt_selected_files='' AND status IN (2,4)")
                 .bind(serde_json::to_string(&s).map_err(invalid)?).bind(id).bind(raw)
-                .execute(self.db.pool()).await?.rows_affected();
+                .execute(&mut *tx).await?.rows_affected();
             if changed != 1 {
                 return Ok(false);
             }
+            super::super::import_receipt::record_rejection(&mut tx, id, false).await?;
+            tx.commit().await?;
             self.resume_task(id).await;
             Ok(true)
         }
@@ -444,7 +449,22 @@ mod runtime {
             } else {
                 true
             };
-            state.result = if !unchanged {
+            let unique = if state.import
+                && let Some(verified) = &state.verified
+            {
+                super::super::import_receipt::verify_aliases(
+                    &mut tx,
+                    id,
+                    verified.v1.as_deref(),
+                    verified.v2.as_deref(),
+                )
+                .await?
+            } else {
+                true
+            };
+            state.result = if !unique {
+                Outcome::Duplicate
+            } else if !unchanged {
                 Outcome::Changed
             } else if choice.indices.is_empty() {
                 Outcome::NoMatch
@@ -468,6 +488,9 @@ mod runtime {
             };
             if changed.rows_affected() != 1 {
                 return Err(invalid("BT task changed before selection commit"));
+            }
+            if state.import && state.result.rejection().is_some() {
+                super::super::import_receipt::record_rejection(&mut tx, id, true).await?;
             }
             tx.commit().await?;
             if let Some(reason) = state.result.rejection() {

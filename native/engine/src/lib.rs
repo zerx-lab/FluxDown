@@ -63,6 +63,7 @@ pub mod db;
 pub mod disk_space;
 pub mod download_manager;
 pub mod downloader;
+pub mod drop_input;
 /// eD2K / Kad 协议栈。仅 `ed2k` feature 下编译。
 #[cfg(feature = "ed2k")]
 pub mod ed2k;

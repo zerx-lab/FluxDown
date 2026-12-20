@@ -41,7 +41,120 @@ async fn pg_smoke_bt_rule_upgrade_and_retry() {
     }
 }
 
+#[tokio::test]
+async fn drop_folder_paused_rejection_retries_original_task_once() {
+    let work = tempfile::tempdir().unwrap();
+    let url = crate::db::sqlite_url(&work.path().join("tasks.db"));
+    exercise_drop_retry(&url, work.path()).await;
+}
+
+async fn exercise_drop_retry(url: &str, work: &Path) {
+    let db = Db::connect(url).await.unwrap();
+    sqlx::raw_sql(
+        "ALTER TABLE drop_folder_receipts DROP COLUMN source_label;
+        ALTER TABLE drop_folder_receipts DROP COLUMN source_line;
+        INSERT INTO drop_folder_receipts(seq, task_id, target, item, created_at, bt, conflict)
+        VALUES(1, 'old', 'prior', 'old-key', 0, 1, 1)",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    db.close().await;
+    let db = Db::connect(url).await.unwrap();
+    let manager = bt_test_manager(db.clone(), work, bt_test_config(0));
+    let prior = manager.drop_refusals("prior", None).await.unwrap();
+    assert_eq!(prior.len(), 1);
+    assert!(prior[0].label.is_empty());
+    assert_eq!(prior[0].line, 0);
+    let policy = r#"{"enabled":true,"includeExtensions":["mkv"],"excludeExtensions":[],"minSizeMiB":0,"keepSubtitles":true}"#;
+    db.set_config(KEY, policy).await.unwrap();
+    let snapshot = new_state(Some(&Policy::parse(policy).unwrap()), true).unwrap();
+    let choice = BtFileChoice {
+        indices: vec![],
+        save_dir: None,
+        custom_name: None,
+    };
+    // The same file and line can be republished with different content. Display hints
+    // must survive restart without ever becoming the task's retry identity.
+    for (id, hash) in [("first", "ab".repeat(20)), ("second", "cd".repeat(20))] {
+        let item =
+            crate::drop_input::parse(format!("magnet:?xt=urn:btih:{hash}").into_bytes(), false)
+                .unwrap()
+                .remove(0)
+                .item
+                .unwrap();
+        super::super::drop_folder::tests::insert_pending(
+            &db,
+            id,
+            &item,
+            work.to_str().unwrap(),
+            &snapshot,
+        )
+        .await;
+        assert!(
+            !manager
+                .store_bt_rule(
+                    id,
+                    &snapshot,
+                    Identity {
+                        v1: Some(hash),
+                        v2: None
+                    },
+                    Some(&choice)
+                )
+                .await
+                .unwrap()
+        );
+        db.update_task_status(id, 2, "").await.unwrap();
+    }
+    drop(manager);
+    db.close().await;
+    let db = Db::connect(url).await.unwrap();
+    let mut manager = bt_test_manager(db.clone(), work, bt_test_config(0));
+    manager.load_queues().await;
+    let rows = manager.drop_refusals("out", None).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|r| r.label == "123abc456def" && r.line == 7)
+    );
+    let id = rows[0].task.clone();
+    assert_eq!(id, "second");
+    assert_eq!(rows[0].code, "bt_rule_no_match");
+    db.set_config(KEY, &policy.replace("mkv", "mp4"))
+        .await
+        .unwrap();
+    assert!(
+        !manager
+            .retry_drop_refusal("other", &id, rows[0].revision)
+            .await
+            .unwrap()
+    );
+    assert!(
+        manager
+            .retry_drop_refusal("out", &id, rows[0].revision)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !manager
+            .retry_drop_refusal("out", &id, rows[0].revision)
+            .await
+            .unwrap()
+    );
+    let remaining = manager.drop_refusals("out", None).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].task, "first");
+    assert_eq!(remaining[0].revision, rows[1].revision);
+    assert!(db.load_task_by_id(&id).await.unwrap().is_some());
+    manager.shutdown().await;
+    db.close().await;
+}
+
 async fn exercise_storage(url: &str, work: &Path) {
+    if url.starts_with("postgres") {
+        exercise_drop_retry(url, work).await;
+    }
     let db = Db::connect(url).await.unwrap();
     sqlx::query("ALTER TABLE tasks DROP COLUMN bt_rule_state")
         .execute(db.pool())

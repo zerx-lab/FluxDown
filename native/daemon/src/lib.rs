@@ -8,6 +8,8 @@ pub mod blob_store;
 pub mod config;
 mod disk_free;
 mod doctor_probe;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod drop_folder;
 pub mod event_hub;
 mod event_pump;
 pub mod http;

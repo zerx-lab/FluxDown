@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::port::{PortFuture, SettingsPort};
 
+pub(crate) mod drop_folder;
 mod mutation;
 mod sync;
 
@@ -164,6 +165,7 @@ pub struct SettingsStore {
     diagnostics: Option<DiagnosticsReportDto>,
     site_auth: Vec<SiteAuthEntryDto>,
     conn_policy: Option<ConnPolicySummaryDto>,
+    pub(crate) drop_folder: drop_folder::State,
     system_proxy: Option<SystemProxyDto>,
     /// BT 端口映射实况（`daemon.bt.portStatus`）；BT「连接」页签可见时由视图轮询，失败保留旧值。
     bt_port_status: Option<BtPortStatusDto>,
@@ -228,6 +230,7 @@ impl SettingsStore {
             diagnostics: None,
             site_auth: Vec::new(),
             conn_policy: None,
+            drop_folder: drop_folder::State::default(),
             system_proxy: None,
             bt_port_status: None,
             update: UpdateStatusDto::default(),
@@ -288,6 +291,7 @@ impl SettingsStore {
     /// 网关 token 等）。首次连接失败、断线期间失败过的读取都靠这里在恢复后重发。
     fn reopen_load_gates(&mut self) {
         self.stale = false;
+        self.invalidate_drop_folder();
         self.load_attempts.clear();
         self.gateway_token_stale = true;
     }
@@ -362,9 +366,11 @@ impl SettingsStore {
                 self.overlay_local_edits();
                 self.daemon_connected = true;
                 self.load_attempts.clear();
+                self.invalidate_drop_folder();
             }
             AgentEvent::DaemonConnectionChanged(connected) => {
                 self.daemon_connected = *connected;
+                self.invalidate_drop_folder();
                 if *connected {
                     self.load_attempts.clear();
                 } else {
@@ -384,6 +390,7 @@ impl SettingsStore {
         self.pending_prefs.clear();
         self.inflight_prefs.clear();
         self.mutations.discard();
+        self.invalidate_drop_folder();
         self.last_error = Some(SettingsError {
             kind: SettingsErrorKind::Disconnected,
             detail: SharedString::default(),
@@ -1630,7 +1637,7 @@ mod tests {
     use super::{SettingsErrorKind, SettingsStore, preference_is_synced};
     use crate::port::{PortFuture, SettingsPort};
 
-    struct NullPort;
+    pub(crate) struct NullPort;
 
     impl SettingsPort for NullPort {
         fn call(

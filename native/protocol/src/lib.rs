@@ -14,6 +14,11 @@ pub mod cloud_theme;
 pub mod coalesce;
 pub mod daemon;
 pub mod daemon_config;
+pub mod drop_folder;
+pub use drop_folder::{
+    DropFolderConfigure, DropFolderQuery, DropFolderRejection, DropFolderResult, DropFolderRetry,
+    DropFolderStatus,
+};
 mod digest;
 pub mod error;
 pub mod event;
