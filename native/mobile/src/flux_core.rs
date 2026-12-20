@@ -61,7 +61,12 @@ impl FluxCore {
         let workers = std::thread::available_parallelism()
             .map_or(2, std::num::NonZero::get)
             .clamp(2, 4);
-        let runtime = Builder::new_multi_thread()
+        let mut builder = Builder::new_multi_thread();
+        // Embedded hosts (including Gradle/JNA) don't inherit Cargo's RUST_MIN_STACK.
+        // Match .cargo/config.toml for the unoptimized daemon actor's deep poll chain.
+        #[cfg(debug_assertions)]
+        builder.thread_stack_size(8 * 1024 * 1024);
+        let runtime = builder
             .worker_threads(workers)
             .thread_name("fluxdown-core")
             .enable_all()
