@@ -24,11 +24,11 @@ use serde_json::{Value, json};
 
 use crate::port::{PortFuture, SettingsPort};
 
-pub(crate) mod drop_folder;
 mod mutation;
 mod sync;
 
 mod cloud_notify;
+pub(crate) mod drop_folder;
 
 pub(crate) use cloud_notify::CloudDeliveryLog;
 pub(crate) use sync::catalog_key;
@@ -364,13 +364,13 @@ impl SettingsStore {
                 self.webhook_deliveries
                     .clone_from(&snapshot.webhook_deliveries);
                 self.overlay_local_edits();
+                self.invalidate_drop_folder();
                 self.daemon_connected = true;
                 self.load_attempts.clear();
-                self.invalidate_drop_folder();
             }
             AgentEvent::DaemonConnectionChanged(connected) => {
-                self.daemon_connected = *connected;
                 self.invalidate_drop_folder();
+                self.daemon_connected = *connected;
                 if *connected {
                     self.load_attempts.clear();
                 } else {
