@@ -27,7 +27,7 @@
 
 import type { APIRoute } from "astro";
 import { GITHUB_TOKEN, GITHUB_REPO } from "astro:env/server";
-import { getCached, setCached } from "../../lib/api-cache";
+import { cacheGeneration, getCached, setCached } from "../../lib/api-cache";
 import { withBase } from "@/lib/base";
 import { getClientIp } from "@/lib/client-ip";
 import { markReleaseViewer } from "@/lib/download-gate";
@@ -157,6 +157,7 @@ async function getCachedReleases(
 ): Promise<FilteredRelease[]> {
   let all = getCached<FilteredRelease[]>(CACHE_KEY, CACHE_TTL);
   if (!all) {
+    const generation = cacheGeneration();
     const raw = await fetchAllGitHubReleases();
 
     // 只保留 v* release（含预览预发布）；extension-v* / website-v* 组件 release
@@ -206,7 +207,7 @@ async function getCachedReleases(
         ],
       }));
 
-    setCached(CACHE_KEY, all);
+    setCached(CACHE_KEY, all, generation);
   }
 
   // 带 since 的查询是客户端「更新说明」：候选池与 /api/release 一致（frontier 含正式版），

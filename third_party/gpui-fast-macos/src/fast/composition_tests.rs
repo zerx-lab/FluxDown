@@ -23,10 +23,8 @@ fn whole_scene_with_empty_layers_matches_balanced_replay(cx: &mut TestAppContext
         }
     }
 
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, cx| cx.new(|_| View))
-            .unwrap()
-    });
+    let window = cx.update(|cx| cx.open_window(Default::default(), |_, cx| cx.new(|_| View)));
+    let window = cx.foreground_executor().block_test(window).unwrap();
     let mut renderer = MetalHeadlessRenderer::new().unwrap();
     window
         .update(cx, |_, window, cx| {

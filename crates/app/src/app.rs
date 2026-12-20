@@ -675,11 +675,11 @@ fn desktop_application() -> gpui::Application {
 }
 
 fn open_main_minimized(cx: &mut App) {
-    if let Some(handle) = crate::windows::main::open_unfocused(cx)
-        && let Err(error) = handle.update(cx, |_, window, _| window.minimize_window())
-    {
-        log::debug!("view or window released before lifecycle update: {error:#}");
-    }
+    crate::windows::main::open_unfocused_then(cx, |handle, cx| {
+        if let Err(error) = handle.update(cx, |_, window, _| window.minimize_window()) {
+            log::debug!("view or window released before lifecycle update: {error:#}");
+        }
+    });
 }
 
 #[derive(Debug, PartialEq, Eq)]

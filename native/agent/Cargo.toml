@@ -7,7 +7,6 @@ publish = false
 [[bin]]
 name = "fluxdown-agent"
 path = "src/main.rs"
-required-features = ["agent-bin"]
 
 [lints]
 workspace = true
@@ -116,9 +115,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotification", "UNNotificationAction", "UNNotificationCategory", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationTrigger"], optional = true }
 
 [features]
-# Charon 按 crate 名写 LLBC。提取库时排除同名二进制，避免覆盖库定义。
-default = ["agent-bin"]
-agent-bin = []
+default = []
 # 桌面外壳集成：托盘（tao 事件循环 + tray-icon）、剪贴板监听、全局快捷键、托盘文案 i18n。
 # 官方桌面包（desktop-dev / GPUI 打包流水线）开启；headless 构建关闭，此时关闭全部 UI
 # 后后台恒驻留。Linux 开启后运行期需要 GTK3 与 (ayatana-)appindicator。

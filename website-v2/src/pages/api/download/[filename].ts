@@ -18,7 +18,7 @@
  */
 import type { APIContext, APIRoute } from "astro";
 import { CN_CDN_DAILY_BUDGET_GB, DOWNLOAD_PASS_SECRET, GITHUB_TOKEN, GITHUB_REPO } from "astro:env/server";
-import { getCached, setCached } from "@/lib/api-cache";
+import { cacheGeneration, getCached, setCached } from "@/lib/api-cache";
 import { getClientCountry, getClientIp } from "@/lib/client-ip";
 import { hasMemberPass, readDownloadPass, verifyDownloadPass } from "@/lib/download-pass";
 import { reportTrafficHit } from "@/lib/traffic-report";
@@ -66,7 +66,7 @@ function releaseCache(): DownloadLookupCache<DownloadRelease[]> {
   let cache = getCached<DownloadLookupCache<DownloadRelease[]>>(key, Infinity);
   if (!cache) {
     cache = new DownloadLookupCache<DownloadRelease[]>();
-    setCached(key, cache);
+    setCached(key, cache, cacheGeneration());
   }
   return cache;
 }

@@ -1,5 +1,5 @@
 ---
-description: 按改动范围检查 FluxDown 的形式化证明、记忆、镜像、静态检查、精准测试和 CI 路径，报告实际结果
+description: 按改动范围检查 FluxDown 的记忆、镜像、静态检查、精准测试和 CI 路径，报告实际结果
 ---
 
 # /verify（Cursor 薄适配）

@@ -63,33 +63,47 @@ pub(crate) fn reveal_failed_downloads(cx: &mut App) {
     }
 }
 
-/// 打开或聚焦主窗口。返回新建窗口句柄（已开时 `None`）。
-pub fn open(cx: &mut App) -> Option<WindowHandle<Root>> {
-    open_with(cx, true)
+/// 打开或聚焦主窗口。
+pub fn open(cx: &mut App) {
+    open_with(cx, true, |_, _| {});
 }
 
 /// Create an unfocused main window if it is absent, even when an auxiliary window is open.
-pub fn open_unfocused(cx: &mut App) -> Option<WindowHandle<Root>> {
-    open_with(cx, false)
+pub fn open_unfocused(cx: &mut App) {
+    open_with(cx, false, |_, _| {});
 }
 
+/// [`open_unfocused`], then run `on_opened` once a newly created main window exists.
+pub fn open_unfocused_then(
+    cx: &mut App,
+    on_opened: impl FnOnce(WindowHandle<Root>, &mut App) + 'static,
+) {
+    open_with(cx, false, on_opened);
+}
+
+/// 返回是否新开了主窗口（已开 / 正在打开时为 `false`）。
 pub(super) fn open_main_window<V: Render>(
     cx: &mut App,
     focus: bool,
     configure: impl FnOnce(&mut gpui::WindowOptions, &App),
-    build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
-) -> Option<WindowHandle<V>> {
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    on_opened: impl FnOnce(WindowHandle<V>, &mut App) + 'static,
+) -> bool {
     if !focus && WindowRegistry::is_open(cx, &WindowKey::Main) {
-        return None;
+        return false;
     }
     let mut options = main_window_options();
     options.focus = focus;
     configure(&mut options, cx);
-    WindowRegistry::open_or_focus(cx, WindowKey::Main, options, build)
+    WindowRegistry::open_or_focus_then(cx, WindowKey::Main, options, build, on_opened)
 }
 
-fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
-    let handle = open_main_window(
+fn open_with(
+    cx: &mut App,
+    focus: bool,
+    on_opened: impl FnOnce(WindowHandle<Root>, &mut App) + 'static,
+) {
+    open_main_window(
         cx,
         focus,
         |options, cx| {
@@ -444,15 +458,15 @@ fn open_with(cx: &mut App, focus: bool) -> Option<WindowHandle<Root>> {
             install_close_policy(window, cx);
             root
         },
+        move |handle, cx| {
+            // 启动前就已存在的入站配对请求、窗口尚未就绪时跳过的插件熔断提示：窗口就绪后补弹。
+            cx.defer(crate::account_host::replay_pending);
+            cx.defer(crate::plugin_notices::replay_pending);
+            cx.defer(crate::update_notices::replay_pending);
+            cx.defer(crate::service_notices::replay_pending);
+            on_opened(handle, cx);
+        },
     );
-    if handle.is_some() {
-        // 启动前就已存在的入站配对请求、窗口尚未就绪时跳过的插件熔断提示：窗口就绪后补弹。
-        cx.defer(crate::account_host::replay_pending);
-        cx.defer(crate::plugin_notices::replay_pending);
-        cx.defer(crate::update_notices::replay_pending);
-        cx.defer(crate::service_notices::replay_pending);
-    }
-    handle
 }
 
 fn watch_tray_downloads(

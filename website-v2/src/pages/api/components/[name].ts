@@ -21,7 +21,7 @@
 
 import type { APIRoute } from "astro";
 import { GITHUB_TOKEN } from "astro:env/server";
-import { getCached, setCached } from "../../../lib/api-cache";
+import { cacheGeneration, getCached, setCached } from "../../../lib/api-cache";
 
 export const prerender = false;
 
@@ -52,6 +52,7 @@ export const GET: APIRoute = async ({ params }) => {
   if (cached) {
     return json(cached, "HIT");
   }
+  const generation = cacheGeneration();
 
   try {
     // GITHUB_TOKEN 可选：有则提升配额到 5000/h，无则匿名（缓存已足够保护）。
@@ -72,7 +73,7 @@ export const GET: APIRoute = async ({ params }) => {
     }
 
     const data: unknown = await res.json();
-    setCached(cacheKey, data);
+    setCached(cacheKey, data, generation);
     return json(data, "MISS");
   } catch (err) {
     return new Response(
