@@ -282,6 +282,21 @@ struct PendingCommand {
 
 impl PendingCommand {
     fn finish(mut self, mut result: Result<Value, RpcErrorData>) {
+        if self.record_flv {
+            // A malformed success may still mean the recording has started.
+            if let Ok(value) = &result
+                && value["taskId"]
+                    .as_str()
+                    .is_none_or(|id| id.trim().is_empty())
+            {
+                result = Err(reply_lost_error());
+            }
+            if let Err(error) = &mut result
+                && error.reason == Some(ErrorReason::RpcReplyLost)
+            {
+                error.retryable = false;
+            }
+        }
         // Older agents used the same untagged error for an unavailable daemon
         // and a lost daemon reply after submitting a URL or torrent.
         if self.legacy_capture_receipt

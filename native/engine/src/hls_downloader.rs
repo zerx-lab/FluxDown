@@ -5034,7 +5034,7 @@ async fn run_live_recording(
                     "未能录到任何音频分片，输出仅含视频，输出文件可能没有声音",
                 )
                 .await;
-                output::remove_muxed_audio(&p.db, &p.task_id, &audio_temp, true).await?;
+                delivery.remove_empty_audio(&p.db, &audio_temp).await?;
                 (0, None)
             }
         }

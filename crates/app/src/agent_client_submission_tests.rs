@@ -419,7 +419,7 @@ fn capture_submission(name: &str) -> NewDownloadSubmission {
 }
 
 #[test]
-fn recording_is_gated_and_old_agent_rejection_never_falls_back_to_create() {
+fn recording_is_gated_and_requires_a_task_receipt_without_falling_back_to_create() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -498,6 +498,50 @@ fn recording_is_gated_and_old_agent_rejection_never_falls_back_to_create() {
             };
             assert_eq!(error.code, ApplicationErrorCode::Unsupported);
             assert_eq!(error.field.as_deref(), Some(method::DAEMON_TASK_RECORD_FLV));
+            assert_no_request(&mut peer).await;
+
+            for receipt in [
+                Value::Null,
+                json!({}),
+                json!({"ok": true}),
+                json!({"taskId": 42}),
+                json!({"taskId": " \t "}),
+            ] {
+                let DownloadsCommand::Create(params) = create_command("unconfirmed") else {
+                    panic!("expected single request")
+                };
+                let recording = tokio::spawn(port.execute(DownloadsCommand::RecordFlv(params)));
+                let sent = request(&mut peer, method::DAEMON_TASK_RECORD_FLV).await;
+                reply(&mut peer, &sent, receipt).await;
+                let Err(error) = recording.await.expect("recording caller") else {
+                    panic!("missing recording task ID must not confirm creation")
+                };
+                assert_eq!(
+                    error.reason,
+                    Some(fluxdown_protocol::ErrorReason::RpcReplyLost)
+                );
+                assert!(!error.retryable);
+                assert_no_request(&mut peer).await;
+
+                // An uncertain submission pauses the gate until the user resumes.
+                let resume = tokio::spawn(port.execute(DownloadsCommand::ResumeAll));
+                let sent = request(&mut peer, method::DAEMON_TASK_RESUME_ALL).await;
+                reply(&mut peer, &sent, json!({"ok": true})).await;
+                assert!(resume.await.expect("resume caller").is_ok());
+            }
+
+            let DownloadsCommand::Create(params) = create_command("confirmed") else {
+                panic!("expected single request")
+            };
+            let recording = tokio::spawn(port.execute(DownloadsCommand::RecordFlv(params)));
+            let sent = request(&mut peer, method::DAEMON_TASK_RECORD_FLV).await;
+            let confirmed = json!({"taskId": "recorded", "created": true});
+            reply(&mut peer, &sent, confirmed).await;
+            let Ok(DownloadsResult::Value(receipt)) = recording.await.expect("recording caller")
+            else {
+                panic!("valid recording receipt must confirm creation")
+            };
+            assert_eq!(receipt["taskId"], "recorded");
             assert_no_request(&mut peer).await;
             drop(peer);
             assert!(connection.await.unwrap().is_err());

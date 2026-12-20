@@ -625,7 +625,7 @@ pub(super) async fn record(
     p.cancel_token = tokio_util::sync::CancellationToken::new();
     p.overwrite = crate::file_exists::OverwritePolicy::Never;
     if !has_audio && let Some(path) = audio_temp.as_deref() {
-        output::remove_muxed_audio(&p.db, &p.task_id, path, true).await?;
+        delivery.remove_empty_audio(&p.db, path).await?;
     }
     let (size, path) = publish(p, &target, &video_temp, recorded_audio, total).await?;
     p.db.update_task_progress(&p.task_id, size).await?;

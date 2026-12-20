@@ -3,7 +3,7 @@ import { call, retryConnection, startConnection, stopConnection, subscribeServic
 import { rpc } from './methods'
 import { METHOD } from './protocol/method'
 import { rpcStore } from './store'
-import { describeUploadError } from '../rpcErrorText'
+import { describeUploadError, recordingFailure } from '../rpcErrorText'
 
 type Request = { id: number; method: string; params?: object }
 
@@ -217,6 +217,48 @@ describe('RPC connection lifecycle', () => {
     expect(await pending).toMatchObject({ data: { code: 'unavailable' }, requestDelivery: 'receiptLost' })
     expect(await disconnected).toMatchObject({ data: { code: 'unavailable' }, requestDelivery: 'notSent' })
     expect(ws.sent.slice(-1).map((request) => request.method)).toEqual(['test.write'])
+  })
+
+  test('disconnect retires an unconfirmed FLV draft but leaves an unsent draft editable', async () => {
+    const ws = start()
+    await ready(ws)
+    const params = { request: { url: 'https://example.test/live' } }
+    const attempt = () => rpc.daemon.task.recordFlv(params).catch((error: unknown) => recordingFailure(error, (key) => key))
+    const pending = attempt()
+    ws.closed()
+    expect(await pending).toEqual({ dismiss: true, message: 'recordHttpFlvReceiptLost' })
+    expect(await attempt()).toEqual({ dismiss: false, message: 'localServiceDisconnected' })
+    expect(ws.sent.filter(({ method }) => method === METHOD.DAEMON_TASK_RECORD_FLV)).toHaveLength(1)
+  })
+
+  for (const result of [null, {}, { taskId: 42 }, { taskId: '' }, { taskId: ' \t' }]) {
+    test(`invalid FLV receipt ${JSON.stringify(result)} retires the draft without retrying`, async () => {
+      const ws = start()
+      await ready(ws)
+      const baseline = ws.sent.length
+      const pending = rpc.daemon.task.recordFlv({ request: { url: 'https://example.test/live' } })
+        .catch((error: unknown) => recordingFailure(error, (key) => key))
+      ws.reply(METHOD.DAEMON_TASK_RECORD_FLV, result)
+      expect(await pending).toEqual({ dismiss: true, message: 'recordHttpFlvReceiptLost' })
+      expect(ws.sent.slice(baseline).map(({ method }) => method)).toEqual([METHOD.DAEMON_TASK_RECORD_FLV])
+    })
+  }
+
+  test('a confirmed FLV recording returns its task ID', async () => {
+    const ws = start()
+    await ready(ws)
+    const pending = rpc.daemon.task.recordFlv({ request: { url: 'https://example.test/live' } })
+    ws.reply(METHOD.DAEMON_TASK_RECORD_FLV, { taskId: 'recording-1' })
+    expect(await pending).toEqual({ taskId: 'recording-1' })
+  })
+
+  test('an agent reporting a lost daemon reply also retires the FLV draft', async () => {
+    const ws = start()
+    await ready(ws)
+    const pending = rpc.daemon.task.recordFlv({ request: { url: 'https://example.test/live' } }).catch((error: unknown) => error)
+    const error = { code: -32000, message: 'agent RPC failed', data: { code: 'unavailable', reason: 'rpcReplyLost', retryable: true } }
+    ws.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', id: ws.sent.at(-1)!.id, error }) })
+    expect(recordingFailure(await pending, (key) => key)).toEqual({ dismiss: true, message: 'recordHttpFlvReceiptLost' })
   })
 
   test('a synchronous socket send failure leaves the request unsent', async () => {

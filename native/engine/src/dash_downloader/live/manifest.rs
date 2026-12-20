@@ -531,6 +531,7 @@ impl TrackPlan {
             &p.cancel_token,
             &crate::intercept::ctx::task_ctx(p, crate::intercept::ProtocolKind::Dash),
             &crate::intercept::ActivityNotes::of(p),
+            crate::intercept::InterceptStage::LiveSegments,
             track,
             &snapshot.1,
             0,

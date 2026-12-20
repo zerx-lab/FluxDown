@@ -215,24 +215,19 @@ impl<'s> HttpRequest<'s> {
                 .get(LOCATION)
                 .and_then(|location| redirect_target(&url, location))
             else {
-                log_info!(
-                    "[redirect] {} 的 {} 没有可跟随的 Location，停止跟随",
-                    url,
-                    status
-                );
+                log_info!("[redirect] {} 没有可跟随的 Location，停止跟随", status);
                 return Ok(resp);
             };
+            // Both the initial URL and Location may carry signed credentials.
             if !matches!(next.scheme(), "http" | "https") {
                 return Err(DownloadError::Other(format!(
-                    "redirect to unsupported scheme `{}`: {}",
-                    next.scheme(),
-                    next
+                    "redirect to unsupported scheme `{}`",
+                    next.scheme()
                 )));
             }
             if hops == MAX_REDIRECTS {
                 return Err(DownloadError::Other(format!(
-                    "too many redirects (> {MAX_REDIRECTS}) from {}",
-                    self.url
+                    "too many redirects (> {MAX_REDIRECTS})"
                 )));
             }
             if let Some(trace) = &mut trace {
@@ -2257,7 +2252,7 @@ mod tests {
     async fn unfollowable_redirects_are_errors() {
         fn route(seen: &Seen, _: u16) -> String {
             match seen.path.as_str() {
-                "/ftp" => redirect("302 Found", "ftp://mirror.example/f.iso", ""),
+                "/ftp" => redirect("302 Found", "ftp://mirror.example/f.iso?sig=private", ""),
                 _ => redirect("302 Found", "/loop", ""),
             }
         }
@@ -2268,7 +2263,8 @@ mod tests {
             let url = format!("http://loop.limit.test:{port}{path}");
             build_request(&client, &url, reqwest::Method::GET, &spec).send()
         };
-        let looped = send("/loop").await.unwrap_err();
+        let looped = send("/loop?sig=private").await.unwrap_err();
+        assert!(!looped.to_string().contains("private"));
         assert!(
             looped.to_string().contains("too many redirects"),
             "{looped}"
@@ -2276,6 +2272,7 @@ mod tests {
         assert_eq!(hops(&log).len(), MAX_REDIRECTS + 1);
         let ftp = send("/ftp").await.unwrap_err();
         assert!(ftp.to_string().contains("unsupported scheme"), "{ftp}");
+        assert!(!ftp.to_string().contains("private"));
     }
 
     /// 跨请求、跨任务时捕获（或插件刷新）的 Cookie 优先：先前响应下发的同名旧值不得盖掉它；

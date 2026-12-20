@@ -286,6 +286,23 @@ struct NewDownloadRecordingTests {
         #expect(ErrorText.creation(disconnected, recordFlv: true) == L("localServiceDisconnected"))
     }
 
+    @Test func onlyLostRecordingReceiptsPreventImmediateResubmission() {
+        let form = NewDownloadForm(state: HostState())
+        let url = "https://host.test/live"
+        let lost = HostError(.unavailable, reason: "rpcReplyLost")
+        form.urlText = url
+        #expect(!form.consumeLostRecordingReceipt(lost))
+        #expect(form.urlText == url)
+
+        form.urlText = ""
+        form.setRecording(true)
+        form.urlText = url
+        #expect(!form.consumeLostRecordingReceipt(HostError(.unavailable)))
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").count == 1)
+        #expect(form.consumeLostRecordingReceipt(lost))
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").isEmpty)
+    }
+
     @Test func recordingRequiresAnEmptyManualDraft() throws {
         let url = "https://host.test/video.flv#recordFlv"
         let prefilled = NewDownloadForm(prefill: url, state: HostState())

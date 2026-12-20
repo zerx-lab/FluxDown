@@ -23,6 +23,14 @@ import com.fluxdown.core.store.HostState
 
 internal enum class ThreadMode { Auto, Preset, Custom }
 
+internal enum class RecordingFailure { ReceiptLost, Unsupported, Rejected }
+
+internal fun HostException.recordingFailure(): RecordingFailure = when {
+    reason == "rpcReplyLost" -> RecordingFailure.ReceiptLost
+    recordingUnsupported() -> RecordingFailure.Unsupported
+    else -> RecordingFailure.Rejected
+}
+
 /** Older gateways may keep only the JSON-RPC method-not-found detail, without a typed code. */
 internal fun HostException.recordingUnsupported(): Boolean {
     if (code == HostErrorCode.Unsupported || reason == "-32601") return true

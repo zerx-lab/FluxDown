@@ -6,6 +6,14 @@ import { METHOD, METHOD_NOT_FOUND_CODE, RpcError, UploadError } from './rpc'
 
 export type RpcErrorKind = 'disconnected' | 'conflict' | 'invalidArgument' | 'failed'
 
+/** FLV creation is not idempotent. A dropped connection can lose the reply after creation. */
+export function recordingFailure(error: unknown, t: TFunction): { dismiss: boolean; message: string } {
+  if (error instanceof RpcError && (error.requestDelivery === 'receiptLost' || error.data?.reason === 'rpcReplyLost')) {
+    return { dismiss: true, message: t('recordHttpFlvReceiptLost') }
+  }
+  return { dismiss: false, message: describeUploadError(error, t) }
+}
+
 /** 对应 assets/i18n 的既有键（同 GPUI `SettingsErrorKind::i18n_key`）。 */
 export const RPC_ERROR_KEYS: Readonly<Record<RpcErrorKind, string>> = {
   disconnected: 'localServiceDisconnected',

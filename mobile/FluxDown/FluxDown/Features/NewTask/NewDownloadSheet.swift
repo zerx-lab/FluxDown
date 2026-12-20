@@ -989,6 +989,11 @@ private struct NewDownloadContent: View {
                     completed.insert(request.url)
                     successes += 1
                 } catch {
+                    if recordFlv, form.consumeLostRecordingReceipt(error) {
+                        toasts.show(text: L("recordHttpFlvReceiptLost"), tone: .warning)
+                        close()
+                        return
+                    }
                     if isCapture, [.unavailable, .timeout, .cancelled, .internal].contains(error.code) {
                         completed.insert(request.url)
                         uncertain = true

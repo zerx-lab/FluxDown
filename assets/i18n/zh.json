@@ -2065,6 +2065,7 @@
   "liveRecording": "录制中",
   "stopAndSaveRecording": "停止并保存录制",
   "recordHttpFlvUnsupported": "此下载服务不支持 HTTP-FLV 录制，请升级。",
+  "recordHttpFlvReceiptLost": "录制可能已开始。请先检查任务列表，再决定是否重试。",
   "hlsFragmentProgress": "分片：{done}/{total}（含音轨）",
   "resolveVariantTitle": "选择规格",
   "resolveVariantDesc": "检测到多个可下载规格，请选择要下载的版本",

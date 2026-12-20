@@ -11,6 +11,22 @@ use std::time::{Duration, Instant};
 const MANIFEST_LIMIT: usize = 16 * 1024 * 1024;
 const UNIT_LIMIT: usize = 128 * 1024 * 1024;
 
+fn is_error_document(value: &reqwest::header::HeaderValue) -> bool {
+    let mime = value
+        .as_bytes()
+        .split(|&byte| byte == b';')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii();
+    mime.eq_ignore_ascii_case(b"text/html")
+        || mime.eq_ignore_ascii_case(b"application/xhtml+xml")
+        || mime.eq_ignore_ascii_case(b"application/json")
+        || mime.eq_ignore_ascii_case(b"text/json")
+        || mime
+            .last_chunk::<5>()
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b"+json"))
+}
+
 pub(super) struct Meter {
     committed: i64,
     received: i64,
@@ -159,7 +175,13 @@ impl Meter {
                         _ = tokio::time::sleep(RETRY_BASE_DELAY * retries) => {}
                     }
                 }
-                Err(error) => return Err(error.into_error()),
+                Err(error) => {
+                    // Both request and status errors may carry a signed URL.
+                    return Err(match error.into_error() {
+                        DownloadError::Request(err) => DownloadError::Request(err.without_url()),
+                        other => other,
+                    });
+                }
             }
         }
     }
@@ -175,6 +197,15 @@ impl Meter {
         let resp = resp
             .error_for_status()
             .map_err(|error| Transient(error.into()))?;
+        if !manifest
+            && resp
+                .headers()
+                .get_all(reqwest::header::CONTENT_TYPE)
+                .iter()
+                .any(is_error_document)
+        {
+            return Err(Abort(invalid("expected media, received HTML or JSON")));
+        }
         let encoding = downloader::detect_content_encoding(resp.headers());
         if downloader::unsupported_content_encoding(resp.headers()).is_some() {
             return Err(Abort(invalid("unsupported response encoding")));
@@ -213,7 +244,11 @@ impl Meter {
             return Err(Abort(invalid("response too large")));
         }
         let mut data = Vec::new();
-        let mut stream = downloader::maybe_decompress_stream(resp.bytes_stream(), encoding);
+        // Strip the URL before decompression wraps stream errors in io::Error.
+        let stream = resp
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(reqwest::Error::without_url));
+        let mut stream = downloader::maybe_decompress_stream(stream, encoding);
         loop {
             let chunk = tokio::select! {
                 _ = p.cancel_token.cancelled() => return Err(Abort(DownloadError::Cancelled)),

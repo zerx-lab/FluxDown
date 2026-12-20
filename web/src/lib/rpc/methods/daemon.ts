@@ -2,6 +2,7 @@
 // 连到 agent 的 /rpc 时，agent 会把 `daemon.*` 原样转发给 daemon。
 
 import { call } from '../client';
+import { transportError } from '../error';
 import { normalizeTask } from '../normalize';
 import { METHOD } from '../protocol';
 import type {
@@ -178,7 +179,13 @@ const task = {
   btStatus: (params: TaskIdParams) => call<BtStatusDto>(METHOD.DAEMON_TASK_BT_STATUS, params),
   ed2kStatus: (params: TaskIdParams) => call<Ed2kStatusDto>(METHOD.DAEMON_TASK_ED2K_STATUS, params),
   create: (params: DaemonCreateTaskParams) => call<CreatedTask>(METHOD.DAEMON_TASK_CREATE, params),
-  recordFlv: (params: DaemonCreateTaskParams) => call<CreatedTask>(METHOD.DAEMON_TASK_RECORD_FLV, params),
+  recordFlv: async (params: DaemonCreateTaskParams) => {
+    const receipt = await call<CreatedTask | null>(METHOD.DAEMON_TASK_RECORD_FLV, params);
+    if (typeof receipt?.taskId !== 'string' || !receipt.taskId.trim()) {
+      throw transportError('Missing recording task ID', 'unavailable', 'receiptLost', METHOD.DAEMON_TASK_RECORD_FLV);
+    }
+    return receipt;
+  },
   /** A client deadline stops waiting, not importing. Callers must not retry automatically. */
   createFromTorrent: (params: DaemonCreateFromTorrentParams) =>
     call<CreatedTask>(METHOD.DAEMON_TASK_CREATE_FROM_TORRENT, params),

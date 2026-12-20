@@ -309,9 +309,15 @@ private fun NewDownloadSheetImpl(visible: Boolean, route: SheetRoute.NewDownload
                         session.recordFlv(plan.request)
                     } catch (e: HostException) {
                         haptics.reject()
-                        val message = if (e.recordingUnsupported()) context.str(R.string.recordHttpFlvUnsupported)
-                            else e.message?.takeIf { it.isNotBlank() } ?: actions.errorText(e)
-                        overlays.toast(message, FluxToastKind.Error)
+                        when (e.recordingFailure()) {
+                            RecordingFailure.ReceiptLost -> {
+                                overlays.toast(context.str(R.string.recordHttpFlvReceiptLost), FluxToastKind.Warn)
+                                dismiss()
+                            }
+                            RecordingFailure.Unsupported ->
+                                overlays.toast(context.str(R.string.recordHttpFlvUnsupported), FluxToastKind.Error)
+                            RecordingFailure.Rejected -> overlays.toast(actions.errorText(e), FluxToastKind.Error)
+                        }
                         return@launch
                     } finally {
                         form.submitting = false
@@ -680,7 +686,7 @@ private fun NewDownloadContent(
                 ),
                 error = when {
                     form.rangeLimitExceeded -> str(R.string.urlRangeLimit)
-                    hasText && noEntries -> str(R.string.newDownloadNoValidUrl)
+                    hasText && noEntries -> str(if (form.recordFlv) R.string.recordHttpFlvHint else R.string.newDownloadNoValidUrl)
                     !hasText && form.showEmptyError -> str(R.string.mobileEnterUrl)
                     else -> null
                 },

@@ -30,6 +30,16 @@ class NewDownloadRecordingTest {
         assertFalse(HostException(HostErrorCode.InvalidArgument, message = "invalid port -326011").recordingUnsupported())
     }
 
+    @Test fun onlyLostRepliesRetireTheRecordingDraftEvenWhenTheTransportAllowsRetry() {
+        val lost = HostException(HostErrorCode.Unavailable, reason = "rpcReplyLost", retryable = true)
+        val unsent = HostException(HostErrorCode.Unavailable, retryable = true)
+        val rejected = HostException(HostErrorCode.InvalidArgument, message = "agent RPC failed")
+        assertEquals(RecordingFailure.ReceiptLost, lost.recordingFailure())
+        assertEquals(RecordingFailure.Rejected, unsent.recordingFailure())
+        assertEquals(RecordingFailure.Rejected, rejected.recordingFailure())
+        assertEquals(RecordingFailure.Unsupported, HostException(HostErrorCode.Unsupported).recordingFailure())
+    }
+
     @Test fun recordingIsOptInOnlyBeforeEnteringAUrlOnTheCurrentHost() {
         val manual = draft().apply { urlText = stream }
         val capture = draft().apply { addExternal(ExternalDownload(stream, cookies = "private")) }

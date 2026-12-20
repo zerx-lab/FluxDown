@@ -1810,6 +1810,12 @@ enum RecordingPartial {
 }
 
 impl RecordingPartial {
+    fn blocks_move(task: &crate::db::DeletionTask) -> bool {
+        Self::for_task(task)
+            .iter()
+            .any(|track| *track != Self::Ordinary)
+    }
+
     fn for_task(task: &crate::db::DeletionTask) -> [Self; 2] {
         let proof = |raw: Option<&str>, prefix: &str, required: bool| {
             let Some(raw) = raw.filter(|s| {
@@ -10228,7 +10234,9 @@ impl DownloadManager {
         let max_retries = self.max_auto_retries;
         if (generation_matched || (stopped_recording && !resume_after_pause))
             && let Ok(Some(task)) = self.db.load_task_by_id(task_id).await
-            && (generation_matched || task.status == 3)
+            && (generation_matched
+                || task.status == 3
+                || (task.status == 4 && task.error_message != CANCELLED_ERROR_MESSAGE))
         {
             #[cfg(feature = "plugins")]
             let mut task = task;
@@ -10294,7 +10302,8 @@ impl DownloadManager {
             let mut terminal_failure = terminal_failure;
             // Resuming FLV seals the local prefix. A retry timer must not turn
             // an interrupted or malformed stream into an apparent success.
-            let manual_resume = task.record_flv || requires_manual_resume(&task.error_message);
+            let manual_resume =
+                stopped_recording || task.record_flv || requires_manual_resume(&task.error_message);
             if task.status == 4
                 && !manual_resume
                 && task.request_method.is_empty()
@@ -14748,6 +14757,24 @@ impl DownloadManager {
             });
         }
     }
+    async fn persist_stop(
+        &self,
+        id: &str,
+        status: i32,
+        message: &str,
+    ) -> Result<bool, crate::db::DbError> {
+        if self
+            .pending_pauses
+            .get(id)
+            .is_some_and(|p| p.recording.is_some())
+        {
+            // The writer may have failed after the actor's last read but before TaskDone.
+            self.db.stop_recording(id, status, message).await
+        } else {
+            self.db.stop_unfinished(id, status, message).await
+        }
+    }
+
     /// Publish the final paused frame after the matching downloader generation
     /// has stopped and persisted its flushed byte count.
     ///
@@ -14788,10 +14815,11 @@ impl DownloadManager {
                 return false;
             }
         };
+        let cancelled = task.status == 4 && task.error_message == CANCELLED_ERROR_MESSAGE;
         #[cfg(feature = "plugins")]
         if pending.recording.is_some()
             && pending.stop != PendingStop::Paused
-            && task.status != 3
+            && cancelled
             && let Some(pm) = &self.plugin_manager
         {
             pm.notify(crate::plugin::PluginEvent::Cancel {
@@ -14801,10 +14829,7 @@ impl DownloadManager {
             })
             .await;
         }
-        if task.status == 4
-            && pending.stop == PendingStop::PauseAfterCancel
-            && !pending.resume_requested
-        {
+        if cancelled && pending.stop == PendingStop::PauseAfterCancel && !pending.resume_requested {
             if let Err(error) = self.db.update_task_status(task_id, 2, "").await {
                 crate::logger::report_error("download-manager", "pause stopped recording", &error);
                 return false;
@@ -15019,7 +15044,7 @@ impl DownloadManager {
                 // 不因句柄已消失而放弃。
             }
 
-            if let Err(error) = self.db.stop_unfinished(task_id, 2, "").await {
+            if let Err(error) = self.persist_stop(task_id, 2, "").await {
                 crate::logger::report_error("download-manager", "persist task state", &error);
                 // 落库失败不代表 writer 已退出，不能让立即恢复跨过屏障。
                 self.drain_queue().await;
@@ -16821,6 +16846,16 @@ impl DownloadManager {
                 || (matches!(protocol, DownloadProtocol::Hls | DownloadProtocol::Dash)
                     && !hls_http_fallback))
                 .then(|| crate::recording::Control::new(task_id));
+            // Do not let an immediate stop settle the previous generation's failure.
+            if recording.is_some()
+                && !task.record_flv
+                && task.status == 4
+                && let Err(error) = self.db.update_task_status(task_id, 5, "").await
+            {
+                persist_task_failure(task_id, error.to_string(), &self.db, &self.progress_tx).await;
+                send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                return;
+            }
             tokio::spawn(
                 run_http_family_task(HttpFamilyRun {
                     params,
@@ -16934,11 +16969,7 @@ impl DownloadManager {
             pending.resume_requested = false;
         }
 
-        match self
-            .db
-            .stop_unfinished(task_id, 4, CANCELLED_ERROR_MESSAGE)
-            .await
-        {
+        match self.persist_stop(task_id, 4, CANCELLED_ERROR_MESSAGE).await {
             Ok(false) => return,
             Ok(true) => {}
             Err(error) => {
@@ -20263,7 +20294,12 @@ impl DownloadManager {
     ///   清洗会改写的名字（Windows 非法字符、保留设备名、首尾点 / 空格、超长）
     ///   改名后续传找不到临时文件，进度归零并遗留孤儿临时文件。
     pub async fn rename_task(&mut self, task_id: &str, new_name: &str) -> Result<(), String> {
-        if self.edit_jobs.is_running(task_id) {
+        if self.edit_jobs.is_running(task_id)
+            || self
+                .pending_pauses
+                .get(task_id)
+                .is_some_and(|p| p.recording.is_some())
+        {
             return Err("edit-busy".into());
         }
         let new_name = new_name.trim();
@@ -20288,7 +20324,16 @@ impl DownloadManager {
         if t.file_name == new_name {
             return Ok(());
         }
-        if (t.record_flv && t.status != 3)
+        if (t.status != 3
+            && (t.record_flv
+                || RecordingPartial::blocks_move(
+                    &self
+                        .db
+                        .load_cleanup_task(task_id)
+                        .await
+                        .map_err(|e| format!("db: {e:#}"))?
+                        .ok_or("not-found")?,
+                )))
             || self
                 .db
                 .recording_journal(task_id)
@@ -29816,6 +29861,109 @@ mod tests {
         assert_eq!(final_frame.status, 4);
         assert_eq!(final_frame.error_message, CANCELLED_ERROR_MESSAGE);
         mgr.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recording_stop_reports_real_failure_once_without_retry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = Db::connect("sqlite::memory:").await?;
+        db.seed_builtin_queues().await?;
+        let sink = Arc::new(RecordingSink::new());
+        let mut mgr = sched_manager_with_sink(&db, 2, sink.clone());
+        mgr.max_auto_retries = 3;
+        for (id, message) in [
+            ("failed", "connection timed out"),
+            ("cancelled", CANCELLED_ERROR_MESSAGE),
+        ] {
+            insert_paused_task_in_queue(&db, id, "").await;
+            db.update_task_status(id, 1, "").await?;
+            occupy_slot(&mut mgr, id, 10, "", false);
+            mgr.active_tasks.get_mut(id).ok_or("slot")?.recording =
+                Some(crate::recording::Control::new(id));
+            mgr.pause_task(id).await;
+            db.update_task_status(id, 4, message).await?;
+            for generation in [9, 10, 10] {
+                mgr.on_task_done(&TaskDone::finished(id.into(), generation))
+                    .await;
+            }
+            assert!(!mgr.auto_retry_counts.contains_key(id));
+        }
+        let notices = collected_notices(&sink);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].event, "task.failed");
+        assert_eq!(notices[0].task.as_ref().ok_or("task")?.id, "failed");
+        mgr.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recording_stop_before_resumed_writer_runs_does_not_replay_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for name in ["stream.m3u8", "stream.mpd"] {
+            let root = crate::recording::fixtures::Directory::new()?;
+            let db = Db::connect("sqlite::memory:").await?;
+            db.seed_builtin_queues().await?;
+            db.insert_task(
+                "live",
+                &format!("http://127.0.0.1:1/{name}"),
+                name,
+                root.0.to_str().ok_or("path")?,
+                1,
+                0,
+                "",
+                crate::model::MAIN_QUEUE_ID,
+                "",
+                0,
+            )
+            .await?;
+            db.update_task_status("live", 4, "previous failure").await?;
+            let mut mgr = sched_manager(&db, 2);
+            mgr.resume_task("live").await;
+            let active = mgr.active_tasks.get("live").ok_or("not resumed")?;
+            assert!(active.recording.is_some());
+            // Keep the worker from writing its own preparing state before the pause.
+            active.handle.as_ref().ok_or("writer")?.abort();
+            mgr.pause_task("live").await;
+            let paused = db.load_task_by_id("live").await?.ok_or("task")?;
+            assert_eq!(paused.status, 2);
+            assert!(paused.error_message.is_empty());
+            mgr.shutdown().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recording_failure_before_stop_survives_pause_and_cancel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for cancel in [false, true] {
+            let db = Db::connect("sqlite::memory:").await?;
+            db.seed_builtin_queues().await?;
+            let sink = Arc::new(RecordingSink::new());
+            let mut mgr = sched_manager_with_sink(&db, 2, sink.clone());
+            insert_paused_task_in_queue(&db, "live", "").await;
+            occupy_slot(&mut mgr, "live", 10, "", false);
+            mgr.active_tasks.get_mut("live").ok_or("slot")?.recording =
+                Some(crate::recording::Control::new("live"));
+            db.update_task_status("live", 4, "seal failed").await?;
+            if cancel {
+                mgr.cancel_task("live").await;
+            }
+            mgr.pause_task("live").await;
+            assert_eq!(
+                mgr.rename_task("live", "new.ts").await,
+                Err("edit-busy".into())
+            );
+            mgr.on_task_done(&TaskDone::finished("live".into(), 10))
+                .await;
+            let task = db.load_task_by_id("live").await?.ok_or("task")?;
+            assert_eq!(task.status, 4);
+            assert_eq!(task.error_message, "seal failed");
+            let notices = collected_notices(&sink);
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].event, "task.failed");
+            mgr.shutdown().await;
+        }
         Ok(())
     }
 

@@ -773,6 +773,7 @@ async fn run_dash_download_inner(
         &p.cancel_token,
         &task_ctx,
         &notes,
+        crate::intercept::InterceptStage::Segments,
         crate::intercept::ctx::SegmentTrack::Video,
         &p.url,
         period_index,
@@ -870,6 +871,7 @@ async fn run_dash_download_inner(
                 &p.cancel_token,
                 &task_ctx,
                 &notes,
+                crate::intercept::InterceptStage::Segments,
                 crate::intercept::ctx::SegmentTrack::Audio,
                 &p.url,
                 period_index,
@@ -2165,7 +2167,7 @@ fn parse_byte_range(range: &str) -> Option<crate::intercept::ctx::ByteRangeCtx> 
     Some(crate::intercept::ctx::ByteRangeCtx { offset, length })
 }
 
-/// `segments` 阶段：按插件的 drop 结果删除媒体分片（init 不在列表内，天然保留），
+/// `segments` / `liveSegments` 阶段：按插件的 drop 结果删除媒体分片（init 不在列表内，天然保留），
 /// 并把 rewrite 结果记为分片的请求地址；其余分片保持原有顺序。
 #[allow(clippy::too_many_arguments)]
 async fn filter_segments(
@@ -2173,6 +2175,7 @@ async fn filter_segments(
     cancel: &tokio_util::sync::CancellationToken,
     task: &crate::intercept::ctx::TaskCtx,
     notes: &crate::intercept::ActivityNotes,
+    stage: crate::intercept::InterceptStage,
     track: crate::intercept::ctx::SegmentTrack,
     playlist_url: &str,
     period_index: usize,
@@ -2180,9 +2183,9 @@ async fn filter_segments(
     raw: &[u8],
     segments: Vec<DashSegment>,
 ) -> Result<Vec<DashSegment>, DownloadError> {
-    use crate::intercept::{InterceptStage, ctx, drive, wants};
+    use crate::intercept::{ctx, drive, wants};
 
-    if !wants(ic, InterceptStage::Segments) || segments.is_empty() {
+    if segments.is_empty() || !wants(ic, stage) {
         return Ok(segments);
     }
     let (manifest_text, manifest_text_omitted) = ctx::manifest_text(raw);
@@ -2210,8 +2213,7 @@ async fn filter_segments(
             ..Default::default()
         })
         .collect();
-    let mut decision =
-        drive::run_segments(ic, notes, cancel, InterceptStage::Segments, &header, &items).await?;
+    let mut decision = drive::run_segments(ic, notes, cancel, stage, &header, &items).await?;
     if decision.dropped.is_empty() && decision.rewrites.is_empty() {
         return Ok(segments);
     }
@@ -3892,6 +3894,7 @@ mod tests {
             &tokio_util::sync::CancellationToken::new(),
             &test_task_ctx(),
             &notes,
+            InterceptStage::Segments,
             crate::intercept::ctx::SegmentTrack::Video,
             "https://example.com/a.mpd",
             0,
@@ -4499,6 +4502,7 @@ mod tests {
             &tokio_util::sync::CancellationToken::new(),
             &test_task_ctx(),
             &notes,
+            InterceptStage::Segments,
             crate::intercept::ctx::SegmentTrack::Video,
             &format!("http://{address}/m.mpd"),
             0,

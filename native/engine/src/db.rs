@@ -336,6 +336,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     request_method TEXT NOT NULL DEFAULT '',
     edit_properties TEXT NOT NULL DEFAULT '{}',
     html_only INTEGER NOT NULL DEFAULT 0,
+    record_flv INTEGER NOT NULL DEFAULT 0,
     hls_hint INTEGER NOT NULL DEFAULT 0,
     manifest_singleton INTEGER NOT NULL DEFAULT 0,
     queue_order INTEGER NOT NULL DEFAULT 0,
@@ -654,6 +655,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     request_method TEXT NOT NULL DEFAULT '',
     edit_properties TEXT NOT NULL DEFAULT '{}',
     html_only INTEGER NOT NULL DEFAULT 0,
+    record_flv INTEGER NOT NULL DEFAULT 0,
     hls_hint INTEGER NOT NULL DEFAULT 0,
     manifest_singleton INTEGER NOT NULL DEFAULT 0,
     queue_order INTEGER NOT NULL DEFAULT 0,
@@ -1513,6 +1515,12 @@ impl Db {
         .await?;
         Ok(())
     }
+}
+
+enum StatusGuard {
+    Any,
+    NotComplete,
+    RecordingStop,
 }
 
 impl Db {
@@ -2796,7 +2804,7 @@ impl Db {
         status: i32,
         error_message: &str,
     ) -> Result<(), DbError> {
-        self.write_task_status(id, status, error_message, None, false)
+        self.write_task_status(id, status, error_message, None, StatusGuard::Any)
             .await
             .map(|_| ())
     }
@@ -2807,7 +2815,7 @@ impl Db {
         error_message: &str,
         failed_audio: bool,
     ) -> Result<(), DbError> {
-        self.write_task_status(id, 4, error_message, Some(failed_audio), false)
+        self.write_task_status(id, 4, error_message, Some(failed_audio), StatusGuard::Any)
             .await
             .map(|_| ())
     }
@@ -2818,7 +2826,17 @@ impl Db {
         status: i32,
         message: &str,
     ) -> Result<bool, DbError> {
-        self.write_task_status(id, status, message, None, true)
+        self.write_task_status(id, status, message, None, StatusGuard::NotComplete)
+            .await
+    }
+
+    pub(crate) async fn stop_recording(
+        &self,
+        id: &str,
+        status: i32,
+        message: &str,
+    ) -> Result<bool, DbError> {
+        self.write_task_status(id, status, message, None, StatusGuard::RecordingStop)
             .await
     }
 
@@ -2828,7 +2846,7 @@ impl Db {
         status: i32,
         error_message: &str,
         failed_audio: Option<bool>,
-        unfinished_only: bool,
+        guard: StatusGuard,
     ) -> Result<bool, DbError> {
         // Store attribution with the terminal status, never as a live hint
         // that could outlast the failure revision. Zero means unattributed.
@@ -2850,14 +2868,15 @@ impl Db {
                      ELSE completed_at
                  END,
                  file_hash = CASE WHEN $1 IN (0, 1, 5) THEN '' ELSE file_hash END
-             WHERE id = $4 AND ($6 = 0 OR status <> 3)",
+             WHERE id = $4 AND ($6 = 0 OR status <> 3) AND ($7 = 0 OR status <> 4)",
         )
         .bind(status)
         .bind(error_message)
         .bind(chrono_now())
         .bind(id)
         .bind(failure_audio)
-        .bind(i32::from(unfinished_only))
+        .bind(i32::from(!matches!(guard, StatusGuard::Any)))
+        .bind(i32::from(matches!(guard, StatusGuard::RecordingStop)))
         .execute(&self.pool)
         .await?;
         Ok(outcome.rows_affected() != 0)

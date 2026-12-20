@@ -17,7 +17,7 @@ import type { CategoryPickMode } from '../../../lib/categoryRoute'
 import { categoriesFromPreference } from '../model/categories'
 import { exportTaskInfo, taskInfoHeader } from '../model/actions'
 import { cloudPresenceKnown } from '../../../lib/cloud-presence'
-import { describeUploadError } from '../../../lib/rpcErrorText'
+import { describeUploadError, recordingFailure } from '../../../lib/rpcErrorText'
 import { ThreadsRiskCallout } from '../../../lib/ThreadsRiskCallout'
 import type { AgentSnapshot, CloudDevice, DaemonPreflightCreateResult, JsonValue, LinkDeviceInfo, PendingCaptureDto, QueueDto, ResolvePreviewResponse } from '../../../lib/rpc'
 import { UserAgentPresetControl } from '../../userAgent/UserAgentPresetControl'
@@ -824,8 +824,13 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       try {
         await rpc.daemon.task.recordFlv({ request, categoryRoute: submissionRoute ?? undefined })
       } catch (error) {
-        // A legacy host must not turn this into an ordinary download.
-        setNotice(describeUploadError(error, t))
+        const failure = recordingFailure(error, t)
+        if (failure.dismiss) {
+          toast.warning(failure.message)
+          closeNewDownload()
+          return
+        }
+        setNotice(failure.message)
         setPhase('idle')
         return
       }
@@ -1258,7 +1263,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               </FieldHint>
             ) : null}
             {parsed.rangeLimitExceeded ? <FieldError>{t('urlRangeLimit')}</FieldError> : null}
-            {!parsed.rangeLimitExceeded && text.trim() !== '' && count === 0 ? <FieldError>{t('newDownloadNoValidUrl')}</FieldError> : null}
+            {!parsed.rangeLimitExceeded && text.trim() !== '' && count === 0 ? (
+              <FieldError>{t(recordFlv ? 'recordHttpFlvHint' : 'newDownloadNoValidUrl')}</FieldError>
+            ) : null}
             {duplicateHint ? (
               <div role="status" className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/8 px-3 py-2 text-sm text-warning">
                 <Icon icon={TriangleAlert} size="md" className="shrink-0" />

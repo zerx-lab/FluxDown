@@ -98,6 +98,13 @@ final class NewDownloadForm {
         recordFlv = enabled
     }
 
+    /// A recording bypasses URL deduplication. Never leave an unconfirmed request ready to resend.
+    func consumeLostRecordingReceipt(_ error: HostError) -> Bool {
+        guard recordFlv, error.reason == "rpcReplyLost" else { return false }
+        urlText = ""
+        return true
+    }
+
     var saveDir: String
     // nil displays the suggestion. An empty draft stays editable until the field loses focus.
     private var renameDraft: String?

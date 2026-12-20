@@ -159,6 +159,51 @@ async fn ordinary_static_mpd_needs_no_live_clock_or_refresh() {
 }
 
 #[tokio::test]
+async fn live_segments_filter_applies_to_each_new_window() {
+    use crate::intercept::InterceptStage::LiveSegments;
+    use crate::intercept::drive::tests::{ScriptedInterceptor, entry};
+
+    let f = Fixture::new().await;
+    let count = AtomicUsize::new(0);
+    let (addr, hits) = serve(Arc::new(move |request| {
+        let path = request_target(request);
+        let body = match path {
+            "/m.mpd" => match count.fetch_add(1, Ordering::SeqCst) {
+                0 => mpd(true, 0, 1, false, "first"),
+                1 => mpd(true, 1, 2, false, "refresh"),
+                _ => mpd(false, 1, 2, false, "tail"),
+            },
+            _ => path.to_owned(),
+        };
+        (200, body.into_bytes())
+    }))
+    .await;
+    let mut p = f.params(&format!("http://{addr}/m.mpd"), false);
+    p.interceptor = Arc::new(
+        ScriptedInterceptor::new(vec![entry("live@test", &[LiveSegments], true)]).reply(
+            "live@test",
+            LiveSegments,
+            Ok(Some(r#"{"drop":[1]}"#)),
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(10), run_dash_download(p))
+        .await
+        .unwrap();
+    f.completed(b"/v-init/v-0?sig=first/v-4?sig=refresh").await;
+    assert_eq!(
+        hit_targets(&hits),
+        [
+            "/m.mpd",
+            "/v-init",
+            "/v-0?sig=first",
+            "/m.mpd",
+            "/v-4?sig=refresh",
+            "/m.mpd"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn redirect_duplicate_window_and_static_tail_preserve_independent_tracks() {
     let f = Fixture::new().await;
     let count = AtomicUsize::new(0);
@@ -572,6 +617,153 @@ async fn future_media_waits_for_static_tail_and_window_jump_reports_a_gap() {
             .iter()
             .any(|e| e.kind == "warning" && e.message.contains("2–200000000000"))
     );
+}
+
+#[tokio::test]
+async fn html_in_static_tail_never_reaches_stop_and_save_after_resume() {
+    let f = Fixture::new().await;
+    let control = Control::new(TASK);
+    let signal = control.clone();
+    let token = tokio_util::sync::CancellationToken::new();
+    let stop = token.clone();
+    let windows = AtomicUsize::new(0);
+    let (addr, _) = serve_with_headers(move |request| {
+        let body = match request_target(request) {
+            "/m.mpd" => match windows.fetch_add(1, Ordering::SeqCst) {
+                0 => mpd(true, 0, 0, false, "live"),
+                1 => mpd(false, 0, 1, false, "tail"),
+                _ => mpd(true, 0, 1, false, "resume"),
+            },
+            "/v-init" => "init".into(),
+            "/v-0?sig=live" => "one".into(),
+            "/v-2?sig=tail" => {
+                return (
+                    200,
+                    "Content-Type: Text/HTML; charset=utf-8\r\n".into(),
+                    b"<html>login</html>".to_vec(),
+                );
+            }
+            "/v-2?sig=resume" => {
+                signal.save();
+                stop.cancel();
+                "late".into()
+            }
+            path => panic!("unexpected request {path}"),
+        };
+        (200, String::new(), body.into_bytes())
+    })
+    .await;
+    let url = format!("http://{addr}/m.mpd");
+    run_dash_download(f.params(&url, false)).await;
+    let task = f.db.load_task_by_id(TASK).await.unwrap().unwrap();
+    assert_eq!(task.status, 4);
+    assert!(task.error_message.contains("expected media"));
+    assert_eq!(std::fs::read(f.partial()).unwrap(), b"initone");
+    assert!(!f.dir.join("out.mp4").exists());
+
+    let mut p = f.params(&url, true);
+    p.cancel_token = token;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_dash_download_with_identity(p, None, &control),
+    )
+    .await
+    .unwrap();
+    f.completed(b"initone").await;
+}
+
+#[tokio::test]
+async fn json_initialization_and_media_are_not_recorded() {
+    for init in [true, false] {
+        let f = Fixture::new().await;
+        let (addr, _) = serve_with_headers(move |request| match request_target(request) {
+            "/m.mpd" => (200, String::new(), mpd(true, 0, 0, false, "x").into_bytes()),
+            "/v-init" if !init => (200, "Content-Type: video/mp4\r\n".into(), b"init".to_vec()),
+            "/v-init" => (
+                200,
+                "Content-Type: application/json\r\n".into(),
+                b"{}".to_vec(),
+            ),
+            _ => (
+                200,
+                "Content-Type: application/problem+JSON; charset=utf-8\r\n".into(),
+                b"{}".to_vec(),
+            ),
+        })
+        .await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_dash_download(f.params(&format!("http://{addr}/m.mpd"), false)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.status().await, 4);
+        assert_eq!(std::fs::metadata(f.partial()).unwrap().len(), 0);
+        assert!(!f.dir.join("out.mp4").exists());
+    }
+}
+
+#[tokio::test]
+async fn rejected_signed_segment_keeps_http_status_but_not_url_in_db_and_event() {
+    assert_signed_segment_failure(None, "403").await;
+}
+
+#[tokio::test]
+async fn signed_redirect_loop_omits_request_url_in_db_and_event() {
+    assert_signed_segment_failure(Some("/loop?sig=private-location"), "too many redirects").await;
+}
+
+#[tokio::test]
+async fn unsupported_redirect_omits_location_in_db_and_event() {
+    assert_signed_segment_failure(
+        Some("ftp://mirror.example/media?sig=private-location"),
+        "unsupported scheme",
+    )
+    .await;
+}
+
+async fn assert_signed_segment_failure(location: Option<&'static str>, reason: &str) {
+    let f = Fixture::new().await;
+    let (addr, _) = serve_with_headers(move |request| match request_target(request) {
+        "/m.mpd" => (
+            200,
+            String::new(),
+            mpd(true, 0, 0, false, "private-signature").into_bytes(),
+        ),
+        "/v-init" => (200, String::new(), b"init".to_vec()),
+        _ => match location {
+            Some(url) => (302, format!("Location: {url}\r\n"), vec![]),
+            None => (403, String::new(), vec![]),
+        },
+    })
+    .await;
+    let mut p = f.params(&format!("http://{addr}/m.mpd"), false);
+    p.client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("manual redirect client");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    p.progress_tx = tx;
+    run_dash_download(p).await;
+    let task = f.db.load_task_by_id(TASK).await.unwrap().unwrap();
+    assert_eq!(task.status, 4);
+    assert!(
+        task.error_message.contains(reason),
+        "{}",
+        task.error_message
+    );
+    assert!(!task.error_message.contains("private-signature"));
+    assert!(!task.error_message.contains("private-location"));
+    assert!(!task.error_message.contains("mirror.example"));
+    assert!(!task.error_message.contains(&addr.to_string()));
+    let mut failure = None;
+    while let Some(event) = rx.recv().await {
+        if event.status == 4 {
+            failure = Some(event.error_message);
+        }
+    }
+    assert_eq!(failure, Some(task.error_message));
 }
 
 #[tokio::test]

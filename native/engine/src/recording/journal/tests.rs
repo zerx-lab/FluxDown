@@ -435,6 +435,31 @@ async fn retirement_releases_replaced_audio_before_later_task_removal() -> Resul
 }
 
 #[tokio::test]
+async fn empty_audio_cleanup_only_unlinks_the_committed_file() -> Result<(), DownloadError> {
+    for replacement in [None, Some(&b""[..]), Some(&b"foreign"[..])] {
+        let f = Fixture::new().await?;
+        let name = format!("stream.audio.m4a{TEMP_EXT}");
+        let audio = f.root.0.join(&name);
+        f.db.record_audio_partial(ID, &name).await?;
+        let control = Control::new(ID);
+        drop(Track::open(&f.db, &control, &audio, AUDIO_KEY, false, "audio").await?);
+        let delivery = f.start().await?;
+        if let Some(bytes) = replacement {
+            fs::rename(&audio, f.root.0.join("original"))?;
+            fs::write(&audio, bytes)?;
+        }
+        delivery.remove_empty_audio(&f.db, &audio).await?;
+        if let Some(bytes) = replacement {
+            assert_eq!(fs::read(&audio)?, bytes);
+        } else {
+            assert!(!audio.try_exists()?);
+        }
+        assert!(f.db.audio_partial_name(ID).await?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn same_size_foreign_audio_is_not_a_committed_source() -> Result<(), DownloadError> {
     let f = Fixture::new().await?;
     let name = format!("stream.audio.m4a{TEMP_EXT}");

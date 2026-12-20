@@ -2065,6 +2065,7 @@
   "liveRecording": "Recording",
   "stopAndSaveRecording": "Stop and save recording",
   "recordHttpFlvUnsupported": "This download service does not support HTTP-FLV recording. Update it to continue.",
+  "recordHttpFlvReceiptLost": "Recording may have started. Check the task list before trying again.",
   "hlsFragmentProgress": "Segments: {done}/{total} (including audio)",
   "resolveVariantTitle": "Select Format",
   "resolveVariantDesc": "Multiple download formats detected. Choose the one to download",

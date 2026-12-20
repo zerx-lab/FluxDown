@@ -97,6 +97,42 @@ impl Journal {
     }
 }
 
+/// An iOS container move changes names, not ownership. Leave the original
+/// versions intact for `reconcile` to verify against the relocated files.
+#[cfg(any(target_os = "ios", all(test, unix)))]
+pub(crate) fn rebase_paths(
+    id: &str,
+    raw: &str,
+    rebase: impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>, DownloadError> {
+    let mut record = match Journal::decode(id, raw) {
+        Ok(record) => record,
+        Err(error) => {
+            tracing::warn!(%error, "preserving isolated delivery record during iOS migration");
+            return Ok(None);
+        }
+    };
+    let mut changed = false;
+    let mut relocate = |path: &mut PathBuf| {
+        if let Some(new) = path.to_str().and_then(&rebase) {
+            *path = new.into();
+            changed = true;
+        }
+    };
+    relocate(&mut record.target);
+    relocate(&mut record.video.path);
+    if let Some(audio) = &mut record.audio {
+        relocate(&mut audio.path);
+    }
+    if let Phase::Landed(receipt) = &mut record.phase {
+        relocate(&mut receipt.primary.path);
+        for artifact in &mut receipt.artifacts {
+            relocate(&mut artifact.path);
+        }
+    }
+    changed.then(|| record.encode()).transpose()
+}
+
 pub(crate) async fn sync_parents(path: &Path) -> Result<(), DownloadError> {
     let mut dir = std::path::absolute(path)?;
     if !dir.pop() {
@@ -224,6 +260,25 @@ async fn commit(db: &Db, id: &str, change: RecordingChange<'_>) -> Result<(), Do
 pub(crate) struct Delivery {
     task: String,
     operation: String,
+    empty_audio: Option<Box<PersistentFileVersion>>,
+}
+
+impl Delivery {
+    /// A video-only publication releases the audio reservation, but may
+    /// unlink only the empty file committed by this recording.
+    pub(crate) async fn remove_empty_audio(
+        &self,
+        db: &Db,
+        path: &Path,
+    ) -> Result<(), DownloadError> {
+        if let Some(expected) = self.empty_audio.as_deref()
+            && PersistentFileVersion::capture(path).await?.as_ref() == Some(expected)
+        {
+            return crate::output::remove_muxed_audio(db, &self.task, path, true).await;
+        }
+        db.record_audio_partial(&self.task, "").await?;
+        Ok(())
+    }
 }
 
 /// After draining all writers, before the first remux, rename or publication.
@@ -238,21 +293,24 @@ pub(crate) async fn begin(
     let _claim = seal.authorize(db, id)?;
     let (video, video_refresh) = source(db, id, video, &format!("hls_resume_{id}")).await?;
     let audio_key = format!("hls_audio_resume_{id}");
-    let (audio, audio_refresh) = match audio {
+    let (audio, audio_refresh, empty_audio) = match audio {
         Some(path) => {
             let (proof, refresh) = source(db, id, path, &audio_key).await?;
-            (Some(proof), refresh)
+            (Some(proof), refresh, None)
         }
         None => {
-            if let Some(raw) = db.get_config(&audio_key).await?
-                && !super::store::committed_version(id, &audio_key, &raw)
-                    .is_some_and(|version| version.len() == 0)
-            {
-                return Err(isolated(
-                    "cannot omit a committed or unverified audio track",
-                ));
-            }
-            (None, None)
+            let empty = match db.get_config(&audio_key).await? {
+                Some(raw) => {
+                    let version = super::store::committed_version(id, &audio_key, &raw)
+                        .filter(|version| version.len() == 0)
+                        .ok_or_else(|| {
+                            isolated("cannot omit a committed or unverified audio track")
+                        })?;
+                    Some(Box::new(version))
+                }
+                None => None,
+            };
+            (None, None, empty)
         }
     };
     if video_refresh.is_some() || audio_refresh.is_some() {
@@ -288,6 +346,7 @@ pub(crate) async fn begin(
     Ok(Delivery {
         task: record.task,
         operation: record.operation,
+        empty_audio,
     })
 }
 
