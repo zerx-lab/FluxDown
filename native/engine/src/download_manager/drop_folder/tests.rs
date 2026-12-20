@@ -187,7 +187,8 @@ async fn rescan_keeps_the_fourth_slot_during_retry_backoff() {
     db.update_task_status("d", 4, "timeout").await.unwrap();
     manager.retry_schedule("d", String::new());
     assert_eq!(manager.available_drop_slots().await.unwrap(), 0);
-    db.update_task_status("d", 1, "").await.unwrap();
+    db.update_task_status("d", 5, "").await.unwrap();
+    assert_eq!(manager.available_drop_slots().await.unwrap(), 0);
     manager.retry_unschedule("d");
     assert_eq!(manager.available_drop_slots().await.unwrap(), 0);
     db.update_task_status("d", 4, "terminal").await.unwrap();
@@ -233,12 +234,12 @@ async fn hybrid_magnets_have_one_winner_and_paused_refusals_release_capacity() {
         );
     }
     tx.commit().await.unwrap();
-    assert_eq!(db.drop_slots().await.unwrap(), 2);
+    assert_eq!(db.occupied_drop_slots().await.unwrap().len(), 2);
     sqlx::query("UPDATE drop_folder_receipts SET conflict=2 WHERE task_id='v2'")
         .execute(db.pool())
         .await
         .unwrap();
-    assert_eq!(db.drop_slots().await.unwrap(), 3);
+    assert_eq!(db.occupied_drop_slots().await.unwrap().len(), 1);
     db.delete_task("v1").await.unwrap();
     let mut tx = db.begin_write().await.unwrap();
     assert!(

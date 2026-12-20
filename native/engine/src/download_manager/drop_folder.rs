@@ -64,9 +64,8 @@ impl Db {
         )
     }
 
-    async fn drop_slots(&self) -> Result<usize, DbError> {
-        let used:i64=sqlx::query_scalar("SELECT COUNT(*) FROM (SELECT 1 FROM tasks t WHERE t.status IN (0,1,2,5) AND EXISTS (SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=t.id AND r.bt=1 AND r.conflict=0) LIMIT 4) active").fetch_one(self.pool()).await?;
-        Ok(4usize.saturating_sub(usize::try_from(used).unwrap_or(4)))
+    async fn occupied_drop_slots(&self) -> Result<Vec<String>, DbError> {
+        Ok(sqlx::query_scalar("SELECT t.id FROM tasks t WHERE t.status IN (0,1,2,5) AND EXISTS (SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=t.id AND r.bt=1 AND r.conflict=0) LIMIT 4").fetch_all(self.pool()).await?)
     }
 
     /// System-deleted duplicate placeholders alone may be replaced on explicit retry.
@@ -106,18 +105,19 @@ impl Db {
 
 impl DownloadManager {
     async fn available_drop_slots(&self) -> Result<usize, DbError> {
-        let mut free = self.db.drop_slots().await?;
+        let occupied = self.db.occupied_drop_slots().await?;
+        let mut free = 4 - occupied.len();
         if free == 0 {
             return Ok(0);
         }
-        // A worker can publish status 4 before the actor schedules its retry.
-        // Keep its reservation across both phases, without counting live rows twice.
+        // Exclude counted IDs, not statuses: workers can move 4 ↔ 5 between reads.
         let pending: Vec<_> = self
             .retry_scheduled
             .keys()
             .chain(self.active_tasks.iter().filter_map(|(id, entry)| {
                 (entry.is_bt && !self.retry_scheduled.contains_key(id)).then_some(id)
             }))
+            .filter(|id| !occupied.contains(id))
             .collect();
         for ids in pending.chunks(256) {
             let params = (1..=ids.len())
@@ -125,7 +125,7 @@ impl DownloadManager {
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
-                "SELECT COUNT(*) FROM tasks t WHERE t.status=4 AND t.id IN ({params}) AND EXISTS (SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=t.id AND r.bt=1 AND r.conflict=0)"
+                "SELECT COUNT(*) FROM tasks t WHERE t.status IN (0,1,2,4,5) AND t.id IN ({params}) AND EXISTS (SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=t.id AND r.bt=1 AND r.conflict=0)"
             );
             let mut query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql));
             for id in ids {
