@@ -1,6 +1,18 @@
 // Modified by Longbridge for gpui-fast.
 //! Pointer ownership for a composed window, independent of AppKit hit testing.
 
+/// The tracked buttons whose release never arrived.
+///
+/// A native view can consume a release outside `sendEvent:`. The context menu of a
+/// `WKWebView` does this: WebKit shows it after the press returns, and the menu's tracking
+/// loop takes the release. The pointer capture then keeps the native view as the owner and
+/// routes later releases to it. `held` is `NSEvent.pressedMouseButtons` and `queued_up`
+/// has the buttons whose release is still waiting in the event queue. A queued release is
+/// excluded because `sendEvent:` still delivers it. Bit `n` stands for button `n`.
+pub(super) fn lost_releases(tracked: u64, held: u64, queued_up: u64) -> u64 {
+    tracked & !held & !queued_up
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PointerOwner {
     Gpui,
@@ -41,6 +53,11 @@ impl PointerCapture {
         if self.owner != Some(PointerOwner::Gpui) {
             self.owner = Some(native.map_or(PointerOwner::Gpui, PointerOwner::Native));
         }
+    }
+
+    /// The buttons this tracker holds a press for.
+    pub(super) fn buttons(&self) -> u64 {
+        self.buttons
     }
 
     pub(super) fn release(&mut self, button: u64) {
@@ -95,7 +112,10 @@ pub(super) fn route_pointer_event(
 
 #[cfg(test)]
 mod tests {
-    use super::{PointerCapture, PointerOwner, PointerPhase, PointerRoute, route_pointer_event};
+    use super::{
+        PointerCapture, PointerOwner, PointerPhase, PointerRoute, lost_releases,
+        route_pointer_event,
+    };
 
     #[test]
     fn every_button_captures_gpui_or_native_until_release() {
@@ -272,5 +292,20 @@ mod tests {
             capture.release(1 << 2);
             assert_eq!(capture.owner(), None);
         }
+    }
+
+    #[test]
+    fn only_a_press_without_held_button_or_queued_release_is_lost() {
+        let (left, right) = (1, 1 << 1);
+        // The menu took the right-up: right is tracked, not held, nothing queued.
+        assert_eq!(lost_releases(right, 0, 0), right);
+        // Still physically held.
+        assert_eq!(lost_releases(right, right, 0), 0);
+        // Released, and its release waits in the queue behind this event.
+        assert_eq!(lost_releases(right, 0, right), 0);
+        // Each button is judged on its own.
+        assert_eq!(lost_releases(left | right, left, 0), right);
+        // Nothing tracked.
+        assert_eq!(lost_releases(0, 0, 0), 0);
     }
 }

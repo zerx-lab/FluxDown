@@ -33,21 +33,31 @@ const HANDOFF_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
 pub(crate) fn open_automatic(cx: &mut App, task_id: String) {
     let key = WindowKey::Progress(task_id.clone());
     if !WindowRegistry::is_open(cx, &key) {
-        drop(open_window(cx, key, task_id, None));
+        open_window(cx, key, task_id, None, |_, _| {});
     }
 }
 
 /// 自动完成复用原有进度窗口，不激活应用，也不聚焦已存在的完成窗口。
+/// 新窗口建好后把业务视图交给 `on_view`；已开 / 正在打开时什么也不做。
 pub(crate) fn open_completion(
     cx: &mut App,
     task_ids: Vec<String>,
     total: usize,
-) -> Option<Entity<ProgressWindowView>> {
+    on_view: impl FnOnce(Entity<ProgressWindowView>, &mut App) + 'static,
+) {
     if WindowRegistry::is_open(cx, &WindowKey::Completion) {
-        return None;
+        return;
     }
-    let first = task_ids.first()?.clone();
-    open_window(cx, WindowKey::Completion, first, Some((task_ids, total)))
+    let Some(first) = task_ids.first().cloned() else {
+        return;
+    };
+    open_window(
+        cx,
+        WindowKey::Completion,
+        first,
+        Some((task_ids, total)),
+        on_view,
+    );
 }
 
 fn open_window(
@@ -55,7 +65,8 @@ fn open_window(
     key: WindowKey,
     task_id: String,
     completed: Option<(Vec<String>, usize)>,
-) -> Option<Entity<ProgressWindowView>> {
+    on_view: impl FnOnce(Entity<ProgressWindowView>, &mut App) + 'static,
+) {
     let desktop = Desktop::global(cx);
     let translator = desktop.translator.clone();
     let session = desktop.session.clone();
@@ -81,15 +92,40 @@ fn open_window(
         options.kind = WindowKind::PopUp;
     }
 
-    let mut opened_view = None;
+    let opened_view = Rc::new(RefCell::new(None));
+    let built_view = Rc::clone(&opened_view);
     let completion = key == WindowKey::Completion;
+    // 开窗前记下窗口列表；窗口建好后只调整这次新增的那一个面板。
     #[cfg(target_os = "macos")]
-    let prior_windows = objc2::MainThreadMarker::new().map(|main| {
-        let app = objc2_app_kit::NSApplication::sharedApplication(main);
-        let windows = app.windows();
-        (app, windows)
-    });
-    let opened = WindowRegistry::open_or_focus(cx, key.clone(), options, |window, cx| {
+    let reorder_new_panel = {
+        let prior_windows = objc2::MainThreadMarker::new().map(|main| {
+            let app = objc2_app_kit::NSApplication::sharedApplication(main);
+            let windows = app.windows();
+            (app, windows)
+        });
+        move || {
+            let Some((app, before)) = prior_windows else {
+                return;
+            };
+            let after = app.windows();
+            let mut added = after
+                .iter()
+                .filter(|window| !before.iter().any(|old| std::ptr::eq(&*old, &**window)));
+            // Only change the newly created panel, never an unrelated window.
+            if let Some(window) = added.next()
+                && added.next().is_none()
+                && let Ok(panel) = window.downcast::<objc2_app_kit::NSPanel>()
+            {
+                if !completion {
+                    panel.setBecomesKeyOnlyIfNeeded(false);
+                }
+                panel.setHidesOnDeactivate(false);
+                panel.setLevel(objc2_app_kit::NSNormalWindowLevel);
+                panel.orderFrontRegardless();
+            }
+        }
+    };
+    let build = move |window: &mut Window, cx: &mut App| {
         let port = Arc::new(AgentDownloadsPort::new(client.clone()));
         let view = cx.new(|cx| {
             cx.observe(&settings, |view: &mut ProgressWindowView, settings, cx| {
@@ -147,38 +183,22 @@ fn open_window(
             root
         });
         WindowRegistry::persist_bounds(RememberedWindow::Progress, client, &root, window, cx);
-        opened_view = Some(view);
+        *built_view.borrow_mut() = Some(view);
         root
-    });
-    #[cfg(target_os = "macos")]
-    if opened_view.is_some()
-        && let Some((app, before)) = prior_windows
-    {
-        let after = app.windows();
-        let mut added = after
-            .iter()
-            .filter(|window| !before.iter().any(|old| std::ptr::eq(&*old, &**window)));
-        // Only change the newly created panel, never an unrelated window.
-        if let Some(window) = added.next()
-            && added.next().is_none()
-            && let Ok(panel) = window.downcast::<objc2_app_kit::NSPanel>()
+    };
+    WindowRegistry::open_or_focus_then(cx, key, options, build, move |handle, cx| {
+        #[cfg(target_os = "macos")]
+        reorder_new_panel();
+        if cfg!(any(target_os = "linux", target_os = "freebsd"))
+            && completion
+            && let Err(error) = handle.update(cx, |_, window, _| window.request_attention())
         {
-            if !completion {
-                panel.setBecomesKeyOnlyIfNeeded(false);
-            }
-            panel.setHidesOnDeactivate(false);
-            panel.setLevel(objc2_app_kit::NSNormalWindowLevel);
-            panel.orderFrontRegardless();
+            log::debug!("completion window released before requesting attention: {error:#}");
         }
-    }
-    if cfg!(any(target_os = "linux", target_os = "freebsd"))
-        && completion
-        && let Some(handle) = opened
-        && let Err(error) = handle.update(cx, |_, window, _| window.request_attention())
-    {
-        log::debug!("completion window released before requesting attention: {error:#}");
-    }
-    opened_view
+        if let Some(view) = opened_view.borrow_mut().take() {
+            on_view(view, cx);
+        }
+    });
 }
 
 /// 进度视图的事件：关窗、打开文件 / 文件夹的前台交接，以及完成窗口偏好。

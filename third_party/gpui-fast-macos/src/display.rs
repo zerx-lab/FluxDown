@@ -19,13 +19,15 @@ unsafe impl Send for MacDisplay {}
 
 impl MacDisplay {
     /// Get the screen with the given [`DisplayId`].
-    pub fn find_by_id(id: DisplayId) -> Option<Self> {
+    pub(crate) fn find_by_id(id: DisplayId) -> Option<Self> {
         Self::all().find(|screen| screen.id() == id)
     }
 
     /// Get the primary screen - the one with the menu bar, and whose bottom left
     /// corner is at the origin of the AppKit coordinate system.
-    pub fn primary() -> Self {
+    ///
+    /// `None` when AppKit lists no screens, e.g. without a window server connection.
+    pub(crate) fn primary() -> Option<Self> {
         // Instead of iterating through all active systems displays via `all()` we use the first
         // NSScreen and gets its CGDirectDisplayID, because we can't be sure that `CGGetActiveDisplayList`
         // will always return a list of active displays (machine might be sleeping).
@@ -35,20 +37,20 @@ impl MacDisplay {
         // https://chromium.googlesource.com/chromium/src/+/66.0.3359.158/ui/display/mac/screen_mac.mm#56
         let main_thread = main_thread_marker().expect("displays require the main thread");
         let screens = NSScreen::screens(main_thread);
-        let screen = screens.firstObject().expect("no primary screen");
+        let screen = screens.firstObject()?;
         let screen_number = screen
             .deviceDescription()
             .objectForKey(ns_string!("NSScreenNumber"))
             .map(|number| unsafe { msg_send![&*number, unsignedIntValue] })
             .unwrap_or_default();
-        Self(screen_number)
+        Some(Self(screen_number))
     }
 
     /// Obtains an iterator over all currently active system displays.
     ///
     /// Empty if the system can't list them, e.g. without a window server
     /// connection.
-    pub fn all() -> impl Iterator<Item = Self> {
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
         // We're assuming there aren't more than 32 displays connected to the system.
         let mut displays = Vec::with_capacity(32);
         let mut display_count = 0;

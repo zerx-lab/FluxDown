@@ -27,7 +27,7 @@ use windows::{
     core::{BOOL, HRESULT, w},
 };
 
-use crate::SafeHwnd;
+use crate::{ComApartment, SafeHwnd};
 
 pub(crate) struct DialogOwner {
     hwnd: HWND,
@@ -94,6 +94,10 @@ pub(crate) fn show_dialog<T: Send + 'static>(
         return receiver;
     }
     let hwnd = owner.as_ref().map(|owner| SafeHwnd::from(owner.hwnd));
+    let dedicated = executor
+        .background_executor()
+        .dedicated()
+        .name("windows-native-dialog");
     executor
         .spawn(async move {
             // Let Windows manage enabling and activating the owner. Overlapping
@@ -110,13 +114,12 @@ pub(crate) fn show_dialog<T: Send + 'static>(
                 return;
             }
             let (result_sender, mut result_receiver) = oneshot::channel();
-            let thread = std::thread::Builder::new()
-                .name("windows-native-dialog".into())
+            dedicated
                 .spawn({
                     let cancellation = cancellation.clone();
-                    move || {
+                    move |_| async move {
                         let result = (|| {
-                            let _apartment = Apartment::new()?;
+                            let _apartment = ComApartment::new(COINIT_APARTMENTTHREADED)?;
                             let _timer = CancellationTimer::new(cancellation.clone())?;
                             if cancellation.is_requested() {
                                 return Err(anyhow!("dialog cancelled"));
@@ -129,12 +132,8 @@ pub(crate) fn show_dialog<T: Send + 'static>(
                         })();
                         result_sender.send(result).ok();
                     }
-                });
-            if let Err(error) = thread {
-                drop(serialization);
-                sender.send(Err(error.into())).ok();
-                return;
-            }
+                })
+                .detach();
             let result = match select(&mut result_receiver, sender.cancellation()).await {
                 Either::Left((result, _)) => result,
                 Either::Right(((), _)) => {
@@ -151,21 +150,6 @@ pub(crate) fn show_dialog<T: Send + 'static>(
         })
         .detach();
     receiver
-}
-
-struct Apartment;
-
-impl Apartment {
-    fn new() -> Result<Self> {
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
-        Ok(Self)
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        unsafe { CoUninitialize() };
-    }
 }
 
 thread_local! {

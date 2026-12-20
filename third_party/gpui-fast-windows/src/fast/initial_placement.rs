@@ -16,29 +16,9 @@
 //! and the placement that follows never crosses a DPI boundary. The rect is
 //! the client area; `SetWindowPlacement` still adds the frame afterwards, on
 //! the same display.
-
-use gpui::{Bounds, Pixels, PlatformDisplay};
-
-use crate::display::WindowsDisplay;
-
-/// The physical rect, `(x, y, width, height)`, to pass to `CreateWindowExW`
-/// for a window placed at `bounds` on `display`. Bounds that are not on
-/// `display` fall back to its default bounds, as `retrieve_window_placement`
-/// does when it places the window afterwards.
-pub(crate) fn create_rect(display: WindowsDisplay, bounds: Bounds<Pixels>) -> (i32, i32, i32, i32) {
-    let bounds = if display.check_given_bounds(bounds) {
-        bounds
-    } else {
-        display.default_bounds()
-    };
-    let bounds = bounds.to_device_pixels(display.scale_factor());
-    (
-        bounds.origin.x.0,
-        bounds.origin.y.0,
-        bounds.size.width.0,
-        bounds.size.height.0,
-    )
-}
+//!
+//! Upstream now creates windows at their final rect itself (#350), so only
+//! the regression tests below remain.
 
 #[cfg(test)]
 mod tests {
@@ -91,8 +71,7 @@ mod tests {
                                     ..Default::default()
                                 },
                                 |_, cx| cx.new(|_| Blank),
-                            )
-                            .unwrap();
+                            );
                         (id, window)
                     })
                     .collect::<Vec<_>>();
@@ -101,6 +80,7 @@ mod tests {
                         .timer(Duration::from_millis(500))
                         .await;
                     for (id, window) in windows {
+                        let window = window.await.unwrap();
                         let (display, opened) = window
                             .update(cx, |_, window, cx| {
                                 (

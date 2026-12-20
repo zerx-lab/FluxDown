@@ -62,6 +62,9 @@ pub enum WindowKey {
 
 pub struct WindowRegistry {
     open: HashMap<WindowKey, AnyWindowHandle>,
+    /// 已请求、GPUI 尚未建好的窗口（`App::open_window` 延后到下一轮执行）：同键重复打开不叠第二个，
+    /// 也不让「最后一个窗口关闭」在新窗口到来前退出界面。
+    opening: HashSet<WindowKey>,
     ids: HashMap<WindowId, WindowKey>,
     /// 正在显示「下载仍在进行」确认框的窗口：重复 ⌘W / ⌘Q 不叠第二个对话框。
     confirming: HashSet<WindowId>,
@@ -96,6 +99,7 @@ impl WindowRegistry {
         });
         cx.set_global(Self {
             open: HashMap::new(),
+            opening: HashSet::new(),
             ids: HashMap::new(),
             confirming: HashSet::new(),
             bounds,
@@ -112,7 +116,7 @@ impl WindowRegistry {
                 registry.open.remove(key);
             }
             registry.confirming.remove(&window_id);
-            (registry.open.is_empty(), key)
+            (registry.open.is_empty() && registry.opening.is_empty(), key)
         };
         if let Some(WindowKey::Completion) = closed_key {
             crate::completion_windows::window_closed(cx);
@@ -134,13 +138,28 @@ impl WindowRegistry {
             .or(settings)
     }
 
-    /// 打开或聚焦窗口。已开 → 延后 `activate_window` 并返回 `None`。
+    /// 打开或聚焦窗口，见 [`Self::open_or_focus_then`]；新窗口建好后无需额外处理。
     pub fn open_or_focus<V: Render>(
         cx: &mut App,
         key: WindowKey,
         options: WindowOptions,
-        build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
-    ) -> Option<WindowHandle<V>> {
+        build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    ) -> bool {
+        Self::open_or_focus_then(cx, key, options, build, |_, _| {})
+    }
+
+    /// 打开或聚焦窗口。已开 → 延后 `activate_window` 并返回 `false`；正在打开 → 返回 `false`；
+    /// 否则返回 `true`，GPUI 在下一轮建好窗口后登记并调用 `on_opened`（失败只记日志）。
+    pub fn open_or_focus_then<V: Render>(
+        cx: &mut App,
+        key: WindowKey,
+        options: WindowOptions,
+        build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+        on_opened: impl FnOnce(WindowHandle<V>, &mut App) + 'static,
+    ) -> bool {
+        if cx.global::<Self>().opening.contains(&key) {
+            return false;
+        }
         if let Some(handle) = cx.global::<Self>().open.get(&key).copied() {
             // 快捷键可能正在该窗口自己的 update 栈内分发；此时句柄暂不可更新，
             // 不代表窗口已关闭。退出当前栈后再聚焦，登记只由 on_window_closed 清理。
@@ -149,12 +168,13 @@ impl WindowRegistry {
                     log::debug!("window closed before deferred activation: {error:#}");
                 }
             });
-            return None;
+            return false;
         }
         let label = format!("{key:?}");
         let opened_at = std::time::Instant::now();
         let options = crate::app_icon::window_options(options, cx);
-        let result = cx.open_window(options, move |window, cx| {
+        cx.global_mut::<Self>().opening.insert(key.clone());
+        let opening = cx.open_window(options, move |window, cx| {
             crate::logging::observe_new_window(label, opened_at, window, cx);
             // 「跟随系统」主题：系统明暗切换时重新解析；外观变化不会触发整窗刷新，必须显式订阅。
             window
@@ -165,22 +185,29 @@ impl WindowRegistry {
             crate::text_scale::follow_on_activation(&view, window, cx);
             view
         });
-        match result {
-            Ok(handle) => {
-                let any: AnyWindowHandle = handle.into();
+        cx.spawn(async move |cx| {
+            let result = opening.await;
+            cx.update(|cx| {
                 let registry = cx.global_mut::<Self>();
-                registry.ids.insert(any.window_id(), key.clone());
-                registry.open.insert(key, any);
-                // 窗口类图标来自 exe 资源；非默认应用图标要请 agent 给新窗口补设（日志即可，不阻塞开窗）。
-                #[cfg(windows)]
-                crate::app_icon::sync_window_icons(cx);
-                Some(handle)
-            }
-            Err(error) => {
-                log::error!("failed to open FluxDown window {key:?}: {error:#}");
-                None
-            }
-        }
+                registry.opening.remove(&key);
+                match result {
+                    Ok(handle) => {
+                        let any: AnyWindowHandle = handle.into();
+                        registry.ids.insert(any.window_id(), key.clone());
+                        registry.open.insert(key, any);
+                        // 窗口类图标来自 exe 资源；非默认应用图标要请 agent 给新窗口补设（日志即可，不阻塞开窗）。
+                        #[cfg(windows)]
+                        crate::app_icon::sync_window_icons(cx);
+                        on_opened(handle, cx);
+                    }
+                    Err(error) => {
+                        log::error!("failed to open FluxDown window {key:?}: {error:#}");
+                    }
+                }
+            });
+        })
+        .detach();
+        true
     }
 
     pub fn close(cx: &mut App, key: &WindowKey) {
@@ -193,7 +220,14 @@ impl WindowRegistry {
 
     #[must_use]
     pub fn is_open(cx: &App, key: &WindowKey) -> bool {
-        cx.global::<Self>().open.contains_key(key)
+        let registry = cx.global::<Self>();
+        registry.open.contains_key(key) || registry.opening.contains(key)
+    }
+
+    /// 已请求但 GPUI 尚未建好（[`Self::handle`] 仍为 `None`）。
+    #[must_use]
+    pub fn is_opening(cx: &App, key: &WindowKey) -> bool {
+        cx.global::<Self>().opening.contains(key)
     }
 
     #[must_use]
@@ -255,10 +289,11 @@ impl WindowRegistry {
         });
     }
 
-    /// 用户窗口数量。
+    /// 用户窗口数量（含已请求、尚未建好的窗口）。
     #[must_use]
     pub fn open_count(cx: &App) -> usize {
-        cx.global::<Self>().open.len()
+        let registry = cx.global::<Self>();
+        registry.open.len() + registry.opening.len()
     }
 }
 

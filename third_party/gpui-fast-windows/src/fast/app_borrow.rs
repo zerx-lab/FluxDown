@@ -34,7 +34,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use crate::{
-    WM_GPUI_DISPLAYS_CHANGED, WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_KEYBOARD_LAYOUT_CHANGED,
+    WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_KEYBOARD_LAYOUT_CHANGED,
     WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
 };
 
@@ -57,7 +57,6 @@ fn calls_into_app(message: u32) -> bool {
         WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
             | WM_GPUI_DOCK_MENU_ACTION
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED
-            | WM_GPUI_DISPLAYS_CHANGED
     )
 }
 
@@ -128,6 +127,21 @@ pub(crate) fn handle_event(
         return Some(0);
     }
     drain(platform);
+    platform.fast_dispatch_gpui_event(message, lparam)
+}
+
+/// Validates and handles a GPUI event at once, for messages whose `lparam` does not outlive
+/// the call (zed#67885's `WM_GPUI_GPU_DEVICE_LOST` carries a borrowed session snapshot).
+pub(crate) fn handle_now(
+    platform: &crate::platform::WindowsPlatformInner,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<isize> {
+    if wparam.0 != platform.validation_number {
+        log::error!("Wrong validation number while processing message: {message}");
+        return None;
+    }
     platform.fast_dispatch_gpui_event(message, lparam)
 }
 

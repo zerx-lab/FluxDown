@@ -22,8 +22,8 @@ use gpui::{
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WindowsDisplay {
-    pub handle: HMONITOR,
-    pub display_id: DisplayId,
+    pub(crate) handle: HMONITOR,
+    display_id: DisplayId,
     scale_factor: f32,
     bounds: Bounds<Pixels>,
     visible_bounds: Bounds<Pixels>,
@@ -80,7 +80,7 @@ impl WindowsDisplay {
         DisplayId::new(monitor.0 as u64)
     }
 
-    pub fn primary_monitor() -> Option<Self> {
+    pub(crate) fn primary_monitor() -> Option<Self> {
         // https://devblogs.microsoft.com/oldnewthing/20070809-00/?p=25643
         const POINT_ZERO: POINT = POINT { x: 0, y: 0 };
         let monitor = unsafe { MonitorFromPoint(POINT_ZERO, MONITOR_DEFAULTTOPRIMARY) };
@@ -100,8 +100,12 @@ impl WindowsDisplay {
         self.scale_factor
     }
 
+    pub(crate) fn dpi(&self) -> u32 {
+        (self.scale_factor * USER_DEFAULT_SCREEN_DPI as f32).round() as u32
+    }
+
     /// Check if the center point of given bounds is inside this monitor
-    pub fn check_given_bounds(&self, bounds: Bounds<Pixels>) -> bool {
+    pub(crate) fn check_given_bounds(&self, bounds: Bounds<Pixels>) -> bool {
         let center = bounds.center();
         let center = POINT {
             x: (center.x.as_f32() * self.scale_factor) as i32,
@@ -118,7 +122,7 @@ impl WindowsDisplay {
         }
     }
 
-    pub fn displays() -> Vec<Rc<dyn PlatformDisplay>> {
+    pub(crate) fn displays() -> Vec<Rc<dyn PlatformDisplay>> {
         available_monitors()
             .into_iter()
             .filter_map(|handle| {
@@ -130,7 +134,7 @@ impl WindowsDisplay {
             .collect()
     }
 
-    pub fn physical_bounds(&self) -> Bounds<DevicePixels> {
+    pub(crate) fn physical_bounds(&self) -> Bounds<DevicePixels> {
         self.physical_bounds
     }
 }

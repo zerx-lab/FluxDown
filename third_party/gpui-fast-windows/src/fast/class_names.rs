@@ -3,7 +3,7 @@
 //!
 //! A window class is registered once per process and module, so two copies of
 //! GPUI's Windows platform in one executable — gpui-fast next to an upstream
-//! GPUI such as `gpui-pre` — would otherwise share upstream's classes: the
+//! GPUI such as the official `gpui` crate — would otherwise share upstream's classes: the
 //! second copy's windows would be created with the first copy's window
 //! procedure, which reads their creation context as its own type. Since
 //! upstream's platform window became a hidden top-level window, that window

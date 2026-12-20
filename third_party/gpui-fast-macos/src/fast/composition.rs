@@ -23,25 +23,27 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use collections::{FxHashMap, FxHashSet};
 use gpui::{
     Bounds, ComposedScene, ComposedSceneLayer, CompositionSurfaceId, DevicePixels,
     PlatformCompositionSurface, PlatformCompositionSurfaceContent, PlatformSurfaceAttachment,
     Point, Scene, Size, px,
 };
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use objc2::{
     class, msg_send,
     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
     sel,
 };
 use objc2_app_kit::{NSAutoresizingMaskOptions, NSEventType, NSViewLayerContentsRedrawPolicy};
-use objc2_foundation::{NSInteger, NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSDefaultRunLoopMode, NSInteger, NSPoint, NSRect, NSSize, NSUInteger};
 use parking_lot::Mutex;
 
 #[path = "composition_capture.rs"]
 mod capture;
 
-use capture::{PointerCapture, PointerOwner, PointerPhase, PointerRoute, route_pointer_event};
+use capture::{
+    PointerCapture, PointerOwner, PointerPhase, PointerRoute, lost_releases, route_pointer_event,
+};
 
 use crate::{
     renderer,
@@ -73,7 +75,7 @@ pub(crate) struct MacComposition {
     /// Every GPUI surface but the base one.
     gpui_surfaces: FxHashMap<CompositionSurfaceId, MacGpuiSurface>,
     /// What the window's renderer was created with, for the surfaces'.
-    renderer_context: renderer::Context,
+    pub(crate) renderer_context: renderer::Context,
     /// Native identities, parents and sibling order, independent of geometry.
     view_order: Vec<(CompositionSurfaceId, usize, usize)>,
     native_views: Rc<Vec<usize>>,
@@ -85,7 +87,7 @@ pub(crate) struct MacComposition {
     forwarding_scroll: bool,
     /// The window's `CADisplayLink`, set aside while it holds native views
     /// (see [`follow_native_views`]).
-    view_frames: Option<Rc<gpui_apple::display_link::DisplayLinkFrames>>,
+    view_frames: Option<Rc<gpui_platform_apple::display_link::DisplayLinkFrames>>,
     /// Whether the window's renderers present in the Core Animation
     /// transaction (see [`set_presents_with_transaction`]).
     presents_with_transaction: bool,
@@ -273,6 +275,9 @@ pub(crate) fn send_event(
         kind,
         NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp
     );
+    if observe && !up {
+        release_lost_presses(state, event);
+    }
     let (root, native_views, captured, has_forwarders, follows_cursor) = {
         // AppKit can re-enter event delivery during a window state update.
         let Some(mut state) = state.try_lock() else {
@@ -424,6 +429,97 @@ pub(crate) fn send_event(
     }
     state.lock().fast_composition.native_event = previous;
     true
+}
+
+/// Ends the presses whose release a native view consumed. Releases the macOS pointer owner
+/// and sends GPUI the missing mouse-up, so the pointer capture in GPUI clears as well.
+/// Runs before the next press, when a lost release first becomes visible.
+fn release_lost_presses(state: &Rc<Mutex<MacWindowState>>, current: Id) {
+    let Some(tracked) = state
+        .try_lock()
+        .map(|state| state.fast_composition.pointer_capture.buttons())
+    else {
+        return;
+    };
+    if tracked == 0 {
+        return;
+    }
+    let held: NSUInteger = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] };
+    // Only a released button needs the queue check, which can run the run loop.
+    let released = lost_releases(tracked, held as u64, 0);
+    if released == 0 {
+        return;
+    }
+    let lost = lost_releases(released, 0, queued_release_buttons(released));
+    for number in 0..3u32 {
+        let bit = 1u64 << number;
+        if lost & bit == 0 {
+            continue;
+        }
+        let Some(root) = state.try_lock().map(|mut state| {
+            state.fast_composition.pointer_capture.release(bit);
+            state.native_view.as_ptr()
+        }) else {
+            return;
+        };
+        let up_type = match number {
+            0 => NSEventType::LeftMouseUp,
+            1 => NSEventType::RightMouseUp,
+            _ => NSEventType::OtherMouseUp,
+        };
+        unsafe {
+            let location: NSPoint = msg_send![current, locationInWindow];
+            let timestamp: f64 = msg_send![current, timestamp];
+            let window_number: NSInteger = msg_send![current, windowNumber];
+            let event_number: NSInteger = msg_send![current, eventNumber];
+            let up: Id = msg_send![
+                class!(NSEvent),
+                mouseEventWithType: up_type,
+                location: location,
+                // Without control, GPUI does not read a left release as a right one.
+                modifierFlags: 0 as NSUInteger,
+                timestamp: timestamp,
+                windowNumber: window_number,
+                context: NIL,
+                eventNumber: event_number,
+                clickCount: 1 as NSInteger,
+                pressure: 0.0f32
+            ];
+            if !up.is_null() {
+                handle_view_event(&*root, sel!(sendEvent:), up);
+            }
+        }
+    }
+}
+
+/// The `buttons` that have a release waiting in the event queue.
+fn queued_release_buttons(buttons: u64) -> u64 {
+    let app: Id = unsafe { msg_send![class!(NSApplication), sharedApplication] };
+    let mut queued = 0;
+    for (number, kind) in [
+        (0u32, NSEventType::LeftMouseUp),
+        (1, NSEventType::RightMouseUp),
+        (2, NSEventType::OtherMouseUp),
+    ] {
+        let bit = 1u64 << number;
+        if buttons & bit == 0 {
+            continue;
+        }
+        let mask: NSUInteger = 1 << kind.0;
+        let pending: Id = unsafe {
+            msg_send![
+                app,
+                nextEventMatchingMask: mask,
+                untilDate: NIL,
+                inMode: NSDefaultRunLoopMode,
+                dequeue: Bool::NO
+            ]
+        };
+        if !pending.is_null() {
+            queued |= bit;
+        }
+    }
+    queued
 }
 
 /// Whether AppKit hit-tests `event` outside the window's view `root`: to the
@@ -596,6 +692,7 @@ pub(crate) fn start_window_move(state: &Rc<Mutex<MacWindowState>>) {
 
 pub(crate) fn native_event_observed(state: &MacWindowState, event: Id) -> bool {
     state.fast_composition.native_event == event as usize
+        || crate::fast::popup_host::swallows(state, event)
 }
 
 pub(crate) fn complete_event(
@@ -724,13 +821,23 @@ pub(crate) fn draw_composed(window_state: &Rc<Mutex<MacWindowState>>, scene: Com
         FrameSource::View(view_frames) => Some(view_frames.clone()),
         FrameSource::DisplayLink(_) => None,
     };
-    if let Some(view_frames) = view_frames {
+    if let Some(view_frames) = &view_frames {
         view_frames.did_present();
     }
     draw_surfaces(window_state, scene);
+    crate::fast::missed_present::after_draw(&window_state.lock(), view_frames.as_ref());
     // After the overlays' input regions are written: a GPUI overlay opened
     // under a still pointer takes the cursor back from the view below.
     unsafe { follow_native_cursor_now(window_state) };
+}
+
+/// Whether a GPUI surface above the base one got no drawable in its last
+/// present (see `fast::missed_present`).
+pub(crate) fn surfaces_missed_present(composition: &MacComposition) -> bool {
+    composition
+        .gpui_surfaces
+        .values()
+        .any(|surface| surface.renderer.fast_missed_present())
 }
 
 fn draw_surfaces(window_state: &Rc<Mutex<MacWindowState>>, scene: ComposedScene<'_>) {
