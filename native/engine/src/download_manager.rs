@@ -9405,11 +9405,10 @@ impl DownloadManager {
             return;
         };
 
-        // 1. 宣布关停：在途的重新挂载（启动续种 / 恢复做种的本地数据校验）
-        //    不再向旧会话登记。先读在途挂载、再读做种表——挂载任务完成做种
-        //    登记后才注销在途登记，按此顺序读取不会漏掉任何任务。
-        bt.closing_token().cancel();
+        // 1. 先快照在途挂载：取消会唤醒校验任务并立即释放 ReseedGuard。
+        //    已正常完成的挂载在释放守卫前登记做种，由下方做种表补齐。
         let mut seeders = bt.reseeding_task_ids();
+        bt.closing_token().cancel();
         for id in bt.seeding_manager().all_task_ids().await {
             if !seeders.contains(&id) {
                 seeders.push(id);

@@ -64,7 +64,14 @@ fn roots_must_be_disjoint_and_existing() -> TestResult {
     ] {
         assert_eq!(identity(input, output, data), Err("identity".to_owned()));
     }
-    assert!(identity(&f.input.join("../out"), &f.input, &f.data).is_err());
+    // Windows PathBuf::join normalizes `..` on canonical verbatim paths.
+    // Preserve the original components until the grant validator sees them.
+    let mut traversal = f.input.as_os_str().to_owned();
+    traversal.push(std::path::MAIN_SEPARATOR_STR);
+    traversal.push("..");
+    traversal.push(std::path::MAIN_SEPARATOR_STR);
+    traversal.push("out");
+    assert!(identity(std::path::Path::new(&traversal), &f.input, &f.data).is_err());
     fs::remove_dir(&f.output)?;
     assert!(f.token().is_err());
     assert!(!f.output.exists());
