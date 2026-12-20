@@ -186,7 +186,7 @@ impl Grant {
         );
         let s = stamp(&file)?;
         if s.id.0 != self.device
-            || u64::try_from(stat.st_dev).ok() != Some(s.id.0)
+            || i128::from(stat.st_dev) != i128::from(s.id.0)
             || stat.st_ino != s.id.1
         {
             return Err("identity");
