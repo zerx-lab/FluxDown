@@ -4,7 +4,7 @@ import type { DownloadDiagnosticCheck, DownloadDiagnosticPlan, DownloadDiagnosti
 export interface DiagnosticState {
   report?: DownloadDiagnosticReport
   received?: number
-  phase: 'loading' | 'ready' | 'planning' | 'confirming' | 'running' | 'cancelling' | 'retrying' | 'failed'
+  phase: 'loading' | 'ready' | 'planning' | 'confirming' | 'running' | 'cancelling' | 'failed'
   plan?: DownloadDiagnosticPlan
   notice?: string
 }
@@ -27,6 +27,10 @@ export class DiagnosticSession {
   private live(sequence: number) {
     const { hello, connection } = rpcStore.peek()
     return !this.disposed && this.sequence === sequence && this.hello === hello && connection.phase === 'ready' && this.current()
+  }
+
+  owns(report: DownloadDiagnosticReport) {
+    return this.state.phase === 'ready' && this.state.report === report && this.live(this.sequence)
   }
 
   private update(state: DiagnosticState) {
@@ -76,7 +80,7 @@ export class DiagnosticSession {
     const { report } = this.state
     if (!this.live(this.sequence) || this.state.phase !== 'ready' || !report?.checks.includes(check)) return
     const sequence = ++this.sequence
-    this.update({ ...this.state, phase: 'planning', notice: undefined })
+    this.update({ phase: 'planning' })
     // Count transport time against the host's 60s ticket lifetime, even if timers are throttled.
     this.deadline = performance.now() + 60_000
     try {
@@ -113,22 +117,10 @@ export class DiagnosticSession {
     if (!plan || !this.live(this.sequence)) return
     clearTimeout(this.timer)
     const sequence = ++this.sequence
-    this.update({ ...this.state, phase: 'cancelling', plan: undefined })
+    this.update({ phase: 'cancelling' })
     const cancelled = await this.release(plan.ticket)
     if (!this.live(sequence)) return
     const failed = notice === 'webDiagFailed' || !cancelled
-    this.update({ ...this.state, phase: failed ? 'failed' : 'ready', notice: cancelled || notice === 'webDiagFailed' ? notice : 'webDiagCancelFailed' })
-  }
-
-  async retry() {
-    if (!this.taskId || !this.live(this.sequence) || this.state.phase !== 'ready') return
-    const sequence = ++this.sequence
-    this.update({ ...this.state, phase: 'retrying' })
-    try {
-      await rpc.daemon.task.resume({ taskId: this.taskId })
-      if (this.live(sequence)) await this.snapshot()
-    } catch {
-      if (this.live(sequence)) this.update({ ...this.state, phase: 'failed', notice: 'webDiagFailed' })
-    }
+    this.update({ phase: failed ? 'failed' : 'ready', notice: cancelled || notice === 'webDiagFailed' ? notice : 'webDiagCancelFailed' })
   }
 }

@@ -1,7 +1,8 @@
 import type { TFunction } from '../i18n'
-import type { DownloadDiagnosticFinding, DownloadDiagnosticReport, GameModeStatusDto, QueueDto, QueuePositionDto, RpcState, ServiceEvent, TaskDto } from './rpc'
+import type { AgentSnapshot, DownloadDiagnosticFinding, DownloadDiagnosticReport, GameModeStatusDto, QueueDto, QueuePositionDto, RpcState, ServiceEvent, ServiceHello, TaskDto } from './rpc'
 import { applyQueueOrder, tablesLoading, taskById } from './rpc/apply'
 import { TASK_STATUS } from './rpc/protocol/task'
+import { validFinding } from './downloadGuidance'
 
 function gameDownloadLimit(mode?: GameModeStatusDto): number {
   return mode?.active ? mode.effectiveDownloadLimitBytes ?? 0 : 0
@@ -51,7 +52,18 @@ export function diagnosticContext(state: RpcState, taskId?: string, scheduledRan
   const { daemon } = snapshot
   const task = taskId ? taskById(daemon.tasks, taskId) : undefined
   const fragments = taskId ? daemon.taskRuntime[taskId]?.hlsFragments : undefined
-  const selection = taskId ? daemon.pendingSelections.find((request) => request.taskId === taskId) : undefined
+  let selection: typeof daemon.pendingSelections[number] | undefined
+  if (taskId) {
+    for (const request of daemon.pendingSelections) {
+      if (request.taskId !== taskId) continue
+      if (selection) {
+        // The report identifies a task, not which of two requests it means.
+        selection = undefined
+        break
+      }
+      selection = request
+    }
+  }
   const policy = queuePolicy(daemon.queues, taskId ? task?.queueId ?? '' : undefined)
   // Match the agent's waiting branch. Zero means waiting without a published rank;
   // undefined means rank cannot affect this report at all.
@@ -72,6 +84,35 @@ export function diagnosticContext(state: RpcState, taskId?: string, scheduledRan
     merging: !!fragments && fragments.total > 0 && fragments.written === fragments.total,
     selection,
   }
+}
+
+interface EditorScope {
+  hello: ServiceHello
+  session: AgentSnapshot['session']
+  taskId: string | undefined
+  createdAt: string | undefined
+  queueId: string | undefined
+  connected: boolean
+  loading: boolean
+  policy: string
+}
+
+export type DiagnosticEditor = Pick<EditorScope, 'hello' | 'session'> & { taskId: string; createdAt: string } &
+  ({ kind: 'proxy' } | { kind: 'queue'; queueId: string })
+
+/** A report authorizes opening, not the lifetime of an already mounted editor.
+ * A field save invalidates the report, but not the owner of the remaining fields. */
+export function openDiagnosticEditor(kind: DiagnosticEditor['kind'], scope: EditorScope | null, current: () => boolean): DiagnosticEditor | undefined {
+  if (!scope?.connected || scope.loading || !scope.taskId || !scope.createdAt || !current()) return
+  const { hello, session, taskId, createdAt, queueId } = scope
+  if (kind === 'proxy') return { kind, hello, session, taskId, createdAt }
+  if (queueId && scope.policy !== 'absent') return { kind, hello, session, taskId, createdAt, queueId }
+}
+
+export function editorStillOwned(editor: DiagnosticEditor, scope: EditorScope | null) {
+  return !!scope?.connected && !scope.loading && editor.hello === scope.hello && editor.session === scope.session
+    && editor.taskId === scope.taskId && editor.createdAt === scope.createdAt
+    && (editor.kind === 'proxy' || (editor.queueId === scope.queueId && scope.policy !== 'absent'))
 }
 
 interface ReviewScope {
@@ -169,31 +210,22 @@ export function safeDiagnosticSummary(t: TFunction, report: DownloadDiagnosticRe
   return codes.join('\n')
 }
 
-/** A layer describes evidence, not the page to open. In particular, HTTP 407 is proxy authentication. */
-export function diagnosticSettings(code: string): 'proxy' | 'download' {
-  return code === 'http407' || code.startsWith('proxy') || code.startsWith('route') || code.startsWith('net') ? 'proxy' : 'download'
-}
-
 /** Keep a failed write as the comparison baseline across passive snapshots, which never perform a write. */
 export function recheckBaseline(t: TFunction, previous: DownloadDiagnosticFinding | undefined, findings: readonly DownloadDiagnosticFinding[]) {
-  const failedWrite = findings.find((item) => item.code === 'directoryFailed' && item.level === 'error')
+  const failedWrite = findings.find((item) => item.code === 'directoryFailed' && validFinding(item))
   if (failedWrite) return failedWrite
   if (previous?.code === 'directoryFailed' && recheckOutcome(previous, findings) === 'webDiagUnverified') return previous
   return findings.find((item) => (item.level === 'error' || item.level === 'warning' ||
-    ['queued', 'queuePosition', 'scheduled', 'paused'].includes(item.code)) && knownFinding(t, item.code))
+    ['queued', 'queuePosition', 'scheduled', 'paused'].includes(item.code)) && validFinding(item) && knownFinding(t, item.code))
 }
 
 /** The absence of a previous finding alone is not evidence of recovery. */
 export function recheckOutcome(previous: DownloadDiagnosticFinding, findings: readonly DownloadDiagnosticFinding[]): string {
-  if (previous.code === 'httpStatus') {
-    const status = previous.value
-    return status !== undefined && Number.isInteger(status) && status >= 400 && status < 600
-      && findings.some((item) => item.code === previous.code && item.value === status && ['error', 'warning', 'info'].includes(item.level))
-      ? 'webDiagPersists' : 'webDiagUnverified'
-  }
-  if (findings.some((item) => item.code === previous.code && ['error', 'warning', 'info'].includes(item.level))) return 'webDiagPersists'
+  if (!validFinding(previous) || !findings.length || !validFinding(findings[0])) return 'webDiagUnverified'
+  if (findings.some((item) => item.code === previous.code && validFinding(item)
+    && (item.code !== 'httpStatus' || item.value === previous.value))) return 'webDiagPersists'
   const positive = findings.some((item) => {
-    if (item.level !== 'ok' && item.level !== 'info') return false
+    if (!validFinding(item) || (item.level !== 'ok' && item.level !== 'info')) return false
     switch (previous.code) {
       case 'directoryFailed': return item.code === 'directoryOk' && item.level === 'ok'
       case 'hostOffline': return item.code === 'hostConnected'
@@ -201,14 +233,14 @@ export function recheckOutcome(previous: DownloadDiagnosticFinding, findings: re
         return item.code === 'downloading' || item.code === 'completed' || item.code === 'seeding'
       case 'failed': case 'ioFailure': case 'checksumMismatch': case 'rangeFailure':
         return item.code === 'completed'
-      default: return item.code === previous.code && item.level === 'ok'
+      default: return false
     }
   })
   return positive ? 'webDiagResolved' : 'webDiagUnverified'
 }
 
 export function recheckMessage(t: TFunction, outcome: string, previous: DownloadDiagnosticFinding): string {
-  // The report shows the current HTTP status. Don't label it with an unverified old number.
-  if (previous.code === 'httpStatus' && outcome === 'webDiagUnverified') return t(outcome)
+  // Only repeat unchanged evidence. A previous rank or observation isn't the current one.
+  if (outcome !== 'webDiagPersists' || previous.code !== 'httpStatus' || !validFinding(previous)) return t(outcome)
   return `${t(outcome)} · ${t(`downloadDiag_${previous.code}`, { value: previous.value ?? '—' })}`
 }

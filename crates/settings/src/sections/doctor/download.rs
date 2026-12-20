@@ -14,9 +14,9 @@ use gpui_component::{
     v_flex,
 };
 
-use crate::DownloadDiagnosticsAction;
 use crate::sections::{SectionContext, subscription::format_unix};
-use crate::store::{SettingsStore, download_diagnostics::TaskLabel};
+use crate::store::SettingsStore;
+use crate::store::download_diagnostics::{TaskLabel, guidance};
 use crate::ui::{SettingsRow, body_text, meta_text};
 
 fn known_key(code: &str, tr: &Translator) -> Option<String> {
@@ -153,6 +153,7 @@ fn task_picker(
         }
         found = true;
         let id = task.id.clone();
+        let created = task.created.clone();
         let store = store.clone();
         list = list.child(
             h_flex()
@@ -170,7 +171,12 @@ fn task_picker(
                     .disabled(d.listing)
                     .on_click(move |_, _, cx| {
                         store.update(cx, |store, cx| {
-                            if store.download_diag.session == session {
+                            let d = &store.download_diag;
+                            if d.session == session
+                                && d.picker
+                                && !d.listing
+                                && d.choices.iter().any(|t| t.id == id && t.created == created)
+                            {
                                 store.open_download_diagnostics(Some(id.clone()), cx);
                             }
                         })
@@ -215,138 +221,179 @@ fn task_picker(
     )
 }
 
-fn settings_target(code: &str) -> crate::SettingsTarget {
-    let (page, tab) = match code {
-        "http407" | "proxyNone" | "proxyAuto" | "proxySystem" | "proxyManual" | "proxyUnknown"
-        | "routeProxy" | "routeRuleProxy" | "routeRuleDirect" | "btTrackerProxy" => ("proxy", ""),
-        _ => ("download", "connection"),
+fn evidence(f: &Finding, tr: &Translator) -> String {
+    let Some(key) = known_key(&f.code, tr).filter(|_| guidance::valid(f)) else {
+        return tr.text("downloadDiagUnknown").to_owned();
     };
-    crate::SettingsTarget {
-        page,
-        tab,
-        row: None,
+    match f.value {
+        Some(value) => tr.text_with(&key, &[("value", &value.to_string())]),
+        None => tr.text(&key).to_owned(),
     }
 }
 
-fn finding_row(
-    f: &Finding,
-    index: usize,
-    store: &Entity<SettingsStore>,
-    tr: &Translator,
-    cx: &App,
-) -> Div {
-    let d = &store.read(cx).download_diag;
-    let generation = d.generation;
+fn finding_row(f: &Finding, tr: &Translator, cx: &App) -> Div {
     let theme = active_theme(cx);
     let tokens = theme.tokens();
     let extended = theme.extended().colors;
-    let key = known_key(&f.code, tr);
-    let (level, color) = match (key.is_some(), f.level.as_str()) {
+    let known = guidance::valid(f);
+    let (level, color) = match (known, f.level.as_str()) {
         (true, "error") => ("doctorLevelError", tokens.colors.destructive),
         (true, "warning") => ("doctorLevelWarn", extended.warning),
         (true, "ok") => ("doctorLevelOk", extended.success),
         (true, "info") => ("doctorLevelInfo", tokens.colors.muted_foreground),
         _ => ("downloadDiagUnknown", tokens.colors.muted_foreground),
     };
-    let label = key.as_ref().map_or_else(
-        || tr.text("downloadDiagUnknown").to_owned(),
-        |key| {
-            let value = f.value.map_or_else(|| "—".to_owned(), |v| v.to_string());
-            tr.text_with(key, &[("value", &value)])
-        },
-    );
-    let mut row = v_flex()
+    let layer = match f.layer.as_str() {
+        "device" => "diagPcDevice",
+        "network" => "diagPcNetwork",
+        "policy" => "diagPcPolicy",
+        "task" => "diagPcTask",
+        "protocol" => "diagPcProtocol",
+        _ => "downloadDiagUnknown",
+    };
+    let heading = if known {
+        format!("{} · {} · {}", tr.text(level), tr.text(layer), f.code)
+    } else {
+        tr.text("downloadDiagUnknown").to_owned()
+    };
+    v_flex()
         .w_full()
         .min_w_0()
         .gap(tokens.spacing.xxs)
-        .child(
-            meta_text(cx)
-                .text_color(color)
-                .child(tr.text(level).to_owned()),
-        )
-        .child(
-            body_text(cx)
-                .font_weight(if index == 0 {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .child(label),
-        );
-    if d.show_details && key.is_some() {
-        let layer = match f.layer.as_str() {
-            "device" => "diagPcDevice",
-            "network" => "diagPcNetwork",
-            "policy" => "diagPcPolicy",
-            "task" => "diagPcTask",
-            "protocol" => "diagPcProtocol",
-            _ => "downloadDiagUnknown",
-        };
-        row = row.child(meta_text(cx).child(format!("{} · {}", tr.text(layer), f.code)));
-    }
-    let target = settings_target(&f.code);
-    let action = match f.action.as_deref() {
-        Some("queue") => Some(("queue", "diagPcQueue")),
-        Some("retry") if d.task_id.is_some() => Some(("retry", "diagPcRetry")),
-        Some("selection") if d.task_id.is_some() => Some(("selection", "diagPcSelection")),
-        Some("settings") => Some((
-            "settings",
-            if target.page == "proxy" {
-                "settingsCatProxy"
-            } else {
-                "diagPcSettings"
-            },
-        )),
-        Some("environment") => Some(("environment", "diagPcOther")),
-        _ => None,
+        .child(meta_text(cx).text_color(color).child(heading))
+        .child(body_text(cx).child(evidence(f, tr)))
+}
+
+fn limit_rate(code: &str, value: u64) -> String {
+    // Queue configuration is already in KiB/s. Widen before converting even u64::MAX.
+    let bytes = u128::from(value) * if code == "queueLimit" { 1024 } else { 1 };
+    let (unit, divisor) = if bytes >= 1024 * 1024 {
+        ("MiB/s", 1024 * 1024)
+    } else if bytes >= 1024 {
+        ("KiB/s", 1024)
+    } else {
+        ("B/s", 1)
     };
-    if let Some((action, label)) = action
-        && key.is_some()
+    let tenths = (bytes * 10 + divisor / 2) / divisor;
+    if tenths.is_multiple_of(10) {
+        format!("{} {unit}", tenths / 10)
+    } else {
+        format!("{}.{} {unit}", tenths / 10, tenths % 10)
+    }
+}
+
+fn instructions(mut panel: Div, key: &str, tr: &Translator, cx: &App) -> Div {
+    for (heading, prefix) in [("guideNext", "guideStep"), ("guideVerify", "guideCheck")] {
+        panel = panel.child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(active_theme(cx).tokens().spacing.xxs)
+                .child(meta_text(cx).child(tr.text(heading).to_owned()))
+                .child(body_text(cx).child(tr.text(&format!("{prefix}_{key}")).to_owned())),
+        );
+    }
+    panel
+}
+
+fn guide_title(key: &str, tr: &Translator, cx: &App) -> Div {
+    body_text(cx)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(tr.text(&format!("guideTitle_{key}")).to_owned())
+}
+
+fn guidance_panel(
+    store: &Entity<SettingsStore>,
+    tr: &Translator,
+    report: &Report,
+    cx: &App,
+) -> Div {
+    let state = store.read(cx);
+    let d = &state.download_diag;
+    let guide = d.guide(report);
+    let theme = active_theme(cx);
+    let gap = theme.tokens().spacing.sm;
+    let mut panel = v_flex()
+        .w_full()
+        .min_w_0()
+        .gap(gap)
+        .child(guide_title(guide.key, tr, cx))
+        .child(meta_text(cx).child(tr.text_with("diagPcCaptured", &[("time", &d.captured)])));
+    if let Some(f) = guide.primary
+        && (matches!(
+            f.code.as_str(),
+            "queuePosition"
+                | "noProgress"
+                | "nearTaskLimit"
+                | "writeStalled"
+                | "directoryCleanup"
+                | "directoryFailed"
+                | "directoryOk"
+                | "btTrackerProxy"
+        ) || f.code.starts_with("http")
+            || f.code.starts_with("net"))
+    {
+        panel = panel.child(body_text(cx).child(evidence(f, tr)));
+    }
+    if let Some(peers) = guide.peers {
+        panel = panel.child(
+            body_text(cx).child(tr.text_with("guidePeers", &[("value", &peers.to_string())])),
+        );
+    }
+    panel = instructions(panel, guide.key, tr, cx);
+    if guide.action() == "settings"
+        && let Some(request) = state.proxy_request()
     {
         let store = store.clone();
-        let tr = tr.clone();
-        row = row.child(
+        panel = panel.child(
             h_flex().child(
                 button(
-                    ("diag-action", index),
-                    tr.text(label).to_owned(),
-                    ButtonVariant::Link,
+                    "diag-proxy",
+                    tr.text("settingsCatProxy").to_owned(),
+                    ButtonVariant::Secondary,
                     cx,
                 )
-                .disabled(d.busy || d.plan.is_some())
-                .on_click(move |_, window, cx| {
-                    if store.read(cx).download_diag.generation != generation {
-                        return;
-                    }
-                    if action == "environment" {
-                        let store = store.clone();
-                        super::confirm_environment(&tr, None, window, cx, move |cx| {
-                            store.update(cx, |store, cx| {
-                                if store.download_diag.generation == generation
-                                    && !store.is_busy("diagnostics")
-                                {
-                                    store.clear_repair_outcome(cx);
-                                    store.run_diagnostics(cx);
-                                }
-                            });
-                        });
-                    } else {
-                        if action == "settings" {
-                            store.update(cx, |_, cx| cx.emit(target.clone()));
-                            return;
+                .on_click(move |_, _, cx| {
+                    store.update(cx, |store, cx| {
+                        if store.proxy_current(&request) {
+                            cx.emit(request.clone());
                         }
-                        store.update(cx, |store, cx| {
-                            cx.emit(DownloadDiagnosticsAction {
-                                task_id: store.download_diag.task_id.clone().unwrap_or_default(),
-                                action: action.to_owned(),
-                            })
-                        });
-                    }
+                    });
                 }),
             ),
         );
     }
-    row
+    for (index, f) in guide.alerts().enumerate() {
+        if index == 0 {
+            panel = panel.child(
+                body_text(cx)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr.text("guideOther").to_owned()),
+            );
+        }
+        let color = match f.level.as_str() {
+            "error" => theme.tokens().colors.destructive,
+            "warning" => theme.extended().colors.warning,
+            _ => theme.tokens().colors.foreground,
+        };
+        panel = panel.child(body_text(cx).text_color(color).child(evidence(f, tr)));
+        let secondary = guidance::Guide::new(std::slice::from_ref(f), d.task_id.is_some(), false);
+        if !matches!(secondary.key, "unknown" | "directoryOk") {
+            panel = panel.child(
+                body_text(cx).child(tr.text(&format!("guideStep_{}", secondary.key)).to_owned()),
+            );
+        }
+    }
+    for (index, (code, value)) in guide.limits().enumerate() {
+        if index == 0 {
+            panel = panel.child(meta_text(cx).child(tr.text("guideLimits").to_owned()));
+        }
+        panel = panel.child(body_text(cx).child(tr.text_with(
+            &format!("guideLimit_{code}"),
+            &[("value", &limit_rate(code, value))],
+        )));
+    }
+    panel
 }
 
 fn probes(store: &Entity<SettingsStore>, tr: &Translator, report: &Report, cx: &App) -> Div {
@@ -424,7 +471,11 @@ fn probes(store: &Entity<SettingsStore>, tr: &Translator, report: &Report, cx: &
                             cx,
                         )
                         .on_click(move |_, _, cx| {
-                            cancel.update(cx, |store, cx| store.cancel_probe(cx))
+                            cancel.update(cx, |store, cx| {
+                                if store.download_diag.generation == generation {
+                                    store.cancel_probe(cx);
+                                }
+                            })
                         }),
                     ),
             );
@@ -439,7 +490,13 @@ fn probes(store: &Entity<SettingsStore>, tr: &Translator, report: &Report, cx: &
                 cx,
             )
             .disabled(d.busy || d.checks.is_empty())
-            .on_click(move |_, _, cx| plan.update(cx, |store, cx| store.plan_probe(cx))),
+            .on_click(move |_, _, cx| {
+                plan.update(cx, |store, cx| {
+                    if store.download_diag.generation == generation {
+                        store.plan_probe(cx);
+                    }
+                })
+            }),
         ),
     )
 }
@@ -450,7 +507,7 @@ fn actions(store: &Entity<SettingsStore>, tr: &Translator, report: &Report, cx: 
     let gap = active_theme(cx).tokens().spacing.sm;
     let mut buttons = h_flex().flex_wrap().gap(gap);
     for (key, active) in [
-        ("diagPcDetails", d.show_details),
+        ("guideDetails", d.show_details),
         ("diagPcPreview", d.preview),
     ] {
         let store = store.clone();
@@ -468,7 +525,10 @@ fn actions(store: &Entity<SettingsStore>, tr: &Translator, report: &Report, cx: 
             .on_click(move |_, _, cx| {
                 store.update(cx, |store, cx| {
                     let d = &mut store.download_diag;
-                    if key == "diagPcDetails" {
+                    if d.generation != generation || d.report.is_none() {
+                        return;
+                    }
+                    if key == "guideDetails" {
                         d.show_details = !d.show_details;
                     } else {
                         d.preview = !d.preview;
@@ -478,12 +538,23 @@ fn actions(store: &Entity<SettingsStore>, tr: &Translator, report: &Report, cx: 
             }),
         );
     }
-    let mut panel = v_flex()
-        .w_full()
-        .min_w_0()
-        .gap(gap)
-        .child(meta_text(cx).child(tr.text_with("diagPcCaptured", &[("time", &d.captured)])))
-        .child(buttons);
+    #[cfg(test)]
+    let buttons = buttons.debug_selector(|| "diag-report-controls".into());
+    let mut panel = v_flex().w_full().min_w_0().gap(gap).child(buttons);
+    if d.show_details {
+        let mut details = v_flex().w_full().min_w_0().gap(gap);
+        #[cfg(test)]
+        {
+            details = details.debug_selector(|| "diag-evidence".into());
+        }
+        if report.findings.is_empty() {
+            details = details.child(body_text(cx).child(tr.text("downloadDiagUnknown").to_owned()));
+        }
+        for finding in &report.findings {
+            details = details.child(finding_row(finding, tr, cx));
+        }
+        panel = panel.child(details);
+    }
     if d.preview {
         let text = SharedString::from(report.summary.clone());
         let copy = store.clone();
@@ -639,7 +710,12 @@ pub(super) fn panel(ctx: &SectionContext) -> SettingsRow {
                     .child(
                         loading_button(
                             "diag-refresh",
-                            tr.text("downloadDiagQuick").to_owned(),
+                            tr.text(if d.report.is_some() {
+                                "guideRefresh"
+                            } else {
+                                "downloadDiagQuick"
+                            })
+                            .to_owned(),
                             ButtonVariant::Primary,
                             d.busy && !d.running,
                             cx,
@@ -651,53 +727,21 @@ pub(super) fn panel(ctx: &SectionContext) -> SettingsRow {
                     ),
             )
             .children(picker);
+        if d.notice == Some("diagPcMissing") && d.task_id.is_some() {
+            return instructions(
+                column.child(guide_title("taskMissing", &tr, cx)),
+                "taskMissing",
+                &tr,
+                cx,
+            );
+        }
         if let Some(key) = d.notice {
             column = column.child(body_text(cx).child(tr.text(key).to_owned()));
         }
         let Some(report) = &d.report else {
             return column;
         };
-        let mut normal = Vec::new();
-        let mut incomplete = Vec::new();
-        for (index, finding) in report.findings.iter().enumerate() {
-            match finding.level.as_str() {
-                "ok" if known_key(&finding.code, &tr).is_some() => normal.push((index, finding)),
-                "warning" | "error" | "info" => {
-                    column = column.child(finding_row(finding, index, &store, &tr, cx))
-                }
-                _ => incomplete.push((index, finding)),
-            }
-        }
-        if report.findings.is_empty() {
-            column = column.child(body_text(cx).child(tr.text("downloadDiagUnknown").to_owned()));
-        }
-        if !normal.is_empty() {
-            let toggle = store.clone();
-            column = column.child(
-                h_flex().child(
-                    button(
-                        "diag-ok",
-                        tr.text_with("diagPcOk", &[("count", &normal.len().to_string())]),
-                        ButtonVariant::Secondary,
-                        cx,
-                    )
-                    .on_click(move |_, _, cx| {
-                        toggle.update(cx, |store, cx| {
-                            store.download_diag.show_ok ^= true;
-                            cx.notify();
-                        })
-                    }),
-                ),
-            );
-            if d.show_ok {
-                for (index, f) in normal {
-                    column = column.child(finding_row(f, index, &store, &tr, cx));
-                }
-            }
-        }
-        for (index, f) in incomplete {
-            column = column.child(finding_row(f, index, &store, &tr, cx));
-        }
+        column = column.child(guidance_panel(&store, &tr, report, cx));
         if !report.checks.is_empty() {
             column = column.child(probes(&store, &tr, report, cx));
         }
@@ -719,19 +763,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proxy_authentication_opens_proxy_credentials_not_connection_limits() {
-        for code in [
-            "http407",
-            "proxyManual",
-            "proxyAuto",
-            "proxySystem",
-            "proxyUnknown",
-        ] {
-            let target = settings_target(code);
-            assert_eq!((target.page, target.tab), ("proxy", ""));
+    fn limits_use_their_source_units_without_overflow() {
+        assert_eq!(limit_rate("taskLimit", 999), "999 B/s");
+        assert_eq!(limit_rate("btLimit", 1536), "1.5 KiB/s");
+        assert_eq!(limit_rate("queueLimit", 100), "100 KiB/s");
+        assert_eq!(limit_rate("globalLimit", 1_048_576), "1 MiB/s");
+        assert_eq!(
+            limit_rate("queueLimit", u64::MAX),
+            "18014398509481984 MiB/s"
+        );
+    }
+
+    #[gpui::test]
+    fn technical_evidence_toggles_without_hiding_guidance(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, IntoElement, Render, point, px};
+
+        struct Panel(Entity<SettingsStore>, Translator);
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let report = self.0.read(cx).download_diag.report.as_ref().unwrap();
+                v_flex()
+                    .w(px(340.))
+                    .child(
+                        guidance_panel(&self.0, &self.1, report, cx)
+                            .debug_selector(|| "diag-instructions".into()),
+                    )
+                    .child(actions(&self.0, &self.1, report, cx))
+            }
         }
-        let limits = settings_target("nearTaskLimit");
-        assert_eq!((limits.page, limits.tab), ("download", "connection"));
+
+        cx.update(gpui_component::init);
+        cx.update(fluxdown_ui_theme::init);
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let store = cx.new(|_| {
+                let mut store = SettingsStore::new(std::sync::Arc::new(crate::store::NullPort));
+                store.download_diag.task_id = Some("a".into());
+                store.download_diag.report = Some(Report {
+                    report_id: "one".into(),
+                    task_id: Some("a".into()),
+                    findings: vec![Finding {
+                        code: "http403".into(),
+                        layer: "task".into(),
+                        level: "error".into(),
+                        value: Some(403),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+                store
+            });
+            cx.observe(&store, |_, _, cx| cx.notify()).detach();
+            let tr = fluxdown_ui_i18n::I18nCatalog::load_embedded()
+                .expect("embedded translations")
+                .translator("en");
+            Panel(store, tr)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("diag-evidence").is_none());
+        for expanded in [true, false] {
+            let controls = cx.debug_bounds("diag-report-controls").unwrap();
+            let guide = cx.debug_bounds("diag-instructions").unwrap();
+            assert!(guide.origin.y + guide.size.height <= controls.origin.y);
+            cx.simulate_click(
+                point(controls.origin.x + px(12.), controls.origin.y + px(10.)),
+                gpui::Modifiers::default(),
+            );
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(cx.debug_bounds("diag-evidence").is_some(), expanded);
+            assert!(cx.debug_bounds("diag-instructions").is_some());
+        }
     }
 
     #[test]

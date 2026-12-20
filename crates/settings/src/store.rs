@@ -1657,6 +1657,9 @@ fn daemon_string_to_json(spec_key: &str, wire: &str) -> Value {
 }
 
 #[cfg(test)]
+pub(crate) use tests::NullPort;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -1665,7 +1668,7 @@ mod tests {
     use super::{SettingsErrorKind, SettingsStore, preference_is_synced};
     use crate::port::{PortFuture, SettingsPort};
 
-    struct NullPort;
+    pub(crate) struct NullPort;
 
     impl SettingsPort for NullPort {
         fn call(

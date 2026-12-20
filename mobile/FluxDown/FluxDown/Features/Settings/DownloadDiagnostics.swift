@@ -129,6 +129,35 @@ nonisolated struct DiagnosticScope: Equatable {
     }
 }
 
+nonisolated enum DiagnosticDestination: Equatable {
+    case settings, queue(String), selection(SelectionRequest)
+
+    @MainActor static func resolve(_ action: DownloadGuidance.Action, scope: DiagnosticScope, state: HostState,
+                                   now: Date = Date()) -> Self? {
+        guard scope.canRead, state.has(HostCapability.agentDownloadDiagnostics),
+              let selected = scope.selected, let stage = scope.stage,
+              let task = selected.resolve(in: state, hostID: scope.hostID), !state.isReadOnly else { return nil }
+        switch action {
+        case .settings:
+            return .settings
+        case .queue:
+            let id = normalizedQueueId(stage.queue)
+            // The UI connects to the agent, which forwards queue operations without advertising daemon capabilities.
+            guard state.has(HostCapability.agentGateway), normalizedQueueId(task.queueId) == id,
+                  state.queues.contains(where: { $0.queueId == id }) else { return nil }
+            return .queue(id)
+        case .selection:
+            guard let request = stage.selection, request.taskId == selected.id, !request.requestId.isEmpty,
+                  request.isPresentable, !request.hasDeadline || Double(request.deadlineUnixMs) > now.timeIntervalSince1970 * 1000,
+                  state.selections.contains(request),
+                  !state.selections.contains(where: {
+                      ($0.requestId == request.requestId || $0.taskId == selected.id) && $0 != request
+                  }) else { return nil }
+            return .selection(request)
+        }
+    }
+}
+
 nonisolated enum DiagnosticCheck: String, CaseIterable, Identifiable {
     case directory, current, direct
     var id: String { rawValue }
@@ -166,29 +195,7 @@ nonisolated struct DownloadFinding: Decodable {
     let value: UInt64?
     let action: String?
 
-    private static let allowed: Set<String> = [
-        "hostOffline", "hostConnected", "tasksLoading", "taskMissing", "selectionPending", "queueStopped", "scheduled",
-        "paused", "queued", "queuePosition", "preparing", "downloading", "completed", "fileMissing", "failed", "unknownStatus",
-        "tlsIgnored", "activeTasks", "pendingTasks", "retriesPending", "globalConcurrency", "globalLimit", "queueLimit",
-        "queueConcurrency", "queueSchedule", "taskLimit", "diskFree", "diskUnknown", "proxyNone", "proxySystem", "proxyAuto",
-        "proxyManual", "routeDirect", "routeProxy", "routeRuleDirect", "routeRuleProxy", "routeUnknown", "runtimeMissing",
-        "runtimeStale", "activeTransfers", "parallelism", "segments", "hlsRemaining", "speedUnknown", "netDns", "netRefused",
-        "netConnectTimeout", "netUnreachable", "netReset", "netTls", "netTimeout", "netInterrupted", "netStalled", "netConnect",
-        "http401", "http403", "http404", "http407", "http429", "httpStatus", "directoryOk", "directoryFailed", "directoryCleanup",
-        "gameLimit", "checksumMismatch", "ioFailure", "rangeFailure", "versionChanged", "proxyUnknown", "stoppedQueues",
-        "limitedQueues", "scheduledQueues", "noProgress", "nearTaskLimit", "writeStalled", "receivedRate", "writtenRate",
-    ]
-
-    var known: Bool {
-        guard code.utf8.count <= 48, code.utf8.allSatisfy({ $0 < 128 }) else { return false }
-        #if FULL_FLAVOR
-        switch code {
-        case "seeding", "seedQueued", "btLimit", "connectedPeers", "btTrackerProxy": return true
-        default: break
-        }
-        #endif
-        return Self.allowed.contains(code)
-    }
+    var known: Bool { signature != nil }
 
     var layerTitle: String {
         switch layer {
@@ -236,10 +243,6 @@ nonisolated struct DownloadDiagnosticReport: Decodable {
     func offers(_ check: DiagnosticCheck) -> Bool {
         checks.contains(check.rawValue) && (check == .directory || taskId != nil)
     }
-
-    var blockingFinding: DownloadFinding? {
-        findings.first { $0.severity.isIssue }
-    }
 }
 
 /// 撤销 RPC 是独立的清理任务。仅用户主动取消时，回执才有权更新当代提示。
@@ -276,11 +279,38 @@ nonisolated struct DiagnosticFeedback {
     }
 }
 
+/// A new delivery gets a new identity even when an older host reuses the report ID.
+nonisolated struct DiagnosticInspection {
+    let id = UUID()
+    let report: DownloadDiagnosticReport
+    let collectedAt = Date()
+    private(set) var guide: DownloadGuidance
+    private(set) var deadline: ContinuousClock.Instant?
+
+    init(_ report: DownloadDiagnosticReport, now: ContinuousClock.Instant = .now) {
+        self.report = report
+        let guide = DownloadGuidance(report: report)
+        self.guide = guide
+        deadline = guide.expires ? now.advanced(by: .seconds(30)) : nil
+    }
+
+    var recheckFinding: DownloadFinding? {
+        if let fact = guide.fact, fact.severity.isIssue || fact.code == "noProgress" { return fact }
+        return guide.alerts.first { $0.severity.isIssue || $0.code == "noProgress" }
+    }
+
+    mutating func expire(at now: ContinuousClock.Instant) {
+        guard let deadline, now >= deadline else { return }
+        self.deadline = nil
+        guide = DownloadGuidance(report: report, stale: true)
+    }
+}
+
 @MainActor @Observable
 final class DownloadDiagnostics {
     private(set) var scope: DiagnosticScope?
-    private(set) var report: DownloadDiagnosticReport?
-    private(set) var collectedAt: Date?
+    private(set) var inspection: DiagnosticInspection?
+    var report: DownloadDiagnosticReport? { inspection?.report }
     private(set) var pending: DownloadDiagnosticPlan?
     private(set) var running = false
     private var feedback = DiagnosticFeedback()
@@ -308,11 +338,17 @@ final class DownloadDiagnostics {
 
     func invalidate() {
         stop(.cleanup)
-        recheck = nil
         scope = nil
         owner = nil
-        report = nil
-        collectedAt = nil
+    }
+
+    func expireSample(at now: ContinuousClock.Instant = .now) {
+        guard let deadline = inspection?.deadline, now >= deadline else { return }
+        inspection?.expire(at: now)
+    }
+
+    func current(_ id: UUID, scope: DiagnosticScope, container: AppContainer) -> Bool {
+        !busy && id == inspection?.id && scope == self.scope && scope.canRead && valid(revision, container)
     }
 
     func cancel() {
@@ -322,6 +358,8 @@ final class DownloadDiagnostics {
 
     private func stop(_ reason: DiagnosticFeedback.Stop) {
         let receipt = feedback.stop(reason)
+        inspection = nil
+        recheck = nil
         operation?.cancel()
         operation = nil
         if let ticket, let owner { revoke(ticket, on: owner, receipt: receipt) }
@@ -351,7 +389,7 @@ final class DownloadDiagnostics {
 
     func refresh(_ scope: DiagnosticScope, container: AppContainer) {
         let previous = self.scope
-        let previousFinding = recheck ?? report?.blockingFinding
+        let previousFinding = recheck ?? inspection?.recheckFinding
         invalidate()
         if let previous, let previousFinding, Self.canRecheck(previousFinding.code, from: previous, to: scope) {
             recheck = previousFinding
@@ -383,12 +421,13 @@ final class DownloadDiagnostics {
             feedback.message = L("mobileDownloadDiagFailed")
             return
         }
-        report = result
-        collectedAt = Date()
+        inspection = DiagnosticInspection(result)
         scope?.queueWatch?.scheduled = result.findings.contains { $0.code == "scheduled" }
         if let previous = recheck {
             feedback.message = Self.recheckMessage(previous, in: result)
-            if !Self.needsDirectoryCheck(previous.code) || result.findings.contains(where: { $0.code == "directoryOk" && $0.level == "ok" }) {
+            if !Self.needsDirectoryCheck(previous.code) || result.findings.contains(where: {
+                $0.code == "directoryOk" && $0.valid(task: result.taskId != nil)
+            }) {
                 recheck = nil
             }
         }
@@ -408,55 +447,30 @@ final class DownloadDiagnostics {
 
     static func recheckMessage(_ previous: DownloadFinding, in report: DownloadDiagnosticReport) -> String {
         let code = previous.code
-        if code == "httpStatus" {
-            guard let status = previous.value, (400..<600).contains(status),
-                  report.findings.contains(where: { $0.code == code && $0.value == status && ($0.severity.isIssue || $0.level == "info") })
-            else { return L("downloadDiagUnknown") }
-            return L("mobileDownloadDiagStill")
+        let task = report.taskId != nil
+        guard previous.valid(task: task) else { return L("diagPcUnverified") }
+        let observations = report.findings.filter { $0.valid(task: task) }
+        if let same = observations.first(where: { $0.code == code }) {
+            return L(code == "httpStatus" && same.value != previous.value ? "diagPcResolved" : "diagPcStill")
         }
-        if report.findings.contains(where: { $0.code == code }) { return L("mobileDownloadDiagStill") }
-        let resolved: Bool
+        let changed: Bool
         switch code {
         case "directoryFailed":
-            resolved = report.findings.contains { $0.code == "directoryOk" && $0.level == "ok" }
+            changed = observations.contains { $0.code == "directoryOk" }
         case "hostOffline":
-            resolved = report.findings.contains { $0.code == "hostConnected" && $0.level == "ok" }
+            changed = observations.contains { $0.code == "hostConnected" }
         case "noProgress", "writeStalled":
-            resolved = report.findings.contains { ($0.code == "completed" && $0.level == "ok")
-                || ($0.code == "writtenRate" && ($0.value ?? 0) > 0) }
+            changed = observations.contains { $0.code == "completed" || ($0.code == "writtenRate" && ($0.value ?? 0) > 0) }
         case "failed", "selectionPending", "queueStopped", "queued", "paused",
              "netDns", "netRefused", "netConnectTimeout", "netUnreachable", "netReset", "netTls", "netTimeout",
              "netInterrupted", "netStalled", "netConnect", "http401", "http403", "http404", "http407", "http429",
              "checksumMismatch", "ioFailure", "rangeFailure", "versionChanged":
-            resolved = report.findings.contains { ($0.code == "downloading" && $0.level == "info")
-                || ($0.code == "completed" && $0.level == "ok") }
+            changed = observations.contains { $0.code == "downloading" || $0.code == "completed" }
         default:
-            // 新一次清理成功也不能证明上一次遗留的文件已移除。
-            resolved = false
+            // A subsequent successful probe cannot verify removal of a previous test file.
+            changed = false
         }
-        return L(resolved ? "mobileDownloadDiagResolved" : "downloadDiagUnknown")
-    }
-
-    func retry(code: String, container: AppContainer) {
-        guard !busy, let session = owner, let scope, let task = scope.selected,
-              scope.stage?.status == .failed || scope.stage?.status == .paused,
-              let finding = report?.findings.first(where: { $0.known && $0.code == code && $0.action == "retry" }),
-              valid(revision, container) else { return }
-        let version = feedback.begin()
-        running = true
-        recheck = finding
-        operation = Task {
-            guard valid(version, container) else { return }
-            do {
-                try await session.resume(task.id)
-                guard valid(version, container) else { return }
-                refresh(scope, container: container)
-            } catch {
-                guard valid(version, container) else { return }
-                recheck = nil
-                failure(error)
-            }
-        }
+        return L(changed ? "diagPcResolved" : "diagPcUnverified")
     }
 
     private func failure(_ error: Error) {
@@ -466,8 +480,7 @@ final class DownloadDiagnostics {
             feedback.message = L("mobileHostRepairNeeded")
         } else {
             if let error = error as? HostError, error.code == .unavailable, !error.retryable {
-                report = nil
-                collectedAt = nil
+                inspection = nil
                 recheck = nil
             }
             feedback.message = L("mobileDownloadDiagFailed")
@@ -490,7 +503,10 @@ final class DownloadDiagnostics {
                 let plan: DownloadDiagnosticPlan = try await session.call(HostMethod.agentDownloadDiagnosticsPlan, params: request)
                 guard valid(version, container), plan.confirms(check) else {
                     revoke(plan.ticket, on: session)
-                    if valid(version, container) { running = false; feedback.message = L("mobileDownloadDiagFailed") }
+                    if valid(version, container) {
+                        stop(.cleanup)
+                        feedback.message = L("mobileDownloadDiagFailed")
+                    }
                     return
                 }
                 running = false
@@ -513,7 +529,8 @@ final class DownloadDiagnostics {
         operation?.cancel()
         pending = nil
         running = true
-        recheck = recheck ?? report?.blockingFinding
+        recheck = recheck ?? inspection?.recheckFinding
+        inspection = nil
         operation = Task {
             guard valid(version, container) else { return }
             do {

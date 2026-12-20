@@ -58,6 +58,9 @@ pub(super) fn classify(message: &str) -> Finding {
 }
 
 fn http_status(message: &str) -> Option<u16> {
+    if let Some(probes) = message.strip_prefix("probes failed: ") {
+        return final_probe_status(probes).filter(|n| (400..600).contains(n));
+    }
     let error = message.strip_prefix("request failed: ").unwrap_or(message);
     let status = error.strip_prefix("HTTP status ")?;
     let digits = status
@@ -69,4 +72,33 @@ fn http_status(message: &str) -> Option<u16> {
         return None;
     }
     code.parse().ok().filter(|n| (400..600).contains(n))
+}
+
+// The engine reports either one held request or HEAD → ranged GET → plain GET.
+// Only the last response describes the actual download. Reject free-form fields:
+// a transport error can itself contain a URL, a port, or a fake probe suffix.
+fn final_probe_status(probes: &str) -> Option<u16> {
+    fn response(desc: &str) -> Option<u16> {
+        let digits = desc.strip_suffix(" bot-challenge").unwrap_or(desc);
+        if desc == "405 post-only" {
+            return Some(405);
+        }
+        if digits.len() != 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok().filter(|n| (100..600).contains(n))
+    }
+
+    let (method, desc) = probes.split_once('=')?;
+    match method {
+        "plain GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" => response(desc),
+        "HEAD" => {
+            let (head, rest) = desc.split_once(", ranged GET=")?;
+            let (ranged, plain) = rest.split_once(", plain GET=")?;
+            response(head)?;
+            response(ranged)?;
+            response(plain)
+        }
+        _ => None,
+    }
 }

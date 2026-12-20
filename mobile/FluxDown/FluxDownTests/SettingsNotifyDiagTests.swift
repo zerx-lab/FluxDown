@@ -528,21 +528,21 @@ struct DiagnosticsLogicTests {
             let finding = DownloadFinding(code: code, level: level, layer: "task", value: status, action: nil)
             return DownloadDiagnosticReport(reportId: "a", taskId: "t", findings: [finding], checks: [])
         }
-        let first = try #require(report(503).blockingFinding)
-        let second = report(502)
-        #expect(DownloadDiagnostics.recheckMessage(first, in: report(503)) == L("mobileDownloadDiagStill"))
-        #expect(DownloadDiagnostics.recheckMessage(first, in: second) == L("downloadDiagUnknown"))
-        let next = try #require(second.blockingFinding)
-        #expect(DownloadDiagnostics.recheckMessage(next, in: report(502)) == L("mobileDownloadDiagStill"))
-        #expect(DownloadDiagnostics.recheckMessage(first, in: report(nil)) == L("downloadDiagUnknown"))
-        #expect(DownloadDiagnostics.recheckMessage(first, in: report(503, level: "ok")) == L("downloadDiagUnknown"))
-        #expect(DownloadDiagnostics.recheckMessage(first, in: report(nil, code: "completed", level: "ok")) == L("downloadDiagUnknown"))
+        let first = try #require(DiagnosticInspection(report(500)).recheckFinding)
+        let second = report(503)
+        #expect(DownloadDiagnostics.recheckMessage(first, in: report(500)) == L("diagPcStill"))
+        #expect(DownloadDiagnostics.recheckMessage(first, in: second) == L("diagPcResolved"))
+        let next = try #require(DiagnosticInspection(second).recheckFinding)
+        #expect(DownloadDiagnostics.recheckMessage(next, in: report(503)) == L("diagPcStill"))
+        #expect(DownloadDiagnostics.recheckMessage(first, in: report(nil)) == L("diagPcUnverified"))
+        #expect(DownloadDiagnostics.recheckMessage(first, in: report(503, level: "ok")) == L("diagPcUnverified"))
+        #expect(DownloadDiagnostics.recheckMessage(first, in: report(nil, code: "completed", level: "ok")) == L("diagPcUnverified"))
         for value in [nil, 399, 600, UInt64.max] {
-            let invalid = try #require(report(value).blockingFinding)
-            #expect(DownloadDiagnostics.recheckMessage(invalid, in: report(value)) == L("downloadDiagUnknown"))
+            let invalid = try #require(report(value).findings.first)
+            #expect(DownloadDiagnostics.recheckMessage(invalid, in: report(value)) == L("diagPcUnverified"))
         }
-        let position = try #require(report(3, code: "queuePosition").blockingFinding)
-        #expect(DownloadDiagnostics.recheckMessage(position, in: report(2, code: "queuePosition")) == L("mobileDownloadDiagStill"))
+        let position = try #require(report(3, code: "queuePosition").findings.first)
+        #expect(DownloadDiagnostics.recheckMessage(position, in: report(2, code: "queuePosition")) == L("diagPcUnverified"))
     }
 
     @Test func directoryRecoveryRequiresAConfirmedSuccessfulWrite() {
@@ -552,25 +552,26 @@ struct DiagnosticsLogicTests {
             let previous = DownloadFinding(code: "directoryFailed", level: "error", layer: "device", value: nil, action: nil)
             return DownloadDiagnostics.recheckMessage(previous, in: report)
         }
-        #expect(check("hostConnected") == L("downloadDiagUnknown"))
-        #expect(check("diskFree") == L("downloadDiagUnknown"))
-        #expect(check("completed") == L("downloadDiagUnknown"))
-        #expect(check("directoryOk", level: "unknown") == L("downloadDiagUnknown"))
-        #expect(check("directoryFailed", level: "error") == L("mobileDownloadDiagStill"))
-        #expect(check("directoryOk") == L("mobileDownloadDiagResolved"))
+        #expect(check("hostConnected") == L("diagPcUnverified"))
+        #expect(check("diskFree") == L("diagPcUnverified"))
+        #expect(check("completed") == L("diagPcUnverified"))
+        #expect(check("directoryOk", level: "unknown") == L("diagPcUnverified"))
+        #expect(check("directoryFailed", level: "error") == L("diagPcStill"))
+        #expect(check("directoryOk") == L("diagPcResolved"))
     }
 
     @Test func aSuccessfulRetryAloneIsNotProofOfProgress() {
         func outcome(_ code: String) -> String {
-            let finding = DownloadFinding(code: code, level: "info", layer: "task", value: nil, action: nil)
+            let level = code == "failed" || code == "taskMissing" ? "error" : "info"
+            let finding = DownloadFinding(code: code, level: level, layer: "task", value: nil, action: nil)
             let report = DownloadDiagnosticReport(reportId: "a", taskId: "t", findings: [finding], checks: [])
             let previous = DownloadFinding(code: "failed", level: "error", layer: "task", value: nil, action: nil)
             return DownloadDiagnostics.recheckMessage(previous, in: report)
         }
-        #expect(outcome("failed") == L("mobileDownloadDiagStill"))
-        #expect(outcome("taskMissing") == L("downloadDiagUnknown"))
-        #expect(outcome("queued") == L("downloadDiagUnknown"))
-        #expect(outcome("downloading") == L("mobileDownloadDiagResolved"))
+        #expect(outcome("failed") == L("diagPcStill"))
+        #expect(outcome("taskMissing") == L("diagPcUnverified"))
+        #expect(outcome("queued") == L("diagPcUnverified"))
+        #expect(outcome("downloading") == L("diagPcResolved"))
     }
 }
 

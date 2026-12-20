@@ -84,6 +84,8 @@
 
 ## BT / eD2K
 
+- **诊断里的节点数不是种子完整性证据**：`native/engine/src/ed2k/mod.rs` 也上报 `connected_peers`，仅凭该值不能认定是 BT；`native/agent/src/gateway/download_diagnostics/facts.rs::runtime` 的 `nearTaskLimit` 比较的是普通单任务接收上限，不是 BT 配置。显示速率向下取整，不能用零速率替代 `noProgress`。
+
 另见 AGENTS.md §4：BT 判定只认 `magnet:` 与 `torrent-file://`、「复制链接」读 `origin_url`、`dht.json` 撞端口排除区间。
 
 - **BT 内部摘挂不能清手动 HTTP 源登记**：文件选择窗改保存目录时，同一 worker 直接重进下载，不再经 manager 从 DB 登记；`SharedBtSession::delete_task` 只摘句柄，永久删除任务才清登记。应用已保存来源与发布句柄须与用户添加互斥，否则容量拒绝会被当成已应用 → `bt_downloader.rs::{store_handle,save_web_seed}`。

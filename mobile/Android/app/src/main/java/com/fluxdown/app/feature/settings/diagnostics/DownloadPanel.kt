@@ -1,5 +1,7 @@
 package com.fluxdown.app.feature.settings.diagnostics
 
+import android.content.Context
+import android.os.SystemClock
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -8,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -20,11 +23,15 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.fluxdown.app.R
 import com.fluxdown.app.feature.devices.localizedName
 import com.fluxdown.app.i18n.fill
 import com.fluxdown.app.i18n.str
+import com.fluxdown.app.nav.DiagnosticConflict
 import com.fluxdown.app.nav.LocalNavigator
 import com.fluxdown.app.nav.Route
 import com.fluxdown.app.nav.SettingsPage
@@ -33,7 +40,6 @@ import com.fluxdown.app.shell.LocalAppContainer
 import com.fluxdown.app.shell.hostState
 import com.fluxdown.app.ui.friendlyLocalPath
 import com.fluxdown.app.ui.label
-import com.fluxdown.core.model.SelectionKind
 import com.fluxdown.core.protocol.diagnosticQueues
 import com.fluxdown.fluxui.controls.FluxKeyValue
 import com.fluxdown.core.model.HostRef
@@ -56,6 +62,7 @@ import com.fluxdown.fluxui.theme.FluxText
 import com.fluxdown.fluxui.theme.FluxTheme
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.delay
 
 @Composable
 internal fun DownloadPanel(
@@ -65,7 +72,6 @@ internal fun DownloadPanel(
     live: Boolean,
     missing: Boolean,
     onPick: (Task?) -> Unit,
-    onEnvironment: () -> Unit,
     current: () -> Boolean,
     onReconnect: () -> Unit,
 ) {
@@ -75,8 +81,9 @@ internal fun DownloadPanel(
     val loading = bound.loading && taskId != null
     val supported = bound.supported
     var picking by remember { mutableStateOf(false) }
-    var deep by remember { mutableStateOf(false) }
-    val report = model.report
+    val observation = model.observation
+    val report = observation?.report
+    var deep by remember(report) { mutableStateOf(false) }
     val ready = live && supported && !loading && !missing
     if (picking) {
         TaskPicker(onDismiss = { picking = false }) {
@@ -109,18 +116,17 @@ internal fun DownloadPanel(
                 missing -> custom(padded = true) { FluxText(str(R.string.androidDiagMissing)) }
             }
             if (ready) {
-                row {
+                if (report == null) row {
                     FluxActionRow(str(R.string.downloadDiagQuick), model::refresh, enabled = !model.isBusy,
                         loading = model.busy && model.plan == null && !model.isRunning, icon = FluxIcons.Stethoscope)
                 }
-                row {
-                    FluxActionRow(str(R.string.downloadDiagDeep), { deep = !deep }, enabled = report != null && !model.isBusy,
+                if (report != null && report.checks.isNotEmpty()) row {
+                    FluxActionRow(str(R.string.downloadDiagDeep), { deep = !deep }, enabled = !model.isBusy,
                         icon = if (deep) FluxIcons.ChevronUp else FluxIcons.ChevronDown)
                 }
                 if (deep && report != null) {
-                    if (report.checks.isEmpty()) custom(padded = true) { FluxText(str(R.string.androidDiagUnavailable)) }
                     for (check in report.checks) row {
-                        FluxActionRow(str(check.title()), { model.prepare(check) }, enabled = !model.isBusy)
+                        FluxActionRow(str(check.title()), { model.prepare(report, check) }, enabled = !model.isBusy)
                     }
                 }
                 if (model.plan != null && model.busy) row {
@@ -129,22 +135,25 @@ internal fun DownloadPanel(
             }
             model.notice?.let { message -> custom(padded = true) { FluxText(str(message)) } }
         }
-        if (ready && report != null) {
-            val context = LocalContext.current
+        if (ready && observation != null && report != null) {
+            val guide = guidance(observation)
+            val action by remember(observation, guide, state) {
+                derivedStateOf { state.value.guideAction(bound, guide.action) }
+            }
             val stamp = model.collectedAt?.let { DateFormat.getDateTimeInstance().format(Date(it)) }
-            Findings(report, stamp, model.isBusy, bound.retryable) { action, layer ->
-                if (current() && model.report === report && !model.isBusy) {
-                    when (action) {
-                        "queue" -> model.showQueues = true
-                        "settings" -> nav.push(Route.Settings(if (layer == "network") SettingsPage.Network else SettingsPage.Download))
+            Findings(observation, guide, stamp, model.isBusy, action, onRefresh = {
+                if (current() && model.report === report) model.refresh()
+            }) { selected ->
+                if (selected == guide.action && model.canDispatch(report, bound, selected)) {
+                    when (selected) {
+                        "queue" -> model.queueReport = report
+                        "settings" -> nav.push(Route.Settings(SettingsPage.Network))
                         "selection" -> {
-                            val request = state.value.selections.singleOrNull { it.requestId == bound.selection && it.taskId == taskId }
-                            if (request?.kind is SelectionKind.FileExists) {
-                                (nav.top as? Route.Settings)?.diagnosticScope?.conflictId = request.requestId
-                            } else if (request == null) model.refresh()
+                            val id = bound.selection ?: return@Findings
+                            (nav.top as? Route.Settings)?.diagnosticScope?.conflict = DiagnosticConflict(id) {
+                                model.canDispatch(report, bound, selected)
+                            }
                         }
-                        "environment" -> onEnvironment()
-                        "retry" -> model.prompt = DiagnosticPrompt(context.str(R.string.mobileRetry), context.str(R.string.androidDiagRetryPrompt, "host" to hostName), model::retry)
                     }
                 }
             }
@@ -153,28 +162,93 @@ internal fun DownloadPanel(
 }
 
 @Composable
-private fun Findings(report: DownloadReport, stamp: String?, busy: Boolean, canResume: Boolean, onAction: (String, String) -> Unit) {
-    var expanded by remember(report) { mutableStateOf(false) }
-    val normal = remember(report) { report.findings.count { it.level == "ok" } }
-    val primary = report.findings.firstOrNull { it.action != null && (it.action != "retry" || canResume) }
-    GlassSection(footer = stamp?.let { str(R.string.doctorLastRun, "time" to it) }) {
-        if (report.findings.isEmpty()) custom(padded = true) { FluxText(str(R.string.downloadDiagUnknown)) }
-        for (finding in report.findings) {
-            if (finding.level != "ok") row { Finding(finding, primary === finding, busy, onAction) }
-        }
-        if (normal > 0) {
-            row { FluxActionRow(str(R.string.androidDiagNormal, "n" to normal), { expanded = !expanded }, icon = if (expanded) FluxIcons.ChevronUp else FluxIcons.ChevronDown) }
-            if (expanded) for (finding in report.findings) {
-                if (finding.level == "ok") row { Finding(finding, primary === finding, busy, onAction) }
+private fun guidance(observation: DownloadObservation): DownloadGuidance {
+    val owner = LocalLifecycleOwner.current
+    var expired by remember(observation) { mutableStateOf(observation.remainingMillis(SystemClock.elapsedRealtime()) == 0L) }
+    LaunchedEffect(owner, observation) {
+        if (observation.remainingMillis(SystemClock.elapsedRealtime()) == null) return@LaunchedEffect
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            if (!expired) {
+                delay(requireNotNull(observation.remainingMillis(SystemClock.elapsedRealtime())))
+                expired = true
             }
+        }
+    }
+    return remember(observation, expired) { observation.project(expired) }
+}
+
+private fun Context.factText(finding: DownloadFinding): String =
+    stringByKey("downloadDiag_${finding.code}")?.fill("value" to (finding.value ?: "—")) ?: str(R.string.downloadDiagUnknown)
+
+@Composable
+private fun Findings(
+    observation: DownloadObservation,
+    guide: DownloadGuidance,
+    stamp: String?,
+    busy: Boolean,
+    action: String?,
+    onRefresh: () -> Unit,
+    onAction: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var expanded by remember(observation) { mutableStateOf(false) }
+    val key = guide.guide
+    GlassSection(footer = stamp?.let { str(R.string.doctorLastRun, "time" to it) }) {
+        custom(padded = true) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                FluxText(context.stringByKey("guideTitle_$key") ?: str(R.string.downloadDiagUnknown), style = FluxTheme.type.h1)
+                guide.primary?.let { primary ->
+                    val showFact = when (primary.code) {
+                        "httpStatus", "queuePosition", "noProgress", "nearTaskLimit", "directoryOk", "directoryCleanup", "writeStalled" -> true
+                        else -> key == "netConnect"
+                    }
+                    if (showFact) FluxText(context.factText(primary))
+                }
+                guide.peers?.let { FluxText(str(R.string.guidePeers, "value" to it)) }
+                FluxText(str(R.string.guideNext), color = FluxTheme.colors.accentHi)
+                context.stringByKey("guideStep_$key")?.let { FluxText(it) }
+                FluxText(str(R.string.guideVerify), color = FluxTheme.colors.accentHi)
+                context.stringByKey("guideCheck_$key")?.let { FluxText(it) }
+            }
+        }
+        val title = when (action) {
+            "queue" -> R.string.androidDiagQueue
+            "settings" -> R.string.settingsCatProxy
+            "selection" -> R.string.androidDiagChoice
+            else -> null
+        }
+        if (action != null && title != null) row {
+            FluxActionRow(str(title), { onAction(action) }, enabled = !busy)
+        }
+        row { FluxActionRow(str(R.string.guideRefresh), onRefresh, enabled = !busy, icon = FluxIcons.Stethoscope) }
+        if (guide.alerts.isNotEmpty()) custom(padded = true) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                FluxText(str(R.string.guideOther), color = FluxTheme.colors.accentHi)
+                for (alert in guide.alerts) {
+                    FluxText(context.factText(alert))
+                    if (alert.code != "tlsIgnored") context.stringByKey("guideStep_${alert.guidanceKey()}")?.let { FluxText(it) }
+                }
+            }
+        }
+        if (guide.limits.isNotEmpty()) custom(padded = true) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                FluxText(str(R.string.guideLimits), color = FluxTheme.colors.accentHi)
+                for (limit in guide.limits) {
+                    context.stringByKey("guideLimit_${limit.code}")?.let { FluxText(it.fill("value" to limit.limitRate())) }
+                }
+            }
+        }
+        if (observation.details.isNotEmpty()) row {
+            FluxActionRow(str(R.string.guideDetails), { expanded = !expanded }, icon = if (expanded) FluxIcons.ChevronUp else FluxIcons.ChevronDown)
+        }
+        if (expanded) for (finding in observation.details) row {
+            if (finding == null) FluxText(str(R.string.downloadDiagUnknown), modifier = Modifier.padding(16.dp)) else Finding(finding)
         }
     }
 }
 
 @Composable
-private fun Finding(finding: DownloadFinding, primary: Boolean, busy: Boolean, onAction: (String, String) -> Unit) {
-    val context = LocalContext.current
-    val label = finding.code?.let { context.stringByKey("downloadDiag_$it") }?.fill("value" to (finding.value ?: "—"))
+private fun Finding(finding: DownloadFinding) {
     val layer = when (finding.layer) {
         "device" -> R.string.androidDiagDevice
         "network" -> R.string.androidDiagNetwork
@@ -192,19 +266,7 @@ private fun Finding(finding: DownloadFinding, primary: Boolean, busy: Boolean, o
     }
     Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         FluxTag(if (layer == null) str(level) else "${str(layer)} · ${str(level)}", tone = tone)
-        FluxText(label ?: str(R.string.downloadDiagUnknown), style = FluxTheme.type.body)
-        val action = finding.action
-        val title = when (action) {
-            "queue" -> R.string.androidDiagQueue
-            "settings" -> R.string.settings
-            "selection" -> R.string.androidDiagChoice
-            "environment" -> R.string.androidDiagOther
-            "retry" -> R.string.mobileRetry
-            else -> null
-        }
-        if (primary && title != null && action != null) {
-            FluxButton(str(title), { onAction(action, finding.layer) }, size = ButtonSize.Sm, enabled = !busy)
-        }
+        FluxText(LocalContext.current.factText(finding), style = FluxTheme.type.body)
     }
 }
 
@@ -215,9 +277,10 @@ private fun DownloadCheck.title() = when (this) {
 }
 
 @Composable
-internal fun DiagnosticDialogs(model: DiagnosticsModel, taskId: String?, current: () -> Boolean) {
-    if (model.showQueues) {
-        DiagnosticQueues(model, taskId, current)
+internal fun DiagnosticDialogs(model: DiagnosticsModel, bound: DownloadContext, current: () -> Boolean) {
+    val source = model.queueReport
+    if (source != null) {
+        DiagnosticQueues(model, source, bound)
         return
     }
     val plan = model.plan
@@ -263,16 +326,19 @@ internal fun DiagnosticDialogs(model: DiagnosticsModel, taskId: String?, current
 }
 
 @Composable
-private fun DiagnosticQueues(model: DiagnosticsModel, taskId: String?, current: () -> Boolean) {
+private fun DiagnosticQueues(model: DiagnosticsModel, source: DownloadReport, bound: DownloadContext) {
     val state = hostState()
     val host by LocalAppContainer.current.host.collectAsStateWithLifecycle()
     val hostName = host.localizedName()
-    val queues by remember(taskId) { derivedStateOf { state.value.diagnosticQueues(taskId) } }
+    val queues by remember(bound) { derivedStateOf { state.value.diagnosticQueues(bound.taskId) } }
     val context = LocalContext.current
-    fun dismiss() { model.showQueues = false }
+    fun dismiss() { if (model.queueReport === source) model.queueReport = null }
+    if (queues.size != 1 || !model.canDispatch(source, bound, "queue")) {
+        LaunchedEffect(source) { dismiss() }
+        return
+    }
     Dialog(onDismissRequest = ::dismiss) {
         GlassSection(modifier = Modifier.verticalScroll(rememberScrollState()), title = str(R.string.androidDiagQueue)) {
-            if (queues.isEmpty()) custom(padded = true) { FluxText(str(R.string.downloadDiagUnknown)) }
             for (queue in queues) {
                 row {
                     val name = queue.label()
@@ -286,12 +352,12 @@ private fun DiagnosticQueues(model: DiagnosticsModel, taskId: String?, current: 
                             FluxKeyValue(str(R.string.queueScheduleStopLabel), queue.scheduleStop.ifEmpty { str(R.string.queueScheduleTimeUnset) })
                         }
                         if (!queue.isRunning) FluxButton(str(R.string.startQueueAction), {
-                            if (current() && !model.isBusy) {
+                            if (model.queueReport === source && model.canDispatch(source, bound, "queue")) {
                                 dismiss()
                                 model.prompt = DiagnosticPrompt(
                                     context.str(R.string.startQueueAction),
                                     context.str(R.string.androidDiagStartQueuePrompt, "host" to hostName, "queue" to name),
-                                ) { model.startQueue(queue) }
+                                ) { model.startQueue(source, bound, queue) }
                             }
                         }, size = ButtonSize.Sm)
                     }

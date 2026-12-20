@@ -103,17 +103,11 @@ function CheckRow({ check, busy, onRepair, repairing }: { check: DiagnosticCheck
 
 export function DoctorSettings({ initialTaskId }: { initialTaskId?: string }) {
   const t = useT()
-  const environment = useRef<HTMLDetailsElement>(null)
   const hello = useRpcSelector((state) => state.connection.phase === 'ready' ? state.hello : null)
   return (
     <SettingsPage title={t('downloadDiagTitle')} description={t('webDiagDescription')}>
-      <DownloadDiagnostics initialTaskId={initialTaskId} showEnvironment={() => {
-        if (environment.current) {
-          environment.current.open = true
-          environment.current.scrollIntoView({ block: 'nearest' })
-        }
-      }} />
-      <details ref={environment}>
+      <DownloadDiagnostics initialTaskId={initialTaskId} />
+      <details>
         <summary className="cursor-pointer py-2 text-sm font-medium">{t('webDiagOther')}</summary>
         {hello ? <EnvironmentChecks key={hello.instanceId} /> : <p>{t('webDiagOffline')}</p>}
       </details>

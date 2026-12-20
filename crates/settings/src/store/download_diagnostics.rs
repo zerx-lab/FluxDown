@@ -1,7 +1,7 @@
 //! Session-bound, passive snapshots and individually confirmed host probes.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use fluxdown_protocol::{
     AgentEvent, ApplicationErrorCode, DaemonEvent, QueueDto, QueuePositionDto, TaskDto,
@@ -15,7 +15,23 @@ use serde_json::json;
 
 use super::{DOCTOR_REPAIR_OUTCOME, SettingsStore};
 
+pub(crate) mod guidance;
+
 const PAGE_SIZE: usize = 12;
+const SAMPLE_AGE: Duration = Duration::from_secs(30);
+
+/// Only the proxy destination lives in this settings view. The desktop queue and selection
+/// events do not carry a queue/request identity, so they cannot be used as targeted shortcuts.
+#[derive(Clone)]
+pub(crate) struct ProxyRequest {
+    session: u64,
+    generation: u64,
+    report: String,
+    task: String,
+    created: String,
+}
+
+impl EventEmitter<ProxyRequest> for SettingsStore {}
 
 #[derive(Clone, Debug)]
 pub struct DownloadDiagnosticsAction {
@@ -153,7 +169,9 @@ pub(crate) struct Diagnostics {
     pub plan: Option<Plan>,
     pub running: bool,
     pub checks: Vec<String>,
-    pub show_ok: bool,
+    received: Option<SystemTime>,
+    sample_timer: Option<gpui::Task<()>>,
+    expired: bool,
     pub show_details: bool,
     pub preview: bool,
     pub picker: bool,
@@ -188,6 +206,56 @@ impl From<TaskDto> for TaskLabel {
 }
 
 impl Diagnostics {
+    fn sample_remaining(&self, now: SystemTime) -> Duration {
+        self.received
+            .and_then(|received| now.duration_since(received).ok())
+            .map_or(Duration::ZERO, |age| SAMPLE_AGE.saturating_sub(age))
+    }
+
+    pub(crate) fn guide<'a>(&self, report: &'a Report) -> guidance::Guide<'a> {
+        let expired = self.expired || self.sample_remaining(SystemTime::now()).is_zero();
+        guidance::Guide::new(&report.findings, report.task_id.is_some(), expired)
+    }
+
+    fn arm_expiry(&mut self, received: SystemTime, cx: &mut Context<SettingsStore>) {
+        let Some(report) = &self.report else {
+            return;
+        };
+        self.received = Some(received);
+        self.captured = chrono::DateTime::<chrono::Local>::from(received)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        if !self.guide(report).expires {
+            return;
+        }
+        let wait = self.sample_remaining(SystemTime::now());
+        let generation = self.generation;
+        self.sample_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let Ok(()) = this.update(cx, |store, cx| {
+                let d = &mut store.download_diag;
+                if d.generation == generation && d.report.is_some() {
+                    d.expired = true;
+                    cx.notify();
+                }
+            }) else {
+                return;
+            };
+        }));
+    }
+
+    fn revoke(&mut self) {
+        self.report = None;
+        self.previous_issue = None;
+        self.sample_timer = None;
+        self.received = None;
+        self.expired = false;
+        self.show_details = false;
+        self.preview = false;
+        self.exporting = false;
+        self.checks.clear();
+    }
+
     fn accept(&mut self, generation: u64, mut report: Report) {
         if self.generation != generation || !self.visible {
             return;
@@ -195,17 +263,22 @@ impl Diagnostics {
         self.busy = false;
         let directory_probe = self.plan.take().filter(|plan| plan.checks == ["directory"]);
         if report.task_id != self.task_id || report.report_id.is_empty() {
+            self.revoke();
             self.notice = Some("downloadDiagUnknown");
             return;
         }
-        if report
+        if let Some(missing) = report
             .findings
             .iter()
-            .any(|item| item.code == "taskMissing")
+            .find(|item| item.code == "taskMissing")
         {
+            self.revoke();
             self.selected = None;
-            self.notice = Some("diagPcMissing");
-            self.previous_issue = None;
+            self.notice = Some(if self.task_id.is_some() && guidance::valid(missing) {
+                "diagPcMissing"
+            } else {
+                "downloadDiagUnknown"
+            });
             return;
         }
         // A normal passive snapshot cannot prove that a write failure went away.
@@ -219,6 +292,8 @@ impl Diagnostics {
         self.notice = self.previous_issue.take().map(|issue| {
             if report.findings.iter().any(|f| {
                 f.code == issue.code
+                    && guidance::valid(f)
+                    && guidance::valid(&issue)
                     && matches!(f.level.as_str(), "warning" | "error")
                     && (issue.code != "httpStatus"
                         || (matches!(issue.value, Some(400..=599)) && f.value == issue.value))
@@ -228,27 +303,21 @@ impl Diagnostics {
                 "diagPcUnverified"
             } else if issue.code == "directoryFailed" {
                 if directory_probe.is_some()
+                    && guidance::valid(&issue)
                     && report
                         .findings
                         .iter()
-                        .any(|f| f.code == "directoryOk" && f.level == "ok")
+                        .any(|f| f.code == "directoryOk" && guidance::valid(f))
                 {
                     "diagPcResolved"
                 } else {
                     self.previous_issue = Some(issue);
                     "diagPcUnverified"
                 }
-            } else if report
-                .findings
-                .iter()
-                .any(|f| f.code == issue.code && f.level == "ok")
-            {
-                "diagPcResolved"
             } else {
                 "diagPcUnverified"
             }
         });
-        self.captured = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         report.summary = match fluxdown_ui_i18n::I18nCatalog::load_embedded() {
             Ok(catalog) => crate::sections::doctor::summary(&report, &catalog.translator("en")),
             Err(_) => String::new(),
@@ -259,6 +328,10 @@ impl Diagnostics {
     }
 
     fn remember_issue(&mut self) {
+        self.received = None;
+        self.sample_timer = None;
+        self.expired = false;
+        self.show_details = false;
         if let Some(report) = self.report.take()
             && self.previous_issue.is_none()
         {
@@ -290,7 +363,7 @@ impl Diagnostics {
         if self
             .previous_issue
             .as_ref()
-            .is_some_and(|f| f.code == "directoryFailed")
+            .is_some_and(|f| matches!(f.code.as_str(), "directoryFailed" | "directoryCleanup"))
         {
             self.previous_issue = None;
         }
@@ -383,6 +456,43 @@ impl Diagnostics {
 }
 
 impl SettingsStore {
+    pub(crate) fn proxy_request(&self) -> Option<ProxyRequest> {
+        let d = &self.download_diag;
+        let task = d.selected.as_ref()?;
+        let report = d.report.as_ref()?;
+        let request = ProxyRequest {
+            session: d.session,
+            generation: d.generation,
+            report: report.report_id.clone(),
+            task: task.id.clone(),
+            created: task.created.clone(),
+        };
+        self.proxy_current(&request).then_some(request)
+    }
+
+    pub(crate) fn proxy_current(&self, request: &ProxyRequest) -> bool {
+        let d = &self.download_diag;
+        self.download_diag_supported
+            && self.daemon_connected()
+            && d.visible
+            && !d.busy
+            && d.plan.is_none()
+            && d.session == request.session
+            && d.generation == request.generation
+            && !request.created.is_empty()
+            && !request.task.is_empty()
+            && d.task_id.as_ref() == Some(&request.task)
+            && d.selected
+                .as_ref()
+                .is_some_and(|task| task.id == request.task && task.created == request.created)
+            && d.report.as_ref().is_some_and(|report| {
+                !report.report_id.is_empty()
+                    && report.report_id == request.report
+                    && report.task_id == d.task_id
+                    && d.guide(report).action() == "settings"
+            })
+    }
+
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn download_diagnostics_current(&self, report_id: &str, summary: &str) -> bool {
         let d = &self.download_diag;
@@ -506,70 +616,86 @@ impl SettingsStore {
         let snapshot = self.raw_call(method::AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT, params);
         cx.spawn(async move |this, cx| {
             let result = snapshot.await;
-            let Ok(accepted) = this.update(cx, |store, cx| {
+            let received = SystemTime::now();
+            let report = match result {
+                Ok(value) => {
+                    serde_json::from_value::<Report>(value).map_err(|_| "downloadDiagUnknown")
+                }
+                Err(error) => Err(match error.code {
+                    ApplicationErrorCode::NotFound if metadata.is_some() => "diagPcMissing",
+                    ApplicationErrorCode::Unsupported => "diagPcUnsupported",
+                    _ => "downloadDiagUnknown",
+                }),
+            };
+            // Publish task facts and the identity they belong to together. A delayed metadata
+            // response must never make the previous instance's controls operable.
+            let task = match (&report, metadata) {
+                (Ok(report), Some(metadata))
+                    if !report.findings.iter().any(|f| {
+                        matches!(
+                            f.code.as_str(),
+                            "taskMissing" | "tasksLoading" | "hostOffline"
+                        )
+                    }) =>
+                {
+                    match metadata.await {
+                        Ok(value) => serde_json::from_value::<TaskDto>(value)
+                            .map(Some)
+                            .map_err(|_| "downloadDiagUnknown"),
+                        Err(error) if error.code == ApplicationErrorCode::NotFound => {
+                            Err("diagPcMissing")
+                        }
+                        Err(_) => Err("downloadDiagUnknown"),
+                    }
+                }
+                _ => Ok(None),
+            };
+            let Ok(()) = this.update(cx, |store, cx| {
                 let d = &mut store.download_diag;
-                if d.generation != generation {
-                    return false;
+                if !d.visible || d.generation != generation {
+                    return;
                 }
                 d.busy = false;
-                match result {
-                    Ok(value) => match serde_json::from_value::<Report>(value) {
-                        Ok(report) => d.accept(generation, report),
-                        Err(_) => d.notice = Some("downloadDiagUnknown"),
-                    },
-                    Err(error) => {
-                        d.notice = Some(match error.code {
-                            ApplicationErrorCode::NotFound if d.task_id.is_some() => {
-                                "diagPcMissing"
+                match (report, task) {
+                    (Ok(report), Ok(task)) => {
+                        if let Some(mut task) = task {
+                            if d.task_id.as_ref() != Some(&task.task_id) {
+                                d.revoke();
+                                d.selected = None;
+                                d.notice = Some("downloadDiagUnknown");
+                                cx.notify();
+                                return;
                             }
-                            ApplicationErrorCode::Unsupported => "diagPcUnsupported",
-                            _ => "downloadDiagUnknown",
-                        })
+                            if d.selected
+                                .as_ref()
+                                .is_some_and(|old| old.created != task.created_at)
+                            {
+                                d.revoke();
+                                d.selected = None;
+                                d.notice = Some("diagPcMissing");
+                                cx.notify();
+                                return;
+                            }
+                            d.queue_id = Some(std::mem::take(&mut task.queue_id));
+                            d.progress = Some((task.status, task.seeding_status));
+                            d.change_directory(&task.save_dir);
+                            d.selected = Some(task.into());
+                        } else {
+                            d.selected = None;
+                        }
+                        d.accept(generation, report);
+                        d.arm_expiry(received, cx);
+                    }
+                    (Err(key), _) | (_, Err(key)) => {
+                        d.revoke();
+                        d.selected = None;
+                        d.notice = Some(key);
                     }
                 }
                 cx.notify();
-                d.report.is_some()
             }) else {
                 return;
             };
-            if accepted && let Some(metadata) = metadata {
-                let task = metadata.await;
-                let Ok(()) = this.update(cx, |store, cx| {
-                    let d = &mut store.download_diag;
-                    if d.generation != generation {
-                        return;
-                    }
-                    match task {
-                        Ok(value) => match serde_json::from_value::<TaskDto>(value) {
-                            Ok(mut task) if d.task_id.as_ref() == Some(&task.task_id) => {
-                                d.queue_id = Some(std::mem::take(&mut task.queue_id));
-                                d.progress = Some((task.status, task.seeding_status));
-                                d.change_directory(&task.save_dir);
-                                d.selected = Some(task.into());
-                            }
-                            _ => {
-                                d.selected = None;
-                                d.notice = Some("downloadDiagUnknown");
-                            }
-                        },
-                        Err(error) if error.code == ApplicationErrorCode::NotFound => {
-                            store.cancel_probe(cx);
-                            let d = &mut store.download_diag;
-                            d.generation = d.generation.wrapping_add(1);
-                            d.report = None;
-                            d.selected = None;
-                            d.busy = false;
-                            d.preview = false;
-                            d.exporting = false;
-                            d.notice = Some("diagPcMissing");
-                        }
-                        Err(_) => d.notice = Some("downloadDiagUnknown"),
-                    }
-                    cx.notify();
-                }) else {
-                    return;
-                };
-            }
         })
         .detach();
     }
@@ -640,6 +766,7 @@ impl SettingsStore {
             self.download_diag.generation = self.download_diag.generation.wrapping_add(1);
             self.download_diag.running = false;
             self.download_diag.busy = false;
+            self.download_diag.revoke();
             self.download_diag.notice = Some("diagPcCancelled");
             self.cancel_ticket(plan.ticket, cx);
             cx.notify();
@@ -675,6 +802,7 @@ impl SettingsStore {
                         d.plan = plan;
                         return;
                     }
+                    d.revoke();
                     d.notice = Some("diagPcPlanFailed");
                 }
                 if let Some(plan) = plan {
@@ -722,9 +850,13 @@ impl SettingsStore {
                     .ok()
                     .and_then(|v| serde_json::from_value::<Report>(v).ok())
                 {
-                    Some(report) => d.accept(d.generation, report),
+                    Some(report) => {
+                        d.accept(d.generation, report);
+                        d.arm_expiry(SystemTime::now(), cx);
+                    }
                     None => {
                         d.plan = None;
+                        d.revoke();
                         d.notice = Some("diagPcPlanFailed");
                     }
                 }
@@ -803,6 +935,7 @@ mod tests {
                     report_id: "report".into(),
                     findings: vec![Finding {
                         code: code.into(),
+                        layer: "task".into(),
                         level: "error".into(),
                         value,
                         ..Default::default()
@@ -820,7 +953,160 @@ mod tests {
             assert_eq!(accept("httpStatus", value), Some("diagPcUnverified"));
         }
         assert_eq!(accept("diskLow", Some(100)), Some("diagPcUnverified"));
-        assert_eq!(accept("diskLow", Some(90)), Some("diagPcStill"));
+        assert_eq!(accept("diskLow", Some(90)), Some("diagPcUnverified"));
+    }
+
+    #[test]
+    fn sample_expiry_includes_sleep_and_the_thirty_second_boundary() {
+        let received = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let state = Diagnostics {
+            received: Some(received),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.sample_remaining(received + Duration::from_millis(29_999)),
+            Duration::from_millis(1)
+        );
+        assert!(state.sample_remaining(received + SAMPLE_AGE).is_zero());
+        assert!(
+            state
+                .sample_remaining(received + Duration::from_secs(300))
+                .is_zero()
+        );
+        assert!(state.sample_remaining(SystemTime::UNIX_EPOCH).is_zero());
+    }
+
+    #[gpui::test]
+    fn replacement_gets_its_own_single_sample_timeout(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let store = cx.new(|_| SettingsStore::new(std::sync::Arc::new(crate::store::NullPort)));
+        let replace = |cx: &mut gpui::TestAppContext, id: &str| {
+            store.update(cx, |store, cx| {
+                let d = &mut store.download_diag;
+                d.visible = true;
+                d.task_id = Some("t".into());
+                d.generation += 1;
+                d.accept(
+                    d.generation,
+                    Report {
+                        report_id: id.into(),
+                        task_id: d.task_id.clone(),
+                        findings: vec![
+                            Finding {
+                                code: "downloading".into(),
+                                layer: "task".into(),
+                                level: "info".into(),
+                                ..Default::default()
+                            },
+                            Finding {
+                                code: "noProgress".into(),
+                                layer: "protocol".into(),
+                                level: "info".into(),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                );
+                d.arm_expiry(SystemTime::now(), cx);
+            });
+            cx.run_until_parked();
+        };
+        replace(cx, "one");
+        cx.executor().advance_clock(SAMPLE_AGE / 2);
+        replace(cx, "two");
+        for expected in ["noProgress", "stale"] {
+            cx.executor().advance_clock(SAMPLE_AGE / 2);
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let d = &store.read(cx).download_diag;
+                assert_eq!(d.guide(d.report.as_ref().unwrap()).key, expected);
+            });
+        }
+    }
+
+    #[test]
+    fn proxy_navigation_requires_the_same_report_session_and_task_instance() {
+        let mut store = SettingsStore::new(std::sync::Arc::new(crate::store::NullPort));
+        store.stale = false;
+        store.daemon_connected = true;
+        store.download_diag_supported = true;
+        let d = &mut store.download_diag;
+        d.visible = true;
+        d.task_id = Some("a".into());
+        d.selected = Some(TaskLabel {
+            id: "a".into(),
+            created: "100".into(),
+            name: String::new(),
+            status: 4,
+        });
+        d.accept(
+            0,
+            Report {
+                report_id: "first".into(),
+                task_id: Some("a".into()),
+                findings: vec![Finding {
+                    code: "http407".into(),
+                    layer: "network".into(),
+                    level: "error".into(),
+                    value: Some(407),
+                    action: Some("settings".into()),
+                }],
+                ..Default::default()
+            },
+        );
+        let request = store.proxy_request().expect("current 407");
+        store.download_diag.selected.as_mut().unwrap().created = "101".into();
+        assert!(!store.proxy_current(&request));
+        store.download_diag.selected.as_mut().unwrap().created = "100".into();
+        store.download_diag.session += 1;
+        assert!(!store.proxy_current(&request));
+        let request = store.proxy_request().expect("current session");
+        store.download_diag.report.as_mut().unwrap().report_id = "second".into();
+        assert!(!store.proxy_current(&request));
+        store.download_diag.report.as_mut().unwrap().findings[0].code = "http403".into();
+        assert!(store.proxy_request().is_none());
+    }
+
+    #[gpui::test]
+    fn cancelling_a_confirmed_probe_revokes_guidance_even_if_a_result_arrives(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        cx.update(|cx| {
+            let store = cx.new(|_| SettingsStore::new(std::sync::Arc::new(crate::store::NullPort)));
+            store.update(cx, |store, cx| {
+                let d = &mut store.download_diag;
+                d.visible = true;
+                let report = Report {
+                    report_id: "old".into(),
+                    findings: vec![Finding {
+                        code: "directoryCleanup".into(),
+                        layer: "device".into(),
+                        level: "error".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                d.accept(0, report.clone());
+                d.plan = Some(Plan {
+                    ticket: "approved".into(),
+                    checks: vec!["directory".into()],
+                    target: "/downloads".into(),
+                });
+                d.preview = true;
+                d.show_details = true;
+                d.running = true;
+                store.cancel_probe(cx);
+                let d = &mut store.download_diag;
+                d.accept(0, report);
+                assert!(d.report.is_none() && d.plan.is_none() && d.previous_issue.is_none());
+                assert!(!d.preview && !d.show_details && !d.running);
+                assert_eq!(d.notice, Some("diagPcCancelled"));
+            });
+        });
     }
 
     #[test]
@@ -934,6 +1220,7 @@ mod tests {
             report_id: "report".into(),
             findings: vec![fluxdown_protocol::download_diagnostics::Finding {
                 code: code.into(),
+                layer: "device".into(),
                 level: level.into(),
                 ..Default::default()
             }],
@@ -989,6 +1276,8 @@ mod tests {
             task_id: state.task_id.clone(),
             findings: vec![fluxdown_protocol::download_diagnostics::Finding {
                 code: "taskMissing".into(),
+                layer: "task".into(),
+                level: "error".into(),
                 ..Default::default()
             }],
             ..Default::default()

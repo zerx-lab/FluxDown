@@ -101,7 +101,8 @@ function DownloadCreationHost() {
   const selections = useDaemon((daemon) => daemon.pendingSelections, EMPTY_SELECTIONS)
   const captures = useAgent((snapshot) => snapshot.pendingCaptures, EMPTY_CAPTURES)
   const ready = useConnection().phase === 'ready'
-  const focused = ready && focusedSelection ? selections.find((request) => request.requestId === focusedSelection.requestId) : undefined
+  const focused = ready && focusedSelection?.current() && selections.includes(focusedSelection.request)
+    ? focusedSelection.request : undefined
   useEffect(() => {
     if (focusedSelection && !focused) focusSelection(null)
   }, [focusedSelection, focused])
@@ -113,10 +114,10 @@ function DownloadCreationHost() {
     <>
       {newDownload ? <NewDownloadDialog key={newDownload.session} session={newDownload} /> : null}
       {seedLocal ? <SeedLocalDialog /> : null}
-      {focused && focused.kind.type !== 'fileExists'
-        ? <SelectionHost key={focusedSelection?.nonce} requests={[focused]} />
-        : <SelectionHost requests={selections} />}
-      <FileConflictDialog focusedId={focused?.kind.type === 'fileExists' ? focused.requestId : undefined} />
+      {!focusedSelection ? <SelectionHost requests={selections} /> : focused && focused.kind.type !== 'fileExists'
+        ? <SelectionHost key={focusedSelection.nonce} requests={[focused]} /> : null}
+      {!focusedSelection || focused?.kind.type === 'fileExists'
+        ? <FileConflictDialog focusedId={focused?.requestId} /> : null}
     </>
   )
 }

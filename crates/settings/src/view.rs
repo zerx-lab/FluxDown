@@ -202,6 +202,35 @@ impl SettingsView {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &store,
+            window,
+            |this,
+             store,
+             request: &crate::store::download_diagnostics::ProxyRequest,
+             window,
+             cx| {
+                if this.selected == "doctor" && store.read(cx).proxy_current(request) {
+                    this.reveal(
+                        &SettingsTarget {
+                            page: "proxy",
+                            tab: "",
+                            row: None,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            },
+        )
+        .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            // SystemTime includes sleep even when a platform executor's timer does not.
+            if window.is_window_active() && this.selected == "doctor" {
+                cx.notify();
+            }
+        })
+        .detach();
         let placeholder = translator.read(cx).text("settingsSearchHint").to_owned();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         cx.observe(&search, |_, _, cx| cx.notify()).detach();

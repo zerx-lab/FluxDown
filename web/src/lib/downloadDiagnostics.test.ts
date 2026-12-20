@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { diagnosticContext, diagnosticSettings, recheckBaseline, recheckMessage, recheckOutcome, reviewInvalidator, reviewProjection, safeDiagnosticSummary, taskDisplayName } from './downloadDiagnostics'
+import { diagnosticContext, editorStillOwned, openDiagnosticEditor, recheckBaseline, recheckMessage, recheckOutcome, reviewInvalidator, reviewProjection, safeDiagnosticSummary, taskDisplayName } from './downloadDiagnostics'
 import type { DownloadDiagnosticFinding, GameModeStatusDto, QueueDto, QueuePositionDto, RpcState, TaskDto } from './rpc'
 import { shallowEqual } from './rpc'
 import { applyAgentEvents } from './rpc/apply'
@@ -15,7 +15,7 @@ function reviewState(gameMode?: GameModeStatusDto): RpcState {
   } as unknown as RpcState
 }
 
-const queued: DownloadDiagnosticFinding = { code: 'queued', level: 'warning', layer: 'task' }
+const queued: DownloadDiagnosticFinding = { code: 'queued', level: 'info', layer: 'task' }
 const known = (key: string) => ['downloadDiag_queued', 'downloadDiag_http403'].includes(key) ? 'localized' : key
 
 test('sharing never serializes free text, targets, ids, numbers or prospective codes', () => {
@@ -32,8 +32,8 @@ test('a recheck needs positive evidence, not a missing finding or successful ret
   expect(recheckOutcome(queued, [queued])).toBe('webDiagPersists')
   expect(recheckOutcome(queued, [{ ...progress, level: 'unknown' }])).toBe('webDiagUnverified')
   expect(recheckOutcome(queued, [progress])).toBe('webDiagResolved')
-  expect(recheckOutcome({ ...queued, code: 'failed' }, [progress])).toBe('webDiagUnverified')
-  expect(recheckOutcome({ ...queued, code: 'directoryFailed' }, [progress])).toBe('webDiagUnverified')
+  expect(recheckOutcome({ ...queued, code: 'failed', level: 'error' }, [progress])).toBe('webDiagUnverified')
+  expect(recheckOutcome({ code: 'directoryFailed', level: 'error', layer: 'device' }, [progress])).toBe('webDiagUnverified')
 })
 
 test('HTTP rechecks distinguish specific failures, advance the baseline and never echo a stale status', () => {
@@ -54,7 +54,7 @@ test('HTTP rechecks distinguish specific failures, advance the baseline and neve
     expect(recheckOutcome(previous, [http(invalid)])).toBe('webDiagUnverified')
     expect(recheckOutcome(http(invalid), [http(invalid)])).toBe('webDiagUnverified')
   }
-  const rank = { ...queued, code: 'queuePosition', value: 4 }
+  const rank: DownloadDiagnosticFinding = { ...queued, code: 'queuePosition', layer: 'policy', value: 4 }
   expect(recheckOutcome(rank, [{ ...rank, value: 2 }])).toBe('webDiagPersists')
 })
 
@@ -113,6 +113,33 @@ function waitingState() {
   daemon.queuePositions = [position('first', 1), position('a', 2), position('last', 3)]
   return state
 }
+
+test('only a current report opens an editor; field saves do not close the same task’s proxy or queue editor', () => {
+  const state = waitingState()
+  const daemon = state.snapshot!.daemon
+  daemon.tasks = [{ ...daemon.tasks[0], createdAt: '100' }]
+  const initial = diagnosticContext(state, 'a')!
+  const proxy = openDiagnosticEditor('proxy', initial, () => true)!
+  const queue = openDiagnosticEditor('queue', initial, () => true)!
+  daemon.config.revision++
+  daemon.queues = [{ ...ownQueue, speedLimitKbps: 42 }, otherQueue]
+  const changed = diagnosticContext(state, 'a')!
+  const current = () => shallowEqual(initial, changed)
+  expect(openDiagnosticEditor('proxy', changed, current)).toBeUndefined()
+  expect(openDiagnosticEditor('queue', changed, current)).toBeUndefined()
+  expect(editorStillOwned(proxy, changed)).toBe(true)
+  expect(editorStillOwned(queue, changed)).toBe(true)
+  expect(editorStillOwned(queue, { ...changed, queueId: otherQueue.queueId })).toBe(false)
+  expect(editorStillOwned(queue, { ...changed, policy: 'absent' })).toBe(false)
+  for (const editor of [proxy, queue]) {
+    expect(editorStillOwned(editor, null)).toBe(false)
+    expect(editorStillOwned(editor, { ...changed, connected: false })).toBe(false)
+    expect(editorStillOwned(editor, { ...changed, hello: { ...changed.hello } })).toBe(false)
+    expect(editorStillOwned(editor, { ...changed, taskId: 'other' })).toBe(false)
+    expect(editorStillOwned(editor, { ...changed, createdAt: undefined })).toBe(false)
+    expect(editorStillOwned(editor, { ...changed, createdAt: '101' })).toBe(false)
+  }
+})
 
 test('queue policy keeps unrelated confirmations and invalidates only the affected task or environment facts', () => {
   const state = waitingState()
@@ -251,9 +278,19 @@ test('environment directory rechecks follow the default directory, not a selecte
   expect(shallowEqual(task, diagnosticContext(state, 'a'))).toBe(true)
 })
 
-test('proxy authentication and network settings are routed by reason, not evidence layer', () => {
-  for (const code of ['http407', 'proxyManual', 'routeRuleProxy', 'netDns']) expect(diagnosticSettings(code)).toBe('proxy')
-  for (const code of ['nearTaskLimit', 'globalLimit', 'tlsIgnored', 'http403']) expect(diagnosticSettings(code)).toBe('download')
+test('selection is bound to the selected task and a unique request, not the first waiting task', () => {
+  const state = reviewState()
+  const daemon = state.snapshot!.daemon
+  const request: typeof daemon.pendingSelections[number] = {
+    requestId: 'q1', taskId: 'a', deadlineUnixMs: 1234, defaultChoice: { kind: 'cancelled' }, kind: { type: 'bt', files: [] },
+  }
+  daemon.pendingSelections = [{ ...request, taskId: 'another', requestId: 'other' }, request]
+  const projected = diagnosticContext(state, 'a')!
+  expect(projected.selection?.requestId).toBe('q1')
+  daemon.pendingSelections = [...daemon.pendingSelections, { ...request, requestId: 'q2' }]
+  expect(diagnosticContext(state, 'a')?.selection).toBeUndefined()
+  daemon.pendingSelections = [daemon.pendingSelections[2]]
+  expect(shallowEqual(projected, diagnosticContext(state, 'a'))).toBe(false)
 })
 
 test('the task picker preserves long names and spaces but never falls back to source links', () => {

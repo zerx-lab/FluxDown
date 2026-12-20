@@ -205,7 +205,22 @@ describe('diagnostic confirmation boundaries', () => {
     expect(ws.sent.some((request) => request.method === prefix + 'run')).toBe(false)
   })
 
-  test('double confirmation consumes a ticket once and a cancelled result cannot replace the original report', async () => {
+  test('old actions expire when a recheck starts, even if the report id is reused', async () => {
+    const { ws, session, states } = await setup()
+    const old = states.at(-1)!.report!
+    expect(session.owns(old)).toBe(true)
+    const next = session.snapshot()
+    expect(session.owns(old)).toBe(false)
+    ws.reply(prefix + 'snapshot', { ...report, findings: [{ code: 'paused', layer: 'task', level: 'info' }] })
+    await next
+    const updated = states.at(-1)!.report!
+    expect(session.owns(old)).toBe(false)
+    expect(session.owns(updated)).toBe(true)
+    session.dispose()
+    expect(session.owns(updated)).toBe(false)
+  })
+
+  test('double confirmation consumes a ticket once and cancellation clears both old and late reports', async () => {
     const { ws, session, states } = await setup()
     const pending = session.plan('directory')
     ws.reply(prefix + 'plan', plan)
@@ -220,7 +235,8 @@ describe('diagnostic confirmation boundaries', () => {
     ws.reply(prefix + 'run', { ...report, reportId: 'late' })
     await run
     expect(ws.sent.filter((request) => request.method === prefix + 'run').map((request) => request.params)).toEqual([{ ticket: 'once' }])
-    expect(states.at(-1)).toMatchObject({ phase: 'ready', report: { reportId: 'first' }, notice: 'webDiagCancelled' })
+    expect(states.at(-1)).toMatchObject({ phase: 'ready', notice: 'webDiagCancelled' })
+    expect(states.at(-1)?.report).toBeUndefined()
   })
 
   test('an expired confirmation revokes the ticket without touching the directory', async () => {
@@ -239,6 +255,7 @@ describe('diagnostic confirmation boundaries', () => {
     ws.reply(prefix + 'cancel', {})
     await flush()
     expect(states.at(-1)?.notice).toBe('webDiagExpired')
+    expect(states.at(-1)?.report).toBeUndefined()
   })
 
   test('after reconnect, an obsolete owner cannot send a cancellation or run on the new socket', async () => {

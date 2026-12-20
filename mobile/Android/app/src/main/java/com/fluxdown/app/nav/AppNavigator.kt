@@ -38,9 +38,11 @@ enum class SettingsPage {
     Extensions, PluginMarket, PluginDetail, Webhook, Api, Diagnostics, About,
 }
 
+internal class DiagnosticConflict(val requestId: String, val current: () -> Boolean)
+
 internal class DiagnosticScope(val owner: HostSession, val taskId: String, val createdAt: Long) {
     var removed by mutableStateOf(false)
-    var conflictId by mutableStateOf<String?>(null)
+    var conflict by mutableStateOf<DiagnosticConflict?>(null)
 }
 
 /** 浮动 Sheet（同时最多一个；X1–X3 选择请求由 shell 依据主机状态单独呈现）。 */

@@ -33,7 +33,8 @@ class AppNavigatorTest {
         assertTrue(nav.conflictPresentation(owner, listOf(b)).visible)
         nav.deferFileConflicts(setOf("a"))
         assertFalse(nav.conflictPresentation(owner, listOf(a)).visible)
-        scope.conflictId = a.requestId
+        var valid = true
+        scope.conflict = DiagnosticConflict(a.requestId) { valid }
         val focused = nav.conflictPresentation(owner, listOf(a))
         assertTrue(focused.visible)
         assertTrue(focused.current(nav, owner, listOf(b, a)))
@@ -42,8 +43,12 @@ class AppNavigatorTest {
         assertFalse(focused.current(nav, owner, listOf(b)))
         assertFalse(focused.current(nav, owner, listOf(a.copy(requestId = "replacement"))))
         assertEquals(listOf(b), nav.conflictPresentation(owner, listOf(b)).requests)
-        focused.later(nav)
-        assertNull(scope.conflictId)
+        valid = false
+        assertFalse(focused.current(nav, owner, listOf(a)))
+        scope.conflict = DiagnosticConflict(a.requestId) { true }
+        assertFalse(focused.current(nav, owner, listOf(a)))
+        nav.conflictPresentation(owner, listOf(a)).later(nav)
+        assertNull(scope.conflict)
         assertFalse(focused.current(nav, owner, listOf(b, a)))
         val resumed = nav.conflictPresentation(owner, listOf(b, a))
         assertTrue(resumed.visible)

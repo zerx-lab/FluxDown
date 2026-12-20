@@ -1,6 +1,7 @@
 package com.fluxdown.app.feature.settings.diagnostics
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -23,6 +24,7 @@ import com.fluxdown.core.protocol.DiagnosticCheckDto
 import com.fluxdown.core.protocol.DiagnosticsLogic
 import com.fluxdown.core.protocol.DiagnosticsReportDto
 import com.fluxdown.core.protocol.DownloadCheck
+import com.fluxdown.core.protocol.DownloadContext
 import com.fluxdown.core.protocol.DownloadPlan
 import com.fluxdown.core.protocol.DownloadReport
 import com.fluxdown.core.protocol.HostMethod
@@ -129,8 +131,9 @@ internal class DiagnosticsModel(
     private var disposed = false
     private val current = { !disposed && stillBound() }
     private val operations = DiagnosticOperations(current)
-    var report by mutableStateOf<DownloadReport?>(null)
+    var observation by mutableStateOf<DownloadObservation?>(null)
         private set
+    val report get() = observation?.report
     var collectedAt by mutableStateOf<Long?>(null)
         private set
     var notice: Int?
@@ -141,7 +144,7 @@ internal class DiagnosticsModel(
         private set
     var prompt by mutableStateOf<DiagnosticPrompt?>(null)
     var preview by mutableStateOf(false)
-    var showQueues by mutableStateOf(false)
+    var queueReport by mutableStateOf<DownloadReport?>(null)
     private val recheck = DiagnosticRecheck()
     var device by mutableStateOf<List<MobileCheck>?>(null)
         private set
@@ -162,8 +165,7 @@ internal class DiagnosticsModel(
             val failure = diagnosticFailure(e, taskId)
             notice = failure.notice
             if (failure.retireReport) {
-                report = null
-                collectedAt = null
+                retireReport()
                 host = null
             }
         }) {
@@ -176,8 +178,18 @@ internal class DiagnosticsModel(
         if (!isBusy) perform { snapshot() }
     }
 
+    private fun retireReport() {
+        observation = null
+        collectedAt = null
+        queueReport = null
+        preview = false
+    }
+
+    fun canDispatch(source: DownloadReport, bound: DownloadContext, action: String): Boolean =
+        current() && !isBusy && report === source && container.store.state.value.guideAction(bound, action) == action
+
     private suspend fun snapshot() {
-        report = null
+        retireReport()
         queues.beginReport()
         val result = owner.callJson(HostMethod.agentDownloadDiagnosticsSnapshot, jsonObjectOmitNulls("taskId" to taskId))
         accept(result, null)
@@ -185,30 +197,32 @@ internal class DiagnosticsModel(
 
     private fun accept(result: JsonValue, performed: DownloadPlan?) {
         if (!current()) return
+        val receivedAt = SystemClock.elapsedRealtime()
         val next = DownloadReport.decode(result, taskId) { context.stringByKey("downloadDiag_$it") != null }
             ?: throw HostException(HostErrorCode.Internal)
         queues.observe(next)
-        report = next
+        observation = DownloadObservation(next, result, taskId != null, receivedAt)
         collectedAt = System.currentTimeMillis()
         notice = when (recheck.observe(next, performed)) {
-            RecheckResult.Persists -> R.string.androidDiagPersists
-            RecheckResult.Inconclusive -> R.string.downloadDiagUnknown
-            RecheckResult.Resolved -> R.string.androidDiagResolved
+            RecheckResult.Persists -> R.string.diagPcStill
+            RecheckResult.Inconclusive -> R.string.diagPcUnverified
+            RecheckResult.Resolved -> R.string.diagPcResolved
             null -> null
         }
     }
 
-    fun startQueue(queue: Queue) {
-        if (queue.isRunning || queue !in container.store.state.value.diagnosticQueues(taskId)) return
+    fun startQueue(source: DownloadReport, bound: DownloadContext, queue: Queue) {
+        if (!canDispatch(source, bound, "queue") || queue.isRunning) return
         perform {
+            val state = container.store.state.value
+            if (report !== source || state.guideAction(bound, "queue") == null || state.diagnosticQueues(taskId).singleOrNull() != queue) return@perform
             owner.callUnit(HostMethod.daemonQueueStart, jsonObject("queueId" to queue.queueId))
             if (current()) snapshot()
         }
     }
 
-    fun prepare(check: DownloadCheck) {
-        val source = report ?: return
-        if (isBusy || check !in source.checks) return
+    fun prepare(source: DownloadReport, check: DownloadCheck) {
+        if (source !== report || isBusy || check !in source.checks) return
         perform {
             val response = owner.callJson(HostMethod.agentDownloadDiagnosticsPlan, check.plan(source.id))
             val pending = DownloadPlan.decode(response, check) ?: throw HostException(HostErrorCode.Internal)
@@ -219,13 +233,11 @@ internal class DiagnosticsModel(
     fun run(pending: DownloadPlan) {
         if (pending !== plan || busy) return
         perform {
+            retireReport()
             queues.beginReport()
             try {
                 val result = owner.callJson(HostMethod.agentDownloadDiagnosticsRun, pending.params())
                 if (pending === plan) accept(result, pending)
-            } catch (failure: HostException) {
-                if (pending === plan && current()) report?.let(queues::observe)
-                throw failure
             } catch (cancelled: CancellationException) {
                 if (pending === plan) cancelTicket(pending)
                 throw cancelled
@@ -239,7 +251,7 @@ internal class DiagnosticsModel(
         val pending = plan ?: return
         plan = null
         operations.stop()
-        if (current()) report?.let(queues::observe)
+        retireReport()
         notice = if (expired) R.string.androidDiagExpired else R.string.androidDiagCanceled
         cancelTicket(pending)
     }
@@ -252,16 +264,6 @@ internal class DiagnosticsModel(
     private fun cancelTicket(pending: DownloadPlan) {
         operations.revoke(container.appScope, owner, { container.session }, pending) { code ->
             Log.i("FluxDiagnostics", "ticket cancellation unavailable: $code")
-        }
-    }
-
-    fun retry() {
-        val id = taskId ?: return
-        val task = container.store.state.value.task(id) ?: return
-        if (task.status != com.fluxdown.core.model.TaskStatus.Failed || !task.canResume) return
-        perform {
-            owner.resume(id)
-            if (current()) snapshot()
         }
     }
 

@@ -11,6 +11,17 @@ globs:
   - '**/web/src/lib/{update,releaseNotes,diagnosticInfo}.ts'
   - '**/mobile/Android/core/src/main/java/com/fluxdown/core/update/**'
   - '**/crates/settings/src/sections/about.rs'
+  - '**/crates/settings/tests/fixtures/download_guidance.json'
+  - '**/crates/settings/src/sections/doctor/**'
+  - '**/crates/settings/src/store/download_diagnostics/**'
+  - '**/web/src/lib/download*.ts'
+  - '**/web/src/pages/settings/sections/doctor/**'
+  - '**/mobile/Android/core/src/main/java/com/fluxdown/core/protocol/Download*.kt'
+  - '**/mobile/Android/app/src/main/java/com/fluxdown/app/feature/settings/diagnostics/**'
+  - '**/mobile/FluxDown/FluxDown/Features/Settings/*Diag*.swift'
+  - '**/mobile/FluxDown/FluxDown/Features/Settings/*Guid*.swift'
+  - '**/native/agent/src/gateway/download_diagnostics/facts*.rs'
+  - '**/native/agent/src/gateway/download_diagnostics/facts/**'
   - '**/crates/settings/src/model/cloud_notify.rs'
   - '**/web/src/pages/webhooks/cloudLogic.ts'
   - '**/crates/account/src/billing.rs'
@@ -19,6 +30,10 @@ interruptMode: never
 ---
 
 你正在改动设置与账户相关判定的一侧。下列条目里，标题是事实源一侧、「→」后是必须同回合同步的镜像端：改任一侧都要把另一侧过一遍；有共享夹具的先改夹具用例，再改两侧实现，两侧测试都要跑（`/verify` 第 3 步）。只改了一侧就交付 = 不完整。
+
+## 下载诊断指引（`native/agent/src/gateway/download_diagnostics/facts.rs` → `crates/settings/tests/fixtures/download_guidance.json`）
+
+→ GPUI 设置、Web、Android、iOS Full 同用夹具核对主要问题、附带警告、限速范围和可用动作；iOS Store 先剔除 P2P。只解释已有观察，不能把已配置的限速当作实际瓶颈，也不能把节点数当作 BT 独有证据。入口只对应当前问题，不回退到其他观察项的操作；技术详情、脱敏分享与指导文案分离。
 
 ## `agent/src/server_mode.rs::validate_access_key`
 

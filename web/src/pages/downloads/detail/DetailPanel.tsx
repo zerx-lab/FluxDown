@@ -1,5 +1,5 @@
 import { File, PanelBottom, PanelRight, Stethoscope, X } from 'lucide-react'
-import { useDiagnose } from '../dialogs/DiagnosticOverlay'
+import { useDiagnose } from '../dialogs/useDiagnose'
 import { useState } from 'react'
 import { useT } from '../../../i18n'
 import { Button, Icon, SegmentedTabs, Tooltip } from '../../../ui'

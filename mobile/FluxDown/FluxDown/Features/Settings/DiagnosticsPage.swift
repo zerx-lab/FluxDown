@@ -10,14 +10,15 @@ struct DiagnosticsPage: View {
     @Environment(HostStore.self) private var store
     @Environment(SettingsFocus.self) private var focus
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(ConfigEditor.self) private var editor
     @State private var selected: DiagnosticTask?
     @State private var model = DownloadDiagnostics()
     @State private var tools = DiagnosticsModel()
     @State private var showTools = false
     @State private var showLogs = false
     @State private var picker = false
-    @State private var queues = false
-    @State private var request: SelectionRequest?
+    @State private var route: GuideRoute?
     @State private var prompt: Confirmation?
     @State private var reconnectFailed = false
     @State private var exporting = false
@@ -29,7 +30,13 @@ struct DiagnosticsPage: View {
     }
 
     private enum Prompt {
-        case tools, repair(DiagnosticCheckDto, String), retry(String)
+        case tools, repair(DiagnosticCheckDto, String)
+    }
+
+    private struct GuideRoute: Identifiable {
+        let id: UUID
+        let scope: DiagnosticScope
+        let destination: DiagnosticDestination
     }
 
     init(task: DiagnosticTask? = nil) { _selected = State(initialValue: task) }
@@ -40,8 +47,8 @@ struct DiagnosticsPage: View {
         let context = scope
         SettingsPage(title: L("downloadDiagTitle")) {
             controls(context)
-            if context == model.scope, let report = model.report {
-                results(report, context)
+            if context.canRead, context == model.scope, let inspection = model.inspection {
+                results(inspection, context)
             }
             environment(context)
         }
@@ -54,13 +61,23 @@ struct DiagnosticsPage: View {
                 model.refresh(context, container: container)
             }
         }
+        .task(id: model.inspection?.deadline) {
+            guard let deadline = model.inspection?.deadline else { return }
+            do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+            model.expireSample()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { model.expireSample() }
+        }
+        .onChange(of: model.inspection?.id) { _, id in
+            if route?.id != id { route = nil }
+        }
         .onChange(of: focus.revision) { revealTools() }
         .onChange(of: model.accessDenied) { _, denied in
             if denied {
                 tools.clear()
                 picker = false
-                queues = false
-                request = nil
+                route = nil
                 prompt = nil
                 showLogs = false
                 exporting = false
@@ -68,14 +85,13 @@ struct DiagnosticsPage: View {
         }
         .onChange(of: context) { old, next in
             guard visible else { return }
+            route = nil
             exporting = false
             tools.clear()
             prompt = nil
             if old.hostID != next.hostID || old.generation != next.generation || old.snapshot != next.snapshot || !next.live {
                 reconnectFailed = false
                 picker = false
-                queues = false
-                request = nil
                 showLogs = false
             }
             if let selected, selected.hostID != next.hostID {
@@ -87,18 +103,32 @@ struct DiagnosticsPage: View {
         }
         .onDisappear {
             visible = false
+            route = nil
             exporting = false
             model.invalidate()
             tools.clear()
             prompt = nil
         }
         .sheet(isPresented: $picker) { DiagnosticTaskPicker(hostID: context.hostID, selected: $selected) }
-        .sheet(isPresented: $queues) {
-            QueueManagerSheet(focusedQueueID: context.stage.map { normalizedQueueId($0.queue) })
-        }
-        .sheet(item: $request) { selection in
-            if selection.fileConflict != nil { FileConflictSheet(focused: selection) }
-            else { SelectionRequestSheet(requestId: selection.requestId) }
+        .sheet(item: $route) { target in
+            if accepts(target) {
+                switch target.destination {
+                case .settings:
+                    NavigationStack {
+                        NetworkPage()
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) { Button(L("close")) { route = nil } }
+                            }
+                    }
+                case let .queue(id):
+                    QueueManagerSheet(focusedQueueID: id)
+                case let .selection(choice):
+                    if choice.fileConflict != nil { FileConflictSheet(focused: choice) }
+                    else { SelectionRequestSheet(requestId: choice.requestId) }
+                }
+            } else {
+                Color.clear.onAppear { route = nil }
+            }
         }
         .sheet(item: Binding(get: { model.pending }, set: { value in
             if value == nil, model.pending != nil { model.cancel() }
@@ -171,7 +201,8 @@ struct DiagnosticsPage: View {
             } else if !context.supported {
                 Text(L("mobileDownloadDiagLegacy"))
             } else {
-                Button(L("downloadDiagQuick"), systemImage: "arrow.clockwise") {
+                Button(L(model.inspection == nil ? "downloadDiagQuick" : "guideRefresh"), systemImage: "arrow.clockwise") {
+                    guard context == scope, context.matches(container), !model.busy, !tools.isBusy else { return }
                     model.refresh(context, container: container)
                 }
                 .disabled(model.busy || tools.isBusy)
@@ -181,11 +212,8 @@ struct DiagnosticsPage: View {
                     if model.canCancel { Button(L("cancel"), role: .cancel) { model.cancel() } }
                 }
             }
-            if let message = model.message { Text(message).foregroundStyle(.secondary) }
+            if (context == model.scope || model.accessDenied), let message = model.message { Text(message).foregroundStyle(.secondary) }
             if reconnectFailed { Text(L("mobileDiagEngineFailedHint")) }
-            if context.live, model.report?.findings.contains(where: { $0.code == "hostOffline" }) == true {
-                reconnectButton(context)
-            }
         }
     }
 
@@ -204,35 +232,75 @@ struct DiagnosticsPage: View {
 
 
     @ViewBuilder
-    private func results(_ report: DownloadDiagnosticReport, _ context: DiagnosticScope) -> some View {
-        let normal = report.findings.filter { $0.severity == .ok }
-        let incomplete = report.findings.filter { if case .unknown = $0.severity { true } else { false } }
+    private func results(_ inspection: DiagnosticInspection, _ context: DiagnosticScope) -> some View {
+        let report = inspection.report
+        let guide = inspection.guide
         Section {
-            ForEach(report.findings.indices, id: \.self) { index in
-                let finding = report.findings[index]
-                switch finding.severity {
-                case .error, .warn, .info: findingRow(finding, context)
-                case .ok, .unknown: EmptyView()
-                }
+            VStack(alignment: .leading, spacing: 8) {
+                Text(L("guideTitle_\(guide.name)")).font(.headline)
+                if let fact = guide.evidence { Text(fact.title) }
+                #if FULL_FLAVOR
+                if let peers = guide.peers { Text(L("guidePeers", ["value": peers])) }
+                #endif
+                Text(L("guideNext")).font(.subheadline.bold())
+                Text(L("guideStep_\(guide.name)"))
+                Text(L("guideVerify")).font(.subheadline.bold())
+                Text(L("guideCheck_\(guide.name)"))
             }
-            if !normal.isEmpty {
-                DisclosureGroup(L("diagPcOk", ["count": normal.count])) {
-                    ForEach(normal.indices, id: \.self) { index in findingRow(normal[index], context) }
+            .fixedSize(horizontal: false, vertical: true)
+            if let action = guide.action, let destination = destination(action, context) {
+                let target = GuideRoute(id: inspection.id, scope: context, destination: destination)
+                Button(actionTitle(action)) {
+                    guard accepts(target) else { return }
+                    route = target
                 }
-            }
-            if !incomplete.isEmpty || report.findings.isEmpty {
-                Text(L("webDiagIncomplete")).foregroundStyle(.secondary)
-                if report.findings.isEmpty || incomplete.contains(where: { !$0.known }) {
-                    Text(L("downloadDiagUnknown"))
-                }
-                ForEach(incomplete.indices, id: \.self) { index in
-                    if incomplete[index].known { findingRow(incomplete[index], context) }
-                }
+                .disabled(model.busy || tools.isBusy)
             }
         } footer: {
-            if let collected = model.collectedAt {
-                Text(L("webDiagReceived", ["time": collected.formatted(date: .abbreviated, time: .standard)]))
+            Text(L("webDiagReceived", ["time": inspection.collectedAt.formatted(date: .abbreviated, time: .standard)]))
+        }
+        if !guide.alerts.isEmpty {
+            Section(L("guideOther")) {
+                ForEach(guide.alerts.indices, id: \.self) { index in
+                    let alert = guide.alerts[index]
+                    VStack(alignment: .leading, spacing: 6) {
+                        DiagnosticsLevelBadge(level: alert.severity)
+                        Text(alert.title)
+                        if let name = alert.guideName { Text(L("guideStep_\(name)")).foregroundStyle(.secondary) }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
             }
+        }
+        if !guide.limits.isEmpty {
+            Section(L("guideLimits")) {
+                ForEach(guide.limits.indices, id: \.self) { index in
+                    let limit = guide.limits[index]
+                    if let value = limit.value {
+                        Text(L("guideLimit_\(limit.code)", ["value": DownloadGuidance.rate(value, queue: limit.code == "queueLimit")]))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+        Section {
+            DisclosureGroup(L("guideDetails")) {
+                if report.findings.isEmpty { Text(L("webDiagIncomplete")).foregroundStyle(.secondary) }
+                ForEach(report.findings.indices, id: \.self) { index in
+                    let finding = report.findings[index]
+                    if finding.availableInBuild {
+                        if finding.valid(task: report.taskId != nil) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                DiagnosticsLevelBadge(level: finding.severity)
+                                Text(finding.title).fixedSize(horizontal: false, vertical: true)
+                            }
+                        } else {
+                            Text(L("downloadDiagUnknown"))
+                        }
+                    }
+                }
+            }
+            .id(inspection.id)
         }
         let checks = DiagnosticCheck.allCases.filter { report.offers($0) }
         Section(L("downloadDiagDeep")) {
@@ -240,7 +308,10 @@ struct DiagnosticsPage: View {
                 Text(L("webDiagNoChecks")).foregroundStyle(.secondary)
             } else {
                 ForEach(checks) { check in
-                    Button(check.title) { model.plan(check, container: container) }
+                    Button(check.title) {
+                        guard context == scope, model.current(inspection.id, scope: context, container: container), !tools.isBusy else { return }
+                        model.plan(check, container: container)
+                    }
                         .disabled(model.busy || tools.isBusy)
                 }
             }
@@ -282,37 +353,24 @@ struct DiagnosticsPage: View {
         }
     }
 
-    @ViewBuilder
-    private func findingRow(_ finding: DownloadFinding, _ context: DiagnosticScope) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            DiagnosticsLevelBadge(level: finding.severity)
-            Text(finding.title).fixedSize(horizontal: false, vertical: true)
-            if finding.known, !model.busy, !tools.isBusy {
-                switch finding.action {
-                case "queue" where store.state.has(HostCapability.daemonQueues):
-                    Button(L("mobileDownloadDiagQueue")) { queues = true }
-                case "settings":
-                    if finding.layer == "network" {
-                        NavigationLink(L("settingsCatProxy")) { NetworkPage() }
-                    } else {
-                        NavigationLink(L("settingsCatDownload")) { DownloadPage() }
-                    }
-                case "selection":
-                    if let choice = context.stage?.selection, choice.isPresentable {
-                        Button(L("mobileDownloadDiagSelection")) {
-                            guard context.matches(container) else { return }
-                            request = choice
-                        }
-                    }
-                case "retry" where context.stage?.status == .paused || context.stage?.status == .failed:
-                    Button(L("mobileRetry")) { prompt = Confirmation(scope: context, action: .retry(finding.code)) }
-                case "environment":
-                    Button(L("mobileDownloadDiagOther")) { showTools = true; focus.request("diagnostics.run") }
-                default: EmptyView()
-                }
-            }
+    private func actionTitle(_ action: DownloadGuidance.Action) -> String {
+        switch action {
+        case .settings: L("settingsCatProxy")
+        case .queue: L("mobileDownloadDiagQueue")
+        case .selection: L("mobileDownloadDiagSelection")
         }
-        .buttonStyle(.borderless)
+    }
+
+    private func destination(_ action: DownloadGuidance.Action, _ context: DiagnosticScope) -> DiagnosticDestination? {
+        if action == .settings, !editor.form.isLoaded { return nil }
+        return DiagnosticDestination.resolve(action, scope: context, state: store.state)
+    }
+
+    private func accepts(_ target: GuideRoute) -> Bool {
+        guard visible, !tools.isBusy, target.scope == scope,
+              model.current(target.id, scope: target.scope, container: container),
+              let action = model.inspection?.guide.action else { return false }
+        return target.destination == destination(action, target.scope)
     }
 
     @ViewBuilder
@@ -386,7 +444,6 @@ struct DiagnosticsPage: View {
             #else
             return name + "\n" + L("mobileDownloadDiagManual")
             #endif
-        case .retry: return L("mobileDownloadDiagRetry", ["name": name])
         case let .repair(check, _):
             guard let repair = check.repair else { return L("downloadDiagUnknown") }
             return [L(DiagnosticsLogic.actionKey(repair.action)), repair.target,
@@ -399,7 +456,6 @@ struct DiagnosticsPage: View {
         switch action {
         case .tools: tools.run(container: container, scope: context)
         case let .repair(check, tag): tools.repair(check, tag: tag, container: container, scope: context)
-        case let .retry(code): model.retry(code: code, container: container)
         }
     }
 

@@ -114,6 +114,56 @@ fn selection_precedes_waiting_and_limits_keep_their_scope() {
 }
 
 #[test]
+fn probe_failures_use_the_final_download_response_not_earlier_probes_or_error_text() {
+    let mut s = snapshot(4);
+    for (message, code, status) in [
+        ("plain GET=403", "http403", Some(403)),
+        ("plain GET=407", "http407", Some(407)),
+        ("POST=429", "http429", Some(429)),
+        ("plain GET=403 bot-challenge", "http403", Some(403)),
+        (
+            "HEAD=405, ranged GET=403, plain GET=429",
+            "http429",
+            Some(429),
+        ),
+        (
+            "HEAD=403, ranged GET=429, plain GET=503",
+            "httpStatus",
+            Some(503),
+        ),
+        (
+            "HEAD=403, ranged GET=429, plain GET=network-error",
+            "failed",
+            None,
+        ),
+        (
+            "HEAD=network-error: private, ranged GET=403, plain GET=429",
+            "failed",
+            None,
+        ),
+        ("plain GET=network-error: private:4030", "failed", None),
+        ("plain GET=4030", "failed", None),
+        ("plain GET=403 private", "failed", None),
+        ("plain GET=206", "failed", None),
+        ("private=403", "failed", None),
+        ("plain GET=403 [net:timeout]", "netTimeout", None),
+    ] {
+        s.daemon.tasks[0].error_message = format!("probes failed: {message}");
+        let items = report(&s);
+        let primary = &items[0];
+        assert_eq!(
+            (primary.code.as_str(), primary.value),
+            (code, status),
+            "{message}"
+        );
+        assert_eq!(
+            primary.action.as_deref() == Some("settings"),
+            matches!(code, "http407" | "netTimeout")
+        );
+    }
+}
+
+#[test]
 fn terminal_evidence_is_bounded_and_never_follows_a_recovered_attempt() {
     let mut s = snapshot(4);
     for (error, code) in [

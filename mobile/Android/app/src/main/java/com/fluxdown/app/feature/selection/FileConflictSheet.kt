@@ -79,16 +79,18 @@ internal class ConflictPresentation(
     val focus: DiagnosticScope?,
     val visible: Boolean,
 ) {
+    private val diagnostic = focus?.conflict
+
     fun current(nav: AppNavigator, session: HostSession, selections: List<SelectionRequest>): Boolean {
         if (owner !== session || !visible) return false
         val now = nav.conflictPresentation(session, FileConflicts.pending(selections))
-        return now.visible && now.focus === focus && now.requests == requests
+        return now.visible && now.focus === focus && now.diagnostic === diagnostic && now.requests == requests
     }
 
     fun later(nav: AppNavigator) {
         if (focus != null) {
             nav.deferDiagnosticConflict(requests.single().requestId)
-            focus.conflictId = null
+            focus.conflict = null
         } else {
             nav.deferFileConflicts(requests.mapTo(HashSet()) { it.requestId })
         }
@@ -98,8 +100,9 @@ internal class ConflictPresentation(
 /** Only a live, explicitly opened request takes priority over the normal global batch. */
 internal fun AppNavigator.conflictPresentation(owner: HostSession, pending: List<SelectionRequest>): ConflictPresentation {
     val scope = (top as? Route.Settings)?.diagnosticScope
-    if (scope != null && scope.owner === owner && !scope.removed) {
-        val selected = FileConflicts.forDiagnosis(pending, scope.taskId, scope.conflictId)
+    val diagnostic = scope?.conflict
+    if (scope != null && scope.owner === owner && !scope.removed && diagnostic != null && diagnostic.current()) {
+        val selected = FileConflicts.forDiagnosis(pending, scope.taskId, diagnostic.requestId)
         if (selected != null) return ConflictPresentation(owner, listOf(selected), scope, true)
     }
     val batch = if (deferredDiagnosticConflicts.isEmpty()) pending else pending.filterNot { it.requestId in deferredDiagnosticConflicts }
@@ -111,12 +114,12 @@ internal fun FileConflictHost(presentation: ConflictPresentation, blocked: Boole
     val nav = LocalNavigator.current
     val container = LocalAppContainer.current
     val scope = (nav.top as? Route.Settings)?.diagnosticScope
-    val id = scope?.conflictId
-    LaunchedEffect(scope, id, presentation.focus) {
-        if (scope != null && id != null && scope.conflictId == id && presentation.focus == null) scope.conflictId = null
+    val diagnostic = scope?.conflict
+    LaunchedEffect(scope, diagnostic, presentation.focus) {
+        if (scope != null && diagnostic != null && scope.conflict === diagnostic && presentation.focus == null) scope.conflict = null
     }
     // Do not reuse a closing sheet's callbacks or remembered cards for a new owner or focus.
-    key(presentation.owner, presentation.focus, presentation.focus?.conflictId) {
+    key(presentation.owner, presentation.focus, presentation.focus?.conflict) {
         val actionable = {
             val state = container.store.state.value
             val focus = presentation.focus

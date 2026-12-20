@@ -119,7 +119,9 @@ class DiagnosticRecheck {
 
 /** Null task means the environment; a missing task or queue must never fall back to all queues. */
 fun HostState.diagnosticQueues(taskId: String?): List<Queue> {
-    if (isReadOnly || !has(HostCapability.daemonQueues)) return emptyList()
+    // Mobile receives the gateway hello, not the daemon's individual method groups.
+    if (isReadOnly || !(has(HostCapability.daemonQueues) ||
+            (has(HostCapability.agentGateway) && has(HostCapability.agentDownloadDiagnostics)))) return emptyList()
     if (taskId == null) return queues
     if (tasksLoading) return emptyList()
     val id = task(taskId)?.queueId?.ifEmpty { Queue.MAIN } ?: return emptyList()

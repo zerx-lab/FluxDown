@@ -104,9 +104,6 @@ internal fun DiagnosticsPage() {
         container.store.notices.collect { if (it.name == HostNotice.sessionRevoked) revocation++ }
     }
     val networkPermission = rememberLocalNetworkAccess()
-    DisposableEffect(selected, generation.selection) {
-        onDispose { selected?.conflictId = null }
-    }
     val queues = remember(owner, selected, generation, revocation) { DiagnosticQueueWatch(taskId) }
     DisposableEffect(queues) { onDispose(container.store.watchDiagnosticQueues(queues)) }
     val queueRevision by queues.revision.collectAsStateWithLifecycle()
@@ -130,14 +127,19 @@ internal fun DiagnosticsPage() {
         LaunchedEffect(missing) { if (missing) selected?.removed = true }
         val ready = live && supported && !missing && !loading
         LaunchedEffect(model, ready) { if (ready) model.refresh() }
-        DisposableEffect(model) { onDispose { model.dispose() } }
+        DisposableEffect(model) {
+            onDispose {
+                selected?.conflict = null
+                model.dispose()
+            }
+        }
         LaunchedEffect(model.plan) {
             if (model.plan != null) {
                 delay(60_000)
                 if (!model.busy) model.cancel(expired = true)
             }
         }
-        DiagnosticDialogs(model, taskId, current)
+        DiagnosticDialogs(model, bound, current)
         val gate = rememberFlowInGate()
         val ctx = rememberSettingsCtx { }
         val hostRef by container.host.collectAsStateWithLifecycle()
@@ -162,7 +164,6 @@ internal fun DiagnosticsPage() {
                     onPick = { task ->
                         if (current()) route.diagnosticScope = task?.let { DiagnosticScope(owner, it.taskId, it.createdAt) }
                     },
-                    onEnvironment = ::environment,
                     current = current,
                     onReconnect = {
                         if (current()) scope.launch {

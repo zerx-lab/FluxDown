@@ -3,7 +3,9 @@ import type { ReactNode } from 'react'
 import { useT } from '../../../../i18n'
 import type { TFunction } from '../../../../i18n'
 import { copyText } from '../../../../lib/copy'
-import { knownFinding, safeDiagnosticSummary, taskDisplayName } from '../../../../lib/downloadDiagnostics'
+import { safeDiagnosticSummary, taskDisplayName } from '../../../../lib/downloadDiagnostics'
+import { downloadGuidance, findingGuide, limitRate, validFinding, watchSampleExpiry } from '../../../../lib/downloadGuidance'
+import type { GuidanceAction } from '../../../../lib/downloadGuidance'
 import { useTasks, useTasksLoading } from '../../../../lib/rpc'
 import type { DownloadDiagnosticFinding, DownloadDiagnosticReport, TaskDto } from '../../../../lib/rpc'
 import { Button, Dialog, DialogFooter, Input, toast } from '../../../../ui'
@@ -90,50 +92,62 @@ function exportSummary(summary: string) {
   }
 }
 
-export function DiagnosticReport({ report, received }: { report: DownloadDiagnosticReport; received: number }) {
+export function DiagnosticReport({ report, received, actions, refresh }: {
+  report: DownloadDiagnosticReport
+  received: number
+  actions: (action: GuidanceAction) => ReactNode
+  refresh: () => void
+}) {
   const t = useT()
   const [preview, setPreview] = useState(false)
   const summary = safeDiagnosticSummary(t, report)
-  const [historical, setHistorical] = useState(false)
-  const sampled = report.findings.some(({ code }) => [
-    'activeTransfers', 'connectedPeers', 'receivedRate', 'writtenRate', 'noProgress', 'nearTaskLimit', 'writeStalled',
-  ].includes(code))
+  const [expired, setExpired] = useState<DownloadDiagnosticReport>()
+  const task = report.taskId !== undefined
+  const { guide, main, action, peers, sampled, limits, alerts } = downloadGuidance(report.findings, task, expired === report)
   useEffect(() => {
-    if (!sampled) return
-    const timer = setTimeout(() => setHistorical(true), Math.max(0, received + 30_000 - Date.now()))
-    return () => clearTimeout(timer)
-  }, [received, sampled])
-  const impact: ReactNode[] = []
-  const normal: ReactNode[] = []
-  const pending: ReactNode[] = []
-  for (const [index, item] of report.findings.entries()) {
-    if (!knownFinding(t, item.code) || !Object.hasOwn(LAYER, item.layer) || !Object.hasOwn(LEVEL, item.level)) {
-      const group = index === 0 ? impact : pending
-      group.push(<p key={index}>{t('downloadDiagUnknown')}</p>)
-      continue
-    }
-    const group = index === 0 ? impact : item.level === 'ok' ? normal : item.level === 'unknown' ? pending : impact
-    group.push(
-      <div className="flex flex-col gap-0.5 py-1" key={index}>
-        <span className="text-xs text-muted-foreground">{t(LAYER[item.layer])} · <span className={item.level === 'error' ? 'text-destructive' : item.level === 'warning' ? 'text-warning' : ''}>{t(LEVEL[item.level])}</span></span>
-        <p className={index === 0 ? 'font-semibold' : undefined}>{findingText(t, item)}</p>
-      </div>,
-    )
-  }
+    if (!sampled || expired === report) return
+    return watchSampleExpiry(received, () => setExpired(report))
+  }, [report, received, sampled, expired])
+
   return (
-    <div className="flex min-w-0 flex-col gap-2 text-sm">
-      {!report.findings.length ? <p>{t('downloadDiagUnknown')}</p> : null}
-      {historical ? <p role="status" className="text-warning">{t('downloadDiag_runtimeStale')}</p> : null}
-      {impact}
-      {normal.length ? <details><summary className="cursor-pointer">{t('doctorLevelOk')} ({normal.length})</summary>{normal}</details> : null}
-      {pending.length ? <div><h3 className="font-medium">{t('webDiagIncomplete')}</h3>{pending}</div> : null}
-      <div className="text-xs text-muted-foreground">{t('webDiagReceived', { time: new Date(received).toLocaleString() })}</div>
-      <details><summary className="cursor-pointer">{t('webDiagDetails')}</summary>
-        {report.findings.map((item, index) => knownFinding(t, item.code) ? (
-          <div className="break-all font-mono text-xs" key={index}>{item.code}{Number.isFinite(item.value) ? ` · ${item.value}` : ''}</div>
-        ) : null)}
+    <div className="flex min-w-0 flex-col gap-3 text-sm [overflow-wrap:anywhere]">
+      <div className="flex min-w-0 flex-col gap-2 rounded-md border border-hairline p-3">
+        <h3 className="font-semibold" role="status">{t(`guideTitle_${guide}`)}</h3>
+        {main && main !== peers && main.code !== 'btLimit' ? <p>{findingText(t, main)}</p> : null}
+        {peers ? <p>{t('guidePeers', { value: peers.value! })}</p> : null}
+        <div className="text-xs text-muted-foreground">{t('webDiagReceived', { time: new Date(received).toLocaleString() })}</div>
+        <h4 className="font-medium">{t('guideNext')}</h4>
+        <p>{t(`guideStep_${guide}`)}</p>
+        <h4 className="font-medium">{t('guideVerify')}</h4>
+        <p>{t(`guideCheck_${guide}`)}</p>
+        <div className="flex min-w-0 flex-wrap gap-2">
+          {actions(action)}
+          <Button className="h-auto min-h-control max-w-full whitespace-normal py-1" onClick={refresh}>{t('guideRefresh')}</Button>
+        </div>
+      </div>
+      {alerts.length ? <div className="flex min-w-0 flex-col gap-2">
+        <h3 className="font-medium">{t('guideOther')}</h3>
+        {alerts.map((item, index) => (
+          <div key={index}>
+            <p className={item.level === 'error' ? 'text-destructive' : item.level === 'warning' ? 'text-warning' : ''}>{findingText(t, item)}</p>
+            {item.code !== 'tlsIgnored' ? <p>{t(`guideStep_${findingGuide(item)}`)}</p> : null}
+          </div>
+        ))}
+      </div> : null}
+      {limits.length ? <div className="flex min-w-0 flex-col gap-1">
+        <h3 className="font-medium">{t('guideLimits')}</h3>
+        {limits.map((item) => <p key={item.code}>{t(`guideLimit_${item.code}`, { value: limitRate(item) })}</p>)}
+      </div> : null}
+      <details className="min-w-0"><summary className="cursor-pointer">{t('guideDetails')}</summary>
+        {report.findings.map((item, index) => validFinding(item, task) ? (
+          <div className="flex min-w-0 flex-col gap-0.5 py-1" key={index}>
+            <span className="text-xs text-muted-foreground">{t(LAYER[item.layer])} · {t(LEVEL[item.level])}</span>
+            <p>{findingText(t, item)}</p>
+            <div className="break-all font-mono text-xs">{item.code}{item.value !== undefined ? ` · ${item.value}` : ''}</div>
+          </div>
+        ) : <p key={index}>{t('downloadDiagUnknown')}</p>)}
       </details>
-      <Button className="self-start" disabled={!summary} onClick={() => setPreview(true)}>{t('webDiagPreview')}</Button>
+      <Button className="h-auto min-h-control max-w-full self-start whitespace-normal py-1" disabled={!summary} onClick={() => setPreview(true)}>{t('webDiagPreview')}</Button>
       {preview ? (
         <Dialog open title={t('webDiagPreview')} onOpenChange={() => setPreview(false)} footer={
           <DialogFooter className="flex-wrap">
