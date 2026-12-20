@@ -54,6 +54,42 @@ impl Db {
 }
 
 impl DownloadManager {
+    pub(super) async fn available_drop_slots(&self) -> Result<usize, DbError> {
+        let occupied = self.db.occupied_drop_slots().await?;
+        let mut free = 4 - occupied.len();
+        if free == 0 {
+            return Ok(0);
+        }
+        // Exclude counted IDs, not statuses: workers can move 4 ↔ 5 between reads.
+        let pending: Vec<_> = self
+            .retry_scheduled
+            .keys()
+            .chain(self.active_tasks.iter().filter_map(|(id, entry)| {
+                (entry.is_bt && !self.retry_scheduled.contains_key(id)).then_some(id)
+            }))
+            .filter(|id| !occupied.contains(id))
+            .collect();
+        for ids in pending.chunks(256) {
+            let params = (1..=ids.len())
+                .map(|i| format!("${i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT COUNT(*) FROM tasks t WHERE t.status IN (0,1,2,4,5) AND t.id IN ({params}) AND EXISTS (SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=t.id AND r.bt=1 AND r.conflict=0)"
+            );
+            let mut query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql));
+            for id in ids {
+                query = query.bind(id.as_str());
+            }
+            let reserved = query.fetch_one(self.db.pool()).await?;
+            free = free.saturating_sub(usize::try_from(reserved).unwrap_or(free));
+            if free == 0 {
+                break;
+            }
+        }
+        Ok(free)
+    }
+
     /// Page durable rejections, including duplicates whose placeholder was removed.
     pub async fn drop_refusals(
         &self,

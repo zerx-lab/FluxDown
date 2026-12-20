@@ -90,6 +90,112 @@ fn rejects_untrusted_or_incomplete_multistatus() {
 }
 
 #[tokio::test]
+async fn nested_lookup_ignores_unreadable_sibling_but_rejects_changed_file() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    fn resource(path: &str, tag: &str) -> String {
+        let props = if path.ends_with('/') {
+            "<resourcetype><collection/></resourcetype>".into()
+        } else {
+            format!(
+                "<resourcetype/><getcontentlength>4</getcontentlength><getetag>\"{tag}\"</getetag>"
+            )
+        };
+        format!(
+            "<response><href>{path}</href><propstat><prop>{props}</prop>\
+             <status>HTTP/1.1 200 OK</status></propstat></response>"
+        )
+    }
+
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let req = Request {
+        root: format!("dav://{}/base/", server.local_addr().unwrap()),
+        proxy: None,
+        login: None,
+        fingerprint: None,
+    };
+    let peer = async {
+        let mut scanned_private = false;
+        let mut reads = 0;
+        loop {
+            let (socket, _) = server.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut request = String::new();
+            reader.read_line(&mut request).await.unwrap();
+            let mut fields = request.split_ascii_whitespace();
+            assert_eq!(fields.next(), Some("PROPFIND"));
+            let path = fields.next().unwrap();
+            let mut children = false;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                children |= line.trim().eq_ignore_ascii_case("depth: 1");
+            }
+            let mut body = vec![0; PROPERTIES.len()];
+            reader.read_exact(&mut body).await.unwrap();
+            let mut xml = resource(path, "v1");
+            match path {
+                "/base/" if children => {
+                    xml += &resource("/base/private/", "");
+                    xml += &resource("/base/open/", "");
+                }
+                "/base/private/" if scanned_private => {
+                    reader
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                "/base/private/" => scanned_private = true,
+                "/base/open/" if children => xml += &resource("/base/open/a%20b", "v1"),
+                "/base/open/a%20b" => {
+                    assert!(scanned_private);
+                    reads += 1;
+                    if reads > 1 {
+                        xml = resource(path, "v2");
+                    }
+                }
+                "/base/" | "/base/open/" => {}
+                _ => panic!("unexpected path {path}"),
+            }
+            let xml = format!("<multistatus xmlns='DAV:'>{xml}</multistatus>");
+            let response = format!(
+                "HTTP/1.1 207 Multi-Status\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{xml}",
+                xml.len()
+            );
+            reader
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+    };
+    let client = async {
+        let file = list(&req, true).await.unwrap().pop().unwrap();
+        let version = super::super::ftp_version(&file);
+        let current = super::super::lookup(&req, &file.url, &version)
+            .await
+            .unwrap();
+        assert_eq!(current.name, "a b");
+        assert!(current.nested);
+        assert_eq!(current.size, 4);
+        assert!(matches!(
+            super::super::lookup(&req, &file.url, &version).await,
+            Err(error) if error == CHANGED
+        ));
+    };
+    tokio::select! {
+        () = peer => panic!("server stopped"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), client) => result.unwrap(),
+    }
+}
+
+#[tokio::test]
 async fn weak_partial_is_restarted_before_any_connection() {
     let req = Request {
         root: "davs://files.invalid/base/".into(),

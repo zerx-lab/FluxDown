@@ -266,6 +266,17 @@ pub(super) async fn list(req: &Request, recursive: bool) -> Result<Vec<Entry>, S
     .await
 }
 
+pub(super) async fn lookup(req: &Request, url: &str) -> Result<Entry, String> {
+    let target = Target::new(req, url)?;
+    run(req, move |mut session, root, _| {
+        session
+            .scan(root, false, Some(&target))?
+            .pop()
+            .ok_or(CHANGED)
+    })
+    .await
+}
+
 pub(super) async fn transfer(
     req: &Request,
     file: &Entry,
