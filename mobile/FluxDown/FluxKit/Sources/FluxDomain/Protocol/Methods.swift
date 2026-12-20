@@ -342,6 +342,10 @@ public enum HostMethod {
     public static let agentPlatformInstallBrowserExtension = "agent.platform.installBrowserExtension"
     /// 由 agent 在本机播放一次提示音偏好值；仅桌面，移动端不使用。
     public static let agentSoundPreview = "agent.sound.preview"
+    public static let agentSubscriptionFolders = "agent.subscription.folders"
+    public static let agentSubscriptionAuthorize = "agent.subscription.authorize"
+    public static let agentSubscriptionRevoke = "agent.subscription.revoke"
+    public static let agentSubscriptionCredential = "agent.subscription.credential"
     public static let agentCaptureSubmit = "agent.capture.submit"
     /// 从本机 `.torrent` 文件建任务：agent 读文件、上传 daemon blob 后调用 `daemon.task.create`。
     public static let agentCaptureSubmitTorrentFile = "agent.capture.submitTorrentFile"

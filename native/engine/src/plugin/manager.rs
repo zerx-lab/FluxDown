@@ -3703,6 +3703,7 @@ fn validate_subscription_item(item: SubscriptionOutputItem) -> Result<ParsedItem
         return Err(format!("条目 {} 的 enclosureLength 不可为负数", item.guid));
     }
     Ok(ParsedItem {
+        nested: false,
         guid: item.guid,
         title: item.title,
         link: item.link,

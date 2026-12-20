@@ -146,6 +146,10 @@ pub mod speed_limiter;
 pub(crate) mod speed_meter;
 /// 通用订阅 provider 接口（RSS 与插件订阅共用）。
 pub mod subscription;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod subscription_folder;
+pub mod subscription_local;
+mod subscription_scope;
 pub mod task_activity;
 /// Unified task editing and write-only credential references.
 pub mod task_edit;

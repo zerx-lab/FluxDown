@@ -31,8 +31,9 @@ const REASON_KEYS: Record<RssReason, string> = {
 }
 
 /** 原因码 → i18n 键；空码 / 未知码 / `seed_skipped` 返回 null（不显示原因行）。 */
-export function reasonKey(code: string): string | null {
-  return (REASON_KEYS as Record<string, string | undefined>)[code] ?? null
+export function reasonKey(code: string, directory = false): string | null {
+  if (directory && code === 'torrent_fetch_failed') return 'rssDirectoryTaskFailed'
+  return Object.hasOwn(REASON_KEYS, code) ? REASON_KEYS[code as RssReason] : null
 }
 
 // ---------------------------------------------------------------------------

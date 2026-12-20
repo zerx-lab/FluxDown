@@ -1,4 +1,4 @@
-//! Reuse is based on the current bytes, never a name, length or cached digest.
+//! Reuse requires verified bytes or an unchanged version-bound file hash.
 
 use std::collections::HashSet;
 use std::fs::{self, ReadDir};
@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use base64::Engine as _;
-use reqwest::{StatusCode, header};
+use reqwest::StatusCode;
 
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -15,7 +14,8 @@ use tokio_util::sync::CancellationToken;
 use crate::db::Db;
 use crate::downloader::{DownloadError, TEMP_EXT};
 use crate::file_exists::ExistsDecision;
-use crate::file_hash::{FileHashError, HashAlgorithm, VerifiedFile, hash_verified_file};
+use crate::file_hash::digest::response_sha256;
+use crate::file_hash::{FileHashError, HashAlgorithm, VerifiedFile, hash_spec, hash_verified_file};
 use crate::task_edit::storage::{JOURNAL_PREFIX, MovePlan};
 
 use super::{
@@ -353,6 +353,7 @@ pub(super) async fn adopt_verified_existing(
         size,
         observed: Arc::new(ObservedFile {
             file: version,
+            indexed_spec: None,
             claimed: AtomicBool::new(false),
         }),
         reservation: None,
@@ -482,66 +483,6 @@ impl ReuseSession {
     }
 }
 
-/// RFC 9530: Repr-Digest hashes the full representation; Content-Digest only
-/// hashes this message, so use it exclusively for a whole, identity GET.
-pub(crate) fn response_sha256(
-    status: StatusCode,
-    headers: &header::HeaderMap,
-    head: bool,
-) -> Option<String> {
-    if (status != StatusCode::OK && (head || status != StatusCode::PARTIAL_CONTENT))
-        || headers
-            .get_all(header::CONTENT_ENCODING)
-            .iter()
-            .any(|value| {
-                !value
-                    .to_str()
-                    .is_ok_and(|value| value.trim().eq_ignore_ascii_case("identity"))
-            })
-    {
-        return None;
-    }
-    let repr = digest_header(headers, "repr-digest")?;
-    let content =
-        if !head && status == StatusCode::OK && !headers.contains_key(header::CONTENT_RANGE) {
-            digest_header(headers, "content-digest")?
-        } else {
-            None
-        };
-    match (repr, content) {
-        (Some(a), Some(b)) if a != b => None,
-        (Some(digest), _) | (_, Some(digest)) => Some(hex::encode(digest)),
-        (None, None) => None,
-    }
-}
-
-// Outer None means malformed or ambiguous, not merely absent.
-fn digest_header(headers: &header::HeaderMap, name: &'static str) -> Option<Option<[u8; 32]>> {
-    let mut result = None;
-    for value in headers.get_all(name).iter() {
-        for member in value.to_str().ok()?.split(',') {
-            let (key, value) = member.trim().split_once('=')?;
-            if key != "sha-256" {
-                continue;
-            }
-            if result.is_some() {
-                return None;
-            }
-            let encoded = value
-                .split(';')
-                .next()?
-                .strip_prefix(':')?
-                .strip_suffix(':')?;
-            let mut bytes = [0; 33];
-            let count = base64::engine::general_purpose::STANDARD
-                .decode_slice(encoded, &mut bytes)
-                .ok()?;
-            result = Some(bytes.get(..count)?.try_into().ok()?);
-        }
-    }
-    Some(result)
-}
-
 /// A matching file observed by the hashing worker, pending association by the actor.
 #[derive(Debug)]
 pub struct ReuseCandidate {
@@ -577,6 +518,7 @@ impl ReuseCandidate {
 #[derive(Debug)]
 struct ObservedFile {
     file: VerifiedFile,
+    indexed_spec: Option<String>,
     // Exactly one side claims the handoff: the actor to publish, or the
     // cancelling worker to withdraw an in-flight candidate.
     claimed: AtomicBool,
@@ -609,20 +551,7 @@ async fn find(
         ReuseQuery::Expected { digest, size } => (Some(digest.to_ascii_lowercase()), None, size),
         ReuseQuery::Staged { path, size } => (None, Some(path), Some(size)),
     };
-    let history = match db
-        .reuse_candidate_paths(task_id, expected.as_deref(), size)
-        .await
-    {
-        Ok(paths) => paths,
-        Err(error) => {
-            tracing::warn!(%error, "could not load candidate download paths for SHA-256 reuse");
-            return None;
-        }
-    };
     let default_dir = if size.is_some() { default_dir } else { "" };
-    if history.is_empty() && default_dir.is_empty() {
-        return None;
-    }
     let unfinished = match db.unfinished_dash_paths().await {
         Ok(paths) => paths,
         Err(error) => {
@@ -638,6 +567,8 @@ async fn find(
     let default_dir = default_dir.to_owned();
     let staged = staged.map(Path::to_owned);
     let worker_cancel = cancel.clone();
+    let db = db.clone();
+    let task_id = task_id.to_owned();
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let protected: HashSet<_> = unfinished
@@ -646,20 +577,51 @@ async fn find(
             .map(|path| fs::canonicalize(&path).unwrap_or(path))
             .collect();
         let mut claimed_stage = None;
-        let matched = match search(history, &default_dir, &worker_cancel, |path| {
-            check_file(
-                path,
-                expected.as_deref(),
-                staged.as_deref(),
-                &mut claimed_stage,
-                size,
-                &worker_cancel,
-                &protected,
-            )
-        }) {
-            Ok(matched) => matched,
-            Err(FileHashError::Cancelled) => return None,
-            Err(error) => return Some(Err(error)),
+        let indexed = |digest: &str| indexed_match(&db, digest, size, &worker_cancel, &protected);
+        let matched = if let Some(found) = expected.as_deref().and_then(indexed) {
+            Some(found)
+        } else {
+            let history = match tokio::runtime::Handle::current()
+                .block_on(db.reuse_candidate_paths(&task_id, expected.as_deref(), size))
+            {
+                Ok(paths) => paths,
+                Err(error) => {
+                    tracing::warn!(%error, "could not load candidate download paths for SHA-256 reuse");
+                    return None;
+                }
+            };
+            if history.is_empty() && default_dir.is_empty() {
+                return None;
+            }
+            let fallback = search(history, &default_dir, &worker_cancel, |path, dir, name| {
+                if !viable_file(path, size, &protected) {
+                    return Ok(None);
+                }
+                // Preserve lazy staging: hash only after seeing a viable same-size
+                // file, then consult the global index before reading any candidate.
+                if let Some(staged) = &staged
+                    && claimed_stage.is_none()
+                {
+                    let stage = hash_verified_file(staged, HashAlgorithm::Sha256, || {
+                        worker_cancel.is_cancelled()
+                    })?;
+                    let found = indexed(&stage.0);
+                    claimed_stage = Some(stage);
+                    if found.is_some() {
+                        return Ok(found);
+                    }
+                }
+                let digest = expected
+                    .as_deref()
+                    .or_else(|| claimed_stage.as_ref().map(|(digest, _)| digest.as_str()));
+                Ok(check_file(path, digest, &worker_cancel)
+                    .map(|file| (dir.to_owned(), name.to_owned(), file)))
+            });
+            match fallback {
+                Ok(matched) => matched,
+                Err(FileHashError::Cancelled) => return None,
+                Err(error) => return Some(Err(error)),
+            }
         };
         let candidate = matched.and_then(|(save_dir, file_name, observed)| {
             let size = i64::try_from(observed.file.len()).ok()?;
@@ -696,12 +658,75 @@ async fn find(
     }
 }
 
+type Matched = (String, String, ObservedFile);
+
+/// Called only on the blocking hash worker. Query lazily so an indexed match
+/// needs neither a history scan nor a full read of the candidate.
+fn indexed_match(
+    db: &Db,
+    digest: &str,
+    size: Option<u64>,
+    cancel: &CancellationToken,
+    protected: &HashSet<PathBuf>,
+) -> Option<Matched> {
+    let spec = hash_spec(HashAlgorithm::Sha256, digest);
+    let runtime = tokio::runtime::Handle::current();
+    let paths = match runtime.block_on(db.indexed_paths(&spec)) {
+        Ok(paths) => paths,
+        Err(error) => {
+            tracing::warn!(%error, "could not load SHA-256 index candidates");
+            return None;
+        }
+    };
+    for path in paths {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let (Some(dir), Some(name)) = (
+            path.parent().and_then(Path::to_str),
+            path.file_name().and_then(|name| name.to_str()),
+        ) else {
+            continue;
+        };
+        if !eligible_name(name)
+            || !outside_bt_staging(&path)
+            || !viable_file(&path, size, protected)
+        {
+            continue;
+        }
+        let version = match runtime.block_on(db.indexed_version(&path, &spec)) {
+            Ok(Some(version)) => version,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(%error, "could not load indexed file version");
+                return None;
+            }
+        };
+        if let Ok(file) = VerifiedFile::capture(&path)
+            && file
+                .output_version()
+                .is_ok_and(|current| current == version)
+        {
+            return Some((
+                dir.to_owned(),
+                name.to_owned(),
+                ObservedFile {
+                    file,
+                    indexed_spec: Some(spec),
+                    claimed: AtomicBool::new(false),
+                },
+            ));
+        }
+    }
+    None
+}
+
 fn search(
     history: Vec<(String, String)>,
     default_dir: &str,
     cancel: &CancellationToken,
-    mut check: impl FnMut(&Path) -> Result<Option<ObservedFile>, FileHashError>,
-) -> Result<Option<(String, String, ObservedFile)>, FileHashError> {
+    mut check: impl FnMut(&Path, &str, &str) -> Result<Option<Matched>, FileHashError>,
+) -> Result<Option<Matched>, FileHashError> {
     // Prefer recorded paths so existing tasks keep exactly the same path spelling.
     let mut checked = HashSet::new();
     for (dir, name) in history {
@@ -714,9 +739,9 @@ fn search(
         let path = Path::new(&dir).join(&name);
         if outside_bt_staging(&path)
             && !checked.contains(&path)
-            && let Some(observed) = check(&path)?
+            && let Some(found) = check(&path, &dir, &name)?
         {
-            return Ok(Some((dir, name, observed)));
+            return Ok(Some(found));
         }
         checked.insert(path);
     }
@@ -768,9 +793,9 @@ fn search(
             && !checked.contains(&path)
             && !name.ends_with(".audio.m4a")
             && let Some(dir) = path.parent().and_then(Path::to_str)
-            && let Some(observed) = check(&path)?
+            && let Some(found) = check(&path, dir, name)?
         {
-            return Ok(Some((dir.to_owned(), name.to_owned(), observed)));
+            return Ok(Some(found));
         }
     }
     Ok(None)
@@ -809,54 +834,113 @@ fn read_dir(path: &Path) -> Option<ReadDir> {
     }
 }
 
-fn check_file(
-    path: &Path,
-    expected: Option<&str>,
-    staged: Option<&Path>,
-    claimed_stage: &mut Option<(String, VerifiedFile)>,
-    size_hint: Option<u64>,
-    cancel: &CancellationToken,
-    protected: &HashSet<PathBuf>,
-) -> Result<Option<ObservedFile>, FileHashError> {
+fn viable_file(path: &Path, size_hint: Option<u64>, protected: &HashSet<PathBuf>) -> bool {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && size_hint.is_none_or(|size| size == meta.len()) => {}
-        Ok(_) => return Ok(None),
+        Ok(_) => return false,
         Err(error) => {
             tracing::trace!(%error, "could not inspect candidate for SHA-256 reuse");
-            return Ok(None);
+            return false;
         }
     }
-    if !protected.is_empty()
-        && (protected.contains(path)
-            || fs::canonicalize(path).is_ok_and(|path| protected.contains(&path)))
-    {
-        return Ok(None);
+    protected.is_empty()
+        || (!protected.contains(path)
+            && fs::canonicalize(path).is_ok_and(|path| !protected.contains(&path)))
+}
+
+fn check_file(
+    path: &Path,
+    digest: Option<&str>,
+    cancel: &CancellationToken,
+) -> Option<ObservedFile> {
+    match hash_verified_file(path, HashAlgorithm::Sha256, || cancel.is_cancelled()) {
+        Ok((actual, file)) if digest == Some(actual.as_str()) => Some(ObservedFile {
+            file,
+            indexed_spec: None,
+            claimed: AtomicBool::new(false),
+        }),
+        Ok(_)
+        | Err(FileHashError::Cancelled | FileHashError::NotEligible | FileHashError::Stale) => None,
+        Err(error) => {
+            tracing::debug!(%error, "could not read candidate for SHA-256 reuse");
+            None
+        }
     }
-    // Do not read the staged file unless there is a viable same-size candidate.
-    if let Some(staged) = staged
-        && claimed_stage.is_none()
+}
+
+/// Both lookup paths hold the publication lock through their final association.
+/// The actor additionally checks its own reservations and in-flight edits.
+pub(crate) async fn safe_index_candidate(db: &Db, path: &Path) -> bool {
+    if !path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(eligible_name)
     {
-        *claimed_stage = Some(hash_verified_file(staged, HashAlgorithm::Sha256, || {
-            cancel.is_cancelled()
-        })?);
+        return false;
     }
-    let digest = expected.or_else(|| claimed_stage.as_ref().map(|(digest, _)| digest.as_str()));
-    Ok(
-        match hash_verified_file(path, HashAlgorithm::Sha256, || cancel.is_cancelled()) {
-            Ok((actual, file)) if digest == Some(actual.as_str()) => Some(ObservedFile {
-                file,
-                claimed: AtomicBool::new(false),
-            }),
-            Ok(_)
-            | Err(FileHashError::Cancelled | FileHashError::NotEligible | FileHashError::Stale) => {
-                None
+    match safe_publication(db, path).await {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(error) => {
+            tracing::warn!(%error, "could not check indexed file publication");
+            return false;
+        }
+    }
+    let path = path.to_owned();
+    match tokio::task::spawn_blocking(move || outside_bt_staging(&path)).await {
+        Ok(safe) => safe,
+        Err(error) => {
+            tracing::warn!(%error, "indexed file path check failed");
+            false
+        }
+    }
+}
+
+async fn safe_publication(db: &Db, path: &Path) -> Result<bool, crate::db::DbError> {
+    if db.is_bt_move_path(path).await || db.intermediate_outputs.contains(path).await {
+        return Ok(false);
+    }
+    #[cfg(feature = "plugins")]
+    if db.completion_hook_outputs.contains(path).await {
+        return Ok(false);
+    }
+    // A DASH worker may have published its completed track (and already paused)
+    // since the candidate search took its snapshot.
+    for (dir, name) in db.unfinished_dash_paths().await? {
+        if let Some(track) = task_target_path(&dir, &name)
+            && paths_overlap(&track, path).await
+        {
+            return Ok(false);
+        }
+    }
+    // Move journals cover both sides from before publication through rollback
+    // or cleanup, including moves whose worker did not survive a restart.
+    for (_, raw) in db.list_config_with_prefix(JOURNAL_PREFIX).await? {
+        let plan: MovePlan = serde_json::from_str(&raw).map_err(|_| {
+            crate::db::DbError::InvalidConfig("invalid task relocation journal".into())
+        })?;
+        for (source, target) in plan.pairs {
+            if paths_overlap(&source, path).await || paths_overlap(&target, path).await {
+                return Ok(false);
             }
-            Err(error) => {
-                tracing::debug!(%error, "could not read candidate for SHA-256 reuse");
-                None
+        }
+    }
+    #[cfg(feature = "bt")]
+    for (_, raw) in db
+        .list_config_with_prefix(crate::bt_move::JOURNAL_PREFIX)
+        .await?
+    {
+        let journal = crate::bt_move::MoveJournal::parse(&raw)
+            .ok_or_else(|| crate::db::DbError::InvalidConfig("invalid BT move journal".into()))?;
+        for name in journal.names {
+            if paths_overlap(&Path::new(&journal.from).join(&name), path).await
+                || paths_overlap(&Path::new(&journal.to).join(&name), path).await
+            {
+                return Ok(false);
             }
-        },
-    )
+        }
+    }
+    Ok(true)
 }
 
 impl DownloadManager {
@@ -882,23 +966,93 @@ impl DownloadManager {
         let Some(_gate) = self.db.try_lock_reuse_publication() else {
             return Ok(None);
         };
-        if self.db.is_bt_move_path(&path).await
-            || self.db.intermediate_outputs.contains(&path).await
+        if !safe_publication(&self.db, &path).await?
+            || !self
+                .safe_actor_candidate(&path, candidate.reservation.as_deref(), Some(task_id))
+                .await?
         {
             return Ok(None);
         }
-        // Search only uses a snapshot. A DASH worker may have published its
-        // completed track (and already paused) before this candidate arrived.
-        for (dir, name) in self.db.unfinished_dash_paths().await? {
-            if let Some(track) = task_target_path(&dir, &name)
-                && paths_overlap(&track, &path).await
-            {
+        let indexed = if let Some(spec) = &candidate.observed.indexed_spec {
+            let Some(version) = self.db.indexed_version(&path, spec).await? else {
                 return Ok(None);
+            };
+            Some(version)
+        } else {
+            None
+        };
+        let observed = Arc::clone(&candidate.observed);
+        let version = tokio::task::spawn_blocking(move || {
+            if !observed.matches_path(&path) {
+                return None;
             }
+            let version = match observed.file.output_version() {
+                Ok(version) => Some(version),
+                Err(FileHashError::NotEligible) => None,
+                Err(error) => {
+                    tracing::warn!(%error, "could not bind reused file to its version");
+                    None
+                }
+            };
+            if indexed.is_some() && indexed != version {
+                return None;
+            }
+            Some(version)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        let Some(version) = version else {
+            return Ok(None);
+        };
+        if !candidate.observed.claim() {
+            return Ok(None);
         }
+        // Preserve the user's checksum for display. Staged reuse also verified
+        // SHA-256, even when the requested checksum was only MD5 or SHA-1.
+        let sha256 = (!candidate.digest.is_empty() && candidate.observed.indexed_spec.is_none())
+            .then(|| hash_spec(HashAlgorithm::Sha256, &candidate.digest));
+        let sha256 = candidate
+            .observed
+            .indexed_spec
+            .as_deref()
+            .or(sha256.as_deref());
+        let Some(file_hash) = candidate.verified_checksum.as_deref().or(sha256) else {
+            return Ok(None);
+        };
+        let binding = version.as_ref().map(|v| (v, sha256.unwrap_or(file_hash)));
+        let linked = self
+            .db
+            .complete_reused_file(
+                task_id,
+                (&candidate.save_dir, &candidate.file_name),
+                candidate.size,
+                (file_hash, binding),
+                candidate.expected_decision,
+                &candidate.cancel,
+            )
+            .await?;
+        Ok(linked.then_some(candidate.size))
+    }
+
+    /// The index lookup has already checked the shared DB and file version.
+    pub(crate) async fn safe_subscription_candidate(
+        &self,
+        path: &Path,
+    ) -> Result<bool, crate::db::DbError> {
+        self.safe_actor_candidate(path, None, None).await
+    }
+
+    async fn safe_actor_candidate(
+        &self,
+        path: &Path,
+        reservation: Option<&Path>,
+        task_id: Option<&str>,
+    ) -> Result<bool, crate::db::DbError> {
+        #[cfg(not(feature = "plugins"))]
+        let _task_id = task_id;
         let reserved = super::reserved_snapshot(&self.reserved_temp_paths);
         for temp in reserved {
-            if candidate.reservation.as_ref() == Some(&temp) {
+            if reservation == Some(temp.as_path()) {
                 continue;
             }
             let Some(name) = temp
@@ -908,8 +1062,8 @@ impl DownloadManager {
             else {
                 continue;
             };
-            if paths_overlap(&temp.with_file_name(name), &path).await {
-                return Ok(None);
+            if paths_overlap(&temp.with_file_name(name), path).await {
+                return Ok(false);
             }
         }
         // Do not attach to a source an in-flight edit has already planned to move.
@@ -922,91 +1076,30 @@ impl DownloadManager {
         };
         for task in self.db.load_tasks_by_ids(&edited).await? {
             if let Some(other) = task_target_path(&task.save_dir, &task.file_name)
-                && paths_overlap(&other, &path).await
+                && paths_overlap(&other, path).await
             {
-                return Ok(None);
+                return Ok(false);
             }
             for name in self.db.load_task_artifacts(&task.task_id).await? {
                 if let Some(other) = task_target_path(&task.save_dir, &name)
-                    && paths_overlap(&other, &path).await
+                    && paths_overlap(&other, path).await
                 {
-                    return Ok(None);
-                }
-            }
-        }
-        // The move journals are written before any target becomes visible and
-        // retained until cleanup ends. A matching target can still be rolled
-        // back, and its source can still be removed after the edit commits.
-        for (_, raw) in self.db.list_config_with_prefix(JOURNAL_PREFIX).await? {
-            let plan: MovePlan = serde_json::from_str(&raw).map_err(|_| {
-                crate::db::DbError::InvalidConfig("invalid task relocation journal".into())
-            })?;
-            for (source, target) in plan.pairs {
-                if paths_overlap(&source, &path).await || paths_overlap(&target, &path).await {
-                    return Ok(None);
-                }
-            }
-        }
-        #[cfg(feature = "bt")]
-        for (_, raw) in self
-            .db
-            .list_config_with_prefix(crate::bt_move::JOURNAL_PREFIX)
-            .await?
-        {
-            let journal = crate::bt_move::MoveJournal::parse(&raw).ok_or_else(|| {
-                crate::db::DbError::InvalidConfig("invalid BT move journal".into())
-            })?;
-            for name in journal.names {
-                if paths_overlap(&Path::new(&journal.from).join(&name), &path).await
-                    || paths_overlap(&Path::new(&journal.to).join(&name), &path).await
-                {
-                    return Ok(None);
+                    return Ok(false);
                 }
             }
         }
         #[cfg(feature = "plugins")]
-        if self.db.completion_hook_outputs.contains(&path).await
-            || self.completion_hook_blocks_reuse(task_id, &path).await?
         {
-            return Ok(None);
+            Ok(!self.completion_hook_blocks_reuse(task_id, path).await?)
         }
-        let observed = Arc::clone(&candidate.observed);
-        if !tokio::task::spawn_blocking(move || observed.matches_path(&path))
-            .await
-            .unwrap_or(false)
-        {
-            return Ok(None);
-        }
-        if !candidate.observed.claim() {
-            return Ok(None);
-        }
-        let file_hash = candidate.verified_checksum.as_deref().map_or_else(
-            || {
-                std::borrow::Cow::Owned(crate::file_hash::hash_spec(
-                    HashAlgorithm::Sha256,
-                    &candidate.digest,
-                ))
-            },
-            std::borrow::Cow::Borrowed,
-        );
-        let linked = self
-            .db
-            .complete_reused_file(
-                task_id,
-                (&candidate.save_dir, &candidate.file_name),
-                candidate.size,
-                &file_hash,
-                candidate.expected_decision,
-                &candidate.cancel,
-            )
-            .await?;
-        Ok(linked.then_some(candidate.size))
+        #[cfg(not(feature = "plugins"))]
+        Ok(true)
     }
 
     #[cfg(feature = "plugins")]
     async fn completion_hook_blocks_reuse(
         &self,
-        task_id: &str,
+        task_id: Option<&str>,
         path: &Path,
     ) -> Result<bool, crate::db::DbError> {
         let Some(plugins) = &self.plugin_manager else {
@@ -1022,7 +1115,7 @@ impl DownloadManager {
             }
             // A reused download does not dispatch onDone. Matching writers need
             // a locally owned output even if the downloaded bytes already exist.
-            if task.task_id == task_id {
+            if Some(task.task_id.as_str()) == task_id {
                 return Ok(true);
             }
             // A producer can publish before TaskDone dispatch installs its hook's lease.
@@ -1157,6 +1250,7 @@ mod tests {
             size: i64::try_from(file.len()).unwrap(),
             observed: Arc::new(ObservedFile {
                 file,
+                indexed_spec: None,
                 claimed: AtomicBool::new(false),
             }),
             reservation: None,
@@ -1285,6 +1379,7 @@ mod tests {
                     size: i64::try_from(executable.len()).expect("size"),
                     observed: Arc::new(ObservedFile {
                         file: executable,
+                        indexed_spec: None,
                         claimed: AtomicBool::new(false),
                     }),
                     reservation: None,
@@ -1775,7 +1870,7 @@ mod tests {
                 "reuse",
                 (&destination.to_string_lossy(), name),
                 6,
-                &crate::file_hash::hash_spec(HashAlgorithm::Sha256, &digest),
+                (&hash_spec(HashAlgorithm::Sha256, &digest), None),
                 ExistsDecision::None,
                 &CancellationToken::new(),
             )

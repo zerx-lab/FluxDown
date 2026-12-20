@@ -1324,6 +1324,101 @@ impl DaemonService {
                     .unwrap_or_default();
                 to_value(match_site_auth(&json, &params.url))
             }
+            method::AGENT_SUBSCRIPTION_FOLDERS
+            | method::AGENT_SUBSCRIPTION_AUTHORIZE
+            | method::AGENT_SUBSCRIPTION_REVOKE
+            | method::AGENT_SUBSCRIPTION_CREDENTIAL => {
+                require_local_agent(is_local_agent)?;
+                self.demo_forbid("device subscriptions")?;
+                let p = params.unwrap_or_default();
+                let field = |key: &str| p.get(key).and_then(Value::as_str).unwrap_or_default();
+                let session = field("_subscriptionSession");
+                let invalid = subscription_error;
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if method_name == method::AGENT_SUBSCRIPTION_CREDENTIAL
+                    && !field("action").is_empty()
+                {
+                    return self
+                        .db
+                        .subscription_credential_action(field("_remoteSession"), &p)
+                        .await
+                        .map_err(invalid);
+                }
+                match method_name {
+                    method::AGENT_SUBSCRIPTION_AUTHORIZE => to_value(
+                        self.db
+                            .authorize_subscription(
+                                field("path").into(),
+                                field("saveDir").into(),
+                                session,
+                            )
+                            .await
+                            .map_err(invalid)?,
+                    ),
+                    method::AGENT_SUBSCRIPTION_REVOKE => {
+                        let revoked = if p.get("temporaryId").is_some() {
+                            self.db
+                                .discard_subscription_draft(field("temporaryId"), session)
+                                .await
+                        } else {
+                            self.db.revoke_subscription(field("id"), session).await
+                        };
+                        Ok(json!({"ok": revoked.map_err(invalid)?}))
+                    }
+                    method::AGENT_SUBSCRIPTION_CREDENTIAL => {
+                        let url = field("url");
+                        let user = field("username").into();
+                        let password = field("password").into();
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        if url.to_ascii_lowercase().starts_with("sftp://") {
+                            let id = self
+                                .db
+                                .prepare_subscription_login(url, user, password, field("sourceId"))
+                                .await
+                                .map_err(invalid)?;
+                            return Ok(json!({"credentialRef":id}));
+                        }
+                        let id = self
+                            .db
+                            .store_subscription_login(url, user, password)
+                            .await
+                            .map_err(invalid)?;
+                        Ok(json!({"credentialRef":id}))
+                    }
+                    _ => Ok(
+                        json!({"folders":self.db.subscription_folders().await.map_err(invalid)?}),
+                    ),
+                }
+            }
+            method::DAEMON_RSS_CATEGORY_ROUTE => {
+                require_local_agent(is_local_agent)?;
+                let route = parse_params::<fluxdown_protocol::CategoryRouteDto>(params)?;
+                match self
+                    .actor
+                    .execute(ActorOperation::RssCategoryRoute(route))
+                    .await
+                {
+                    Ok(ActorResult::Boolean(applied)) => to_value(applied),
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
+            method::DAEMON_RSS_TRANSFER => {
+                require_local_agent(is_local_agent)?;
+                let params = params.unwrap_or_default();
+                if params.get("action").and_then(Value::as_str) == Some("import") {
+                    self.demo_forbid("subscription import")?;
+                }
+                match self
+                    .actor
+                    .execute(ActorOperation::RssTransfer(params))
+                    .await
+                {
+                    Ok(ActorResult::RssTransfer(result)) => Ok(result),
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
             method::DAEMON_RSS_LIST_SOURCES => {
                 match self.actor.execute(ActorOperation::RssListSources).await {
                     Ok(ActorResult::RssSources(sources)) => to_value(
@@ -1387,10 +1482,30 @@ impl DaemonService {
             }
             method::DAEMON_RSS_CREATE_SOURCE => {
                 self.demo_forbid("RSS sources")?;
+                let session = subscription_session(&params, is_local_agent);
+                let sync_only = sync_only(&params);
                 let (source, synced_position) = rss_write_params(params)?;
+                check_local_headers(
+                    &source.provider_id,
+                    &source.proxy_url,
+                    &source.cookies,
+                    &source.user_agent,
+                )?;
+                self.db
+                    .check_subscription(
+                        source.provider_id.trim(),
+                        source.url.trim(),
+                        &source.provider_config,
+                        Some(&source.save_dir),
+                        &session,
+                        None,
+                    )
+                    .await
+                    .map_err(subscription_error)?;
                 match self
                     .actor
                     .execute(ActorOperation::RssCreate {
+                        sync_only,
                         source: Box::new(fluxdown_engine_protocol::rss_source_dto_to_engine(
                             source,
                         )),
@@ -1407,7 +1522,26 @@ impl DaemonService {
             }
             method::DAEMON_RSS_UPDATE_SOURCE => {
                 self.demo_forbid("RSS sources")?;
+                let session = subscription_session(&params, is_local_agent);
+                let sync_only = sync_only(&params);
                 let (source, synced_position) = rss_write_params(params)?;
+                check_local_headers(
+                    &source.provider_id,
+                    &source.proxy_url,
+                    &source.cookies,
+                    &source.user_agent,
+                )?;
+                self.db
+                    .check_subscription(
+                        source.provider_id.trim(),
+                        source.url.trim(),
+                        &source.provider_config,
+                        Some(&source.save_dir),
+                        &session,
+                        Some(&source.source_id),
+                    )
+                    .await
+                    .map_err(subscription_error)?;
                 let source_id = source.source_id.clone();
                 if source_id.trim().is_empty() {
                     return Err(invalid_argument("sourceId", "sourceId is required"));
@@ -1415,6 +1549,7 @@ impl DaemonService {
                 match self
                     .actor
                     .execute(ActorOperation::RssUpdate {
+                        sync_only,
                         source: Box::new(fluxdown_engine_protocol::rss_source_dto_to_engine(
                             source,
                         )),
@@ -1435,8 +1570,10 @@ impl DaemonService {
                     .await
             }
             method::DAEMON_RSS_DELETE_SOURCE => {
+                let sync_only = sync_only(&params);
                 let params = parse_params::<RssSourceIdParams>(params)?;
                 self.rss_boolean_operation(ActorOperation::RssDelete {
+                    sync_only,
                     source_id: params.source_id,
                 })
                 .await
@@ -1458,10 +1595,52 @@ impl DaemonService {
                 .await
             }
             method::DAEMON_RSS_VALIDATE => {
+                let session = subscription_session(&params, is_local_agent);
+                let filter = params
+                    .as_ref()
+                    .and_then(|p| p.get("filter"))
+                    .map(preview_filter);
                 let request = parse_params::<fluxdown_protocol::RssValidateRequest>(params)?;
+                check_local_headers(
+                    &request.provider_id,
+                    &request.proxy_url,
+                    &request.cookies,
+                    &request.user_agent,
+                )?;
+                if request.provider_id.trim() == fluxdown_engine::subscription_local::FOLDER {
+                    self.demo_forbid("device subscriptions")?;
+                    let feed = self
+                        .db
+                        .preview_folder(
+                            &request.url,
+                            &request.provider_config,
+                            &session,
+                            request.source_id.as_deref(),
+                        )
+                        .await
+                        .map_err(subscription_error)?;
+                    let items = feed
+                        .items
+                        .iter()
+                        .map(|it| fluxdown_engine::rss::item_from_parsed("", it, 0))
+                        .collect();
+                    return to_value(fluxdown_protocol::RssValidateResponse {
+                        candidates: Vec::new(),
+                        finding: None,
+                        url: request.url,
+                        feed_title: feed.title,
+                        items: preview_items(items, filter),
+                        error: String::new(),
+                    });
+                }
                 match self
                     .actor
                     .execute(ActorOperation::RssValidate {
+                        discovery: match (request.discover, request.discovery_page) {
+                            (_, Some(page)) => fluxdown_engine::rss::Discovery::Candidate(page),
+                            (true, None) => fluxdown_engine::rss::Discovery::Page,
+                            (false, None) => fluxdown_engine::rss::Discovery::Off,
+                        },
                         provider_id: request.provider_id,
                         provider_config: request.provider_config,
                         url: request.url,
@@ -1473,13 +1652,19 @@ impl DaemonService {
                 {
                     Ok(ActorResult::RssValidation(outcome)) => {
                         to_value(fluxdown_protocol::RssValidateResponse {
+                            candidates: outcome
+                                .candidates
+                                .into_iter()
+                                .map(|candidate| fluxdown_protocol::RssFeedCandidate {
+                                    title: candidate.title,
+                                    url: candidate.url,
+                                    same_origin: candidate.same_origin,
+                                })
+                                .collect(),
+                            finding: outcome.failure.map(preview_finding),
                             url: outcome.url,
                             feed_title: outcome.feed_title,
-                            items: outcome
-                                .items
-                                .into_iter()
-                                .map(fluxdown_engine_protocol::rss_item_info_to_dto)
-                                .collect(),
+                            items: preview_items(outcome.items, filter),
                             error: outcome.error,
                         })
                     }
@@ -3304,6 +3489,108 @@ struct RssReorderParams {
     source_ids: Vec<String>,
 }
 
+fn check_local_headers(
+    provider: &str,
+    proxy: &str,
+    cookies: &str,
+    ua: &str,
+) -> Result<(), RpcErrorObject> {
+    if fluxdown_engine::subscription_local::is_local(provider.trim())
+        && !(proxy.is_empty() && cookies.is_empty() && ua.is_empty())
+    {
+        return Err(invalid_argument(
+            "subscription",
+            "directory subscriptions use host network settings",
+        ));
+    }
+    Ok(())
+}
+fn sync_only(params: &Option<Value>) -> bool {
+    params
+        .as_ref()
+        .and_then(|v| v.get("syncOnly"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn subscription_error(message: String) -> RpcErrorObject {
+    match message.as_str() {
+        "remoteExpired"
+        | "remoteChallengeExpired"
+        | "sftpHostKeyRequired"
+        | "sftpHostKeyChanged"
+        | "remoteAuth"
+        | "remoteConnection"
+        | "remoteTls"
+        | "remoteChanged"
+        | "remoteUnsafe"
+        | "remoteLimit"
+        | "remoteTimeout" => invalid_argument(&format!("subscription.{message}"), &message),
+        _ => invalid_argument("subscription", &message),
+    }
+}
+fn subscription_session(params: &Option<Value>, local: bool) -> String {
+    if !local {
+        return String::new();
+    }
+    params
+        .as_ref()
+        .and_then(|p| p.get("_subscriptionSession"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn preview_finding(
+    failure: fluxdown_engine::rss::PreviewFailure,
+) -> fluxdown_protocol::download_diagnostics::Finding {
+    use fluxdown_engine::rss::PreviewFailure;
+    use fluxdown_protocol::download_diagnostics::{http_failure, network_failure, preview_failure};
+    match failure {
+        PreviewFailure::Network(tag) => {
+            network_failure(tag).unwrap_or_else(|| preview_failure("feedUnknown"))
+        }
+        PreviewFailure::Http(status) => http_failure(status),
+        PreviewFailure::Missing => preview_failure("feedMissing"),
+        PreviewFailure::Invalid => preview_failure("feedInvalid"),
+        PreviewFailure::Unsupported => preview_failure("feedUnsupported"),
+        PreviewFailure::Limit => preview_failure("feedLimit"),
+        PreviewFailure::Unsafe => preview_failure("feedUnsafe"),
+        PreviewFailure::Unknown => preview_failure("feedUnknown"),
+    }
+}
+
+fn preview_filter(p: &Value) -> fluxdown_engine::rss::filter::CompiledRule {
+    use fluxdown_engine::rss::filter::{CompiledRule, FilterRule};
+    CompiledRule::new(&FilterRule {
+        include: p["includePattern"].as_str().unwrap_or_default().into(),
+        exclude: p["excludePattern"].as_str().unwrap_or_default().into(),
+        use_regex: p["useRegex"].as_bool().unwrap_or_default(),
+        smart_episode: p["smartEpisode"].as_bool().unwrap_or_default(),
+        size_min_bytes: p["sizeMinBytes"].as_i64().unwrap_or_default(),
+        size_max_bytes: p["sizeMaxBytes"].as_i64().unwrap_or_default(),
+    })
+}
+
+fn preview_items(
+    items: Vec<fluxdown_engine::rss::model::RssItemInfo>,
+    filter: Option<fluxdown_engine::rss::filter::CompiledRule>,
+) -> Vec<fluxdown_protocol::RssItemDto> {
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .filter(|item| {
+            filter.as_ref().is_none_or(|rule| {
+                matches!(
+                    rule.evaluate(&item.title, item.enclosure_length, &mut seen),
+                    fluxdown_engine::rss::filter::Verdict::Accept { .. }
+                )
+            })
+        })
+        .map(fluxdown_engine_protocol::rss_item_info_to_dto)
+        .collect()
+}
+
 fn rss_write_params(
     params: Option<Value>,
 ) -> Result<(fluxdown_protocol::RssSourceDto, Option<i32>), RpcErrorObject> {
@@ -3625,6 +3912,11 @@ fn actor_error(error: ActorCallError) -> RpcErrorObject {
             error.to_string(),
             RpcErrorData::new(ApplicationErrorCode::Unavailable, true),
         ),
+        ActorCallError::Operation(ActorError::InvalidArgument(message))
+            if message == "remoteExpired" =>
+        {
+            subscription_error(message)
+        }
         ActorCallError::Operation(ActorError::InvalidArgument(message)) => {
             invalid_argument("params", &message)
         }
@@ -3914,6 +4206,29 @@ mod tests {
                 serde_json::to_value(response.data).expect("serialize conflict details"),
                 json!({"code": "conflict", "retryable": false, "reason": reason})
             );
+        }
+    }
+
+    #[test]
+    fn rss_preview_failure_is_scoped_and_has_no_task_or_server_text() {
+        use fluxdown_engine::rss::PreviewFailure;
+        use fluxdown_protocol::download_diagnostics::preview_guidance;
+        for (evidence, code, step) in [
+            (PreviewFailure::Missing, "feedMissing", "feedMissing"),
+            (PreviewFailure::Invalid, "feedInvalid", "feedInvalid"),
+            (PreviewFailure::Unsafe, "feedUnsafe", "feedUnsafe"),
+            (PreviewFailure::Http(403), "http403", "previewHttp403"),
+            (PreviewFailure::Http(503), "httpStatus", "previewHttpServer"),
+            (PreviewFailure::Network("dns"), "netDns", "previewNetwork"),
+            (
+                PreviewFailure::Network("secret"),
+                "feedUnknown",
+                "feedUnknown",
+            ),
+        ] {
+            let finding = super::preview_finding(evidence);
+            assert_eq!(preview_guidance(&finding), (code, step));
+            assert!(!serde_json::to_string(&finding).unwrap().contains("secret"));
         }
     }
 

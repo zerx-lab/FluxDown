@@ -68,6 +68,8 @@ pub struct SeedLocalOptions {
     pub skip_check: bool,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod subscription_watch;
 mod task_edit;
 
 /// actor 领域操作。
@@ -379,15 +381,18 @@ pub enum ActorOperation {
     #[cfg(feature = "plugins")]
     ResolveSource(fluxdown_engine::plugin::resolve_source::SourceResolveRequest),
     RssCreate {
+        sync_only: bool,
         source: Box<RssSourceInfo>,
         synced_position: Option<i32>,
     },
     RssUpdate {
+        sync_only: bool,
         source: Box<RssSourceInfo>,
         synced_position: Option<i32>,
     },
     RssReorder(Vec<String>),
     RssDelete {
+        sync_only: bool,
         source_id: String,
     },
     RssRefresh {
@@ -400,7 +405,10 @@ pub enum ActorOperation {
     },
     /// 订阅列表：重读库（未读计数）并叠加内存运行态（上次检查时间等只在内存前进）。
     RssListSources,
+    RssCategoryRoute(fluxdown_protocol::CategoryRouteDto),
+    RssTransfer(serde_json::Value),
     RssValidate {
+        discovery: fluxdown_engine::rss::Discovery,
         provider_id: String,
         provider_config: String,
         url: String,
@@ -456,6 +464,7 @@ pub enum ActorResult {
     LinkProbe(fluxdown_protocol::LinkProbeResult),
     NetMeasure(fluxdown_protocol::NetMeasureResultDto),
     RssSources(Vec<RssSourceInfo>),
+    RssTransfer(serde_json::Value),
     WebhookDeliveries(Vec<fluxdown_engine::webhook::WebhookDelivery>),
     WebhookSimulation(usize),
     WebhookTest(Box<fluxdown_engine::webhook::WebhookDelivery>),
@@ -710,12 +719,21 @@ async fn run_actor(
         apply_log_limit(&config);
     }
     let mut rss_events = engine.manager.rss.take_event_rx();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let mut folder_events = subscription_watch::start(engine.db.clone(), cancel.clone());
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let mut folder_events = mpsc::channel::<String>(1).1;
 
     let mut file_scan = tokio::time::interval(Duration::from_secs(300));
     file_scan.set_missed_tick_behavior(MissedTickBehavior::Delay);
     file_scan.tick().await;
     let mut queue_schedule = tokio::time::interval(Duration::from_secs(20));
     queue_schedule.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    if std::env::var_os("FLUXDOWN_RSS_CATEGORY_BOOTSTRAP").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        engine.manager.rss_categories = None;
+    }
     let mut rss_poll = tokio::time::interval(Duration::from_secs(60));
     rss_poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut seeding = tokio::time::interval(fluxdown_engine::bt_seeding::SEEDING_EVAL_INTERVAL);
@@ -735,7 +753,10 @@ async fn run_actor(
     let mut redownload_timers = tokio::task::JoinSet::new();
 
     loop {
-        let rss_dispatch = engine.manager.rss.next_dispatch();
+        let rss_ready = engine.manager.rss_categories.is_some();
+        let rss_dispatch = rss_ready
+            .then(|| engine.manager.rss.next_dispatch())
+            .flatten();
         tokio::select! {
             _ = cancel.cancelled() => break,
             Some(command) = commands.recv() => {
@@ -875,7 +896,12 @@ async fn run_actor(
                 engine.manager.tick_task_schedules().await;
             },
             _ = queue_positions.tick() => engine.manager.flush_queue_positions(),
-            _ = rss_poll.tick() => engine.manager.tick_rss_sources(),
+            _ = rss_poll.tick(), if rss_ready => engine.manager.tick_rss_sources(),
+            Some(id)=folder_events.recv(), if rss_ready =>{
+                if engine.manager.rss.source(&id).is_some_and(|s|s.enabled && s.provider_id==fluxdown_engine::subscription_local::FOLDER){
+                    engine.manager.schedule_rss_refresh(&id);
+                }
+            }
             () = async {
                 if let Some(deadline) = rss_dispatch {
                     tokio::time::sleep_until(deadline).await;
@@ -883,7 +909,8 @@ async fn run_actor(
             }, if rss_dispatch.is_some() => engine.manager.tick_rss_sources(),
             event = receive_rss_event(&mut rss_events), if rss_events.is_some() => {
                 arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                if let Some(event) = event { engine.manager.on_rss_event(event).await; }
+                // Keep the subscription import pipeline out of the general actor stack.
+                if let Some(event) = event { Box::pin(engine.manager.on_rss_event(event)).await; }
             }
             _ = seeding.tick() => engine.manager.tick_seeding_evaluation().await,
             _ = seeding_upload.tick() => engine.manager.tick_seeding_upload().await,
@@ -1238,6 +1265,7 @@ async fn dispatch_operation(
             }
         }
         ActorOperation::RssValidate {
+            discovery,
             provider_id,
             provider_config,
             url,
@@ -1246,6 +1274,7 @@ async fn dispatch_operation(
             proxy_url,
         } => {
             let future = engine.manager.rss_validate_future(
+                discovery,
                 provider_id,
                 provider_config,
                 url,
@@ -2413,6 +2442,32 @@ async fn execute_operation(
         ActorOperation::ResolvePreview { .. } => unreachable!("handled off actor"),
         #[cfg(feature = "plugins")]
         ActorOperation::ResolveSource(_) => unreachable!("handled off actor"),
+        ActorOperation::RssCategoryRoute(route) => {
+            engine.manager.rss_categories =
+                Some(fluxdown_engine_protocol::category_route_to_engine(route));
+            return Ok(ActorResult::Boolean(true));
+        }
+        ActorOperation::RssRefresh { .. } | ActorOperation::RssItemAction { .. }
+            if engine.manager.rss_categories.is_none() =>
+        {
+            return Err(ActorError::Conflict(
+                "subscription settings not ready".into(),
+            ));
+        }
+        ActorOperation::RssTransfer(params) => {
+            return engine
+                .manager
+                .rss
+                .transfer(params)
+                .await
+                .map(ActorResult::RssTransfer)
+                .map_err(|error| match error {
+                    fluxdown_engine::db::DbError::InvalidConfig(_) => {
+                        ActorError::InvalidArgument("invalidTransfer".into())
+                    }
+                    _ => ActorError::Operation("subscription transfer failed".into()),
+                });
+        }
         ActorOperation::RssListSources => {
             engine.manager.rss.load().await;
             return Ok(ActorResult::RssSources(
@@ -2422,7 +2477,12 @@ async fn execute_operation(
         ActorOperation::RssCreate {
             source,
             synced_position,
+            sync_only,
         } => {
+            if sync_only && fluxdown_engine::subscription_local::is_local(source.provider_id.trim())
+            {
+                return Err(ActorError::Conflict("device-only subscription".into()));
+            }
             let id = engine
                 .manager
                 .create_rss_source(*source, synced_position)
@@ -2433,14 +2493,46 @@ async fn execute_operation(
         ActorOperation::RssUpdate {
             source,
             synced_position,
+            sync_only,
         } => {
-            return Ok(ActorResult::Boolean(
-                engine
+            if sync_only
+                && (fluxdown_engine::subscription_local::is_local(source.provider_id.trim())
+                    || engine.manager.rss.sources().iter().any(|s| {
+                        s.source_id == source.source_id
+                            && fluxdown_engine::subscription_local::is_local(&s.provider_id)
+                    }))
+            {
+                return Err(ActorError::Conflict("device-only subscription".into()));
+            }
+            let refresh = (source.enabled
+                && !sync_only
+                && engine
                     .manager
                     .rss
-                    .update_source(*source, synced_position)
-                    .await,
-            ));
+                    .source(&source.source_id)
+                    .is_some_and(|old| {
+                        !old.enabled
+                            || old.provider_config != source.provider_config
+                            || old.url != source.url
+                    }))
+            .then(|| source.source_id.clone());
+            let updated = engine
+                .manager
+                .rss
+                .update_source(*source, synced_position)
+                .await
+                .map_err(|error| match error {
+                    fluxdown_engine::db::DbError::InvalidConfig(message)
+                        if message == "remoteExpired" =>
+                    {
+                        ActorError::InvalidArgument(message)
+                    }
+                    other => ActorError::Operation(format!("{other:#}")),
+                })?;
+            if updated && let Some(id) = refresh {
+                engine.manager.schedule_rss_refresh(&id);
+            }
+            return Ok(ActorResult::Boolean(updated));
         }
         ActorOperation::RssReorder(source_ids) => {
             if !engine
@@ -2455,7 +2547,18 @@ async fn execute_operation(
                 ));
             }
         }
-        ActorOperation::RssDelete { source_id } => {
+        ActorOperation::RssDelete {
+            source_id,
+            sync_only,
+        } => {
+            if sync_only
+                && engine.manager.rss.sources().iter().any(|s| {
+                    s.source_id == source_id
+                        && fluxdown_engine::subscription_local::is_local(&s.provider_id)
+                })
+            {
+                return Err(ActorError::Conflict("device-only subscription".into()));
+            }
             return Ok(ActorResult::Boolean(
                 engine.manager.rss.delete_source(&source_id).await,
             ));
@@ -2473,7 +2576,7 @@ async fn execute_operation(
             guid,
             action,
         } => match action.as_str() {
-            "download" => engine.manager.download_rss_item(&source_id, &guid).await,
+            "download" => Box::pin(engine.manager.download_rss_item(&source_id, &guid)).await,
             "ignore" => engine.manager.rss.ignore_item(&source_id, &guid).await,
             "readAll" => engine.manager.rss.mark_all_read(&source_id).await,
             _ => {

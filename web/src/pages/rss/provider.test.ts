@@ -33,6 +33,14 @@ function plugin(identity: string, name: string, providers: string[], over: Parti
 const ids = (choices: { id: string }[]) => choices.map((choice) => choice.id)
 
 describe('rss provider model parity with GPUI', () => {
+  test('内置目录 ID 不可被插件接管，也不作为缺失插件展示', () => {
+    const reserved = ['fluxdown.folder', 'fluxdown.ftp', 'fluxdown.ftps', 'fluxdown.sftp', 'fluxdown.dav']
+    const plugins = [plugin('p@host', 'P', [...reserved, 'p'])]
+    for (const existing of reserved) {
+      expect(ids(providerChoices(plugins, existing))).toEqual(['rss', 'p'])
+    }
+  })
+
   test('内置在前，可用插件按 identity 升序', () => {
     const plugins = [plugin('z@x', 'Zed', ['zed']), plugin('a@x', 'Alpha', ['alpha']), plugin('m@x', 'No provider', [])]
     const choices = providerChoices(plugins, 'rss')

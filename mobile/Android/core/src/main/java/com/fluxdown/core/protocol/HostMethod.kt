@@ -328,6 +328,10 @@ object HostMethod {
     const val agentPlatformInstallBrowserExtension = "agent.platform.installBrowserExtension"
     /** 由 agent 在本机播放一次提示音偏好值；仅桌面，移动端不使用。 */
     const val agentSoundPreview = "agent.sound.preview"
+    const val agentSubscriptionFolders = "agent.subscription.folders"
+    const val agentSubscriptionAuthorize = "agent.subscription.authorize"
+    const val agentSubscriptionRevoke = "agent.subscription.revoke"
+    const val agentSubscriptionCredential = "agent.subscription.credential"
     const val agentCaptureSubmit = "agent.capture.submit"
     /** 从本机 `.torrent` 文件建任务：agent 读文件、上传 daemon blob 后调用 `daemon.task.create`。 */
     const val agentCaptureSubmitTorrentFile = "agent.capture.submitTorrentFile"

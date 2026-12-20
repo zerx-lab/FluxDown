@@ -3,8 +3,7 @@ use super::import_receipt::Receipt;
 use super::{CreateRejection, CreationAnnounce, DownloadManager, NewTaskSpec, PrepareOutcome};
 use crate::db::{Db, DbError};
 use crate::drop_input::DropItem;
-use sqlx::{AssertSqlSafe, Row};
-use std::collections::HashSet;
+use sqlx::Row;
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -52,56 +51,6 @@ impl Db {
             .bind(&consent.identity).bind(consent.generation).bind(i32::from(consent.enabled)).bind(i32::from(consent.bt_enabled)).execute(self.pool()).await?;
         Ok(())
     }
-
-    #[cfg(feature = "plugins")]
-    pub(super) async fn is_folder_import(&self, task: &str) -> Result<bool, DbError> {
-        Ok(
-            sqlx::query_scalar::<_, i64>("SELECT seq FROM drop_folder_receipts WHERE task_id=$1")
-                .bind(task)
-                .fetch_optional(self.pool())
-                .await?
-                .is_some(),
-        )
-    }
-
-    async fn drop_slots(&self) -> Result<usize, DbError> {
-        let used:i64=sqlx::query_scalar("SELECT COUNT(*) FROM (SELECT 1 FROM tasks t WHERE t.status IN (0,1,2,5) AND EXISTS (SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=t.id AND r.bt=1 AND r.conflict=0) LIMIT 4) active").fetch_one(self.pool()).await?;
-        Ok(4usize.saturating_sub(usize::try_from(used).unwrap_or(4)))
-    }
-
-    /// System-deleted duplicate placeholders alone may be replaced on explicit retry.
-    pub async fn drop_conflict(&self, target: &str, task: &str) -> Result<Option<String>, DbError> {
-        Ok(sqlx::query_scalar("SELECT item FROM drop_folder_receipts WHERE target=$1 AND task_id=$2 AND conflict=1 AND NOT EXISTS(SELECT 1 FROM tasks WHERE id=$2)").bind(target).bind(task).fetch_optional(self.pool()).await?)
-    }
-
-    async fn imported_keys(
-        &self,
-        target: &str,
-        items: &[(u32, DropItem)],
-    ) -> Result<HashSet<String>, DbError> {
-        if items.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let count = items.len()
-            + items
-                .iter()
-                .filter(|(_, i)| i.secondary_key.is_some())
-                .count();
-        let params = (2..=count + 1)
-            .map(|i| format!("${i}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql =
-            format!("SELECT item FROM drop_folder_keys WHERE target=$1 AND item IN ({params})");
-        let mut q = sqlx::query_scalar(AssertSqlSafe(sql)).bind(target);
-        for (_, item) in items {
-            q = q.bind(&item.key);
-            if let Some(key) = &item.secondary_key {
-                q = q.bind(key);
-            }
-        }
-        Ok(q.fetch_all(self.pool()).await?.into_iter().collect())
-    }
 }
 
 impl DownloadManager {
@@ -143,24 +92,6 @@ impl DownloadManager {
             }
         }
         Ok(out)
-    }
-
-    /// Retry only a refusal belonging to this output, never an arbitrary task.
-    #[cfg(feature = "bt")]
-    pub async fn retry_drop_refusal(
-        &mut self,
-        target: &str,
-        task: &str,
-        revision: u64,
-    ) -> Result<bool, DbError> {
-        if self.rejects_new_bt_task("magnet:?", &[]) || self.db.drop_slots().await? == 0 {
-            return Ok(false);
-        }
-        let owned=sqlx::query_scalar::<_,i64>("SELECT seq FROM drop_folder_receipts WHERE target=$1 AND task_id=$2 AND bt=1 AND conflict=2").bind(target).bind(task).fetch_optional(self.db.pool()).await?;
-        if owned.is_none() {
-            return Ok(false);
-        }
-        self.retry_bt_rule_import(task, revision).await
     }
 
     /// Prepare once per page but commit each accepted line independently.
@@ -250,7 +181,7 @@ impl DownloadManager {
             };
             match self
                 .db
-                .insert_with_drop_receipt(&[task.row()], None, Some(receipt))
+                .insert_with_drop_receipt(&[task.row()], None, Some(receipt), None)
                 .await
             {
                 Ok(tasks) => {

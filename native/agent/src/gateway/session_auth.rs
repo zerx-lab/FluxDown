@@ -89,6 +89,7 @@ pub(crate) struct SessionContext {
     pub(crate) allow_local_platform: bool,
     pub(crate) auth: Arc<SessionAuth>,
     pub(super) diagnostics: Arc<super::download_diagnostics::Session>,
+    pub(crate) subscription_session: uuid::Uuid,
 }
 
 impl SessionContext {
@@ -97,6 +98,7 @@ impl SessionContext {
             allow_local_platform,
             auth: SessionAuth::new(credential),
             diagnostics: Arc::default(),
+            subscription_session: uuid::Uuid::new_v4(),
         }
     }
 

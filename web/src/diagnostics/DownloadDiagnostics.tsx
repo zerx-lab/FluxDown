@@ -19,14 +19,16 @@ const CHECKS: Record<DownloadDiagnosticCheck, string> = {
 
 type Destination = 'picker' | 'deep' | DiagnosticEditor | { kind: 'opening'; target: DiagnosticEditor['kind']; current: () => boolean }
 
-interface DiagnosticProps {
-  initialTaskId?: string
+type DiagnosticProps = (
+  | { initialTaskId?: string; taskOwner?: undefined }
+  | { initialTaskId: string; taskOwner: () => boolean }
+) & {
   statusCodeLabel: (t: TFunction, status: number) => string
   openSelection: (request: SelectionRequestDto, current: () => boolean) => () => void
   Editor: ComponentType<{ editor: DiagnosticEditor; onClose: () => void }>
 }
 
-export function DownloadDiagnostics({ initialTaskId, statusCodeLabel, openSelection, Editor }: DiagnosticProps) {
+export function DownloadDiagnostics({ initialTaskId, taskOwner, statusCodeLabel, openSelection, Editor }: DiagnosticProps) {
   const t = useT()
   // A fresh scope also clears the projection's pinned queue rank for the same task.
   const [scope, setScope] = useState(() => ({ taskId: initialTaskId }))
@@ -75,7 +77,7 @@ export function DownloadDiagnostics({ initialTaskId, statusCodeLabel, openSelect
       previous.current = undefined
       setCreatedAt(undefined)
       setRemoved(false)
-      if (taskId !== undefined) setScope({ taskId: undefined })
+      if (!taskOwner && taskId !== undefined) setScope({ taskId: undefined })
       setDestination(undefined)
       instance.current = context.hello.instanceId
       if (taskId !== undefined) return
@@ -99,7 +101,8 @@ export function DownloadDiagnostics({ initialTaskId, statusCodeLabel, openSelect
       setScope((current) => ({ taskId: current.taskId }))
       return
     }
-    const active = new DiagnosticSession(taskId, () => shallowEqual(select(rpcStore.peek()), context), (next) => {
+    const currentScope = () => (!taskOwner || taskOwner()) && shallowEqual(select(rpcStore.peek()), context)
+    const active = new DiagnosticSession(taskId, currentScope, (next) => {
       setState(next)
       if (!next.report) setRecheck(undefined)
       if (next.phase === 'cancelling') previous.current = undefined
@@ -130,7 +133,7 @@ export function DownloadDiagnostics({ initialTaskId, statusCodeLabel, openSelect
       session.current = undefined
       active.dispose()
     }
-  }, [context, watch, pending, select, taskId, available, missing, t])
+  }, [context, watch, pending, select, taskId, available, missing, taskOwner, t])
 
   useLayoutEffect(() => {
     if (typeof destination !== 'object' || destination.kind !== 'opening') return
@@ -193,10 +196,12 @@ export function DownloadDiagnostics({ initialTaskId, statusCodeLabel, openSelect
         <bdi className="min-w-0 truncate whitespace-pre" title={host}>{host}</bdi>
       </div>
       <div className="flex min-w-0 flex-wrap gap-2 [&>button]:h-auto [&>button]:min-h-control [&>button]:max-w-full [&>button]:whitespace-normal [&>button]:py-1">
-        <Button icon={ChevronDown} title={t('webDiagTask')} className="min-w-0 max-w-full shrink" disabled={!context.connected || context.loading || !supported} onClick={() => setDestination('picker')}>
-          {taskId ? <TaskName name={missing ? t('webDiagTask') : taskName} /> : t('downloadDiagEnvironment')}
-        </Button>
-        {taskId ? <Button variant="ghost" onClick={() => choose()}>{t('downloadDiagEnvironment')}</Button> : null}
+        {taskOwner ? <TaskName name={missing ? t('webDiagTask') : taskName} /> : <>
+          <Button icon={ChevronDown} title={t('webDiagTask')} className="min-w-0 max-w-full shrink" disabled={!context.connected || context.loading || !supported} onClick={() => setDestination('picker')}>
+            {taskId ? <TaskName name={missing ? t('webDiagTask') : taskName} /> : t('downloadDiagEnvironment')}
+          </Button>
+          {taskId ? <Button variant="ghost" onClick={() => choose()}>{t('downloadDiagEnvironment')}</Button> : null}
+        </>}
         {!report ? <Button disabled={!available || busy} loading={available && phase === 'loading'} onClick={refresh}>{t('downloadDiagQuick')}</Button> : null}
         {availableChecks.length ? <Button disabled={!available || phase !== 'ready' || !context.connected} onClick={() => {
           if (report && session.current?.owns(report)) { setChosenCheck(undefined); setDestination('deep') }

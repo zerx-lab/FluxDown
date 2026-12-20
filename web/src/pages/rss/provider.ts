@@ -5,6 +5,40 @@ import type { PluginDto } from '../../lib/rpc'
 
 /** 内置 RSS / Atom / JSON Feed provider 的稳定 ID（与引擎 `RSS_PROVIDER_ID` 一致）。 */
 export const BUILTIN_PROVIDER_ID = 'rss'
+export const FOLDER_PROVIDER_ID = 'fluxdown.folder'
+export const FTP_PROVIDER_ID = 'fluxdown.ftp'
+export const DAV_PROVIDER_ID = 'fluxdown.dav'
+export const SFTP_PROVIDER_ID = 'fluxdown.sftp'
+export const FTPS_PROVIDER_ID = 'fluxdown.ftps'
+
+export function isRemoteProvider(id: string): boolean {
+  return id === FTP_PROVIDER_ID || id === DAV_PROVIDER_ID || id === SFTP_PROVIDER_ID || id === FTPS_PROVIDER_ID
+}
+
+export function remoteProvider(url: string): string | undefined {
+  const colon = url.indexOf(':')
+  if (colon < 0) return
+  switch (url.slice(0, colon).toLowerCase()) {
+    case 'dav':
+    case 'davs': return DAV_PROVIDER_ID
+    case 'ftp': return FTP_PROVIDER_ID
+    case 'ftps': return FTPS_PROVIDER_ID
+    case 'sftp': return SFTP_PROVIDER_ID
+  }
+}
+
+export function remoteLabel(id: string, url: string): string {
+  switch (id) {
+    case DAV_PROVIDER_ID: return /^davs:/i.test(url) ? 'rssSourceDavs' : 'rssSourceDav'
+    case SFTP_PROVIDER_ID: return 'rssSourceSftp'
+    case FTPS_PROVIDER_ID: return /^ftps:\/\/[^/]+:0*990(?:\/|$)/i.test(url) ? 'rssSourceFtpsImplicit' : 'rssSourceFtpsExplicit'
+    default: return 'rssSourceFtp'
+  }
+}
+
+export function isDirectoryProvider(id: string): boolean {
+  return id === FOLDER_PROVIDER_ID || isRemoteProvider(id)
+}
 
 export type ProviderKind = 'builtin' | 'plugin' | 'missing'
 
@@ -36,12 +70,14 @@ export function providerChoices(plugins: readonly PluginDto[], current: string):
   const choices: ProviderChoice[] = [{ id: BUILTIN_PROVIDER_ID, name: '', kind: 'builtin' }]
   for (const plugin of usable) {
     for (const id of plugin.subscriptionProviderIds) {
-      if (id === '' || choices.some((choice) => choice.id === id)) continue
+      if (id === '' || isDirectoryProvider(id) || choices.some((choice) => choice.id === id)) continue
       choices.push({ id, name: plugin.name === '' ? plugin.identity : plugin.name, kind: 'plugin' })
     }
   }
   const normalized = normalizeProviderId(current)
-  if (!choices.some((choice) => choice.id === normalized)) choices.push({ id: normalized, name: '', kind: 'missing' })
+  if (!isDirectoryProvider(normalized) && !choices.some((choice) => choice.id === normalized)) {
+    choices.push({ id: normalized, name: '', kind: 'missing' })
+  }
   return choices
 }
 

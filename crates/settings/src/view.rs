@@ -331,6 +331,42 @@ impl SettingsView {
         )
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn reveal_rss_diagnosis(
+        &mut self,
+        task_id: String,
+        created: String,
+        current: Entity<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !*current.read(cx) {
+            return;
+        }
+        let observer = cx.observe_in(&current, window, |this, valid, window, cx| {
+            if !*valid.read(cx)
+                && this.selected == "doctor"
+                && this
+                    .store
+                    .read(cx)
+                    .download_diag
+                    .rss
+                    .as_ref()
+                    .is_some_and(|origin| origin.current.entity_id() == valid.entity_id())
+            {
+                window.remove_window();
+            }
+        });
+        self.reveal_download_diagnostics(task_id, window, cx);
+        self.store.update(cx, |store, _| {
+            store.download_diag.rss = Some(crate::store::download_diagnostics::RssOrigin {
+                current,
+                created,
+                _observer: observer,
+            });
+        });
+    }
+
     /// 仅接受当前下载主机的任务 ID，不接受云端任务投影。
     pub fn reveal_download_diagnostics(
         &mut self,

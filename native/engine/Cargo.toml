@@ -70,6 +70,7 @@ file-format = { version = "0.29", default-features = false, features = ["reader-
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 rustls-native-certs = "0.8"
 webpki-roots = "1"
+chacha20poly1305 = "0.10.1"
 
 [target."cfg(windows)".dependencies]
 librqbit = { version = "9", default-features = false, features = ["default-tls"], optional = true }
@@ -84,6 +85,13 @@ librqbit = { version = "9", default-features = false, features = ["rust-tls"], o
 
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
 if-addrs = "0.15"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
+cap-std = "4.0.3"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+russh = { version = "0.66.2", default-features = false, features = ["ring", "key-ecdsa", "cipher-aes-gcm"] }
+russh-sftp = { version = "4.0.0", default-features = false }
 
 [dev-dependencies]
 http = "1.4.0"

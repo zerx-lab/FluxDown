@@ -217,10 +217,18 @@ async fn run_agent(
         .map(daemon_socket_address)
         .transpose()?;
     // 演示模式：把生效的演示 URL 交给 daemon（内置演示 URL 依赖本进程实际监听端口）。
-    let daemon_env = server_config
+    let mut daemon_env = server_config
         .and_then(|config| config.effective_demo_url(bound))
         .map(|url| vec![("FLUXDOWN_DEMO_URL".to_owned(), url)])
         .unwrap_or_default();
+    let publish_categories = (cfg!(target_os = "macos") && server.is_none())
+        || (cfg!(target_os = "linux") && server.is_some());
+    if publish_categories {
+        daemon_env.push((
+            crate::rss_category::BOOTSTRAP_ENV.to_owned(),
+            "1".to_owned(),
+        ));
+    }
     let daemon_stderr_log =
         crate::log_export::agent_log_dir(&paths.agent_data_dir).join("fluxdownd.stderr.log");
     let supervisor = Arc::new(
@@ -259,6 +267,13 @@ async fn run_agent(
         ..AgentSnapshot::default()
     };
     let events = AgentEventHub::new(initial);
+    let category_task = publish_categories.then(|| {
+        tokio::spawn(crate::rss_category::run(
+            events.clone(),
+            daemon.clone(),
+            cancel.clone(),
+        ))
+    });
     let lifecycle = Arc::new(
         Lifecycle::new(
             cancel.clone(),
@@ -653,6 +668,7 @@ async fn run_agent(
         blobs.clone(),
         link.clone(),
         server_config.and_then(|config| config.language.clone()),
+        server_config.is_some(),
     ));
     // 启动环节到此全部完成：之后的失败属于运行期，删除上一次的启动失败记录。
     if let Some(report) = report {
@@ -712,7 +728,10 @@ async fn run_agent(
         ("power", power_task),
         ("game mode", game_mode_task),
         ("shell", shell_task),
-    ] {
+    ]
+    .into_iter()
+    .chain(category_task.map(|task| ("RSS category publisher", task)))
+    {
         match handle.await {
             Ok(()) => {}
             Err(error) if error.is_cancelled() => {

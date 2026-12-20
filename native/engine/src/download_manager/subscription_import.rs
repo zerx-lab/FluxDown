@@ -1,0 +1,269 @@
+//! Commit provenance, permanent item receipt and FTP login binding before the scheduler sees a task.
+use super::{
+    CreationAnnounce, DownloadManager, NewTaskSpec, PrepareOutcome, import_receipt::Receipt,
+};
+use crate::{db::DbError, drop_input::DropItem};
+use crate::{
+    rss::{
+        RssDownloadPlan,
+        model::{RssItemStatus, RssSourceInfo},
+    },
+    subscription_local::{Config, FOLDER, FolderBatch},
+};
+
+pub(crate) struct SubscriptionReceipt<'a> {
+    task: &'a str,
+    source: &'a RssSourceInfo,
+    plan: &'a RssDownloadPlan,
+    login: Option<&'a str>,
+}
+impl<'a> SubscriptionReceipt<'a> {
+    pub(crate) fn feed(
+        task: &'a str,
+        source: &'a RssSourceInfo,
+        plan: &'a RssDownloadPlan,
+    ) -> Self {
+        Self {
+            task,
+            source,
+            plan,
+            login: None,
+        }
+    }
+}
+impl SubscriptionReceipt<'_> {
+    pub(crate) async fn store(
+        self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    ) -> Result<(), DbError> {
+        if self.source.provider_id == FOLDER {
+            let id = self
+                .source
+                .url
+                .strip_prefix("folder://")
+                .ok_or_else(|| DbError::InvalidConfig("folder authorization missing".into()))?;
+            let grant=sqlx::query("UPDATE subscription_folders SET expires=0 WHERE id=$1 AND owner='' AND save_dir=$2").bind(id).bind(&self.source.save_dir).execute(&mut **tx).await?;
+            if grant.rows_affected() != 1 {
+                return Err(DbError::InvalidConfig(
+                    "folder authorization revoked".into(),
+                ));
+            }
+        }
+        let changed = sqlx::query(
+            "UPDATE rss_items SET status=1,reason='',task_id=$1 WHERE source_id=$2 AND guid=$3",
+        )
+        .bind(self.task)
+        .bind(&self.plan.source_id)
+        .bind(&self.plan.guid)
+        .execute(&mut **tx)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(DbError::InvalidConfig("subscription item missing".into()));
+        }
+        sqlx::query("UPDATE tasks SET rss_source_id=$1 WHERE id=$2")
+            .bind(&self.plan.source_id)
+            .bind(self.task)
+            .execute(&mut **tx)
+            .await?;
+        if crate::subscription_local::is_local(&self.source.provider_id)
+            && self.source.provider_id != FOLDER
+        {
+            sqlx::query("INSERT INTO subscription_tasks(task_id,credential_ref,original_url,directory_url,version_id) VALUES($1,$2,$3,$4,$5)").bind(self.task).bind(self.login.unwrap_or_default()).bind(&self.plan.url).bind(&self.source.url).bind(&self.plan.guid).execute(&mut **tx).await?;
+        }
+        Ok(())
+    }
+}
+impl DownloadManager {
+    pub(in crate::download_manager) async fn finish_folder_batch(&mut self, batch: FolderBatch) {
+        let FolderBatch {
+            source,
+            plans,
+            items,
+            manual,
+        } = batch;
+        let Some(current) = self.rss.source(&source.source_id) else {
+            return;
+        };
+        if current.url != source.url
+            || current.provider_id != FOLDER
+            || current.provider_config != source.provider_config
+            || current.save_dir != source.save_dir
+            || current.updated_at != source.updated_at
+            || current.enabled != source.enabled
+        {
+            return;
+        }
+        let mut titles = Vec::new();
+        let mut items = match items {
+            Ok(items) => items,
+            Err(error) => {
+                tracing::warn!(%error,"subscription read failed");
+                return;
+            }
+        };
+        for plan in plans {
+            let row = match self.db.rss_item(&source.source_id, &plan.guid).await {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(%error,"subscription status unavailable");
+                    continue;
+                }
+            };
+            if !manual
+                && (row.status != RssItemStatus::New || !source.enabled || !source.auto_download)
+            {
+                continue;
+            }
+            let Some(item) = items.remove(&plan.guid) else {
+                if row.status == RssItemStatus::New {
+                    self.rss
+                        .record_torrent_failure(&source.source_id, &plan.guid)
+                        .await;
+                }
+                continue;
+            };
+            if row.status == RssItemStatus::Downloaded {
+                #[cfg(feature = "bt")]
+                if manual
+                    && item.bt
+                    && !row.task_id.is_empty()
+                    && let Err(error) = self
+                        .retry_subscription_bt(&source.save_dir, &row.task_id)
+                        .await
+                {
+                    tracing::warn!(%error,"subscription retry failed")
+                }
+                continue;
+            }
+            if self.commit_subscription(&source, &plan, Some(item)).await && plan.notify {
+                titles.push(plan.title)
+            }
+        }
+        self.rss.broadcast_items(&source.source_id, titles).await;
+        self.rss.broadcast_sources().await;
+    }
+    #[cfg(feature = "bt")]
+    async fn retry_subscription_bt(&mut self, output: &str, task: &str) -> Result<(), DbError> {
+        let path = tokio::fs::canonicalize(output).await?;
+        let target = crate::drop_input::digest(path.as_os_str().as_encoded_bytes());
+        if let Some((revision, _)) = self.bt_rule_rejection(task).await? {
+            self.retry_drop_refusal(&target, task, revision).await?;
+        }
+        Ok(())
+    }
+    pub(in crate::download_manager) async fn commit_subscription(
+        &mut self,
+        source: &RssSourceInfo,
+        plan: &RssDownloadPlan,
+        item: Option<DropItem>,
+    ) -> bool {
+        match self.try_subscription(source, plan, item).await {
+            Ok(true) => true,
+            Ok(false) => {
+                if let Err(error)=sqlx::query("UPDATE rss_items SET status=2,reason='duplicate' WHERE source_id=$1 AND guid=$2 AND status=0").bind(&source.source_id).bind(&plan.guid).execute(self.db.pool()).await{tracing::warn!(%error,"subscription duplicate status failed")}
+                false
+            }
+            Err(error) => {
+                tracing::warn!(%error,"subscription creation failed");
+                self.rss
+                    .record_torrent_failure(&source.source_id, &plan.guid)
+                    .await;
+                false
+            }
+        }
+    }
+    async fn try_subscription(
+        &mut self,
+        source: &RssSourceInfo,
+        plan: &RssDownloadPlan,
+        item: Option<DropItem>,
+    ) -> Result<bool, DbError> {
+        let config = Config::parse(&source.provider_config).map_err(DbError::InvalidConfig)?;
+        let folder = source.provider_id == FOLDER;
+        let mut spec = NewTaskSpec {
+            url: plan.url.clone(),
+            save_dir: self.resolve_rss_save_dir(&plan.save_dir, &plan.queue_id),
+            queue_id: plan.queue_id.clone(),
+            start_paused: plan.start_paused,
+            unattended_selection: true,
+            proxy_url: plan.proxy_url.clone(),
+            category_route: if folder {
+                None
+            } else {
+                self.rss_category_route(&plan.save_dir)
+            },
+            ..Default::default()
+        };
+        let target = if folder {
+            let output = tokio::fs::canonicalize(&spec.save_dir).await?;
+            crate::drop_input::digest(output.as_os_str().as_encoded_bytes())
+        } else {
+            String::new()
+        };
+        let mut key = None;
+        if let Some(item) = item {
+            let entries = [(0, item)];
+            if !self.db.imported_keys(&target, &entries).await?.is_empty() {
+                return Ok(false);
+            }
+            let [(_, item)] = entries;
+            if item.bt && (!config.allow_bt || self.db.drop_slots().await? == 0) {
+                return Err(DbError::InvalidConfig("BT import not available".into()));
+            }
+            spec.url = item.url;
+            spec.bt_rule_import = item.bt;
+            let alias = item.secondary_key.filter(|_| !item.torrent.is_empty());
+            spec.torrent_file_bytes = item.torrent;
+            key = Some((item.key, alias, item.bt));
+        } else if folder
+            || !crate::subscription_local::directory_child(&source.url, &plan.url, config.recursive)
+        {
+            return Err(DbError::InvalidConfig("source changed".into()));
+        }
+        // Remote entries are already keyed by source + revision GUID. The same URL
+        // may now refer to different bytes than a queued task can accept.
+        let batch = if folder {
+            std::slice::from_ref(&spec)
+        } else {
+            &[]
+        };
+        let mut context = self.begin_create_context(batch).await?;
+        context.folder_import = true;
+        let task = match self.prepare_new_task(spec, &mut context, false).await {
+            PrepareOutcome::Ready(task) => *task,
+            PrepareOutcome::Deduped(_) => return Ok(false),
+            PrepareOutcome::Rejected(_) => {
+                return Err(DbError::InvalidConfig("subscription rejected".into()));
+            }
+        };
+        let label = crate::drop_input::digest(source.url.as_bytes());
+        let receipt = key.as_ref().map(|(item, alias, bt)| Receipt {
+            label: label.get(..12).unwrap_or_default(),
+            line: 0,
+            target: &target,
+            item,
+            alias: alias.as_deref(),
+            task: &task.task_id,
+            bt: *bt,
+            replacing: None,
+        });
+        let binding = SubscriptionReceipt {
+            task: &task.task_id,
+            source,
+            plan,
+            login: config.credential_ref.as_deref(),
+        };
+        let mut tasks = self
+            .db
+            .insert_with_drop_receipt(&[task.row()], None, receipt, Some(binding))
+            .await?;
+        for row in &mut tasks {
+            row.rss_source_id.clone_from(&plan.source_id)
+        }
+        self.publish_created_tasks(vec![task], tasks, CreationAnnounce::Single)
+            .await;
+        self.load_and_send_all_tasks().await;
+        Ok(true)
+    }
+}

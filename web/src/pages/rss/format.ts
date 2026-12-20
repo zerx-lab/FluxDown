@@ -1,10 +1,14 @@
 // RSS 页的纯展示逻辑：与 GPUI `crates/rss/src/{view,controller}.rs` 的文案/状态判定逐项对齐。
 
 import { byteUnit, type FileSizeUnits } from '../../lib/fileSizeUnits'
+import { previewGuidance, subscriptionFinding } from '../../lib/downloadGuidance'
 import type { TFunction } from '../../i18n'
 import type { RssItemDto, RssSourceDto } from '../../lib/rpc'
 import { LATER_QUEUE_ID, MAIN_QUEUE_ID, RSS_ITEM_STATUS } from '../../lib/rpc'
 import type { SourceSortKey } from './sourceView'
+import { BUILTIN_PROVIDER_ID, FOLDER_PROVIDER_ID, isRemoteProvider, normalizeProviderId } from './provider'
+import { remoteErrorKey } from './remoteDraft'
+import { directoryConfig } from './sourceAddress'
 
 /** 引擎默认抓取间隔（`intervalMinutes = 0` 时）。 */
 export const DEFAULT_INTERVAL_MINUTES = 30
@@ -13,7 +17,7 @@ export const DEFAULT_MAX_PER_FETCH = 20
 
 /** `YYYY-MM-DD HH:mm UTC`；无时间戳返回空串（GPUI `date_text`）。 */
 export function dateText(timestamp: number): string {
-  if (timestamp <= 0) return ''
+  if (!Number.isFinite(timestamp) || timestamp <= 0 || timestamp > 253402300799) return ''
   const iso = new Date(timestamp * 1000).toISOString()
   return `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`
 }
@@ -44,6 +48,30 @@ function relativeAge(t: TFunction, timestamp: number, nowSeconds: number): strin
   return t('rssDaysAgo', { n: Math.floor(age / 86_400) })
 }
 
+type SourceFailure = Pick<RssSourceDto, 'providerId' | 'lastError' | 'healthCode'>
+
+export function sourceError(t: TFunction, source: SourceFailure, guidance = false) {
+  const provider = normalizeProviderId(source.providerId)
+  if (isRemoteProvider(provider)) return t(remoteErrorKey(source.lastError) ?? 'remoteErrorUnknown')
+  if (provider === FOLDER_PROVIDER_ID) return t('rssDirectoryFailed')
+  if (!guidance || provider !== BUILTIN_PROVIDER_ID) return t('rssEmptyError')
+  const { code, value, guide } = previewGuidance(subscriptionFinding(source.healthCode ?? ''))
+  const reason = code === 'feedUnknown' ? t('rssEmptyError')
+    : code === 'feedLimit' ? t('rssHealthLimit')
+    : t(`downloadDiag_${code}`, value === undefined ? undefined : { value })
+  return `${reason} ${t(`guideStep_${guide}`)}`
+}
+
+export function sourceHealthLine(t: TFunction, source: Pick<RssSourceDto, 'lastFetchAt' | 'lastSuccessAt' | 'failCount'>) {
+  const attempt = dateText(source.lastFetchAt)
+  const success = dateText(source.lastSuccessAt)
+  return [
+    attempt ? t('rssLastAttempt', { when: attempt }) : t('rssNeverAttempted'),
+    success ? t('rssLastSuccess', { when: success }) : t('rssNeverSucceeded'),
+    t('rssFailedTimes', { n: source.failCount }),
+  ].join(' · ')
+}
+
 /** 订阅源状态行：可选修改时间 · 间隔 · 抓取状态 · 自动下载/收集模式。 */
 export function sourceStatusLine(
   t: TFunction,
@@ -60,14 +88,16 @@ export function sourceStatusLine(
         : t('rssUpdatedNever'),
     )
   }
-  parts.push(t('rssEveryMinutes', { n: effectiveInterval(source) }))
+  parts.push(source.providerId === FOLDER_PROVIDER_ID && directoryConfig(source)?.watch
+    ? t('rssWatch')
+    : t('rssEveryMinutes', { n: effectiveInterval(source) }))
   if (refreshing) {
     parts.push(t('rssRefreshing'))
   } else if (source.lastError !== '') {
     if (sourceSort === 'lastFetchAt' && source.lastFetchAt > 0) {
       parts.push(t('rssLastFetch', { when: relativeAge(t, source.lastFetchAt, nowSeconds) }))
     }
-    parts.push(t('rssFailedTimes', { n: source.failCount }), source.lastError)
+    parts.push(t('rssFailedTimes', { n: source.failCount }), sourceError(t, source))
   } else if (source.lastSuccessAt > 0) {
     parts.push(t('rssLastFetch', { when: relativeAge(t, source.lastSuccessAt, nowSeconds) }))
   } else {

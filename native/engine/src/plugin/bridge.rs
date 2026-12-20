@@ -2675,7 +2675,10 @@ mod tests {
                     "reuse",
                     (&save_dir, "original.bin"),
                     4,
-                    "sha256=3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7",
+                    (
+                        "sha256=3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7",
+                        None
+                    ),
                     crate::file_exists::ExistsDecision::None,
                     &cancel,
                 )

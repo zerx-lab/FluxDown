@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 /// One observation; unknown codes must not be interpreted as a successful check.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Finding {
     pub code: String,
     pub layer: String,
@@ -35,3 +36,6 @@ pub struct Plan {
     pub target: String,
     pub checks: Vec<String>,
 }
+
+mod preview;
+pub use preview::{http_failure, network_failure, preview_failure, preview_guidance};

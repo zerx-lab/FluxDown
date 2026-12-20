@@ -1,9 +1,21 @@
 //! RSS 工作区：订阅列表、条目流和批量操作。
 
+#[cfg(target_os = "macos")]
+pub(crate) mod health;
+
+#[cfg(target_os = "macos")]
+mod transfer;
+#[cfg(any(target_os = "macos", test))]
+mod transfer_file;
+
 use crate::{
     RssController, RssPort,
     controller::SourceDrop,
     editor, images,
+    provider::{
+        BUILTIN_PROVIDER_ID, DAV, FOLDER, FTP, FTPS, SFTP, directory_provider,
+        normalize_provider_id,
+    },
     source_view::{
         RSS_VIEW_PREFS_KEY, RssViewPrefs, SourceSortDir, SourceSortKey, SourceStatusFilter,
         can_reorder_sources, visible_source_indices,
@@ -138,6 +150,10 @@ fn item_row_height(cx: &App) -> Pixels {
 pub struct RssView {
     translator: Entity<Translator>,
     controller: RssController,
+    #[cfg(target_os = "macos")]
+    diagnosis: Option<health::Diagnosis>,
+    #[cfg(target_os = "macos")]
+    refresh_accepted: bool,
     search: Entity<InputState>,
     /// 条目搜索框当前 placeholder；语言切换后在 render 中同步（InputState 只在构造时取一次）。
     search_placeholder: SharedString,
@@ -155,6 +171,8 @@ pub struct RssView {
     refresh_hold: BusyHold,
     read_hold: BusyHold,
     retry_hold: BusyHold,
+    #[cfg(target_os = "macos")]
+    transfer_busy: bool,
     last_error: Option<String>,
     feedback: Option<String>,
     pending_new_items: u64,
@@ -200,9 +218,15 @@ impl RssView {
         });
         cx.observe(&sidebar, |_, _, cx| cx.notify()).detach();
         Self::spawn_fetch_age_ticker(cx);
+        #[cfg(target_os = "macos")]
+        cx.on_release(|this, cx| this.close_diagnosis(cx)).detach();
         Self {
             translator,
             controller: RssController::new(port),
+            #[cfg(target_os = "macos")]
+            diagnosis: None,
+            #[cfg(target_os = "macos")]
+            refresh_accepted: false,
             search,
             search_placeholder,
             source_search,
@@ -217,6 +241,8 @@ impl RssView {
             refresh_hold: BusyHold::default(),
             read_hold: BusyHold::default(),
             retry_hold: BusyHold::default(),
+            #[cfg(target_os = "macos")]
+            transfer_busy: false,
             last_error: None,
             feedback: None,
             pending_new_items: 0,
@@ -280,6 +306,11 @@ impl RssView {
 
     pub fn replace_snapshot(&mut self, snapshot: &AgentSnapshot, cx: &mut Context<Self>) {
         self.controller.replace_snapshot(snapshot);
+        #[cfg(target_os = "macos")]
+        {
+            self.close_diagnosis(cx);
+            self.refresh_accepted = false;
+        }
         self.apply_view_prefs(snapshot.preferences.values.get(RSS_VIEW_PREFS_KEY));
         self.last_error = None;
         self.load_error = false;
@@ -289,6 +320,8 @@ impl RssView {
 
     pub fn apply_event(&mut self, event: &ServiceEvent, cx: &mut Context<Self>) {
         let before = self.controller.selected_source.clone();
+        #[cfg(target_os = "macos")]
+        let epoch = self.controller.action_epoch;
         let changed = matches!(
             event,
             ServiceEvent::Agent(
@@ -327,6 +360,19 @@ impl RssView {
             _ => None,
         };
         let state_changed = self.controller.apply_event(event);
+        #[cfg(target_os = "macos")]
+        if state_changed {
+            if matches!(event, ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::Engine(
+                WsServerMsg::RssItemsChanged { source_id, .. }
+            ))) if self.controller.selected_source.as_deref() == Some(source_id))
+            {
+                self.load_error = false;
+            }
+            self.reconcile_diagnosis(cx);
+            if epoch != self.controller.action_epoch || self.controller.stale || changed {
+                self.refresh_accepted = false;
+            }
+        }
         let prefs_changed = match event {
             ServiceEvent::Agent(AgentEvent::PreferencesChanged(preferences)) => {
                 self.apply_view_prefs(preferences.values.get(RSS_VIEW_PREFS_KEY))
@@ -334,6 +380,8 @@ impl RssView {
             _ => false,
         };
         let refetch = before != self.controller.selected_source || changed;
+        #[cfg(target_os = "macos")]
+        let refetch = refetch || (!self.controller.stale && epoch != self.controller.action_epoch);
         if refetch {
             self.fetch_items(cx);
         }
@@ -456,6 +504,11 @@ impl RssView {
 
     pub fn mark_stale(&mut self, cx: &mut Context<Self>) {
         self.controller.mark_stale();
+        #[cfg(target_os = "macos")]
+        {
+            self.close_diagnosis(cx);
+            self.refresh_accepted = false;
+        }
         self.last_error = Some(self.t("localServiceDisconnected", cx).to_string());
         cx.notify();
     }
@@ -480,6 +533,8 @@ impl RssView {
                         this.load_error = true;
                         this.fail(cx);
                     }
+                    #[cfg(target_os = "macos")]
+                    this.reconcile_diagnosis(cx);
                     cx.notify();
                 }
             }) else {
@@ -548,6 +603,8 @@ impl RssView {
         self.controller.refresh_busy = true;
         let epoch = self.controller.action_epoch;
         let future = self.controller.refresh(id.clone());
+        #[cfg(target_os = "macos")]
+        let attempt = self.controller.selected_attempt();
         cx.notify();
         cx.spawn(async move |view, cx| {
             let result = future.await;
@@ -566,7 +623,14 @@ impl RssView {
                         this.fetch_items(cx);
                     }
                     Err(_) => this.fail(cx),
-                    Ok(_) => this.fetch_items(cx),
+                    Ok(_) => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            this.refresh_accepted =
+                                attempt.is_some() && this.controller.selected_attempt() == attempt;
+                        }
+                        this.fetch_items(cx);
+                    }
                 }
                 cx.notify();
             }) else {
@@ -807,6 +871,14 @@ impl RssView {
     }
 }
 
+fn source_icon(source: &RssSourceDto) -> FluxIcon {
+    match source.provider_id.as_str() {
+        FOLDER => FluxIcon::FolderOpen,
+        FTP | DAV | SFTP | FTPS => FluxIcon::Globe,
+        _ => FluxIcon::Rss,
+    }
+}
+
 fn display_name(source: &RssSourceDto) -> String {
     if source.name.trim().is_empty() {
         source.url.clone()
@@ -851,7 +923,25 @@ impl RssView {
         } else {
             30
         };
-        let mut parts = Vec::with_capacity(4);
+        let mut parts = Vec::with_capacity(6);
+        let provider = normalize_provider_id(&source.provider_id);
+        let label = match provider {
+            FOLDER => "rssFolderAuthorized",
+            FTP => "rssSourceFtp",
+            DAV if source
+                .url
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("davs:")) =>
+            {
+                "rssSourceDavs"
+            }
+            DAV => "rssSourceDav",
+            SFTP => "rssSourceSftp",
+            FTPS => "rssSourceFtps",
+            BUILTIN_PROVIDER_ID => "rssSourceFeed",
+            _ => "rssSourcePlugin",
+        };
+        parts.push(self.t(label, cx).to_string());
         if self.source_sort == SourceSortKey::UpdatedAt {
             if source.updated_at > 0 {
                 let (key, n) = fetch_age_label(now_unix_secs().saturating_sub(source.updated_at));
@@ -861,7 +951,14 @@ impl RssView {
                 parts.push(self.t("rssUpdatedNever", cx).to_string());
             }
         }
-        parts.push(self.with("rssEveryMinutes", &[("n", &interval.to_string())], cx));
+        if provider == FOLDER
+            && serde_json::from_str::<Value>(&source.provider_config)
+                .is_ok_and(|config| config.get("watch").and_then(Value::as_bool) == Some(true))
+        {
+            parts.push(self.t("rssWatch", cx).to_string());
+        } else {
+            parts.push(self.with("rssEveryMinutes", &[("n", &interval.to_string())], cx));
+        }
         if self.controller.refresh_busy
             && self.controller.selected_source.as_deref() == Some(&source.source_id)
         {
@@ -878,7 +975,15 @@ impl RssView {
                 &[("n", &source.fail_count.to_string())],
                 cx,
             ));
-            parts.push(source.last_error.clone());
+            #[cfg(target_os = "macos")]
+            parts.push(self.source_guidance(source, false, cx));
+            #[cfg(not(target_os = "macos"))]
+            parts.push(if directory_provider(provider) && provider != FOLDER {
+                self.t(editor::remote_error_key(&source.last_error), cx)
+                    .to_string()
+            } else {
+                source.last_error.clone()
+            });
         } else if source.last_success_at > 0 {
             let (key, n) = fetch_age_label(now_unix_secs().saturating_sub(source.last_success_at));
             let when = self.with(key, &[("n", &n.to_string())], cx);
@@ -1134,6 +1239,8 @@ impl RssView {
                     })),
             );
             let Some(id) = source_id.as_ref() else {
+                #[cfg(target_os = "macos")]
+                let menu = Self::transfer_menu(menu, &view, window, cx);
                 return menu;
             };
             let for_source =
@@ -1193,7 +1300,11 @@ impl RssView {
             SharedString::from(self.with("rssUnreadCount", &[("n", &count.to_string())], cx));
         let badge_id = SharedString::from(format!("rss-unread-{id}"));
         let synced_id = SharedString::from(format!("rss-synced-{id}"));
-        let synced = self.synced_tooltip(&source.source_id, cx);
+        let synced = if directory_provider(&source.provider_id) {
+            None
+        } else {
+            self.synced_tooltip(&source.source_id, cx)
+        };
         let (background, hover) = if selected {
             (extended.colors.nav_selected, extended.colors.nav_selected)
         } else {
@@ -1215,6 +1326,11 @@ impl RssView {
             .hover(move |style| style.bg(hover))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if this.controller.select_source(selected_id.as_ref()) {
+                    #[cfg(target_os = "macos")]
+                    {
+                        this.close_diagnosis(cx);
+                        this.refresh_accepted = false;
+                    }
                     this.fetch_items(cx);
                     cx.notify();
                 }
@@ -1251,13 +1367,15 @@ impl RssView {
                                 .child(Icon::new(FluxIcon::GripVertical).size(extended.icon.sm)),
                         )
                     })
-                    .child(Icon::new(FluxIcon::Rss).size(extended.icon.lg).text_color(
-                        if unhealthy {
-                            colors.destructive
-                        } else {
-                            nav_icon_color(selected, cx)
-                        },
-                    ))
+                    .child(
+                        Icon::new(source_icon(source))
+                            .size(extended.icon.lg)
+                            .text_color(if unhealthy {
+                                colors.destructive
+                            } else {
+                                nav_icon_color(selected, cx)
+                            }),
+                    )
                     .child(
                         v_flex()
                             .flex_1()
@@ -1351,6 +1469,9 @@ impl RssView {
             "too_small" => Some("rssReasonTooSmall"),
             "too_large" => Some("rssReasonTooLarge"),
             "dup_episode" => Some("rssReasonDupEpisode"),
+            #[cfg(target_os = "macos")]
+            "torrent_fetch_failed" => self.controller.creation_failure_key(&item),
+            #[cfg(not(target_os = "macos"))]
             "torrent_fetch_failed" => Some("rssReasonTorrentFetchFailed"),
             _ => None,
         };
@@ -1372,6 +1493,11 @@ impl RssView {
             && self.controller.task_status(&item).is_none();
         let group = SharedString::from(format!("rss-item-{source_id}-{guid}"));
         let status_id = SharedString::from(format!("rss-status-{source_id}-{guid}"));
+        let tone = task_missing.then_some(colors.destructive);
+        #[cfg(target_os = "macos")]
+        let badge = self.diagnostic_badge(status_id, status, tone, &item, cx);
+        #[cfg(not(target_os = "macos"))]
+        let badge = status_badge(status_id, status, tone, cx);
         let mut meta = Vec::new();
         if !date.is_empty() {
             meta.push(format!("{} · {date}", self.t("rssPublishedAt", cx)));
@@ -1447,16 +1573,7 @@ impl RssView {
             )
             .child(
                 // 状态列固定宽度，徽标靠左贴近条目内容；文字被截断时悬停看全文。
-                h_flex()
-                    .w(status_width)
-                    .flex_none()
-                    .min_w_0()
-                    .child(status_badge(
-                        status_id,
-                        status,
-                        task_missing.then_some(colors.destructive),
-                        cx,
-                    )),
+                h_flex().w(status_width).flex_none().min_w_0().child(badge),
             )
             .when(item.image_count > 0, |row| {
                 let label = self.t("rssViewImages", cx);
@@ -1755,6 +1872,10 @@ impl RssView {
             total_sources.to_string()
         };
         let has_any_sources = total_sources > 0 || !self.controller.sync.drafts().is_empty();
+        #[cfg(target_os = "macos")]
+        let transfer_button = Some(self.transfer_button(cx));
+        #[cfg(not(target_os = "macos"))]
+        let transfer_button = None::<AnyElement>;
         let show_active_bar = self.source_filter != SourceStatusFilter::All
             || self.source_sort != SourceSortKey::Manual;
         v_flex()
@@ -1772,6 +1893,8 @@ impl RssView {
                     .pb(spacing.sm)
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(caption.size)
                             .line_height(caption.line_height)
                             .font_weight(FontWeight::MEDIUM)
@@ -1783,6 +1906,7 @@ impl RssView {
                     .when(total_sources > 0, |bar| {
                         bar.child(self.render_source_sort_filter_button(cx))
                     })
+                    .children(transfer_button)
                     .child(Self::tool_button(
                         "rss-add-source",
                         self.t("rssAddSource", cx),
@@ -1954,10 +2078,19 @@ fn status_badge(
     tone: Option<Hsla>,
     cx: &App,
 ) -> Stateful<Div> {
+    status_badge_body(id, text.clone(), tone, cx)
+        .tooltip(move |window, cx| tooltip_view(text.clone(), window, cx))
+}
+
+fn status_badge_body(
+    id: SharedString,
+    text: SharedString,
+    tone: Option<Hsla>,
+    cx: &App,
+) -> Stateful<Div> {
     let theme = active_theme(cx);
     let tokens = theme.tokens();
     let caption = theme.extended().caption;
-    let full = text.clone();
     div()
         .id(id)
         .min_w_0()
@@ -1971,7 +2104,6 @@ fn status_badge(
         .line_height(caption.line_height)
         .font_weight(FontWeight::MEDIUM)
         .text_color(tone.unwrap_or(tokens.colors.muted_foreground))
-        .tooltip(move |window, cx| tooltip_view(full.clone(), window, cx))
         .child(text)
 }
 
@@ -1982,6 +2114,13 @@ fn transparent(color: Hsla) -> Hsla {
 impl Render for RssView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_sync(cx);
+        #[cfg(target_os = "macos")]
+        if std::mem::take(&mut self.refresh_accepted) {
+            let message = self.t("rssRefreshAccepted", cx);
+            window.defer(cx, move |window, cx| {
+                window.push_notification(toast::info(message), cx);
+            });
+        }
         let count = std::mem::take(&mut self.pending_new_items);
         if count > 0 {
             let message = self.with("rssItemsUpdated", &[("n", &count.to_string())], cx);
@@ -2091,12 +2230,23 @@ impl Render for RssView {
                 )
             });
         if let Some(source) = source {
-            let status = self.status_line(&source, cx);
             let title = SharedString::from(display_name(&source));
             let unhealthy = !source.last_error.is_empty();
+            #[cfg(target_os = "macos")]
+            let status = if unhealthy {
+                self.health_history(&source, cx)
+            } else {
+                self.status_line(&source, cx)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let status = self.status_line(&source, cx);
             let source_for_manage = source.clone();
             let source_for_delete = source.clone();
             let tooltip_title = title.clone();
+            #[cfg(target_os = "macos")]
+            let guidance = unhealthy.then(|| self.source_guidance(&source, true, cx));
+            #[cfg(not(target_os = "macos"))]
+            let guidance: Option<String> = None;
             main = main.child(
                 v_flex()
                     .flex_none()
@@ -2109,13 +2259,15 @@ impl Render for RssView {
                         h_flex()
                             .items_center()
                             .gap(tokens.spacing.sm)
-                            .child(Icon::new(FluxIcon::Rss).size(extended.icon.lg).text_color(
-                                if unhealthy {
-                                    colors.destructive
-                                } else {
-                                    colors.muted_foreground
-                                },
-                            ))
+                            .child(
+                                Icon::new(source_icon(&source))
+                                    .size(extended.icon.lg)
+                                    .text_color(if unhealthy {
+                                        colors.destructive
+                                    } else {
+                                        colors.muted_foreground
+                                    }),
+                            )
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -2124,6 +2276,7 @@ impl Render for RssView {
                                         div()
                                             .id("rss-selected-source-title")
                                             .truncate()
+                                            .text_ellipsis_middle()
                                             .text_size(tokens.typography.sm.size)
                                             .line_height(tokens.typography.sm.line_height)
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -2135,13 +2288,24 @@ impl Render for RssView {
                                     )
                                     .child(
                                         meta_text(cx)
-                                            .truncate()
+                                            .when(
+                                                !unhealthy || !cfg!(target_os = "macos"),
+                                                |line| line.truncate(),
+                                            )
                                             .font_features(tabular_numbers())
                                             .when(unhealthy, |this| {
                                                 this.text_color(colors.destructive)
                                             })
                                             .child(status),
-                                    ),
+                                    )
+                                    .when_some(guidance, |body, message| {
+                                        body.child(meta_text(cx).whitespace_normal().child(message))
+                                    })
+                                    .when(directory_provider(&source.provider_id), |body| {
+                                        body.child(
+                                            meta_text(cx).child(self.t("rssSourceLocalOnly", cx)),
+                                        )
+                                    }),
                             )
                             .child(Self::tool_button(
                                 "rss-manage",
@@ -2397,7 +2561,16 @@ impl Render for RssView {
                             FluxIcon::CircleAlert,
                             Some(colors.destructive),
                             self.t("rssEmptyError", cx),
-                            Some(self.t("rssEmptyErrorHint", cx)),
+                            Some(self.t(
+                                if source.provider_id == FOLDER {
+                                    "rssDirectoryFailed"
+                                } else if directory_provider(&source.provider_id) {
+                                    editor::remote_error_key(&source.last_error)
+                                } else {
+                                    "rssEmptyErrorHint"
+                                },
+                                cx,
+                            )),
                             cx,
                         )
                         .child(

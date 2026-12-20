@@ -7,38 +7,14 @@ pub(super) fn classify(message: &str) -> Finding {
         .rsplit_once(" [net:")
         .map(|(_, tail)| tail)
         .or_else(|| message.strip_prefix("[net:"));
-    let network = match tag {
-        Some("dns]") => Some("netDns"),
-        Some("refused]") => Some("netRefused"),
-        Some("connect-timeout]") => Some("netConnectTimeout"),
-        Some("unreachable]") => Some("netUnreachable"),
-        Some("reset]") => Some("netReset"),
-        Some("tls]") => Some("netTls"),
-        Some("timeout]") => Some("netTimeout"),
-        Some("interrupted]") => Some("netInterrupted"),
-        Some("stalled]") => Some("netStalled"),
-        Some("connect]") => Some("netConnect"),
-        _ => None,
-    };
-    if let Some(code) = network {
-        return fact(code, "network", "error", Some("settings"));
+    if let Some(finding) = tag
+        .and_then(|s| s.strip_suffix(']'))
+        .and_then(fluxdown_protocol::download_diagnostics::network_failure)
+    {
+        return finding;
     }
     if let Some(status) = http_status(message) {
-        let code = match status {
-            401 => "http401",
-            403 => "http403",
-            404 => "http404",
-            407 => "http407",
-            429 => "http429",
-            _ => "httpStatus",
-        };
-        let mut finding = if status == 407 {
-            fact(code, "network", "error", Some("settings"))
-        } else {
-            fact(code, "task", "error", None)
-        };
-        finding.value = Some(status.into());
-        return finding;
+        return fluxdown_protocol::download_diagnostics::http_failure(status);
     }
     if message.starts_with("checksum mismatch: ") {
         fact("checksumMismatch", "task", "error", None)

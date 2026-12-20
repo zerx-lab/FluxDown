@@ -102,6 +102,9 @@ import type {
   RssSourceDto,
   RssSourceIdParams,
   RssSourceInput,
+  RssExportResult,
+  RssTransferParams,
+  RssTransferResult,
   RssValidateRequest,
   RssValidateResponse,
   SelectionResolutionDto,
@@ -339,6 +342,8 @@ const fs = {
 };
 
 const rss = {
+  exportSources: () => call<RssExportResult>(METHOD.DAEMON_RSS_TRANSFER, { action: 'export' }),
+  transfer: (params: RssTransferParams) => call<RssTransferResult>(METHOD.DAEMON_RSS_TRANSFER, params),
   listSources: () => call<RssSourceDto[]>(METHOD.DAEMON_RSS_LIST_SOURCES),
   getItems: (params: RssSourceIdParams) =>
     call<RssItemDto[]>(METHOD.DAEMON_RSS_GET_ITEMS, params),
@@ -353,8 +358,9 @@ const rss = {
     call<OkResult>(METHOD.DAEMON_RSS_REFRESH_SOURCE, params),
   itemAction: (params: RssItemActionParams) =>
     call<OkResult>(METHOD.DAEMON_RSS_ITEM_ACTION, params),
-  validate: (params: RssValidateRequest) =>
-    call<RssValidateResponse>(METHOD.DAEMON_RSS_VALIDATE, params),
+  /** Remote directories require two 60-second scans plus a 2-second stability interval. */
+  validate: (params: RssValidateRequest, remoteDirectory = false) =>
+    call<RssValidateResponse>(METHOD.DAEMON_RSS_VALIDATE, params, remoteDirectory ? { timeoutMs: 135_000 } : undefined),
 };
 
 const plugin = {

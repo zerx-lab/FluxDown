@@ -114,6 +114,9 @@ pub async fn probe_task_meta(
         return ProbedMeta::default();
     }
 
+    if crate::subscription_local::remote_url(url) {
+        return ProbedMeta::default();
+    }
     // ftp:// — 使用现有 FTP 解析逻辑（FTP 无 HTTP 鉴权头语义，忽略 spec）
     if lower_prefix.starts_with("ftp://") {
         return probe_ftp_meta(url, file_name, proxy_config).await;

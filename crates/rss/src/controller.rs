@@ -32,13 +32,41 @@ impl SourceDrop {
     }
 }
 
+struct TaskState {
+    status: i32,
+    missing: bool,
+    #[cfg(target_os = "macos")]
+    created: String,
+}
+
+impl From<&fluxdown_protocol::TaskDto> for TaskState {
+    fn from(task: &fluxdown_protocol::TaskDto) -> Self {
+        Self {
+            status: task.status,
+            missing: task.file_missing,
+            #[cfg(target_os = "macos")]
+            created: task.created_at.clone(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+pub(crate) struct FailedItem {
+    epoch: u64,
+    source: String,
+    guid: String,
+    pub(crate) task: String,
+    pub(crate) created: String,
+}
+
 pub struct RssController {
     pub(crate) port: Arc<dyn RssPort>,
     pub(crate) sources: Vec<RssSourceDto>,
     pub(crate) queues: Vec<QueueDto>,
     /// 已安装插件快照：新建/编辑订阅时据此生成来源（provider）选项。
     pub(crate) plugins: Vec<PluginDto>,
-    pub(crate) tasks: HashMap<String, (i32, bool)>,
+    tasks: HashMap<String, TaskState>,
     /// 任务表仍在分页载入：`tasks` 只是占位，条目关联任务「不在表里」不代表已被删除。
     pub(crate) tasks_loading: bool,
     pub(crate) selected_source: Option<String>,
@@ -89,11 +117,13 @@ impl RssController {
     }
 
     fn absorb_snapshot(&mut self, snapshot: &DaemonSnapshot) {
+        #[cfg(target_os = "macos")]
+        self.reset_actions();
         self.tasks_loading = snapshot.task_total.is_some();
         self.tasks = snapshot
             .tasks
             .iter()
-            .map(|task| (task.task_id.clone(), (task.status, task.file_missing)))
+            .map(|task| (task.task_id.clone(), TaskState::from(task)))
             .collect();
         self.queues.clone_from(&snapshot.queues);
         self.plugins.clone_from(&snapshot.plugins);
@@ -102,6 +132,20 @@ impl RssController {
     }
 
     fn absorb_sources(&mut self, sources: &[RssSourceDto]) {
+        // An edited source can reuse the ID without retaining the old feed's items.
+        #[cfg(target_os = "macos")]
+        if let Some(id) = &self.selected_source
+            && let Some(old) = self.sources.iter().find(|s| &s.source_id == id)
+            && let Some(new) = sources.iter().find(|s| &s.source_id == id)
+            && (old.provider_id != new.provider_id
+                || old.provider_config != new.provider_config
+                || old.url != new.url)
+        {
+            self.items.clear();
+            self.selected.clear();
+            self.reset_actions();
+            self.invalidate_items();
+        }
         self.sources.clear();
         self.sources.extend_from_slice(sources);
         self.sources.sort_unstable_by(|left, right| {
@@ -198,15 +242,11 @@ impl RssController {
                 }
                 selected
             }
-            AgentEvent::Daemon(DaemonEvent::TaskChanged(task)) => {
-                let value = (task.status, task.file_missing);
-                self.tasks.insert(task.task_id.clone(), value) != Some(value)
-            }
+            AgentEvent::Daemon(DaemonEvent::TaskChanged(task)) => self.update_task(task),
             AgentEvent::Daemon(DaemonEvent::TasksChanged(tasks)) => {
                 let mut changed = false;
                 for task in tasks {
-                    let value = (task.status, task.file_missing);
-                    changed |= self.tasks.insert(task.task_id.clone(), value) != Some(value);
+                    changed |= self.update_task(task);
                 }
                 changed
             }
@@ -229,7 +269,7 @@ impl RssController {
             AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TasksSnapshot { tasks })) => {
                 self.tasks = tasks
                     .iter()
-                    .map(|task| (task.task_id.clone(), (task.status, task.file_missing)))
+                    .map(|task| (task.task_id.clone(), TaskState::from(task)))
                     .collect();
                 true
             }
@@ -242,8 +282,8 @@ impl RssController {
                 if *status == 4 && error_message == "deleted" {
                     self.tasks.remove(task_id).is_some()
                 } else if let Some(task) = self.tasks.get_mut(task_id) {
-                    let changed = task.0 != *status;
-                    task.0 = *status;
+                    let changed = task.status != *status;
+                    task.status = *status;
                     changed
                 } else {
                     false
@@ -255,9 +295,9 @@ impl RssController {
                 let mut changed = false;
                 for update in updates {
                     if let Some(task) = self.tasks.get_mut(&update.task_id)
-                        && task.1 != update.missing
+                        && task.missing != update.missing
                     {
-                        task.1 = update.missing;
+                        task.missing = update.missing;
                         changed = true;
                     }
                 }
@@ -499,10 +539,98 @@ impl RssController {
                     .contains(&format!("{}\0{}", item.source_id, item.guid)))
     }
 
+    fn update_task(&mut self, task: &fluxdown_protocol::TaskDto) -> bool {
+        if let Some(state) = self.tasks.get_mut(&task.task_id) {
+            #[cfg(target_os = "macos")]
+            if state.created != task.created_at {
+                *state = TaskState::from(task);
+                return true;
+            }
+            let changed = (state.status, state.missing) != (task.status, task.file_missing);
+            state.status = task.status;
+            state.missing = task.file_missing;
+            changed
+        } else {
+            self.tasks
+                .insert(task.task_id.clone(), TaskState::from(task));
+            true
+        }
+    }
+
     pub(crate) fn task_status(&self, item: &RssItemDto) -> Option<(i32, bool)> {
         (item.status == 1 && !item.task_id.is_empty())
-            .then(|| self.tasks.get(&item.task_id).copied())
+            .then(|| self.tasks.get(&item.task_id))
             .flatten()
+            .map(|task| (task.status, task.missing))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn creation_failure_key(&self, item: &RssItemDto) -> Option<&'static str> {
+        if item.status == 1 {
+            return None;
+        }
+        let source = self
+            .sources
+            .iter()
+            .find(|s| s.source_id == item.source_id)?;
+        Some(
+            if crate::provider::directory_provider(&source.provider_id) {
+                "rssDirectoryTaskFailed"
+            } else {
+                "rssReasonTorrentFetchFailed"
+            },
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn selected_attempt(&self) -> Option<(u64, i64, i64, i32)> {
+        let id = self.selected_source.as_ref()?;
+        let source = self.sources.iter().find(|source| &source.source_id == id)?;
+        Some((
+            self.revision,
+            source.last_fetch_at,
+            source.last_success_at,
+            source.fail_count,
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn failed_item(&self, item: &RssItemDto) -> Option<FailedItem> {
+        if self.stale
+            || self.loading
+            || self.tasks_loading
+            || item.status != 1
+            || self.selected_source.as_deref() != Some(&item.source_id)
+            || item.task_id.is_empty()
+        {
+            return None;
+        }
+        let task = self.tasks.get(&item.task_id)?;
+        (task.status == 4 && !task.created.is_empty()).then(|| FailedItem {
+            epoch: self.action_epoch,
+            source: item.source_id.clone(),
+            guid: item.guid.clone(),
+            task: item.task_id.clone(),
+            created: task.created.clone(),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn still_failed(&self, target: &FailedItem) -> bool {
+        !self.stale
+            && !self.tasks_loading
+            && self.action_epoch == target.epoch
+            && self.selected_source.as_deref() == Some(&target.source)
+            && self
+                .tasks
+                .get(&target.task)
+                .is_some_and(|task| task.status == 4 && task.created == target.created)
+            && self.items.iter().any(|item| {
+                item.source_id == target.source
+                    && item.guid == target.guid
+                    && item.status == 1
+                    && item.task_id == target.task
+            })
     }
     pub(crate) fn begin_action(&mut self, source_id: &str, guid: &str) -> bool {
         !self.stale
@@ -928,6 +1056,93 @@ mod tests {
         )));
         let recovered = controller.load_items().ok_or("expected reconnect load")?;
         assert!(controller.finish_load(&recovered.source_id, recovered.revision, Ok(json!([]))));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn directory_creation_failure_is_not_a_torrent_or_task_error() -> Result<(), serde_json::Error>
+    {
+        let mut snapshot = snapshot()?;
+        snapshot.daemon.rss_sources[0].provider_id = crate::provider::DAV.into();
+        let mut controller = RssController::new(Arc::new(Port));
+        controller.replace_snapshot(&snapshot);
+        let mut row = item("a", "guid", "File", 1, 0, "");
+        row.reason = "torrent_fetch_failed".into();
+        assert_eq!(
+            controller.creation_failure_key(&row),
+            Some("rssDirectoryTaskFailed")
+        );
+        assert!(controller.failed_item(&row).is_none());
+        row.source_id = "b".into();
+        assert_eq!(
+            controller.creation_failure_key(&row),
+            Some("rssReasonTorrentFetchFailed")
+        );
+        row.status = 1;
+        assert!(controller.creation_failure_key(&row).is_none());
+        assert!(controller.failed_item(&row).is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn source_identity_not_polling_controls_diagnosis_lifetime() -> Result<(), serde_json::Error> {
+        let mut snapshot = snapshot()?;
+        snapshot.daemon.tasks.push(task(4)?);
+        let mut controller = RssController::new(Arc::new(Port));
+        controller.replace_snapshot(&snapshot);
+        controller
+            .items
+            .push(item("a", "guid", "Linked", 1, 1, "task"));
+        let target = controller
+            .failed_item(&controller.items[0])
+            .expect("linked");
+        let sources = &mut snapshot.daemon.rss_sources;
+        let requested = controller.selected_attempt();
+        sources[0].last_success_at = 42;
+        controller.absorb_sources(sources);
+        assert_ne!(controller.selected_attempt(), requested);
+        assert!(controller.still_failed(&target));
+        sources[0].url = "https://example.org/replacement".into();
+        controller.absorb_sources(sources);
+        assert!(!controller.still_failed(&target));
+        assert!(controller.items.is_empty());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn diagnosis_cannot_follow_a_replaced_task_or_item() -> Result<(), serde_json::Error> {
+        let mut snapshot = snapshot()?;
+        snapshot.daemon.tasks.push(task(4)?);
+        let mut controller = RssController::new(Arc::new(Port));
+        controller.replace_snapshot(&snapshot);
+        let mut row = item("a", "guid", "Linked", 1, 0, "task");
+        assert!(controller.failed_item(&row).is_none());
+        row.status = 1;
+        let target = controller.failed_item(&row).expect("failed task");
+        controller.items.push(row);
+        assert!(controller.still_failed(&target));
+        controller.items[0].guid = "replacement".into();
+        assert!(!controller.still_failed(&target));
+        controller.items[0].guid = "guid".into();
+        controller.apply_event(&progress(3, ""));
+        assert!(!controller.still_failed(&target));
+        let mut replacement = task(4)?;
+        replacement.created_at = "2".into();
+        controller.apply_event(&ServiceEvent::Agent(AgentEvent::Daemon(
+            DaemonEvent::TaskChanged(replacement),
+        )));
+        assert!(!controller.still_failed(&target));
+        let current = controller
+            .failed_item(&controller.items[0])
+            .expect("replacement");
+        controller.mark_stale();
+        assert!(!controller.still_failed(&current));
+        controller.replace_snapshot(&snapshot);
+        controller.apply_event(&progress(4, "deleted"));
+        assert!(controller.failed_item(&controller.items[0]).is_none());
         Ok(())
     }
 

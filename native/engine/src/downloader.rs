@@ -2882,12 +2882,11 @@ async fn resolve_file_info_once(
     let head_sha256 = head_result
         .as_ref()
         .and_then(|result| result.as_ref().ok())
-        .and_then(|r| {
-            crate::download_manager::content_reuse::response_sha256(r.status(), r.headers(), true)
-        });
-    let get_sha256 = get_result.as_ref().ok().and_then(|r| {
-        crate::download_manager::content_reuse::response_sha256(r.status(), r.headers(), false)
-    });
+        .and_then(|r| crate::file_hash::digest::response_sha256(r.status(), r.headers(), true));
+    let get_sha256 = get_result
+        .as_ref()
+        .ok()
+        .and_then(|r| crate::file_hash::digest::response_sha256(r.status(), r.headers(), false));
     // Extract HEAD response (if successful)
     let mut head_status_desc = String::new();
     let head_data = match head_result {
@@ -3292,8 +3291,7 @@ async fn resolve_file_info_plain_get_fallback(
 
     let final_url = resp.url().clone();
     let headers = resp.headers().clone();
-    let sha256 =
-        crate::download_manager::content_reuse::response_sha256(resp.status(), &headers, false);
+    let sha256 = crate::file_hash::digest::response_sha256(resp.status(), &headers, false);
     // 只读响应头，立即 drop response——绝不读取 body，避免消耗一次性 token
     // 或对配额受限的连接造成额外压力。真正的下载阶段会重新发起独立请求。
     drop(resp);
@@ -3474,11 +3472,7 @@ fn held_file_info(url: &str, spec: &RequestSpec, resp: &reqwest::Response) -> Fi
         etag: header_text(reqwest::header::ETAG),
         last_modified: header_text(reqwest::header::LAST_MODIFIED),
         content_encoding_compressed,
-        sha256: crate::download_manager::content_reuse::response_sha256(
-            resp.status(),
-            headers,
-            false,
-        ),
+        sha256: crate::file_hash::digest::response_sha256(resp.status(), headers, false),
     }
 }
 
@@ -4251,14 +4245,14 @@ pub const TEMP_EXT: &str = ".fdownloading";
 /// 崩溃于占名与 rename 之间会遗留 0 字节占位孤儿:后续重试的 dedup 视其
 /// 为已占自动换名,属可接受的罕见崩溃残留。
 pub(crate) async fn claim_rename(src: &Path, dst: &Path) -> std::io::Result<()> {
-    claim_rename_checked(src, dst, &mut None).await
+    claim_rename_checked(src, dst, &mut None).await.map(|_| ())
 }
 
 pub(crate) async fn claim_rename_checked(
     src: &Path,
     dst: &Path,
     verified: &mut Option<crate::file_hash::VerifiedFile>,
-) -> std::io::Result<()> {
+) -> std::io::Result<Option<(String, u64)>> {
     tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -4271,7 +4265,14 @@ pub(crate) async fn claim_rename_checked(
         match tokio::task::spawn_blocking(move || {
             let result = version
                 .recheck_stage(&src)
-                .and_then(|()| std::fs::rename(src, dst));
+                .and_then(|()| std::fs::rename(src, &dst))
+                .map(|()| match version.published_version(&dst) {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(error) => {
+                        tracing::debug!(%error,"cannot bind renamed output");
+                        None
+                    }
+                });
             (result, version)
         })
         .await
@@ -4283,10 +4284,10 @@ pub(crate) async fn claim_rename_checked(
             Err(error) => Err(std::io::Error::other(error)),
         }
     } else {
-        tokio::fs::rename(src, dst).await
+        tokio::fs::rename(src, dst).await.map(|()| None)
     };
     match renamed {
-        Ok(()) => Ok(()),
+        Ok(snapshot) => Ok(snapshot),
         Err(e) => {
             if let Err(cleanup_error) = tokio::fs::remove_file(dst).await
                 && cleanup_error.kind() != std::io::ErrorKind::NotFound
@@ -6192,6 +6193,7 @@ async fn run_download_inner(
     // Only a confirmed checksum mismatch can invalidate the checkpoint, and
     // only if the path still names the file whose digest was read.
     let mut staged_hash = None;
+    let mut index_hash = None;
     let mut staged_version = None;
     if !p.checksum.is_empty() {
         log_info!(
@@ -6264,11 +6266,12 @@ async fn run_download_inner(
                     staged_hash.as_deref().zip(staged_version.as_ref()),
                 )
                 .await?;
-            if let Some((digest, version)) = stage
-                && staged_version.is_none()
-            {
-                if reuse.record_sha256 {
-                    staged_hash = Some(crate::file_hash::hash_spec(HashAlgorithm::Sha256, &digest));
+            if let Some((digest, version)) = stage {
+                let hash = crate::file_hash::hash_spec(HashAlgorithm::Sha256, &digest);
+                if reuse.record_sha256 && staged_hash.is_none() {
+                    staged_hash = Some(hash);
+                } else {
+                    index_hash = Some(hash);
                 }
                 staged_version = Some(version);
             }
@@ -6361,13 +6364,13 @@ async fn run_download_inner(
     // 再失败(占名与删除间被并发写者抢占)回落到既有 re-dedup 换名环。
     let mut overwrite_attempted = false;
     let mut attempt = 0u32;
-    let (final_dest, finalize_lease) = loop {
+    let (final_dest, finalize_lease, published) = loop {
         let dst = save_dir.join(&chosen);
         publication.ensure_not_moving(&dst).await?;
         match claim_rename_checked(temp_path, &dst, &mut staged_version).await {
-            Ok(()) => {
+            Ok(snapshot) => {
                 let lease = (!html_only).then(|| publication.protect_intermediate(dst.clone()));
-                break (dst, lease);
+                break (dst, lease, snapshot);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 attempt += 1;
@@ -6459,8 +6462,8 @@ async fn run_download_inner(
         *preserve = false;
     }
     // Publish the hash only when the file it describes has been installed.
-    if let Some(hash) = staged_hash
-        && let Err(error) = p.db.set_task_file_hash(&p.task_id, &hash).await
+    if let Some(hash) = &staged_hash
+        && let Err(error) = p.db.set_task_file_hash(&p.task_id, hash).await
     {
         crate::logger::report_warning("http-download", "record verified file hash", &error);
     }
@@ -6526,6 +6529,11 @@ async fn run_download_inner(
             }
         };
         apply_server_mtime(&final_dest, &last_modified, &p.task_id).await;
+    }
+    if let (Some(hash), Some(version)) = (index_hash.or(staged_hash), published)
+        && let Err(error) = p.db.stage_verified_output(&p.task_id, &hash, version).await
+    {
+        crate::logger::report_warning("http-download", "stage verified output", &error);
     }
 
     Ok(HttpOutput {

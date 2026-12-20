@@ -45,6 +45,60 @@ export function validFinding(item: Finding, task = true) {
   return !spec.metric || value !== undefined
 }
 
+const feedErrors = ['feedMissing', 'feedInvalid', 'feedUnsupported', 'feedLimit', 'feedUnsafe', 'feedUnknown']
+const previewStatuses = new Set([401, 403, 404, 407, 429])
+
+const healthNetwork: Record<string, string> = {
+  dns: 'netDns', refused: 'netRefused', 'connect-timeout': 'netConnectTimeout',
+  unreachable: 'netUnreachable', reset: 'netReset', tls: 'netTls', timeout: 'netTimeout',
+  interrupted: 'netInterrupted', stalled: 'netStalled', connect: 'netConnect',
+}
+
+/** Only engine-owned evidence, never status numbers or tags extracted from error messages. */
+export function subscriptionFinding(evidence: string): Finding | undefined {
+  if (/^rss-health:http:[45][0-9]{2}$/.test(evidence)) {
+    const value = Number(evidence.slice(-3))
+    if (value === 407) return { code: 'http407', layer: 'network', level: 'error', action: 'settings', value }
+    return { code: previewStatuses.has(value) ? `http${value}` : 'httpStatus', layer: 'task', level: 'error', value }
+  }
+  const prefix = 'rss-health:network:'
+  if (evidence.startsWith(prefix)) {
+    const tag = evidence.slice(prefix.length)
+    const code = Object.hasOwn(healthNetwork, tag) ? healthNetwork[tag] : undefined
+    return code ? { code, layer: 'network', level: 'error', action: 'settings' } : undefined
+  }
+  switch (evidence) {
+    case 'rss-health:invalid': return { code: 'feedInvalid', layer: 'protocol', level: 'error' }
+    case 'rss-health:limit': return { code: 'feedLimit', layer: 'protocol', level: 'error' }
+    case 'rss-health:unsafe': return { code: 'feedUnsafe', layer: 'protocol', level: 'error' }
+    case 'rss-health:unknown': return { code: 'feedUnknown', layer: 'protocol', level: 'error' }
+    default: return undefined
+  }
+}
+
+export interface PreviewGuidance {
+  code: string
+  guide: string
+  value?: number
+}
+
+/** A preview has no task or host probe. Accept only exact transport facts or feed errors. */
+export function previewGuidance(item?: Finding): PreviewGuidance {
+  const unknown = { code: 'feedUnknown', guide: 'feedUnknown' }
+  if (!item || item.level !== 'error') return unknown
+  const { code, layer, value, action } = item
+  if (feedErrors.includes(code)) {
+    return layer === 'protocol' && action === undefined && value === undefined ? { code, guide: code } : unknown
+  }
+  if (!validFinding(item) || action !== (layer === 'network' ? 'settings' : undefined)) return unknown
+  if (code.startsWith('net') && value === undefined) return { code, guide: 'previewNetwork' }
+  if (value === undefined || !code.startsWith('http')) return unknown
+  if (previewStatuses.has(value)) {
+    return code === `http${value}` ? { code, guide: `previewHttp${value}`, value } : unknown
+  }
+  return code === 'httpStatus' ? { code, guide: value >= 500 ? 'previewHttpServer' : 'previewHttpStatus', value } : unknown
+}
+
 export function sampleDelay(received: number, now: number) {
   return now < received ? 0 : Math.max(0, received + 30_000 - now)
 }

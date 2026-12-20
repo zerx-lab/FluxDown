@@ -4,6 +4,9 @@
 import { call } from '../client';
 import { METHOD } from '../protocol';
 import type {
+  SubscriptionCredentialParams,
+  SubscriptionCredentialResult,
+  SubscriptionFolder,
   AssistantAskParams,
   AssistantAskResult,
   AssistantClearedSessions,
@@ -456,6 +459,11 @@ const platform = {
 };
 
 export const agent = {
+  subscription: {
+    folders: () => call<{ folders: SubscriptionFolder[]; remoteDirectories?: boolean }>(METHOD.AGENT_SUBSCRIPTION_FOLDERS, {}),
+    credential: (params: SubscriptionCredentialParams) =>
+      call<SubscriptionCredentialResult>(METHOD.AGENT_SUBSCRIPTION_CREDENTIAL, params),
+  },
   session,
   auth,
   profile,

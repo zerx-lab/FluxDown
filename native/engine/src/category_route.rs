@@ -1689,7 +1689,7 @@ mod tests {
                 "other",
                 (aliased_dir, name),
                 7,
-                &format!("sha256={}", "0".repeat(64)),
+                (&format!("sha256={}", "0".repeat(64)), None),
                 crate::file_exists::ExistsDecision::None,
                 &tokio_util::sync::CancellationToken::new(),
             )

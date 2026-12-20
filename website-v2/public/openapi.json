@@ -2262,7 +2262,7 @@
           "rss"
         ],
         "summary": "验证订阅地址",
-        "description": "获取并验证 RSS 内容，不创建订阅。\n抓取失败时仍返回 HTTP 200，具体原因通过响应中的 `error` 字段提供。",
+        "description": "获取并验证 RSS 内容，不创建订阅。\n支持发现的主机设置 `discover=true` 时可从网页查找订阅地址。返回非空 `candidates` 时，\n选择一项作为 `url`，以原网页为 `discoveryPage` 再次验证，成功后保存响应中的 `url`。\n抓取失败仍返回 HTTP 200，`error` 非空，`finding` 可提供脱敏诊断。",
         "operationId": "api_validate_rss_feed",
         "requestBody": {
           "content": {
@@ -5112,6 +5112,40 @@
           }
         }
       },
+      "Finding": {
+        "type": "object",
+        "description": "One observation; unknown codes must not be interpreted as a successful check.",
+        "required": [
+          "code",
+          "layer",
+          "level"
+        ],
+        "properties": {
+          "action": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "code": {
+            "type": "string"
+          },
+          "layer": {
+            "type": "string"
+          },
+          "level": {
+            "type": "string"
+          },
+          "value": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "GroupDto": {
         "type": "object",
         "description": "任务组信息（`GET /api/v1/groups` 响应元素）。\n\n# Examples\n",
@@ -6782,6 +6816,26 @@
           }
         }
       },
+      "RssFeedCandidate": {
+        "type": "object",
+        "description": "A page declaration, not yet verified as a feed.",
+        "required": [
+          "title",
+          "url",
+          "sameOrigin"
+        ],
+        "properties": {
+          "sameOrigin": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
       "RssItemActionRequest": {
         "type": "object",
         "description": "对条目执行手动操作（`POST /api/v1/rss/{id}/items/action`）。\n\nguid 走请求体而不是路径段：真实 feed 的 guid 常常就是一整条 URL，\n塞进路径要双重编码，且被反向代理规范化后会静默改写。",
@@ -6899,6 +6953,17 @@
             "format": "int32",
             "description": "只读：连续失败次数（驱动指数退避）。"
           },
+          "healthCode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Read-only built-in feed diagnosis, separate from the human-readable error."
+          },
+          "includeExisting": {
+            "type": "boolean",
+            "description": "首次成功抓取也按过滤规则处理已有条目。"
+          },
           "includePattern": {
             "type": "string",
             "description": "包含关键词（`|` = 或，空格 = 且；空 = 不过滤）。"
@@ -7015,6 +7080,17 @@
           "cookies": {
             "type": "string"
           },
+          "discover": {
+            "type": "boolean",
+            "description": "Opt in to HTML discovery during this preview only."
+          },
+          "discoveryPage": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Original page when verifying a selected candidate. Never persisted."
+          },
           "providerConfig": {
             "type": "string",
             "description": "provider 专属配置 JSON；缺省为空。"
@@ -7025,6 +7101,12 @@
           },
           "proxyUrl": {
             "type": "string"
+          },
+          "sourceId": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "url": {
             "type": "string"
@@ -7044,6 +7126,13 @@
           "error"
         ],
         "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RssFeedCandidate"
+            },
+            "description": "Nonempty means selection is required before saving."
+          },
           "error": {
             "type": "string",
             "description": "无错误时为空。"
@@ -7051,6 +7140,16 @@
           "feedTitle": {
             "type": "string",
             "description": "feed 标题（供回填订阅名）。"
+          },
+          "finding": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Finding"
+              }
+            ]
           },
           "items": {
             "type": "array",

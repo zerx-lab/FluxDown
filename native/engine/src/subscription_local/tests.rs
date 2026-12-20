@@ -1,0 +1,162 @@
+use super::{Db, FOLDER, FTP, ftp_child};
+use crate::rss::model::RssSourceInfo;
+type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+
+async fn legacy_login_upgrades_only_existing_roots(db: &Db) -> Result {
+    use chacha20poly1305::{
+        XNonce,
+        aead::{Aead, Payload},
+    };
+    let root = "ftp://example.org/pub/";
+    let id = uuid::Uuid::new_v4().to_string();
+    let nonce = rand::random::<[u8; 24]>();
+    let cipher = db.subscriptions.cipher(true)?;
+    let encrypted = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                aad: format!("{id}:ftp://example.org").as_bytes(),
+                msg: br#"["user","password"]"#,
+            },
+        )
+        .map_err(|_| "fixture encryption")?;
+    sqlx::query("INSERT INTO subscription_logins(id,sealed,expires) VALUES($1,$2,0)")
+        .bind(&id)
+        .bind(format!("{}{}", hex::encode(nonce), hex::encode(encrypted)))
+        .execute(db.pool())
+        .await?;
+    let source = RssSourceInfo {
+        source_id: uuid::Uuid::new_v4().to_string(),
+        provider_id: FTP.into(),
+        provider_config: serde_json::json!({"credentialRef":id}).to_string(),
+        url: root.into(),
+        ..Default::default()
+    };
+    db.insert_rss_source(&source).await?;
+    assert!(db.login(&id, "ftp://example.org/private/").await.is_err());
+    let (first, second) = tokio::join!(db.login(&id, root), db.login(&id, root));
+    assert_eq!(first?.0, "user");
+    assert_eq!(second?.0, "user");
+    assert!(db.login(&id, "ftp://example.org/private/").await.is_err());
+    assert_eq!(db.login(&id, root).await?.1, "password");
+    db.delete_rss_source(&source.source_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_login_sqlite() -> Result {
+    let work = tempfile::tempdir()?;
+    let db = Db::open(work.path()).await?;
+    db.subscriptions.initialize(work.path());
+    legacy_login_upgrades_only_existing_roots(&db).await?;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn legacy_login_postgres() -> Result {
+    let work = tempfile::tempdir()?;
+    let db = Db::connect(&std::env::var("PG_TEST_URL")?).await?;
+    db.subscriptions.initialize(work.path());
+    legacy_login_upgrades_only_existing_roots(&db).await?;
+    db.close().await;
+    Ok(())
+}
+
+#[test]
+fn ftp_scope_uses_canonical_immediate_child() {
+    let directory = "FTP://Example.org:21/pub/";
+    assert!(ftp_child(directory, "ftp://example.org/pub/a%20file.zip"));
+    assert!(!ftp_child(directory, "ftp://example.org/pub/private/a"));
+    assert!(!ftp_child(directory, "ftp://example.org:22/pub/a"));
+    assert!(!ftp_child(directory, "ftp://example.org/pub/../a"));
+}
+#[tokio::test]
+async fn credential_is_origin_bound_and_collected_after_last_source() -> Result {
+    let work = tempfile::tempdir()?;
+    let db = Db::open(work.path()).await?;
+    db.subscriptions.initialize(work.path());
+    let url = "ftp://example.org/files/";
+    let id = db
+        .store_subscription_login(url, "account".into(), "secret-test".into())
+        .await?;
+    let sealed: String = sqlx::query_scalar("SELECT sealed FROM subscription_logins")
+        .fetch_one(db.pool())
+        .await?;
+    assert!(!sealed.contains("secret-test"));
+    assert!(
+        db.login(&id, "ftp://other.example.org/files/")
+            .await
+            .is_err()
+    );
+    let source = RssSourceInfo {
+        source_id: "ftp".into(),
+        provider_id: FTP.into(),
+        provider_config: serde_json::json!({"credentialRef":id}).to_string(),
+        url: url.into(),
+        ..Default::default()
+    };
+    db.insert_rss_source(&source).await?;
+    assert_eq!(db.login(&id, url).await?.0, "account");
+    db.delete_rss_source("ftp").await?;
+    assert!(db.login(&id, url).await.is_err());
+    db.close().await;
+    Ok(())
+}
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[tokio::test]
+async fn folder_is_private_until_saved_and_revocation_stops_reads() -> Result {
+    let root = tempfile::tempdir()?;
+    let base = root.path().canonicalize()?;
+    let data = base.join("data");
+    let input = base.join("input");
+    let output = base.join("output");
+    for path in [&data, &input, &output] {
+        std::fs::create_dir(path)?;
+    }
+    std::fs::write(
+        input.join("links.txt"),
+        "https://example.org/file.zip\nhttps://example.org/file.zip\n",
+    )?;
+    let db = Db::open(&data).await?;
+    db.subscriptions.initialize(&data);
+    let session = uuid::Uuid::new_v4().to_string();
+    let grant = db
+        .authorize_subscription(
+            input.display().to_string(),
+            output.display().to_string(),
+            &session,
+        )
+        .await?;
+    let url = format!("folder://{}", grant.id);
+    assert!(db.subscription_folders().await?.is_empty());
+    assert!(
+        db.preview_folder(&url, "{}", &uuid::Uuid::new_v4().to_string(), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.check_subscription(FOLDER, &url, "{}", Some("/wrong"), &session, None)
+            .await
+            .is_err()
+    );
+    let feed = db.preview_folder(&url, "{}", &session, None).await?;
+    assert_eq!(feed.items.len(), 1);
+    assert_eq!(feed.items[0].title, "file.zip");
+    db.insert_rss_source(&RssSourceInfo {
+        source_id: "folder".into(),
+        provider_id: FOLDER.into(),
+        url: url.clone(),
+        save_dir: grant.save_dir,
+        ..Default::default()
+    })
+    .await?;
+    assert!(!db.discard_subscription_draft(&grant.id, &session).await?);
+    assert_eq!(db.subscription_folders().await?.len(), 1);
+    assert!(db.revoke_subscription(&grant.id, &session).await?);
+    assert!(db.preview_folder(&url, "{}", &session, None).await.is_err());
+    assert!(input.join("links.txt").exists());
+    db.close().await;
+    Ok(())
+}

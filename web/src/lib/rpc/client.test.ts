@@ -441,6 +441,19 @@ describe('RPC connection lifecycle', () => {
     expect(rpcStore.peek().connection.phase).toBe('ready')
   })
 
+  test('a remote directory can finish its second scan after an ordinary feed has timed out', async () => {
+    const ws = start()
+    await ready(ws)
+    const feed = rpc.daemon.rss.validate({ url: 'https://host/feed' }).catch((error: unknown) => error)
+    const remote = rpc.daemon.rss.validate({ url: 'davs://host/files/', providerId: 'fluxdown.dav' }, true)
+      .catch((error: unknown) => error)
+    jest.advanceTimersByTime(32_000)
+    expect(await feed).toMatchObject({ data: { code: 'timeout' } })
+    const response = { url: 'davs://host/files/', feedTitle: 'files', items: [], error: '' }
+    ws.reply(METHOD.DAEMON_RSS_VALIDATE, response)
+    expect(await remote).toEqual(response)
+  })
+
   test('re-download still accepts a recreation receipt after the normal RPC deadline', async () => {
     const ws = start()
     await ready(ws)

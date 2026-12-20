@@ -7,6 +7,11 @@
 use std::io::Read;
 use std::path::Path;
 
+mod completion;
+pub(crate) mod digest;
+mod index;
+mod worker;
+
 /// 支持的摘要算法。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashAlgorithm {
@@ -125,9 +130,14 @@ impl FileHashOutcome {
             return Err(FileHashError::Stale);
         }
         // Keep the original file handle alive through the conditional update.
-        let _verified = tokio::task::spawn_blocking(move || {
+        let (_verified, version) = tokio::task::spawn_blocking(move || {
             verified.recheck(&path)?;
-            Ok::<_, FileHashError>(verified)
+            let version = match verified.output_version() {
+                Ok(version) => Some(version),
+                Err(FileHashError::NotEligible) => None,
+                Err(error) => return Err(error),
+            };
+            Ok::<_, FileHashError>((verified, version))
         })
         .await
         .map_err(|error| FileHashError::Failed(format!("hash identity check failed: {error}")))??;
@@ -140,10 +150,14 @@ impl FileHashOutcome {
                 &self.completed_at,
                 (&self.save_dir, &self.file_name),
                 spec,
+                version.as_ref(),
             )
             .await
             .map_err(|error| FileHashError::Failed(format!("{error:#}")))?;
-        updated.then_some(()).ok_or(FileHashError::Stale)
+        if !updated {
+            return Err(FileHashError::Stale);
+        }
+        Ok(())
     }
 }
 
@@ -167,6 +181,8 @@ pub(crate) fn hash_file(
 pub(crate) struct VerifiedFile {
     file: std::fs::File,
     version: std::fs::Metadata,
+    // Manual hashing may follow a link, but that digest cannot bind an output.
+    via_link: bool,
     // std's Windows Metadata omits ChangeTime. Capture it before reading,
     // not from the still-open handle after the candidate may have changed.
     #[cfg(windows)]
@@ -178,17 +194,19 @@ pub(crate) fn hash_verified_file(
     algorithm: HashAlgorithm,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<(String, VerifiedFile), FileHashError> {
-    let before = std::fs::metadata(path).map_err(|error| {
+    let stat_error = |error: std::io::Error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             FileHashError::NotEligible
         } else {
             hash_io_error("stat", path, error)
         }
-    })?;
-    if !before.is_file() {
-        return Err(FileHashError::NotEligible);
+    };
+    let mut before = std::fs::symlink_metadata(path).map_err(stat_error)?;
+    let via_link = is_link(&before);
+    if via_link {
+        before = std::fs::metadata(path).map_err(stat_error)?;
     }
-    let verified = VerifiedFile::open(path, &before)?;
+    let verified = VerifiedFile::open(path, &before, via_link)?;
     let file = &verified.file;
     let hash = match algorithm {
         HashAlgorithm::Md5 => digest_reader::<md5::Md5>(file, &is_cancelled),
@@ -200,7 +218,89 @@ pub(crate) fn hash_verified_file(
     Ok((hash, verified))
 }
 
+/// Capture an output binding without reading the file's contents.
+pub(crate) fn output_version(path: &Path) -> Result<(String, u64), FileHashError> {
+    VerifiedFile::capture(path)?.output_version()
+}
+
+fn is_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.is_symlink()
+}
+
 impl VerifiedFile {
+    fn output_sha256(&self, is_cancelled: impl Fn() -> bool) -> Result<String, FileHashError> {
+        digest_reader::<sha2::Sha256>((&self.file).take(self.len()), &is_cancelled)
+    }
+
+    /// After publishing a verified staging file, bind the digest to its new
+    /// change time only if the destination still names the pinned object.
+    pub(crate) fn published_version(&self, path: &Path) -> Result<(String, u64), FileHashError> {
+        if self.via_link {
+            return Err(FileHashError::NotEligible);
+        }
+        let published = Self::capture(path)?;
+        let original = self
+            .persistent_version()
+            .ok_or(FileHashError::NotEligible)?;
+        let current = published
+            .persistent_version()
+            .ok_or(FileHashError::NotEligible)?;
+        if !original.same_after_rename(&current) {
+            return Err(FileHashError::Stale);
+        }
+        published.output_version()
+    }
+
+    /// Bind to the snapshot taken *before* hashing, never to a newly sampled
+    /// version that could have been written after the digest was computed.
+    pub(crate) fn output_version(&self) -> Result<(String, u64), FileHashError> {
+        if self.via_link || !self.version.is_file() {
+            return Err(FileHashError::NotEligible);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if self.version.nlink() != 1 {
+                return Err(FileHashError::NotEligible);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let info = windows_file_info(&self.file)
+                .map_err(|error| FileHashError::Failed(error.to_string()))?;
+            if info.nNumberOfLinks != 1 {
+                return Err(FileHashError::NotEligible);
+            }
+        }
+        let stamp = self
+            .persistent_version()
+            .ok_or(FileHashError::NotEligible)?;
+        match &stamp {
+            PersistentFileVersion::Unix { inode: 0, .. }
+            | PersistentFileVersion::Unix {
+                changed: (0, 0), ..
+            }
+            | PersistentFileVersion::Windows {
+                identity: (_, 0, 0),
+                ..
+            }
+            | PersistentFileVersion::Windows { changed: 0, .. } => {
+                return Err(FileHashError::NotEligible);
+            }
+            _ => {}
+        }
+        let key = serde_json::to_string(&stamp)
+            .map_err(|error| FileHashError::Failed(error.to_string()))?;
+        Ok((key, stamp.len()))
+    }
+
     #[cfg(feature = "bt")]
     pub(crate) fn handle(&self) -> &std::fs::File {
         &self.file
@@ -225,12 +325,36 @@ impl VerifiedFile {
         }
     }
 
-    fn open(path: &Path, before: &std::fs::Metadata) -> Result<Self, FileHashError> {
-        let file = std::fs::File::open(path).map_err(|error| hash_io_error("open", path, error))?;
+    fn open(
+        path: &Path,
+        before: &std::fs::Metadata,
+        via_link: bool,
+    ) -> Result<Self, FileHashError> {
+        if !before.is_file() {
+            return Err(FileHashError::NotEligible);
+        }
+        let mut options = std::fs::File::options();
+        options.read(true);
+        if !via_link {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+        }
+        let file = options
+            .open(path)
+            .map_err(|error| hash_io_error("open", path, error))?;
         let version = file
             .metadata()
             .map_err(|error| hash_io_error("stat", path, error))?;
-        if !same_file_version(before, &version) {
+        if is_link(&version) || !same_file_version(before, &version) {
             return Err(FileHashError::Stale);
         }
         Ok(Self {
@@ -239,16 +363,17 @@ impl VerifiedFile {
                 .map_err(|error| hash_io_error("identify", path, error))?,
             file,
             version,
+            via_link,
         })
     }
 
     pub(crate) fn capture(path: &Path) -> Result<Self, FileHashError> {
         let before =
             std::fs::symlink_metadata(path).map_err(|error| hash_io_error("stat", path, error))?;
-        if !before.is_file() {
+        if is_link(&before) {
             return Err(FileHashError::NotEligible);
         }
-        let captured = Self::open(path, &before)?;
+        let captured = Self::open(path, &before, false)?;
         captured
             .recheck_stage(path)
             .map_err(|error| hash_io_error("identify", path, error))?;
@@ -267,7 +392,7 @@ impl VerifiedFile {
     /// happens to resolve to the file we observed.
     pub(crate) fn recheck_stage(&self, path: &Path) -> std::io::Result<()> {
         let current = std::fs::symlink_metadata(path)?;
-        if !same_file_version(&self.version, &current) {
+        if is_link(&current) || !same_file_version(&self.version, &current) {
             return Err(std::io::Error::other(FileHashError::Stale));
         }
         #[cfg(not(unix))]
@@ -543,7 +668,7 @@ fn windows_storage_identity(
 }
 
 #[cfg(windows)]
-fn windows_file_info(
+pub(crate) fn windows_file_info(
     file: &std::fs::File,
 ) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use std::os::windows::io::AsRawHandle as _;
@@ -661,6 +786,91 @@ mod tests {
         let path = dir.join("data.bin");
         std::fs::write(&path, bytes).expect("write");
         (TempDir(dir), path)
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn output_binding_rejects_same_name_same_size_replacement_with_restored_mtime() {
+        let (dir, path) = temp_file(b"abc");
+        let (_, original) =
+            super::hash_verified_file(&path, HashAlgorithm::Sha256, || false).unwrap();
+        let binding = original.output_version().unwrap();
+        assert_eq!(binding.1, 3);
+        assert_eq!(super::output_version(&path).unwrap(), binding);
+
+        let modified = original.version.modified().unwrap();
+        std::fs::rename(&path, dir.0.join("old.bin")).unwrap();
+        std::fs::write(&path, b"xyz").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
+        assert_ne!(super::output_version(&path).unwrap(), binding);
+        assert_eq!(original.output_version().unwrap(), binding);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn published_version_follows_only_the_pinned_rename() {
+        let (dir, path) = temp_file(b"abc");
+        let (_, verified) =
+            super::hash_verified_file(&path, HashAlgorithm::Sha256, || false).unwrap();
+        let published = dir.0.join("published");
+        std::fs::rename(&path, &published).unwrap();
+        assert_eq!(
+            verified.published_version(&published).unwrap(),
+            super::output_version(&published).unwrap()
+        );
+        let bound = verified.published_version(&published).unwrap();
+        let old = std::fs::metadata(&published).unwrap().modified().unwrap();
+        std::fs::write(&published, b"xyz").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&published)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_ne!(super::output_version(&published).unwrap(), bound);
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(verified.published_version(&path), Err(FileHashError::Stale));
+    }
+
+    #[test]
+    fn index_read_checks_cancellation_between_chunks() {
+        let (_dir, path) = temp_file(&vec![0; super::READ_CHUNK + 1]);
+        let file = super::VerifiedFile::capture(&path).unwrap();
+        let first_chunk = std::cell::Cell::new(true);
+        let digest = file.output_sha256(|| !first_chunk.replace(false));
+        assert_eq!(digest, Err(FileHashError::Cancelled));
+        use std::io::Seek;
+        assert_eq!(
+            (&file.file).stream_position().unwrap(),
+            super::READ_CHUNK as u64
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_binding_excludes_links_and_non_files() {
+        let (dir, path) = temp_file(b"abc");
+        let alias = dir.0.join("alias");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        let (_, linked) =
+            super::hash_verified_file(&alias, HashAlgorithm::Sha256, || false).unwrap();
+        assert_eq!(linked.output_version(), Err(FileHashError::NotEligible));
+        std::fs::hard_link(&path, dir.0.join("other")).unwrap();
+        for excluded in [&alias, &path, &dir.0] {
+            assert_eq!(
+                super::output_version(excluded),
+                Err(FileHashError::NotEligible)
+            );
+        }
     }
 
     #[cfg(windows)]

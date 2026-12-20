@@ -27,12 +27,17 @@ function Editor({ editor, onClose }: { editor: DiagnosticEditor; onClose: () => 
   )
 }
 
-/** Both entry points use the same diagnostics; only the shell knows the host editors. */
+const host = { statusCodeLabel, openSelection, Editor }
+
+/** A caller-owned task must not expose host-wide diagnostics or a task picker. */
+export function TaskDiagnosticSurface({ taskId, taskOwner }: { taskId: string; taskOwner: () => boolean }) {
+  return <DownloadDiagnostics key={taskId} initialTaskId={taskId} taskOwner={taskOwner} {...host} />
+}
 export function DiagnosticSurface({ initialTaskId }: { initialTaskId?: string }) {
   const t = useT()
   return (
     <SettingsPage title={t('downloadDiagTitle')} description={t('webDiagDescription')}>
-      <DownloadDiagnostics initialTaskId={initialTaskId} statusCodeLabel={statusCodeLabel} openSelection={openSelection} Editor={Editor} />
+      <DownloadDiagnostics initialTaskId={initialTaskId} {...host} />
       <EnvironmentDiagnostics />
     </SettingsPage>
   )

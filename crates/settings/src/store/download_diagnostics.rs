@@ -157,8 +157,17 @@ fn queue_policy(queues: &[QueueDto], id: &str) -> Option<(bool, bool, i32, i64)>
         })
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) struct RssOrigin {
+    pub current: gpui::Entity<bool>,
+    pub created: String,
+    pub _observer: gpui::Subscription,
+}
+
 #[derive(Default)]
 pub(crate) struct Diagnostics {
+    #[cfg(target_os = "macos")]
+    pub rss: Option<RssOrigin>,
     pub visible: bool,
     pub session: u64,
     pub generation: u64,
@@ -244,6 +253,19 @@ impl Diagnostics {
                 return;
             };
         }));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn invalidate_rss(&mut self, cx: &mut Context<SettingsStore>) {
+        if let Some(origin) = &self.rss {
+            origin.current.update(cx, |valid, cx| {
+                *valid = false;
+                cx.notify();
+            });
+            self.generation = self.generation.wrapping_add(1);
+            self.selected = None;
+            self.revoke();
+        }
     }
 
     fn revoke(&mut self) {
@@ -537,6 +559,12 @@ impl SettingsStore {
     }
 
     pub(super) fn reset_download_diagnostics(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.download_diag.rss.is_some() {
+            self.cancel_probe(cx);
+            self.download_diag.invalidate_rss(cx);
+            return;
+        }
         if self.download_diag.visible {
             let task = self.download_diag.task_id.take();
             self.open_download_diagnostics(task, cx);
@@ -664,6 +692,20 @@ impl SettingsStore {
                     return;
                 }
                 d.busy = false;
+                #[cfg(target_os = "macos")]
+                if let Some(origin) = &d.rss
+                    && (!*origin.current.read(cx)
+                        || matches!(&task, Ok(Some(row)) if row.status != 4
+                            || row.created_at != origin.created
+                            || d.task_id.as_ref() != Some(&row.task_id))
+                        || matches!(&task, Err("diagPcMissing"))
+                        || matches!(&report, Err("diagPcMissing"))
+                        || matches!(&report, Ok(value) if value.task_id != d.task_id
+                            || value.findings.iter().any(|f| f.code == "taskMissing")))
+                {
+                    d.invalidate_rss(cx);
+                    return;
+                }
                 match (report, task) {
                     (Ok(report), Ok(task)) => {
                         if let Some(mut task) = task {
@@ -998,6 +1040,40 @@ mod tests {
                 .is_zero()
         );
         assert!(state.sample_remaining(SystemTime::UNIX_EPOCH).is_zero());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn rss_session_reset_revokes_the_task_without_retargeting(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let store = cx.new(|_| SettingsStore::new(std::sync::Arc::new(crate::store::NullPort)));
+        store.update(cx, |store, cx| {
+            let current = cx.new(|_| true);
+            let observer = cx.observe(&current, |_, _, cx| cx.notify());
+            let d = &mut store.download_diag;
+            d.visible = true;
+            d.task_id = Some("task".into());
+            d.rss = Some(RssOrigin {
+                current: current.clone(),
+                created: "first".into(),
+                _observer: observer,
+            });
+            let generation = d.generation;
+            let report = Report {
+                task_id: d.task_id.clone(),
+                report_id: "old".into(),
+                ..Default::default()
+            };
+            d.accept(generation, report.clone());
+            assert!(d.report.is_some());
+            store.reset_download_diagnostics(cx);
+            assert!(!*current.read(cx));
+            let d = &mut store.download_diag;
+            d.accept(generation, report);
+            assert!(d.report.is_none());
+            assert_eq!(d.task_id.as_deref(), Some("task"));
+        });
     }
 
     #[gpui::test]

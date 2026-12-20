@@ -1,6 +1,6 @@
 import { expect, jest, spyOn, test } from 'bun:test'
 import type { DownloadDiagnosticFinding as Finding } from './rpc'
-import { downloadGuidance, limitRate, sampleDelay, watchSampleExpiry } from './downloadGuidance'
+import { downloadGuidance, limitRate, previewGuidance, sampleDelay, watchSampleExpiry } from './downloadGuidance'
 
 // Read the shared protocol fixture only in Bun tests.
 declare const Bun: { file(path: URL): { json(): Promise<unknown> } }
@@ -17,6 +17,42 @@ for (const scenario of scenarios) {
     expect(result.limits.map((item) => item.code)).toEqual(scenario.limits)
   })
 }
+
+test('preview reuses verified transfer facts without pointing users at task actions', () => {
+  for (const value of [401, 403, 404, 407, 429, 418, 500, 599]) {
+    const code = [418, 500, 599].includes(value) ? 'httpStatus' : `http${value}`
+    const fact: Finding = { code, level: 'error', layer: 'task', value }
+    if (value === 407) {
+      fact.layer = 'network'
+      fact.action = 'settings'
+    }
+    const guide = value >= 500 ? 'previewHttpServer' : value === 418 ? 'previewHttpStatus' : `previewHttp${value}`
+    expect(previewGuidance(fact)).toEqual({ code, value, guide })
+  }
+  for (const code of ['netDns', 'netTls', 'netTimeout', 'netRefused', 'netConnectTimeout', 'netReset', 'netConnect',
+    'netInterrupted', 'netStalled', 'netUnreachable']) {
+    expect(previewGuidance({ code, level: 'error', layer: 'network', action: 'settings' }))
+      .toEqual({ code, guide: 'previewNetwork' })
+  }
+  for (const code of ['feedMissing', 'feedInvalid', 'feedUnsupported', 'feedLimit', 'feedUnsafe', 'feedUnknown']) {
+    expect(previewGuidance({ code, level: 'error', layer: 'protocol' })).toEqual({ code, guide: code })
+  }
+})
+
+test('preview never projects arbitrary codes, mismatched status, layers, values or actions', () => {
+  const http: Finding = { code: 'http403', value: 403, layer: 'task', level: 'error' }
+  const net: Finding = { code: 'netDns', layer: 'network', level: 'error', action: 'settings' }
+  const feed: Finding = { code: 'feedUnsafe', layer: 'protocol', level: 'error' }
+  const malformed: (Finding | undefined)[] = [
+    undefined, { ...http, value: undefined }, { ...http, value: 401 }, { ...http, code: 'httpStatus' },
+    { ...http, layer: 'network' }, { ...http, action: 'settings' }, { ...http, code: 'httpStatus', value: 600 },
+    { ...http, code: 'httpStatus', value: 400.1 }, { ...http, code: 'http407', value: 407, layer: 'network' },
+    { ...net, code: 'netPrivate?secret' }, { ...net, value: 0 }, { ...net, action: undefined }, { ...net, layer: 'task' },
+    { ...feed, code: 'feedFuture' }, { ...feed, action: 'retry' }, { ...feed, value: 0 }, { ...feed, level: 'ok' },
+    { ...feed, layer: 'task' }, { ...feed, code: 'rangeFailure' }, { ...feed, code: 'constructor' },
+  ]
+  for (const item of malformed) expect(previewGuidance(item)).toEqual({ code: 'feedUnknown', guide: 'feedUnknown' })
+})
 
 const downloading: Finding = { code: 'downloading', layer: 'task', level: 'info' }
 const idle: Finding = { code: 'noProgress', layer: 'protocol', level: 'info' }

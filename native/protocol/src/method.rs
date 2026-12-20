@@ -179,6 +179,10 @@ pub const DAEMON_NET_INTERFACES: &str = "daemon.net.interfaces";
 pub const DAEMON_NET_MEASURE_ROUTES: &str = "daemon.net.measureRoutes";
 
 pub const DAEMON_RSS_LIST_SOURCES: &str = "daemon.rss.listSources";
+/// Preview, import or export portable subscription settings without local authority.
+pub const DAEMON_RSS_TRANSFER: &str = "daemon.rss.transfer";
+/// Internal agent projection of device-local subscription category rules.
+pub const DAEMON_RSS_CATEGORY_ROUTE: &str = "daemon.rss.categoryRoute";
 pub const DAEMON_RSS_GET_ITEMS: &str = "daemon.rss.getItems";
 pub const DAEMON_RSS_GET_IMAGE: &str = "daemon.rss.getImage";
 pub const DAEMON_RSS_CREATE_SOURCE: &str = "daemon.rss.createSource";
@@ -189,6 +193,10 @@ pub const DAEMON_RSS_DELETE_SOURCE: &str = "daemon.rss.deleteSource";
 pub const DAEMON_RSS_REFRESH_SOURCE: &str = "daemon.rss.refreshSource";
 pub const DAEMON_RSS_ITEM_ACTION: &str = "daemon.rss.itemAction";
 pub const DAEMON_RSS_VALIDATE: &str = "daemon.rss.validate";
+pub const AGENT_SUBSCRIPTION_FOLDERS: &str = "agent.subscription.folders";
+pub const AGENT_SUBSCRIPTION_AUTHORIZE: &str = "agent.subscription.authorize";
+pub const AGENT_SUBSCRIPTION_REVOKE: &str = "agent.subscription.revoke";
+pub const AGENT_SUBSCRIPTION_CREDENTIAL: &str = "agent.subscription.credential";
 /// 剪贴板识别用的只读链接探测：daemon 以全局代理/UA 只发一次 HEAD（不发 GET），判定是否下载资源。
 pub const DAEMON_LINK_PROBE: &str = "daemon.link.probe";
 
@@ -608,6 +616,8 @@ pub const CAPABILITY_DAEMON_FILES: &str = "daemon.files";
 pub const CAPABILITY_DAEMON_CREATE_FROM_TORRENT: &str = "daemon.createFromTorrent";
 pub const CAPABILITY_AGENT_GATEWAY: &str = "agent.gateway";
 pub const CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS: &str = "agent.downloadDiagnostics";
+/// Subscription health and portable settings for an authorized server Web session.
+pub const CAPABILITY_AGENT_SUBSCRIPTION_TOOLS: &str = "agent.subscription.tools";
 pub const CAPABILITY_AGENT_AUTH: &str = "agent.auth";
 pub const CAPABILITY_AGENT_SYNC: &str = "agent.sync";
 pub const CAPABILITY_AGENT_REMOTE_TASKS: &str = "agent.remoteTasks";
@@ -732,6 +742,8 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_FS_LIST,
     DAEMON_FS_DEFAULT_FILE_EXISTS,
     DAEMON_RSS_LIST_SOURCES,
+    DAEMON_RSS_TRANSFER,
+    DAEMON_RSS_CATEGORY_ROUTE,
     DAEMON_RSS_GET_ITEMS,
     DAEMON_RSS_GET_IMAGE,
     DAEMON_RSS_CREATE_SOURCE,
@@ -950,6 +962,10 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_PLATFORM_BROWSER_EXTENSION_STATUS,
     AGENT_PLATFORM_INSTALL_BROWSER_EXTENSION,
     AGENT_SOUND_PREVIEW,
+    AGENT_SUBSCRIPTION_FOLDERS,
+    AGENT_SUBSCRIPTION_AUTHORIZE,
+    AGENT_SUBSCRIPTION_REVOKE,
+    AGENT_SUBSCRIPTION_CREDENTIAL,
     AGENT_CAPTURE_SUBMIT,
     AGENT_CAPTURE_SUBMIT_TORRENT_FILE,
     AGENT_CAPTURE_LIST,
@@ -999,6 +1015,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_PLUGIN_PAGE_INVOKE,
     DAEMON_GROUP_RESOLVE_PREVIEW,
     DAEMON_RSS_VALIDATE,
+    AGENT_SUBSCRIPTION_CREDENTIAL,
     DAEMON_LINK_PROBE,
     DAEMON_CONFIG_PROXY_TEST,
     DAEMON_CONFIG_PROXY_ROUTE,

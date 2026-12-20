@@ -128,6 +128,7 @@ export const METHOD = {
   DAEMON_RSS_REFRESH_SOURCE: 'daemon.rss.refreshSource',
   DAEMON_RSS_ITEM_ACTION: 'daemon.rss.itemAction',
   DAEMON_RSS_VALIDATE: 'daemon.rss.validate',
+  DAEMON_RSS_TRANSFER: 'daemon.rss.transfer',
   DAEMON_LINK_PROBE: 'daemon.link.probe',
 
   DAEMON_PLUGIN_LIST: 'daemon.plugin.list',
@@ -367,6 +368,11 @@ export const METHOD = {
   AGENT_CLOUD_NOTIFY_SEND_EMAIL_CODE: 'agent.cloudNotify.sendEmailCode',
   AGENT_CLOUD_NOTIFY_VERIFY_EMAIL: 'agent.cloudNotify.verifyEmail',
 
+  AGENT_SUBSCRIPTION_FOLDERS: 'agent.subscription.folders',
+  AGENT_SUBSCRIPTION_AUTHORIZE: 'agent.subscription.authorize',
+  AGENT_SUBSCRIPTION_REVOKE: 'agent.subscription.revoke',
+  AGENT_SUBSCRIPTION_CREDENTIAL: 'agent.subscription.credential',
+
   AGENT_ASSISTANT_GET: 'agent.assistant.get',
   AGENT_ASSISTANT_REFRESH: 'agent.assistant.refresh',
   AGENT_ASSISTANT_SESSIONS: 'agent.assistant.sessions',
@@ -402,6 +408,7 @@ export const CAPABILITY_DAEMON_FILES = 'daemon.files';
 export const CAPABILITY_DAEMON_CREATE_FROM_TORRENT = 'daemon.createFromTorrent';
 export const CAPABILITY_AGENT_GATEWAY = 'agent.gateway';
 export const CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS = 'agent.downloadDiagnostics';
+export const CAPABILITY_AGENT_SUBSCRIPTION_TOOLS = 'agent.subscription.tools';
 export const CAPABILITY_AGENT_AUTH = 'agent.auth';
 export const CAPABILITY_AGENT_SYNC = 'agent.sync';
 export const CAPABILITY_AGENT_REMOTE_TASKS = 'agent.remoteTasks';

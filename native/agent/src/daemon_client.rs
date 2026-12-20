@@ -2073,6 +2073,120 @@ mod tests {
         (client, receiver, super::SettleOnExit { settled, ready })
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn rss_categories_publish_latest_clear_and_recover_after_failure_or_reconnect() {
+        use fluxdown_protocol::{
+            AgentEvent, AgentPreferencesDto, AgentSnapshot, CUSTOM_CATEGORIES_PREF_KEY,
+        };
+
+        let (client, mut commands, settle) = pending_client();
+        client
+            .connected
+            .store(true, std::sync::atomic::Ordering::Release);
+        settle.settle();
+        let events = crate::event_hub::AgentEventHub::new(AgentSnapshot {
+            daemon_connected: true,
+            ..AgentSnapshot::default()
+        });
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let publisher = crate::rss_category::run(events.clone(), Arc::new(client), cancel.clone());
+        tokio::pin!(publisher);
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let initial = commands.try_recv().expect("connected startup");
+        assert_eq!(initial.method, method::DAEMON_RSS_CATEGORY_ROUTE);
+        assert_eq!(initial.params, Some(json!({"rules": []})));
+
+        for (revision, dir) in [(1, "/old"), (2, "/new")] {
+            events.publish(AgentEvent::PreferencesChanged(AgentPreferencesDto {
+                revision,
+                values: [(
+                    CUSTOM_CATEGORIES_PREF_KEY.to_owned(),
+                    json!([{"id":"video","name":"Video","extensions":["mp4"],"saveDir":dir}]),
+                )]
+                .into(),
+            }));
+        }
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(commands.try_recv().is_err(), "one RPC at a time");
+        initial.ack.send(Ok(json!(true))).unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let updated = commands.try_recv().expect("latest category");
+        let params = updated.params.unwrap();
+        assert_eq!(params["rules"][0]["saveDir"], "/new");
+        updated.ack.send(Ok(json!(true))).unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(
+            commands.try_recv().is_err(),
+            "do not replay old preferences"
+        );
+
+        events.publish(AgentEvent::PreferencesChanged(AgentPreferencesDto {
+            revision: 3,
+            values: Default::default(),
+        }));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let clear = commands.try_recv().expect("explicit clear");
+        assert_eq!(clear.params, Some(json!({"rules": []})));
+        clear.ack.send(Ok(json!(false))).unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let retry = commands.try_recv().expect("retry without another event");
+        assert_eq!(retry.params, clear.params);
+        retry.ack.send(Ok(json!(true))).unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        events.publish(AgentEvent::DaemonConnectionChanged(false));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(commands.try_recv().is_err());
+        events.publish(AgentEvent::DaemonConnectionChanged(true));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let reconnect = commands.try_recv().expect("unchanged on reconnect");
+        assert_eq!(reconnect.params, clear.params);
+        reconnect.ack.send(Ok(json!(true))).unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+
+        // Overrun the broadcast ring with unrelated notices: a reconnect could
+        // have been lost, so even the unchanged empty route must be republished.
+        for _ in 0..=8192 {
+            events.publish(AgentEvent::CaptureTasksStarted(Vec::new()));
+        }
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let lagged = commands.try_recv().expect("resync after lag");
+        assert_eq!(lagged.params, clear.params);
+        lagged
+            .ack
+            .send(Err(super::DaemonCallFailure::Rejected(RpcErrorObject {
+                code: METHOD_NOT_FOUND_CODE,
+                message: "method not found".into(),
+                data: None,
+            })))
+            .unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(commands.try_recv().is_err(), "no retry on a legacy daemon");
+        events.publish(AgentEvent::PreferencesChanged(AgentPreferencesDto {
+            revision: 4,
+            values: [(
+                CUSTOM_CATEGORIES_PREF_KEY.to_owned(),
+                json!([{"id":"zip","name":"Zip","extensions":["zip"],"saveDir":"/zip"}]),
+            )]
+            .into(),
+        }));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(
+            commands.try_recv().is_err(),
+            "preferences cannot add support"
+        );
+        events.publish(AgentEvent::DaemonConnectionChanged(true));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let upgraded = commands.try_recv().expect("probe the next connection");
+        assert_eq!(upgraded.params.unwrap()["rules"][0]["saveDir"], "/zip");
+        upgraded.ack.send(Ok(json!(true))).unwrap();
+        cancel.cancel();
+        publisher.await;
+    }
+
     #[tokio::test]
     async fn drop_folder_legacy_daemon_reports_unsupported_to_gateway() {
         let (client, mut commands, settle) = pending_client();

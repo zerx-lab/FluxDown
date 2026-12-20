@@ -62,6 +62,7 @@ mod rename;
 #[cfg(feature = "plugins")]
 mod resolve_route;
 mod retention_grace;
+pub(crate) mod subscription_import;
 mod task_properties;
 pub use boost::BoostError;
 #[cfg(feature = "bt")]
@@ -801,6 +802,9 @@ fn auto_failover_target(
 
 /// Determine if a URL uses the FTP protocol (case-insensitive).
 pub(crate) fn is_ftp_url(url: &str) -> bool {
+    if crate::subscription_local::remote_url(url) {
+        return true;
+    }
     url.get(..6)
         .map(|prefix| prefix.eq_ignore_ascii_case("ftp://"))
         .unwrap_or(false)
@@ -5586,6 +5590,7 @@ pub struct DownloadManager {
     bt_archive_results: Arc<tokio::sync::Mutex<HashMap<String, bt_archive::WorkResult>>>,
     /// 在途文件哈希作业（按需与下载完成后自动；删除任务 / 关停时取消）。
     file_hash_jobs: crate::task_jobs::TaskJobs,
+    file_index_worker: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
     /// 下载完成后自动计算哈希所用算法（config `hash_after_download` /
     /// `hash_algorithm`）；`None` = 关闭。
     hash_after_download: Option<crate::file_hash::HashAlgorithm>,
@@ -5638,6 +5643,9 @@ pub struct DownloadManager {
     /// RSS 订阅子系统（轮询调度 + 条目状态机）。任务创建仍收敛在
     /// [`DownloadManager::create_task`]，`RssManager` 只产出建任务指令。
     pub rss: crate::rss::RssManager,
+    /// None while a supervising agent is preparing the first local preference snapshot.
+    pub rss_categories: Option<crate::category_route::CategoryRoute>,
+    probing_feeds: HashSet<String>,
     /// 任务事件 Webhook 推送（免费自托管）。`emit` 同步返回、网络 IO 自 spawn，
     /// 因此可以直接在生命周期点位上调用，不影响 actor。
     webhook: Arc<crate::webhook::WebhookDispatcher>,
@@ -5756,6 +5764,7 @@ impl DownloadManager {
         // RSS 子系统与 manager 共享同一个 DB 池与事件出口（两者都只是句柄
         // 克隆，不额外开连接）。
         let (rss_db, rss_sink) = (db.clone(), sink.clone());
+        db.subscriptions.initialize(&data_dir);
         let webhook = Arc::new(crate::webhook::WebhookDispatcher::new(&proxy_config));
         // 防吸血宿主：持有 guard、策略对象与事件泵（空闲时不占任何唤醒源）。
         #[cfg(feature = "bt")]
@@ -5853,6 +5862,8 @@ impl DownloadManager {
             sink,
             selector,
             rss: crate::rss::RssManager::new(rss_db, rss_sink),
+            rss_categories: Some(crate::category_route::CategoryRoute::default()),
+            probing_feeds: HashSet::new(),
             webhook,
             occupied_queues: HashSet::new(),
             restoring_on_start: false,
@@ -5871,6 +5882,7 @@ impl DownloadManager {
             #[cfg(all(feature = "bt", feature = "plugins"))]
             bt_archive_results: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             file_hash_jobs: crate::task_jobs::TaskJobs::default(),
+            file_index_worker: None,
             task_limiters: HashMap::new(),
             scheduled_tasks: HashMap::new(),
             edit_jobs: crate::task_jobs::TaskJobs::default(),
@@ -10499,6 +10511,7 @@ impl DownloadManager {
                                 &task.completed_at,
                                 (&task.save_dir, &task.file_name),
                                 "",
+                                None,
                             )
                             .await
                         {
@@ -10613,12 +10626,17 @@ impl DownloadManager {
             #[cfg(not(all(feature = "bt", feature = "plugins")))]
             let archive_pending = false;
             if task.status == 3
-                && task.file_hash.is_empty()
                 && !archive_pending
-                && let Some(algorithm) = self.hash_after_download
+                && !task.is_directory
+                && !task.duplicate_download
             {
-                self.spawn_auto_file_hash(task_id, algorithm, source_mark)
-                    .await;
+                self.finish_file_hashes(
+                    task_id,
+                    task.completed_at.clone(),
+                    task.file_hash.is_empty(),
+                    source_mark,
+                )
+                .await;
             }
 
             // Webhook 语义生命周期事件——与插件通知平面同点位。`task.failed`
@@ -11226,6 +11244,14 @@ impl DownloadManager {
         // 标记行本就注定删除，这里补删（仅首次执行）。
         if is_first_run {
             self.startup_reset_done = true;
+            if let Err(error) = self.db.recover_file_outputs().await {
+                crate::logger::report_warning("file-hash", "recover unfinished outputs", &error);
+            }
+            let cancel = CancellationToken::new();
+            let worker = self
+                .db
+                .start_file_hashes(self.file_hash_gate.clone(), cancel.clone());
+            self.file_index_worker = Some((cancel, worker));
             self.scheduled_tasks = tasks
                 .iter()
                 .filter(|t| t.status != 3 && t.properties.scheduled_at > 0)
@@ -11905,13 +11931,14 @@ impl DownloadManager {
 
     /// Return the task ID and whether this request created it.
     pub async fn create_task_with_receipt(&mut self, spec: NewTaskSpec) -> Option<(String, bool)> {
-        self.create_single_task(spec, false).await
+        self.create_single_task(spec, false, None).await
     }
 
     async fn create_single_task(
         &mut self,
         spec: NewTaskSpec,
         manifest_singleton: bool,
+        feed: Option<&crate::rss::RssDownloadPlan>,
     ) -> Option<(String, bool)> {
         match self
             .create_tasks_inner(
@@ -11919,6 +11946,7 @@ impl DownloadManager {
                 vec![spec],
                 CreationAnnounce::Single,
                 manifest_singleton,
+                feed,
             )
             .await
         {
@@ -12244,6 +12272,13 @@ impl DownloadManager {
             .await
             .map_err(db_error)?
             .ok_or_else(|| format!("completed task missing: {task_id}"))?;
+        self.finish_file_hashes(
+            task_id,
+            done.completed_at.clone(),
+            done.file_hash.is_empty(),
+            None,
+        )
+        .await;
         self.sink
             .emit(EngineEvent::TaskChanged(Box::new(done.clone())));
         let completed =
@@ -12451,7 +12486,7 @@ impl DownloadManager {
         if specs.is_empty() {
             return Ok(Vec::new());
         }
-        self.create_tasks_inner(Some(batch_id), specs, CreationAnnounce::Batch, false)
+        self.create_tasks_inner(Some(batch_id), specs, CreationAnnounce::Batch, false, None)
             .await
     }
 
@@ -12462,6 +12497,7 @@ impl DownloadManager {
         specs: Vec<NewTaskSpec>,
         announce: CreationAnnounce,
         manifest_singleton: bool,
+        feed: Option<&crate::rss::RssDownloadPlan>,
     ) -> Result<Vec<BatchItemOutcome>, DbError> {
         if let Some(batch_id) = batch_id
             && let Some(stored) = self.db.load_create_batch_results(batch_id).await?
@@ -12513,7 +12549,22 @@ impl DownloadManager {
             let record = batch_id
                 .zip(results.as_deref())
                 .map(|(batch_id, results)| CreateBatchRecord { batch_id, results });
-            self.db.insert_new_tasks(&rows, record).await?
+            let receipt = if let (Some(plan), Some(task)) = (feed, prepared.first()) {
+                let source = self
+                    .rss
+                    .source(&plan.source_id)
+                    .ok_or_else(|| DbError::InvalidConfig("subscription removed".into()))?;
+                Some(subscription_import::SubscriptionReceipt::feed(
+                    &task.task_id,
+                    source,
+                    plan,
+                ))
+            } else {
+                None
+            };
+            self.db
+                .insert_with_drop_receipt(&rows, record, None, receipt)
+                .await?
         };
 
         // (c) 发布。
@@ -12627,6 +12678,9 @@ impl DownloadManager {
         } else {
             None
         };
+        if crate::subscription_local::remote_url(&url) && !context.folder_import {
+            return PrepareOutcome::Rejected(CreateRejection::UnsupportedProtocol);
+        }
         // BT 禁用门禁：BT 被用户显式禁用时，拒绝创建 magnet 链接或种子文件任务。
         // 调用方（daemon）可用 `rejects_new_bt_task` 预检；这里是兜底，
         // 保证绕过预检的调用方也不会落库。
@@ -18881,6 +18935,10 @@ impl DownloadManager {
             .await
             .map_err(db_error)?
             .ok_or_else(|| LocalSeedError::Operation("local seed task vanished".to_owned()))?;
+        if !task.is_directory {
+            self.finish_file_hashes(&task_id, task.completed_at.clone(), false, None)
+                .await;
+        }
         self.sink
             .emit(EngineEvent::TaskChanged(Box::new(task.clone())));
         if options.skip_check {
@@ -19471,6 +19529,12 @@ impl DownloadManager {
         #[cfg(feature = "bt")]
         self.integrity_checks.cancel_all();
         self.file_hash_jobs.cancel_all();
+        if let Some((cancel, worker)) = self.file_index_worker.take() {
+            cancel.cancel();
+            if let Err(e) = worker.await {
+                tracing::warn!(%e, "file index worker stopped unexpectedly");
+            }
+        }
         let mut handles = Vec::new();
         for (_task_id, entry) in self.active_tasks.drain() {
             entry.token.cancel();
@@ -19518,6 +19582,9 @@ impl Drop for DownloadManager {
         #[cfg(feature = "bt")]
         self.integrity_checks.cancel_all();
         self.file_hash_jobs.cancel_all();
+        if let Some((cancel, _worker)) = self.file_index_worker.take() {
+            cancel.cancel();
+        }
 
         // Shut down the BT session on a dedicated thread to avoid deadlock.
         // `SharedBtSession::shutdown()` calls `runtime.block_on()`, which
@@ -19935,7 +20002,9 @@ impl DownloadManager {
             category_route,
             ..Default::default()
         };
-        self.create_single_task(task, true).await.map(|(id, _)| id)
+        self.create_single_task(task, true, None)
+            .await
+            .map(|(id, _)| id)
     }
 
     /// 暂停组内成员（批量路径：排队成员批量摘除落库、活跃成员逐个取消，
@@ -20477,6 +20546,20 @@ impl DownloadManager {
             Ok(None) => return Err("not-found".to_string()),
             Err(e) => return Err(format!("db: {e}")),
         };
+        if crate::subscription_local::remote_url(&t.url)
+            || crate::subscription_local::remote_url(new_url)
+            || (is_ftp_url(&t.url)
+                && sqlx::query_scalar::<_, String>(
+                    "SELECT task_id FROM subscription_tasks WHERE task_id=$1",
+                )
+                .bind(task_id)
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(|e| format!("db: {e}"))?
+                .is_some())
+        {
+            return Err("credential-origin-mismatch".into());
+        }
         // status 1/5 而不在 active_tasks 属异常残留，与 rename_task 同款守卫。
         if t.status == 1 || t.status == 5 {
             return Err("task-active".to_string());
@@ -21155,6 +21238,9 @@ impl DownloadManager {
     /// 与 [`Self::tick_queue_schedules`] 同款——宿主只提供节拍，判定与派发
     /// 全在引擎内；抓取本身不在 actor 上跑，本方法立即返回。
     pub fn tick_rss_sources(&mut self) {
+        if self.rss_categories.is_none() {
+            return;
+        }
         self.rss.tick(
             crate::rss::unix_now(),
             &self.proxy_config,
@@ -21175,10 +21261,18 @@ impl DownloadManager {
         source: crate::rss::model::RssSourceInfo,
         synced_position: Option<i32>,
     ) -> Option<String> {
+        let enabled = source.enabled;
         let id = self.rss.create_source(source, synced_position).await?;
-        let (proxy, ua) = (self.proxy_config.clone(), self.global_user_agent.clone());
-        self.rss.refresh_now(&id, &proxy, &ua);
+        if enabled {
+            self.schedule_rss_refresh(&id);
+        }
         Some(id)
+    }
+
+    /// Schedule a source change without bypassing the agent's category bootstrap.
+    pub fn schedule_rss_refresh(&mut self, source_id: &str) {
+        self.rss.queue_automatic_refresh(source_id);
+        self.tick_rss_sources();
     }
 
     /// 请求抓取一个订阅（「立即刷新」）。已在抓取中或排队时视为成功（幂等，
@@ -21221,8 +21315,10 @@ impl DownloadManager {
     /// 返回一个可在 actor 之外 `await` 的 future——调用方拿到它后立刻
     /// [`tokio::spawn`] 并等 oneshot，actor 本身不会被网络 IO 阻塞
     /// （与 `spawn_resolve_preview` 的先例同款）。
+    #[allow(clippy::too_many_arguments)]
     pub fn rss_validate_future(
         &self,
+        discovery: crate::rss::Discovery,
         provider_id: String,
         provider_config: String,
         url: String,
@@ -21233,6 +21329,7 @@ impl DownloadManager {
         let (proxy, ua) = (self.proxy_config.clone(), self.global_user_agent.clone());
         self.rss.validate_future(
             String::new(),
+            discovery,
             provider_id,
             provider_config,
             url,
@@ -21503,6 +21600,34 @@ impl DownloadManager {
                 },
                 () = token.cancelled() => return outcome,
             };
+            // An explicit comparison always reads the bytes. Otherwise a queued
+            // request may already have been fulfilled while waiting for the gate.
+            if outcome.expected_hash.is_none()
+                && matches!(
+                    algorithm,
+                    crate::file_hash::HashAlgorithm::Sha256
+                        | crate::file_hash::HashAlgorithm::Sha512
+                )
+            {
+                let target = path.clone();
+                let snapshot = tokio::task::spawn_blocking(move || {
+                    let file = crate::file_hash::VerifiedFile::capture(&target)?;
+                    Ok::<_, FileHashError>((file.output_version()?, file))
+                })
+                .await;
+                if let Ok(Ok((version, file))) = snapshot
+                    && let Ok(Some(digest)) = db.indexed_digest(&outcome.task_id, &version).await
+                    && digest
+                        .split_once('=')
+                        .is_some_and(|(name, _)| name == algorithm.as_str())
+                {
+                    outcome.result = outcome
+                        .persist(&db, path, &digest, file)
+                        .await
+                        .map(|()| digest);
+                    return outcome;
+                }
+            }
             log_info!(
                 "[manager] file hash started: task={} algorithm={}",
                 outcome.task_id,
@@ -21591,22 +21716,29 @@ impl DownloadManager {
 
     /// 下载完成后自动计算哈希：登记作业后排队等闸门，结果经 `file_hash_tx` 回流宿主
     /// actor。已在手动计算的任务直接跳过；目录产物在读盘线程里判定为 `NotEligible`。
-    async fn spawn_auto_file_hash(
+    async fn finish_file_hashes(
         &self,
         task_id: &str,
-        algorithm: crate::file_hash::HashAlgorithm,
+        completed: String,
+        missing_hash: bool,
         source_mark: Option<tokio::task::JoinHandle<()>>,
     ) {
         use crate::file_hash::FileHashError;
 
-        let job = match self.file_hash_future(task_id, algorithm, None).await {
-            Ok(job) => job,
-            Err(FileHashError::NotEligible | FileHashError::Busy) => return,
-            Err(error) => {
-                log_warn!("[manager] auto file hash {}: {}", task_id, error);
-                return;
+        let job = if missing_hash && let Some(algorithm) = self.hash_after_download {
+            match self.file_hash_future(task_id, algorithm, None).await {
+                Ok(job) => Some(job),
+                Err(FileHashError::NotEligible | FileHashError::Busy) => None,
+                Err(error) => {
+                    log_warn!("[manager] auto file hash {}: {}", task_id, error);
+                    None
+                }
             }
+        } else {
+            None
         };
+        let db = self.db.clone();
+        let id = task_id.to_owned();
         let tx = self.file_hash_tx.clone();
         tokio::spawn(async move {
             if let Some(mark) = source_mark
@@ -21614,8 +21746,13 @@ impl DownloadManager {
             {
                 tracing::warn!(%error, "Could not finish download source marking before hashing");
             }
-            if tx.send(job.await).is_err() {
+            if let Some(job) = job
+                && tx.send(job.await).is_err()
+            {
                 tracing::debug!("auto file hash receiver closed before commit");
+            }
+            if let Err(error) = db.finish_file_output(&id, &completed).await {
+                crate::logger::report_warning("file-hash", "register completed output", &error);
             }
         });
     }
@@ -21634,6 +21771,14 @@ impl DownloadManager {
                 self.on_rss_torrent_ready(*t).await;
                 return;
             }
+            crate::rss::RssEvent::FolderReady(batch) => {
+                self.finish_folder_batch(*batch).await;
+                return;
+            }
+            crate::rss::RssEvent::DigestReady(result) => {
+                Box::pin(self.finish_subscription_probe(*result)).await;
+                return;
+            }
             crate::rss::RssEvent::Fetched(f) => *f,
         };
         let source_id = outcome.source_id.clone();
@@ -21642,7 +21787,7 @@ impl DownloadManager {
         if plans.is_empty() {
             return;
         }
-        let notified = self.create_rss_tasks(plans).await;
+        let notified = self.create_rss_tasks(plans, false).await;
         if !notified.is_empty() {
             // 条目状态刚被改写为「已下载」，重播一次条目流让 UI 立即反映，
             // 并把合批通知标题挂在同一条事件上（宿主弹一条通知，不是 N 条）。
@@ -21684,7 +21829,7 @@ impl DownloadManager {
             queue_id: plan.queue_id.clone(),
             start_paused: plan.start_paused,
             unattended_selection: true,
-            category_route: Self::rss_category_route(&plan.save_dir),
+            category_route: self.rss_category_route(&plan.save_dir),
             ..Default::default()
         };
         let notify = plan.notify;
@@ -21706,7 +21851,7 @@ impl DownloadManager {
             return;
         };
         self.rss.clear_item_backoff(source_id, guid).await;
-        self.create_rss_tasks(vec![*plan]).await;
+        self.create_rss_tasks(vec![*plan], true).await;
         self.rss.broadcast_items(source_id, Vec::new()).await;
         self.rss.broadcast_sources().await;
     }
@@ -21716,9 +21861,59 @@ impl DownloadManager {
     /// `.torrent` 条目在这里**不直接建任务**：先 off-actor 抓种子字节，等
     /// `TorrentReady` 回流再建，因此不计入本次返回的通知标题（通知随第二段
     /// 单独发出）。
-    async fn create_rss_tasks(&mut self, plans: Vec<crate::rss::RssDownloadPlan>) -> Vec<String> {
+    async fn create_rss_tasks(
+        &mut self,
+        plans: Vec<crate::rss::RssDownloadPlan>,
+        manual: bool,
+    ) -> Vec<String> {
         let mut notify_titles = Vec::new();
         let (proxy, ua) = (self.proxy_config.clone(), self.global_user_agent.clone());
+        if let Some(source) = plans
+            .first()
+            .and_then(|p| self.rss.source(&p.source_id))
+            .filter(|s| crate::subscription_local::is_local(&s.provider_id))
+            .cloned()
+        {
+            if source.provider_id == crate::subscription_local::FOLDER {
+                self.rss.prepare_folder(source, plans, manual);
+            } else {
+                for plan in plans {
+                    if self.commit_subscription(&source, &plan, None).await && plan.notify {
+                        notify_titles.push(plan.title)
+                    }
+                }
+            }
+            return notify_titles;
+        }
+        if !manual
+            && plans
+                .first()
+                .is_some_and(|p| self.probing_feeds.contains(&p.source_id))
+        {
+            return notify_titles;
+        }
+        if !manual
+            && let Some(first) = plans.first()
+            && let Some(source) = self.rss.source(&first.source_id)
+            && source.provider_id == crate::rss::RSS_PROVIDER_ID
+            && self.public_probe_context().await
+            && self.batch_allows_association(&plans).await
+        {
+            let dir = self.resolve_rss_save_dir(&first.save_dir, &first.queue_id);
+            match self.db.has_public_hashes(&dir).await {
+                Ok(true) => {
+                    let agent = self
+                        .resolved_task_ua(&first.user_agent, &first.queue_id)
+                        .to_owned();
+                    self.probing_feeds.insert(source.source_id.clone());
+                    self.rss
+                        .probe_before_create(source.clone(), plans, dir, proxy, agent);
+                    return notify_titles;
+                }
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%error,"file digest index unavailable"),
+            }
+        }
         for plan in plans {
             if plan.is_torrent_file() {
                 self.rss.spawn_torrent_fetch(Box::new(plan), &proxy, &ua);
@@ -21735,7 +21930,7 @@ impl DownloadManager {
                 queue_id: plan.queue_id.clone(),
                 start_paused: plan.start_paused,
                 unattended_selection: true,
-                category_route: Self::rss_category_route(&plan.save_dir),
+                category_route: self.rss_category_route(&plan.save_dir),
                 ..Default::default()
             };
             let notify = plan.notify;
@@ -21747,19 +21942,173 @@ impl DownloadManager {
         notify_titles
     }
 
+    async fn public_probe_context(&self) -> bool {
+        self.site_request_headers.is_none()
+            && self.site_user_agent_rules.is_none()
+            && matches!(
+                self.protocol_proxies.route(DownloadProtocol::Http),
+                Ok(None)
+            )
+            && self
+                .db
+                .get_config(crate::site_auth::SITE_AUTH_CONFIG_KEY)
+                .await
+                .is_ok_and(|auth| {
+                    auth.as_deref()
+                        .is_none_or(|v| matches!(v.trim(), "" | "{}"))
+                })
+    }
+
+    async fn allows_association(&self, plan: &crate::rss::RssDownloadPlan) -> bool {
+        // HEAD only establishes content identity. A response filename can change the
+        // category at start or completion, so do not reuse a file from the base directory.
+        if plan.save_dir.is_empty()
+            && self.rss_categories.as_ref().is_none_or(|route| {
+                !route.other_dir.is_empty()
+                    || route.rules.iter().any(|rule| !rule.save_dir.is_empty())
+            })
+        {
+            return false;
+        }
+        #[cfg(feature = "plugins")]
+        if let Some(pm) = &self.plugin_manager
+            && pm.completion_writer_matches(&plan.url).await
+        {
+            return false;
+        }
+        let interceptor = self.task_interceptor("", &plan.url, &plan.url).await;
+        !(plan.save_dir.is_empty() && interceptor.has_archivers()
+            || crate::intercept::wants(
+                interceptor.as_ref(),
+                crate::intercept::InterceptStage::Finalize,
+            ))
+    }
+
+    async fn batch_allows_association(&self, plans: &[crate::rss::RssDownloadPlan]) -> bool {
+        for plan in plans {
+            if !self.allows_association(plan).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn finish_subscription_probe(&mut self, batch: crate::rss::RssDigestBatch) {
+        let (mut source, results, dir, agent, proxy) = batch;
+        let id = &source.source_id;
+        self.probing_feeds.remove(id);
+        let Some(current) = self.rss.source(id) else {
+            return;
+        };
+        // Polling again while HEAD is in flight must not invalidate this batch.
+        source.unread_count = current.unread_count;
+        source.last_fetch_at = current.last_fetch_at;
+        source.last_success_at = current.last_success_at;
+        source.last_error.clone_from(&current.last_error);
+        source.fail_count = current.fail_count;
+        source.position = current.position;
+        source.name.clone_from(&current.name);
+        if current != &source || !current.enabled || !current.auto_download {
+            return;
+        }
+        let now = &self.proxy_config;
+        let same_exit = proxy.mode == now.mode
+            && proxy.proxy_type == now.proxy_type
+            && proxy.host == now.host
+            && proxy.port == now.port
+            && proxy.username == now.username
+            && proxy.password == now.password
+            && proxy.no_proxy_list == now.no_proxy_list
+            && match (&proxy.rules, &now.rules) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+        let authorized = same_exit && self.public_probe_context().await;
+        let mut remaining = Vec::new();
+        for (plan, digest) in results {
+            if !plan.matches_source(current) {
+                continue;
+            }
+            match self.db.rss_item(id, &plan.guid).await {
+                Ok(Some(row))
+                    if row.status == crate::rss::model::RssItemStatus::New
+                        && row.download_url() == plan.url => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    tracing::warn!(%error,"could not recheck subscription item");
+                    continue;
+                }
+            }
+            if authorized
+                && let Some(digest) = digest
+                && self.resolve_rss_save_dir(&plan.save_dir, &plan.queue_id) == dir
+                && self.resolved_task_ua(&plan.user_agent, &plan.queue_id) == agent
+                && self.allows_association(&plan).await
+            {
+                let _guard = self.db.lock_reuse_publication().await;
+                match self.associate_existing_file(&plan, &digest, &dir).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(%error,"file hash lookup failed"),
+                }
+            }
+            remaining.push(plan);
+        }
+        let titles = Box::pin(self.create_rss_tasks(remaining, true)).await;
+        self.rss.broadcast_items(id, titles).await;
+        self.rss.broadcast_sources().await;
+    }
+
+    async fn associate_existing_file(
+        &self,
+        plan: &crate::rss::RssDownloadPlan,
+        digest: &str,
+        dir: &str,
+    ) -> Result<bool, DbError> {
+        let Some(task) = self.db.find_public_hash(digest, dir).await? else {
+            return Ok(false);
+        };
+        let Some(row) = self.db.load_task_by_id(&task).await? else {
+            return Ok(false);
+        };
+        let Some(path) = task_target_path(dir, &row.file_name) else {
+            return Ok(false);
+        };
+        if row.save_dir != dir || !self.safe_subscription_candidate(&path).await? {
+            return Ok(false);
+        }
+        self.db
+            .set_rss_item_status(
+                &plan.source_id,
+                &plan.guid,
+                crate::rss::model::RssItemStatus::Downloaded,
+                "",
+                &task,
+            )
+            .await?;
+        self.rss
+            .clear_item_backoff(&plan.source_id, &plan.guid)
+            .await;
+        Ok(true)
+    }
+
     /// 建任务 + 打溯源指针 + 回写条目状态（两条建任务路径的共同收尾）。
     async fn finish_rss_task(
         &mut self,
         plan: &crate::rss::RssDownloadPlan,
         spec: NewTaskSpec,
     ) -> Option<String> {
-        let task_id = self.create_task(spec).await?;
-        if let Err(e) = self.db.set_task_rss_source(&task_id, &plan.source_id).await {
-            log_info!("[rss] set_task_rss_source error: {}", e);
+        let (task_id, created) = self.create_single_task(spec, false, Some(plan)).await?;
+        if created {
+            self.rss
+                .clear_item_backoff(&plan.source_id, &plan.guid)
+                .await;
+        } else {
+            self.rss
+                .mark_downloaded(&plan.source_id, &plan.guid, &task_id)
+                .await;
         }
-        self.rss
-            .mark_downloaded(&plan.source_id, &plan.guid, &task_id)
-            .await;
         // 补一次全量任务快照：`create_task` 只发单条 `TaskProgress`，而该事件
         // **不带 queue_id**——客户端「按进度新建任务」只能拿到一个 queue_id 为
         // 空的条目，于是新任务不属于任何队列、队列视图里根本看不见，得手动
@@ -21790,16 +22139,13 @@ impl DownloadManager {
         }
     }
 
-    /// RSS 任务的默认目录授权（#1345）：订阅未指定保存目录时任务跟随队列 / 全局默认目录，
-    /// 与其它跟随默认目录的建任务入口一样带一份空规则路由，归档插件（`contributes.archive`）
-    /// 与签名规则包才会参与定目录；订阅自带目录属于显式目录，不授权。
-    ///
-    /// 分类规则与分类目录快照存在宿主偏好里，引擎自发建任务拿不到：RSS 任务不按分类
-    /// 落点，插件的 `{category}` 结果也没有目录可解析（按既有规则不搬动）。
-    fn rss_category_route(source_dir: &str) -> Option<crate::category_route::CategoryRoute> {
-        source_dir
-            .is_empty()
-            .then(crate::category_route::CategoryRoute::default)
+    /// Explicit source directories never authorize classification or plugin archiving.
+    fn rss_category_route(&self, source_dir: &str) -> Option<crate::category_route::CategoryRoute> {
+        if source_dir.is_empty() {
+            self.rss_categories.clone()
+        } else {
+            None
+        }
     }
 
     /// 全局恢复：恢复所有「运行中队列」内的 paused 任务；停止队列内的任务
@@ -23624,6 +23970,100 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn rss_reuses_an_ordinary_completion_without_changing_its_owner()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::rss::{
+            RssDownloadPlan,
+            model::{RssItemInfo, RssItemStatus, RssSourceInfo},
+        };
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().to_string_lossy().into_owned();
+        let db = Db::connect("sqlite::memory:").await?;
+        let mut mgr = sched_manager(&db, 1);
+        std::fs::write(dir.path().join("original.bin"), b"before hook")?;
+        insert_task_at_status(&db, "owner", &root, "original.bin", 3).await;
+        let completed = db.load_task_by_id("owner").await?.unwrap().completed_at;
+        std::fs::write(dir.path().join("original.bin"), b"abc")?;
+        db.finish_file_output("owner", &completed).await?;
+        let permit = mgr.file_hash_gate.clone().acquire_owned().await?;
+        assert!(
+            db.process_file_hash(permit, &CancellationToken::new())
+                .await?
+        );
+        let digest = "sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(
+            db.indexed_paths(digest).await?,
+            [dir.path().join("original.bin")]
+        );
+        for id in ["feed-a", "feed-b"] {
+            db.insert_rss_source(&RssSourceInfo {
+                source_id: id.into(),
+                url: format!("https://example.org/{id}"),
+                save_dir: root.clone(),
+                seeded: true,
+                send_referer: false,
+                ..Default::default()
+            })
+            .await?;
+            db.insert_rss_items(&[RssItemInfo {
+                source_id: id.into(),
+                guid: "entry".into(),
+                enclosure_url: "https://example.org/new".into(),
+                status: RssItemStatus::New,
+                ..Default::default()
+            }])
+            .await?;
+        }
+        mgr.rss.load().await;
+        for id in ["feed-a", "feed-b"] {
+            let source = mgr.rss.source(id).unwrap().clone();
+            let plan = RssDownloadPlan {
+                source_id: id.into(),
+                guid: "entry".into(),
+                url: "https://example.org/new".into(),
+                save_dir: root.clone(),
+                notify: source.notify_on_download,
+                queue_id: source.queue_id.clone(),
+                ..Default::default()
+            };
+            let agent = mgr.resolved_task_ua("", &source.queue_id).to_owned();
+            let mut stale = source.clone();
+            stale.cookies = "session=changed".into();
+            mgr.finish_subscription_probe((
+                stale,
+                vec![(plan.clone(), Some(digest.into()))],
+                root.clone(),
+                agent.clone(),
+                mgr.proxy_config.clone(),
+            ))
+            .await;
+            assert_eq!(
+                db.rss_item(id, "entry").await?.unwrap().status,
+                RssItemStatus::New
+            );
+            let mut source = source;
+            source.last_fetch_at += 60;
+            source.last_success_at += 60;
+            mgr.finish_subscription_probe((
+                source,
+                vec![(plan, Some(digest.into()))],
+                root.clone(),
+                agent,
+                mgr.proxy_config.clone(),
+            ))
+            .await;
+            let linked = db.rss_item(id, "entry").await?.unwrap();
+            assert_eq!(linked.status, RssItemStatus::Downloaded);
+            assert_eq!(linked.task_id, "owner");
+        }
+        let tasks = db.load_all_tasks().await?;
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].rss_source_id.is_empty());
+        assert!(tasks[0].file_hash.is_empty());
+        Ok(())
+    }
+
     /// 「下载完成后计算哈希」：完成的单文件任务算出哈希并经回流写回、发布任务行；
     /// 已有记录（校验和校验通过）的任务与目录产物不计算。
     #[tokio::test]
@@ -24984,6 +25424,54 @@ mod tests {
         {
             crate::logger::report_warning("download-manager-test", "remove test directory", &error);
         }
+    }
+
+    #[tokio::test]
+    async fn paused_remote_revision_does_not_consume_new_version() -> Result<(), crate::db::DbError>
+    {
+        use crate::rss::{
+            RssDownloadPlan,
+            model::{RssItemInfo, RssSourceInfo},
+        };
+        let db = Db::connect("sqlite::memory:").await?;
+        db.set_config("dedup_same_url", "true").await?;
+        let save_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let mut manager = retention_test_manager(db.clone(), &save_dir);
+        let source = RssSourceInfo {
+            source_id: "ftp".into(),
+            provider_id: crate::subscription_local::FTP.into(),
+            provider_config: "{}".into(),
+            url: "ftp://example.org/files/".into(),
+            save_dir: save_dir.clone(),
+            ..Default::default()
+        };
+        db.insert_rss_source(&source).await?;
+        let mut ids = std::collections::HashSet::new();
+        for guid in ["revision-one", "revision-two"] {
+            let plan = RssDownloadPlan {
+                source_id: source.source_id.clone(),
+                guid: guid.into(),
+                url: "ftp://example.org/files/report.txt".into(),
+                save_dir: save_dir.clone(),
+                start_paused: true,
+                ..Default::default()
+            };
+            db.insert_rss_items(&[RssItemInfo {
+                source_id: source.source_id.clone(),
+                guid: guid.into(),
+                enclosure_url: plan.url.clone(),
+                ..Default::default()
+            }])
+            .await?;
+            assert!(manager.commit_subscription(&source, &plan, None).await);
+            let id: String =
+                sqlx::query_scalar("SELECT task_id FROM subscription_tasks WHERE version_id=$1")
+                    .bind(guid)
+                    .fetch_one(db.pool())
+                    .await?;
+            assert!(ids.insert(id));
+        }
+        Ok(())
     }
 
     fn retention_test_manager(db: Db, save_dir: &str) -> DownloadManager {
@@ -28945,7 +29433,7 @@ mod tests {
                 "duplicate",
                 (&alias_dir, "shared.bin"),
                 12,
-                &format!("sha256={}", "0".repeat(64)),
+                (&format!("sha256={}", "0".repeat(64)), None),
                 crate::file_exists::ExistsDecision::None,
                 &CancellationToken::new(),
             )
@@ -31238,7 +31726,7 @@ mod tests {
                     &owner,
                     (&alias.to_string_lossy(), &sidecar),
                     5,
-                    &format!("sha256={}", "0".repeat(64)),
+                    (&format!("sha256={}", "0".repeat(64)), None),
                     crate::file_exists::ExistsDecision::None,
                     &CancellationToken::new(),
                 )
@@ -33850,7 +34338,7 @@ mod tests {
                 id,
                 (save_dir, "existing.bin"),
                 16,
-                &format!("sha256={}", "0".repeat(64)),
+                (&format!("sha256={}", "0".repeat(64)), None),
                 crate::file_exists::ExistsDecision::None,
                 &CancellationToken::new(),
             )

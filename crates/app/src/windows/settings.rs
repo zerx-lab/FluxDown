@@ -121,6 +121,20 @@ pub(super) fn reveal_download_diagnostics(cx: &mut App, task_id: String) {
     });
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn reveal_rss_diagnosis(cx: &mut App, event: &fluxdown_ui_rss::RssDiagnosis) {
+    let current = event.current.clone();
+    let task = event.task_id.clone();
+    let created = event.created.clone();
+    cx.defer(move |cx| {
+        if *current.read(cx) {
+            reveal_now(cx, move |view, window, cx| {
+                view.reveal_rss_diagnosis(task, created, current, window, cx);
+            });
+        }
+    });
+}
+
 /// 一律 defer：菜单 / 快捷键 / 命令面板触发时都处于活动窗口的 update 栈内
 /// （`App::dispatch_action` 经活动窗口分发），同步 `handle.update` 会静默失败。
 fn reveal_with(

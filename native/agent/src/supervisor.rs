@@ -108,6 +108,8 @@ impl DaemonSupervisor {
             command.env("FLUXDOWN_DAEMON_BIND", bind_addr.to_string());
         }
         command
+            // Only the host that actually starts the publisher may opt into the startup barrier.
+            .env_remove(crate::rss_category::BOOTSTRAP_ENV)
             .envs(allocator_env(|key| std::env::var_os(key)))
             .envs(self.extra_env.iter().cloned())
             .stdin(Stdio::null())

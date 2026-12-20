@@ -7,6 +7,15 @@ use fluxdown_protocol::PluginDto;
 
 /// 内置 RSS / Atom / JSON Feed provider 的稳定 ID（与引擎 `RSS_PROVIDER_ID` 一致）。
 pub(crate) const BUILTIN_PROVIDER_ID: &str = "rss";
+pub(crate) const FOLDER: &str = "fluxdown.folder";
+pub(crate) const FTP: &str = "fluxdown.ftp";
+pub(crate) const DAV: &str = "fluxdown.dav";
+pub(crate) const SFTP: &str = "fluxdown.sftp";
+pub(crate) const FTPS: &str = "fluxdown.ftps";
+
+pub(crate) fn directory_provider(id: &str) -> bool {
+    matches!(id, FOLDER | FTP | DAV | SFTP | FTPS)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProviderKind {
@@ -57,7 +66,10 @@ pub(crate) fn provider_choices(plugins: &[PluginDto], current: &str) -> Vec<Prov
     }];
     for plugin in usable {
         for id in &plugin.subscription_provider_ids {
-            if id.is_empty() || choices.iter().any(|choice| &choice.id == id) {
+            if id.is_empty()
+                || directory_provider(id)
+                || choices.iter().any(|choice| &choice.id == id)
+            {
                 continue;
             }
             choices.push(ProviderChoice {
@@ -72,6 +84,9 @@ pub(crate) fn provider_choices(plugins: &[PluginDto], current: &str) -> Vec<Prov
         }
     }
     let current = normalize_provider_id(current);
+    if directory_provider(current) {
+        return choices;
+    }
     if !choices.iter().any(|choice| choice.id == current) {
         choices.push(ProviderChoice {
             id: current.to_owned(),
@@ -136,6 +151,19 @@ mod tests {
         assert_eq!(choices[0].kind, ProviderKind::Builtin);
         assert_eq!(choices[1].kind, ProviderKind::Plugin);
         assert_eq!(choices[1].name, "Alpha");
+    }
+
+    #[test]
+    fn installed_plugins_cannot_shadow_builtin_directory_providers() {
+        let plugins = [plugin(
+            "plugin",
+            "Plugin",
+            &[FTP, FOLDER, DAV, SFTP, FTPS, "custom"],
+            |_| {},
+        )];
+        for current in [FTP, FOLDER, DAV, SFTP, FTPS] {
+            assert_eq!(ids(&provider_choices(&plugins, current)), ["rss", "custom"]);
+        }
     }
 
     #[test]

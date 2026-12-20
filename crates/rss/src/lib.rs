@@ -12,6 +12,8 @@ mod view;
 pub use assets::{RSS_ICON_PATH, RssAssets};
 pub use controller::RssController;
 pub use view::RssView;
+#[cfg(target_os = "macos")]
+pub use view::health::RssDiagnosis;
 
 use std::{future::Future, pin::Pin};
 

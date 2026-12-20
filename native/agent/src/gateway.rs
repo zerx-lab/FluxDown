@@ -1103,6 +1103,107 @@ impl GatewayService {
                 .map_err(update_error)
                 .and_then(to_value),
             method::AGENT_UPDATE_CANCEL => to_value(self.update.cancel()),
+            method::DAEMON_RSS_TRANSFER => {
+                let desktop = cfg!(target_os = "macos")
+                    && !self.server_mode
+                    && session.allow_local_platform
+                    && matches!(session.auth.credential(), RpcCredential::Agent);
+                let server = cfg!(target_os = "linux")
+                    && self.server_mode
+                    && !matches!(session.auth.credential(), RpcCredential::Device { .. });
+                if !desktop && !server {
+                    return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
+                }
+                self.daemon
+                    .call::<serde_json::Value, serde_json::Value>(&request.method, request.params)
+                    .await
+            }
+            method::AGENT_SUBSCRIPTION_AUTHORIZE
+            | method::AGENT_SUBSCRIPTION_REVOKE
+            | method::AGENT_SUBSCRIPTION_FOLDERS
+            | method::AGENT_SUBSCRIPTION_CREDENTIAL
+            | method::DAEMON_RSS_VALIDATE
+            | method::DAEMON_RSS_CREATE_SOURCE
+            | method::DAEMON_RSS_UPDATE_SOURCE => {
+                let desktop = !self.server_mode
+                    && session.allow_local_platform
+                    && matches!(session.auth.credential(), RpcCredential::Agent)
+                    && cfg!(any(target_os = "macos", target_os = "linux", windows));
+                if !desktop
+                    && matches!(
+                        request.method.as_str(),
+                        method::AGENT_SUBSCRIPTION_AUTHORIZE | method::AGENT_SUBSCRIPTION_REVOKE
+                    )
+                {
+                    return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
+                }
+                let mut params = request.params.unwrap_or_else(|| serde_json::json!({}));
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("_subscriptionSession");
+                    obj.remove("_remoteSession");
+                    let remote = (desktop && cfg!(target_os = "macos"))
+                        || (self.server_mode
+                            && cfg!(target_os = "linux")
+                            && !matches!(session.auth.credential(), RpcCredential::Device { .. }));
+                    if remote && request.method == method::AGENT_SUBSCRIPTION_CREDENTIAL {
+                        obj.insert(
+                            "_remoteSession".into(),
+                            serde_json::json!(session.subscription_session),
+                        );
+                    }
+                    if !remote
+                        && (matches!(
+                            obj.get("providerId")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim),
+                            Some("fluxdown.dav" | "fluxdown.sftp" | "fluxdown.ftps")
+                        ) || (request.method == method::AGENT_SUBSCRIPTION_CREDENTIAL
+                            && obj
+                                .get("url")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|s| !s.to_ascii_lowercase().starts_with("ftp://"))))
+                    {
+                        return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
+                    }
+                    if request.method == method::DAEMON_RSS_VALIDATE
+                        && !crate::api_host::supports_feed_discovery(self.server_mode)
+                    {
+                        if obj.get("discoveryPage").is_some_and(|page| !page.is_null()) {
+                            return Err(RpcErrorData::new(
+                                ApplicationErrorCode::Unsupported,
+                                false,
+                            ));
+                        }
+                        obj.remove("discover");
+                    }
+                    if desktop {
+                        obj.insert(
+                            "_subscriptionSession".into(),
+                            serde_json::json!(session.subscription_session),
+                        );
+                    }
+                }
+                let mut result = self
+                    .daemon
+                    .call::<_, serde_json::Value>(&request.method, Some(params))
+                    .await?;
+                if request.method == method::AGENT_SUBSCRIPTION_FOLDERS
+                    && let Some(obj) = result.as_object_mut()
+                {
+                    obj.insert(
+                        "remoteDirectories".into(),
+                        serde_json::json!(
+                            self.server_mode
+                                && cfg!(target_os = "linux")
+                                && !matches!(
+                                    session.auth.credential(),
+                                    RpcCredential::Device { .. }
+                                )
+                        ),
+                    );
+                }
+                Ok(result)
+            }
             name if name.starts_with("daemon.") => {
                 self.daemon
                     .call::<serde_json::Value, serde_json::Value>(name, request.params)
@@ -3139,6 +3240,11 @@ async fn run_socket(
                             responses = Some(response_rx);
                             advertised_torrent_import = *torrent_import.borrow_and_update();
                             let mut hello = service.session_hello(session.allow_local_platform, advertised_torrent_import);
+                            if cfg!(target_os = "linux") && service.server_mode
+                                && !matches!(session.auth.credential(), RpcCredential::Device { .. })
+                            {
+                                hello.capabilities.push(method::CAPABILITY_AGENT_SUBSCRIPTION_TOOLS.to_owned());
+                            }
                             if ui_acknowledges_bootstrap {
                                 events.desktop_launch_gate().begin_bootstrap();
                                 hello.capabilities.push(method::CAPABILITY_CLIENT_UI_READY.to_owned());
@@ -3579,6 +3685,7 @@ fn internal_daemon_method(method_name: &str) -> bool {
     matches!(
         method_name,
         method::DAEMON_BT_GUARD_CLOUD_APPLY
+            | method::DAEMON_RSS_CATEGORY_ROUTE
             | method::DAEMON_BT_GUARD_EVIDENCE_DRAIN
             | method::DAEMON_PLUGIN_INSTALL_PRIVATE
             | method::DAEMON_PLUGIN_REVOKE_PRIVATE
@@ -3663,12 +3770,11 @@ fn lane_for(method_name: &str) -> Lane {
     if method_name == method::AGENT_REMOTE_RECONNECT {
         return Lane::Local;
     }
+    if fluxdown_protocol::method::is_slow_daemon_method(method_name) {
+        return Lane::DaemonSlow;
+    }
     if method_name.starts_with("daemon.") {
-        return if fluxdown_protocol::method::is_slow_daemon_method(method_name) {
-            Lane::DaemonSlow
-        } else {
-            Lane::Daemon
-        };
+        return Lane::Daemon;
     }
     // 助手方法是云端往返(建会话、提问等响应头),且 `cancel` / `confirm` 必须能越过在途的提问:
     // 与慢 daemon 调用同道并发下发,不占用串行的 Local / Cloud 通道。
@@ -4493,6 +4599,7 @@ mod tests {
                 blobs.clone(),
                 link.clone(),
                 None,
+                server_mode,
             ));
             let mut api_config = fluxdown_api::server::ApiServerConfig::from_config_map(
                 &std::collections::HashMap::new(),

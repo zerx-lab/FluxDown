@@ -41,7 +41,7 @@ pub(in crate::download_manager) async fn insert_pending(
         bt: true,
         replacing: None,
     };
-    db.insert_with_drop_receipt(&[row], None, Some(receipt))
+    db.insert_with_drop_receipt(&[row], None, Some(receipt), None)
         .await
         .unwrap();
 }
@@ -79,6 +79,7 @@ async fn insert(
             bt: true,
             replacing,
         }),
+        None,
     )
     .await?;
     Ok(())
@@ -109,6 +110,7 @@ async fn http_receipt_rejects_cross_directory_reuse() -> Result<(), crate::db::D
             bt: false,
             replacing: None,
         }),
+        None,
     )
     .await?;
     assert!(!db.can_search_reuse("http").await?);
@@ -117,7 +119,7 @@ async fn http_receipt_rejects_cross_directory_reuse() -> Result<(), crate::db::D
             "http",
             ("/elsewhere", "a"),
             1,
-            "",
+            ("", None),
             crate::file_exists::ExistsDecision::None,
             &tokio_util::sync::CancellationToken::new()
         )

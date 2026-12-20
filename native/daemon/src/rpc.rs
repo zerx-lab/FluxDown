@@ -861,7 +861,10 @@ mod tests {
                 method::ALL_METHODS.contains(name),
                 "{name} is not a canonical method"
             );
-            assert!(name.starts_with("daemon."), "{name}");
+            assert!(
+                name.starts_with("daemon.") || *name == method::AGENT_SUBSCRIPTION_CREDENTIAL,
+                "{name}"
+            );
             assert!(is_slow_method(name));
         }
         for name in [

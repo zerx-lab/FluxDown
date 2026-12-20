@@ -61,6 +61,8 @@ pub struct RssSourceInfo {
     pub provider_id: String,
     /// provider 专属配置（JSON 字符串；空值表示无额外配置）。
     pub provider_config: String,
+    /// Apply download rules to existing entries on the initial successful poll.
+    pub include_existing: bool,
     /// feed 地址（可含 token 的私有 feed）。
     pub url: String,
     /// 显示名（空 = 用 feed 标题；创建时由验证结果回填）。
@@ -129,6 +131,7 @@ impl Default for RssSourceInfo {
             source_id: String::new(),
             provider_id: RSS_PROVIDER_ID.to_string(),
             provider_config: String::new(),
+            include_existing: false,
             url: String::new(),
             name: String::new(),
             enabled: true,

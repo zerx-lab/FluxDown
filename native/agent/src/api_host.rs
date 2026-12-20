@@ -40,6 +40,13 @@ use crate::event_hub::AgentEventHub;
 use crate::link::LinkService;
 use crate::task_events::TaskEventHub;
 
+pub(crate) const fn supports_feed_discovery(server_mode: bool) -> bool {
+    match server_mode {
+        true => cfg!(target_os = "linux"),
+        false => cfg!(target_os = "macos"),
+    }
+}
+
 pub struct AgentApiHost {
     daemon: Arc<DaemonClient>,
     events: AgentEventHub,
@@ -49,12 +56,27 @@ pub struct AgentApiHost {
     task_events: TaskEventHub,
     /// `/ping` 的 `language` 回退值（server 模式的 `FLUXDOWN_LANG`，已归一化为 en/zh）。
     default_language: Option<String>,
+    server_mode: bool,
     /// 最近一次安装返回的缺失基础组件。`ApiHost` 只返回 identity，路由层随后经
     /// [`ApiHost::plugin_missing_components`] 取提醒数据；daemon 只在安装响应里给出它。
     missing_components: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl AgentApiHost {
+    fn check_directory_provider(&self, provider: &str) -> Result<(), ApiError> {
+        if !supports_feed_discovery(self.server_mode)
+            && matches!(
+                provider.trim(),
+                "fluxdown.dav" | "fluxdown.sftp" | "fluxdown.ftps"
+            )
+        {
+            return Err(ApiError::BadRequest(
+                "Remote directories are unavailable on this host".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// 必须在 Tokio 运行时内调用（内部启动任务事件泵）。
     #[must_use]
     pub fn new(
@@ -64,6 +86,7 @@ impl AgentApiHost {
         blobs: Arc<DaemonBlobClient>,
         link: Arc<LinkService>,
         default_language: Option<String>,
+        server_mode: bool,
     ) -> Self {
         let task_events = TaskEventHub::spawn(&events);
         Self {
@@ -74,6 +97,7 @@ impl AgentApiHost {
             link,
             task_events,
             default_language,
+            server_mode,
             missing_components: Mutex::new(HashMap::new()),
         }
     }
@@ -494,6 +518,7 @@ impl ApiHost for AgentApiHost {
     }
 
     async fn create_rss_source(&self, request: RssSourceDto) -> Result<String, ApiError> {
+        self.check_directory_provider(&request.provider_id)?;
         let created: Value = self.rpc(method::DAEMON_RSS_CREATE_SOURCE, request).await?;
         created
             .get("sourceId")
@@ -508,6 +533,7 @@ impl ApiHost for AgentApiHost {
         source_id: &str,
         mut request: RssSourceDto,
     ) -> Result<(), ApiError> {
+        self.check_directory_provider(&request.provider_id)?;
         source_id.clone_into(&mut request.source_id);
         let _: Value = self.rpc(method::DAEMON_RSS_UPDATE_SOURCE, request).await?;
         Ok(())
@@ -555,8 +581,17 @@ impl ApiHost for AgentApiHost {
 
     async fn validate_rss_feed(
         &self,
-        request: RssValidateRequest,
+        mut request: RssValidateRequest,
     ) -> Result<RssValidateResponse, ApiError> {
+        self.check_directory_provider(&request.provider_id)?;
+        if !supports_feed_discovery(self.server_mode) {
+            if request.discovery_page.is_some() {
+                return Err(ApiError::BadRequest(
+                    "Feed discovery is unavailable on this host".into(),
+                ));
+            }
+            request.discover = false;
+        }
         self.rpc(method::DAEMON_RSS_VALIDATE, request).await
     }
 

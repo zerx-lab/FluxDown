@@ -10,6 +10,7 @@ import type { ItemAction } from './useRssItems'
 
 export function ItemList({
   rows,
+  sourceId,
   selected,
   busy,
   taskStates,
@@ -18,8 +19,11 @@ export function ItemList({
   onToggle,
   onAct,
   onViewImages,
+  directory,
+  onDiagnose,
 }: {
   rows: readonly RssItemDto[]
+  sourceId: string
   selected: ReadonlySet<string>
   busy: ReadonlySet<string>
   taskStates: LinkedTaskStates
@@ -28,6 +32,8 @@ export function ItemList({
   onToggle: (guid: string) => void
   onAct: (guids: readonly string[], action: ItemAction) => void
   onViewImages: (item: RssItemDto) => void
+  directory: boolean
+  onDiagnose?: (item: RssItemDto) => void
 }) {
   const parentRef = useRef<HTMLDivElement>(null)
   const rowHeight = mobile ? ROW_HEIGHT_MOBILE : ROW_HEIGHT_DESKTOP
@@ -62,6 +68,8 @@ export function ItemList({
                 onToggle={onToggle}
                 onAct={onAct}
                 onViewImages={onViewImages}
+                directory={directory}
+                onDiagnose={item.sourceId === sourceId ? onDiagnose : undefined}
               />
             </div>
           )
