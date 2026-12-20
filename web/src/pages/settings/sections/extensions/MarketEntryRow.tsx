@@ -3,12 +3,12 @@
 import { Info, Star } from 'lucide-react'
 import { cn } from '../../../../lib/cn'
 import type { MarketEntryDto } from '../../../../lib/rpc'
-import { useT } from '../../../../i18n'
+import { useI18n, useT } from '../../../../i18n'
 import { Badge, Button, Icon, Tooltip } from '../../../../ui'
 import { ExtLink, IconButton, ListRow } from './common'
 import { detailFromMarket } from './detail'
 import type { PluginDetail } from './detail'
-import { riskOf, yankedLabelKey } from './logic'
+import { localizedMarketEntry, riskOf, yankedLabelKey } from './logic'
 import type { MarketAction } from './logic'
 import { RiskBadge } from './PluginConsentDialog'
 
@@ -49,13 +49,15 @@ export function MarketEntryRow({
   onShowDetail: (detail: PluginDetail) => void
 }) {
   const t = useT()
+  const { locale } = useI18n()
+  const display = localizedMarketEntry(entry, locale)
   const yankedKey = yankedLabelKey(entry.yanked)
   return (
     <ListRow
       info={
         <>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span className="min-w-0 break-words text-sm font-medium text-foreground">{entry.name === '' ? entry.pluginId : entry.name}</span>
+            <span className="min-w-0 break-words text-sm font-medium text-foreground">{display.name === '' ? entry.pluginId : display.name}</span>
             <span className="tabular text-xs text-muted-foreground">v{entry.version}</span>
             {entry.author ? <span className="text-xs text-muted-foreground">{entry.author}</span> : null}
             {privateBadge ? <Badge tone="accent">{t('privatePluginBadge')}</Badge> : null}
@@ -65,7 +67,7 @@ export function MarketEntryRow({
           </div>
           {entry.homepage ? <ExtLink href={entry.homepage} /> : null}
           {expiresText ? <div className="break-words text-xs text-muted-foreground">{t('privatePluginExpires', { date: expiresText })}</div> : null}
-          {entry.description ? <div className="line-clamp-2 break-words text-xs text-muted-foreground">{entry.description}</div> : null}
+          {display.description ? <div className="line-clamp-2 break-words text-xs text-muted-foreground">{display.description}</div> : null}
         </>
       }
       actions={
@@ -86,7 +88,7 @@ export function MarketEntryRow({
               </Button>
             </Tooltip>
           ) : null}
-          <IconButton icon={Info} label={t('pluginDetailDescription')} onClick={() => onShowDetail(detailFromMarket(entry))} />
+          <IconButton icon={Info} label={t('pluginDetailDescription')} onClick={() => onShowDetail(detailFromMarket(display))} />
           <Button variant="outline" loading={pending} disabled={action === 'installed' || action === 'unavailable' || installDisabled} onClick={onInstall}>
             {pending
               ? t(action === 'update' ? 'marketUpdatingButton' : 'marketInstallingButton')

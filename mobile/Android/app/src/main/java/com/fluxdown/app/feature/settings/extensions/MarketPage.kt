@@ -26,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.fluxdown.app.R
@@ -215,6 +216,7 @@ private fun MarketRow(
 ) {
     val c = FluxTheme.colors
     val t = FluxTheme.type
+    val display = entry.localized(LocalConfiguration.current.locales[0].toLanguageTag())
     val action = PluginMarket.action(entry, installed)
     val badges = ArrayList<Badge>()
     yankedLabelRes(entry.yanked)?.let { badges += Badge(str(it), Tone.Coral, FluxIcons.ShieldAlert) }
@@ -232,7 +234,7 @@ private fun MarketRow(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            FluxText(entry.displayName, Modifier.weight(1f, fill = false), style = t.weight(t.body, 500), color = c.ink, maxLines = 2)
+            FluxText(display.displayName, Modifier.weight(1f, fill = false), style = t.weight(t.body, 500), color = c.ink, maxLines = 2)
             FluxText("v${entry.version}", style = t.monoS, color = c.inkMuted, maxLines = 1)
             if (entry.author.isNotEmpty()) {
                 FluxText(entry.author, Modifier.weight(1f, fill = false), style = t.sm, color = c.inkMuted, maxLines = 1)
@@ -245,7 +247,7 @@ private fun MarketRow(
             }
         }
         if (entry.homepage.isNotEmpty()) FluxText(entry.homepage, style = t.sm, color = c.inkMuted, maxLines = 1)
-        if (entry.description.isNotEmpty()) FluxText(entry.description, style = t.sm, color = c.inkMuted, maxLines = 2)
+        if (display.description.isNotEmpty()) FluxText(display.description, style = t.sm, color = c.inkMuted, maxLines = 2)
         BadgeFlow(badges)
     }
 }
@@ -260,7 +262,8 @@ private fun MarketDetailSheet(
     plugins: List<PluginDto>,
     onDismiss: () -> Unit,
 ) {
-    val shown = rememberLastNonNull(entry)
+    val locale = LocalConfiguration.current.locales[0].toLanguageTag()
+    val shown = rememberLastNonNull(entry)?.localized(locale)
     FluxPortal {
         FluxSheet(
             visible = entry != null,

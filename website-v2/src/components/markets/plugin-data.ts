@@ -13,6 +13,7 @@ export interface MarketEntry {
   minAppVersion?: string;
   name?: string;
   description?: string;
+  localizations?: Record<string, { name?: string | null; description?: string | null }>;
   author?: string;
   homepage?: string;
   mirrors?: string[];
@@ -22,6 +23,17 @@ export interface MarketEntry {
   permissions?: string[];
 }
 
+/** Resolve optional card translations, keeping the original for missing fields. */
+export function localizedMarketEntry(entry: MarketEntry, locale: string): MarketEntry {
+  const language = locale.trim().replaceAll("_", "-").toLowerCase();
+  const candidates = [language, language.split("-")[0]!, "en"];
+  const texts = candidates.map((candidate) =>
+    Object.entries(entry.localizations ?? {}).find(([key]) => key.toLowerCase() === candidate)?.[1],
+  );
+  const text = (key: "name" | "description") =>
+    texts.map((value) => value?.[key]).find((value) => value?.trim()) ?? entry[key];
+  return { ...entry, name: text("name"), description: text("description") };
+}
 export interface MarketIndex {
   indexId?: string;
   sequence?: number;
@@ -108,6 +120,8 @@ export function filterPlugins(groups: PluginGroup[], filter: string, query: stri
       g.pluginId.toLowerCase().includes(q) ||
       (p.name ?? "").toLowerCase().includes(q) ||
       (p.description ?? "").toLowerCase().includes(q) ||
+      Object.values(p.localizations ?? {}).some((text) =>
+        (text.name ?? "").toLowerCase().includes(q) || (text.description ?? "").toLowerCase().includes(q)) ||
       (p.author ?? "").toLowerCase().includes(q) ||
       (p.tags ?? []).some((tag) => tag.toLowerCase().includes(q))
     );

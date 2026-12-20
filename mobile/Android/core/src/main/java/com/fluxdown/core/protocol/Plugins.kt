@@ -219,6 +219,8 @@ data class InstalledPlugin(val identity: String, val missingComponents: List<Str
     }
 }
 
+data class MarketLocalization(val name: String? = null, val description: String? = null)
+
 /** 市场索引条目（`MarketEntryDto`）。 */
 data class MarketEntry(
     val pluginId: String,
@@ -228,6 +230,7 @@ data class MarketEntry(
     val minAppVersion: String = "",
     val name: String = "",
     val description: String = "",
+    val localizations: Map<String, MarketLocalization> = emptyMap(),
     val author: String = "",
     val homepage: String = "",
     val mirrors: List<String> = emptyList(),
@@ -239,6 +242,18 @@ data class MarketEntry(
 ) {
     val id: String get() = "$pluginId@$version"
     val displayName: String get() = name.ifEmpty { pluginId }
+
+    fun localized(locale: String): MarketEntry {
+        val language = locale.trim().replace('_', '-').lowercase(Locale.ROOT)
+        val candidates = listOf(language, language.substringBefore('-'), "en")
+        val texts = candidates.mapNotNull { candidate ->
+            localizations.entries.firstOrNull { it.key.equals(candidate, ignoreCase = true) }?.value
+        }
+        return copy(
+            name = texts.firstNotNullOfOrNull { it.name?.takeIf(String::isNotBlank) } ?: name,
+            description = texts.firstNotNullOfOrNull { it.description?.takeIf(String::isNotBlank) } ?: description,
+        )
+    }
 
     /** 引擎只安装 `yanked == "none"` 的条目。 */
     val installable: Boolean get() = yanked == "none"
@@ -255,6 +270,9 @@ data class MarketEntry(
                 minAppVersion = v.str("minAppVersion"),
                 name = v.str("name"),
                 description = v.str("description"),
+                localizations = v["localizations"].objOrNull.orEmpty().mapValues { (_, text) ->
+                    MarketLocalization(text.strOrNull("name"), text.strOrNull("description"))
+                },
                 author = v.str("author"),
                 homepage = v.str("homepage"),
                 mirrors = v.strings("mirrors"),
@@ -463,6 +481,7 @@ object PluginMarket {
         fun hit(value: String) = value.lowercase(Locale.ROOT).contains(needle)
         return entries.filter { e ->
             hit(e.name) || hit(e.pluginId) || hit(e.description) || hit(e.author) || e.tags.any(::hit)
+                || e.localizations.values.any { hit(it.name.orEmpty()) || hit(it.description.orEmpty()) }
         }
     }
 

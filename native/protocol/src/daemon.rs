@@ -3046,6 +3046,8 @@ pub struct MarketEntryDto {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub localizations: std::collections::BTreeMap<String, crate::plugin_i18n::MarketLocalizationDto>,
     #[serde(default)]
     pub author: String,
     #[serde(default)]

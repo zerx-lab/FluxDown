@@ -941,10 +941,11 @@ impl ExtensionsView {
             stale,
             ..
         } = frame;
+        let display = entry.localized(translator.locale());
         let name = if entry.name.is_empty() {
             entry.plugin_id.clone()
         } else {
-            entry.name.clone()
+            display.name.clone()
         };
         let yanked = yanked_label(translator, &entry.yanked);
         let detail = PluginDetail::from_market(entry, translator);
@@ -992,7 +993,7 @@ impl ExtensionsView {
                         &entry.homepage,
                         frame,
                     ),
-                    row_description(("market-desc", index), &entry.description, frame),
+                    row_description(("market-desc", index), &display.description, frame),
                     frame,
                 )
                 .when_some(expiry, |this, text| this.child(ui::meta_text(text, frame))),

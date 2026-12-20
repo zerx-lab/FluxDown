@@ -285,6 +285,11 @@ public struct InstalledPlugin: Codable, Sendable, Hashable {
     }
 }
 
+public struct MarketLocalization: Codable, Sendable, Hashable {
+    public var name: String?
+    public var description: String?
+}
+
 /// 市场索引条目（`MarketEntryDto`）。
 public struct MarketEntry: Codable, Sendable, Hashable, Identifiable {
     public var pluginId: String
@@ -294,6 +299,7 @@ public struct MarketEntry: Codable, Sendable, Hashable, Identifiable {
     public var minAppVersion: String
     public var name: String
     public var description: String
+    public var localizations: [String: MarketLocalization]
     public var author: String
     public var homepage: String
     public var mirrors: [String]
@@ -305,6 +311,22 @@ public struct MarketEntry: Codable, Sendable, Hashable, Identifiable {
 
     public var id: String { "\(pluginId)@\(version)" }
     public var displayName: String { name.isEmpty ? pluginId : name }
+
+    public func localized(_ locale: String) -> MarketEntry {
+        let language = locale.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: "-").lowercased()
+        let candidates = [language, String(language.split(separator: "-").first ?? ""), "en"]
+        let texts = candidates.compactMap { candidate in
+            localizations.first { $0.key.lowercased() == candidate }?.value
+        }
+        func nonblank(_ value: String?) -> String? {
+            value.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        }
+        var result = self
+        result.name = texts.compactMap { nonblank($0.name) }.first ?? name
+        result.description = texts.compactMap { nonblank($0.description) }.first ?? description
+        return result
+    }
     /// 引擎只安装 `yanked == "none"` 的条目。
     public var installable: Bool { yanked == "none" }
 
@@ -316,6 +338,7 @@ public struct MarketEntry: Codable, Sendable, Hashable, Identifiable {
         minAppVersion: String = "",
         name: String = "",
         description: String = "",
+        localizations: [String: MarketLocalization] = [:],
         author: String = "",
         homepage: String = "",
         mirrors: [String] = [],
@@ -331,6 +354,7 @@ public struct MarketEntry: Codable, Sendable, Hashable, Identifiable {
         self.minAppVersion = minAppVersion
         self.name = name
         self.description = description
+        self.localizations = localizations
         self.author = author
         self.homepage = homepage
         self.mirrors = mirrors
@@ -349,6 +373,7 @@ public struct MarketEntry: Codable, Sendable, Hashable, Identifiable {
         minAppVersion = try c.decodeIfPresent(String.self, forKey: .minAppVersion) ?? ""
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        localizations = try c.decodeIfPresent([String: MarketLocalization].self, forKey: .localizations) ?? [:]
         author = try c.decodeIfPresent(String.self, forKey: .author) ?? ""
         homepage = try c.decodeIfPresent(String.self, forKey: .homepage) ?? ""
         mirrors = try c.decodeIfPresent([String].self, forKey: .mirrors) ?? []
@@ -635,6 +660,7 @@ public enum PluginMarket {
         func hit(_ value: String) -> Bool { value.lowercased().contains(needle) }
         return entries.filter { entry in
             hit(entry.name) || hit(entry.pluginId) || hit(entry.description) || hit(entry.author) || entry.tags.contains(where: hit)
+                || entry.localizations.values.contains { hit($0.name ?? "") || hit($0.description ?? "") }
         }
     }
 

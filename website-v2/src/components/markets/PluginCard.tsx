@@ -3,7 +3,7 @@ import { ArrowUpRight, Puzzle, ShieldAlert } from "lucide-react";
 import type { markets } from "@/i18n/messages/markets";
 import type { Lang } from "@/i18n/config";
 import { cn } from "@/lib/utils";
-import { yankState, type PluginGroup } from "./plugin-data";
+import { localizedMarketEntry, yankState, type PluginGroup } from "./plugin-data";
 
 type PluginMessages = (typeof markets)[Lang]["plugins"];
 
@@ -43,13 +43,15 @@ export function PluginCard({
   index,
   onOpen,
   t,
+  lang,
 }: {
   group: PluginGroup;
   index: number;
   onOpen: () => void;
   t: PluginMessages;
+  lang: Lang;
 }) {
-  const p = group.latest;
+  const p = localizedMarketEntry(group.latest, lang);
   const name = p.name || group.pluginId;
   const yanked = yankState(p.yanked);
 

@@ -4,7 +4,47 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::SettingFieldDto;
+use crate::{MarketEntryDto, SettingFieldDto};
+
+/// Optional translated marketplace card text for one locale.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MarketLocalizationDto {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+impl MarketEntryDto {
+    /// Resolve card text for the client locale, preserving the original per field.
+    #[must_use]
+    pub fn localized(&self, locale: &str) -> Cow<'_, Self> {
+        let mut result = Cow::Borrowed(self);
+        for candidate in locale_candidates(locale) {
+            let Some(text) = self
+                .localizations
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(&candidate))
+                .map(|(_, text)| text)
+            else {
+                continue;
+            };
+            if let Some(name) = text.name.as_deref().filter(|s| !s.trim().is_empty())
+                && result.name == self.name && name != self.name
+            {
+                result.to_mut().name = name.to_owned();
+            }
+            if let Some(description) = text.description.as_deref().filter(|s| !s.trim().is_empty())
+                && result.description == self.description && description != self.description
+            {
+                result.to_mut().description = description.to_owned();
+            }
+        }
+        result
+    }
+}
 
 /// Optional translated labels for one setting and one locale.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -128,6 +168,23 @@ mod tests {
     use std::borrow::Cow;
 
     use super::SettingFieldDto;
+
+    #[test]
+    fn marketplace_card_uses_locale_parents_and_preserves_identity() {
+        let entry: super::MarketEntryDto = serde_json::from_value(serde_json::json!({
+            "pluginId": "author@plugin", "version": "1.0.0", "sequence": 1,
+            "contentHash": "sha256:00", "name": "Original", "description": "Original description",
+            "localizations": {
+                "ru": { "name": "Название", "description": "Описание" },
+                "ru-RU": { "name": " " }
+            }
+        })).unwrap();
+        let display = entry.localized("ru-RU");
+        assert_eq!(display.name, "Название");
+        assert_eq!(display.description, "Описание");
+        assert_eq!(display.plugin_id, entry.plugin_id);
+        assert_eq!(entry.localized("de").name, "Original");
+    }
 
     fn field() -> SettingFieldDto {
         serde_json::from_value(serde_json::json!({

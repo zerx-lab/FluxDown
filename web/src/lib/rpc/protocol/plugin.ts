@@ -282,6 +282,7 @@ export interface MarketEntryDto {
   minAppVersion: string;
   name: string;
   description: string;
+  localizations?: Record<string, { name?: string | null; description?: string | null }>;
   author: string;
   homepage: string;
   mirrors: string[];
