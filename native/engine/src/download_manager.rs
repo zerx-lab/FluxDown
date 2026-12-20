@@ -5427,6 +5427,9 @@ pub struct DownloadManager {
     /// Wrapped in `Arc` so spawned download tasks can cache handles.
     #[cfg(feature = "bt")]
     bt_session: Option<Arc<SharedBtSession>>,
+    // A cached handle is published before the worker finishes applying its initial choice.
+    #[cfg(feature = "bt")]
+    bt_selection_ready: HashMap<String, (u64, Arc<AtomicBool>)>,
     /// 当前 BT 会话的出口标签（`bt:*`，见 [`crate::auto_proxy::route`]）与脱敏端点：
     /// 代理在建会话时定死，BT 任务起跑 / 恢复 / 续种时按它落「链路」标签。
     #[cfg(feature = "bt")]
@@ -5791,6 +5794,8 @@ impl DownloadManager {
             throttle_upload_limit_bps: None,
             #[cfg(feature = "bt")]
             bt_session: None,
+            #[cfg(feature = "bt")]
+            bt_selection_ready: HashMap::new(),
             #[cfg(feature = "bt")]
             bt_session_route: (crate::auto_proxy::route::BT_DIRECT, "direct".to_owned()),
             #[cfg(feature = "bt")]
@@ -10102,6 +10107,14 @@ impl DownloadManager {
                 return;
             }
             TaskDonePhase::Finished => {
+                #[cfg(feature = "bt")]
+                if self
+                    .bt_selection_ready
+                    .get(task_id)
+                    .is_some_and(|(owner, _)| *owner == generation)
+                {
+                    self.bt_selection_ready.remove(task_id);
+                }
                 if self.awaiting_decision.get(task_id) == Some(&generation) {
                     self.awaiting_decision.remove(task_id);
                 }
@@ -14348,10 +14361,13 @@ impl DownloadManager {
                     },
                 };
 
+                let ready = Arc::new(AtomicBool::new(false));
+                self.bt_selection_ready
+                    .insert(bt_params.task_id.clone(), (spawn_gen, ready.clone()));
                 tokio::spawn(
                     async move {
                         let result = std::panic::AssertUnwindSafe(bt_rules::run(
-                            bt_params, admission, &done_tx, spawn_gen,
+                            bt_params, admission, &done_tx, spawn_gen, ready,
                         ))
                         .catch_unwind()
                         .await;
@@ -16240,10 +16256,13 @@ impl DownloadManager {
                     upload_limit_bps,
                 };
 
+                let ready = Arc::new(AtomicBool::new(false));
+                self.bt_selection_ready
+                    .insert(bt_params.task_id.clone(), (spawn_gen, ready.clone()));
                 tokio::spawn(
                     async move {
                         let result = std::panic::AssertUnwindSafe(bt_rules::run(
-                            bt_params, admission, &done_tx, spawn_gen,
+                            bt_params, admission, &done_tx, spawn_gen, ready,
                         ))
                         .catch_unwind()
                         .await;
@@ -18391,6 +18410,13 @@ impl DownloadManager {
             .map_err(BtTaskOpError::StateConflict)
     }
 
+    #[cfg(feature = "bt")]
+    fn bt_selection_starting(&self, task_id: &str) -> bool {
+        self.bt_selection_ready
+            .get(task_id)
+            .is_some_and(|(_, ready)| !ready.load(Ordering::Acquire))
+    }
+
     /// BT 任务的文件表（「文件」页）：每个非 padding 文件的路径、大小、已校验字节与优先级。
     ///
     /// 任务在会话里时取句柄实况；不在会话里（未启动 / 重启后尚未恢复 / 已完成未做种）时由
@@ -18418,7 +18444,7 @@ impl DownloadManager {
         let completed = task.status == 3;
         // 文件选择确认之前（选择对话框还开着）不能改：确认会整体覆盖选择。
         let selection = self.db.load_bt_selected_files(task_id).await?;
-        let editable = !completed && selection.is_some();
+        let editable = !completed && selection.is_some() && !self.bt_selection_starting(task_id);
         if let Some(bt) = &self.bt_session
             && let Some(live) = bt.live_task_files(task_id).await
         {
@@ -18576,6 +18602,11 @@ impl DownloadManager {
                 "the download has already completed".to_owned(),
             ));
         }
+        if self.bt_selection_starting(task_id) {
+            return Err(BtTaskOpError::StateConflict(
+                "the initial file selection is still being applied".to_owned(),
+            ));
+        }
         let Some(selection) = self.db.load_bt_selected_files(task_id).await? else {
             return Err(BtTaskOpError::StateConflict(
                 "the files to download have not been chosen yet".to_owned(),
@@ -18670,65 +18701,25 @@ impl DownloadManager {
     /// # Errors
     /// 任务不存在、不是 BT 任务、导出的 v2 种子元数据不完整或读库失败。
     #[cfg(feature = "bt")]
-    pub async fn torrent_share(
+    pub fn torrent_share(
         &self,
         task_id: &str,
         include_torrent: bool,
-    ) -> Result<
-        (crate::bt_local_seed::TorrentShare, Option<Vec<u8>>),
-        crate::bt_local_seed::LocalSeedError,
-    > {
-        use crate::bt_local_seed::{LocalSeedError, TorrentShare, torrent_share};
-        let db_error = |error: crate::db::DbError| LocalSeedError::Operation(format!("{error:#}"));
-        let task = self
-            .db
-            .load_task_by_id(task_id)
-            .await
-            .map_err(db_error)?
-            .ok_or_else(|| LocalSeedError::InvalidArgument("task not found".to_owned()))?;
-        let extras = crate::bt_downloader::extra_trackers_for(&self.bt_config);
-        let bytes = self
-            .db
-            .load_torrent_file_bytes(task_id)
-            .await
-            .map_err(db_error)?
-            .filter(|bytes| !bytes.is_empty());
-        if let Some(bytes) = bytes {
-            let share = torrent_share(&bytes, &extras)?;
-            let torrent = if !include_torrent {
-                None
-            } else if share.info_hash_v2.is_empty() {
-                Some(bytes)
-            } else {
-                Some(self.export_torrent_bytes(task_id, &task.url, bytes).await?)
-            };
-            return Ok((share, torrent));
-        }
-        if is_magnet(&task.url) {
-            let info_hash = TorrentSource::Magnet(task.url.clone())
-                .info_hash_hex()
-                .ok_or_else(|| LocalSeedError::InvalidArgument("invalid magnet link".to_owned()))?;
-            let info_hash_v2 =
-                librqbit::Magnet::parse(&crate::bt_downloader::normalize_magnet(&task.url))
-                    .ok()
-                    .and_then(|magnet| magnet.as_id32())
-                    .map(|hash| hash.as_string())
-                    .unwrap_or_default();
-            let name = crate::bt_downloader::magnet_display_name(&task.url).unwrap_or_default();
-            let magnet = crate::bt_downloader::magnet_with_trackers(&task.url, &extras);
-            return Ok((
-                TorrentShare {
-                    info_hash,
-                    info_hash_v2,
-                    name,
-                    magnet,
-                },
-                None,
-            ));
-        }
-        Err(LocalSeedError::InvalidArgument(
-            "not a BitTorrent task".to_owned(),
-        ))
+    ) -> impl Future<
+        Output = Result<
+            (crate::bt_local_seed::TorrentShare, Option<Vec<u8>>),
+            crate::bt_local_seed::LocalSeedError,
+        >,
+    > + Send
+    + use<> {
+        bt_share::prepare(
+            self.db.clone(),
+            task_id.to_owned(),
+            include_torrent,
+            bt_downloader::extra_trackers_for(&self.bt_config),
+            self.bt_session.clone(),
+            self.app_data_dir.clone(),
+        )
     }
 
     /// 把磁盘上已有的内容登记为「已完成 + 做种」的 BT 任务并立即开始做种（本机做种）。

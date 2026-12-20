@@ -62,7 +62,9 @@ async fn bt_rule_completed_private_probe_pause_delete_and_failed_save_survive_re
         .unwrap()
         .info_hash
         .as_string();
-    let url = format!("magnet:?xt=urn:btih:{hash}&tr=https://original/announce");
+    let url = format!(
+        "magnet:?xt=urn:btih:{hash}&tr=https://original/announce&ws=https://original/data/"
+    );
     let bytes = restore_magnet(raw, &url).unwrap();
     let policy = Policy::parse(r#"{"enabled":true,"includeExtensions":["mkv"],"excludeExtensions":[],"minSizeMiB":0,"keepSubtitles":true}"#).unwrap();
     let pending = new_state(Some(&policy), true).unwrap();
@@ -114,6 +116,13 @@ async fn bt_rule_completed_private_probe_pause_delete_and_failed_save_survive_re
     let paused = db.load_task_by_id("paused").await.unwrap().unwrap();
     assert_eq!((paused.status, paused.downloaded_bytes), (2, 0));
     assert!(db.load_bt_selected_files("paused").await.unwrap().is_none());
+    {
+        let manager =
+            super::super::tests::bt_test_manager(db.clone(), work.path(), Default::default());
+        let (share, _) = manager.torrent_share("paused", false).await.unwrap();
+        let shared = librqbit::Magnet::parse(&share.magnet).unwrap();
+        assert_eq!(shared.web_seeds, ["https://original/data/"]);
+    }
     let mut resumed = admission(&db, "paused").await.unwrap();
     assert!(resumed.needs_decision());
     let TorrentSource::TorrentFileBytes(saved) = resumed.source(TorrentSource::Magnet(url)) else {

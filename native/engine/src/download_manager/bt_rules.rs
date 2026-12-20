@@ -570,9 +570,10 @@ mod runtime {
         admission: Admission,
         done: &mpsc::Sender<TaskDone>,
         generation: u64,
+        ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), DownloadError> {
         let Some((mut before, mut snapshot)) = admission.pending else {
-            return bt_downloader::run_bt_download(p).await;
+            return bt_downloader::run_with_discovery(p, Default::default(), Some(ready)).await;
         };
         let resolved = resolve(
             &mut p,
@@ -666,6 +667,6 @@ mod runtime {
         if let Some(name) = choice.custom_name {
             p.custom_name = name;
         }
-        bt_downloader::run_with_discovery(p, resolved.discovery).await
+        bt_downloader::run_with_discovery(p, resolved.discovery, Some(ready)).await
     }
 }

@@ -211,6 +211,33 @@ async fn resume_between_cancelled_decision_and_finished_reopens_the_picker() {
 }
 
 #[tokio::test]
+async fn priorities_cannot_overwrite_a_choice_during_worker_handoff() {
+    let mut f = Fixture::start(true).await;
+    f.answer(BtFileChoice {
+        indices: vec![1],
+        ..Default::default()
+    })
+    .await;
+    // Hold the worker at its preparing progress send after the actor commits the choice.
+    let event = timeout(DEADLINE, f.events.recv()).await.unwrap().unwrap();
+    assert!(matches!(&event.phase, TaskDonePhase::BtRuleDecision(_)));
+    let progress = f.manager.progress_tx.clone();
+    let permits = progress.try_reserve_many(progress.capacity()).unwrap();
+    f.manager.on_task_done(&event).await;
+    assert!(!f.manager.bt_task_files(&f.id).await.unwrap().editable);
+    assert!(matches!(
+        f.manager.set_task_file_priorities(&f.id, &[(0, 1)]).await,
+        Err(crate::bt_task_files::BtTaskOpError::StateConflict(_))
+    ));
+    drop(permits);
+    f.manager.pause_task(&f.id).await;
+    f.finish().await;
+    assert_eq!(admission(&f.manager.db, &f.id).await.unwrap().indices, [1]);
+    assert!(f.manager.bt_task_files(&f.id).await.unwrap().editable);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn zero_matches_cancel_and_empty_answer_pause_until_manual_subset() {
     let mut f = Fixture::start(true).await;
     for indices in [vec![-1], vec![], vec![2], vec![0, 0]] {
