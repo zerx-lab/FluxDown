@@ -2,9 +2,9 @@ import { expect, jest, spyOn, test } from 'bun:test'
 import type { DownloadDiagnosticFinding as Finding } from './rpc'
 import { downloadGuidance, limitRate, sampleDelay, watchSampleExpiry } from './downloadGuidance'
 
-// Docker builds don't include crates/. Read the shared fixture only in Bun tests.
+// Read the shared protocol fixture only in Bun tests.
 declare const Bun: { file(path: URL): { json(): Promise<unknown> } }
-const scenarios = await Bun.file(new URL('../../../crates/settings/tests/fixtures/download_guidance.json', import.meta.url)).json() as {
+const scenarios = await Bun.file(new URL('../../../native/protocol/tests/fixtures/download_guidance.json', import.meta.url)).json() as {
   name: string; task: boolean; stale: boolean; findings: Finding[]
   guide: string; action: string; alerts: string[]; limits: string[]
 }[]

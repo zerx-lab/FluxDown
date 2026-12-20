@@ -4,7 +4,7 @@ import type { ReactNode } from 'react'
 import { useT } from '../../../i18n'
 import { randomUuid } from '../../../lib/uuid'
 import { Button, Dialog, DialogFooter } from '../../../ui'
-import { DoctorSettings } from '../../settings/sections/doctor'
+import { DiagnosticSurface } from '../../../shell/DiagnosticSurface'
 
 import { OpenDiagnostic, useDiagnose } from './useDiagnose'
 
@@ -26,7 +26,7 @@ export function DiagnosticOverlay({ children }: { children: ReactNode }) {
       {entry && hash === entry.hash ? (
         <Dialog open size="xl" title={t('downloadDiagTitle')} onOpenChange={back}
           footer={<DialogFooter><Button onClick={back}>{t('back')}</Button></DialogFooter>}>
-          <DoctorSettings initialTaskId={entry.taskId} />
+          <DiagnosticSurface initialTaskId={entry.taskId} />
         </Dialog>
       ) : null}
     </OpenDiagnostic.Provider>

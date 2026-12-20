@@ -341,27 +341,27 @@ fn guidance_panel(
         );
     }
     panel = instructions(panel, guide.key, tr, cx);
-    if guide.action() == "settings"
-        && let Some(request) = state.proxy_request()
+    let action = guide.action();
+    let shortcut = match action {
+        "settings" => Some(("diag-proxy", "settingsCatProxy")),
+        "queue" => Some(("diag-queue", "diagPcQueue")),
+        "selection" => Some(("diag-selection", "diagPcSelection")),
+        _ => None,
+    };
+    if let Some((id, label)) = shortcut
+        && let Some(request) = state.navigation_request(action)
     {
         let store = store.clone();
-        panel = panel.child(
-            h_flex().child(
-                button(
-                    "diag-proxy",
-                    tr.text("settingsCatProxy").to_owned(),
-                    ButtonVariant::Secondary,
-                    cx,
-                )
-                .on_click(move |_, _, cx| {
-                    store.update(cx, |store, cx| {
-                        if store.proxy_current(&request) {
-                            cx.emit(request.clone());
-                        }
-                    });
-                }),
+        let control = h_flex().child(
+            button(id, tr.text(label).to_owned(), ButtonVariant::Secondary, cx).on_click(
+                move |_, _, cx| {
+                    store.update(cx, |store, cx| store.navigate_diagnostics(&request, cx));
+                },
             ),
         );
+        #[cfg(test)]
+        let control = control.debug_selector(move || id.into());
+        panel = panel.child(control);
     }
     for (index, f) in guide.alerts().enumerate() {
         if index == 0 {
@@ -740,6 +740,87 @@ mod tests {
             limit_rate("queueLimit", u64::MAX),
             "18014398509481984 MiB/s"
         );
+    }
+
+    #[gpui::test]
+    fn guide_click_dispatches_the_current_task_destination(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, IntoElement, Render, point, px};
+        use std::{cell::RefCell, rc::Rc};
+
+        struct Panel(Entity<SettingsStore>, Translator);
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let report = self.0.read(cx).download_diag.report.as_ref().unwrap();
+                guidance_panel(&self.0, &self.1, report, cx)
+            }
+        }
+
+        cx.update(gpui_component::init);
+        cx.update(fluxdown_ui_theme::init);
+        let catalog =
+            fluxdown_ui_i18n::I18nCatalog::load_embedded().expect("embedded translations");
+        for (code, level, action, selector) in [
+            ("queued", "info", "queue", "diag-queue"),
+            ("selectionPending", "warning", "selection", "diag-selection"),
+        ] {
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let received = events.clone();
+            let tr = catalog.translator("en");
+            let (_, cx) = cx.add_window_view(move |_, cx| {
+                let store = cx.new(|cx| {
+                    let mut store = SettingsStore::new(std::sync::Arc::new(crate::store::NullPort));
+                    store.replace_snapshot(
+                        &fluxdown_protocol::AgentSnapshot {
+                            daemon_connected: true,
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                    store.download_diag_supported = true;
+                    let d = &mut store.download_diag;
+                    d.visible = true;
+                    d.task_id = Some("a".into());
+                    d.selected = Some(TaskLabel {
+                        id: "a".into(),
+                        created: "100".into(),
+                        name: String::new(),
+                        status: 4,
+                    });
+                    d.report = Some(Report {
+                        report_id: "one".into(),
+                        task_id: Some("a".into()),
+                        findings: vec![Finding {
+                            code: code.into(),
+                            layer: "task".into(),
+                            level: level.into(),
+                            action: Some(action.into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                    store
+                });
+                cx.subscribe(
+                    &store,
+                    move |_, _, event: &crate::DownloadDiagnosticsAction, _| {
+                        received.borrow_mut().push(event.clone());
+                    },
+                )
+                .detach();
+                Panel(store, tr)
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let control = cx.debug_bounds(selector).expect("navigation button");
+            cx.simulate_click(
+                point(control.origin.x + px(12.), control.origin.y + px(10.)),
+                gpui::Modifiers::default(),
+            );
+            let events = events.borrow();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].task_id, "a");
+            assert_eq!(events[0].action, action);
+        }
     }
 
     #[gpui::test]

@@ -20,16 +20,18 @@ pub(crate) mod guidance;
 const PAGE_SIZE: usize = 12;
 const SAMPLE_AGE: Duration = Duration::from_secs(30);
 
-/// Only the proxy destination lives in this settings view. The desktop queue and selection
-/// events do not carry a queue/request identity, so they cannot be used as targeted shortcuts.
+/// Bind a rendered shortcut to the task instance and report that offered it.
 #[derive(Clone)]
-pub(crate) struct ProxyRequest {
+pub(crate) struct NavigationRequest {
+    action: &'static str,
     session: u64,
     generation: u64,
     report: String,
     task: String,
     created: String,
 }
+
+pub(crate) struct ProxyRequest(NavigationRequest);
 
 impl EventEmitter<ProxyRequest> for SettingsStore {}
 
@@ -456,21 +458,40 @@ impl Diagnostics {
 }
 
 impl SettingsStore {
-    pub(crate) fn proxy_request(&self) -> Option<ProxyRequest> {
+    pub(crate) fn navigation_request(&self, action: &'static str) -> Option<NavigationRequest> {
         let d = &self.download_diag;
         let task = d.selected.as_ref()?;
         let report = d.report.as_ref()?;
-        let request = ProxyRequest {
+        let request = NavigationRequest {
+            action,
             session: d.session,
             generation: d.generation,
             report: report.report_id.clone(),
             task: task.id.clone(),
             created: task.created.clone(),
         };
-        self.proxy_current(&request).then_some(request)
+        self.navigation_current(&request).then_some(request)
+    }
+
+    pub(crate) fn navigate_diagnostics(&self, request: &NavigationRequest, cx: &mut Context<Self>) {
+        if !self.navigation_current(request) {
+            return;
+        }
+        match request.action {
+            "settings" => cx.emit(ProxyRequest(request.clone())),
+            "queue" | "selection" => cx.emit(DownloadDiagnosticsAction {
+                task_id: request.task.clone(),
+                action: request.action.into(),
+            }),
+            _ => {}
+        }
     }
 
     pub(crate) fn proxy_current(&self, request: &ProxyRequest) -> bool {
+        self.navigation_current(&request.0)
+    }
+
+    fn navigation_current(&self, request: &NavigationRequest) -> bool {
         let d = &self.download_diag;
         self.download_diag_supported
             && self.daemon_connected()
@@ -489,7 +510,7 @@ impl SettingsStore {
                 !report.report_id.is_empty()
                     && report.report_id == request.report
                     && report.task_id == d.task_id
-                    && d.guide(report).action() == "settings"
+                    && d.guide(report).action() == request.action
             })
     }
 
@@ -1059,17 +1080,19 @@ mod tests {
                 ..Default::default()
             },
         );
-        let request = store.proxy_request().expect("current 407");
+        let request = store.navigation_request("settings").expect("current 407");
         store.download_diag.selected.as_mut().unwrap().created = "101".into();
-        assert!(!store.proxy_current(&request));
+        assert!(!store.navigation_current(&request));
         store.download_diag.selected.as_mut().unwrap().created = "100".into();
         store.download_diag.session += 1;
-        assert!(!store.proxy_current(&request));
-        let request = store.proxy_request().expect("current session");
+        assert!(!store.navigation_current(&request));
+        let request = store
+            .navigation_request("settings")
+            .expect("current session");
         store.download_diag.report.as_mut().unwrap().report_id = "second".into();
-        assert!(!store.proxy_current(&request));
+        assert!(!store.navigation_current(&request));
         store.download_diag.report.as_mut().unwrap().findings[0].code = "http403".into();
-        assert!(store.proxy_request().is_none());
+        assert!(store.navigation_request("settings").is_none());
     }
 
     #[gpui::test]

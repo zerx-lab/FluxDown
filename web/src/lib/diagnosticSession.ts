@@ -1,13 +1,12 @@
 import { rpc, rpcStore } from './rpc'
 import type { DownloadDiagnosticCheck, DownloadDiagnosticPlan, DownloadDiagnosticReport } from './rpc'
 
-export interface DiagnosticState {
-  report?: DownloadDiagnosticReport
-  received?: number
-  phase: 'loading' | 'ready' | 'planning' | 'confirming' | 'running' | 'cancelling' | 'failed'
-  plan?: DownloadDiagnosticPlan
-  notice?: string
-}
+// A failed plan must expose quick diagnosis, never a stale report whose actions no longer work.
+export type DiagnosticState = { notice?: string } & (
+  | { phase: 'ready'; report: DownloadDiagnosticReport; received: number; plan?: never }
+  | { phase: 'confirming' | 'running'; plan: DownloadDiagnosticPlan; report?: never; received?: never }
+  | { phase: 'loading' | 'ready' | 'planning' | 'cancelling' | 'failed'; plan?: never; report?: never; received?: never }
+)
 
 /** One owner per scope revision. Never transfer a ticket to another websocket. */
 export class DiagnosticSession {
@@ -87,13 +86,13 @@ export class DiagnosticSession {
       const plan = await rpc.agent.downloadDiagnostics.plan({ reportId: report.reportId, checks: [check] })
       if (!this.live(sequence) || plan.checks.length !== 1 || plan.checks[0] !== check || !plan.ticket || !plan.target) {
         if (plan.ticket) await this.release(plan.ticket)
-        if (this.live(sequence)) this.update({ ...this.state, phase: 'failed', notice: 'webDiagFailed' })
+        if (this.live(sequence)) this.update({ phase: 'failed', notice: 'webDiagFailed' })
         return
       }
       this.timer = setTimeout(() => void this.cancel('webDiagExpired'), this.deadline - performance.now())
-      this.update({ ...this.state, phase: 'confirming', plan })
+      this.update({ phase: 'confirming', plan })
     } catch {
-      if (this.live(sequence)) this.update({ ...this.state, phase: 'failed', notice: 'webDiagFailed' })
+      if (this.live(sequence)) this.update({ phase: 'failed', notice: 'webDiagFailed' })
     }
   }
 
@@ -103,7 +102,7 @@ export class DiagnosticSession {
     if (performance.now() >= this.deadline) return this.cancel('webDiagExpired')
     clearTimeout(this.timer)
     const sequence = ++this.sequence
-    this.update({ ...this.state, phase: 'running' })
+    this.update({ phase: 'running', plan })
     try {
       const report = await rpc.agent.downloadDiagnostics.run({ ticket: plan.ticket })
       if (this.live(sequence)) this.accept(report)

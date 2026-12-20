@@ -35,6 +35,8 @@ pub struct TaskRuntime {
     pub segments: Vec<TaskSegment>,
     /// HLS 点播已写入的媒体分片数与总数（含独立音轨）；直播不提供。
     pub hls_fragments: Option<(u64, u64)>,
+    /// Display progress may include provisional bytes and is not a write counter.
+    pub display_only_progress: bool,
     /// Live cumulative accelerated-source bytes (persisted base + this run,
     /// including in-flight); `None` = this protocol/path has no attribution.
     pub source_bytes: Option<crate::model::SourceBytes>,

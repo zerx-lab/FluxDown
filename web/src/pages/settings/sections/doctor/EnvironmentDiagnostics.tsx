@@ -6,12 +6,11 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { useT } from '../../../../i18n'
 import type { TFunction } from '../../../../i18n'
 import { rpc, rpcStore, useRpcSelector } from '../../../../lib/rpc'
-import { DownloadDiagnostics } from './DownloadDiagnostics'
 import type { DaemonDiagnosticsDescribe, DiagnosticCheckDto, DiagnosticLevel, DiagnosticsReportDto, ErrorReason } from '../../../../lib/rpc'
 import { RpcError } from '../../../../lib/rpc'
 import { rpcErrorText } from '../../../../lib/rpcErrorText'
 import { Button, confirmDialog, toast } from '../../../../ui'
-import { SettingsCustomRow, SettingsPage, SettingsSection, camel, useSettingsReadOnly } from '../../kit'
+import { SettingsCustomRow, SettingsSection, camel, useSettingsReadOnly } from '../../kit'
 
 const DESKTOP_ONLY_CHECKS: ReadonlySet<string> = new Set([
   'nmh_binary',
@@ -101,17 +100,14 @@ function CheckRow({ check, busy, onRepair, repairing }: { check: DiagnosticCheck
   )
 }
 
-export function DoctorSettings({ initialTaskId }: { initialTaskId?: string }) {
+export function EnvironmentDiagnostics() {
   const t = useT()
   const hello = useRpcSelector((state) => state.connection.phase === 'ready' ? state.hello : null)
   return (
-    <SettingsPage title={t('downloadDiagTitle')} description={t('webDiagDescription')}>
-      <DownloadDiagnostics initialTaskId={initialTaskId} />
-      <details>
-        <summary className="cursor-pointer py-2 text-sm font-medium">{t('webDiagOther')}</summary>
-        {hello ? <EnvironmentChecks key={hello.instanceId} /> : <p>{t('webDiagOffline')}</p>}
-      </details>
-    </SettingsPage>
+    <details>
+      <summary className="cursor-pointer py-2 text-sm font-medium">{t('webDiagOther')}</summary>
+      {hello ? <EnvironmentChecks key={hello.instanceId} /> : <p>{t('webDiagOffline')}</p>}
+    </details>
   )
 }
 

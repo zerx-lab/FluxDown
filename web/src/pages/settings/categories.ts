@@ -8,7 +8,7 @@ import type { ComponentType } from 'react'
 import { AboutSettings } from './sections/about'
 import { AccountSettings } from './sections/account'
 import { ApiSettings } from './sections/api'
-import { DoctorSettings } from './sections/doctor'
+import { DiagnosticSurface } from '../../shell/DiagnosticSurface'
 import { ExtensionsSettings } from './sections/extensions'
 import { AppearanceSettings } from './sections/appearance'
 import { BtSettings } from './sections/bt'
@@ -54,7 +54,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   { id: 'proxy', labelKey: 'settingsCatProxy', descKey: 'settingsCatProxyDesc', icon: Globe, Component: ProxySettings },
   { id: 'api', labelKey: 'settingsCatApiService', descKey: 'settingsCatApiServiceDesc', icon: Code, Component: ApiSettings },
   { id: 'extensions', labelKey: 'settingsCatExtensions', descKey: 'settingsCatExtensionsDesc', icon: Package, Component: ExtensionsSettings },
-  { id: 'doctor', labelKey: 'downloadDiagTitle', descKey: 'webDiagDescription', icon: Gauge, Component: DoctorSettings },
+  { id: 'doctor', labelKey: 'downloadDiagTitle', descKey: 'webDiagDescription', icon: Gauge, Component: DiagnosticSurface },
   { id: 'about', labelKey: 'settingsCatAbout', descKey: 'settingsCatAboutDesc', icon: Info, Component: AboutSettings },
 ]
 

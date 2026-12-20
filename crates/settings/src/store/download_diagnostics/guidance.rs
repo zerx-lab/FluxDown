@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn guidance_matches_cross_client_cases() {
         let cases: Vec<Case> = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/download_guidance.json"
+            "../../../../../native/protocol/tests/fixtures/download_guidance.json"
         ))
         .expect("guidance cases");
         for case in cases {

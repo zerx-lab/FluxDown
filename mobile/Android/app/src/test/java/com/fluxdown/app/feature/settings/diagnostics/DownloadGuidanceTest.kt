@@ -39,7 +39,7 @@ class DownloadGuidanceTest {
 
     @Test
     fun sharedReportsChooseOnlyThePrimaryActionAndPreserveSecondaryEvidence() {
-        val fixture = File("../../../crates/settings/tests/fixtures/download_guidance.json")
+        val fixture = File("../../../native/protocol/tests/fixtures/download_guidance.json")
         for (case in requireNotNull(Json.parse(fixture.readText()).arrayOrNull)) {
             val name = case.str("name")
             val guide = observation(case.list("findings"), case.bool("task")).project(case.bool("stale"))

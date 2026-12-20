@@ -44,6 +44,22 @@ impl DiagnosticWindows {
         *self = Self::default();
     }
 
+    pub fn observe_progress(
+        &mut self,
+        now: Instant,
+        runtime: &crate::transfer_activity::TaskRuntime,
+        received: Option<i64>,
+        progress: i64,
+        generation: u64,
+        rebase: bool,
+    ) {
+        if runtime.display_only_progress {
+            self.reset();
+        } else {
+            self.observe(now, received, progress, generation, rebase);
+        }
+    }
+
     /// `generation` changes with run, route, policy or counter epoch. `rebase` marks a
     /// checkpoint/reuse jump: magnitude alone cannot distinguish it from a fast transfer.
     pub fn observe(

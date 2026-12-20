@@ -9189,6 +9189,11 @@ impl DownloadManager {
         self.db
             .set_task_bt_limits(task_id, download_limit_bps, upload_limit_bps)
             .await?;
+        if download_limit_bps.is_some_and(|bps| bps.max(0) != task.bt_download_limit_bps.max(0)) {
+            self.db
+                .speed_history_live()
+                .policy_changed(|id| id == task_id);
+        }
         #[cfg(feature = "bt")]
         if let Some(task) = self.db.load_task_by_id(task_id).await? {
             self.apply_task_bt_limits(&task).await;
@@ -22107,9 +22112,12 @@ pub async fn progress_reporter(
             now,
         )
         .await;
-        if update.status == 1 {
-            state.diagnostics.observe(
+        if update.status == 1
+            && let Some(runtime) = &state.cached_runtime
+        {
+            state.diagnostics.observe_progress(
                 now,
+                runtime,
                 update.transfer_bytes,
                 update.downloaded_bytes,
                 generation,
@@ -26093,6 +26101,45 @@ mod tests {
             Arc::new(crate::NoopSelection),
         )
         .expect("construct manager")
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn live_bt_download_cap_invalidates_only_download_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.insert_task(
+            "bt",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "a",
+            ".",
+            1,
+            0,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+        let manager = bt_test_manager(db.clone(), dir.path(), bt_test_config(0));
+        let observe =
+            || crate::speed_history::observe(&db, "bt", true, 12, std::time::Instant::now());
+        let initial = observe().await;
+        assert!(
+            manager
+                .set_task_bt_limits("bt", None, Some(100))
+                .await
+                .unwrap()
+        );
+        assert_eq!(initial, observe().await);
+        assert!(
+            manager
+                .set_task_bt_limits("bt", Some(200), None)
+                .await
+                .unwrap()
+        );
+        assert_ne!(initial, observe().await);
     }
 
     #[cfg(feature = "bt")]

@@ -193,6 +193,30 @@ describe('diagnostic confirmation boundaries', () => {
     expect(ws.sent.some((request) => request.method === prefix + 'run')).toBe(false)
   })
 
+  test('a rejected plan leaves quick diagnosis available and only the refreshed report can plan again', async () => {
+    const { ws, session, states } = await setup()
+    const old = states.at(-1)!.report!
+    const pending = session.plan('directory')
+    ws.fail(prefix + 'plan', 'failedPrecondition')
+    await pending
+    expect(states.at(-1)).toEqual({ phase: 'failed', notice: 'webDiagFailed' })
+    expect(session.owns(old)).toBe(false)
+    const refresh = session.snapshot()
+    expect(ws.sent.at(-1)).toMatchObject({ method: prefix + 'snapshot', params: { taskId: 'task' } })
+    ws.reply(prefix + 'snapshot', { ...report, reportId: 'fresh' })
+    await refresh
+    expect(session.owns(states.at(-1)!.report!)).toBe(true)
+    const retry = session.plan('current')
+    expect(ws.sent.at(-1)).toMatchObject({ method: prefix + 'plan', params: { reportId: 'fresh', checks: ['current'] } })
+    ws.reply(prefix + 'plan', { ...plan, checks: ['current'] })
+    await retry
+    expect(states.at(-1)?.phase).toBe('confirming')
+    const cancel = session.cancel()
+    ws.reply(prefix + 'cancel', {})
+    await cancel
+    session.dispose()
+  })
+
   test('a route substitution cannot upgrade an ordinary probe to direct access', async () => {
     const { ws, session, states } = await setup()
     const pending = session.plan('current')

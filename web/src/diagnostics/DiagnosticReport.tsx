@@ -1,15 +1,14 @@
 import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
-import { useT } from '../../../../i18n'
-import type { TFunction } from '../../../../i18n'
-import { copyText } from '../../../../lib/copy'
-import { safeDiagnosticSummary, taskDisplayName } from '../../../../lib/downloadDiagnostics'
-import { downloadGuidance, findingGuide, limitRate, validFinding, watchSampleExpiry } from '../../../../lib/downloadGuidance'
-import type { GuidanceAction } from '../../../../lib/downloadGuidance'
-import { useTasks, useTasksLoading } from '../../../../lib/rpc'
-import type { DownloadDiagnosticFinding, DownloadDiagnosticReport, TaskDto } from '../../../../lib/rpc'
-import { Button, Dialog, DialogFooter, Input, toast } from '../../../../ui'
-import { statusCodeLabel } from '../../../downloads/table/text'
+import { useT } from '../i18n'
+import type { TFunction } from '../i18n'
+import { copyText } from '../lib/copy'
+import { safeDiagnosticSummary, taskDisplayName } from '../lib/downloadDiagnostics'
+import { downloadGuidance, findingGuide, limitRate, validFinding, watchSampleExpiry } from '../lib/downloadGuidance'
+import type { GuidanceAction } from '../lib/downloadGuidance'
+import { useTasks, useTasksLoading } from '../lib/rpc'
+import type { DownloadDiagnosticFinding, DownloadDiagnosticReport, TaskDto } from '../lib/rpc'
+import { Button, Dialog, DialogFooter, Input, toast } from '../ui'
 
 const PAGE_SIZE = 20
 
@@ -25,7 +24,11 @@ export function TaskName({ name }: { name: string }) {
   )
 }
 
-export function TaskPicker({ choose, close }: { choose: (taskId?: string) => void; close: () => void }) {
+export function TaskPicker({ choose, close, statusCodeLabel }: {
+  choose: (taskId?: string) => void
+  close: () => void
+  statusCodeLabel: (t: TFunction, status: number) => string
+}) {
   const t = useT()
   const tasks = useTasks()
   const loading = useTasksLoading()

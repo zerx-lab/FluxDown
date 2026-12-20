@@ -1160,6 +1160,7 @@ fn clear_windows(runtime: &mut crate::TaskRuntimeDto) {
 
 fn window_context_changed(old: &TaskDto, new: &TaskDto) -> bool {
     old.properties.download_limit_bps != new.properties.download_limit_bps
+        || old.bt_download_limit_bps != new.bt_download_limit_bps
         || old.auto_route != new.auto_route
         || old.queue_id != new.queue_id
         || old.status != new.status
@@ -1765,7 +1766,7 @@ mod tests {
     #[test]
     fn changed_policy_and_live_route_drop_old_windows_without_losing_segments()
     -> Result<(), serde_json::Error> {
-        for path in 0..5 {
+        for path in 0..6 {
             let mut snapshot = super::DaemonSnapshot::default();
             let mut task = sample_task("t", 1)?;
             snapshot.install_tasks(vec![task.clone()]);
@@ -1776,9 +1777,13 @@ mod tests {
             super::apply_daemon_event(&mut snapshot, &DaemonEvent::TaskRuntimeChanged(sample));
             super::apply_daemon_event(&mut snapshot, &DaemonEvent::TaskChanged(task.clone()));
             assert_eq!(snapshot.task_runtime["t"].diagnostic_rates, Some([100; 3]));
-            task.properties.download_limit_bps = 100;
+            if path == 5 {
+                task.bt_download_limit_bps = 100;
+            } else {
+                task.properties.download_limit_bps = 100;
+            }
             match path {
-                0 => super::apply_daemon_event(&mut snapshot, &DaemonEvent::TaskChanged(task)),
+                0 | 5 => super::apply_daemon_event(&mut snapshot, &DaemonEvent::TaskChanged(task)),
                 1 => {
                     super::apply_daemon_event(&mut snapshot, &DaemonEvent::TasksChanged(vec![task]))
                 }

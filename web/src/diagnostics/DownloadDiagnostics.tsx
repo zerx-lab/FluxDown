@@ -1,17 +1,16 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown } from 'lucide-react'
-import { useT } from '../../../../i18n'
-import { editorStillOwned, openDiagnosticEditor, recheckBaseline, recheckMessage, recheckOutcome, reviewProjection, taskDisplayName } from '../../../../lib/downloadDiagnostics'
-import type { DiagnosticEditor } from '../../../../lib/downloadDiagnostics'
-import type { GuidanceAction } from '../../../../lib/downloadGuidance'
-import { DiagnosticSession } from '../../../../lib/diagnosticSession'
-import type { DiagnosticState } from '../../../../lib/diagnosticSession'
-import { CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS, hasSelectionDeadline, retryConnection, rpcStore, shallowEqual, subscribeServiceEvents, useRpcSelector } from '../../../../lib/rpc'
-import type { DownloadDiagnosticCheck, DownloadDiagnosticFinding } from '../../../../lib/rpc'
-import { Button, CheckRow, Dialog, DialogFooter } from '../../../../ui'
-import { focusSelection, getDialogsState } from '../../../downloads/dialogs/store'
-import { QueueManagerDialog } from '../../../downloads/dialogs/QueueManagerDialog'
-import { ProxySettings } from '../proxy'
+import type { ComponentType } from 'react'
+import { useT } from '../i18n'
+import type { TFunction } from '../i18n'
+import { editorStillOwned, openDiagnosticEditor, recheckBaseline, recheckMessage, recheckOutcome, reviewProjection, taskDisplayName } from '../lib/downloadDiagnostics'
+import type { DiagnosticEditor } from '../lib/downloadDiagnostics'
+import type { GuidanceAction } from '../lib/downloadGuidance'
+import { DiagnosticSession } from '../lib/diagnosticSession'
+import type { DiagnosticState } from '../lib/diagnosticSession'
+import { CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS, hasSelectionDeadline, retryConnection, rpcStore, shallowEqual, subscribeServiceEvents, useRpcSelector } from '../lib/rpc'
+import type { DownloadDiagnosticCheck, DownloadDiagnosticFinding, SelectionRequestDto } from '../lib/rpc'
+import { Button, CheckRow, Dialog, DialogFooter } from '../ui'
 import { DiagnosticReport, TaskName, TaskPicker } from './DiagnosticReport'
 
 const CHECKS: Record<DownloadDiagnosticCheck, string> = {
@@ -20,7 +19,14 @@ const CHECKS: Record<DownloadDiagnosticCheck, string> = {
 
 type Destination = 'picker' | 'deep' | DiagnosticEditor | { kind: 'opening'; target: DiagnosticEditor['kind']; current: () => boolean }
 
-export function DownloadDiagnostics({ initialTaskId }: { initialTaskId?: string }) {
+interface DiagnosticProps {
+  initialTaskId?: string
+  statusCodeLabel: (t: TFunction, status: number) => string
+  openSelection: (request: SelectionRequestDto, current: () => boolean) => () => void
+  Editor: ComponentType<{ editor: DiagnosticEditor; onClose: () => void }>
+}
+
+export function DownloadDiagnostics({ initialTaskId, statusCodeLabel, openSelection, Editor }: DiagnosticProps) {
   const t = useT()
   // A fresh scope also clears the projection's pinned queue rank for the same task.
   const [scope, setScope] = useState(() => ({ taskId: initialTaskId }))
@@ -46,10 +52,10 @@ export function DownloadDiagnostics({ initialTaskId }: { initialTaskId?: string 
   const busy = phase !== 'ready' && phase !== 'failed'
   const check = plan?.checks[0]
 
-  const focused = useRef<(() => boolean) | undefined>(undefined)
+  const releaseSelection = useRef<(() => void) | undefined>(undefined)
   useLayoutEffect(() => () => {
-    if (focused.current && getDialogsState().focusedSelection?.current === focused.current) focusSelection(null)
-    focused.current = undefined
+    releaseSelection.current?.()
+    releaseSelection.current = undefined
   }, [report])
 
   useLayoutEffect(() => {
@@ -162,8 +168,7 @@ export function DownloadDiagnostics({ initialTaskId }: { initialTaskId?: string 
     if (action === 'selection' && request?.requestId) {
       return <Button className={style} variant="primary" onClick={() => {
         if (!current()) return
-        focused.current = current
-        focusSelection({ request, current })
+        releaseSelection.current = openSelection(request, current)
       }}>{t('webDiagSelection')}</Button>
     }
     if (action === 'queue' && context.queueId && context.policy !== 'absent') {
@@ -213,15 +218,8 @@ export function DownloadDiagnostics({ initialTaskId }: { initialTaskId?: string 
             refresh={() => { if (session.current?.owns(report)) refresh() }} />
         ) : null}
       </> : null}
-      {destination === 'picker' ? <TaskPicker choose={choose} close={close} /> : null}
-      {editor?.kind === 'queue' ? (
-        <QueueManagerDialog initialQueueId={editor.queueId} onClose={refresh} />
-      ) : null}
-      {editor?.kind === 'proxy' ? (
-        <Dialog open size="xl" title={t('proxySettings')} onOpenChange={refresh} footer={<DialogFooter><Button onClick={refresh}>{t('back')}</Button></DialogFooter>}>
-          <ProxySettings />
-        </Dialog>
-      ) : null}
+      {destination === 'picker' ? <TaskPicker choose={choose} close={close} statusCodeLabel={statusCodeLabel} /> : null}
+      {editor ? <Editor editor={editor} onClose={refresh} /> : null}
       {destination === 'deep' && report && session.current?.owns(report) ? (
         <Dialog open title={t('downloadDiagDeep')} onOpenChange={close} footer={<DialogFooter>
           <Button onClick={close}>{t('cancel')}</Button>
