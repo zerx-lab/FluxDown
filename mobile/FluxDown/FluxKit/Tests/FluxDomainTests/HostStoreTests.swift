@@ -88,6 +88,95 @@ struct HostStoreTests {
         #expect(noQueue.generation == unassigned)
     }
 
+    @Test func diagnosticQueueFollowsBoundSpeedButCurrentSchedulingAfterMove() {
+        let s = store()
+        var target = task("a", .downloading)
+        target.queueId = "old"
+        var sample = runtime("a", 5, [])
+        sample.diagnosticLimiterQueueId = "old"
+        s.apply(snapshot([target], runtime: ["a": sample]))
+        var old = TaskQueue(queueId: "old", name: "Old", speedLimitKbps: 10)
+        var current = TaskQueue(queueId: "new", name: "New", speedLimitKbps: 10)
+        func publish() { s.apply(.event(.queuesChanged([old, current]))) }
+        publish()
+        target.queueId = "new"
+        s.apply(.event(.taskChanged(target)))
+        let watch = s.watchDiagnosticQueue(taskID: "a")
+        let moved = watch.generation
+        current.speedLimitKbps = 20
+        old.isRunning = false
+        old.maxConcurrent = 2
+        publish()
+        #expect(watch.generation == moved)
+        current.scheduleEnabled = true
+        publish()
+        #expect(watch.generation != moved)
+        for speed: Int64 in [0, -1, 0] {
+            let before = watch.generation
+            old.speedLimitKbps = speed
+            publish()
+            #expect(watch.generation != before)
+        }
+        let beforeRemoval = watch.generation
+        s.apply(.event(.queuesChanged([current])))
+        #expect(watch.generation != beforeRemoval)
+    }
+
+    @Test func diagnosticBindingUsesOnlyAcceptedActiveSamplesAcrossRestarts() {
+        let s = store()
+        defer { s.flush() }
+        var target = task("a", .downloading)
+        target.queueId = "q"
+        var queue = TaskQueue(queueId: "q", name: "Q")
+        func changeSpeed() {
+            queue.speedLimitKbps += 1
+            s.apply(.event(.queuesChanged([queue])))
+        }
+        func sample(_ seq: UInt64, _ binding: String?) -> TaskRuntime {
+            var value = runtime("a", seq, [])
+            value.diagnosticLimiterQueueId = binding
+            return value
+        }
+        s.apply(snapshot([target]))
+        changeSpeed()
+        let watch = s.watchDiagnosticQueue(taskID: "a")
+        let original = watch.generation
+        s.apply(.event(.taskRuntimeChanged(sample(5, "q"))))
+        s.apply(.event(.taskRuntimeChanged(sample(4, ""))))
+        s.apply(.event(.taskRuntimeChanged(sample(6, nil))))
+        #expect(watch.generation == original)
+        s.apply(.event(.taskRuntimeChanged(sample(7, ""))))
+        let global = watch.generation
+        #expect(global != original)
+        changeSpeed()
+        #expect(watch.generation == global)
+        s.apply(progress("a", .paused, speed: 0))
+        s.apply(.event(.taskRuntimeChanged(sample(8, ""))))
+        s.apply(progress("a", .downloading, speed: 0))
+        let restarted = watch.generation
+        changeSpeed()
+        #expect(watch.generation != restarted)
+
+        target.status = .failed
+        s.apply(snapshot([target], runtime: ["a": sample(9, "")]))
+        target.status = .preparing
+        s.apply(.event(.taskChanged(target)))
+        s.apply(progress("a", .downloading, speed: 0))
+        let restored = watch.generation
+        changeSpeed()
+        #expect(watch.generation != restored)
+        s.apply(progress("a", .preparing, speed: 0))
+        let preparing = watch.generation
+        s.apply(.event(.taskRuntimeChanged(sample(10, ""))))
+        #expect(watch.generation == preparing)
+        changeSpeed()
+        #expect(watch.generation != preparing)
+        s.apply(progress("a", .downloading, speed: 0))
+        let active = watch.generation
+        changeSpeed()
+        #expect(watch.generation == active)
+    }
+
     @Test func diagnosticQueueRankUsesVisiblePositionBeforeBatching() {
         let s = store()
         defer { s.flush() }

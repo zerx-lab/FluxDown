@@ -139,6 +139,7 @@ pub struct TaskRuntimeDto {
     pub total_bytes: i64,
     pub segments: Vec<SegmentDto>,
     pub hls_fragments: Option<HlsFragmentProgressDto>,
+    pub diagnostic_limiter_queue_id: Option<String>,
 }
 
 impl From<&proto::TaskRuntimeDto> for TaskRuntimeDto {
@@ -156,6 +157,7 @@ impl From<&proto::TaskRuntimeDto> for TaskRuntimeDto {
                     written: progress.written,
                     total: progress.total,
                 }),
+            diagnostic_limiter_queue_id: runtime.diagnostic_limiter_queue_id.clone(),
         }
     }
 }

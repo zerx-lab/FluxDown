@@ -132,7 +132,7 @@ public final class HostStore {
         case .queuesChanged:
             for entry in diagnosticQueues { entry.watch?.update(&w) }
             return
-        case .queuePositionsChanged, .queueOrderChanged, .selectionPending, .selectionResolved:
+        case .queuePositionsChanged, .queueOrderChanged, .selectionPending, .selectionResolved, .daemonConnectionChanged(false):
             target = nil
         case let .taskChanged(task): target = task.taskId
         case let .taskDeleted(id): target = id
@@ -336,6 +336,12 @@ public final class HostStore {
         if runtime.segments.isEmpty, let previous { next.segments = previous.segments }
         if !task.status.isActive { next = Self.inactive(next) }
         w.runtime[runtime.taskId] = next
+        // 采样合帧前撤销旧确认；普通测速不重扫队列。
+        if task.status == .downloading, previous?.diagnosticLimiterQueueId != next.diagnosticLimiterQueueId {
+            for entry in diagnosticQueues where entry.watch?.taskID == runtime.taskId {
+                entry.watch?.update(&w)
+            }
+        }
     }
 
     /// 任务状态变化后的运行时收尾（对应 Rust `settle_runtime`）：完成即删除条目，其余非活跃状态清零读数。
@@ -357,6 +363,7 @@ public final class HostStore {
         var next = runtime
         next.activeTransfers = 0
         next.connectedPeers = 0
+        next.diagnosticLimiterQueueId = nil
         next.segments = runtime.segments.map { segment in
             var s = segment
             if s.active != false { s.active = false }
@@ -409,16 +416,16 @@ public final class DiagnosticQueueWatch: Equatable {
         let running: Bool
         let scheduled: Bool
         let concurrent: Int32
-        let limit: Int64
     }
 
     private enum Projection: Equatable {
         case environment(stopped: Int, limited: Int, scheduled: Int)
         case missing
-        case task(queue: String, created: Int64, status: TaskStatus, policy: Policy?, selecting: Bool)
+        case task(queue: String, created: Int64, status: TaskStatus, policy: Policy?, selecting: Bool,
+                  limiter: String, limit: Int64?)
 
         func rank(for taskID: String?, in working: inout Working) -> Int {
-            guard let taskID, case let .task(_, _, .pending, policy, false) = self, policy?.running != false else { return 0 }
+            guard let taskID, case let .task(_, _, .pending, policy, false, _, _) = self, policy?.running != false else { return 0 }
             return working.queueOrder.rank(of: taskID)
         }
 
@@ -434,11 +441,20 @@ public final class DiagnosticQueueWatch: Equatable {
                 return
             }
             guard let task = w.tasks[taskID] else { self = .missing; return }
-            let policy = task.queueId.isEmpty ? nil : w.queues.first { $0.queueId == task.queueId }.map {
-                Policy(running: $0.isRunning, scheduled: $0.scheduleEnabled, concurrent: $0.maxConcurrent, limit: $0.speedLimitKbps)
+            func queue(_ id: String) -> TaskQueue? {
+                id.isEmpty ? nil : w.queues.first { $0.queueId == id }
             }
+            let owner = queue(task.queueId)
+            let policy = owner.map {
+                Policy(running: $0.isRunning, scheduled: $0.scheduleEnabled, concurrent: $0.maxConcurrent)
+            }
+            // 移队不重建下载器；只在下载中使用实际绑定，调度策略仍来自当前队列。
+            let binding = task.status == .downloading ? w.runtime[taskID]?.diagnosticLimiterQueueId : nil
+            let limiter = binding ?? task.queueId
+            let bound = limiter == task.queueId ? owner : queue(limiter)
             let selecting = w.selections.contains { $0.taskId == taskID }
-            self = .task(queue: task.queueId, created: task.createdAt, status: task.status, policy: policy, selecting: selecting)
+            self = .task(queue: task.queueId, created: task.createdAt, status: task.status, policy: policy,
+                         selecting: selecting, limiter: limiter, limit: bound?.speedLimitKbps)
         }
     }
 
@@ -506,7 +522,13 @@ private struct Working {
         for task in s.tasks { upsert(task) }
         tasksLoading = s.tasksLoading
         taskTotal = s.tasksLoading ? s.taskTotal : 0
-        runtime = s.runtime.filter { tasks[$0.key]?.status.retainsRuntime == true }
+        if s.daemonConnected {
+            for (id, var sample) in s.runtime {
+                guard let status = tasks[id]?.status, status.retainsRuntime else { continue }
+                if !status.isActive { sample.diagnosticLimiterQueueId = nil }
+                runtime[id] = sample
+            }
+        }
         queues = s.queues
         queueEntries = s.queueOrder
         groups = s.groups
@@ -523,7 +545,6 @@ private struct Working {
         history = previous.history
         // 载入期间的空任务表不是「任务都被删了」：保留速度曲线，载入完成的快照再按真实任务表裁剪。
         taskHistory = s.tasksLoading ? previous.taskHistory : previous.taskHistory.filter { tasks[$0.key] != nil }
-        if !s.daemonConnected { runtime.removeAll() }
     }
 
     mutating func upsert(_ task: DownloadTask) {

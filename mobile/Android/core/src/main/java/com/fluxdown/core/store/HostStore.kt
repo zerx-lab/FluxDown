@@ -222,7 +222,9 @@ class HostStore(
         when (e) {
             is HostEvent.TaskChanged -> {
                 val previous = w.tasks.put(e.task.taskId, e.task)
-                if (previous?.queueId != e.task.queueId) invalidateQueueMembership(e.task.taskId)
+                if (previous == null || previous.queueId != e.task.queueId || previous.status != e.task.status) {
+                    invalidateTaskReview(e.task.taskId)
+                }
                 settleRuntime(e.task.taskId, e.task.status)
                 return true
             }
@@ -234,7 +236,9 @@ class HostStore(
             is HostEvent.TaskRuntimeChanged -> applyRuntime(e.runtime)
             is HostEvent.QueuesChanged -> {
                 for (watch in diagnosticQueues) {
-                    watch.policiesChanged(w.queues, e.queues, watch.taskId?.let(w.tasks::get))
+                    val task = watch.taskId?.let(w.tasks::get)
+                    val binding = task?.let { w.runtime[it.taskId]?.diagnosticLimiterQueueId }
+                    watch.policiesChanged(w.queues, e.queues, task, binding)
                 }
                 w.queues = e.queues
                 return true
@@ -315,6 +319,7 @@ class HostStore(
         }
         val prev = w.tasks[e.taskId] ?: return false
         val status = TaskStatus.of(e.status)
+        if (prev.status != status) invalidateTaskReview(e.taskId)
         settleRuntime(e.taskId, status)
         w.tasks[e.taskId] = prev.copy(
             status = status,
@@ -339,6 +344,9 @@ class HostStore(
         if (prev != null && prev.sampleSequence != 0L && rt.sampleSequence <= prev.sampleSequence) return
         var next = if (rt.segments.isEmpty() && prev != null) rt.copy(segments = prev.segments) else rt
         if (!task.status.isActive) next = inactive(next)
+        if (task.status == TaskStatus.Downloading &&
+            (prev?.diagnosticLimiterQueueId ?: task.queueId) != (next.diagnosticLimiterQueueId ?: task.queueId)
+        ) invalidateTaskReview(rt.taskId)
         w.runtime[rt.taskId] = next
     }
 
@@ -359,6 +367,7 @@ class HostStore(
     }
 
     private fun inactive(rt: TaskRuntime) = rt.copy(
+        diagnosticLimiterQueueId = null,
         activeTransfers = 0,
         connectedPeers = 0,
         segments = rt.segments.map { if (it.active == false) it else it.copy(active = false) },
@@ -375,12 +384,12 @@ class HostStore(
         w.queueEntries = entries
     }
 
-    private fun invalidateQueueMembership(id: String) {
+    private fun invalidateTaskReview(id: String) {
         for (watch in diagnosticQueues) if (watch.taskId == id) watch.invalidate()
     }
 
     private fun removeTask(id: String) {
-        if (w.tasks.remove(id) != null) invalidateQueueMembership(id)
+        if (w.tasks.remove(id) != null) invalidateTaskReview(id)
         w.runtime.remove(id)
         w.speeds.remove(id)
         w.taskHistory.remove(id)
@@ -467,7 +476,13 @@ class HostStore(
             fun from(s: HostSnapshot, prev: Working): Working = Working(prev.snapshotGeneration + 1).apply {
                 info = s.info
                 s.tasks.forEach { tasks[it.taskId] = it }
-                runtime.putAll(s.runtime.filter { (id, _) -> tasks[id]?.status?.retainsRuntime == true })
+                for ((id, sample) in s.runtime) {
+                    val status = tasks[id]?.status ?: continue
+                    if (!status.retainsRuntime) continue
+                    runtime[id] = if (!status.isActive && sample.diagnosticLimiterQueueId != null) {
+                        sample.copy(diagnosticLimiterQueueId = null)
+                    } else sample
+                }
                 queues = s.queues
                 queueEntries = s.queueOrder
                 groups = s.groups

@@ -128,7 +128,7 @@ class MappingTest {
 
     @Test
     fun unsignedFieldsConvertToLong() {
-        val runtime = TaskRuntimeDto("t", ULong.MAX_VALUE.shr(1), 3u, null, 10, emptyList(), null).toCore()
+        val runtime = TaskRuntimeDto("t", ULong.MAX_VALUE.shr(1), 3u, null, 10, emptyList(), null, null).toCore()
         assertEquals(Long.MAX_VALUE, runtime.sampleSequence)
         assertEquals(3, runtime.activeTransfers)
         assertNull(runtime.connectedPeers)
@@ -140,8 +140,17 @@ class MappingTest {
 
     @Test
     fun hlsFragmentProgressUsesCountsEvenWithoutAByteEstimate() {
-        val runtime = TaskRuntimeDto("t", 1uL, null, null, 0, emptyList(), HlsFragmentProgressDto(2uL, 8uL)).toCore()
+        val runtime = TaskRuntimeDto("t", 1uL, null, null, 0, emptyList(), HlsFragmentProgressDto(2uL, 8uL), null).toCore()
         assertEquals(0.25f, runtime.hlsFragments?.fraction)
+    }
+
+    @Test
+    fun runtimeEventPreservesGlobalOnlyAndOmittedLimiterBindings() {
+        for (binding in listOf(null, "", "old")) {
+            val dto = TaskRuntimeDto("t", 1uL, null, null, 0, emptyList(), null, binding)
+            val event = HostEventDto.TaskRuntimeChanged(dto).toCore() as HostEvent.TaskRuntimeChanged
+            assertEquals(binding, event.runtime.diagnosticLimiterQueueId)
+        }
     }
 
     @Test

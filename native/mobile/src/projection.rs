@@ -859,6 +859,29 @@ mod tests {
     }
 
     #[test]
+    fn limiter_binding_survives_incremental_and_snapshot_projection() {
+        let mut projection = projection(1, vec![task("a", 1)]);
+        for (sequence, binding) in [(2, Some("source")), (3, Some("")), (4, None)] {
+            let mut sample = runtime("a", sequence, 0);
+            sample.diagnostic_limiter_queue_id = binding.map(str::to_owned);
+            let signal = projection.accept(daemon_frame(
+                sequence,
+                DaemonEvent::TaskRuntimeChanged(sample),
+            ));
+            let HostEventDto::TaskRuntimeChanged { runtime } = only_event(signal) else {
+                panic!("expected runtime change");
+            };
+            assert_eq!(runtime.diagnostic_limiter_queue_id.as_deref(), binding);
+            assert_eq!(
+                runtime_dtos(&projection)[0]
+                    .diagnostic_limiter_queue_id
+                    .as_deref(),
+                binding
+            );
+        }
+    }
+
+    #[test]
     fn unknown_task_runtime_is_not_forwarded() {
         let mut projection = projection(1, Vec::new());
         let outcome = projection.accept(daemon_frame(

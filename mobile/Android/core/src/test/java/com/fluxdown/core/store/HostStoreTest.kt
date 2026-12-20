@@ -157,6 +157,96 @@ class HostStoreTest {
     }
 
     @Test
+    fun movedDownloadWatchesDestinationSchedulingButOriginalRawLimit() = runTest {
+        val s = store()
+        val original = task("a", TaskStatus.Downloading).copy(queueId = "old")
+        val sample = runtime("a", 5, emptyList()).copy(diagnosticLimiterQueueId = "old")
+        s.apply(snapshot(original, runtime = mapOf("a" to sample)))
+        val old = Queue("old", "old")
+        val destination = Queue("new", "new")
+        fun queues(vararg rows: Queue) = s.apply(HostSignal.Event(HostEvent.QueuesChanged(rows.toList())))
+        queues(old, destination)
+        val target = DiagnosticQueueWatch("a")
+        s.watchDiagnosticQueues(target)
+        s.apply(HostSignal.Event(HostEvent.TaskChanged(original.copy(queueId = "new"))))
+        assertEquals(1L, target.revision.value)
+        val changed = destination.copy(speedLimitKbps = 10)
+        queues(old.copy(isRunning = false, maxConcurrent = 4, scheduleEnabled = true), changed)
+        assertEquals(1L, target.revision.value)
+        queues(old.copy(speedLimitKbps = 10), changed)
+        queues(old, changed)
+        queues(changed) // A missing limiter differs from an explicit zero.
+        queues(old, changed)
+        assertEquals(5L, target.revision.value)
+        queues(old, changed.copy(maxConcurrent = 3))
+        assertEquals(6L, target.revision.value)
+    }
+
+    @Test
+    fun acceptedBindingsInvalidateBeforePublicationAndGlobalOnlyIgnoresQueueSpeed() = runTest {
+        val s = store()
+        val task = task("a", TaskStatus.Downloading).copy(queueId = "new")
+        val sample = runtime("a", 5, emptyList()).copy(diagnosticLimiterQueueId = "old")
+        s.apply(snapshot(task, runtime = mapOf("a" to sample)))
+        val owner = Queue("new", "new")
+        fun queues(row: Queue) = s.apply(HostSignal.Event(HostEvent.QueuesChanged(listOf(row))))
+        fun bind(seq: Long, id: String?) = s.apply(HostSignal.Event(HostEvent.TaskRuntimeChanged(
+            sample.copy(sampleSequence = seq, diagnosticLimiterQueueId = id),
+        )))
+        queues(owner)
+        val target = DiagnosticQueueWatch("a")
+        s.watchDiagnosticQueues(target)
+        bind(4, null)
+        bind(6, "old")
+        bind(6, "")
+        assertEquals(0L, target.revision.value)
+        bind(7, null)
+        bind(8, "new")
+        assertEquals(1L, target.revision.value)
+        bind(9, "")
+        bind(10, null)
+        assertEquals(3L, target.revision.value)
+        bind(11, "")
+        queues(owner.copy(speedLimitKbps = 100))
+        assertEquals(4L, target.revision.value)
+        queues(owner.copy(isRunning = false))
+        assertEquals(5L, target.revision.value)
+    }
+
+    @Test
+    fun inactiveSnapshotsAndLateSamplesNeverRebindRestartedDownload() = runTest {
+        val s = store()
+        val active = task("a", TaskStatus.Downloading).copy(queueId = "new")
+        val bound = runtime("a", 1, emptyList()).copy(diagnosticLimiterQueueId = "old")
+        val owner = Queue("new", "new")
+        val old = Queue("old", "old")
+        fun queues(a: Queue, b: Queue) = s.apply(HostSignal.Event(HostEvent.QueuesChanged(listOf(a, b))))
+        s.apply(snapshot(active, runtime = mapOf("a" to bound)))
+        queues(old, owner)
+        val target = DiagnosticQueueWatch("a")
+        s.watchDiagnosticQueues(target)
+        s.apply(progress("a", TaskStatus.Paused, 0))
+        s.apply(HostSignal.Event(HostEvent.TaskRuntimeChanged(bound.copy(sampleSequence = 2))))
+        s.apply(progress("a", TaskStatus.Downloading, 1))
+        assertEquals(2L, target.revision.value)
+        queues(old.copy(speedLimitKbps = 10), owner)
+        assertEquals(2L, target.revision.value)
+        queues(old, owner.copy(speedLimitKbps = 10))
+        assertEquals(3L, target.revision.value)
+
+        s.apply(snapshot(active.copy(status = TaskStatus.Failed), runtime = mapOf("a" to bound)))
+        s.apply(HostSignal.Event(HostEvent.TaskChanged(active)))
+        assertNull(s.state.value.runtime.getValue("a").diagnosticLimiterQueueId)
+        s.apply(snapshot(active.copy(status = TaskStatus.Preparing), runtime = mapOf("a" to bound)))
+        queues(old, owner)
+        val before = target.revision.value
+        queues(old.copy(speedLimitKbps = 10), owner)
+        assertEquals(before, target.revision.value)
+        queues(old, owner.copy(speedLimitKbps = 10))
+        assertEquals(before + 1, target.revision.value)
+    }
+
+    @Test
     fun onlyDisplayedWaitingRankChangesRetireATicketIncludingIndirectMoves() = runTest {
         val s = store()
         val original = task("a", TaskStatus.Pending).copy(queueId = "q")
