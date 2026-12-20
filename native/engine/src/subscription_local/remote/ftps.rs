@@ -49,6 +49,41 @@ fn directory(raw: &str) -> Outcome<Url> {
     Ok(root)
 }
 
+struct Target {
+    url: String,
+    parent: String,
+}
+
+impl Target {
+    fn new(req: &Request, url: &str) -> Outcome<Self> {
+        let parent = listing::validated_parent(directory(&req.root)?, url, true).ok_or(INVALID)?;
+        Ok(Self {
+            url: url.into(),
+            parent,
+        })
+    }
+
+    // MLSD lists a directory, but only the next component may consume the
+    // traversal budget or trigger fallback SIZE/MDTM commands.
+    fn line<'a>(&self, base: &Url, text: &'a str) -> Outcome<&'a str> {
+        let segment = self
+            .url
+            .strip_prefix(base.as_str().trim_end_matches('/'))
+            .and_then(|tail| tail.strip_prefix('/'))
+            .and_then(|tail| tail.split('/').next())
+            .ok_or(INVALID)?;
+        let name = url_decode(segment);
+        let mut matches = text
+            .lines()
+            .filter(|line| line.split_once(' ').is_some_and(|(_, part)| part == name));
+        let line = matches.next().ok_or(CHANGED)?;
+        if matches.next().is_some() {
+            return Err(INVALID);
+        }
+        Ok(line)
+    }
+}
+
 /// A transfer replays the same MLSD walk as discovery, but visits only the
 /// requested branch. Lexical containment alone cannot detect replaced parents.
 fn walk(
@@ -164,13 +199,18 @@ impl Session {
         Ok(result)
     }
 
-    fn scan(&mut self, root: Url, recursive: bool, target: Option<&str>) -> Outcome<Vec<Entry>> {
-        walk(root, recursive, target, |tree, base, depth, remaining| {
+    fn scan(&mut self, root: Url, recursive: bool, target: Option<&Target>) -> Outcome<Vec<Entry>> {
+        let parent = target.map(|target| target.parent.as_str());
+        walk(root, recursive, parent, |tree, base, depth, remaining| {
             let path = url_decode(base.path());
             let text = self.receive(format_args!("MLSD {path}"), |data| {
                 listing::read_listing(data, remaining)
             })?;
-            tree.parse_listing(base, depth, &path, &text, |cmd, path| {
+            let listing = match target {
+                Some(target) => target.line(base, &text)?,
+                None => &text,
+            };
+            tree.parse_listing(base, depth, &path, listing, |cmd, path| {
                 let (status, value) = self.command(format_args!("{cmd} {path}"))?;
                 if status != 213 {
                     return Err(CHANGED);
@@ -237,20 +277,18 @@ pub(super) async fn transfer(
     if offset != 0 {
         return Err("remoteRestartRequired".into());
     }
-    let parent =
-        listing::validated_parent(directory(&req.root)?, &file.url, true).ok_or(INVALID)?;
+    let target = Target::new(req, &file.url)?;
     let path = url_decode(Url::parse(&file.url).map_err(|_| INVALID)?.path());
     let mut remaining = u64::try_from(file.size).map_err(|_| CHANGED)?;
-    let url = file.url.clone();
     let revision = file.revision.clone();
     let identity = file.identity.clone();
     let size = file.size;
     let verify = move |session: &mut Session, root| {
         if session
-            .scan(root, false, Some(&parent))?
+            .scan(root, false, Some(&target))?
             .iter()
             .any(|current| {
-                current.url == url
+                current.url == target.url
                     && current.size == size
                     && current.revision == revision
                     && current.identity == identity

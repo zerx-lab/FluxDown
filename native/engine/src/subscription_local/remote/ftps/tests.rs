@@ -46,7 +46,10 @@ fn paths_must_stay_under_original_authority_and_root() -> Outcome<()> {
 fn transfer_walk_rejects_replaced_ancestors_before_listing_their_children() -> Outcome<()> {
     let root = directory("ftps://files.test/inbox/")?;
     let file = "ftps://files.test/inbox/sub/batch/file";
-    let parent = listing::validated_parent(root.clone(), file, true).ok_or(INVALID)?;
+    let target = Target {
+        url: file.into(),
+        parent: listing::validated_parent(root.clone(), file, true).ok_or(INVALID)?,
+    };
     for (kind, valid) in [
         ("dir", true),
         ("OS.unix=slink", false),
@@ -57,18 +60,19 @@ fn transfer_walk_rejects_replaced_ancestors_before_listing_their_children() -> O
         let result = walk(
             root.clone(),
             false,
-            Some(&parent),
+            Some(&target.parent),
             |tree, base, depth, _| {
                 visited.push(base.path().to_owned());
                 let text = match base.path() {
-                    "/inbox/" => "type=dir; sub\r\ntype=dir; sub2\r\n".to_owned(),
+                    "/inbox/" => "type=dir; sub\r\ntype=dir; sub2\r\ntype=file; private\r\n".into(),
                     "/inbox/sub" => format!("type={kind};size=5;modify=20261220121212; batch\r\n"),
                     "/inbox/sub/batch" => {
                         "type=file;size=5;modify=20261220121212; file\r\n".to_owned()
                     }
                     _ => return Err(INVALID),
                 };
-                tree.parse_listing(base, depth, base.path(), &text, |_, _| Err(INVALID))
+                let line = target.line(base, &text)?;
+                tree.parse_listing(base, depth, base.path(), line, |_, _| Err(INVALID))
             },
         );
         if valid {
@@ -79,6 +83,23 @@ fn transfer_walk_rejects_replaced_ancestors_before_listing_their_children() -> O
             assert_eq!(visited, ["/inbox/", "/inbox/sub"]);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn targeted_listing_requires_one_exact_decoded_name() -> Outcome<()> {
+    let root = directory("ftps://files.test/")?;
+    let target = Target {
+        url: "ftps://files.test/a%20b".into(),
+        parent: root.to_string(),
+    };
+    let text = "type=file; a b2\r\ntype=file; a b\r\n";
+    assert_eq!(target.line(&root, text)?, "type=file; a b");
+    assert_eq!(target.line(&root, "type=file; a b2\r\n"), Err(CHANGED));
+    assert_eq!(
+        target.line(&root, "type=file; a b\r\ntype=OS.unix=slink; a b\r\n"),
+        Err(INVALID)
+    );
     Ok(())
 }
 

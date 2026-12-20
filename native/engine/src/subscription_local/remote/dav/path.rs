@@ -4,7 +4,7 @@ use super::{DavResult, INVALID, MAX_DEPTH, MAX_URL};
 
 // Validate the wire form before URL parsing can erase dot segments, backslashes,
 // whitespace or an empty userinfo. A second decoding pass must not change a path.
-fn component(raw: &str) -> DavResult<String> {
+pub(super) fn component(raw: &str) -> DavResult<String> {
     let mut bytes = Vec::with_capacity(raw.len());
     let mut input = raw.bytes();
     while let Some(byte) = input.next() {

@@ -1,6 +1,7 @@
 //! Commit provenance, permanent item receipt and FTP login binding before the scheduler sees a task.
 use super::{
-    CreationAnnounce, DownloadManager, NewTaskSpec, PrepareOutcome, import_receipt::Receipt,
+    CreateBatchContext, CreationAnnounce, DownloadManager, NewTaskSpec, PrepareOutcome,
+    import_receipt::Receipt,
 };
 use crate::{db::DbError, drop_input::DropItem};
 use crate::{
@@ -101,6 +102,25 @@ impl DownloadManager {
                 return;
             }
         };
+        // Describe the batch without copying torrent payloads. Load active URLs once
+        // when dedup is enabled, and the current selection policy only for BT batches.
+        let requirements = NewTaskSpec {
+            url: items
+                .values()
+                .find(|item| item.torrent.is_empty() && !item.url.is_empty())
+                .map(|item| item.url.clone())
+                .unwrap_or_default(),
+            bt_rule_import: items.values().any(|item| item.bt),
+            unattended_selection: true,
+            ..Default::default()
+        };
+        let mut context = match self.begin_create_context(&[requirements]).await {
+            Ok(context) => context,
+            Err(error) => {
+                tracing::warn!(%error, "subscription batch preparation failed");
+                return;
+            }
+        };
         for plan in plans {
             let row = match self.db.rss_item(&source.source_id, &plan.guid).await {
                 Ok(Some(row)) => row,
@@ -136,7 +156,11 @@ impl DownloadManager {
                 }
                 continue;
             }
-            if self.commit_subscription(&source, &plan, Some(item)).await && plan.notify {
+            if self
+                .commit_subscription(&source, &plan, Some((item, &mut context)))
+                .await
+                && plan.notify
+            {
                 titles.push(plan.title)
             }
         }
@@ -156,7 +180,7 @@ impl DownloadManager {
         &mut self,
         source: &RssSourceInfo,
         plan: &RssDownloadPlan,
-        item: Option<DropItem>,
+        item: Option<(DropItem, &mut CreateBatchContext)>,
     ) -> bool {
         match self.try_subscription(source, plan, item).await {
             Ok(true) => true,
@@ -177,7 +201,7 @@ impl DownloadManager {
         &mut self,
         source: &RssSourceInfo,
         plan: &RssDownloadPlan,
-        item: Option<DropItem>,
+        item: Option<(DropItem, &mut CreateBatchContext)>,
     ) -> Result<bool, DbError> {
         let config = Config::parse(&source.provider_config).map_err(DbError::InvalidConfig)?;
         let folder = source.provider_id == FOLDER;
@@ -202,13 +226,14 @@ impl DownloadManager {
             String::new()
         };
         let mut key = None;
-        if let Some(item) = item {
+        let mut remote_context;
+        let context = if let Some((item, context)) = item {
             let entries = [(0, item)];
             if !self.db.imported_keys(&target, &entries).await?.is_empty() {
                 return Ok(false);
             }
             let [(_, item)] = entries;
-            if item.bt && (!config.allow_bt || self.db.drop_slots().await? == 0) {
+            if item.bt && (!config.allow_bt || self.available_drop_slots().await? == 0) {
                 return Err(DbError::InvalidConfig("BT import not available".into()));
             }
             spec.url = item.url;
@@ -216,21 +241,23 @@ impl DownloadManager {
             let alias = item.secondary_key.filter(|_| !item.torrent.is_empty());
             spec.torrent_file_bytes = item.torrent;
             key = Some((item.key, alias, item.bt));
-        } else if folder
-            || !crate::subscription_local::directory_child(&source.url, &plan.url, config.recursive)
-        {
-            return Err(DbError::InvalidConfig("source changed".into()));
-        }
-        // Remote entries are already keyed by source + revision GUID. The same URL
-        // may now refer to different bytes than a queued task can accept.
-        let batch = if folder {
-            std::slice::from_ref(&spec)
+            context
         } else {
-            &[]
+            if folder
+                || !crate::subscription_local::directory_child(
+                    &source.url,
+                    &plan.url,
+                    config.recursive,
+                )
+            {
+                return Err(DbError::InvalidConfig("source changed".into()));
+            }
+            // Remote revisions may share a URL but represent different bytes.
+            remote_context = self.begin_create_context(&[]).await?;
+            &mut remote_context
         };
-        let mut context = self.begin_create_context(batch).await?;
         context.folder_import = true;
-        let task = match self.prepare_new_task(spec, &mut context, false).await {
+        let task = match self.prepare_new_task(spec, context, false).await {
             PrepareOutcome::Ready(task) => *task,
             PrepareOutcome::Deduped(_) => return Ok(false),
             PrepareOutcome::Rejected(_) => {
@@ -258,12 +285,14 @@ impl DownloadManager {
             .db
             .insert_with_drop_receipt(&[task.row()], None, receipt, Some(binding))
             .await?;
+        context.note_accepted(&task);
+        // The insert projects rows before the receipt sets their source in the same
+        // transaction. Complete the creation fact without reloading unrelated tasks.
         for row in &mut tasks {
-            row.rss_source_id.clone_from(&plan.source_id)
+            row.rss_source_id.clone_from(&plan.source_id);
         }
         self.publish_created_tasks(vec![task], tasks, CreationAnnounce::Single)
             .await;
-        self.load_and_send_all_tasks().await;
         Ok(true)
     }
 }
@@ -271,8 +300,183 @@ impl DownloadManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{db::Db, download_manager::DownloadManagerConfig, subscription_local::FTP};
-    use std::sync::Arc;
+    use crate::{
+        db::Db,
+        download_manager::{
+            DownloadManagerConfig, EngineEvent, META_PROBE_WINDOW, tests::RecordingSink,
+        },
+        rss::model::RssItemInfo,
+        subscription_local::FTP,
+    };
+    use std::sync::{Arc, atomic::Ordering};
+
+    fn manager(db: &Db, dir: &tempfile::TempDir, sink: Arc<RecordingSink>) -> DownloadManager {
+        let mut manager = DownloadManager::new(
+            db.clone(),
+            DownloadManagerConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: dir.path().to_string_lossy().into_owned(),
+                app_data_dir: String::new(),
+                data_dir: dir.path().to_owned(),
+                bt_config: Default::default(),
+                proxy_config: Default::default(),
+                user_agent: String::new(),
+            },
+            sink,
+            Arc::new(crate::NoopSelection),
+        )
+        .expect("construct manager");
+        manager.startup_reset_done = true;
+        // Keep paused tasks offline while observing their creation events.
+        manager
+            .probes_outstanding
+            .store(META_PROBE_WINDOW, Ordering::Relaxed);
+        manager
+    }
+
+    #[tokio::test]
+    async fn directory_batch_publishes_complete_facts_without_snapshots() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let dir = tempfile::tempdir()?;
+        let source = RssSourceInfo {
+            source_id: "ftp".into(),
+            provider_id: FTP.into(),
+            provider_config: "{}".into(),
+            url: "ftp://example.org/files/".into(),
+            save_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        db.insert_rss_source(&source).await?;
+        let sink = Arc::new(RecordingSink::new());
+        let mut manager = manager(&db, &dir, sink.clone());
+        manager.rss.load().await;
+        let mut plans = Vec::new();
+        let guids = ["first", "second", "third"];
+        for guid in guids {
+            let url = format!("{}{guid}.txt", source.url);
+            db.insert_rss_items(&[RssItemInfo {
+                source_id: source.source_id.clone(),
+                guid: guid.into(),
+                enclosure_url: url.clone(),
+                ..Default::default()
+            }])
+            .await?;
+            plans.push(RssDownloadPlan {
+                source_id: source.source_id.clone(),
+                guid: guid.into(),
+                url,
+                save_dir: source.save_dir.clone(),
+                start_paused: true,
+                ..Default::default()
+            });
+        }
+        manager.create_rss_tasks(plans, false).await;
+        let events = sink.events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::TasksSnapshot(_)))
+        );
+        let mut created = events.iter().filter_map(|event| match event {
+            EngineEvent::TaskChanged(task) => Some(task.as_ref()),
+            _ => None,
+        });
+        for guid in guids {
+            let item = db.rss_item(&source.source_id, guid).await?.expect("item");
+            assert_eq!(item.status, RssItemStatus::Downloaded);
+            let task = created.next().expect("creation fact");
+            assert_eq!(task.task_id, item.task_id);
+            assert_eq!(task.rss_source_id, source.source_id);
+            let persisted = db.load_task_by_id(&item.task_id).await?.expect("task");
+            assert_eq!(task, &persisted);
+        }
+        assert!(created.next().is_none());
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn folder_batch_deduplicates_newly_committed_urls() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        db.set_config("dedup_same_url", "true").await?;
+        let dir = tempfile::tempdir()?;
+        let save_dir = dir.path().to_string_lossy().into_owned();
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO subscription_folders(id,path,save_dir,identity,owner,expires) \
+             VALUES($1,'input',$2,'','',0)",
+        )
+        .bind(&id)
+        .bind(&save_dir)
+        .execute(db.pool())
+        .await?;
+        let source = RssSourceInfo {
+            source_id: "folder".into(),
+            provider_id: FOLDER.into(),
+            provider_config: "{}".into(),
+            url: format!("folder://{id}"),
+            save_dir,
+            ..Default::default()
+        };
+        db.insert_rss_source(&source).await?;
+        let sink = Arc::new(RecordingSink::new());
+        let mut manager = manager(&db, &dir, sink.clone());
+        manager.rss.load().await;
+        let mut plans = Vec::new();
+        let mut items = std::collections::HashMap::new();
+        for guid in ["first", "alias"] {
+            // Different permanent receipt keys, same normalized active URL.
+            let url = format!("https://example.org/file.txt#{guid}");
+            let item = crate::drop_input::parse(url.into_bytes(), false)
+                .expect("drop input")
+                .pop()
+                .expect("line")
+                .item
+                .expect("valid URL");
+            db.insert_rss_items(&[RssItemInfo {
+                source_id: source.source_id.clone(),
+                guid: guid.into(),
+                enclosure_url: item.url.clone(),
+                ..Default::default()
+            }])
+            .await?;
+            items.insert(guid.into(), item);
+            plans.push(RssDownloadPlan {
+                source_id: source.source_id.clone(),
+                guid: guid.into(),
+                save_dir: source.save_dir.clone(),
+                start_paused: true,
+                ..Default::default()
+            });
+        }
+        manager
+            .finish_folder_batch(FolderBatch {
+                source,
+                plans,
+                items: Ok(items),
+                manual: true,
+            })
+            .await;
+        let first = db.rss_item("folder", "first").await?.expect("first");
+        let alias = db.rss_item("folder", "alias").await?.expect("alias");
+        assert_eq!(first.status, RssItemStatus::Downloaded);
+        assert_eq!(alias.reason, "duplicate");
+        assert!(alias.task_id.is_empty());
+        let tasks = db.load_all_tasks().await?;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].task_id, first.task_id);
+        assert_eq!(tasks[0].rss_source_id, "folder");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, EngineEvent::TasksSnapshot(_)))
+        );
+        db.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn failed_manual_child_retry_preserves_download_receipt() -> Result<(), DbError> {
@@ -296,23 +500,7 @@ mod tests {
         .await?;
         source.provider_config = "{}".into();
         db.update_rss_source(&source, None).await?;
-        let mut manager = DownloadManager::new(
-            db.clone(),
-            DownloadManagerConfig {
-                max_concurrent: 1,
-                speed_limit_bps: 0,
-                upload_limit_bps: 0,
-                default_save_dir: source.save_dir,
-                app_data_dir: String::new(),
-                data_dir: dir.path().to_owned(),
-                bt_config: Default::default(),
-                proxy_config: Default::default(),
-                user_agent: String::new(),
-            },
-            Arc::new(crate::NoopSink),
-            Arc::new(crate::NoopSelection),
-        )
-        .expect("construct manager");
+        let mut manager = manager(&db, &dir, Arc::new(RecordingSink::new()));
         manager.rss.load().await;
         manager.download_rss_item("ftp", "done").await;
         manager.download_rss_item("ftp", "new").await;

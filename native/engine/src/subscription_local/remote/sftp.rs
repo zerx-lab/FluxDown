@@ -495,21 +495,10 @@ async fn list_bounded(
     Ok(entries)
 }
 
-pub(super) async fn transfer(
-    req: &Request,
-    file: &Entry,
-    offset: u64,
-    tx: Sender<Bytes>,
-) -> Result<()> {
-    if req.fingerprint.is_none() {
-        return Err("sftpHostKeyRequired".into());
-    }
-    if offset != 0 {
-        return Err("remoteRestartRequired".into());
-    }
+fn file_path(req: &Request, target: &str) -> Result<String> {
     let (base, _) = root(req)?;
-    let url = Url::parse(&file.url).map_err(|_| INVALID)?;
-    if url.as_str() != file.url
+    let url = Url::parse(target).map_err(|_| INVALID)?;
+    if url.as_str() != target
         || url.scheme() != base.scheme()
         || url.host_str() != base.host_str()
         || url.port() != base.port()
@@ -522,7 +511,37 @@ pub(super) async fn transfer(
     {
         return Err(INVALID.into());
     }
-    let path = decode_path(&url)?;
+    decode_path(&url)
+}
+
+pub(super) async fn lookup(req: &Request, target: &str) -> Result<Entry> {
+    let path = file_path(req, target)?;
+    let relative = target.strip_prefix(&req.root).ok_or(INVALID)?;
+    let connection = connect(req, None).await?;
+    let (size, revision) = version(&confined(&connection.sftp, &path).await?)?;
+    Ok(Entry {
+        name: path.rsplit_once('/').ok_or(INVALID)?.1.into(),
+        url: target.into(),
+        size,
+        revision,
+        identity: format!("path:{path}"),
+        nested: relative.contains('/'),
+    })
+}
+
+pub(super) async fn transfer(
+    req: &Request,
+    file: &Entry,
+    offset: u64,
+    tx: Sender<Bytes>,
+) -> Result<()> {
+    if req.fingerprint.is_none() {
+        return Err("sftpHostKeyRequired".into());
+    }
+    if offset != 0 {
+        return Err("remoteRestartRequired".into());
+    }
+    let path = file_path(req, &file.url)?;
     let work = async {
         let connection = connect(req, None).await?;
         let sftp = &connection.sftp;

@@ -3,7 +3,7 @@ use super::import_receipt::Receipt;
 use super::{CreateRejection, CreationAnnounce, DownloadManager, NewTaskSpec, PrepareOutcome};
 use crate::db::{Db, DbError};
 use crate::drop_input::DropItem;
-use sqlx::Row;
+use sqlx::{AssertSqlSafe, Row};
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -110,7 +110,7 @@ impl DownloadManager {
         }
         let mut seen = self.db.imported_keys(target, &items).await?;
         let mut slots = if items.iter().any(|(_, i)| i.bt) {
-            self.db.drop_slots().await?
+            self.available_drop_slots().await?
         } else {
             0
         };

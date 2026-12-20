@@ -140,15 +140,20 @@ impl<'a> Session<'a> {
         xml::parse(&xml)
     }
 
-    async fn verify(&mut self, url: &Url, file: &Entry) -> DavResult<Resource> {
+    async fn stat(&mut self, url: &Url, collection: bool) -> DavResult<Resource> {
         let mut resources = self.properties(url, false).await?;
         let current = resources.pop().ok_or(CHANGED)?;
         if !resources.is_empty()
-            || current.collection
-            || path::child(url, &current.href, false)?.is_some()
+            || current.collection != collection
+            || path::child(url, &current.href, collection)?.is_some()
         {
             return Err(INVALID);
         }
+        Ok(current)
+    }
+
+    async fn verify(&mut self, url: &Url, file: &Entry) -> DavResult<Resource> {
+        let current = self.stat(url, false).await?;
         let (size, revision) = current.version()?;
         if size != file.size || revision != file.revision {
             return Err(CHANGED);
@@ -214,6 +219,32 @@ impl Resource {
             .finalize();
         Ok((size, format!("{strength}:{size}:{hash:x}")))
     }
+}
+
+pub(super) async fn lookup(req: &Request, target: &str) -> Result<Entry, String> {
+    let url = path::file(&req.root, target)?;
+    let mut parent = path::http(&req.root)?;
+    let relative = url.path().strip_prefix(parent.path()).ok_or(INVALID)?;
+    let mut parts = relative.split('/');
+    let name = path::component(parts.next_back().ok_or(INVALID)?)?;
+    let mut session = Session::new(req)?;
+    session.stat(&parent, true).await?;
+    for part in parts {
+        parent = path::append(&parent, &path::component(part)?, true)?;
+        session.stat(&parent, true).await?;
+    }
+    if path::append(&parent, &name, false)? != url {
+        return Err(INVALID.into());
+    }
+    let (size, revision) = session.stat(&url, false).await?.version()?;
+    Ok(Entry {
+        name,
+        identity: format!("path:{}", url.path()),
+        url: target.into(),
+        size,
+        revision,
+        nested: relative.contains('/'),
+    })
 }
 
 pub(super) async fn list(req: &Request, recursive: bool) -> Result<Vec<Entry>, String> {

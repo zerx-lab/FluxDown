@@ -187,16 +187,23 @@ async fn resolve(p: &DownloadParams) -> Result<(Request, Entry), String> {
         return Err(DENIED.into());
     }
     let req = p.db.remote_request(&directory, &id).await?;
-    let nested = original
-        .strip_prefix(&req.root)
-        .is_some_and(|s| s.contains('/'));
-    let file = tokio::time::timeout(Duration::from_secs(60), list(&req, nested))
+    let file = tokio::time::timeout(Duration::from_secs(60), lookup(&req, &original, &version))
         .await
-        .map_err(|_| "remoteTimeout")??
-        .into_iter()
-        .find(|f| f.url == original && ftp_version(f) == version)
-        .ok_or("remoteChanged")?;
+        .map_err(|_| "remoteTimeout")??;
     Ok((req, file))
+}
+
+async fn lookup(req: &Request, original: &str, version: &str) -> Result<Entry, String> {
+    let file = match provider(&req.root) {
+        Some(super::DAV) => dav::lookup(req, original).await?,
+        Some(super::FTPS) => ftps::lookup(req, original).await?,
+        Some(super::SFTP) => sftp::lookup(req, original).await?,
+        _ => return Err(DENIED.into()),
+    };
+    if file.url != original || ftp_version(&file) != version {
+        return Err("remoteChanged".into());
+    }
+    Ok(file)
 }
 
 async fn transfer(

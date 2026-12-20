@@ -153,9 +153,8 @@ impl Db {
         )
     }
 
-    pub(super) async fn drop_slots(&self) -> Result<usize, DbError> {
-        let used:i64=sqlx::query_scalar("SELECT COUNT(*) FROM (SELECT 1 FROM tasks t WHERE t.status IN (0,1,2,5) AND EXISTS (SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=t.id AND r.bt=1 AND r.conflict=0) LIMIT 4) active").fetch_one(self.pool()).await?;
-        Ok(4usize.saturating_sub(usize::try_from(used).unwrap_or(4)))
+    pub(super) async fn occupied_drop_slots(&self) -> Result<Vec<String>, DbError> {
+        Ok(sqlx::query_scalar("SELECT t.id FROM tasks t WHERE t.status IN (0,1,2,5) AND EXISTS (SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=t.id AND r.bt=1 AND r.conflict=0) LIMIT 4").fetch_all(self.pool()).await?)
     }
 
     /// System-deleted duplicate placeholders alone may be replaced on explicit retry.
@@ -202,7 +201,7 @@ impl super::DownloadManager {
         task: &str,
         revision: u64,
     ) -> Result<bool, DbError> {
-        if self.rejects_new_bt_task("magnet:?", &[]) || self.db.drop_slots().await? == 0 {
+        if self.rejects_new_bt_task("magnet:?", &[]) || self.available_drop_slots().await? == 0 {
             return Ok(false);
         }
         let owned=sqlx::query_scalar::<_,i64>("SELECT seq FROM drop_folder_receipts WHERE target=$1 AND task_id=$2 AND bt=1 AND conflict=2").bind(target).bind(task).fetch_optional(self.db.pool()).await?;
