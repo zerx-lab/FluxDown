@@ -30,6 +30,7 @@
 - **成品、主残片、独立音轨分开认领**：旧完成状态不能证明当前 `.fdownloading` 归属；HLS/DASH 类型也不能证明存在独立音轨。删除前查实际音轨名的登记和占用 → `download_manager.rs::{owns_main_partial,audio_cleanup_paths}`、`output.rs::{reserve_audio_partial,publish_audio}`。
 - **HTTP / FTP 单流首字节前失败不能占名（#1340）**：全新下载收到数据才创建 `.fdownloading`；成功的空响应仍须生成空成品。不要按长度扫删旧文件。落点 `downloader.rs::download_single_once`、`ftp_downloader.rs::ftp_download_single`，回归 `single_stream_failure_before_first_byte_leaves_no_partial_and_name_is_reusable`、`refused_retr_leaves_no_temp_file`。
 - **HLS 批删要先停写、再读计划、最后清盘**：停写信号只阻止定稿，不能顺手删除已录数据或断点，否则读计划失败时会保留任务记录却丢掉内容 → `hls_downloader.rs::run_live_recording`、回归 `hls_live_batch_delete_plan_failure_preserves_recording`。
+- **HLS 换源返回普通文件时先核对两轨断点**：HTTP 接管会清除断点并删除旧前缀；直播或模式不明的断点必须保留，不能凭断点存在就删除同名残片 → `hls_downloader/root.rs::RootRequest::replacement`、回归 `direct_file_cannot_discard_a_recording_or_a_replaced_partial`。
 
 - **组件 Release 回退以可用资产为准，不以 HTTP 200 为准**：yt-dlp 列表和安装共用平台二进制与校验资产检查；所有来源失败时保留各来源的错误，避免官网缓存缺 tag 掩盖直连 403 → `native/engine/src/components/{mod.rs,ytdlp.rs}`，回归 `unusable_mirror_falls_back_to_installable_windows_versions`、`github_403_uses_only_the_requested_cached_ytdlp_release`。
 
