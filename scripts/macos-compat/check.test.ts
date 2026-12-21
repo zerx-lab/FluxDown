@@ -41,15 +41,15 @@ for (const arch of ["arm64", "x86_64"] as const) {
     const db = await baseline(arch);
     const good = "_malloc (from libSystem)\n_IOServiceGetMatchingServices (from IOKit)";
     expect(inspect(report(arch, good), db)).toContain("2 imports");
-    for (const symbol of ["_IOMainPort", "_kIOMainPortDefault", "_malloc"]) {
+    // IOCircularDataQueue postdates the 12.0 floor; _malloc is not an IOKit export.
+    for (const symbol of ["_IOCircularDataQueueDestroy", "_IOCircularDataQueueEnqueue", "_malloc"]) {
       expect(() => inspect(report(arch, `${symbol} (from IOKit)`), db)).toThrow(symbol);
       expect(inspect(report(arch, `${symbol} [weak-import] (from IOKit)`), db)).toContain("1 imports");
     }
     expect(() => inspect(report(arch, good, capture), db)).toThrow(capture);
     expect(inspect(report(arch, good, `weak-link ${capture}`), db)).toContain("2 imports");
-    if (arch === "x86_64") expect(() => inspect(report(arch, good, uti), db)).toThrow(uti);
-    else expect(inspect(report(arch, good, uti), db)).toContain("2 imports");
-    const raised = arch === "arm64" ? "11.0.1" : "10.15.8";
+    expect(inspect(report(arch, good, uti), db)).toContain("2 imports");
+    const raised = "12.0.1";
     expect(() => inspect(report(arch, good, "", raised), db)).toThrow(raised);
     for (const invalid of ["", report(arch, ""), report(arch, "_malloc (from Other)"), report(arch, "_unknown"),
       report(arch, good, "unexpected"), report(arch, good).replace("macOS", "iOS")]) {
@@ -108,8 +108,8 @@ test.skipIf(process.platform !== "darwin")("JIT wrappers only require imports av
         input: "extern int qjs_macos_write_supported(void); int main(void) {return qjs_macos_write_supported();}",
       });
       const result = execFileSync("xcrun", ["dyld_info", "-arch", arch, "-platform", "-linked_dylibs", "-imports", bin], { encoding: "utf8" });
-      expect(result).toContain("_pthread_jit_write_with_callback_np [weak-import]");
-      if (arch === "x86_64") expect(result).toContain("_pthread_jit_write_protect_np [weak-import]");
+      // Every JIT symbol (11.0 / 11.4) predates the 12.0 floor, so strong imports must pass.
+      expect(result).toContain("_pthread_jit_write_with_callback_np");
       expect(inspect(result, await baseline(arch))).toContain(targets[arch].floor);
     }
   } finally {
@@ -131,8 +131,8 @@ test.skipIf(process.platform !== "darwin")("universal app rejects a strong new i
       for (const arch of archs) {
         execFileSync("xcrun", ["clang", "-arch", arch, `-mmacosx-version-min=${targets[arch].floor}`,
           weak ? "-weak_framework" : "-framework", "IOKit", "-x", "c", "-", "-o", `${out}.${arch}`], {
-          input: `extern const unsigned kIOMainPortDefault ${weak ? "__attribute__((weak_import))" : ""};
-            int main(void) { return ${weak ? "&kIOMainPortDefault ? kIOMainPortDefault : 0" : "kIOMainPortDefault"}; }`,
+          input: `extern const unsigned IOCircularDataQueueDestroy ${weak ? "__attribute__((weak_import))" : ""};
+            int main(void) { return ${weak ? "&IOCircularDataQueueDestroy ? IOCircularDataQueueDestroy : 0" : "IOCircularDataQueueDestroy"}; }`,
         });
       }
       execFileSync("xcrun", ["lipo", "-create", ...archs.map(a => `${out}.${a}`), "-output", out]);
@@ -142,7 +142,7 @@ test.skipIf(process.platform !== "darwin")("universal app rejects a strong new i
     await expect(audit(app, [])).rejects.toThrow("distinct");
     await expect(audit(app, ["arm64"])).rejects.toThrow("expected");
     copyFileSync(join(app, "strong"), bins[3]);
-    await expect(audit(app, archs)).rejects.toThrow(/fluxdown_nmh .*_kIOMainPortDefault/);
+    await expect(audit(app, archs)).rejects.toThrow(/fluxdown_nmh .*_IOCircularDataQueueDestroy/);
     unlinkSync(bins[0]);
     await expect(audit(app, archs)).rejects.toThrow(/lipo/);
   } finally {
