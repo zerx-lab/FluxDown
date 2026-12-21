@@ -162,6 +162,11 @@ mod bt {
         assert!(item.bt && item.url.is_empty());
         assert_eq!(item.torrent, bytes);
         assert_eq!(item.key, parse_line(&magnet).unwrap().key);
+        let exported = crate::bt_rule_metadata::restore_magnet(&bytes, &magnet).unwrap();
+        let round_trip = parse(exported, true).unwrap();
+        assert_eq!(round_trip[0].item.as_ref().unwrap().key, item.key);
+        let invalid = [b"d8:announce4:nope4:info".as_slice(), info, b"e"].concat();
+        assert!(parse(invalid, true).is_err());
         let v2 = format!("v2:{}", digest(info));
         assert_eq!(item.secondary_key, Some(digest(v2.as_bytes())));
     }

@@ -3,7 +3,7 @@ use super::{
     BtDownloadParams, DownloadError, STATUS_PREPARING, TorrentSource, mark_duplicate_torrent,
     normalize_magnet,
 };
-use crate::bt_rule_metadata::{Metadata, restore_magnet};
+use crate::bt_rule_metadata::{Metadata, inspect, restore_magnet};
 use crate::downloader::ProgressUpdate;
 use librqbit::{AddTorrentOptions, AddTorrentResponse, Magnet, api::TorrentIdOrHash};
 use std::{net::SocketAddr, time::Duration};
@@ -50,7 +50,26 @@ async fn reject_duplicate(p: &BtDownloadParams, hash: &str) -> Result<(), Downlo
     Ok(())
 }
 
-pub(crate) async fn discover(p: &BtDownloadParams) -> Result<(Vec<u8>, Discovery), DownloadError> {
+const PROBE_LIMIT: Duration = Duration::from_secs(120);
+
+fn expired_probe() -> DownloadError {
+    // Dead magnets need a manual retry, just like the normal BT add path.
+    DownloadError::Other(format!(
+        "magnet metadata resolution took too long ({}s) — no peers/DHT response; check trackers or network",
+        PROBE_LIMIT.as_secs()
+    ))
+}
+
+#[test]
+fn expired_rule_probe_requires_manual_retry() {
+    assert!(!crate::download_manager::is_retriable_error(
+        &expired_probe().to_string()
+    ));
+}
+
+pub(crate) async fn discover(
+    p: &BtDownloadParams,
+) -> Result<(Vec<u8>, Metadata, Discovery), DownloadError> {
     let TorrentSource::Magnet(url) = &p.torrent_source else {
         return Err(DownloadError::Other("expected magnet".into()));
     };
@@ -95,7 +114,7 @@ pub(crate) async fn discover(p: &BtDownloadParams) -> Result<(Vec<u8>, Discovery
         let _guard = guard;
         let listing = session.add_torrent(input,Some(options));
         tokio::pin!(listing);
-        let deadline = tokio::time::sleep(Duration::from_secs(120));
+        let deadline = tokio::time::sleep(PROBE_LIMIT);
         tokio::pin!(deadline);
         let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
         loop {
@@ -103,7 +122,7 @@ pub(crate) async fn discover(p: &BtDownloadParams) -> Result<(Vec<u8>, Discovery
                 biased;
                 () = cancel.cancelled() => return Err(DownloadError::Cancelled),
                 () = closing.cancelled() => return Err(DownloadError::Cancelled),
-                () = &mut deadline => return Err(DownloadError::Other("BT metadata timeout".into())),
+                () = &mut deadline => return Err(expired_probe()),
                 result = &mut listing => return match result {
                     Ok(AddTorrentResponse::ListOnly(listed)) => Ok(listed),
                     Ok(_) => Err(DownloadError::Other("unexpected live BT response to metadata request".into())),
@@ -117,9 +136,20 @@ pub(crate) async fn discover(p: &BtDownloadParams) -> Result<(Vec<u8>, Discovery
             }
         }
     }).await.map_err(|e| DownloadError::Other(format!("BT metadata worker: {e:#}")))??;
-    let bytes = restore_magnet(&listed.torrent_bytes, url).map_err(DownloadError::Other)?;
+    // Once listing succeeds, finish verification even on cancellation: the
+    // caller must persist a verified private torrent before honoring a pause.
+    let url = url.clone();
+    let (bytes, metadata) = tokio::task::spawn_blocking(move || {
+        let bytes = restore_magnet(&listed.torrent_bytes, &url)?;
+        let metadata = inspect(&bytes, Some(&url))?;
+        Ok::<_, String>((bytes, metadata))
+    })
+    .await
+    .map_err(|error| DownloadError::Other(format!("BT metadata worker: {error}")))?
+    .map_err(DownloadError::Other)?;
     Ok((
         bytes,
+        metadata,
         Discovery {
             peers: listed.seen_peers,
         },

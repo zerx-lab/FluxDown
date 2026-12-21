@@ -1,6 +1,8 @@
 //! Host-authorized inbox. The search catalog builds every section, so only the actual row
 //! renderer may request a snapshot. Scans return an acknowledgement, not a polling lease.
 
+mod rules;
+
 use fluxdown_protocol::{
     ApplicationErrorCode, DropFolderConfigure, DropFolderRejection, DropFolderRetry,
     DropFolderStatus,
@@ -47,6 +49,7 @@ pub(super) fn section(ctx: &SectionContext, cx: &App) -> SettingsSection {
     })
     .keywords([
         ctx.t("dropFolderBtEnabled"),
+        ctx.t("dropRuleTitle"),
         ctx.t("dropFolderRescan"),
         ctx.t("dropFolderRetry"),
         ctx.t("dropFolderPublish"),
@@ -113,7 +116,10 @@ fn notice(state: &State, pending: bool, translator: &Translator) -> Option<Share
         return Some(text(translator, error_key(error)));
     }
     let key = match (&state.operation, pending) {
-        (Operation::Enable(_) | Operation::Bt(_), true) => "dropFolderConfiguring",
+        (Operation::Enable(_) | Operation::Bt(_) | Operation::Rules, true) => {
+            "dropFolderConfiguring"
+        }
+        (Operation::Rules, false) => "dropRuleSaved",
         (Operation::Enable(true), false) => "dropFolderEnabledDone",
         (Operation::Enable(false), false) => "dropFolderDisabledDone",
         (Operation::Bt(true), false) => "dropFolderBtEnabledDone",
@@ -159,7 +165,7 @@ fn render(store: &Entity<SettingsStore>, translator: &Translator, cx: &App) -> D
         return column;
     };
     column = column.child(summary(translator, status, cx));
-    if !status.rejections.is_empty() || state.paged {
+    if !status.rejections.is_empty() || state.before.is_some() {
         column = column.child(rejections(store, translator, status, cx));
     }
     results(column, store, translator, status, cx)
@@ -291,6 +297,13 @@ fn settings(
     column = column
         .child(toggle(store, translator, status, false, busy, cx))
         .child(meta_text(cx).child(t("dropFolderRisk")))
+        .child(rules::row(
+            store,
+            translator,
+            status.rules_enabled,
+            busy,
+            cx,
+        ))
         .child(toggle(store, translator, status, true, busy, cx));
     if let Some(hint) = bt_hint(status, snapshot.daemon_bool("bt_enabled")) {
         column = column.child(meta_text(cx).child(t(hint)));
@@ -588,7 +601,7 @@ fn rejections(
                 ),
         );
     }
-    if !state.paged && status.next_before.is_none() {
+    if state.before.is_none() && status.next_before.is_none() {
         return column;
     }
     let mut pages = h_flex().flex_wrap().gap(tokens.spacing.sm);
@@ -596,7 +609,7 @@ fn rejections(
         (
             "drop-folder-first",
             "dropFolderFirst",
-            state.paged.then_some(None),
+            state.before.map(|_| None),
             state.operation == Operation::First,
         ),
         (

@@ -1,12 +1,55 @@
 import { describe, expect, test } from 'bun:test'
 import { RpcError, transportError } from '../../../../lib/rpc/error'
-import { actionFeedback, btControls, dropFolderConnection, dropFolderError, sourceLabel, splitResults, updateDropFolder } from './dropFolder'
+import { actionFeedback, btControls, dropFolderCommand, dropFolderConnection, dropFolderError, sourceLabel, splitResults, updateDropFolder } from './dropFolder'
+import { emptyRule, readRule, rulePatch, RULE_KEY } from './btFileRule'
 import { translate } from '../../../../i18n/catalog'
 
 const en = (key: string, params?: Record<string, string | number>) => translate('en', key, params)
 const active = { enabled: true, btEnabled: true, rulesEnabled: true, issue: '' }
 
 describe('drop folder controls', () => {
+  test('fresh policy requires separate consent and a zero-match edit retries the original receipt', () => {
+    const fresh = readRule('')
+    if (!fresh) throw new Error('missing initial draft')
+    const status = { ...active, btEnabled: false, rulesEnabled: fresh.enabled }
+    expect(btControls(status, true).canToggle).toBe(false)
+    const first = rulePatch({ ...fresh, enabled: true, include: 'mkv', exclude: 'exe bin', minimum: '32', keepSubtitles: true }, 6)
+    if (!first.patch) throw new Error(first.error)
+    const draft = readRule(first.patch.values[RULE_KEY])
+    if (!draft) throw new Error('cannot reopen saved rules')
+    const configured = { ...status, rulesEnabled: draft.enabled }
+    expect(btControls(configured, true)).toMatchObject({ canToggle: true, canRetry: false })
+    const consent = dropFolderCommand({ kind: 'bt', enabled: true, generation: 10 })
+    expect(consent.params).toEqual({ generation: 10, enabled: true, btEnabled: true, confirmBt: true })
+
+    const receipt = { taskId: 'mp4-only', revision: 8, code: 'bt_rule_no_match' }
+    const edited = rulePatch({ ...draft, include: 'mkv, mp4', minimum: '0' }, 7)
+    if (!edited.patch) throw new Error(edited.error)
+    expect(edited.patch.expectedRevision).toBe(7)
+    expect(JSON.parse(edited.patch.values[RULE_KEY])).toEqual({
+      formatVersion: 1, enabled: true, includeExtensions: ['mkv', 'mp4'], excludeExtensions: ['exe', 'bin'],
+      minSizeMiB: 0, keepSubtitles: true,
+    })
+    expect(btControls({ ...configured, btEnabled: true }, true).canRetry).toBe(true)
+    const retry = dropFolderCommand({ kind: 'retry', generation: 11, ...receipt })
+    expect(retry).toEqual({ kind: 'retry', params: { generation: 11, revision: 8, taskId: 'mp4-only' } })
+  })
+
+  test('invalid drafts cannot silently drop filters or turn an unsupported policy into an enabled one', () => {
+    for (const include of [', ,', '.mp4', '*.mkv', '中文', '12345678901234567', 'avi,'.repeat(65)]) {
+      expect(rulePatch({ ...emptyRule, enabled: true, include }, 1).error).toBe('dropRuleInvalidExtensions')
+    }
+    for (const minimum of ['', '-1', '1.5', '1048577', '1e2', '+2']) {
+      expect(rulePatch({ ...emptyRule, minimum }, 1).error).toBe('dropRuleInvalidSize')
+    }
+    expect(readRule('{"enabled":true}')).toBeNull()
+    const boundary = rulePatch({ ...emptyRule, minimum: '1048576', exclude: 'a,'.repeat(64) }, 0)
+    if (!boundary.patch) throw new Error(boundary.error)
+    const raw = boundary.patch.values[RULE_KEY]
+    expect(readRule(raw)?.minimum).toBe('1048576')
+    expect(readRule(JSON.stringify({ ...JSON.parse(raw), formatVersion: 2 }))).toBeNull()
+  })
+
   test('the gateway can stay ready across a daemon disconnect and reconnect', () => {
     const connection = { phase: 'ready' } as const
     const snapshot = { daemonConnected: true }

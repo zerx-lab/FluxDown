@@ -121,24 +121,44 @@ async fn exercise_drop_retry(url: &str, work: &Path) {
     let id = rows[0].task.clone();
     assert_eq!(id, "second");
     assert_eq!(rows[0].code, "bt_rule_no_match");
+    let journal = crate::task_edit::storage::MovePlan::journal_key(&id);
+    db.set_config(&journal, "moving").await.unwrap();
+    assert!(
+        !manager
+            .retry_drop_refusal("out", work.to_str().unwrap(), &id, rows[0].revision)
+            .await
+            .unwrap()
+    );
+    sqlx::query("DELETE FROM config WHERE key=$1")
+        .bind(&journal)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert!(
+        !manager
+            .retry_drop_refusal("out", "other-directory", &id, rows[0].revision)
+            .await
+            .unwrap()
+    );
+    assert_eq!(manager.drop_refusals("out", None).await.unwrap().len(), 2);
     db.set_config(KEY, &policy.replace("mkv", "mp4"))
         .await
         .unwrap();
     assert!(
         !manager
-            .retry_drop_refusal("other", &id, rows[0].revision)
+            .retry_drop_refusal("other", work.to_str().unwrap(), &id, rows[0].revision)
             .await
             .unwrap()
     );
     assert!(
         manager
-            .retry_drop_refusal("out", &id, rows[0].revision)
+            .retry_drop_refusal("out", work.to_str().unwrap(), &id, rows[0].revision)
             .await
             .unwrap()
     );
     assert!(
         !manager
-            .retry_drop_refusal("out", &id, rows[0].revision)
+            .retry_drop_refusal("out", work.to_str().unwrap(), &id, rows[0].revision)
             .await
             .unwrap()
     );

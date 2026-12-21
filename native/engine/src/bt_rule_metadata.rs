@@ -159,25 +159,44 @@ fn inspect_inner(
     })
 }
 
+// 复用 fork 对 ws 的校验、去重和上限，但不能让 Magnet::parse 展开 so 范围。
+fn magnet_web_seeds(url: &Url) -> Result<Vec<String>, String> {
+    let mut seeds = url.query_pairs().filter(|(key, _)| key == "ws").peekable();
+    if seeds.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    let prefix = "magnet:?";
+    let mut source = url::form_urlencoded::Serializer::for_suffix(prefix.to_owned(), prefix.len());
+    source.extend_pairs(url.query_pairs().filter(|(key, _)| key == "xt"));
+    source.extend_pairs(seeds);
+    librqbit::Magnet::parse(&source.finish())
+        .map(|magnet| magnet.web_seeds)
+        .map_err(|_| "invalid magnet web seeds".to_owned())
+}
+
+/// 分享已重建的磁力时，不能从探测缓存或无效的原始链接引入新出口。
+pub(crate) fn append_magnet_web_seeds(output: &mut String, original: &str) {
+    let Ok(url) = Url::parse(&normalize_magnet(original)) else {
+        return;
+    };
+    if url.scheme() != "magnet" {
+        return;
+    }
+    let Ok(seeds) = magnet_web_seeds(&url) else {
+        return;
+    };
+    for seed in seeds {
+        output.push_str("&ws=");
+        output.extend(url::form_urlencoded::byte_serialize(seed.as_bytes()));
+    }
+}
+
 /// 仅用于 list_only 的磁力结果。与 fork 一致，每个有效 tr 独占一层；
 /// 保留原始 info 和已有的 piece layers，tracker 和 Web Seed 只取自原磁力。
 pub(crate) fn restore_magnet(bytes: &[u8], magnet: &str) -> Result<Vec<u8>, String> {
     let torrent = librqbit::torrent_from_bytes(bytes).map_err(|_| "invalid torrent metadata")?;
     let url = verified_magnet(magnet, &torrent)?;
-    // 复用 fork 对 ws 的校验、去重和上限，但不能让 Magnet::parse 展开 so 范围。
-    let mut seeds = url.query_pairs().filter(|(key, _)| key == "ws").peekable();
-    let web_seeds = if seeds.peek().is_some() {
-        let prefix = "magnet:?";
-        let mut source =
-            url::form_urlencoded::Serializer::for_suffix(prefix.to_owned(), prefix.len());
-        source.extend_pairs(url.query_pairs().filter(|(key, _)| key == "xt"));
-        source.extend_pairs(seeds);
-        librqbit::Magnet::parse(&source.finish())
-            .map_err(|_| "invalid magnet web seeds")?
-            .web_seeds
-    } else {
-        Vec::new()
-    };
+    let web_seeds = magnet_web_seeds(&url)?;
     let mut trackers = url
         .query_pairs()
         .filter(|(key, _)| key == "tr")
@@ -342,6 +361,40 @@ mod tests {
         assert_eq!(layers.0.len(), 1);
         assert_eq!(layers.0[0].0.as_ref(), &root[..]);
         assert_eq!(layers.0[0].1.as_ref(), &layer);
+    }
+
+    #[test]
+    fn sharing_appends_only_valid_original_web_seeds_once_and_in_order() {
+        let base = "magnet:?xt=urn:btih:0123456789012345678901234567890123456789";
+        let original = format!(
+            "{base}&dn=old&tr=https://old/&so=0-7&ws=ftp://bad/\
+             &ws=https://a/t%3Fx%3D1%26y%3D%252B&ws=http://b/&ws=invalid\
+             &ws=https%3A%2F%2Fa%2Ft%3Fx%3D1%26y%3D%252B"
+        );
+        let mut output = format!("{base}&dn=new&tr=https://kept/");
+        append_magnet_web_seeds(&mut output, &original);
+        assert_eq!(
+            output,
+            format!(
+                "{base}&dn=new&tr=https://kept/&ws=https%3A%2F%2Fa%2Ft%3Fx%3D1%26y%3D%252B\
+                 &ws=http%3A%2F%2Fb%2F"
+            )
+        );
+    }
+
+    #[test]
+    fn sharing_does_not_import_web_seeds_from_other_sources() {
+        let base = "magnet:?xt=urn:btih:0123456789012345678901234567890123456789";
+        let mut output = base.to_owned();
+        for original in [
+            "https://host/?xt=urn:btih:0123456789012345678901234567890123456789&ws=https://a/",
+            "magnet:?xt=urn:btih:bad&ws=https://a/",
+            "magnet:?xt=urn:btih:0123456789012345678901234567890123456789&ws=ftp://bad/",
+            base,
+        ] {
+            append_magnet_web_seeds(&mut output, original);
+            assert_eq!(output, base);
+        }
     }
 
     #[test]

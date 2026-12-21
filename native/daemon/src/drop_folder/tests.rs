@@ -237,6 +237,30 @@ async fn native_events_rescan_concurrency_and_consent_recovery() {
     let resumed = completed(recovered.scan_id).await;
     assert_eq!(resumed.created, 0);
     assert!(resumed.issue.is_empty());
+    let repeated = format!("{url}\n").repeat(256);
+    for n in 0..5 {
+        f.publish(
+            &format!("page-{n}.txt"),
+            repeated.as_bytes(),
+            digest(repeated.as_bytes()).as_bytes(),
+        );
+    }
+    let before = controller.status(Default::default()).await.unwrap().scan_id;
+    controller.rescan().await.unwrap();
+    let paged = completed(before).await;
+    assert_eq!(paged.duplicates, 1282, "{paged:?}");
+    controller.stop().await;
+    controller.start().await;
+    let cold = completed(0).await;
+    assert_eq!(cold.duplicates, 1282, "{cold:?}");
+    let later = format!("{url}?later=1");
+    f.publish(
+        "zzz.txt",
+        later.as_bytes(),
+        digest(later.as_bytes()).as_bytes(),
+    );
+    let added = completed(cold.scan_id).await;
+    assert_eq!(added.created, 1, "{added:?}");
     {
         let revoke = controller.configure(set(initial.generation, false));
         tokio::pin!(revoke);
@@ -251,7 +275,7 @@ async fn native_events_rescan_concurrency_and_consent_recovery() {
     assert!(!db.drop_consent().await.unwrap().enabled);
     assert!(controller.rescan().await.is_err());
     assert!(paths.input.join("mixed.txt").exists());
-    assert_eq!(db.load_all_tasks().await.unwrap().len(), 1);
+    assert_eq!(db.load_all_tasks().await.unwrap().len(), 2);
     super::worker::check_revoked_output(actor.clone(), Arc::new(paths.clone())).await;
     // Simulate a previously authorized host whose BT or directory access was revoked.
     let mut prior = db.drop_consent().await.unwrap();

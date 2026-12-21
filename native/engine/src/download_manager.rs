@@ -3247,6 +3247,9 @@ async fn finalize_start_file_name(
 pub enum TaskDonePhase {
     /// spawned task 已结束（成功/失败/取消）：释放槽位并走完成收尾。
     Finished,
+    /// Only the actor can decide whether this worker still owns the task.
+    #[cfg(feature = "bt")]
+    BtFailed(Box<downloader::DownloadError>),
     /// 启动序幕要询问「文件已存在」：任务让出并发槽挂起（DB 状态保持 0），
     /// spawned task 仍在等待答复。宿主只需转交 [`DownloadManager::on_task_done`]。
     AwaitingDecision,
@@ -3269,11 +3272,21 @@ pub struct TaskDone {
     /// Generation counter — must match `active_tokens` entry to allow cleanup.
     /// Prevents a stale TaskDone from an old spawn removing a newer token.
     pub generation: u64,
-    /// 通知阶段；宿主只有 `Finished` 才算任务结束。
+    /// 通知阶段；宿主通过 `is_terminal` 判断任务是否结束。
     pub phase: TaskDonePhase,
 }
 
 impl TaskDone {
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        match self.phase {
+            TaskDonePhase::Finished => true,
+            #[cfg(feature = "bt")]
+            TaskDonePhase::BtFailed(_) => true,
+            _ => false,
+        }
+    }
+
     /// spawned task 结束通知。
     pub fn finished(task_id: String, generation: u64) -> Self {
         Self {
@@ -3315,12 +3328,11 @@ struct HttpFamilyRun {
 
 // The actor can be joining this worker while the bounded lane is full of
 // unacknowledged BT decisions. Never make its join depend on draining that lane.
-#[cfg(feature = "bt")]
-fn finish_bt_worker(tx: mpsc::Sender<TaskDone>, done: TaskDone) {
+fn finish_worker(tx: mpsc::Sender<TaskDone>, done: TaskDone) {
     match tx.try_send(done) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Closed(_)) => {
-            tracing::debug!("BT completion receiver closed")
+            tracing::debug!("download completion receiver closed")
         }
         Err(mpsc::error::TrySendError::Full(done)) => {
             tokio::spawn(async move {
@@ -3555,7 +3567,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                 persist_task_failure(&task_id, error.to_string(), &panic_db, &panic_progress_tx)
                     .await;
                 finish_worker_reservation(checksum_prelude.as_ref()).await;
-                send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+                finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
                 return;
             }
         }
@@ -3576,7 +3588,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
     {
         persist_task_failure(&task_id, message, &panic_db, &panic_progress_tx).await;
         finish_worker_reservation(checksum_prelude.as_ref()).await;
-        send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+        finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
         return;
     }
     if html_only {
@@ -3586,7 +3598,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
         {
             let message = "saving a web page requires an HTTP(S) URL and an HTML file name";
             persist_task_failure(&task_id, message.into(), &panic_db, &panic_progress_tx).await;
-            send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+            finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
             return;
         }
         // Fetch a fresh, full response. Old sizes and ranges do not describe this page.
@@ -3676,7 +3688,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             )
             .await;
             finish_worker_reservation(checksum_prelude.as_ref()).await;
-            send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+            finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
             return;
         }
     };
@@ -3725,7 +3737,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                         false,
                     )
                     .await;
-                    send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+                    finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
                     return;
                 }
                 Ok(None) => {}
@@ -3738,7 +3750,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                         &panic_progress_tx,
                     )
                     .await;
-                    send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+                    finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
                     return;
                 }
             }
@@ -3770,17 +3782,17 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             // 挂起期间不占着单 GET 探测保留的响应连接；答复后任务重新启动、重新探测。
             params.preprobed = None;
             // 让出并发槽后在同一 task 内等待答复；暂停/删除经取消令牌打断等待。
-            if !send_task_done(
-                &done_tx,
-                TaskDone {
-                    task_id: task_id.clone(),
-                    generation: spawn_gen,
-                    phase: TaskDonePhase::AwaitingDecision,
-                },
-            )
-            .await
-            {
-                return;
+            let pending = TaskDone {
+                task_id: task_id.clone(),
+                generation: spawn_gen,
+                phase: TaskDonePhase::AwaitingDecision,
+            };
+            tokio::select! {
+                _ = params.cancel_token.cancelled() => {
+                    finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
+                    return;
+                }
+                sent = send_task_done(&done_tx, pending) => if !sent { return; },
             }
             let answer = tokio::select! {
                 _ = params.cancel_token.cancelled() => None,
@@ -3800,15 +3812,14 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                 }
                 _ => TaskDonePhase::Finished,
             };
-            send_task_done(
-                &done_tx,
+            finish_worker(
+                done_tx,
                 TaskDone {
                     task_id,
                     generation: spawn_gen,
                     phase,
                 },
-            )
-            .await;
+            );
             return;
         }
         StartPrelude::Proceed(new_reservation) => {
@@ -3910,7 +3921,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             finish_worker_reservation(checksum_prelude.as_ref()).await;
         }
     }
-    send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+    finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
 }
 
 /// Per-task state tracked by the progress reporter for fixed-window speed
@@ -5430,6 +5441,9 @@ pub struct DownloadManager {
     /// Wrapped in `Arc` so spawned download tasks can cache handles.
     #[cfg(feature = "bt")]
     bt_session: Option<Arc<SharedBtSession>>,
+    // A cached handle is published before the worker finishes applying its initial choice.
+    #[cfg(feature = "bt")]
+    bt_selection_ready: HashMap<String, (u64, Arc<AtomicBool>)>,
     /// 当前 BT 会话的出口标签（`bt:*`，见 [`crate::auto_proxy::route`]）与脱敏端点：
     /// 代理在建会话时定死，BT 任务起跑 / 恢复 / 续种时按它落「链路」标签。
     #[cfg(feature = "bt")]
@@ -5794,6 +5808,8 @@ impl DownloadManager {
             throttle_upload_limit_bps: None,
             #[cfg(feature = "bt")]
             bt_session: None,
+            #[cfg(feature = "bt")]
+            bt_selection_ready: HashMap::new(),
             #[cfg(feature = "bt")]
             bt_session_route: (crate::auto_proxy::route::BT_DIRECT, "direct".to_owned()),
             #[cfg(feature = "bt")]
@@ -10103,9 +10119,13 @@ impl DownloadManager {
                 self.maybe_release_bt_session().await;
                 return;
             }
-            TaskDonePhase::Finished => {
-                if self.awaiting_decision.get(task_id) == Some(&generation) {
-                    self.awaiting_decision.remove(task_id);
+            TaskDonePhase::Finished => {}
+            #[cfg(feature = "bt")]
+            TaskDonePhase::BtFailed(error) => {
+                if self.active_tasks.get(task_id).is_some_and(|entry| {
+                    entry.generation == generation && !entry.token.is_cancelled()
+                }) {
+                    handle_bt_worker_error(task_id, error, &self.db, &self.progress_tx).await;
                 }
             }
             TaskDonePhase::AwaitingDecision => {
@@ -10128,6 +10148,18 @@ impl DownloadManager {
                 );
                 return;
             }
+        }
+
+        #[cfg(feature = "bt")]
+        if self
+            .bt_selection_ready
+            .get(task_id)
+            .is_some_and(|(owner, _)| *owner == generation)
+        {
+            self.bt_selection_ready.remove(task_id);
+        }
+        if self.awaiting_decision.get(task_id) == Some(&generation) {
+            self.awaiting_decision.remove(task_id);
         }
 
         let generation_matched = self
@@ -14370,10 +14402,13 @@ impl DownloadManager {
                     },
                 };
 
+                let ready = Arc::new(AtomicBool::new(false));
+                self.bt_selection_ready
+                    .insert(bt_params.task_id.clone(), (spawn_gen, ready.clone()));
                 tokio::spawn(
                     async move {
                         let result = std::panic::AssertUnwindSafe(bt_rules::run(
-                            bt_params, admission, &done_tx, spawn_gen,
+                            bt_params, admission, &done_tx, spawn_gen, ready,
                         ))
                         .catch_unwind()
                         .await;
@@ -14384,13 +14419,15 @@ impl DownloadManager {
                                 tracing::debug!("BT download worker cancelled");
                             }
                             Ok(Err(error)) => {
-                                handle_bt_worker_error(
-                                    &panic_task_id,
-                                    &error,
-                                    &panic_db,
-                                    &panic_progress_tx,
-                                )
-                                .await;
+                                finish_worker(
+                                    done_tx,
+                                    TaskDone {
+                                        task_id: panic_task_id,
+                                        generation: spawn_gen,
+                                        phase: TaskDonePhase::BtFailed(Box::new(error)),
+                                    },
+                                );
+                                return;
                             }
                             Err(panic_info) => {
                                 let msg = panic_message(&panic_info);
@@ -14404,7 +14441,7 @@ impl DownloadManager {
                             }
                         }
 
-                        finish_bt_worker(done_tx, TaskDone::finished(panic_task_id, spawn_gen));
+                        finish_worker(done_tx, TaskDone::finished(panic_task_id, spawn_gen));
                     }
                     .instrument(task_span),
                 )
@@ -14440,7 +14477,7 @@ impl DownloadManager {
                 Err(error) => {
                     persist_task_failure(&task_id, error.to_string(), &self.db, &self.progress_tx)
                         .await;
-                    send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+                    finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
                     return;
                 }
             };
@@ -15795,6 +15832,20 @@ impl DownloadManager {
         if is_bt_url(&task.url) && self.bt_move_pending(task_id).await {
             return;
         }
+        if is_bt_url(&task.url) {
+            match self.may_resume_drop(task_id).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    crate::logger::report_error(
+                        "download-manager",
+                        "check folder capacity",
+                        &error,
+                    );
+                    return;
+                }
+            }
+        }
         if !task.checksum.is_empty() {
             // An interrupted discard can make the in-memory checksum claim
             // unowned while the database still describes the invalid file.
@@ -16262,10 +16313,13 @@ impl DownloadManager {
                     upload_limit_bps,
                 };
 
+                let ready = Arc::new(AtomicBool::new(false));
+                self.bt_selection_ready
+                    .insert(bt_params.task_id.clone(), (spawn_gen, ready.clone()));
                 tokio::spawn(
                     async move {
                         let result = std::panic::AssertUnwindSafe(bt_rules::run(
-                            bt_params, admission, &done_tx, spawn_gen,
+                            bt_params, admission, &done_tx, spawn_gen, ready,
                         ))
                         .catch_unwind()
                         .await;
@@ -16276,13 +16330,15 @@ impl DownloadManager {
                                 tracing::debug!("BT download worker cancelled");
                             }
                             Ok(Err(error)) => {
-                                handle_bt_worker_error(
-                                    &panic_task_id,
-                                    &error,
-                                    &panic_db,
-                                    &panic_progress_tx,
-                                )
-                                .await;
+                                finish_worker(
+                                    done_tx,
+                                    TaskDone {
+                                        task_id: panic_task_id,
+                                        generation: spawn_gen,
+                                        phase: TaskDonePhase::BtFailed(Box::new(error)),
+                                    },
+                                );
+                                return;
                             }
                             Err(panic_info) => {
                                 let msg = panic_message(&panic_info);
@@ -16296,7 +16352,7 @@ impl DownloadManager {
                             }
                         }
 
-                        finish_bt_worker(done_tx, TaskDone::finished(panic_task_id, spawn_gen));
+                        finish_worker(done_tx, TaskDone::finished(panic_task_id, spawn_gen));
                     }
                     .instrument(task_span),
                 )
@@ -16332,7 +16388,7 @@ impl DownloadManager {
                     Err(error) => {
                         persist_task_failure(&tid, error.to_string(), &self.db, &self.progress_tx)
                             .await;
-                        send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                        finish_worker(done_tx, TaskDone::finished(tid, spawn_gen));
                         return;
                     }
                 }
@@ -16369,7 +16425,7 @@ impl DownloadManager {
                 Err(error) => {
                     persist_task_failure(&tid, error.to_string(), &self.db, &self.progress_tx)
                         .await;
-                    send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                    finish_worker(done_tx, TaskDone::finished(tid, spawn_gen));
                     return;
                 }
             };
@@ -16401,7 +16457,7 @@ impl DownloadManager {
                 if let Err(error) = finish_checksum_claim(claim, false).await {
                     persist_task_failure(&tid, error.to_string(), &self.db, &self.progress_tx)
                         .await;
-                    send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                    finish_worker(done_tx, TaskDone::finished(tid, spawn_gen));
                     return;
                 }
                 if let Some(path) = checksum_temp_path(&task)
@@ -16447,7 +16503,7 @@ impl DownloadManager {
                                 &self.progress_tx,
                             )
                             .await;
-                            send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                            finish_worker(done_tx, TaskDone::finished(tid, spawn_gen));
                             return;
                         }
                     }
@@ -16456,7 +16512,7 @@ impl DownloadManager {
                 else {
                     let message = format!("download partial is reserved: {}", task.file_name);
                     persist_task_failure(&tid, message, &self.db, &self.progress_tx).await;
-                    send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                    finish_worker(done_tx, TaskDone::finished(tid, spawn_gen));
                     return;
                 };
                 resume_reservation = Some(reservation);
@@ -18413,6 +18469,13 @@ impl DownloadManager {
             .map_err(BtTaskOpError::StateConflict)
     }
 
+    #[cfg(feature = "bt")]
+    fn bt_selection_starting(&self, task_id: &str) -> bool {
+        self.bt_selection_ready
+            .get(task_id)
+            .is_some_and(|(_, ready)| !ready.load(Ordering::Acquire))
+    }
+
     /// BT 任务的文件表（「文件」页）：每个非 padding 文件的路径、大小、已校验字节与优先级。
     ///
     /// 任务在会话里时取句柄实况；不在会话里（未启动 / 重启后尚未恢复 / 已完成未做种）时由
@@ -18440,7 +18503,7 @@ impl DownloadManager {
         let completed = task.status == 3;
         // 文件选择确认之前（选择对话框还开着）不能改：确认会整体覆盖选择。
         let selection = self.db.load_bt_selected_files(task_id).await?;
-        let editable = !completed && selection.is_some();
+        let editable = !completed && selection.is_some() && !self.bt_selection_starting(task_id);
         if let Some(bt) = &self.bt_session
             && let Some(live) = bt.live_task_files(task_id).await
         {
@@ -18598,6 +18661,11 @@ impl DownloadManager {
                 "the download has already completed".to_owned(),
             ));
         }
+        if self.bt_selection_starting(task_id) {
+            return Err(BtTaskOpError::StateConflict(
+                "the initial file selection is still being applied".to_owned(),
+            ));
+        }
         let Some(selection) = self.db.load_bt_selected_files(task_id).await? else {
             return Err(BtTaskOpError::StateConflict(
                 "the files to download have not been chosen yet".to_owned(),
@@ -18692,65 +18760,25 @@ impl DownloadManager {
     /// # Errors
     /// 任务不存在、不是 BT 任务、导出的 v2 种子元数据不完整或读库失败。
     #[cfg(feature = "bt")]
-    pub async fn torrent_share(
+    pub fn torrent_share(
         &self,
         task_id: &str,
         include_torrent: bool,
-    ) -> Result<
-        (crate::bt_local_seed::TorrentShare, Option<Vec<u8>>),
-        crate::bt_local_seed::LocalSeedError,
-    > {
-        use crate::bt_local_seed::{LocalSeedError, TorrentShare, torrent_share};
-        let db_error = |error: crate::db::DbError| LocalSeedError::Operation(format!("{error:#}"));
-        let task = self
-            .db
-            .load_task_by_id(task_id)
-            .await
-            .map_err(db_error)?
-            .ok_or_else(|| LocalSeedError::InvalidArgument("task not found".to_owned()))?;
-        let extras = crate::bt_downloader::extra_trackers_for(&self.bt_config);
-        let bytes = self
-            .db
-            .load_torrent_file_bytes(task_id)
-            .await
-            .map_err(db_error)?
-            .filter(|bytes| !bytes.is_empty());
-        if let Some(bytes) = bytes {
-            let share = torrent_share(&bytes, &extras)?;
-            let torrent = if !include_torrent {
-                None
-            } else if share.info_hash_v2.is_empty() {
-                Some(bytes)
-            } else {
-                Some(self.export_torrent_bytes(task_id, &task.url, bytes).await?)
-            };
-            return Ok((share, torrent));
-        }
-        if is_magnet(&task.url) {
-            let info_hash = TorrentSource::Magnet(task.url.clone())
-                .info_hash_hex()
-                .ok_or_else(|| LocalSeedError::InvalidArgument("invalid magnet link".to_owned()))?;
-            let info_hash_v2 =
-                librqbit::Magnet::parse(&crate::bt_downloader::normalize_magnet(&task.url))
-                    .ok()
-                    .and_then(|magnet| magnet.as_id32())
-                    .map(|hash| hash.as_string())
-                    .unwrap_or_default();
-            let name = crate::bt_downloader::magnet_display_name(&task.url).unwrap_or_default();
-            let magnet = crate::bt_downloader::magnet_with_trackers(&task.url, &extras);
-            return Ok((
-                TorrentShare {
-                    info_hash,
-                    info_hash_v2,
-                    name,
-                    magnet,
-                },
-                None,
-            ));
-        }
-        Err(LocalSeedError::InvalidArgument(
-            "not a BitTorrent task".to_owned(),
-        ))
+    ) -> impl Future<
+        Output = Result<
+            (crate::bt_local_seed::TorrentShare, Option<Vec<u8>>),
+            crate::bt_local_seed::LocalSeedError,
+        >,
+    > + Send
+    + use<> {
+        bt_share::prepare(
+            self.db.clone(),
+            task_id.to_owned(),
+            include_torrent,
+            bt_downloader::extra_trackers_for(&self.bt_config),
+            self.bt_session.clone(),
+            self.app_data_dir.clone(),
+        )
     }
 
     /// 把磁盘上已有的内容登记为「已完成 + 做种」的 BT 任务并立即开始做种（本机做种）。
@@ -25135,16 +25163,22 @@ mod tests {
     #[cfg(feature = "bt")]
     #[tokio::test]
     async fn saturated_decision_lane_does_not_block_bt_worker_join() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        tx.try_send(super::TaskDone::finished("first".into(), 1))
-            .expect("fill");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        tx.try_send(TaskDone {
+            task_id: "decision".into(),
+            generation: 1,
+            phase: TaskDonePhase::BtRuleDecision(super::bt_rules::test_decision()),
+        })
+        .expect("decision");
+        super::finish_worker(tx.clone(), TaskDone::finished("first".into(), 1));
         let worker = tokio::spawn(async move {
-            super::finish_bt_worker(tx, super::TaskDone::finished("second".into(), 2));
+            super::finish_worker(tx, super::TaskDone::finished("second".into(), 2));
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), worker)
             .await
             .expect("join")
             .expect("worker");
+        assert_eq!(rx.recv().await.expect("decision").task_id, "decision");
         assert_eq!(rx.recv().await.expect("first").task_id, "first");
         assert_eq!(rx.recv().await.expect("terminal").task_id, "second");
     }
@@ -27494,6 +27528,11 @@ mod tests {
         mgr.on_task_done(&TaskDone {
             task_id: "pause-race".to_string(),
             generation: 51,
+            #[cfg(feature = "bt")]
+            phase: TaskDonePhase::BtFailed(Box::new(downloader::DownloadError::Io(
+                std::io::Error::other("directory creation failed after pause"),
+            ))),
+            #[cfg(not(feature = "bt"))]
             phase: TaskDonePhase::Finished,
         })
         .await;
