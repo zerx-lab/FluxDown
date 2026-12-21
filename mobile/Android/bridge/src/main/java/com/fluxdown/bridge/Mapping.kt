@@ -206,6 +206,7 @@ internal fun TaskRuntimeDto.toCore() = TaskRuntime(
     totalBytes = totalBytes,
     segments = segments.map { it.toCore() },
     hlsFragments = hlsFragments?.let { HlsFragmentProgress(it.written.toLong(), it.total.toLong()) },
+    diagnosticLimiterQueueId = diagnosticLimiterQueueId,
 )
 
 internal fun QueueDto.toCore() = Queue(

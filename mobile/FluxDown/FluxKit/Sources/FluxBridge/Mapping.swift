@@ -114,7 +114,8 @@ extension TaskRuntimeDto {
                     active: $0.active
                 )
             },
-            hlsFragments: hlsFragments.map { HlsFragmentProgress(written: $0.written, total: $0.total) }
+            hlsFragments: hlsFragments.map { HlsFragmentProgress(written: $0.written, total: $0.total) },
+            diagnosticLimiterQueueId: diagnosticLimiterQueueId
         )
     }
 }

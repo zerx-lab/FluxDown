@@ -1,6 +1,7 @@
 import { RpcError } from '../../../../lib/rpc/error'
 import { METHOD_NOT_FOUND_CODE } from '../../../../lib/rpc/protocol/error'
 import type { DropFolderRejection, DropFolderResult, DropFolderStatus } from '../../../../lib/rpc/protocol/dropFolder'
+import type { DaemonConfigPatch } from '../../../../lib/rpc/protocol/config'
 import type { TFunction } from '../../../../i18n'
 import type { ConnectionPhase } from '../../../../lib/rpc/store'
 
@@ -54,8 +55,21 @@ export type DropFolderAction =
   | { kind: 'refresh' | 'first' }
   | { kind: 'next'; before: number }
   | { kind: 'master' | 'bt'; enabled: boolean; generation: number }
+  | { kind: 'rules'; patch: DaemonConfigPatch }
   | { kind: 'rescan' }
   | { kind: 'retry'; taskId: string; revision: number; generation: number }
+
+// Only a confirmed BT action can grant unattended imports; editing rules never grants consent.
+export function dropFolderCommand(action: Extract<DropFolderAction, { kind: 'bt' | 'master' | 'retry' }>) {
+  const { generation } = action
+  if (action.kind === 'retry') {
+    const { taskId, revision } = action
+    return { kind: 'retry', params: { generation, taskId, revision } } as const
+  }
+  const enabled = action.kind === 'bt' || action.enabled
+  const btEnabled = action.kind === 'bt' && action.enabled
+  return { kind: 'configure', params: { generation, enabled, btEnabled, confirmBt: btEnabled } } as const
+}
 
 export function actionFeedback(t: TFunction, action: DropFolderAction, error: string) {
   if (action.kind === 'retry') {
@@ -66,6 +80,7 @@ export function actionFeedback(t: TFunction, action: DropFolderAction, error: st
   switch (action.kind) {
     case 'master': return t(action.enabled ? 'dropFolderEnabledDone' : 'dropFolderDisabledDone')
     case 'bt': return t(action.enabled ? 'dropFolderBtEnabledDone' : 'dropFolderBtDisabledDone')
+    case 'rules': return t('dropRuleSaved')
     case 'rescan': return t('dropFolderAccepted')
     default: return ''
   }

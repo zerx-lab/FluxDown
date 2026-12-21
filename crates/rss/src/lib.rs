@@ -4,6 +4,7 @@ mod assets;
 mod controller;
 mod editor;
 mod images;
+mod items;
 mod provider;
 mod source_view;
 mod sync;

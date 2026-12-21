@@ -44,10 +44,23 @@ pub(crate) fn valid(f: &Finding) -> bool {
         | ("device", "unknown", "diskUnknown")
         | ("task", "unknown", "tasksLoading" | "unknownStatus")
         | ("task", "warning", "selectionPending")
-        | ("task", "error", "taskMissing" | "checksumMismatch" | "versionChanged" | "failed")
+        | (
+            "task",
+            "error",
+            "taskMissing" | "checksumMismatch" | "versionChanged" | "restartRequired"
+            | "transferCancelled" | "failed",
+        )
         | ("task", "info", "downloading" | "preparing" | "queued" | "paused")
         | ("task", "ok", "completed" | "seeding" | "seedQueued")
-        | ("policy", "info", "scheduled" | "nearTaskLimit" | "queueSchedule")
+        | (
+            "policy",
+            "info",
+            "scheduled"
+            | "nearTaskLimit"
+            | "queueSchedule"
+            | "queueLimiterRetained"
+            | "queueLimiterGlobal",
+        )
         | ("policy", "warning", "queueStopped")
         | ("network", "warning", "tlsIgnored")
         | ("network", "unknown", "proxyUnknown" | "routeUnknown")
@@ -316,6 +329,22 @@ mod tests {
             assert_eq!(alerts, case.alerts, "{}", case.name);
             let limits: Vec<_> = guide.limits().map(|(code, _)| code).collect();
             assert_eq!(limits, case.limits, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn remote_transfer_guides_are_task_only_and_do_not_suggest_network_settings() {
+        for code in ["restartRequired", "transferCancelled"] {
+            let facts = [Finding {
+                code: code.into(),
+                layer: "task".into(),
+                level: "error".into(),
+                action: None,
+                value: None,
+            }];
+            let guide = Guide::new(&facts, true, false);
+            assert_eq!((guide.key, guide.action()), (code, ""));
+            assert_eq!(Guide::new(&facts, false, false).key, "unknown");
         }
     }
 

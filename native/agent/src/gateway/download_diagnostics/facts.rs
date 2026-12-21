@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fluxdown_protocol::daemon::{QueueDto, TaskDto};
 use fluxdown_protocol::download_diagnostics::Finding;
 use fluxdown_protocol::event::{AgentSnapshot, DaemonSnapshot};
+use fluxdown_protocol::task_activity::TaskRuntimeDto;
 
 mod failure;
 #[cfg(test)]
@@ -91,6 +92,10 @@ fn queue_overview(out: &mut Vec<Finding>, daemon: &DaemonSnapshot) {
     }
 }
 
+pub(super) fn sample<'a>(daemon: &'a DaemonSnapshot, task: &str) -> Option<&'a TaskRuntimeDto> {
+    daemon.task_runtime.get(task).filter(|s| s.task_id == task)
+}
+
 fn environment(out: &mut Vec<Finding>, snapshot: &AgentSnapshot, task: Option<&TaskDto>) {
     let daemon = &snapshot.daemon;
     let config = &daemon.config.values;
@@ -149,10 +154,12 @@ fn task_facts(
     task: &TaskDto,
     now_ms: Option<i64>,
 ) {
-    let queue = daemon
-        .queues
-        .iter()
-        .find(|q| !task.queue_id.is_empty() && q.queue_id == task.queue_id);
+    let queue = super::queues::queue(&daemon.queues, &task.queue_id);
+    let sample = if task.status == 1 {
+        sample(daemon, &task.task_id)
+    } else {
+        None
+    };
     let selecting = matches!(task.status, 0 | 1 | 2 | 5)
         && daemon
             .pending_selections
@@ -205,13 +212,32 @@ fn task_facts(
                     q.max_concurrent.unsigned_abs().into(),
                 ));
             }
-            if q.speed_limit_kbps > 0 {
-                out.push(metric(
-                    "queueLimit",
-                    "policy",
-                    q.speed_limit_kbps.unsigned_abs(),
-                ));
+        }
+        // Moving a download changes scheduling immediately, but not its live limiter.
+        let binding = super::queues::limiter_override(sample, &task.queue_id);
+        let limiter_queue = match binding {
+            Some(id) => super::queues::queue(&daemon.queues, id),
+            None => queue,
+        };
+        match limiter_queue {
+            Some(q) if q.speed_limit_kbps > 0 => out.push(metric(
+                "queueLimit",
+                "policy",
+                q.speed_limit_kbps.unsigned_abs(),
+            )),
+            _ if task.properties.download_limit_bps <= 0
+                && binding.is_some_and(|id| !id.is_empty()) =>
+            {
+                // Removing a queue drops the manager's handle, not the worker's.
+                // A zeroed queue still exists and its limiter follows the global policy.
+                let code = if limiter_queue.is_some() {
+                    "queueLimiterGlobal"
+                } else {
+                    "queueLimiterRetained"
+                };
+                out.push(fact(code, "policy", "info", None));
             }
+            _ => {}
         }
         for (code, limit) in [
             ("taskLimit", task.properties.download_limit_bps),
@@ -226,7 +252,7 @@ fn task_facts(
         out.push(route(&task.auto_route));
     }
     if task.status == 1 && !selecting {
-        runtime(out, daemon, task, now_ms);
+        runtime(out, sample, task, now_ms);
     }
 }
 
@@ -283,12 +309,13 @@ fn route(label: &str) -> Finding {
     fact(code, "network", "info", None)
 }
 
-fn runtime(out: &mut Vec<Finding>, daemon: &DaemonSnapshot, task: &TaskDto, now_ms: Option<i64>) {
-    let Some(sample) = daemon
-        .task_runtime
-        .get(&task.task_id)
-        .filter(|s| s.task_id == task.task_id)
-    else {
+fn runtime(
+    out: &mut Vec<Finding>,
+    sample: Option<&TaskRuntimeDto>,
+    task: &TaskDto,
+    now_ms: Option<i64>,
+) {
+    let Some(sample) = sample else {
         out.push(fact("runtimeMissing", "protocol", "unknown", None));
         return;
     };

@@ -1305,6 +1305,8 @@ pub(super) fn remote_error_key(code: &str) -> &'static str {
         "remoteUnsafe" => "remoteErrorUnsafe",
         "remoteLimit" => "remoteErrorLimit",
         "remoteTimeout" => "remoteErrorTimeout",
+        "remoteRestartRequired" => "remoteErrorRestartRequired",
+        "remoteCancelled" => "remoteErrorCancelled",
         _ => "remoteErrorUnknown",
     }
 }

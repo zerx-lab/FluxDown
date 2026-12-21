@@ -196,6 +196,11 @@ async fn rescan_keeps_the_fourth_slot_during_retry_backoff() {
     db.update_task_status("d", 4, "terminal").await.unwrap();
     manager.retry_schedule("unrelated", String::new());
     assert_eq!(manager.available_drop_slots().await.unwrap(), 1);
+    insert(&db, "out", &digest(b"e"), "e", None).await.unwrap();
+    assert!(!manager.may_resume_drop("d").await.unwrap());
+    assert!(manager.may_resume_drop("e").await.unwrap());
+    db.delete_task("e").await.unwrap();
+    assert!(manager.may_resume_drop("d").await.unwrap());
     manager.shutdown().await;
     db.close().await;
 }
@@ -243,6 +248,10 @@ async fn hybrid_magnets_have_one_winner_and_paused_refusals_release_capacity() {
         .unwrap();
     assert_eq!(db.occupied_drop_slots().await.unwrap().len(), 1);
     db.delete_task("v1").await.unwrap();
+    let manager = super::super::tests::bt_test_manager(db.clone(), work.path(), Default::default());
+    assert!(manager.drop_refusals("out", None).await.unwrap().is_empty());
+    assert!(!manager.may_resume_drop("v2").await.unwrap());
+    drop(manager);
     let mut tx = db.begin_write().await.unwrap();
     assert!(
         !super::super::import_receipt::verify_aliases(&mut tx, "v2", Some("first"), Some("second"))

@@ -15,6 +15,22 @@ pub(crate) enum GroupCountTone {
     Failed,
 }
 
+const REMOTE_ERRORS: [(&str, &str); 13] = [
+    ("remoteTimeout", "remoteErrorTimeout"),
+    ("remoteChanged", "remoteErrorChanged"),
+    ("remoteRestartRequired", "remoteErrorRestartRequired"),
+    ("remoteCancelled", "remoteErrorCancelled"),
+    ("remoteAuth", "remoteErrorAuth"),
+    ("remoteConnection", "remoteErrorConnection"),
+    ("remoteTls", "remoteErrorTls"),
+    ("remoteUnsafe", "remoteErrorUnsafe"),
+    ("remoteLimit", "remoteErrorLimit"),
+    ("remoteExpired", "remoteErrorExpired"),
+    ("remoteChallengeExpired", "remoteErrorChallengeExpired"),
+    ("sftpHostKeyRequired", "remoteErrorHostKeyRequired"),
+    ("sftpHostKeyChanged", "remoteErrorHostKeyChanged"),
+];
+
 #[derive(Clone)]
 pub(crate) struct DownloadStrings {
     pub(crate) task_edit_title: SharedString,
@@ -101,6 +117,7 @@ pub(crate) struct DownloadStrings {
     task_error_unverified_source: SharedString,
     task_error_hls_replacement_invalid: SharedString,
     task_error_hls_replacement_too_large: SharedString,
+    remote_errors: [SharedString; REMOTE_ERRORS.len()],
     pub(crate) status_incomplete: SharedString,
     pub(crate) status_paused: SharedString,
     pub(crate) status_seeding: SharedString,
@@ -312,6 +329,7 @@ impl DownloadStrings {
                 translator.text("taskErrorBrowserHandoffSourceMissing"),
             ),
             task_error_unexpected_html: shared(translator.text("taskErrorUnexpectedHtml")),
+            remote_errors: REMOTE_ERRORS.map(|(_, key)| shared(translator.text(key))),
             task_error_html_changed: shared(translator.text("taskErrorHtmlChanged")),
             task_error_unverified_source: shared(translator.text("taskErrorUnverifiedSource")),
             task_error_hls_replacement_invalid: shared(
@@ -1244,7 +1262,10 @@ impl DownloadStrings {
             }
             HLS_REPLACEMENT_INVALID => &self.task_error_hls_replacement_invalid,
             HLS_REPLACEMENT_TOO_LARGE => &self.task_error_hls_replacement_too_large,
-            _ => raw,
+            code => REMOTE_ERRORS
+                .iter()
+                .position(|&(known, _)| known == code)
+                .map_or(raw, |index| self.remote_errors[index].as_ref()),
         }
     }
 }
@@ -1370,12 +1391,12 @@ mod tests {
     }
 
     #[test]
-    fn hls_replacement_errors_use_the_active_locale() -> Result<(), fluxdown_ui_i18n::I18nError> {
+    fn task_errors_use_the_active_locale() -> Result<(), fluxdown_ui_i18n::I18nError> {
         let catalog = fluxdown_ui_i18n::I18nCatalog::load_embedded()?;
         for locale in ["en", "zh"] {
             let translator = catalog.translator(locale);
             let strings = DownloadStrings::from_translator(&translator);
-            for (raw, key) in [
+            for (raw, key) in super::REMOTE_ERRORS.into_iter().chain([
                 (
                     super::HLS_REPLACEMENT_INVALID,
                     "taskErrorHlsReplacementInvalid",
@@ -1384,9 +1405,10 @@ mod tests {
                     super::HLS_REPLACEMENT_TOO_LARGE,
                     "taskErrorHlsReplacementTooLarge",
                 ),
-            ] {
+            ]) {
                 let localized = strings.task_error_text(&format!(" {raw}\n")).to_owned();
                 assert_eq!(localized, translator.text(key));
+                assert_ne!(localized, key);
                 assert_ne!(localized, raw);
                 let extended = format!("{raw} (extra detail)");
                 assert_eq!(strings.task_error_text(&extended), extended);

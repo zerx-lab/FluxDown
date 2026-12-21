@@ -28,6 +28,7 @@ pub enum Command {
     },
     Retry {
         target: String,
+        directory: String,
         request: DropFolderRetry,
     },
     Page {
@@ -95,7 +96,11 @@ impl Command {
                 };
                 Ok(Reply::State(rules_enabled(engine).await?, rows))
             }
-            Self::Retry { target, request } => {
+            Self::Retry {
+                target,
+                directory,
+                request,
+            } => {
                 require_bt(engine).await?;
                 if request.revision == 0
                     && let Some(item) = engine
@@ -109,7 +114,7 @@ impl Command {
                 #[cfg(feature = "bt")]
                 if engine
                     .manager
-                    .retry_drop_refusal(&target, &request.task_id, request.revision)
+                    .retry_drop_refusal(&target, &directory, &request.task_id, request.revision)
                     .await
                     .map_err(db_error)?
                 {
@@ -408,6 +413,14 @@ impl Controller {
             &self.actor,
             Command::Retry {
                 target: grant.target,
+                directory: self
+                    .paths
+                    .as_ref()
+                    .ok_or("identity")?
+                    .output
+                    .to_str()
+                    .ok_or("identity")?
+                    .into(),
                 request,
             },
         )

@@ -49,7 +49,7 @@ pub(super) async fn fetch(db: &Db, req: SubscriptionFetchRequest) -> Result<Pars
             .iter()
             .any(|f| previous.get(&f.url) != Some(&(&f.identity, &f.revision)))
     {
-        return Err(CHANGING.into());
+        return Err("remoteChanged".into());
     }
     let items = second
         .into_iter()

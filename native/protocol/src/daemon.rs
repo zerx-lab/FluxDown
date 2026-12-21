@@ -252,6 +252,9 @@ pub struct DaemonRuntimeStatsDto {
     /// consumers must not infer that it is safe to execute a low-speed power action.
     #[serde(default)]
     pub local_work_count: Option<u32>,
+    /// Advances on download throttle changes, including a change back to the original cap.
+    #[serde(default)]
+    pub download_policy_epoch: u64,
 }
 
 /// daemon 托管组件标识。

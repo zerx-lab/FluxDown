@@ -193,6 +193,54 @@ impl Db {
         }
         Ok(roots)
     }
+    /// Local offline administration only. No RPC exposes this entry point.
+    #[cfg(target_os = "linux")]
+    pub async fn administer_subscription_folders(
+        &self,
+        data: &Path,
+        args: &[String],
+    ) -> Result<String, String> {
+        self.subscriptions.initialize(data);
+        match args {
+            [action, path, output] if action == "authorize" => {
+                let mut folder = Folder {
+                    id: Uuid::new_v4().to_string(),
+                    path: path.clone(),
+                    save_dir: output.clone(),
+                    identity: String::new(),
+                };
+                folder.identity = folder.check(self).await?;
+                sqlx::query("INSERT INTO subscription_folders(id,path,save_dir,identity,owner,expires) VALUES($1,$2,$3,$4,'',0)")
+                    .bind(&folder.id).bind(path).bind(output).bind(&folder.identity)
+                    .execute(self.pool()).await.map_err(|_| STORAGE)?;
+                Ok(folder.id)
+            }
+            [action] if action == "list" => {
+                let rows = sqlx::query_as::<_, (String, String, String)>(
+                    "SELECT id,path,save_dir FROM subscription_folders WHERE owner='' ORDER BY path,id",
+                ).fetch_all(self.pool()).await.map_err(|_| STORAGE)?;
+                serde_json::to_string(&rows).map_err(|_| STORAGE.into())
+            }
+            [action, id] if action == "revoke" => {
+                let id = Uuid::parse_str(id).map_err(|_| DENIED)?.to_string();
+                let result =
+                    sqlx::query("DELETE FROM subscription_folders WHERE id=$1 AND owner=''")
+                        .bind(&id)
+                        .execute(self.pool())
+                        .await
+                        .map_err(|_| STORAGE)?;
+                if result.rows_affected() != 1 {
+                    return Err(DENIED.into());
+                }
+                Ok(id)
+            }
+            _ => Err(
+                "usage: fluxdownd subscription-folder authorize INPUT OUTPUT | list | revoke UUID"
+                    .into(),
+            ),
+        }
+    }
+
     pub async fn authorize_subscription(
         &self,
         path: String,

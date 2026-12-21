@@ -1466,12 +1466,13 @@ impl DaemonService {
                 }))
             }
             method::DAEMON_RSS_GET_ITEMS => {
-                let params = parse_params::<RssSourceIdParams>(params)?;
+                let params = parse_params::<RssPageParams>(params)?;
                 let items = self
                     .db
-                    .load_rss_items(
+                    .load_rss_page(
                         &params.source_id,
                         fluxdown_engine::rss::MAX_ITEMS_PER_SOURCE,
+                        params.offset,
                     )
                     .await
                     .map_err(|error| internal_error(format!("{error:#}")))?
@@ -1593,12 +1594,42 @@ impl DaemonService {
             }
             method::DAEMON_RSS_ITEM_ACTION => {
                 let params = parse_params::<RssItemActionParams>(params)?;
-                self.execute_unit(ActorOperation::RssItemAction {
+                let batch = params.guids.is_some();
+                let guids = match params.guids {
+                    Some(ids) if params.action == "download" && params.guid.is_empty() => ids,
+                    Some(_) => return Err(invalid_argument("guids", "invalid RSS batch")),
+                    None => vec![params.guid],
+                };
+                let total = guids.len();
+                if params.action != "readAll"
+                    && (total == 0
+                        || total > 500
+                        || guids.iter().any(String::is_empty)
+                        || guids.iter().collect::<std::collections::HashSet<_>>().len() != total)
+                {
+                    return Err(invalid_argument("guids", "invalid RSS selection"));
+                }
+                let operation = ActorOperation::RssItemAction {
                     source_id: params.source_id,
-                    guid: params.guid,
+                    guids,
                     action: params.action,
-                })
-                .await
+                };
+                match self.actor.execute(operation).await.map_err(actor_error)? {
+                    ActorResult::Unit => Ok(json!({"ok": true})),
+                    ActorResult::RssDownloads(mut done, pending) => {
+                        // Do not wait on the actor: it must process the scan / torrent events.
+                        for result in pending {
+                            if let Ok(count) = result.await {
+                                done += count;
+                            }
+                        }
+                        if !batch && done == 0 {
+                            return Err(invalid_argument("guid", "RSS download not accepted"));
+                        }
+                        Ok(json!({"ok": true, "done": done, "failed": total - done}))
+                    }
+                    _ => Err(internal_error("unexpected RSS action result".into())),
+                }
             }
             method::DAEMON_RSS_VALIDATE => {
                 let session = subscription_session(&params, is_local_agent);
@@ -2458,7 +2489,18 @@ impl DaemonService {
                         self.directory_checks
                             .open(field("path").into())
                             .await
-                            .ok_or_else(stale)?,
+                            .map_err(|error| match error {
+                                crate::directory_check::OpenError::Busy => stale(),
+                                crate::directory_check::OpenError::Unavailable => {
+                                    RpcErrorObject::application(
+                                        "download directory unavailable",
+                                        RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
+                                            .with_reason(
+                                                fluxdown_protocol::ErrorReason::SaveDirUnavailable,
+                                            ),
+                                    )
+                                }
+                            })?,
                     ),
                     "run" => to_value(
                         self.directory_checks
@@ -3332,6 +3374,7 @@ impl DaemonService {
             total_download_bps: stats.total_download_bps,
             retry_pending_tasks: stats.retry_pending_tasks,
             local_work_count: stats.local_work_count,
+            download_policy_epoch: stats.download_policy_epoch,
             total_upload_bps: stats.total_upload_bps,
             disk_free_bytes: fluxdown_engine::disk_space::available_space_checked(
                 std::path::PathBuf::from(&save_dir),
@@ -3491,6 +3534,14 @@ struct RssSourceIdParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RssPageParams {
+    source_id: String,
+    #[serde(default)]
+    offset: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RssReorderParams {
     source_ids: Vec<String>,
 }
@@ -3628,6 +3679,7 @@ struct RssItemActionParams {
     source_id: String,
     #[serde(default)]
     guid: String,
+    guids: Option<Vec<String>>,
     action: String,
 }
 

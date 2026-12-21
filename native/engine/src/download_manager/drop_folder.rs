@@ -90,13 +90,37 @@ impl DownloadManager {
         Ok(free)
     }
 
+    pub(super) async fn may_resume_drop(&self, id: &str) -> Result<bool, DbError> {
+        let conflict = sqlx::query_scalar::<_, i32>(
+            "SELECT conflict FROM drop_folder_receipts WHERE task_id=$1 AND bt=1",
+        )
+        .bind(id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        match conflict {
+            None => Ok(true),
+            Some(0) => Ok(self.retry_scheduled.contains_key(id)
+                || self.active_tasks.contains_key(id)
+                || self
+                    .db
+                    .occupied_drop_slots()
+                    .await?
+                    .iter()
+                    .any(|task| task == id)
+                || self.available_drop_slots().await? > 0),
+            Some(_) => Ok(false),
+        }
+    }
+
     /// Page durable rejections, including duplicates whose placeholder was removed.
     pub async fn drop_refusals(
         &self,
         target: &str,
         before: Option<i64>,
     ) -> Result<Vec<Refusal>, DbError> {
-        let rows=sqlx::query("SELECT seq,task_id,conflict,source_label,source_line FROM drop_folder_receipts WHERE target=$1 AND seq<$2 AND conflict<>0 ORDER BY seq DESC LIMIT 21")
+        // A verified hybrid can permanently own both keys. The displaced
+        // placeholder is not a retryable refusal, even after the winner is deleted.
+        let rows=sqlx::query("SELECT seq,task_id,conflict,source_label,source_line FROM drop_folder_receipts r WHERE target=$1 AND seq<$2 AND conflict<>0 AND NOT EXISTS(SELECT 1 FROM drop_folder_keys k WHERE k.target=r.target AND k.item=r.item AND k.receipt<>r.seq) ORDER BY seq DESC LIMIT 21")
             .bind(target).bind(before.unwrap_or(i64::MAX)).fetch_all(self.db.pool()).await?;
         let mut out = Vec::new();
         for row in rows {

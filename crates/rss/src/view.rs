@@ -11,7 +11,7 @@ mod transfer_file;
 use crate::{
     RssController, RssPort,
     controller::SourceDrop,
-    editor, images,
+    editor, images, items,
     provider::{
         BUILTIN_PROVIDER_ID, DAV, FOLDER, FTP, FTPS, SFTP, directory_provider,
         normalize_provider_id,
@@ -379,7 +379,13 @@ impl RssView {
             }
             _ => false,
         };
-        let refetch = before != self.controller.selected_source || changed;
+        let paged_event = matches!(
+            event,
+            ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::Engine(
+                WsServerMsg::RssItemsChanged { source_id, items, .. }
+            ))) if before.as_deref() == Some(source_id) && self.controller.needs_item_reload(items)
+        );
+        let refetch = before != self.controller.selected_source || changed || paged_event;
         #[cfg(target_os = "macos")]
         let refetch = refetch || (!self.controller.stale && epoch != self.controller.action_epoch);
         if refetch {
@@ -518,8 +524,13 @@ impl RssView {
             return;
         };
         self.load_error = false;
+        let port = self.controller.port.clone();
         cx.spawn(async move |view, cx| {
-            let result = load.future.await;
+            let result = items::load(port.as_ref(), &load.source_id, || {
+                view.update(cx, |this, _| this.controller.revision == load.revision)
+                    .unwrap_or(false)
+            })
+            .await;
 
             let Ok(()) = view.update(cx, |this, cx| {
                 let current = this.controller.selected_source.as_deref() == Some(&load.source_id)
@@ -654,7 +665,7 @@ impl RssView {
         };
         self.controller.read_busy = true;
         let epoch = self.controller.action_epoch;
-        let future = self.controller.item_action(&id, "", "readAll");
+        let future = self.controller.read_all(&id);
         cx.notify();
         cx.spawn(async move |view, cx| {
             let result = future.await;
@@ -680,44 +691,42 @@ impl RssView {
         .detach();
     }
 
-    fn act(&mut self, guids: Vec<String>, action: &'static str, cx: &mut Context<Self>) {
-        if self.controller.stale {
-            return;
-        }
+    fn act(&mut self, mut guids: Vec<String>, action: &'static str, cx: &mut Context<Self>) {
         let Some(source_id) = self.controller.selected_source.clone() else {
             return;
         };
-        let guids: Vec<_> = guids
-            .into_iter()
-            .filter(|guid| self.controller.begin_action(&source_id, guid))
-            .collect();
+        self.controller.begin_actions(&source_id, &mut guids);
         if guids.is_empty() {
             return;
         }
         let epoch = self.controller.action_epoch;
         let port = self.controller.port.clone();
         self.last_error = None;
+        self.feedback = None;
         cx.notify();
         cx.spawn(async move |view, cx| {
             let mut done = 0;
             let mut failed = 0;
-            for guid in guids {
-                let result = port
-                    .call(
-                        method::DAEMON_RSS_ITEM_ACTION,
-                        serde_json::json!({"sourceId": source_id, "guid": guid, "action": action}),
-                    )
-                    .await;
-                if result.is_ok() {
-                    done += 1;
-                } else {
-                    failed += 1;
-                }
+            for batch in items::batches(&guids, action) {
+                let accepted = items::act(port.as_ref(), &source_id, action, batch).await;
+                done += accepted;
+                failed += batch.len() - accepted;
 
-                let Ok(()) = view.update(cx, |this, cx| {
-                    this.controller
-                        .finish_action(&source_id, &guid, epoch, result.is_ok());
+                let Ok(true) = view.update(cx, |this, cx| {
+                    if this.controller.action_epoch != epoch {
+                        return false;
+                    }
+                    // A partial receipt doesn't identify which rows failed.
+                    for guid in batch {
+                        this.controller.finish_action(
+                            &source_id,
+                            guid,
+                            epoch,
+                            accepted == batch.len(),
+                        );
+                    }
                     cx.notify();
+                    true
                 }) else {
                     // 订阅视图已释放，结束回调，不再提交后续操作。
                     return;

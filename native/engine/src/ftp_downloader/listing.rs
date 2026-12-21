@@ -30,6 +30,7 @@ pub(crate) const CONNECTION: &str = "FTP connection failed";
 const REPLY: &str = "Invalid FTP server response";
 const METADATA: &str = "FTP file size or modification time unavailable";
 const TIMEOUT: &str = "FTP directory listing timed out";
+const AUTH: &str = "FTP login failed";
 type ListingResult<T> = Result<T, &'static str>;
 
 pub(crate) struct FtpEntry {
@@ -41,6 +42,28 @@ pub(crate) struct FtpEntry {
     pub nested: bool,
 }
 
+// Keep FTP parser details local. The subscription scan and task version check
+// must return the same stable codes as the other remote providers.
+fn remote_error(error: &'static str) -> String {
+    match error {
+        AUTH => "remoteAuth",
+        CONNECTION => "remoteConnection",
+        LIMIT => "remoteLimit",
+        TIMEOUT => "remoteTimeout",
+        CANCELLED => "remoteCancelled",
+        _ => "remoteUnsafe",
+    }
+    .into()
+}
+
+fn io_error(error: io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => TIMEOUT,
+        io::ErrorKind::InvalidData => INVALID_LIST,
+        _ => CONNECTION,
+    }
+}
+
 /// A single control session, deadline and response budget cover the entire tree.
 pub(crate) async fn list_directory(
     url: &str,
@@ -48,10 +71,10 @@ pub(crate) async fn list_directory(
     login: Option<(String, String)>,
     recursive: bool,
 ) -> Result<Vec<FtpEntry>, String> {
-    let (base, mut target) = directory_url(url)?;
+    let (base, mut target) = directory_url(url).map_err(remote_error)?;
     if let Some((user, password)) = login {
         if user.is_empty() || user.chars().chain(password.chars()).any(char::is_control) {
-            return Err("Invalid FTP login".into());
+            return Err(remote_error(AUTH));
         }
         target.username = user;
         target.password = password;
@@ -61,14 +84,14 @@ pub(crate) async fn list_directory(
     let _guard = cancel.clone().drop_guard();
     tokio::task::spawn_blocking(move || list_sync(base, target, proxy.as_ref(), recursive, cancel))
         .await
-        .map_err(|err| {
-            if err.is_cancelled() {
+        .unwrap_or_else(|err| {
+            Err(if err.is_cancelled() {
                 CANCELLED
             } else {
-                "FTP listing worker failed"
-            }
-        })?
-        .map_err(String::from)
+                CONNECTION
+            })
+        })
+        .map_err(remote_error)
 }
 
 fn directory_url(raw: &str) -> ListingResult<(Url, FtpUrl)> {
@@ -174,17 +197,19 @@ fn connect(
     // Never use a server-supplied PASV host or resolve the host again for data.
     if let Some(mut peer) = peer {
         peer.set_port(port);
-        return TcpStream::connect_timeout(&peer, timeout()?).map_err(|_| CONNECTION);
+        return TcpStream::connect_timeout(&peer, timeout()?).map_err(io_error);
     }
     let addresses = (target.host.trim_matches(['[', ']']), port)
         .to_socket_addrs()
         .map_err(|_| CONNECTION)?;
+    let mut failure = CONNECTION;
     for addr in addresses {
-        if let Ok(socket) = TcpStream::connect_timeout(&addr, timeout()?) {
-            return Ok(socket);
+        match TcpStream::connect_timeout(&addr, timeout()?) {
+            Ok(socket) => return Ok(socket),
+            Err(error) => failure = io_error(error),
         }
     }
-    Err(CONNECTION)
+    Err(failure)
 }
 
 // Socket idle timeouts alone do not bound a drip-fed listing or multiline reply.
@@ -253,7 +278,7 @@ impl Control {
         let mut multiline = None;
         loop {
             line.clear();
-            input.read_until(b'\n', &mut line).map_err(|_| CONNECTION)?;
+            input.read_until(b'\n', &mut line).map_err(io_error)?;
             if line.last() != Some(&b'\n') {
                 return Err(REPLY);
             }
@@ -282,7 +307,7 @@ impl Control {
         if Instant::now() >= stream.deadline {
             return Err(TIMEOUT);
         }
-        write!(stream.socket, "{command}\r\n").map_err(|_| CONNECTION)?;
+        write!(stream.socket, "{command}\r\n").map_err(io_error)?;
         self.reply()
     }
 
@@ -295,7 +320,7 @@ impl Control {
             status = self.command(format_args!("PASS {}", target.password))?.0;
         }
         if status != 230 {
-            return Err("FTP login failed");
+            return Err(AUTH);
         }
         if self.command(format_args!("TYPE I"))?.0 != 200 {
             return Err("FTP binary mode unavailable");
@@ -416,7 +441,7 @@ pub(crate) fn read_listing(data: impl Read, remaining: &mut usize) -> ListingRes
     let mut listing = String::new();
     data.take(u64::try_from(*remaining + 1).map_err(|_| LIMIT)?)
         .read_to_string(&mut listing)
-        .map_err(|_| INVALID_LIST)?;
+        .map_err(io_error)?;
     *remaining = remaining.checked_sub(listing.len()).ok_or(LIMIT)?;
     if !listing.is_empty() && !listing.ends_with('\n') {
         return Err(INVALID_LIST);
@@ -769,6 +794,26 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn listing_failures_keep_timeout_limit_and_unsafe_distinct() {
+        struct TimedOut;
+        impl std::io::Read for TimedOut {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::TimedOut.into())
+            }
+        }
+        for (result, expected) in [
+            (read_listing(TimedOut, &mut 32), "remoteTimeout"),
+            (read_listing(&b"entry\r\n"[..], &mut 2), "remoteLimit"),
+            (read_listing(&b"truncated"[..], &mut 32), "remoteUnsafe"),
+        ] {
+            assert_eq!(
+                result.map_err(super::remote_error).err().as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn failed_login_does_not_forward_echoed_secrets() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -790,7 +835,7 @@ mod tests {
         })
         .await?;
         served?;
-        assert_eq!(result.err().as_deref(), Some("FTP login failed"));
+        assert_eq!(result.err().as_deref(), Some("remoteAuth"));
         Ok(())
     }
 

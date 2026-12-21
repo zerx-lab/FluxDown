@@ -2693,7 +2693,7 @@ pub struct BtDownloadParams {
 /// runtime; this function bridges between the main `current_thread` runtime
 /// and the BT runtime.
 pub async fn run_bt_download(params: BtDownloadParams) -> Result<(), DownloadError> {
-    run_with_discovery(params, Discovery::default()).await
+    run_with_discovery(params, Discovery::default(), None).await
 }
 
 pub(crate) mod rule_discovery;
@@ -2702,6 +2702,7 @@ use rule_discovery::Discovery;
 pub(crate) async fn run_with_discovery(
     params: BtDownloadParams,
     mut discovery: Discovery,
+    selection_ready: Option<Arc<AtomicBool>>,
 ) -> Result<(), DownloadError> {
     let task_id = params.task_id.clone();
 
@@ -2782,6 +2783,7 @@ pub(crate) async fn run_with_discovery(
         };
         let save_dir_now = save_dir.clone();
         let inner_params = BtInnerParams {
+            selection_ready: selection_ready.clone(),
             discovery: std::mem::take(&mut discovery),
             task_id: task_id.clone(),
             torrent_source: source,
@@ -2870,6 +2872,7 @@ pub(crate) async fn run_with_discovery(
 
 /// Parameters for the inner BT download loop (avoids too-many-arguments warning).
 struct BtInnerParams {
+    selection_ready: Option<Arc<AtomicBool>>,
     discovery: Discovery,
     task_id: String,
     torrent_source: TorrentSource,
@@ -9739,6 +9742,7 @@ async fn readd_if_output_folder_mismatch(
 
 async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadError> {
     let BtInnerParams {
+        selection_ready,
         discovery,
         task_id,
         torrent_source,
@@ -10878,6 +10882,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
     // -----------------------------------------------------------------------
     // Phase 4: Download progress loop
     // -----------------------------------------------------------------------
+    if let Some(ready) = selection_ready {
+        ready.store(true, Ordering::Release);
+    }
 
     let mut last_report = Instant::now();
     let mut last_db_save = Instant::now();
@@ -12944,6 +12951,7 @@ mod tests {
             let (progress_tx, progress_rx) = mpsc::channel(32);
             (
                 BtInnerParams {
+                    selection_ready: None,
                     discovery: Default::default(),
                     task_id: "selection-task".to_string(),
                     torrent_source: TorrentSource::TorrentFileBytes(torrent.to_vec()),

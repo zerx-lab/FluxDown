@@ -14,6 +14,7 @@ import type { EventFrame, RssItemDto, RssSourceDto } from '../../lib/rpc'
 import { TASK_STATE_UNKNOWN, encodeTaskState } from './format'
 import type { LinkedTaskStates } from './format'
 import { awaitingRefresh, type FetchOutcome } from './health'
+import { actOnItems, loadItems } from './itemRequests'
 
 const EMPTY_ITEMS: readonly RssItemDto[] = []
 const EMPTY_SET: ReadonlySet<string> = new Set()
@@ -76,7 +77,7 @@ export function useRssItems(source: RssSourceDto, stale: boolean, health: boolea
       return
     }
     let cancelled = false
-    rpc.daemon.rss.getItems({ sourceId }).then(
+    loadItems(sourceId, rpc.daemon.rss.getItems, () => cancelled).then(
       (list) => {
         if (cancelled) return
         const guids = new Set(list.map((item) => item.guid))
@@ -174,30 +175,25 @@ export function useRssItems(source: RssSourceDto, stale: boolean, health: boolea
     async (guids: readonly string[], action: ItemAction) => {
       if (staleRef.current) return
       const known = new Set(itemsRef.current.map((item) => item.guid))
-      const todo = guids.filter((guid) => known.has(guid) && !busyRef.current.has(guid))
+      const todo = guids.filter((guid) => known.delete(guid) && !busyRef.current.has(guid))
       if (todo.length === 0) return
       for (const guid of todo) busyRef.current.add(guid)
       setBusy(new Set(busyRef.current))
       setActionError(null)
-      let done = 0
-      let failed = 0
-      for (const guid of todo) {
-        try {
-          await rpc.daemon.rss.itemAction({ sourceId, guid, action })
-          done += 1
+      setFeedback(null)
+      const { done, failed } = await actOnItems(sourceId, todo, action, rpc.daemon.rss.itemAction, (batch, complete) => {
+        // A partial receipt doesn't identify the rejected rows. Preserve their selection.
+        if (complete) {
           setSelected((prev) => {
-            if (!prev.has(guid)) return prev
+            if (!batch.some((guid) => prev.has(guid))) return prev
             const next = new Set(prev)
-            next.delete(guid)
+            for (const guid of batch) next.delete(guid)
             return next
           })
-        } catch {
-          failed += 1
-        } finally {
-          busyRef.current.delete(guid)
-          setBusy(new Set(busyRef.current))
         }
-      }
+        for (const guid of batch) busyRef.current.delete(guid)
+        setBusy(new Set(busyRef.current))
+      })
       if (failed > 0) setActionError(t('localServiceActionFailed'))
       setFeedback(done === 1 && failed === 0 && action === 'download' ? t('rssTaskCreated') : t('rssBatchResult', { done, failed }))
       if (done > 0) reload()

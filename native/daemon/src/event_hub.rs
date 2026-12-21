@@ -174,6 +174,13 @@ impl DaemonEventHub {
         self.publish_locked(&mut state, DaemonEvent::RuntimeStatsChanged(stats));
     }
 
+    pub(crate) fn download_policy_changed(&self) {
+        let mut state = lock_or_recover(&self.state);
+        let mut stats = state.snapshot.runtime_stats.clone();
+        stats.download_policy_epoch = stats.download_policy_epoch.wrapping_add(1);
+        self.publish_locked(&mut state, DaemonEvent::RuntimeStatsChanged(stats));
+    }
+
     fn publish_directory_updates(
         &self,
         updates: Vec<fluxdown_engine::events::TaskDirectoryUpdate>,
@@ -1195,6 +1202,19 @@ mod tests {
     };
 
     use super::{DaemonEngineEventSink, DaemonEventHub};
+
+    #[test]
+    fn download_policy_change_reaches_reconnects_and_current_subscribers() {
+        let hub = DaemonEventHub::new(DaemonSnapshot::default(), 8);
+        let mut subscriber = hub.subscribe();
+        hub.download_policy_changed();
+        assert_eq!(hub.inspect(|s| s.runtime_stats.download_policy_epoch), 1);
+        let frame = subscriber.try_recv().expect("policy change");
+        let ServiceEvent::Daemon(DaemonEvent::RuntimeStatsChanged(stats)) = &frame.event else {
+            panic!("expected updated policy");
+        };
+        assert_eq!(stats.download_policy_epoch, 1);
+    }
 
     #[test]
     fn local_work_blocks_power_until_every_guard_finishes_and_reaches_subscribers() {

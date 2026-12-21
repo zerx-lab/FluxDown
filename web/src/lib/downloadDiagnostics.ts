@@ -10,12 +10,12 @@ function gameDownloadLimit(mode?: GameModeStatusDto): number {
 
 // Projections replace these arrays immutably. Cache just the selected scope, not an index
 // of every task, so ordinary progress samples never walk either queue table.
-const policies = new WeakMap<QueueDto[], { queueId?: string; key: string; stopped: boolean }>()
+const policies = new WeakMap<QueueDto[], { queueId?: string; limiterId?: string; key: string; stopped: boolean; speed: number | undefined }>()
 const ranks = new WeakMap<readonly QueuePositionDto[], { taskId: string; rank: number }>()
 
-function queuePolicy(queues: QueueDto[], queueId?: string) {
+function queuePolicy(queues: QueueDto[], queueId?: string, limiterId = queueId) {
   const cached = policies.get(queues)
-  if (cached && cached.queueId === queueId) return cached
+  if (cached && cached.queueId === queueId && cached.limiterId === limiterId) return cached
   let policy
   if (queueId === undefined) {
     let stopped = 0, limited = 0, scheduled = 0
@@ -24,12 +24,15 @@ function queuePolicy(queues: QueueDto[], queueId?: string) {
       if (queue.speedLimitKbps > 0) limited++
       if (queue.scheduleEnabled) scheduled++
     }
-    policy = { key: `${stopped}:${limited}:${scheduled}`, stopped: false }
+    policy = { key: `${stopped}:${limited}:${scheduled}`, stopped: false, speed: undefined }
   } else {
     const queue = queueId ? queues.find((item) => item.queueId === queueId) : undefined
+    // Moving a running task changes scheduling immediately, but not its live limiter.
+    const limiter = limiterId === queueId ? queue : limiterId ? queues.find((item) => item.queueId === limiterId) : undefined
     policy = {
-      queueId, stopped: queue?.isRunning === false,
-      key: queue ? `${queue.isRunning}:${queue.scheduleEnabled}:${queue.maxConcurrent}:${queue.speedLimitKbps}` : 'absent',
+      queueId, limiterId, stopped: queue?.isRunning === false,
+      key: queue ? `${queue.isRunning}:${queue.scheduleEnabled}:${queue.maxConcurrent}` : 'absent',
+      speed: limiter?.speedLimitKbps,
     }
   }
   policies.set(queues, policy)
@@ -51,7 +54,8 @@ export function diagnosticContext(state: RpcState, taskId?: string, scheduledRan
   if (connection.phase !== 'ready' || !snapshot || !hello) return null
   const { daemon } = snapshot
   const task = taskId ? taskById(daemon.tasks, taskId) : undefined
-  const fragments = taskId ? daemon.taskRuntime[taskId]?.hlsFragments : undefined
+  const runtime = taskId ? daemon.taskRuntime[taskId] : undefined
+  const fragments = runtime?.hlsFragments
   let selection: typeof daemon.pendingSelections[number] | undefined
   if (taskId) {
     for (const request of daemon.pendingSelections) {
@@ -64,7 +68,9 @@ export function diagnosticContext(state: RpcState, taskId?: string, scheduledRan
       selection = request
     }
   }
-  const policy = queuePolicy(daemon.queues, taskId ? task?.queueId ?? '' : undefined)
+  const bound = task?.status === TASK_STATUS.downloading ? runtime?.diagnosticLimiterQueueId : undefined
+  const limiterId = taskId ? bound ?? task?.queueId ?? '' : undefined
+  const policy = queuePolicy(daemon.queues, taskId ? task?.queueId ?? '' : undefined, limiterId)
   // Match the agent's waiting branch. Zero means waiting without a published rank;
   // undefined means rank cannot affect this report at all.
   const rank = taskId && task?.status === TASK_STATUS.pending && !selection && !policy.stopped && daemon.queueTotal === undefined
@@ -74,7 +80,7 @@ export function diagnosticContext(state: RpcState, taskId?: string, scheduledRan
   return {
     hello, session: snapshot.session, connected: snapshot.daemonConnected,
     loading: tablesLoading(daemon), config: daemon.config.revision, policy: policy.key,
-    rank, gameLimit: gameDownloadLimit(snapshot.gameMode),
+    limiterId, queueSpeed: policy.speed, rank, gameLimit: gameDownloadLimit(snapshot.gameMode),
     taskId, createdAt: task?.createdAt, status: task?.status, seeding: task?.seedingStatus,
     fileName: task?.fileName, fileMissing: task?.fileMissing, queueId: task?.queueId,
     route: task?.autoRoute, proxy: task?.proxyUrl, destination: taskId ? task?.saveDir : daemon.runtimeStats.saveDir, url: task?.url,
@@ -117,10 +123,13 @@ export function editorStillOwned(editor: DiagnosticEditor, scope: EditorScope | 
 
 interface ReviewScope {
   taskId: string | undefined
+  selection?: { requestId: string }
   status: number | undefined
   destination: string | undefined
   gameLimit: number
   queueId: string | undefined
+  limiterId: string | undefined
+  queueSpeed: number | undefined
   policy: string
   rank: number | undefined
 }
@@ -175,29 +184,66 @@ class ReviewRank {
 }
 
 /** Compare every frame with the original review, not the final projection of a coalesced batch. */
-export function reviewInvalidator(context: ReviewScope, initialPositions: readonly QueuePositionDto[]) {
+export function reviewInvalidator(
+  context: ReviewScope, initialPositions: readonly QueuePositionDto[], sequence = 0,
+  selections: readonly { taskId: string, requestId: string }[] = [],
+) {
   const cursor = context.rank !== undefined && context.taskId ? new ReviewRank(context.taskId, initialPositions) : undefined
-  return (frame: ServiceEvent) => invalidatesReview(frame, context, cursor)
+  // A unique selection is already captured in context. For ambiguous tasks
+  // retain only their IDs, not other tasks' file lists or credentials.
+  const selectionId = context.selection?.requestId
+  let otherIds: string[] | undefined
+  if (context.taskId && selectionId === undefined) {
+    for (const request of selections) {
+      if (request.taskId === context.taskId) (otherIds ??= []).push(request.requestId)
+    }
+  }
+  return (frame: ServiceEvent) => {
+    const event = frame.service === 'daemon' ? frame.event : frame.event.type === 'daemon' ? frame.event.data : undefined
+    if (event?.type === 'selectionResolved') {
+      // Keep the original IDs even if the reducer already removed the request.
+      // Multiple requests suppress the action, but each still belongs to this report.
+      const id = event.data.requestId
+      return selectionId === id || otherIds?.includes(id) === true
+    }
+    if (event?.type === 'taskRuntimeChanged') {
+      const runtime = event.data
+      if (runtime.taskId !== context.taskId || context.status !== TASK_STATUS.downloading) return false
+      if (sequence !== 0 && runtime.sampleSequence <= sequence) return false
+      sequence = runtime.sampleSequence
+      return (runtime.diagnosticLimiterQueueId ?? context.queueId ?? '') !== context.limiterId
+    }
+    return invalidatesReview(frame, context, cursor)
+  }
 }
 
 /** Only the host knows whether the scheduled time has passed. Pin the original rank
  * while the report hides it; changes to the queue policy and task still count. */
 export function reviewProjection(taskId?: string) {
   let scheduledRank: number | undefined
+  function observe(context: ReviewScope, state: RpcState) {
+    const daemon = state.snapshot?.daemon
+    return reviewInvalidator(context, daemon?.queuePositions ?? [],
+      taskId ? daemon?.taskRuntime[taskId]?.sampleSequence : undefined, daemon?.pendingSelections)
+  }
   return {
     select: (state: RpcState) => diagnosticContext(state, taskId, scheduledRank),
     // A new host report can start displaying a previously hidden rank. Track
     // deltas against the live rank, not the pinned identity of the old report.
     pending(context: ReviewScope, state: RpcState) {
       const current = diagnosticContext(state, taskId)
-      return reviewInvalidator(current ?? context, state.snapshot?.daemon.queuePositions ?? [])
+      return observe(current ?? context, state)
     },
     watch(context: ReviewScope, state: RpcState, findings?: readonly DownloadDiagnosticFinding[]) {
       scheduledRank = context.rank !== undefined && findings?.some((item) => item.code === 'scheduled') ? context.rank : undefined
-      return reviewInvalidator(scheduledRank === undefined ? context : { ...context, rank: undefined },
-        state.snapshot?.daemon.queuePositions ?? [])
+      return observe(scheduledRank === undefined ? context : { ...context, rank: undefined }, state)
     },
   }
+}
+
+function queuePolicyChanged(queues: QueueDto[], context: ReviewScope) {
+  const policy = queuePolicy(queues, context.taskId ? context.queueId ?? '' : undefined, context.limiterId)
+  return policy.key !== context.policy || policy.speed !== context.queueSpeed
 }
 
 function invalidatesReview(frame: ServiceEvent, context: ReviewScope, cursor?: ReviewRank) {
@@ -210,17 +256,16 @@ function invalidatesReview(frame: ServiceEvent, context: ReviewScope, cursor?: R
   const event = frame.service === 'daemon' ? frame.event : frame.event.type === 'daemon' ? frame.event.data : undefined
   switch (event?.type) {
     case 'snapshotReplaced': case 'tablesReloading': case 'configChanged': return true
-    case 'queuesChanged': return queuePolicy(event.data, taskId ? queueId ?? '' : undefined).key !== context.policy
+    case 'queuesChanged': return queuePolicyChanged(event.data, context)
     case 'runtimeStatsChanged': return !taskId && event.data.saveDir !== destination
     case 'selectionPending': case 'taskChanged': case 'taskDeleted': return event.data.taskId === taskId
-    case 'selectionResolved': return taskId !== undefined
     case 'tasksChanged': return !!taskId && event.data.some((task) => task.taskId === taskId)
     case 'tasksDeleted': return !!taskId && event.data.taskIds.includes(taskId)
     case 'engine': {
       const message = event.data
       switch (message.type) {
         case 'tasksSnapshot': return true
-        case 'queuesChanged': return queuePolicy(message.queues, taskId ? queueId ?? '' : undefined).key !== context.policy
+        case 'queuesChanged': return queuePolicyChanged(message.queues, context)
         case 'taskQueueChanged': return message.taskId === taskId && message.queueId !== queueId
         case 'queuePositionsChanged': return !!cursor && cursor.replace(message.positions) !== rank
         case 'queueOrderChanged': return !!cursor && cursor.update(message.removed, message.added) !== rank

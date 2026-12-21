@@ -104,6 +104,55 @@ async fn credential_is_origin_bound_and_collected_after_last_source() -> Result 
     db.close().await;
     Ok(())
 }
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn host_subscription_folder_survives_restart_and_can_be_revoked_offline() -> Result {
+    let root = tempfile::tempdir()?;
+    let base = root.path().canonicalize()?;
+    let data = base.join("data");
+    let input = base.join("input");
+    let output = base.join("output");
+    for path in [&data, &input, &output] {
+        std::fs::create_dir(path)?;
+    }
+    let db = Db::open(&data).await?;
+    let grant = |dir: &std::path::Path| {
+        vec![
+            "authorize".into(),
+            input.display().to_string(),
+            dir.display().to_string(),
+        ]
+    };
+    assert!(
+        db.administer_subscription_folders(&data, &grant(&input))
+            .await
+            .is_err()
+    );
+    let id = db
+        .administer_subscription_folders(&data, &grant(&output))
+        .await?;
+    db.close().await;
+    let db = Db::open(&data).await?;
+    db.subscriptions.initialize(&data);
+    assert_eq!(db.subscription_folders().await?[0].id, id);
+    std::fs::remove_dir(input)?;
+    assert!(db.subscription_folders().await?.is_empty());
+    assert!(
+        db.administer_subscription_folders(&data, &["list".into()])
+            .await?
+            .contains(&id)
+    );
+    db.administer_subscription_folders(&data, &["revoke".into(), id])
+        .await?;
+    assert_eq!(
+        db.administer_subscription_folders(&data, &["list".into()])
+            .await?,
+        "[]"
+    );
+    db.close().await;
+    Ok(())
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[tokio::test]
 async fn folder_is_private_until_saved_and_revocation_stops_reads() -> Result {

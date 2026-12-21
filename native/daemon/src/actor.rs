@@ -401,7 +401,7 @@ pub enum ActorOperation {
     },
     RssItemAction {
         source_id: String,
-        guid: String,
+        guids: Vec<String>,
         action: String,
     },
     /// 订阅列表：重读库（未读计数）并叠加内存运行态（上次检查时间等只在内存前进）。
@@ -435,6 +435,7 @@ pub enum ActorResult {
     DropFolder(crate::drop_folder::Reply),
     Unit,
     CleanedUnfinished(usize),
+    RssDownloads(usize, Vec<oneshot::Receiver<usize>>),
     Created(String),
     ExistingTask(String),
     /// 清单建组：多条目为组，单条目为普通任务。
@@ -810,7 +811,7 @@ async fn run_actor(
             event = next_worker_event(&mut receivers.done, &mut redownload_timers) => match event {
                 WorkerEvent::Done(done) => {
                     arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                    let request = if matches!(done.phase, fluxdown_engine::download_manager::TaskDonePhase::Finished)
+                    let request = if done.is_terminal()
                         && redownloads.get(&done.task_id)
                             .is_some_and(|request| request.generation == done.generation)
                     {
@@ -1001,6 +1002,66 @@ async fn dispatch_operation(
     maintenance_tx: &mpsc::UnboundedSender<MaintenanceEvent>,
 ) {
     match operation {
+        ActorOperation::TorrentShare {
+            task_id,
+            include_torrent,
+        } => {
+            #[cfg(feature = "bt")]
+            {
+                let work = engine.manager.torrent_share(&task_id, include_torrent);
+                tokio::spawn(async move {
+                    let result = async {
+                        use fluxdown_engine::bt_local_seed::LocalSeedError;
+                        let (share, torrent) = work.await.map_err(|error| match error {
+                            LocalSeedError::InvalidArgument(message) => {
+                                ActorError::InvalidArgument(message)
+                            }
+                            error @ LocalSeedError::Duplicate { .. } => {
+                                ActorError::Operation(error.to_string())
+                            }
+                            LocalSeedError::Operation(message) => ActorError::Operation(message),
+                        })?;
+                        let torrent_b64 = match torrent {
+                            Some(bytes) => Some(
+                                tokio::task::spawn_blocking(move || {
+                                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                                })
+                                .await
+                                .map_err(|error| {
+                                    ActorError::Operation(format!("torrent encoding: {error}"))
+                                })?,
+                            ),
+                            None => None,
+                        };
+                        Ok(ActorResult::TorrentShare(Box::new(
+                            fluxdown_protocol::TorrentShareDto {
+                                info_hash: share.info_hash,
+                                info_hash_v2: share.info_hash_v2,
+                                name: share.name,
+                                magnet: share.magnet,
+                                torrent_b64,
+                            },
+                        )))
+                    }
+                    .await;
+                    if ack.send(result).is_err() {
+                        tracing::debug!("torrent share caller disconnected before result");
+                    }
+                });
+            }
+            #[cfg(not(feature = "bt"))]
+            {
+                let _ = (task_id, include_torrent);
+                if ack
+                    .send(Err(ActorError::InvalidArgument(
+                        UNSUPPORTED_PROTOCOL_MESSAGE.to_owned(),
+                    )))
+                    .is_err()
+                {
+                    tracing::debug!("torrent share caller disconnected before rejection");
+                }
+            }
+        }
         ActorOperation::EditTask(params) => {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
             let result = engine.manager.begin_task_edit(*params).await;
@@ -1917,45 +1978,6 @@ async fn execute_operation(
                 ));
             }
         }
-        ActorOperation::TorrentShare {
-            task_id,
-            include_torrent,
-        } => {
-            #[cfg(feature = "bt")]
-            {
-                use fluxdown_engine::bt_local_seed::LocalSeedError;
-                let (share, torrent) = engine
-                    .manager
-                    .torrent_share(&task_id, include_torrent)
-                    .await
-                    .map_err(|error| match error {
-                        LocalSeedError::InvalidArgument(message) => {
-                            ActorError::InvalidArgument(message)
-                        }
-                        error @ LocalSeedError::Duplicate { .. } => {
-                            ActorError::Operation(error.to_string())
-                        }
-                        LocalSeedError::Operation(message) => ActorError::Operation(message),
-                    })?;
-                return Ok(ActorResult::TorrentShare(Box::new(
-                    fluxdown_protocol::TorrentShareDto {
-                        info_hash: share.info_hash,
-                        name: share.name,
-                        magnet: share.magnet,
-                        torrent_b64: torrent
-                            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
-                        info_hash_v2: share.info_hash_v2,
-                    },
-                )));
-            }
-            #[cfg(not(feature = "bt"))]
-            {
-                let _ = (task_id, include_torrent);
-                return Err(ActorError::InvalidArgument(
-                    UNSUPPORTED_PROTOCOL_MESSAGE.to_owned(),
-                ));
-            }
-        }
         ActorOperation::CreateTasks {
             batch_id,
             common,
@@ -2353,9 +2375,12 @@ async fn execute_operation(
             download_limit_bytes,
             upload_limit_bytes,
         } => {
-            engine
+            if engine
                 .manager
-                .set_throttle_override(download_limit_bytes, upload_limit_bytes);
+                .set_throttle_override(download_limit_bytes, upload_limit_bytes)
+            {
+                events.download_policy_changed();
+            }
         }
         ActorOperation::ClearConnPolicy => {
             return Ok(ActorResult::ConnPolicy(
@@ -2583,11 +2608,17 @@ async fn execute_operation(
         }
         ActorOperation::RssItemAction {
             source_id,
-            guid,
+            guids,
             action,
         } => match action.as_str() {
-            "download" => Box::pin(engine.manager.download_rss_item(&source_id, &guid)).await,
-            "ignore" => engine.manager.rss.ignore_item(&source_id, &guid).await,
+            "download" => {
+                let (done, pending) =
+                    Box::pin(engine.manager.download_rss_items(&source_id, &guids)).await;
+                return Ok(ActorResult::RssDownloads(done, pending));
+            }
+            "ignore" if guids.len() == 1 => {
+                engine.manager.rss.ignore_item(&source_id, &guids[0]).await
+            }
             "readAll" => engine.manager.rss.mark_all_read(&source_id).await,
             _ => {
                 return Err(ActorError::InvalidArgument(
@@ -2603,6 +2634,7 @@ async fn execute_operation(
         | ActorOperation::RssValidate { .. }
         | ActorOperation::LinkProbe { .. }
         | ActorOperation::VerifyTask { .. }
+        | ActorOperation::TorrentShare { .. }
         | ActorOperation::HashTask { .. }
         | ActorOperation::WebhookTest { .. }
         | ActorOperation::TestProxy { .. }
@@ -6545,6 +6577,58 @@ mod tests {
         if let Err(error) = tokio::fs::remove_dir_all(dir).await {
             eprintln!("actor move test directory removal failed: {error}");
         }
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn torrent_share_dispatch_releases_actor_before_reading_metadata() {
+        use futures_util::FutureExt;
+        let dir = std::env::temp_dir().join(format!("fluxdown-share-{}", uuid::Uuid::new_v4()));
+        let mut engine = fluxdown_engine::Engine::new(
+            fluxdown_engine::EngineConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: dir.to_string_lossy().into_owned(),
+                app_data_dir: dir.to_string_lossy().into_owned(),
+                bt_config: Default::default(),
+                proxy_config: Default::default(),
+                user_agent: String::new(),
+                data_dir_override: Some(dir.clone()),
+                database_url: None,
+            },
+            std::sync::Arc::new(fluxdown_engine::NoopSink),
+            std::sync::Arc::new(fluxdown_engine::NoopSelection),
+        )
+        .await
+        .unwrap();
+        let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
+        let (maintenance_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ack, mut response) = tokio::sync::oneshot::channel();
+        // On a current-thread runtime the worker cannot run until we yield.
+        super::dispatch_operation(
+            ActorOperation::TorrentShare {
+                task_id: "missing".into(),
+                include_torrent: true,
+            },
+            ack,
+            &mut engine,
+            &events,
+            &maintenance_tx,
+        )
+        .now_or_never()
+        .expect("dispatch must not wait for the worker");
+        assert!(matches!(
+            response.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            response.await.unwrap(),
+            Err(super::ActorError::InvalidArgument(_))
+        ));
+        engine.manager.shutdown().await;
+        engine.db.close().await;
+        tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
     /// `daemon.task.hash`：已完成单文件任务经 off-actor 计算、maintenance 回流写回并返回

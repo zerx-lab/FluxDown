@@ -74,8 +74,18 @@ impl SubscriptionReceipt<'_> {
         Ok(())
     }
 }
+pub(super) struct FolderImport<'a> {
+    item: DropItem,
+    context: &'a mut CreateBatchContext,
+    manual: bool,
+    prior: Option<String>,
+}
+
 impl DownloadManager {
-    pub(in crate::download_manager) async fn finish_folder_batch(&mut self, batch: FolderBatch) {
+    pub(in crate::download_manager) async fn finish_folder_batch(
+        &mut self,
+        batch: FolderBatch,
+    ) -> usize {
         let FolderBatch {
             source,
             plans,
@@ -83,7 +93,7 @@ impl DownloadManager {
             manual,
         } = batch;
         let Some(current) = self.rss.source(&source.source_id) else {
-            return;
+            return 0;
         };
         if current.url != source.url
             || current.provider_id != FOLDER
@@ -92,14 +102,15 @@ impl DownloadManager {
             || current.updated_at != source.updated_at
             || current.enabled != source.enabled
         {
-            return;
+            return 0;
         }
+        let mut accepted = 0;
         let mut titles = Vec::new();
         let mut items = match items {
             Ok(items) => items,
             Err(error) => {
                 tracing::warn!(%error,"subscription read failed");
-                return;
+                return 0;
             }
         };
         // Describe the batch without copying torrent payloads. Load active URLs once
@@ -118,7 +129,7 @@ impl DownloadManager {
             Ok(context) => context,
             Err(error) => {
                 tracing::warn!(%error, "subscription batch preparation failed");
-                return;
+                return 0;
             }
         };
         for plan in plans {
@@ -143,44 +154,64 @@ impl DownloadManager {
                 }
                 continue;
             };
-            if row.status == RssItemStatus::Downloaded {
-                #[cfg(feature = "bt")]
-                if manual
-                    && item.bt
-                    && !row.task_id.is_empty()
-                    && let Err(error) = self
-                        .retry_subscription_bt(&source.save_dir, &row.task_id)
-                        .await
-                {
-                    tracing::warn!(%error,"subscription retry failed")
+            let import = FolderImport {
+                item,
+                context: &mut context,
+                manual,
+                prior: (manual && !row.task_id.is_empty()).then_some(row.task_id),
+            };
+            if self.commit_subscription(&source, &plan, Some(import)).await {
+                accepted += 1;
+                if plan.notify {
+                    titles.push(plan.title);
                 }
-                continue;
-            }
-            if self
-                .commit_subscription(&source, &plan, Some((item, &mut context)))
-                .await
-                && plan.notify
-            {
-                titles.push(plan.title)
             }
         }
         self.rss.broadcast_items(&source.source_id, titles).await;
         self.rss.broadcast_sources().await;
+        accepted
     }
-    #[cfg(feature = "bt")]
-    async fn retry_subscription_bt(&mut self, output: &str, task: &str) -> Result<(), DbError> {
-        let path = tokio::fs::canonicalize(output).await?;
-        let target = crate::drop_input::digest(path.as_os_str().as_encoded_bytes());
-        if let Some((revision, _)) = self.bt_rule_rejection(task).await? {
-            self.retry_drop_refusal(&target, task, revision).await?;
+
+    async fn deleted_folder_task(
+        &self,
+        target: &str,
+        item: &str,
+        label: &str,
+    ) -> Result<Option<String>, DbError> {
+        // Deleting a task clears rss_items.task_id, but not its permanent keys.
+        // An alias or a different folder's receipt is not authority to replace it.
+        Ok(sqlx::query_scalar(
+            "SELECT r.task_id FROM drop_folder_receipts r
+             JOIN drop_folder_keys k ON k.receipt=r.seq AND k.target=r.target AND k.item=r.item
+             WHERE r.target=$1 AND r.item=$2 AND r.source_label=$3
+             AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=r.task_id)",
+        )
+        .bind(target)
+        .bind(item)
+        .bind(label)
+        .fetch_optional(self.db.pool())
+        .await?)
+    }
+
+    async fn can_replace_subscription_task(&self, task: &str) -> Result<bool, DbError> {
+        if self.redownload_worker_generation(task).is_some()
+            || self.retry_scheduled.contains_key(task)
+            || self.edit_jobs.is_running(task)
+            || self.bt_move_running(task)
+        {
+            return Ok(false);
         }
-        Ok(())
+        let status = sqlx::query_scalar::<_, i32>("SELECT status FROM tasks WHERE id=$1")
+            .bind(task)
+            .fetch_optional(self.db.pool())
+            .await?;
+        Ok(matches!(status, None | Some(3 | 4)))
     }
     pub(in crate::download_manager) async fn commit_subscription(
         &mut self,
         source: &RssSourceInfo,
         plan: &RssDownloadPlan,
-        item: Option<(DropItem, &mut CreateBatchContext)>,
+        item: Option<FolderImport<'_>>,
     ) -> bool {
         match self.try_subscription(source, plan, item).await {
             Ok(true) => true,
@@ -201,7 +232,7 @@ impl DownloadManager {
         &mut self,
         source: &RssSourceInfo,
         plan: &RssDownloadPlan,
-        item: Option<(DropItem, &mut CreateBatchContext)>,
+        item: Option<FolderImport<'_>>,
     ) -> Result<bool, DbError> {
         let config = Config::parse(&source.provider_config).map_err(DbError::InvalidConfig)?;
         let folder = source.provider_id == FOLDER;
@@ -225,14 +256,49 @@ impl DownloadManager {
         } else {
             String::new()
         };
+        let label = crate::drop_input::digest(source.url.as_bytes());
+        let label = label.get(..12).unwrap_or_default();
         let mut key = None;
+        let mut replacing = None;
         let mut remote_context;
-        let context = if let Some((item, context)) = item {
-            let entries = [(0, item)];
-            if !self.db.imported_keys(&target, &entries).await?.is_empty() {
-                return Ok(false);
+        let context = if let Some(FolderImport {
+            item,
+            context,
+            manual,
+            prior,
+        }) = item
+        {
+            if let Some(task) = prior.as_deref() {
+                #[cfg(feature = "bt")]
+                if item.bt
+                    && let Some((revision, _)) = self.bt_rule_rejection(task).await?
+                {
+                    return if config.allow_bt {
+                        self.retry_drop_refusal(&target, &source.save_dir, task, revision)
+                            .await
+                    } else {
+                        Ok(false)
+                    };
+                }
+                if !self.can_replace_subscription_task(task).await? {
+                    return Ok(false);
+                }
+                spec.fresh_download = true;
             }
+            let entries = [(0, item)];
+            let imported = !self.db.imported_keys(&target, &entries).await?.is_empty();
             let [(_, item)] = entries;
+            if imported {
+                replacing = match prior {
+                    Some(task) => Some(task),
+                    None if manual => self.deleted_folder_task(&target, &item.key, label).await?,
+                    None => None,
+                };
+                if replacing.is_none() {
+                    return Ok(false);
+                }
+                spec.fresh_download = true;
+            }
             if item.bt && (!config.allow_bt || self.available_drop_slots().await? == 0) {
                 return Err(DbError::InvalidConfig("BT import not available".into()));
             }
@@ -264,16 +330,15 @@ impl DownloadManager {
                 return Err(DbError::InvalidConfig("subscription rejected".into()));
             }
         };
-        let label = crate::drop_input::digest(source.url.as_bytes());
         let receipt = key.as_ref().map(|(item, alias, bt)| Receipt {
-            label: label.get(..12).unwrap_or_default(),
+            label,
             line: 0,
             target: &target,
             item,
             alias: alias.as_deref(),
             task: &task.task_id,
             bt: *bt,
-            replacing: None,
+            replacing: replacing.as_deref(),
         });
         let binding = SubscriptionReceipt {
             task: &task.task_id,
@@ -397,11 +462,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn folder_batch_deduplicates_newly_committed_urls() -> Result<(), DbError> {
-        let db = Db::connect("sqlite::memory:").await?;
-        db.set_config("dedup_same_url", "true").await?;
-        let dir = tempfile::tempdir()?;
+    async fn folder_source(db: &Db, dir: &tempfile::TempDir) -> Result<RssSourceInfo, DbError> {
         let save_dir = dir.path().to_string_lossy().into_owned();
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
@@ -415,12 +476,172 @@ mod tests {
         let source = RssSourceInfo {
             source_id: "folder".into(),
             provider_id: FOLDER.into(),
-            provider_config: "{}".into(),
+            provider_config: r#"{"allowBt":true}"#.into(),
             url: format!("folder://{id}"),
             save_dir,
+            enabled: true,
+            auto_download: true,
             ..Default::default()
         };
         db.insert_rss_source(&source).await?;
+        Ok(source)
+    }
+
+    async fn submit(
+        manager: &mut DownloadManager,
+        source: &RssSourceInfo,
+        url: &str,
+        manual: bool,
+    ) -> Result<usize, DbError> {
+        let item = crate::drop_input::parse(url.as_bytes().to_vec(), false)
+            .expect("drop input")
+            .pop()
+            .expect("line")
+            .item
+            .expect("valid URL");
+        manager
+            .db
+            .insert_rss_items(&[RssItemInfo {
+                source_id: source.source_id.clone(),
+                guid: url.into(),
+                ..Default::default()
+            }])
+            .await?;
+        Ok(manager
+            .finish_folder_batch(FolderBatch {
+                source: source.clone(),
+                plans: vec![RssDownloadPlan {
+                    source_id: source.source_id.clone(),
+                    guid: url.into(),
+                    save_dir: source.save_dir.clone(),
+                    start_paused: true,
+                    notify: false,
+                    ..Default::default()
+                }],
+                items: Ok([(url.into(), item)].into()),
+                manual,
+            })
+            .await)
+    }
+
+    #[tokio::test]
+    async fn manual_folder_redownload_replaces_only_finished_or_deleted_tasks()
+    -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let dir = tempfile::tempdir()?;
+        let source = folder_source(&db, &dir).await?;
+        let mut manager = manager(&db, &dir, Arc::new(RecordingSink::new()));
+        manager.rss.load().await;
+        let url = "https://example.org/file.txt";
+        assert_eq!(submit(&mut manager, &source, url, false).await?, 1);
+        let original = db.rss_item("folder", url).await?.expect("original").task_id;
+        assert_eq!(submit(&mut manager, &source, url, true).await?, 0);
+        db.update_task_status(&original, 3, "").await?;
+        assert_eq!(submit(&mut manager, &source, url, false).await?, 0);
+        assert_eq!(submit(&mut manager, &source, url, true).await?, 1);
+        let second = db
+            .rss_item("folder", url)
+            .await?
+            .expect("replacement")
+            .task_id;
+        assert_ne!(original, second);
+        assert_eq!(
+            db.load_task_by_id(&original)
+                .await?
+                .expect("history")
+                .status,
+            3
+        );
+        db.update_task_status(&second, 4, "timeout").await?;
+        manager.retry_schedule(&second, String::new());
+        assert_eq!(submit(&mut manager, &source, url, true).await?, 0);
+        manager.retry_unschedule(&second);
+
+        db.delete_task(&second).await?;
+        assert_eq!(submit(&mut manager, &source, url, false).await?, 0);
+        // Rediscovery also has to respect the permanent key, even without RSS history.
+        sqlx::query("DELETE FROM rss_items WHERE source_id='folder' AND guid=$1")
+            .bind(url)
+            .execute(db.pool())
+            .await?;
+        assert_eq!(submit(&mut manager, &source, url, false).await?, 0);
+        assert_eq!(
+            db.rss_item("folder", url)
+                .await?
+                .expect("rediscovered")
+                .reason,
+            "duplicate"
+        );
+        assert_eq!(submit(&mut manager, &source, url, true).await?, 1);
+        let restored = db.rss_item("folder", url).await?.expect("restored");
+        assert_eq!(restored.status, RssItemStatus::Downloaded);
+        assert_ne!(restored.task_id, second);
+        let owners: Vec<String> = sqlx::query_scalar(
+            "SELECT r.task_id FROM drop_folder_keys k JOIN drop_folder_receipts r ON r.seq=k.receipt",
+        )
+        .fetch_all(db.pool())
+        .await?;
+        assert_eq!(owners, [restored.task_id]);
+        db.close().await;
+        Ok(())
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn folder_bt_refusal_retries_in_place_only_with_a_free_slot() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let dir = tempfile::tempdir()?;
+        let source = folder_source(&db, &dir).await?;
+        db.set_config(
+            crate::bt_file_rule::KEY,
+            r#"{"enabled":true,"includeExtensions":["mkv"],"excludeExtensions":[],"minSizeMiB":0,"keepSubtitles":true}"#,
+        )
+        .await?;
+        let mut manager = manager(&db, &dir, Arc::new(RecordingSink::new()));
+        manager.bt_config = crate::download_manager::tests::bt_test_config(0);
+        manager.load_queues().await;
+        manager.rss.load().await;
+        let magnet = |n| format!("magnet:?xt=urn:btih:{n:040x}");
+        let url = magnet(1);
+        assert_eq!(submit(&mut manager, &source, &url, true).await?, 1);
+        let id = db.rss_item("folder", &url).await?.expect("BT task").task_id;
+        sqlx::query(
+            "UPDATE tasks SET bt_rule_state=json_set(bt_rule_state,'$.result','NoMatch'),
+             status=4 WHERE id=$1",
+        )
+        .bind(&id)
+        .execute(db.pool())
+        .await?;
+        let mut tx = db.begin_write().await?;
+        super::super::import_receipt::record_rejection(&mut tx, &id, true).await?;
+        tx.commit().await?;
+        for n in 2..=5 {
+            assert_eq!(submit(&mut manager, &source, &magnet(n), true).await?, 1);
+        }
+        assert_eq!(submit(&mut manager, &source, &url, true).await?, 0);
+        assert_eq!(submit(&mut manager, &source, &magnet(6), true).await?, 0);
+        assert!(manager.bt_rule_rejection(&id).await?.is_some());
+        let other = db.rss_item("folder", &magnet(2)).await?.expect("other");
+        db.delete_task(&other.task_id).await?;
+        assert_eq!(submit(&mut manager, &source, &url, false).await?, 0);
+        assert_eq!(submit(&mut manager, &source, &url, true).await?, 1);
+        assert!(manager.bt_rule_rejection(&id).await?.is_none());
+        assert_eq!(
+            db.rss_item("folder", &url).await?.expect("retry").task_id,
+            id
+        );
+        assert_eq!(db.load_all_tasks().await?.len(), 4);
+        manager.shutdown().await;
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn folder_batch_deduplicates_newly_committed_urls() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        db.set_config("dedup_same_url", "true").await?;
+        let dir = tempfile::tempdir()?;
+        let source = folder_source(&db, &dir).await?;
         let sink = Arc::new(RecordingSink::new());
         let mut manager = manager(&db, &dir, sink.clone());
         manager.rss.load().await;
@@ -451,7 +672,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        manager
+        let accepted = manager
             .finish_folder_batch(FolderBatch {
                 source,
                 plans,
@@ -459,6 +680,7 @@ mod tests {
                 manual: true,
             })
             .await;
+        assert_eq!(accepted, 1);
         let first = db.rss_item("folder", "first").await?.expect("first");
         let alias = db.rss_item("folder", "alias").await?.expect("alias");
         assert_eq!(first.status, RssItemStatus::Downloaded);

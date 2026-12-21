@@ -17,6 +17,7 @@ enum Role {
     Attributes,
     Tiers,
     Tier,
+    Announce,
     Tracker,
     Seeds,
     Seed,
@@ -137,9 +138,10 @@ impl<'a> Reader<'a> {
             match role {
                 Role::Component => component(bytes)?,
                 Role::Attributes if bytes.contains(&b'l') => return Err("invalid"),
-                Role::Tracker | Role::Seed | Role::Seeds => {
+                Role::Announce if bytes.is_empty() => {}
+                Role::Announce | Role::Tracker | Role::Seed | Role::Seeds => {
                     let url = std::str::from_utf8(bytes).map_err(|_| "invalid")?;
-                    check_url(url, matches!(role, Role::Tracker))?;
+                    check_url(url, matches!(role, Role::Announce | Role::Tracker))?;
                 }
                 Role::Attributes | Role::Other => {}
                 _ => return Err("invalid"),
@@ -151,7 +153,7 @@ impl<'a> Reader<'a> {
     fn field(&mut self, role: Role, key: &[u8]) -> Result<Role, &'static str> {
         Ok(match (role, key) {
             (Role::Root, b"info") => Role::Info,
-            (Role::Root, b"announce") => Role::Tracker,
+            (Role::Root, b"announce") => Role::Announce,
             (Role::Root, b"announce-list") => Role::Tiers,
             (Role::Root, b"url-list" | b"httpseeds") => Role::Seeds,
             (Role::Info, b"name" | b"name.utf-8") => Role::Component,

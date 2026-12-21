@@ -16,6 +16,21 @@ test('引擎稳定错误消息映射到 i18n key，其余原样', () => {
   expect(localizeTaskError((key) => `L:${key}`, 'connection reset')).toBe('connection reset')
 })
 
+test('远程目录任务只翻译完整的失败码', () => {
+  for (const [code, key] of [
+    ['remoteTimeout', 'remoteErrorTimeout'],
+    ['remoteChanged', 'remoteErrorChanged'],
+    ['remoteRestartRequired', 'remoteErrorRestartRequired'],
+    ['remoteCancelled', 'remoteErrorCancelled'],
+    ['remoteAuth', 'remoteErrorAuth'],
+    ['sftpHostKeyChanged', 'remoteErrorHostKeyChanged'],
+  ] as const) {
+    expect(localizeTaskError((k) => k, ` ${code}\n`)).toBe(key)
+    expect(taskErrorKey(`${code}: extra`)).toBeNull()
+  }
+  expect(taskErrorKey('constructor')).toBeNull()
+})
+
 test('换源失败仅翻译完整的 HLS 诊断，保留未知详情', () => {
   for (const [message, key] of [
     ['replacement URL did not return an HLS playlist or a recognizable file', 'taskErrorHlsReplacementInvalid'],

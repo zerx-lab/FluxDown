@@ -53,11 +53,11 @@ class MockWebSocket {
     this.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) })
   }
 
-  fail(method: string, code: string): void {
+  fail(method: string, code: string, reason?: string): void {
     const request = this.sent.findLast((item) => item.method === method)
     if (!request) throw new Error(`missing request: ${method}`)
     this.onmessage?.({
-      data: JSON.stringify({ id: request.id, error: { code: -32000, message: code, data: { code } } }),
+      data: JSON.stringify({ id: request.id, error: { code: -32000, message: code, data: { code, reason } } }),
     })
   }
 }
@@ -126,6 +126,23 @@ describe('diagnostic confirmation boundaries', () => {
     ws.reply(prefix + 'snapshot', report)
     await quick
     return { ws, session, states }
+  }
+
+  for (const [check, reason, notice] of [
+    ['directory', 'saveDirUnavailable', 'diagDirectoryUnavailable'],
+    ['directory', undefined, 'webDiagFailed'],
+    ['current', 'saveDirUnavailable', 'webDiagFailed'],
+  ] as const) {
+    test(`${check} plan failure (${reason ?? 'stale'}) never offers confirmation`, async () => {
+      const { ws, session, states } = await setup()
+      const request = session.plan(check)
+      ws.fail(prefix + 'plan', 'unavailable', reason)
+      await request
+      expect(states.at(-1)).toEqual({ phase: 'failed', notice })
+      await session.run()
+      expect(ws.sent.some(item => item.method === prefix + 'run')).toBe(false)
+      session.dispose()
+    })
   }
 
   for (const action of ['run', 'cancel', 'expire'] as const) {

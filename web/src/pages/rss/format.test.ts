@@ -10,6 +10,8 @@ test('remote source error displays never reveal arbitrary host diagnostics or cr
   const t = (key: string) => key
   for (const providerId of ['fluxdown.dav', 'fluxdown.sftp', 'fluxdown.ftps', 'fluxdown.ftp']) {
     expect(sourceError(t, { providerId, lastError: 'sftpHostKeyChanged' })).toBe('remoteErrorHostKeyChanged')
+    expect(sourceError(t, { providerId, lastError: 'remoteCancelled' })).toBe('remoteErrorCancelled')
+    expect(sourceError(t, { providerId, lastError: 'remoteRestartRequired' })).toBe('remoteErrorRestartRequired')
     expect(sourceError(t, { providerId, lastError: 'password=private@host' })).toBe('remoteErrorUnknown')
   }
   expect(sourceError(t, { providerId: 'rss', lastError: '404' })).toBe('rssEmptyError')

@@ -165,7 +165,7 @@ pub async fn run_add_local(args: AddArgs, json: bool, data_dir: &Path) -> Result
             maybe_done = done_rx.recv() => {
                 let Some(done) = maybe_done else { break };
                 engine.manager.on_task_done(&done).await; // 内部 drain_queue 推进排队任务
-                if matches!(done.phase, fluxdown_engine::download_manager::TaskDonePhase::Finished) {
+                if done.is_terminal() {
                     remaining.remove(&done.task_id);
                 }
             }

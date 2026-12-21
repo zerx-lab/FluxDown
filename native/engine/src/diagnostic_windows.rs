@@ -1,6 +1,6 @@
 //! Bounded, per-active-task evidence. Never interpolate missing samples or use the UI's EMA.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const WINDOW: Duration = Duration::from_secs(10);
 
@@ -21,7 +21,7 @@ impl Sample {
 pub(crate) struct DiagnosticWindows {
     // Four contiguous endpoints, newest first. All belong to the same source and generation.
     endpoints: [Option<Sample>; 4],
-    latest: Option<Sample>,
+    latest: Option<(Sample, SystemTime)>,
     generation: u64,
     awaiting_first_growth: bool,
 }
@@ -70,6 +70,23 @@ impl DiagnosticWindows {
         generation: u64,
         rebase: bool,
     ) {
+        self.observe_at(
+            (now, SystemTime::now()),
+            received,
+            written,
+            generation,
+            rebase,
+        );
+    }
+
+    fn observe_at(
+        &mut self,
+        (now, wall): (Instant, SystemTime),
+        received: Option<i64>,
+        written: i64,
+        generation: u64,
+        rebase: bool,
+    ) {
         if written < 0 || received.is_some_and(|bytes| bytes < 0) {
             self.reset();
             return;
@@ -79,13 +96,12 @@ impl DiagnosticWindows {
             received,
             written,
         };
-        let previous = self.latest.replace(sample);
-        let continuous = previous.is_some_and(|last| {
+        let previous = self.latest.replace((sample, wall));
+        let continuous = previous.is_some_and(|(last, previous_wall)| {
             received.is_some() == last.received.is_some()
                 && written >= last.written
                 && sample.counter() >= last.counter()
-                && now >= last.at
-                && now.duration_since(last.at) <= WINDOW
+                && continuous_gap((now, wall), (last.at, previous_wall))
         });
         let Some(start) =
             self.endpoints[0].filter(|_| continuous && !rebase && generation == self.generation)
@@ -106,8 +122,12 @@ impl DiagnosticWindows {
     }
 
     pub fn snapshot(&self, now: Instant) -> Option<WindowEvidence> {
-        let latest = self.latest?;
-        if now.checked_duration_since(latest.at)? > WINDOW {
+        self.snapshot_at((now, SystemTime::now()))
+    }
+
+    fn snapshot_at(&self, now: (Instant, SystemTime)) -> Option<WindowEvidence> {
+        let (latest, wall) = self.latest?;
+        if !continuous_gap(now, (latest.at, wall)) {
             return None;
         }
         let [Some(d), Some(c), Some(b), Some(a)] = self.endpoints else {
@@ -137,12 +157,43 @@ impl DiagnosticWindows {
     }
 }
 
+// Linux Instant can stop during suspend. Wall time vetoes gaps and rollback,
+// but never contributes to the elapsed time used to calculate rates.
+fn continuous_gap(
+    (now, wall): (Instant, SystemTime),
+    (last, prior): (Instant, SystemTime),
+) -> bool {
+    now.checked_duration_since(last)
+        .is_some_and(|d| d <= WINDOW)
+        && wall.duration_since(prior).is_ok_and(|d| d <= WINDOW)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn at(start: Instant, secs: u64) -> Instant {
         start + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn suspend_and_wall_rollback_require_three_fresh_windows() {
+        let start = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        for resumed in [wall + Duration::from_secs(3600), wall] {
+            let mut windows = DiagnosticWindows::default();
+            for secs in [0, 10, 20, 30] {
+                let now = (at(start, secs), wall + Duration::from_secs(secs));
+                windows.observe_at(now, Some(10), 10, 1, false);
+                assert_eq!(windows.snapshot_at(now).is_some(), secs == 30);
+            }
+            assert!(windows.snapshot_at((at(start, 31), resumed)).is_none());
+            for secs in [0, 10, 20, 30] {
+                let now = (at(start, 31 + secs), resumed + Duration::from_secs(secs));
+                windows.observe_at(now, Some(10), 10, 1, false);
+                assert_eq!(windows.snapshot_at(now).is_some(), secs == 30);
+            }
+        }
     }
 
     #[test]

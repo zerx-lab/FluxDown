@@ -18,6 +18,16 @@ for (const scenario of scenarios) {
   })
 }
 
+test('remote transfer failures show task-specific guidance, not network settings', () => {
+  for (const code of ['restartRequired', 'transferCancelled']) {
+    const fact: Finding = { code, layer: 'task', level: 'error' }
+    const result = downloadGuidance([fact], true, false)
+    expect(result.guide).toBe(code)
+    expect(result.action).toBe('')
+    expect(downloadGuidance([fact], false, false).guide).toBe('unknown')
+  }
+})
+
 test('preview reuses verified transfer facts without pointing users at task actions', () => {
   for (const value of [401, 403, 404, 407, 429, 418, 500, 599]) {
     const code = [418, 500, 599].includes(value) ? 'httpStatus' : `http${value}`

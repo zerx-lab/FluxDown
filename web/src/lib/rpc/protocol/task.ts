@@ -221,6 +221,8 @@ export interface TaskRuntimeDto {
   diagnosticWriteStalled?: boolean;
   diagnosticNoProgress?: boolean;
   diagnosticNearLimitBps?: number;
+  /** 实际限速器绑定；空串只跟随全局，null/缺省回退任务当前队列。 */
+  diagnosticLimiterQueueId?: string | null;
   totalBytes: number;
   segments: TaskSegmentDto[];
   /** HLS 点播媒体分片计数；直播与旧主机不提供。 */

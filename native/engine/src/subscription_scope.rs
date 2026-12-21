@@ -37,16 +37,30 @@ pub(crate) async fn configure(
     .fetch_optional(&mut **tx)
     .await?;
     if !is_local(&source.provider_id) {
-        if let Some((provider, _, scope)) = previous {
+        if let Some((provider, url, scope)) = previous {
             // Removing the scope makes every New row dispatchable, even children
             // missing from the latest listing. Legacy directories had no scope.
-            if scope != -1 || is_local(&provider) {
+            if scope != -1 || provider != source.provider_id || url != source.url {
                 sqlx::query(
                     "UPDATE rss_items SET status = $2, reason = $3 WHERE source_id = $1 AND status = 0",
                 )
                 .bind(id)
                 .bind(RssItemStatus::SeedSkipped.as_i32())
                 .bind(REASON_SEED_SKIPPED)
+                .execute(&mut **tx)
+                .await?;
+            }
+            if provider == crate::rss::RSS_PROVIDER_ID && url != source.url {
+                // GUIDs are scoped to the feed, not the editable source slot.
+                // Keep historical links and task IDs, but never let a new feed
+                // inherit the previous feed's episode claims or credentials.
+                let prefix = format!("urn:fluxdown:history:{}:", uuid::Uuid::new_v4());
+                sqlx::query(
+                    "UPDATE rss_items SET guid=$2 || guid, episode_key='' \
+                     WHERE source_id=$1 AND guid NOT LIKE 'urn:fluxdown:history:%'",
+                )
+                .bind(id)
+                .bind(prefix)
                 .execute(&mut **tx)
                 .await?;
             }
@@ -334,6 +348,26 @@ mod tests {
             .await?;
         db.update_rss_source(&feed, None).await?;
         assert_eq!(pending(&db).await?, ["fresh"]);
+        let mut edited = feed;
+        edited.cookies = "changed".into();
+        db.update_rss_source(&edited, None).await?;
+        assert_eq!(pending(&db).await?, ["fresh"]);
+        edited.url.push_str("/other");
+        db.update_rss_source(&edited, None).await?;
+        assert!(pending(&db).await?.is_empty());
+        let history = db.load_rss_items("s", 10).await?;
+        assert!(history.iter().any(|row| row.guid.ends_with(":fresh")
+            && row.status == RssItemStatus::SeedSkipped));
+        let incoming = crate::rss::model::RssItemInfo {
+            source_id: "s".into(),
+            guid: "fresh".into(),
+            enclosure_url: "https://example.org/other-file".into(),
+            ..Default::default()
+        };
+        assert_eq!(db.insert_rss_items(&[incoming]).await?, 1);
+        let next = db.rss_dispatchable_items("s", 10, i64::MAX).await?;
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].download_url(), "https://example.org/other-file");
         db.close().await;
         Ok(())
     }

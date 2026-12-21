@@ -84,6 +84,8 @@ const UNCONFIRMED_RESULT: &str =
     "The user did not confirm this action in time; it was not performed.";
 /// 云端下发的工具调用本机读不懂时回传的失败结果。
 const UNREADABLE_CALL_RESULT: &str = "This app could not read the tool call; it was not performed.";
+const UNAVAILABLE_TOOL_RESULT: &str =
+    "This tool version is not available on this client; it was not performed.";
 
 const KIND_CLIENT: &str = "client";
 
@@ -351,6 +353,12 @@ impl RunSlot {
     }
 }
 
+/// A missing preview still permits confirmation; an undeclared tool never does.
+enum ToolAccess {
+    Available(ToolPreview),
+    Unavailable,
+}
+
 /// 一个事件应用到状态后，消费循环要做的后续动作。
 enum Action {
     /// 执行已不存在（登出 / 会话切换 / 被删除）。
@@ -359,6 +367,10 @@ enum Action {
     /// 状态已改；`urgent = false`（文本增量）时推送可以稍后合并。
     Changed {
         urgent: bool,
+    },
+    Unsupported {
+        request_id: String,
+        cloud_confirms: bool,
     },
     /// 只读工具：立即在本机执行。
     Execute {
@@ -375,7 +387,7 @@ enum Action {
 }
 
 /// 把一个云端事件映射进执行状态。
-fn apply_event(slot: &mut RunSlot, event: RunEvent, now: Instant, preview: ToolPreview) -> Action {
+fn apply_event(slot: &mut RunSlot, event: RunEvent, now: Instant, access: ToolAccess) -> Action {
     if slot.ctl.is_none() {
         return Action::Unchanged;
     }
@@ -466,7 +478,7 @@ fn apply_event(slot: &mut RunSlot, event: RunEvent, now: Instant, preview: ToolP
                 timeout_secs,
                 max_output_chars,
             },
-            preview,
+            access,
         ),
         RunEvent::IssueDraft { issue } => {
             let issue = *issue;
@@ -551,7 +563,7 @@ fn apply_client_call(
     slot: &mut RunSlot,
     now: Instant,
     event: ClientCall,
-    preview: ToolPreview,
+    access: ToolAccess,
 ) -> Action {
     let ClientCall {
         request_id,
@@ -604,6 +616,13 @@ fn apply_client_call(
     };
     call.request_id = Some(request_id.clone());
     call.effect = effect;
+    let ToolAccess::Available(preview) = access else {
+        call.status = AssistantToolStatus::Failed;
+        return Action::Unsupported {
+            request_id,
+            cloud_confirms: confirm_timeout_secs.is_some(),
+        };
+    };
     call.arguments = Some(arguments.clone());
     call.confirmation = window.map(|_| AssistantConfirmationState::Pending);
     call.confirm_deadline_unix_ms = window.map(|window| {
@@ -1370,7 +1389,14 @@ impl AssistantService {
             self.with_slot(slot_id, |slot| slot.dto.run_id = Some(run_id.clone()));
         }
         let service = Arc::clone(self);
-        self.spawn(service.consume(slot_id, stream.events, cloud, cancel, stream.run_id));
+        self.spawn(service.consume(
+            slot_id,
+            stream.events,
+            cloud,
+            cancel,
+            stream.run_id,
+            declared,
+        ));
         Ok(AssistantAskResult { session_id })
     }
 
@@ -1561,7 +1587,7 @@ impl AssistantService {
         };
         match opened {
             Ok(stream) => {
-                self.consume(slot_id, stream, cloud, cancel, Some(run_id))
+                self.consume(slot_id, stream, cloud, cancel, Some(run_id), Vec::new())
                     .await;
             }
             Err(error) => {
@@ -1706,18 +1732,12 @@ impl AssistantService {
     }
 
     /// 应用一个云端事件；除「稍后合并推送」的文本增量外，状态变化立即推送。
-    fn apply(
-        &self,
-        slot_id: SlotId,
-        event: RunEvent,
-        now: Instant,
-        preview: ToolPreview,
-    ) -> Action {
+    fn apply(&self, slot_id: SlotId, event: RunEvent, now: Instant, access: ToolAccess) -> Action {
         let mut inner = self.lock();
         let Some(slot) = inner.slots.iter_mut().find(|slot| slot.id == slot_id) else {
             return Action::Gone;
         };
-        let action = apply_event(slot, event, now, preview);
+        let action = apply_event(slot, event, now, access);
         if !matches!(
             action,
             Action::Unchanged | Action::Changed { urgent: false }
@@ -1792,6 +1812,7 @@ impl AssistantService {
         cloud: AiCloud,
         cancel: CancellationToken,
         mut run_id: Option<String>,
+        declared: Vec<(&'static str, u32)>,
     ) {
         let mut flush_at: Option<Instant> = None;
         // 已处理的最后一个事件序号（每次执行内从 1 递增；旧云端不带）与是否处理过事件：只有序号明确
@@ -1870,18 +1891,58 @@ impl AssistantService {
                 run_id = Some(id.clone());
             }
             let received = Instant::now();
-            let preview = if observing {
-                no_preview()
+            // Pin the exact declaration sent with this question, including across SSE
+            // reconnects. An old cloud catalog or another device's session is not a grant.
+            let access = if observing {
+                ToolAccess::Available(no_preview())
+            } else if let RunEvent::ClientToolCall { name, version, .. } = &event
+                && !declared.contains(&(name.as_str(), *version))
+            {
+                ToolAccess::Unavailable
             } else {
-                self.preview_for(&event, &cancel).await
+                ToolAccess::Available(self.preview_for(&event, &cancel).await)
             };
-            match self.apply(slot_id, event, received, preview) {
+            match self.apply(slot_id, event, received, access) {
                 Action::Gone => break false,
                 Action::Finished => break true,
                 Action::Unchanged => {}
                 Action::Changed { urgent: true } => flush_at = None,
                 Action::Changed { urgent: false } => {
                     flush_at.get_or_insert_with(|| Instant::now() + FLUSH_INTERVAL);
+                }
+                Action::Unsupported {
+                    request_id,
+                    cloud_confirms,
+                } => {
+                    flush_at = None;
+                    let Some(run_id) = run_id.clone() else {
+                        tracing::warn!(%request_id, "unsupported tool before run ID");
+                        continue;
+                    };
+                    let cloud = cloud.clone();
+                    let cancel = cancel.clone();
+                    self.spawn(async move {
+                        if cloud_confirms {
+                            tokio::select! {
+                                () = cancel.cancelled() => {}
+                                result = cloud.tool_confirmation(&run_id, &request_id, false) => {
+                                    if let Err(error) = result {
+                                        tracing::warn!(%request_id, %error, "failed to refuse unsupported tool");
+                                    }
+                                }
+                            }
+                        } else {
+                            report_result(
+                                &cloud,
+                                &cancel,
+                                &run_id,
+                                &request_id,
+                                UNAVAILABLE_TOOL_RESULT,
+                                true,
+                            )
+                            .await;
+                        }
+                    });
                 }
                 Action::Execute { request_id, call } => {
                     flush_at = None;

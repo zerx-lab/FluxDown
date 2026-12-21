@@ -333,6 +333,14 @@ struct DiagnosticsLogicTests {
         #endif
     }
 
+    @Test func onlyDirectoryPlanningReportsAnInaccessibleFolder() {
+        let inaccessible = HostError(.unavailable, reason: "saveDirUnavailable")
+        #expect(DiagnosticCheck.directory.planFailureKey(inaccessible) == "diagDirectoryUnavailable")
+        #expect(DiagnosticCheck.current.planFailureKey(inaccessible) == "mobileDownloadDiagFailed")
+        #expect(DiagnosticCheck.directory.planFailureKey(HostError(.unavailable)) == "mobileDownloadDiagFailed")
+        #expect(DiagnosticCheck.directory.planFailureKey(HostError(.conflict)) == "mobileDownloadDiagFailed")
+    }
+
     @Test func plannedCheckMustBeExactlyTheRequestedRoute() {
         let target = #"\\nas\下载  目录\new"#
         let plan = DownloadDiagnosticPlan(ticket: "a", target: target, checks: ["current"])
@@ -412,6 +420,31 @@ struct DiagnosticsLogicTests {
         store.apply(.event(.queuesChanged([TaskQueue(queueId: "q", name: "Q")])))
         store.apply(.event(.queuesChanged([])))
         #expect(original != scope())
+    }
+
+    @Test func limiterRebindingRevokesConfirmationBeforeSamplesArePublished() {
+        let store = HostStore(publishInterval: .seconds(3600))
+        defer { store.flush() }
+        let task = DownloadTask(taskId: "a", url: "https://host/file", fileName: "file", status: .downloading, queueId: "q")
+        store.apply(.event(.taskChanged(task)))
+        let selected = DiagnosticTask(task, hostID: "NAS")
+        let watch = store.watchDiagnosticQueue(taskID: task.taskId)
+        func scope() -> DiagnosticScope {
+            DiagnosticScope(state: store.state, host: "NAS", generation: 1, snapshot: store.controlGeneration,
+                            switching: false, selected: selected, queueWatch: watch)
+        }
+        func bind(_ id: String, sequence: UInt64) {
+            store.apply(.event(.taskRuntimeChanged(TaskRuntime(
+                taskId: task.taskId, sampleSequence: sequence, activeTransfers: 1, connectedPeers: nil,
+                totalBytes: 100, segments: [], diagnosticLimiterQueueId: id
+            ))))
+        }
+        let confirmation = scope()
+        bind("q", sequence: 1)
+        #expect(scope() == confirmation)
+        bind("other", sequence: 2)
+        bind("q", sequence: 3)
+        #expect(scope() != confirmation)
     }
 
     @Test func unrelatedTaskCountsPreserveTaskAndEnvironmentConfirmations() {

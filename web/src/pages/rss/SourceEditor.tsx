@@ -30,11 +30,13 @@ import {
   Icon,
 } from '../../ui'
 import { PathText } from '../../ui/PathText'
+import { loadItems } from './itemRequests'
 import { SourceDirectoryPicker } from '../../shell/RssIntegrations'
 import { formatSize, parseSize } from './filter'
 import type { RssFilterRule } from './filter'
 import { DEFAULT_INTERVAL_MINUTES, DEFAULT_MAX_PER_FETCH, effectiveInterval, intervalLabel, queueLabel } from './format'
-import { accountError, remoteErrorKey, RemoteDraft, type PendingHost } from './remoteDraft'
+import { remoteErrorKey } from '../../lib/remoteError'
+import { accountError, RemoteDraft, type PendingHost } from './remoteDraft'
 import { FilterPreview } from './FilterPreview'
 import { BUILTIN_PROVIDER_ID, SFTP_PROVIDER_ID, isDirectoryProvider, isRemoteProvider, normalizeProviderId, providerChoices, validateProviderConfig } from './provider'
 import {
@@ -194,7 +196,7 @@ export function SourceEditor({
   useEffect(() => {
     if (!unchanged || (!validated && (tab !== 'filter' || dirty)) || sourceId === null || cached !== null || cacheFailed) return
     let cancelled = false
-    rpc.daemon.rss.getItems({ sourceId }).then(
+    loadItems(sourceId, rpc.daemon.rss.getItems, () => cancelled).then(
       (items) => {
         if (!cancelled) setCached(items)
       },

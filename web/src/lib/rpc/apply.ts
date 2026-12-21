@@ -64,6 +64,7 @@ function hasWindows(runtime: TaskRuntimeDto): boolean {
 
 function windowContextChanged(old: TaskDto, next: TaskDto): boolean {
   return (old.properties?.downloadLimitBps ?? 0) !== (next.properties?.downloadLimitBps ?? 0) ||
+    old.btDownloadLimitBps !== next.btDownloadLimitBps ||
     old.autoRoute !== next.autoRoute || old.queueId !== next.queueId || old.status !== next.status
 }
 
@@ -76,12 +77,17 @@ function isRuntimeCleared(runtime: TaskRuntimeDto): boolean {
   )
 }
 
-/** 清零传输活跃读数（对应 Rust `clear_active_runtime`）。 */
+// 非活跃任务不再沿用上一轮的限速器；仅重置测速窗口时仍须保留绑定。
+const INACTIVE_DIAGNOSTICS = { ...EMPTY_WINDOWS, diagnosticLimiterQueueId: null }
+
+/** 清零传输活跃读数（对应 Rust `zero_runtime_activity`）。 */
 function clearedRuntime(runtime: TaskRuntimeDto): TaskRuntimeDto {
-  if (isRuntimeCleared(runtime)) return hasWindows(runtime) ? { ...runtime, ...EMPTY_WINDOWS } : runtime
+  if (isRuntimeCleared(runtime)) {
+    return hasWindows(runtime) || runtime.diagnosticLimiterQueueId != null ? { ...runtime, ...INACTIVE_DIAGNOSTICS } : runtime
+  }
   return {
     ...runtime,
-    ...EMPTY_WINDOWS,
+    ...INACTIVE_DIAGNOSTICS,
     activeTransfers: 0,
     connectedPeers: 0,
     segments: runtime.segments.map((segment) => ({ ...segment, active: false })),
@@ -556,14 +562,14 @@ class DaemonDraft {
   }
 
   /** 只遍历有运行时的任务；策略失效不影响传输读数、采样序号或分段。 */
-  clearWindows(affected?: (task: TaskDto) => boolean): void {
+  clearWindows(affected?: (task: TaskDto, runtime: TaskRuntimeDto) => boolean): void {
     const samples = this.snapshot.taskRuntime
     for (const id in samples) {
       const runtime = samples[id]
       if (!runtime || !hasWindows(runtime)) continue
       if (affected) {
         const task = this.taskAt(id)
-        if (!task || !affected(task)) continue
+        if (!task || !affected(task, runtime)) continue
       }
       this.setRuntime(id, { ...runtime, ...EMPTY_WINDOWS })
     }
@@ -576,7 +582,8 @@ class DaemonDraft {
       for (const queue of this.snapshot.queues) {
         if (queue.speedLimitKbps > 0) independent.add(queue.queueId)
       }
-      this.clearWindows((task) => !independent.has(task.queueId) || /^(magnet:|torrent-file:\/\/)/i.test(task.url))
+      this.clearWindows((task, runtime) =>
+        !independent.has(runtime.diagnosticLimiterQueueId ?? task.queueId) || /^(magnet:|torrent-file:\/\/)/i.test(task.url))
     }
     this.set('config', config)
   }
@@ -592,7 +599,7 @@ class DaemonDraft {
       if (changed.get(queue.queueId) === queue.speedLimitKbps) changed.delete(queue.queueId)
       else changed.set(queue.queueId, queue.speedLimitKbps)
     }
-    if (changed.size) this.clearWindows((task) => changed.has(task.queueId))
+    if (changed.size) this.clearWindows((task, runtime) => changed.has(runtime.diagnosticLimiterQueueId ?? task.queueId))
     this.set('queues', queues)
   }
 
@@ -773,14 +780,7 @@ function applyDaemonEventTo(draft: DaemonDraft, event: DaemonEvent): void {
       const previous = draft.runtimeOf(event.data.taskId)
       let runtime: TaskRuntimeDto = event.data
       if (runtime.segments.length === 0 && previous) runtime = { ...runtime, segments: previous.segments }
-      if (inactive) {
-        runtime = {
-          ...runtime,
-          activeTransfers: 0,
-          segments: runtime.segments.map((segment) => ({ ...segment, active: false })),
-        }
-      }
-      draft.setRuntime(runtime.taskId, runtime)
+      draft.setRuntime(runtime.taskId, inactive ? clearedRuntime(runtime) : runtime)
       return
     }
     case 'taskActivityAdded':

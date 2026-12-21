@@ -1,3 +1,5 @@
+import { remoteErrorKey } from '../../../lib/remoteError'
+
 /** 镜像 `native/engine/src/downloader.rs` 的 `POST_ONLY_ENDPOINT_MESSAGE`；改动需两边同步。 */
 export const POST_ONLY_ENDPOINT_MESSAGE = 'This link only accepts POST requests (HTTP 405); start the download from the browser'
 
@@ -45,7 +47,7 @@ export function taskErrorKey(message: string): string | null {
     case HLS_REPLACEMENT_TOO_LARGE:
       return 'taskErrorHlsReplacementTooLarge'
     default:
-      return null
+      return remoteErrorKey(text) ?? null
   }
 }
 

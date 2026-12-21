@@ -155,6 +155,15 @@ nonisolated enum DiagnosticDestination: Equatable {
 nonisolated enum DiagnosticCheck: String, CaseIterable, Identifiable {
     case directory, current, direct
     var id: String { rawValue }
+
+    func planFailureKey(_ error: Error) -> String {
+        guard self == .directory, let host = error as? HostError,
+              host.code == .unavailable, host.reason == "saveDirUnavailable" else {
+            return "mobileDownloadDiagFailed"
+        }
+        return "diagDirectoryUnavailable"
+    }
+
     var title: String {
         switch self {
         case .directory: L("mobileDownloadDiagDirectory")
@@ -467,7 +476,7 @@ final class DownloadDiagnostics {
         return L(changed ? "diagPcResolved" : "diagPcUnverified")
     }
 
-    private func failure(_ error: Error) {
+    private func failure(_ error: Error, planning: DiagnosticCheck? = nil) {
         running = false
         if let error = error as? HostError, error.code == .unauthorized {
             invalidate()
@@ -477,7 +486,7 @@ final class DownloadDiagnostics {
                 inspection = nil
                 recheck = nil
             }
-            feedback.message = L("mobileDownloadDiagFailed")
+            feedback.message = L(planning?.planFailureKey(error) ?? "mobileDownloadDiagFailed")
         }
     }
 
@@ -512,7 +521,7 @@ final class DownloadDiagnostics {
                 }
             } catch {
                 guard valid(version, container) else { return }
-                failure(error)
+                failure(error, planning: check)
             }
         }
     }

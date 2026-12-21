@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronUp, Copy } from 'lucide-react'
 import { useT, type TFunction } from '../../../../i18n'
 import { copyText } from '../../../../lib/copy'
-import { rpc, useRpcSelector, type DropFolderRejection, type DropFolderResult, type DropFolderStatus } from '../../../../lib/rpc'
+import { rpc, rpcStore, useRpcSelector, type DropFolderRejection, type DropFolderResult, type DropFolderStatus } from '../../../../lib/rpc'
+import { BtFileRuleEditor } from './BtFileRuleEditor'
 import { Button, ConfirmFooter, Dialog, Switch, toast } from '../../../../ui'
 import { PathText } from '../../../../ui/PathText'
 import { SettingsRow, SettingsSection, useDaemonBool } from '../../kit'
 import {
-  actionFeedback, btControls, dropFolderConnection, dropFolderError, sourceLabel, splitResults, updateDropFolder,
+  actionFeedback, btControls, dropFolderCommand, dropFolderConnection, dropFolderError, sourceLabel, splitResults, updateDropFolder,
   type DropFolderAction,
 } from './dropFolder'
 
@@ -37,23 +38,34 @@ export function DropFolderSection() {
   return <ConnectedDropFolder unconfirmed={unconfirmed} setUnconfirmed={setUnconfirmed} setDeployed={setDeployed} />
 }
 
-async function execute(action: DropFolderAction) {
+async function execute(action: DropFolderAction, before: number | null, mounted: { current: boolean }) {
   switch (action.kind) {
     case 'refresh':
     case 'first':
     case 'next':
       return { status: await api.status(action.kind === 'next' ? { before: action.before } : {}), error: '' }
-    case 'rescan': return updateDropFolder(api.rescan, api.status)
-    case 'retry': {
-      const { taskId, revision, generation } = action
-      return updateDropFolder(() => api.retry({ generation, taskId, revision }), api.status)
+    case 'rules': {
+      // A patch is not consent. Wait for the authoritative gates and the same page of receipts.
+      let error = ''
+      try {
+        const snapshot = await rpc.daemon.config.patch(action.patch)
+        rpcStore.update((state) => {
+          if (!mounted.current || !state.snapshot || state.snapshot.daemon.config.revision > snapshot.revision) return state
+          const daemon = { ...state.snapshot.daemon, config: snapshot }
+          return { ...state, snapshot: { ...state.snapshot, daemon } }
+        })
+      } catch (failure) {
+        error = dropFolderError(failure)
+      }
+      return { status: await api.status({ before }), error }
     }
+    case 'rescan': return updateDropFolder(api.rescan, api.status)
+    case 'retry':
     case 'master':
     case 'bt': {
-      const { generation } = action
-      const enabled = action.kind === 'bt' || action.enabled
-      const btEnabled = action.kind === 'bt' && action.enabled
-      return updateDropFolder(() => api.configure({ generation, enabled, btEnabled, confirmBt: btEnabled }), api.status)
+      const command = dropFolderCommand(action)
+      return updateDropFolder(() => command.kind === 'retry'
+        ? api.retry(command.params) : api.configure(command.params), api.status)
     }
   }
 }
@@ -72,7 +84,7 @@ function ConnectedDropFolder({ unconfirmed, setUnconfirmed, setDeployed }: {
   const [status, setStatus] = useState<DropFolderStatus | null>(null)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const [pending, setPending] = useState<DropFolderAction | null>({ kind: 'refresh' })
-  const [paged, setPaged] = useState(false)
+  const [before, setBefore] = useState<number | null>(null)
   const globalBt = useDaemonBool('bt_enabled')
   const mounted = useRef(false)
 
@@ -96,12 +108,12 @@ function ConnectedDropFolder({ unconfirmed, setUnconfirmed, setDeployed }: {
     setFeedback(null)
     setUnconfirmed(action.kind === 'retry' ? action.taskId : '')
     try {
-      const response = await execute(action)
+      const response = await execute(action, before, mounted)
       if (!mounted.current) return
       setDeployed(response.status.available)
       setStatus(response.status)
       setFeedback({ action, error: response.error })
-      setPaged(action.kind === 'next')
+      if (action.kind !== 'rules') setBefore(action.kind === 'next' ? action.before : null)
       if (action.kind === 'retry' && !response.error) setUnconfirmed('')
     } catch (error) {
       if (!mounted.current) return
@@ -132,7 +144,7 @@ function ConnectedDropFolder({ unconfirmed, setUnconfirmed, setDeployed }: {
         {message && <p role="status">{message}</p>}
         {unconfirmed && !pending && feedback?.action.kind !== 'retry' && <p role="status">{t('dropFolderRetryFailed', { taskId: unconfirmed, reason: t('dropFolderInterrupted') })}</p>}
       </div>
-      {status?.available && <DropFolderResults status={status} {...props} paged={paged} />}
+      {status?.available && <DropFolderResults status={status} {...props} paged={before !== null} />}
     </SettingsSection>
   )
 }
@@ -191,11 +203,12 @@ function DropFolderControls({ status, globalBt, pending, request }: DropFolderPr
         <Switch aria-label={master} checked={enabled} disabled={!!pending || !canToggleMaster}
           onCheckedChange={(next) => request({ kind: 'master', enabled: next, generation })} />
       </SettingsRow>
+      <BtFileRuleEditor enabled={rulesEnabled} busy={!!pending} save={(patch) => void request({ kind: 'rules', patch })} />
       <SettingsRow compact title={bt} footer={paused ? <p className="pb-3 text-xs text-muted-foreground">{t(paused)}</p> : undefined}>
         <Switch aria-label={bt} checked={btEnabled} disabled={!!pending || !canToggle}
           onCheckedChange={(next) => next ? setConfirming(true) : request({ kind: 'bt', enabled: false, generation })} />
       </SettingsRow>
-      {(pending?.kind === 'master' || pending?.kind === 'bt') && <p role="status" className="px-4 py-2 text-sm">{t('dropFolderConfiguring')}</p>}
+      {(pending?.kind === 'master' || pending?.kind === 'bt' || pending?.kind === 'rules') && <p role="status" className="px-4 py-2 text-sm">{t('dropFolderConfiguring')}</p>}
       <Dialog open={confirming} onOpenChange={setConfirming} size="sm" title={bt}
         footer={<ConfirmFooter cancelLabel={t('cancel')} okLabel={t('confirm')} okDisabled={!!pending || !canToggle} onCancel={() => setConfirming(false)}
           onOk={() => { setConfirming(false); void request({ kind: 'bt', enabled: true, generation }) }} />}>

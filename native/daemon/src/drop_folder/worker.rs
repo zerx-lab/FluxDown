@@ -280,10 +280,16 @@ impl Runner {
                     continue;
                 }
             };
-            count += lines.len();
-            if count > 1024 {
-                return Err("limit");
+            if count + lines.len() > 1024 {
+                // Keep this enumeration and its cursor across pages. Starting
+                // over would starve later entries on a cold or manual rescan.
+                tokio::task::yield_now().await;
+                if self.cancel.is_cancelled() || self.grant().await?.target != grant.target {
+                    return Err("conflict");
+                }
+                count = 0;
             }
+            count += lines.len();
             let failures = status.failed;
             let found = self
                 .import(&grant, &entry, lines, status, retry.as_ref())

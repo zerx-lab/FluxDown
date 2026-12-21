@@ -15,7 +15,6 @@ use std::{
 pub(crate) struct ItemLoad {
     pub(crate) source_id: String,
     pub(crate) revision: u64,
-    pub(crate) future: PortFuture<serde_json::Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -216,8 +215,12 @@ impl RssController {
                 let selected = self.selected_source.as_deref() == Some(source_id);
                 if selected {
                     self.invalidate_items();
-                    self.items.clone_from(items);
-                    self.retain_existing_selection();
+                    // A full event only covers page one. Keep the current selection and
+                    // complete list until the view has reloaded all pages.
+                    if !self.needs_item_reload(items) {
+                        self.items.clone_from(items);
+                        self.retain_existing_selection();
+                    }
                 }
                 selected
             }
@@ -423,18 +426,13 @@ impl RssController {
         self.reorder_busy = false;
     }
 
-    pub(crate) fn item_action(
-        &self,
-        source_id: &str,
-        guid: &str,
-        action: &'static str,
-    ) -> PortFuture<serde_json::Value> {
+    pub(crate) fn read_all(&self, source_id: &str) -> PortFuture<serde_json::Value> {
         if self.stale {
             return unavailable();
         }
         self.port.call(
             method::DAEMON_RSS_ITEM_ACTION,
-            serde_json::json!({"sourceId": source_id, "guid": guid, "action": action}),
+            serde_json::json!({"sourceId": source_id, "action": "readAll"}),
         )
     }
 
@@ -452,6 +450,10 @@ impl RssController {
         true
     }
 
+    pub(crate) fn needs_item_reload(&self, event: &[RssItemDto]) -> bool {
+        event.len() >= crate::items::PAGE_SIZE || self.items.len() > crate::items::PAGE_SIZE
+    }
+
     pub(crate) fn load_items(&mut self) -> Option<ItemLoad> {
         if self.stale {
             return None;
@@ -460,10 +462,6 @@ impl RssController {
         self.invalidate_items();
         self.loading = true;
         Some(ItemLoad {
-            future: self.port.call(
-                method::DAEMON_RSS_GET_ITEMS,
-                serde_json::json!({"sourceId": source_id}),
-            ),
             source_id,
             revision: self.revision,
         })
@@ -473,7 +471,7 @@ impl RssController {
         &mut self,
         source_id: &str,
         revision: u64,
-        result: Result<serde_json::Value, fluxdown_protocol::RpcErrorData>,
+        result: Result<Vec<RssItemDto>, fluxdown_protocol::RpcErrorData>,
     ) -> bool {
         if self.stale
             || self.selected_source.as_deref() != Some(source_id)
@@ -482,14 +480,7 @@ impl RssController {
             return false;
         }
         self.loading = false;
-        match result.and_then(|value| {
-            serde_json::from_value::<Vec<RssItemDto>>(value).map_err(|_| {
-                fluxdown_protocol::RpcErrorData::new(
-                    fluxdown_protocol::ApplicationErrorCode::Unavailable,
-                    true,
-                )
-            })
-        }) {
+        match result {
             Ok(items) => {
                 self.items = items;
                 self.retain_existing_selection();
@@ -500,8 +491,10 @@ impl RssController {
     }
 
     fn retain_existing_selection(&mut self) {
-        self.selected
-            .retain(|guid| self.items.iter().any(|item| &item.guid == guid));
+        if !self.selected.is_empty() {
+            let known: HashSet<_> = self.items.iter().map(|item| item.guid.as_str()).collect();
+            self.selected.retain(|guid| known.contains(guid.as_str()));
+        }
     }
 
     pub(crate) fn visible_indices(&self, query: &str, oldest_first: bool) -> Vec<usize> {
@@ -672,11 +665,26 @@ impl RssController {
                     && item.task_id == target.task
             })
     }
-    pub(crate) fn begin_action(&mut self, source_id: &str, guid: &str) -> bool {
+    fn begin_action(&mut self, source_id: &str, guid: &str) -> bool {
         !self.stale
             && self.selected_source.as_deref() == Some(source_id)
             && self.items.iter().any(|item| item.guid == guid)
             && self.busy.insert(format!("{source_id}\0{guid}"))
+    }
+
+    pub(crate) fn begin_actions(&mut self, source_id: &str, guids: &mut Vec<String>) {
+        if guids.len() <= 1 {
+            guids.retain(|guid| self.begin_action(source_id, guid));
+            return;
+        }
+        if self.stale || self.selected_source.as_deref() != Some(source_id) {
+            guids.clear();
+            return;
+        }
+        let known: HashSet<_> = self.items.iter().map(|item| item.guid.as_str()).collect();
+        guids.retain(|guid| {
+            known.contains(guid.as_str()) && self.busy.insert(format!("{source_id}\0{guid}"))
+        });
     }
 
     pub(crate) fn finish_action(
@@ -913,6 +921,107 @@ mod tests {
         }
     }
 
+    struct ItemPort(fn(&str, serde_json::Value) -> serde_json::Value);
+
+    impl RssPort for ItemPort {
+        fn call(
+            &self,
+            method: &'static str,
+            params: serde_json::Value,
+        ) -> PortFuture<serde_json::Value> {
+            Box::pin(std::future::ready(Ok((self.0)(method, params))))
+        }
+
+        fn image(&self, id: String, guid: String, index: usize) -> PortFuture<Vec<u8>> {
+            Port.image(id, guid, index)
+        }
+    }
+
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        use std::task::{Context, Poll, Waker};
+
+        match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("item test port should resolve immediately"),
+        }
+    }
+
+    #[test]
+    fn full_event_keeps_last_page_and_selection_through_reload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let port = Arc::new(ItemPort(|method, params| {
+            assert_eq!(method, fluxdown_protocol::method::DAEMON_RSS_GET_ITEMS);
+            assert_eq!(params["sourceId"], "a");
+            let offset = params["offset"].as_u64().unwrap();
+            assert!(matches!(offset, 0 | 500));
+            let rows: Vec<_> = (offset..501)
+                .take(500)
+                .map(|i| item("a", &i.to_string(), "", 1, 0, ""))
+                .collect();
+            json!(rows)
+        }));
+        let mut controller = RssController::new(port.clone());
+        controller.replace_snapshot(&snapshot()?);
+        let load = controller.load_items().unwrap();
+        let rows = ready(crate::items::load(port.as_ref(), "a", || true));
+        assert!(controller.finish_load("a", load.revision, rows));
+        assert_eq!(controller.items.last().unwrap().guid, "500");
+        controller.selected.insert("500".into());
+        let page = controller.items[..500].to_vec();
+        controller.apply_event(&ServiceEvent::Agent(AgentEvent::Daemon(
+            DaemonEvent::Engine(WsServerMsg::RssItemsChanged {
+                source_id: "a".into(),
+                items: page,
+                added_count: Some(0),
+                notify_titles: vec![],
+            }),
+        )));
+        assert_eq!(controller.items.last().unwrap().guid, "500");
+        let next = controller.load_items().unwrap();
+        let rows = ready(crate::items::load(port.as_ref(), "a", || true));
+        assert!(controller.finish_load("a", next.revision, rows));
+        assert!(controller.selected.contains("500"));
+        let mut guids = vec!["500".into(), "missing".into(), "0".into(), "0".into()];
+        controller.begin_actions("a", &mut guids);
+        assert_eq!(guids, ["500", "0"]);
+        Ok(())
+    }
+
+    #[test]
+    fn old_host_repeating_first_page_stops_at_500() {
+        let port = ItemPort(|_, params| {
+            assert!(params["offset"].as_u64().unwrap() <= 500);
+            let rows: Vec<_> = (0..500)
+                .map(|i| item("a", &i.to_string(), "", 1, 0, ""))
+                .collect();
+            json!(rows)
+        });
+        let rows = ready(crate::items::load(&port, "a", || true)).unwrap();
+        assert_eq!(rows.len(), 500);
+        assert_eq!(rows.last().unwrap().guid, "499");
+    }
+
+    #[test]
+    fn download_batches_count_only_confirmed_items() {
+        let port = ItemPort(|method, params| {
+            assert_eq!(method, fluxdown_protocol::method::DAEMON_RSS_ITEM_ACTION);
+            assert!(params.get("guid").is_none());
+            assert_eq!(params["sourceId"], "a");
+            assert_eq!(params["action"], "download");
+            if params["guids"] == json!(["500"]) {
+                return json!({"ok": true});
+            }
+            let expected: Vec<_> = (0..500).map(|i| i.to_string()).collect();
+            assert_eq!(params["guids"], json!(expected));
+            json!({"ok": true, "done": 497, "failed": 3})
+        });
+        let guids: Vec<_> = (0..501).map(|i| i.to_string()).collect();
+        let accepted: Vec<_> = crate::items::batches(&guids, "download")
+            .map(|batch| ready(crate::items::act(&port, "a", "download", batch)))
+            .collect();
+        assert_eq!(accepted, [497, 0]);
+    }
+
     #[test]
     fn bulk_download_includes_initial_history_but_not_duplicates_or_other_sources() {
         let mut controller = RssController::new(Arc::new(Port));
@@ -1055,7 +1164,7 @@ mod tests {
         let load = controller
             .load_items()
             .ok_or("expected selected source load")?;
-        assert!(controller.finish_load(&load.source_id, load.revision, Ok(json!(entries))));
+        assert!(controller.finish_load(&load.source_id, load.revision, Ok(entries)));
         let guids = |indices: Vec<usize>| {
             indices
                 .into_iter()
@@ -1104,7 +1213,7 @@ mod tests {
         assert!(!controller.finish_load(
             &from_a.source_id,
             from_a.revision,
-            Ok(json!([item("a", "old", "Old", 1, 0, "")]))
+            Ok(vec![item("a", "old", "Old", 1, 0, "")])
         ));
         let newer = item("b", "new", "New", 2, 0, "");
         controller.apply_event(&ServiceEvent::Agent(AgentEvent::Daemon(
@@ -1115,7 +1224,7 @@ mod tests {
                 notify_titles: vec![],
             }),
         )));
-        assert!(!controller.finish_load(&from_b.source_id, from_b.revision, Ok(json!([]))));
+        assert!(!controller.finish_load(&from_b.source_id, from_b.revision, Ok(vec![])));
         assert_eq!(controller.items[0].guid, "new");
         assert!(controller.select_source("a"));
         controller.items = vec![item("a", "new", "Another", 3, 0, "")];
@@ -1143,7 +1252,7 @@ mod tests {
             true,
         )));
         let recovered = controller.load_items().ok_or("expected reconnect load")?;
-        assert!(controller.finish_load(&recovered.source_id, recovered.revision, Ok(json!([]))));
+        assert!(controller.finish_load(&recovered.source_id, recovered.revision, Ok(vec![])));
         Ok(())
     }
 

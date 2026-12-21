@@ -2617,7 +2617,9 @@ impl Db {
         }
 
         if let Some(receipt) = receipt {
-            receipt.store(&mut tx, now_secs as i64).await?;
+            receipt
+                .store(&mut tx, now_secs as i64, subscription.is_some())
+                .await?;
         }
         if let Some(subscription) = subscription {
             subscription.store(&mut tx).await?;
@@ -7780,13 +7782,23 @@ impl Db {
         source_id: &str,
         limit: i32,
     ) -> Result<Vec<RssItemInfo>, DbError> {
+        self.load_rss_page(source_id, limit, 0).await
+    }
+
+    pub async fn load_rss_page(
+        &self,
+        source_id: &str,
+        limit: i32,
+        offset: u32,
+    ) -> Result<Vec<RssItemInfo>, DbError> {
         let rows = sqlx::query(
             "SELECT source_id, guid, title, link, enclosure_url, enclosure_type, enclosure_length, pub_date, fetched_at, \
              status, task_id, episode_key, resolver_item, reason, image_urls FROM rss_items WHERE source_id = $1 \
-             ORDER BY pub_date DESC, fetched_at DESC, guid ASC LIMIT $2",
+             ORDER BY pub_date DESC, fetched_at DESC, guid ASC LIMIT $2 OFFSET $3",
         )
         .bind(source_id)
         .bind(limit.max(1))
+        .bind(i64::from(offset))
         .fetch_all(&self.pool)
         .await?;
         rows.iter()

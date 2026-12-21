@@ -7,7 +7,7 @@ import type { RssItemDto, RssSourceDto } from '../../lib/rpc'
 import { LATER_QUEUE_ID, MAIN_QUEUE_ID, RSS_ITEM_STATUS } from '../../lib/rpc'
 import type { SourceSortKey } from './sourceView'
 import { BUILTIN_PROVIDER_ID, FOLDER_PROVIDER_ID, isRemoteProvider, normalizeProviderId } from './provider'
-import { remoteErrorKey } from './remoteDraft'
+import { remoteErrorKey } from '../../lib/remoteError'
 import { directoryConfig } from './sourceAddress'
 
 /** 引擎默认抓取间隔（`intervalMinutes = 0` 时）。 */

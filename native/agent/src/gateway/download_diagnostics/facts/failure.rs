@@ -3,14 +3,20 @@ use super::{Finding, fact};
 /// The daemon stores the engine's transport tag as a suffix. Never search
 /// arbitrary URLs, filenames or localized error prose for status-like numbers.
 pub(super) fn classify(message: &str) -> Finding {
-    let tag = message
-        .rsplit_once(" [net:")
-        .map(|(_, tail)| tail)
-        .or_else(|| message.strip_prefix("[net:"));
-    if let Some(finding) = tag
-        .and_then(|s| s.strip_suffix(']'))
-        .and_then(fluxdown_protocol::download_diagnostics::network_failure)
-    {
+    let tag = match message.trim() {
+        "remoteChanged" => return fact("versionChanged", "task", "error", None),
+        "remoteRestartRequired" => return fact("restartRequired", "task", "error", None),
+        "remoteCancelled" => return fact("transferCancelled", "task", "error", None),
+        "remoteTimeout" => Some("timeout"),
+        "remoteTls" => Some("tls"),
+        "remoteConnection" => Some("connect"),
+        _ => message
+            .rsplit_once(" [net:")
+            .map(|(_, tail)| tail)
+            .or_else(|| message.strip_prefix("[net:"))
+            .and_then(|s| s.strip_suffix(']')),
+    };
+    if let Some(finding) = tag.and_then(fluxdown_protocol::download_diagnostics::network_failure) {
         return finding;
     }
     if let Some(status) = http_status(message) {

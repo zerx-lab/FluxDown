@@ -7,8 +7,8 @@ use std::pin::pin;
 use std::time::Duration;
 
 use fluxdown_protocol::{
-    ApplicationErrorCode, DropFolderConfigure, DropFolderQuery, DropFolderRetry, DropFolderStatus,
-    RpcErrorData, method,
+    ApplicationErrorCode, DaemonConfigSnapshot, DropFolderConfigure, DropFolderQuery,
+    DropFolderRetry, DropFolderStatus, RpcErrorData, method,
 };
 use gpui::Context;
 use serde_json::{Value, json};
@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use super::SettingsStore;
 
 pub(crate) const LOAD: &str = "dropFolder";
+pub(crate) const RULE_KEY: &str = "bt_file_rule_policy";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Detail {
@@ -33,6 +34,7 @@ pub(crate) enum Operation {
     Next,
     Enable(bool),
     Bt(bool),
+    Rules,
     Rescan,
     Retry(String),
 }
@@ -54,7 +56,7 @@ pub(crate) struct State {
     pub status: Option<DropFolderStatus>,
     pub error: Option<Failure>,
     pub operation: Operation,
-    pub paged: bool,
+    pub before: Option<i64>,
     pub request: u64,
     pub expanded: BTreeSet<Detail>,
 }
@@ -72,13 +74,13 @@ impl State {
         self.expanded.clear();
     }
 
-    fn accept_status(&mut self, status: DropFolderStatus, paged: bool) {
+    fn accept_status(&mut self, status: DropFolderStatus, before: Option<i64>) {
         // A successful reconciliation proves connectivity, not the outcome of the lost write.
         if self.error == Some(Failure::Rpc(ApplicationErrorCode::Unavailable)) {
             self.error = Some(Failure::Interrupted);
         }
         self.status = Some(status);
-        self.paged = paged;
+        self.before = before;
     }
 
     fn start(&mut self, action: Action) {
@@ -90,6 +92,7 @@ impl State {
             Action::Open | Action::Refresh => Operation::Refresh,
             Action::Page(None) => Operation::First,
             Action::Page(Some(_)) => Operation::Next,
+            Action::Rules { .. } | Action::AfterRules(_) => Operation::Rules,
             Action::Configure(params)
                 if params.enabled && self.status.as_ref().is_some_and(|s| s.enabled) =>
             {
@@ -106,6 +109,8 @@ pub(crate) enum Action {
     Open,
     Refresh,
     Page(Option<i64>),
+    Rules { revision: u64, policy: String },
+    AfterRules(Option<i64>),
     Configure(DropFolderConfigure),
     Rescan,
     Retry(DropFolderRetry),
@@ -117,7 +122,11 @@ impl Action {
             Self::Open | Self::Refresh | Self::Page(None) => {
                 (method::DAEMON_DROP_FOLDER_STATUS, json!({}))
             }
-            Self::Page(before) => (
+            Self::Rules { revision, policy } => (
+                method::DAEMON_CONFIG_PATCH,
+                json!({"expectedRevision": revision, "values": { (RULE_KEY): policy }}),
+            ),
+            Self::Page(before) | Self::AfterRules(before) => (
                 method::DAEMON_DROP_FOLDER_STATUS,
                 serde_json::to_value(DropFolderQuery { before: *before })?,
             ),
@@ -135,6 +144,10 @@ impl Action {
 }
 
 impl SettingsStore {
+    pub(crate) fn drop_rule_revision(&self) -> u64 {
+        self.daemon.revision
+    }
+
     pub(crate) fn should_open_drop_folder(&self) -> bool {
         self.daemon_connected() && !self.load_attempted(LOAD) && !self.in_flight(LOAD)
     }
@@ -165,11 +178,16 @@ impl SettingsStore {
     }
 
     fn send_drop_folder(&mut self, action: Action, cx: &mut Context<Self>) {
-        let mutation = matches!(
-            action,
-            Action::Configure(_) | Action::Rescan | Action::Retry(_)
-        );
-        let paged = matches!(action, Action::Page(Some(_)));
+        let rules = matches!(action, Action::Rules { .. });
+        let mutation = rules
+            || matches!(
+                action,
+                Action::Configure(_) | Action::Rescan | Action::Retry(_)
+            );
+        let before = match &action {
+            Action::Page(cursor) | Action::AfterRules(cursor) => *cursor,
+            _ => None,
+        };
         let rpc = action.rpc();
         self.drop_folder.start(action);
         let Ok((method, params)) = rpc else {
@@ -195,17 +213,29 @@ impl SettingsStore {
                     .map(|_| Err(RpcErrorData::new(ApplicationErrorCode::Timeout, true)))
             })
             .await
-            .map_err(|error| error.code)
-            .and_then(|value| {
-                serde_json::from_value(value).map_err(|_| ApplicationErrorCode::Internal)
-            });
+            .map_err(|error| error.code);
             let Ok(()) = this.update(cx, |store, cx| {
                 if request != store.drop_folder.request {
                     return;
                 }
                 store.busy.remove(LOAD);
+                let result = result.and_then(|value| {
+                    if rules {
+                        let config = serde_json::from_value::<DaemonConfigSnapshot>(value)
+                            .map_err(|_| ApplicationErrorCode::Internal)?;
+                        store.absorb_daemon_snapshot(config, cx);
+                        // Only a fresh status may unlock consent/retry. Keep the rejection page.
+                        store.send_drop_folder(Action::AfterRules(store.drop_folder.before), cx);
+                        Ok(None)
+                    } else {
+                        serde_json::from_value(value)
+                            .map(Some)
+                            .map_err(|_| ApplicationErrorCode::Internal)
+                    }
+                });
                 match result {
-                    Ok(status) => store.drop_folder.accept_status(status, paged),
+                    Ok(None) => return,
+                    Ok(Some(status)) => store.drop_folder.accept_status(status, before),
                     Err(code) => {
                         store.drop_folder.status = None;
                         store.drop_folder.error = Some(Failure::Rpc(code));
@@ -256,7 +286,7 @@ mod tests {
                 scanning: true,
                 ..Default::default()
             },
-            false,
+            None,
         );
         assert!(!store.should_open_drop_folder());
 
@@ -291,12 +321,87 @@ mod tests {
             state.error,
             Some(Failure::Rpc(ApplicationErrorCode::Unavailable))
         );
-        state.accept_status(DropFolderStatus::default(), false);
+        state.accept_status(DropFolderStatus::default(), None);
         assert_eq!(state.error, Some(Failure::Interrupted));
         assert_eq!(state.operation, Operation::Retry("original-task".into()));
         state.start(Action::Refresh);
         assert_eq!(state.operation, Operation::Refresh);
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn rule_patch_preserves_the_rejection_page_and_never_grants_or_retries() {
+        let mut state = State::default();
+        let mut status = DropFolderStatus {
+            enabled: true,
+            available: true,
+            generation: 10,
+            ..Default::default()
+        };
+        state.accept_status(status.clone(), None);
+        let save = |revision, include| Action::Rules {
+            revision,
+            policy: serde_json::json!({
+                "formatVersion": 1, "enabled": true, "includeExtensions": include,
+                "excludeExtensions": [], "minSizeMiB": 0, "keepSubtitles": false,
+            })
+            .to_string(),
+        };
+        let first = save(1, vec!["mkv"]);
+        let (method, params) = first.rpc().unwrap();
+        assert_eq!(method, method::DAEMON_CONFIG_PATCH);
+        let patch: fluxdown_protocol::DaemonConfigPatch = serde_json::from_value(params).unwrap();
+        assert_eq!(patch.expected_revision, 1);
+        assert_eq!(patch.values.len(), 1);
+        assert!(patch.values.contains_key(super::RULE_KEY));
+        state.start(first);
+        status.rules_enabled = true;
+        state.accept_status(status.clone(), None);
+        assert!(!state.status.as_ref().unwrap().bt_enabled);
+        state.start(Action::Configure(DropFolderConfigure {
+            generation: status.generation,
+            enabled: true,
+            bt_enabled: true,
+            confirm_bt: true,
+        }));
+        assert_eq!(state.operation, Operation::Bt(true));
+        status.bt_enabled = true;
+        status.generation += 1;
+        status
+            .rejections
+            .push(fluxdown_protocol::DropFolderRejection {
+                task_id: "mp4-only".into(),
+                code: "bt_rule_no_match".into(),
+                revision: 5,
+                file: "source".into(),
+                line: 0,
+            });
+        state.accept_status(status, Some(51));
+        state.start(save(2, vec!["mkv", "mp4"]));
+        let read = Action::AfterRules(state.before);
+        assert_eq!(
+            read.rpc().unwrap(),
+            (
+                method::DAEMON_DROP_FOLDER_STATUS,
+                serde_json::json!({"before": 51})
+            )
+        );
+        state.start(read);
+        assert_eq!(state.operation, Operation::Rules);
+        let status = state.status.unwrap();
+        let receipt = &status.rejections[0];
+        let retry = Action::Retry(DropFolderRetry {
+            generation: status.generation,
+            task_id: receipt.task_id.clone(),
+            revision: receipt.revision,
+        });
+        assert_eq!(
+            retry.rpc().unwrap(),
+            (
+                method::DAEMON_DROP_FOLDER_RETRY,
+                serde_json::json!({"generation": 11, "taskId": "mp4-only", "revision": 5})
+            )
+        );
     }
 
     #[test]

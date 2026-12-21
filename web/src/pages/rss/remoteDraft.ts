@@ -6,24 +6,6 @@ type CredentialRpc = (params: SubscriptionCredentialParams) => Promise<Subscript
 type Reference = { url: string; credentialRef: string }
 export type PendingHost = SubscriptionHostChallenge & { revision: string }
 
-const remoteCodes: Record<string, string> = {
-  remoteExpired: 'remoteErrorExpired',
-  remoteChallengeExpired: 'remoteErrorChallengeExpired',
-  sftpHostKeyRequired: 'remoteErrorHostKeyRequired',
-  sftpHostKeyChanged: 'remoteErrorHostKeyChanged',
-  remoteAuth: 'remoteErrorAuth',
-  remoteConnection: 'remoteErrorConnection',
-  remoteTls: 'remoteErrorTls',
-  remoteChanged: 'remoteErrorChanged',
-  remoteUnsafe: 'remoteErrorUnsafe',
-  remoteLimit: 'remoteErrorLimit',
-  remoteTimeout: 'remoteErrorTimeout',
-}
-
-export function remoteErrorKey(code?: string) {
-  return code && Object.hasOwn(remoteCodes, code) ? remoteCodes[code] : undefined
-}
-
 export function accountError(form: AddressForm, address: SourceAddress) {
   const sftp = address.providerId === SFTP_PROVIDER_ID
   if (form.auth === 'stored') return form.credentialRef ? null : 'remoteErrorExpired'

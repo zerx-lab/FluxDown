@@ -173,6 +173,8 @@ data class TaskRuntime(
     val totalBytes: Long,
     val segments: List<Segment>,
     val hlsFragments: HlsFragmentProgress? = null,
+    /** null follows the scheduling queue; an empty ID means global limiting only. */
+    val diagnosticLimiterQueueId: String? = null,
 )
 
 /** `QueueDto`。 */

@@ -153,16 +153,22 @@ class DiagnosticQueueWatch(internal val taskId: String?) {
         changes.value++
     }
 
-    internal fun policiesChanged(before: List<Queue>, after: List<Queue>, task: Task?) {
+    private fun List<Queue>.policy(id: String): Queue? =
+        if (id.isEmpty()) null else firstOrNull { it.queueId == id }
+
+    internal fun policiesChanged(before: List<Queue>, after: List<Queue>, task: Task?, binding: String?) {
         if (taskId == null) {
             if (counts(before) != counts(after)) invalidate()
             return
         }
-        val id = task?.queueId?.takeIf { it.isNotEmpty() } ?: return
-        val a = before.firstOrNull { it.queueId == id }
-        val b = after.firstOrNull { it.queueId == id }
+        val owner = task?.queueId ?: return
+        val a = before.policy(owner)
+        val b = after.policy(owner)
+        val limiter = if (task.status == TaskStatus.Downloading) binding ?: owner else owner
+        val oldLimit = if (limiter == owner) a else before.policy(limiter)
+        val newLimit = if (limiter == owner) b else after.policy(limiter)
         if (a?.isRunning != b?.isRunning || a?.scheduleEnabled != b?.scheduleEnabled ||
-            a?.maxConcurrent != b?.maxConcurrent || a?.speedLimitKbps != b?.speedLimitKbps
+            a?.maxConcurrent != b?.maxConcurrent || oldLimit?.speedLimitKbps != newLimit?.speedLimitKbps
         ) invalidate()
     }
 

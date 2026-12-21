@@ -97,6 +97,7 @@ import type {
   ResolvePreviewRequest,
   ResolvePreviewResponse,
   RssCreateResult,
+  RssDownloadResult,
   RssItemActionParams,
   RssItemDto,
   RssSourceDto,
@@ -345,7 +346,7 @@ const rss = {
   exportSources: () => call<RssExportResult>(METHOD.DAEMON_RSS_TRANSFER, { action: 'export' }),
   transfer: (params: RssTransferParams) => call<RssTransferResult>(METHOD.DAEMON_RSS_TRANSFER, params),
   listSources: () => call<RssSourceDto[]>(METHOD.DAEMON_RSS_LIST_SOURCES),
-  getItems: (params: RssSourceIdParams) =>
+  getItems: (params: RssSourceIdParams & { offset: number }) =>
     call<RssItemDto[]>(METHOD.DAEMON_RSS_GET_ITEMS, params),
   createSource: (params: RssSourceInput) =>
     call<RssCreateResult>(METHOD.DAEMON_RSS_CREATE_SOURCE, params),
@@ -359,7 +360,8 @@ const rss = {
   refreshSource: (params: RssSourceIdParams) =>
     call<OkResult>(METHOD.DAEMON_RSS_REFRESH_SOURCE, params),
   itemAction: (params: RssItemActionParams) =>
-    call<OkResult>(METHOD.DAEMON_RSS_ITEM_ACTION, params),
+    call<OkResult | RssDownloadResult>(METHOD.DAEMON_RSS_ITEM_ACTION, params,
+      params.action === 'download' ? { timeoutMs: 135_000 } : undefined),
   /** Remote directories require two 60-second scans plus a 2-second stability interval. */
   validate: (params: RssValidateRequest, remoteDirectory = false) =>
     call<RssValidateResponse>(METHOD.DAEMON_RSS_VALIDATE, params, remoteDirectory ? { timeoutMs: 135_000 } : undefined),

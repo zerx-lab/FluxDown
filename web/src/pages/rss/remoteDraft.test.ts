@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { SubscriptionCredentialParams } from '../../lib/rpc'
-import { accountError, changeAccount, remoteErrorKey, RemoteDraft } from './remoteDraft'
+import { remoteErrorKey } from '../../lib/remoteError'
+import { accountError, changeAccount, RemoteDraft } from './remoteDraft'
 import { addressChange, addressForm, sourceAddress, validationRequest } from './sourceAddress'
 
 const url = 'sftp://host:2222/资料/'

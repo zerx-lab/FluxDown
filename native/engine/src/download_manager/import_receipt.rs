@@ -22,13 +22,16 @@ impl Receipt<'_> {
         self,
         tx: &mut Transaction<'_, Any>,
         now: i64,
+        subscription: bool,
     ) -> Result<(), DbError> {
         if let Some(prior) = self.replacing {
             let changed = sqlx::query(
                 "UPDATE drop_folder_receipts SET task_id=$1,conflict=0,created_at=$2,
                  source_label=$3,source_line=$4
-                 WHERE target=$5 AND item=$6 AND task_id=$7 AND conflict=1
-                 AND NOT EXISTS(SELECT 1 FROM tasks WHERE id=$7)",
+                 WHERE target=$5 AND item=$6 AND task_id=$7
+                 AND EXISTS(SELECT 1 FROM drop_folder_keys k WHERE k.target=$5 AND k.item=$6 AND k.receipt=drop_folder_receipts.seq)
+                 AND ((conflict=1 AND NOT EXISTS(SELECT 1 FROM tasks WHERE id=$7))
+                      OR ($8=1 AND NOT EXISTS(SELECT 1 FROM tasks WHERE id=$7 AND status NOT IN (3,4))))",
             )
             .bind(self.task)
             .bind(now)
@@ -37,6 +40,7 @@ impl Receipt<'_> {
             .bind(self.target)
             .bind(self.item)
             .bind(prior)
+            .bind(i32::from(subscription))
             .execute(&mut **tx)
             .await?;
             if changed.rows_affected() != 1 {
@@ -159,7 +163,7 @@ impl Db {
 
     /// System-deleted duplicate placeholders alone may be replaced on explicit retry.
     pub async fn drop_conflict(&self, target: &str, task: &str) -> Result<Option<String>, DbError> {
-        Ok(sqlx::query_scalar("SELECT item FROM drop_folder_receipts WHERE target=$1 AND task_id=$2 AND conflict=1 AND NOT EXISTS(SELECT 1 FROM tasks WHERE id=$2)").bind(target).bind(task).fetch_optional(self.pool()).await?)
+        Ok(sqlx::query_scalar("SELECT item FROM drop_folder_receipts r WHERE target=$1 AND task_id=$2 AND conflict=1 AND NOT EXISTS(SELECT 1 FROM tasks WHERE id=$2) AND EXISTS(SELECT 1 FROM drop_folder_keys k WHERE k.target=r.target AND k.item=r.item AND k.receipt=r.seq)").bind(target).bind(task).fetch_optional(self.pool()).await?)
     }
 
     pub(super) async fn imported_keys(
@@ -198,6 +202,7 @@ impl super::DownloadManager {
     pub async fn retry_drop_refusal(
         &mut self,
         target: &str,
+        directory: &str,
         task: &str,
         revision: u64,
     ) -> Result<bool, DbError> {
@@ -208,6 +213,6 @@ impl super::DownloadManager {
         if owned.is_none() {
             return Ok(false);
         }
-        self.retry_bt_rule_import(task, revision).await
+        self.retry_import_in(task, revision, Some(directory)).await
     }
 }

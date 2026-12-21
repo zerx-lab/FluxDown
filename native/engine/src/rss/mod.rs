@@ -219,13 +219,21 @@ pub enum RssEvent {
     /// `.torrent` 字节抓取完成——BT 条目建任务的第二段（见
     /// [`RssDownloadPlan::is_torrent_file`]）。
     TorrentReady(Box<RssTorrentOutcome>),
-    FolderReady(Box<crate::subscription_local::FolderBatch>),
+    FolderReady {
+        batch: Box<crate::subscription_local::FolderBatch>,
+        reply: Option<tokio::sync::oneshot::Sender<usize>>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    },
     DigestReady(Box<RssDigestBatch>),
 }
 
 /// 为一个 BT 条目抓取 `.torrent` 字节的结果。
 #[derive(Debug)]
 pub struct RssTorrentOutcome {
+    generation: Arc<()>,
+    manual: Option<(RssItemStatus, String)>,
+    pub(crate) reply: Option<tokio::sync::oneshot::Sender<usize>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
     /// 原样带回的建任务指令。
     pub plan: Box<RssDownloadPlan>,
     /// 种子文件内容（`error` 非空时为空）。
@@ -435,6 +443,9 @@ pub struct RssManager {
     /// 内存镜像（顺序即 `position`）。到期扫描不读库。
     sources: Vec<RssSourceInfo>,
     in_flight: HashMap<String, ActiveFetch>,
+    torrent_generations: HashMap<String, Arc<()>>,
+    folder_slots: Arc<tokio::sync::Semaphore>,
+    torrent_slots: Arc<tokio::sync::Semaphore>,
     site_slots: HashMap<FetchSite, SiteSlot>,
     // Explicit requests may fetch a disabled source; automatic requests may not.
     pending_refreshes: VecDeque<(String, bool)>,
@@ -464,6 +475,9 @@ impl RssManager {
             sink,
             sources: Vec::new(),
             in_flight: HashMap::new(),
+            torrent_generations: HashMap::new(),
+            folder_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            torrent_slots: Arc::new(tokio::sync::Semaphore::new(16)),
             site_slots: HashMap::new(),
             pending_refreshes: VecDeque::new(),
             next_dispatch: None,
@@ -507,8 +521,13 @@ impl RssManager {
         &self,
         source: RssSourceInfo,
         plans: Vec<RssDownloadPlan>,
-        manual: bool,
+        reply: Option<tokio::sync::oneshot::Sender<usize>>,
     ) {
+        let Ok(permit) = self.folder_slots.clone().try_acquire_owned() else {
+            // Automatic rows remain New. Manual RPCs observe a closed receipt as failure.
+            return;
+        };
+        let manual = reply.is_some();
         let db = self.db.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
@@ -519,7 +538,14 @@ impl RssManager {
                 items,
                 manual,
             };
-            if tx.send(RssEvent::FolderReady(Box::new(batch))).is_err() {
+            if tx
+                .send(RssEvent::FolderReady {
+                    batch: Box::new(batch),
+                    reply,
+                    permit,
+                })
+                .is_err()
+            {
                 tracing::debug!("subscription actor stopped");
             }
         });
@@ -663,6 +689,7 @@ impl RssManager {
         source.updated_at = unix_now();
 
         self.db.update_rss_source(&source, synced_position).await?;
+        self.torrent_generations.remove(&source.source_id);
         if old.provider_id == crate::subscription_local::FOLDER
             || source.provider_id == crate::subscription_local::FOLDER
         {
@@ -712,6 +739,7 @@ impl RssManager {
         }
         source.enabled = false;
         source.updated_at = now;
+        self.torrent_generations.remove(id);
         if source.provider_id == crate::subscription_local::FOLDER {
             self.db.subscriptions.changes.notify_one();
         }
@@ -765,6 +793,7 @@ impl RssManager {
             self.db.subscriptions.changes.notify_one();
         }
         // 旧请求仍占用站点名额，直到实际结束。相同 ID 重建时也不能接收旧结果。
+        self.torrent_generations.remove(source_id);
         if let Some(active) = self.in_flight.get_mut(source_id) {
             active.discard_result = true;
         }
@@ -1221,12 +1250,25 @@ impl RssManager {
     /// plan，这里把种子内容拿到手，最后才在 actor 上以 `torrent_file_bytes`
     /// 调 `create_task`。分两段是因为「哪些条目该下」要查 DB 去重（actor 上
     /// 才能做），而网络 IO 绝不能上 actor。
-    pub fn spawn_torrent_fetch(
-        &self,
+    pub(crate) fn spawn_torrent_fetch(
+        &mut self,
         plan: Box<RssDownloadPlan>,
         proxy: &ProxyConfig,
         global_ua: &str,
+        manual: Option<(RssItemStatus, String, tokio::sync::oneshot::Sender<usize>)>,
     ) {
+        let Ok(permit) = self.torrent_slots.clone().try_acquire_owned() else {
+            return;
+        };
+        let generation = self
+            .torrent_generations
+            .entry(plan.source_id.clone())
+            .or_default()
+            .clone();
+        let (manual, reply) = match manual {
+            Some((status, task, reply)) => (Some((status, task)), Some(reply)),
+            None => (None, None),
+        };
         let request = FetchRequest {
             source_id: plan.source_id.clone(),
             provider_id: RSS_PROVIDER_ID.to_string(),
@@ -1268,6 +1310,10 @@ impl RssManager {
             };
             if tx
                 .send(RssEvent::TorrentReady(Box::new(RssTorrentOutcome {
+                    generation,
+                    manual,
+                    reply,
+                    _permit: permit,
                     plan,
                     bytes,
                     error,
@@ -1277,6 +1323,31 @@ impl RssManager {
                 tracing::debug!("RSS torrent owner stopped before result delivery");
             }
         });
+    }
+
+    pub(crate) async fn torrent_current(&self, outcome: &RssTorrentOutcome) -> bool {
+        let plan = &outcome.plan;
+        let Some(source) = self.source(&plan.source_id) else {
+            return false;
+        };
+        if !self
+            .torrent_generations
+            .get(&plan.source_id)
+            .is_some_and(|generation| Arc::ptr_eq(generation, &outcome.generation))
+            || !plan.matches_source(source)
+            || (outcome.manual.is_none() && (!source.enabled || !source.auto_download))
+        {
+            return false;
+        }
+        let Ok(Some(item)) = self.db.rss_item(&plan.source_id, &plan.guid).await else {
+            return false;
+        };
+        item.download_url() == plan.url
+            && item.resolver_item == plan.resolver_item
+            && match &outcome.manual {
+                Some((status, task)) => item.status == *status && item.task_id == *task,
+                None => item.status == RssItemStatus::New && item.task_id.is_empty(),
+            }
     }
 
     /// 广播验证结果。
@@ -1814,7 +1885,7 @@ pub fn item_from_parsed(
     }
 }
 
-fn plan_for(source: &RssSourceInfo, item: &RssItemInfo) -> RssDownloadPlan {
+pub(crate) fn plan_for(source: &RssSourceInfo, item: &RssItemInfo) -> RssDownloadPlan {
     RssDownloadPlan {
         source_id: source.source_id.clone(),
         guid: item.guid.clone(),
@@ -2566,6 +2637,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn torrent_result_is_bound_to_source_generation_and_item_disposition() {
+        let mut m = manager().await;
+        let mut feed = source("torrent", 30, 0);
+        feed.enabled = true;
+        feed.auto_download = true;
+        let id = subscribe(&mut m, feed).await;
+        sqlx::query("INSERT INTO rss_items(source_id,guid,enclosure_url) VALUES($1,'episode','https://feed.test/a.torrent')")
+            .bind(&id).execute(m.db.pool()).await.unwrap();
+        let generation = std::sync::Arc::new(());
+        m.torrent_generations.insert(id.clone(), generation.clone());
+        let mut result = super::RssTorrentOutcome {
+            generation,
+            manual: None,
+            reply: None,
+            _permit: m.torrent_slots.clone().try_acquire_owned().unwrap(),
+            plan: m.manual_download(&id, "episode").await.unwrap(),
+            bytes: Vec::new(),
+            error: "timeout".into(),
+        };
+        assert!(m.torrent_current(&result).await);
+        m.ignore_item(&id, "episode").await;
+        assert!(!m.torrent_current(&result).await);
+        result.manual = Some((super::RssItemStatus::Ignored, String::new()));
+        assert!(m.torrent_current(&result).await);
+        let original = m.source(&id).unwrap().clone();
+        m.disable_source(&id).await.unwrap();
+        assert!(!m.torrent_current(&result).await);
+        m.update_source(original.clone(), None).await.unwrap();
+        assert!(!m.torrent_current(&result).await);
+        m.torrent_generations
+            .insert(id.clone(), result.generation.clone());
+        let mut changed = original;
+        changed.url.push_str("/other");
+        m.update_source(changed, None).await.unwrap();
+        result.error.clear();
+        assert!(!m.torrent_current(&result).await);
+    }
+
+    #[tokio::test]
     async fn disable_offline_source_preserves_credentials_and_history() {
         let mut m = manager().await;
         let mut offline = source("offline", 30, 0);
@@ -2691,6 +2801,12 @@ mod tests {
                 .unwrap();
         assert_eq!(visible.len(), MAX_ITEMS_PER_SOURCE as usize);
         assert!(visible.iter().all(|item| item.guid != "0"));
+        let next =
+            m.db.load_rss_page(&id, MAX_ITEMS_PER_SOURCE, 500)
+                .await
+                .unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].guid, "0");
 
         m.load().await;
         assert!(fetched(&mut m, &id, history()).await.is_empty());

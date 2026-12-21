@@ -651,6 +651,23 @@ impl DaemonProcessLease {
         }
     }
 }
+#[cfg(target_os = "linux")]
+pub async fn subscription_folder_command(
+    args: &[String],
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let config = DaemonConfig::from_env()?;
+    if config.demo_url.is_some() {
+        return Err("subscription administration is unavailable in demo mode".into());
+    }
+    let data = fluxdown_engine::data_dir::resolve_data_dir(config.data_dir_override.as_deref())?;
+    let _lease =
+        DaemonProcessLease::acquire(&data)?.ok_or("stop fluxdownd before changing grants")?;
+    let (db, _guard) = open_database(&config, &data).await?;
+    let result = db.administer_subscription_folders(&data, args).await;
+    db.close().await;
+    Ok(result?)
+}
+
 async fn open_database(
     config: &DaemonConfig,
     data_dir: &std::path::Path,
