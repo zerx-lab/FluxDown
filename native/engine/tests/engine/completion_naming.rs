@@ -86,8 +86,33 @@ async fn download_with_segments(
     hint_file_size: i64,
     segments: i32,
 ) -> (String, Vec<u8>) {
+    download_in_directory(
+        port,
+        path,
+        file_name,
+        name_hint,
+        hint_file_size,
+        segments,
+        None,
+    )
+    .await
+}
+
+async fn download_in_directory(
+    port: u16,
+    path: &str,
+    file_name: &str,
+    name_hint: &str,
+    hint_file_size: i64,
+    segments: i32,
+    occupied_partial: Option<&str>,
+) -> (String, Vec<u8>) {
     let work = std::env::temp_dir().join(format!("fluxdown-naming-{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir_all(&work).await.unwrap();
+    let partial = occupied_partial.map(|name| work.join(format!("{name}.fdownloading")));
+    if let Some(path) = &partial {
+        tokio::fs::write(path, b"paused bytes").await.unwrap();
+    }
     let mut engine = Engine::new(
         EngineConfig {
             max_concurrent: 1,
@@ -131,6 +156,9 @@ async fn download_with_segments(
     let task = engine.db.load_task_by_id(&id).await.unwrap().unwrap();
     assert_eq!(task.status, 3, "download failed: {}", task.error_message);
     let content = tokio::fs::read(work.join(&task.file_name)).await.unwrap();
+    if let Some(path) = &partial {
+        assert_eq!(tokio::fs::read(path).await.unwrap(), b"paused bytes");
+    }
     engine.manager.shutdown().await;
     drop(engine);
     if let Err(error) = tokio::fs::remove_dir_all(&work).await
@@ -139,6 +167,61 @@ async fn download_with_segments(
         eprintln!("best-effort test directory cleanup: {error}");
     }
     (task.file_name, content)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dotfiles_keep_their_full_name_on_disk() {
+    let body = b"* text=auto\n";
+    let port = spawn_http(move |method, path| {
+        let headers = if path == "/download" && method == "GET" {
+            "Content-Type: text/plain\r\nContent-Disposition: attachment; filename=.gitattributes\r\n"
+        } else {
+            "Content-Type: text/plain\r\n"
+        };
+        response(method, "200 OK", headers, body)
+    })
+    .await;
+    for (path, explicit, expected) in [
+        ("/repo/.gitattributes", "", ".gitattributes"),
+        ("/download", "", ".gitattributes"),
+        ("/file.txt", ".gitattributes", ".gitattributes"),
+        ("/repo/%2Eenv.local", "", ".env.local"),
+        ("/repo/.DS_Store", "", "DS_Store.txt"),
+        (
+            "/repo/.fluxdown-bt-storage-anchor",
+            "",
+            "fluxdown-bt-storage-anchor.txt",
+        ),
+    ] {
+        let (name, content) = download(port, path, explicit).await;
+        assert_eq!(name, expected, "{path}");
+        assert_eq!(content, body);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dotfile_reservations_do_not_overwrite_existing_partials() {
+    let port = spawn_http(|method, _| response(method, "200 OK", "", b"new bytes")).await;
+    let long = format!(".{}", "永".repeat(66));
+    let long_suffix = format!(".a.{}", "永".repeat(65));
+    for (raw, occupied, expected) in [
+        (".env.", ".env", ".env (1)".to_string()),
+        (
+            long.as_str(),
+            long.as_str(),
+            format!(".{} (1)", "永".repeat(65)),
+        ),
+        (
+            long_suffix.as_str(),
+            long_suffix.as_str(),
+            format!(".a.{} (1)", "永".repeat(64)),
+        ),
+    ] {
+        let (name, content) =
+            download_in_directory(port, "/file", raw, "", 0, 1, Some(occupied)).await;
+        assert_eq!(name, expected);
+        assert_eq!(content, b"new bytes");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
