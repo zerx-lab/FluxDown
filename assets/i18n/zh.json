@@ -5228,7 +5228,6 @@
   "assistantPreviewActionInstallComponent": "安装组件",
   "assistantPreviewActionSetPluginEnabled": "启用或停用插件",
   "assistantPreviewActionRepair": "修复问题",
-  "assistantPreviewActionMeasureRoutes": "测速网络线路",
   "assistantImageLoadFailed": "无法加载第 {n} 张图片。",
   "assistantScrollToBottom": "回到最新",
   "assistantImagePreview": "查看第 {n} 张图片",

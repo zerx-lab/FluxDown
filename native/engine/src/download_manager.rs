@@ -7891,14 +7891,21 @@ impl DownloadManager {
     /// 设置或清除纯内存临时限速上限（如游戏模式），不写入持久化配置。
     ///
     /// 传入 `None` 或 `Some(0)` 表示该方向不施加临时上限；热生效到所有在跑任务与 BT 会话。
-    pub fn set_throttle_override(&mut self, download_bps: Option<u64>, upload_bps: Option<u64>) {
+    /// Returns whether the download override changed, including for independently capped queues.
+    pub fn set_throttle_override(
+        &mut self,
+        download_bps: Option<u64>,
+        upload_bps: Option<u64>,
+    ) -> bool {
         let download_bps = download_bps.filter(|&v| v > 0);
-        if self.throttle_download_limit_bps != download_bps {
+        let changed = self.throttle_download_limit_bps != download_bps;
+        if changed {
             self.db.speed_history_live().policy_changed(|_| true);
         }
         self.throttle_download_limit_bps = download_bps;
         self.throttle_upload_limit_bps = upload_bps.filter(|&v| v > 0);
         self.apply_effective_speed_limits();
+        changed
     }
 
     fn invalidate_system_client(&self) {

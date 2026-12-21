@@ -36,7 +36,6 @@ pub(crate) fn action_label_key(action: &str) -> Option<&'static str> {
         "installComponent" => "assistantPreviewActionInstallComponent",
         "setPluginEnabled" => "assistantPreviewActionSetPluginEnabled",
         "repair" => "assistantPreviewActionRepair",
-        "measureRoutes" => "assistantPreviewActionMeasureRoutes",
         _ => return None,
     })
 }
@@ -186,7 +185,7 @@ mod tests {
 
     use super::*;
 
-    const ACTIONS: [&str; 20] = [
+    const ACTIONS: &[&str] = &[
         "create",
         "pause",
         "resume",
@@ -206,12 +205,11 @@ mod tests {
         "installComponent",
         "setPluginEnabled",
         "repair",
-        "measureRoutes",
     ];
 
     #[test]
     fn every_protocol_action_maps_to_its_key() {
-        for action in ACTIONS {
+        for &action in ACTIONS {
             let key = action_label_key(action).unwrap_or_default();
             let mut expected = String::from("assistantPreviewAction");
             let mut chars = action.chars();
@@ -225,7 +223,14 @@ mod tests {
 
     #[test]
     fn unknown_or_miscased_action_has_no_key() {
-        for action in ["", "Delete", "delete ", "format", "update_settings"] {
+        for action in [
+            "",
+            "Delete",
+            "delete ",
+            "format",
+            "update_settings",
+            "measureRoutes",
+        ] {
             assert_eq!(action_label_key(action), None, "{action:?}");
         }
     }

@@ -229,6 +229,7 @@ const AGENT_ONLY_METHODS: &[&str] = &[
     fluxdown_protocol::method::DAEMON_BT_GUARD_CLOUD_APPLY,
     fluxdown_protocol::method::DAEMON_BT_GUARD_EVIDENCE_DRAIN,
     fluxdown_protocol::method::DAEMON_DIAGNOSTICS_PROBE,
+    fluxdown_protocol::method::DAEMON_DIAGNOSTICS_DIRECTORY,
     fluxdown_protocol::method::DAEMON_DIAGNOSTICS_FIX_COMPONENT,
     fluxdown_protocol::method::DAEMON_NET_MEASURE_ROUTES,
 ];
@@ -630,6 +631,7 @@ mod tests {
         use fluxdown_protocol::method;
         for blocked in [
             method::DAEMON_DIAGNOSTICS_PROBE,
+            method::DAEMON_DIAGNOSTICS_DIRECTORY,
             method::DAEMON_DIAGNOSTICS_FIX_COMPONENT,
             method::DAEMON_NET_MEASURE_ROUTES,
             method::DAEMON_BT_GUARD_CLOUD_APPLY,

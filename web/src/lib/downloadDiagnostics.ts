@@ -123,6 +123,7 @@ export function editorStillOwned(editor: DiagnosticEditor, scope: EditorScope | 
 
 interface ReviewScope {
   taskId: string | undefined
+  selection?: { requestId: string }
   status: number | undefined
   destination: string | undefined
   gameLimit: number
@@ -183,10 +184,28 @@ class ReviewRank {
 }
 
 /** Compare every frame with the original review, not the final projection of a coalesced batch. */
-export function reviewInvalidator(context: ReviewScope, initialPositions: readonly QueuePositionDto[], sequence = 0) {
+export function reviewInvalidator(
+  context: ReviewScope, initialPositions: readonly QueuePositionDto[], sequence = 0,
+  selections: readonly { taskId: string, requestId: string }[] = [],
+) {
   const cursor = context.rank !== undefined && context.taskId ? new ReviewRank(context.taskId, initialPositions) : undefined
+  // A unique selection is already captured in context. For ambiguous tasks
+  // retain only their IDs, not other tasks' file lists or credentials.
+  const selectionId = context.selection?.requestId
+  let otherIds: string[] | undefined
+  if (context.taskId && selectionId === undefined) {
+    for (const request of selections) {
+      if (request.taskId === context.taskId) (otherIds ??= []).push(request.requestId)
+    }
+  }
   return (frame: ServiceEvent) => {
     const event = frame.service === 'daemon' ? frame.event : frame.event.type === 'daemon' ? frame.event.data : undefined
+    if (event?.type === 'selectionResolved') {
+      // Keep the original IDs even if the reducer already removed the request.
+      // Multiple requests suppress the action, but each still belongs to this report.
+      const id = event.data.requestId
+      return selectionId === id || otherIds?.includes(id) === true
+    }
     if (event?.type === 'taskRuntimeChanged') {
       const runtime = event.data
       if (runtime.taskId !== context.taskId || context.status !== TASK_STATUS.downloading) return false
@@ -204,7 +223,8 @@ export function reviewProjection(taskId?: string) {
   let scheduledRank: number | undefined
   function observe(context: ReviewScope, state: RpcState) {
     const daemon = state.snapshot?.daemon
-    return reviewInvalidator(context, daemon?.queuePositions ?? [], taskId ? daemon?.taskRuntime[taskId]?.sampleSequence : undefined)
+    return reviewInvalidator(context, daemon?.queuePositions ?? [],
+      taskId ? daemon?.taskRuntime[taskId]?.sampleSequence : undefined, daemon?.pendingSelections)
   }
   return {
     select: (state: RpcState) => diagnosticContext(state, taskId, scheduledRank),
@@ -239,7 +259,6 @@ function invalidatesReview(frame: ServiceEvent, context: ReviewScope, cursor?: R
     case 'queuesChanged': return queuePolicyChanged(event.data, context)
     case 'runtimeStatsChanged': return !taskId && event.data.saveDir !== destination
     case 'selectionPending': case 'taskChanged': case 'taskDeleted': return event.data.taskId === taskId
-    case 'selectionResolved': return taskId !== undefined
     case 'tasksChanged': return !!taskId && event.data.some((task) => task.taskId === taskId)
     case 'tasksDeleted': return !!taskId && event.data.taskIds.includes(taskId)
     case 'engine': {

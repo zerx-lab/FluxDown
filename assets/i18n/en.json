@@ -5228,7 +5228,6 @@
   "assistantPreviewActionInstallComponent": "Install a component",
   "assistantPreviewActionSetPluginEnabled": "Enable or disable a plugin",
   "assistantPreviewActionRepair": "Repair a problem",
-  "assistantPreviewActionMeasureRoutes": "Measure network routes",
   "assistantImageLoadFailed": "Couldn't load image {n}.",
   "assistantScrollToBottom": "Jump to latest",
   "assistantImagePreview": "View image {n}",

@@ -29,6 +29,7 @@ fn pinned() -> Dir {
 fn scope() -> ReviewScope {
     ReviewScope {
         task_id: Some("task".into()),
+        selection_ids: Vec::new(),
         status: Some(1),
         game_limit: 0,
         queues: queues::Scope::capture(&Default::default(), Some("task"), &[]),
@@ -131,6 +132,54 @@ fn changes_are_scoped_and_never_ignore_configuration_or_route_changes() {
     )));
     assert!(invalidates(DaemonEvent::ConfigChanged(Default::default())));
     assert!(scope.invalidated(&snapshot, &AgentEvent::DaemonConnectionChanged(false)));
+}
+
+#[test]
+fn selection_resolution_only_retires_the_review_owning_the_request() {
+    use fluxdown_protocol::daemon::{SelectionKind, SelectionOutcome, SelectionRequestDto};
+
+    let mut initial = AgentSnapshot {
+        daemon_connected: true,
+        ..Default::default()
+    };
+    for id in ["a", "b"] {
+        initial.daemon.tasks.push(
+            serde_json::from_value(serde_json::json!({
+                "taskId": id, "url": "https://example.test/file", "fileName": id,
+                "saveDir": "/download", "createdAt": "1", "status": 0,
+                "downloadedBytes": 0, "totalBytes": -1
+            }))
+            .expect("pending task"),
+        );
+    }
+    for (task, request) in [("a", "a1"), ("b", "b1"), ("a", "a2")] {
+        initial.daemon.pending_selections.push(SelectionRequestDto {
+            task_id: task.into(),
+            request_id: request.into(),
+            kind: SelectionKind::Hls { options: vec![] },
+            default_choice: SelectionOutcome::Cancelled,
+            deadline_unix_ms: i64::MAX,
+        });
+    }
+    let hub = AgentEventHub::new(initial);
+    let (mut a, _) = snapshot(&hub, Some("a".into()), None);
+    a.ticket = review().ticket.take();
+    let (b, _) = snapshot(&hub, Some("b".into()), None);
+    let resolve = |id: &str| {
+        hub.publish(AgentEvent::Daemon(DaemonEvent::SelectionResolved {
+            request_id: id.into(),
+        }));
+    };
+    resolve("b1");
+    assert!(b.scope.retired.is_cancelled());
+    assert!(!a.scope.retired.is_cancelled());
+    resolve("a2");
+    assert!(a.start("ticket").is_err());
+    let (fresh, _) = snapshot(&hub, Some("a".into()), None);
+    resolve("a2");
+    assert!(!fresh.scope.retired.is_cancelled());
+    resolve("a1");
+    assert!(fresh.scope.retired.is_cancelled());
 }
 
 #[test]

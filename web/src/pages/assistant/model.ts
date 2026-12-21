@@ -774,7 +774,6 @@ const PREVIEW_ACTIONS: Readonly<Record<string, true | undefined>> = {
   installComponent: true,
   setPluginEnabled: true,
   repair: true,
-  measureRoutes: true,
 }
 
 /** 预览动作 → 文案键；协议里没有的动作返回 null，界面显示原文。 */

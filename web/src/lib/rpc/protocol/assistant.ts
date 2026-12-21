@@ -91,7 +91,7 @@ export interface AssistantToolPreviewDto {
   /**
    * 动作标识（camelCase）：`create` `pause` `resume` `delete` `moveToQueue` `edit` `restart` `changeUrl`
    * `recheck` `reannounce` `setSeedLimits` `setFilePriorities` `updateSettings` `queueStart` `queueStop`
-   * `queueReorder` `installComponent` `setPluginEnabled` `repair` `measureRoutes`；未知值回退原文。
+   * `queueReorder` `installComponent` `setPluginEnabled` `repair`；未知值回退原文。
    */
   action: string;
   /** 受影响任务的显示名（至多 `ASSISTANT_PREVIEW_MAX_ITEMS` 条）。 */

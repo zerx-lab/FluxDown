@@ -67,6 +67,7 @@ struct Pending {
 
 struct ReviewScope {
     task_id: Option<String>,
+    selection_ids: Vec<String>,
     status: Option<i32>,
     game_limit: u64,
     queues: queues::Scope,
@@ -191,7 +192,9 @@ impl ReviewScope {
             | DaemonEvent::TablesReloading { .. }
             | DaemonEvent::Engine(WsServerMsg::TasksSnapshot { .. }) => true,
             DaemonEvent::SelectionPending(request) => Some(request.task_id.as_str()) == id,
-            DaemonEvent::SelectionResolved { .. } => id.is_some(),
+            DaemonEvent::SelectionResolved { request_id } => {
+                self.selection_ids.contains(request_id)
+            }
             DaemonEvent::TaskChanged(task) => Some(task.task_id.as_str()) == id,
             DaemonEvent::TasksChanged(tasks) => {
                 tasks.iter().any(|t| Some(t.task_id.as_str()) == id)
@@ -279,6 +282,13 @@ fn snapshot(
         let findings = facts::findings(s, task_id.as_deref());
         let scope = Arc::new(ReviewScope {
             task_id: task_id.clone(),
+            selection_ids: s
+                .daemon
+                .pending_selections
+                .iter()
+                .filter(|request| Some(&request.task_id) == task_id.as_ref())
+                .map(|request| request.request_id.clone())
+                .collect(),
             status,
             game_limit: game_limit(&s.game_mode),
             queues: queues::Scope::capture(&s.daemon, task_id.as_deref(), &findings),

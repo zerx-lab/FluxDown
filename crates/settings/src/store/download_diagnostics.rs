@@ -61,12 +61,21 @@ pub(super) struct QueueOrder {
     // task.get only returns scheduling metadata. Track active tasks even while
     // closed so a late runtime frame cannot restore a paused or failed binding.
     limiters: HashMap<String, Option<String>>,
+    // Resolution events carry only a request ID, even when the panel was closed at creation.
+    selections: HashMap<String, String>,
 }
 
 impl QueueOrder {
     pub(super) fn replace(&mut self, snapshot: &DaemonSnapshot) {
         self.load(&snapshot.queue_positions);
         self.loading = snapshot.queue_total.is_some();
+        self.selections.clear();
+        self.selections.extend(
+            snapshot
+                .pending_selections
+                .iter()
+                .map(|request| (request.request_id.clone(), request.task_id.clone())),
+        );
         self.limiters.clear();
         for task in &snapshot.tasks {
             if matches!(task.status, 1 | 5) {
@@ -106,6 +115,15 @@ impl QueueOrder {
 
     fn update(&mut self, event: &DaemonEvent, diagnostics: &Diagnostics) -> bool {
         match event {
+            DaemonEvent::SelectionPending(request) => {
+                self.selections
+                    .insert(request.request_id.clone(), request.task_id.clone());
+                diagnostics.task_id.as_ref() == Some(&request.task_id)
+            }
+            DaemonEvent::SelectionResolved { request_id } => self
+                .selections
+                .remove(request_id)
+                .is_some_and(|owner| diagnostics.task_id.as_ref() == Some(&owner)),
             DaemonEvent::TaskRuntimeChanged(runtime) => {
                 let id = &runtime.task_id;
                 let Some(previous) = self.limiters.get_mut(id) else {
@@ -550,8 +568,6 @@ impl Diagnostics {
             DaemonEvent::TasksDeleted { task_ids } => {
                 id.is_some_and(|id| task_ids.iter().any(|item| item == id))
             }
-            DaemonEvent::SelectionPending(request) => Some(request.task_id.as_str()) == id,
-            DaemonEvent::SelectionResolved { .. } => id.is_some(),
             DaemonEvent::ConfigChanged(_)
             | DaemonEvent::TablesReloading { .. }
             | DaemonEvent::SnapshotReplaced(_) => true,
@@ -678,6 +694,7 @@ impl SettingsStore {
         }
         if matches!(event, AgentEvent::DaemonConnectionChanged(false)) {
             self.diagnostic_order.limiters.clear();
+            self.diagnostic_order.selections.clear();
         }
         let queue_changed = matches!(event, AgentEvent::Daemon(event)
             if self.diagnostic_order.update(event, &self.download_diag));
@@ -1696,6 +1713,36 @@ mod tests {
         assert_eq!(state.notice, Some("diagPcMissing"));
         assert!(state.report.is_none());
         assert_eq!(state.task_id.as_deref(), Some("deleted"));
+    }
+
+    #[test]
+    fn interleaved_selections_only_refresh_their_own_task() {
+        use fluxdown_protocol::daemon::{SelectionKind, SelectionOutcome, SelectionRequestDto};
+
+        let request = |task: &str, id: &str| SelectionRequestDto {
+            task_id: task.into(),
+            request_id: id.into(),
+            kind: SelectionKind::Hls { options: vec![] },
+            default_choice: SelectionOutcome::Cancelled,
+            deadline_unix_ms: i64::MAX,
+        };
+        let resolved = |id: &str| DaemonEvent::SelectionResolved {
+            request_id: id.into(),
+        };
+        let mut order = QueueOrder::default();
+        order.replace(&DaemonSnapshot {
+            pending_selections: vec![request("a", "a1"), request("b", "b1")],
+            ..Default::default()
+        });
+        let state = Diagnostics {
+            task_id: Some("a".into()),
+            ..Default::default()
+        };
+        assert!(!order.update(&resolved("b1"), &state));
+        assert!(order.update(&DaemonEvent::SelectionPending(request("a", "a2")), &state));
+        assert!(order.update(&resolved("a2"), &state));
+        assert!(!order.update(&resolved("a2"), &state));
+        assert!(order.update(&resolved("a1"), &state));
     }
 
     #[test]

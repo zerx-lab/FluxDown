@@ -447,6 +447,30 @@ test('environment directory rechecks follow the default directory, not a selecte
   expect(shallowEqual(task, diagnosticContext(state, 'a'))).toBe(true)
 })
 
+test('interleaved resolutions retire only the report that owned the request before reduction', () => {
+  const state = reviewState()
+  const daemon = state.snapshot!.daemon
+  const request = (taskId: string, requestId: string): typeof daemon.pendingSelections[number] => ({
+    taskId, requestId, deadlineUnixMs: 1234, defaultChoice: { kind: 'cancelled' }, kind: { type: 'bt', files: [] },
+  })
+  const resolved = (requestId: string) => ({
+    service: 'agent', event: { type: 'daemon', data: { type: 'selectionResolved', data: { requestId } } },
+  } as const)
+  daemon.pendingSelections = [request('a', 'a1'), request('b', 'b1'), request('a', 'a2')]
+  const a = reviewProjection('a')
+  const b = reviewProjection('b')
+  const changesA = a.watch(a.select(state)!, state)
+  const changesB = b.pending(b.select(state)!, state)
+  daemon.pendingSelections = [daemon.pendingSelections[0]]
+  expect(changesA(resolved('b1'))).toBe(false)
+  expect(changesB(resolved('b1'))).toBe(true)
+  expect(changesA(resolved('a2'))).toBe(true)
+  const fresh = a.watch(a.select(state)!, state)
+  expect(fresh(resolved('a2'))).toBe(false)
+  expect(fresh(resolved('a1'))).toBe(true)
+  expect(reviewInvalidator(diagnosticContext(state)!, [])(resolved('a1'))).toBe(false)
+})
+
 test('selection is bound to the selected task and a unique request, not the first waiting task', () => {
   const state = reviewState()
   const daemon = state.snapshot!.daemon

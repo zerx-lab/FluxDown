@@ -1103,7 +1103,12 @@ pub fn apply_daemon_event(snapshot: &mut DaemonSnapshot, event: &DaemonEvent) {
             merge_webhook_deliveries(&mut snapshot.webhook_deliveries, deliveries);
         }
         DaemonEvent::WebhooksCleared => snapshot.webhook_deliveries.clear(),
-        DaemonEvent::RuntimeStatsChanged(stats) => snapshot.runtime_stats.clone_from(stats),
+        DaemonEvent::RuntimeStatsChanged(stats) => {
+            if snapshot.runtime_stats.download_policy_epoch != stats.download_policy_epoch {
+                snapshot.task_runtime.values_mut().for_each(clear_windows);
+            }
+            snapshot.runtime_stats.clone_from(stats);
+        }
         DaemonEvent::SelectionPending(request) => {
             snapshot
                 .pending_selections
@@ -1801,7 +1806,7 @@ mod tests {
     #[test]
     fn changed_policy_and_live_route_drop_old_windows_without_losing_segments()
     -> Result<(), serde_json::Error> {
-        for path in 0..6 {
+        for path in 0..7 {
             let mut snapshot = super::DaemonSnapshot::default();
             let mut task = sample_task("t", 1)?;
             snapshot.install_tasks(vec![task.clone()]);
@@ -1812,13 +1817,19 @@ mod tests {
             super::apply_daemon_event(&mut snapshot, &DaemonEvent::TaskRuntimeChanged(sample));
             super::apply_daemon_event(&mut snapshot, &DaemonEvent::TaskChanged(task.clone()));
             assert_eq!(snapshot.task_runtime["t"].diagnostic_rates, Some([100; 3]));
-            if path == 5 {
+            if path == 6 {
+                let mut stats = snapshot.runtime_stats.clone();
+                stats.download_policy_epoch = 2;
+                super::apply_daemon_event(&mut snapshot, &DaemonEvent::RuntimeStatsChanged(stats));
+            } else if path == 5 {
                 task.bt_download_limit_bps = 100;
             } else {
                 task.properties.download_limit_bps = 100;
             }
             match path {
-                0 | 5 => super::apply_daemon_event(&mut snapshot, &DaemonEvent::TaskChanged(task)),
+                0 | 5 | 6 => {
+                    super::apply_daemon_event(&mut snapshot, &DaemonEvent::TaskChanged(task))
+                }
                 1 => {
                     super::apply_daemon_event(&mut snapshot, &DaemonEvent::TasksChanged(vec![task]))
                 }

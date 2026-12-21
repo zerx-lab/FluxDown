@@ -3107,6 +3107,7 @@ impl DaemonService {
             total_download_bps: stats.total_download_bps,
             retry_pending_tasks: stats.retry_pending_tasks,
             local_work_count: stats.local_work_count,
+            download_policy_epoch: stats.download_policy_epoch,
             total_upload_bps: stats.total_upload_bps,
             disk_free_bytes: fluxdown_engine::disk_space::available_space_checked(
                 std::path::PathBuf::from(&save_dir),

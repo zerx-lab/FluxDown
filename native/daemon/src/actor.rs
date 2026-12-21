@@ -2291,9 +2291,12 @@ async fn execute_operation(
             download_limit_bytes,
             upload_limit_bytes,
         } => {
-            engine
+            if engine
                 .manager
-                .set_throttle_override(download_limit_bytes, upload_limit_bytes);
+                .set_throttle_override(download_limit_bytes, upload_limit_bytes)
+            {
+                events.download_policy_changed();
+            }
         }
         ActorOperation::ClearConnPolicy => {
             return Ok(ActorResult::ConnPolicy(
