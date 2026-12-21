@@ -1634,6 +1634,7 @@ impl GatewayService {
             };
             revision = revision.max(result.map_err(sync_error_data)?);
         }
+        self.update.preferences_changed();
         to_value(fluxdown_protocol::AgentPreferencesPatchResult { ok: true, revision })
     }
 

@@ -17,6 +17,7 @@
 //! 下载 / 安装中不再重新检查；就绪时照常检查，但只有查到比就绪包更新的版本才取代它，
 //! 失败或同版本保留就绪状态——常驻不重启的机器也能跟上后续发布。
 
+mod auto_download;
 mod automatic;
 mod download;
 pub(crate) mod install;
@@ -40,6 +41,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+pub use self::auto_download::MeteredProbe;
 use self::download::{DownloadError, DownloadSpec, discard_partial, download_verified};
 pub use self::install::InstallTarget;
 pub(crate) use self::member::DOWNLOAD_UNLIMITED;
@@ -79,6 +81,8 @@ pub struct UpdateParts {
     pub member: MemberCredentials,
     /// 安装成功后触发完全退出（带重启语义）。
     pub request_restart: Box<dyn Fn() + Send + Sync>,
+    /// 当前网络是否按流量计费：是则周期检查只提示新版本，不自动下载。
+    pub metered: MeteredProbe,
 }
 
 /// 由宿主语言安装更新的宿主（原生 Android）。
@@ -113,6 +117,7 @@ enum Host {
     Agent {
         events: AgentEventHub,
         request_restart: Box<dyn Fn() + Send + Sync>,
+        metered: MeteredProbe,
     },
     /// 宿主语言执行安装（Android：交给安装程序）。
     Delegated(Arc<dyn UpdateDelegate>),
@@ -244,6 +249,7 @@ impl UpdateService {
             egress,
             member: MemberCredentials::none(),
             request_restart: Box::new(|| {}),
+            metered: Arc::new(|| false),
         })
     }
 
@@ -278,6 +284,7 @@ impl UpdateService {
             Host::Agent {
                 events: parts.events,
                 request_restart: parts.request_restart,
+                metered: parts.metered,
             },
             &parts.data_dir,
             parts.target,
@@ -741,6 +748,7 @@ impl UpdateService {
         core.status.phase = UpdatePhase::Downloading;
         core.status.downloaded_bytes = 0;
         core.status.install_pending = install_now;
+        core.status.auto_download_paused = false;
         core.status.failure = None;
         core.status.error_detail.clear();
         self.commit(&mut core);
@@ -923,6 +931,7 @@ impl UpdateService {
             Host::Agent {
                 events,
                 request_restart,
+                ..
             } => {
                 let work_dir = dir.join("staging");
                 if let Err(error) = self.prepare_install(&candidate, Some(&work_dir)).await {
@@ -1186,38 +1195,7 @@ impl UpdateService {
                 continue;
             }
             due = now + CHECK_INTERVAL;
-            if self.pref(PREF_AUTO_CHECK).and_then(|value| value.as_bool()) == Some(false) {
-                continue;
-            }
-            if self.recovery_required().await {
-                continue;
-            }
-            let channel = self
-                .pref(PREF_CHANNEL)
-                .and_then(|value| value.as_str().map(str::to_owned))
-                .unwrap_or_else(|| "stable".to_owned());
-            let status = match self.check_inner(&channel, true).await {
-                Ok(status) => status,
-                Err(error) => {
-                    tracing::debug!(error = %error, "periodic update check failed");
-                    continue;
-                }
-            };
-            // 下载中取消过、或在提醒窗口「跳过此版本」的版本不再自动下载。
-            let cancelled =
-                self.lock().declined_auto.as_deref() == Some(status.latest_version.as_str());
-            let skipped = self
-                .pref(fluxdown_protocol::update_prompt::SKIPPED_VERSION_KEY)
-                .is_some_and(|value| value.as_str() == Some(status.latest_version.as_str()));
-            let declined = cancelled || skipped;
-            if status.phase == UpdatePhase::Available
-                && status.has_update
-                && status.manual_reason.is_none()
-                && !declined
-                && let Err(error) = self.download().await
-            {
-                tracing::debug!(error = %error, "automatic update download not started");
-            }
+            self.scheduled_check().await;
         }
     }
 }
@@ -1229,6 +1207,13 @@ fn apply_outcome(
     release_page_url: String,
 ) {
     let status = &mut core.status;
+    // 手动检查不改变暂停事实：仍是同一个可一键更新的版本时保留，由下一次自动检查重新判定。
+    status.auto_download_paused &= outcome.has_update
+        && outcome.manual_reason.is_none()
+        && outcome
+            .release
+            .as_ref()
+            .is_some_and(|release| release.version == status.latest_version);
     status.phase = if outcome.has_update {
         UpdatePhase::Available
     } else {
@@ -1292,6 +1277,8 @@ async fn get_text_optional(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use axum::Router;
     use axum::routing::get;
     use fluxdown_protocol::{AgentSnapshot, UpdateInstallKind};
@@ -1312,18 +1299,30 @@ mod tests {
         base: &str,
         manual_reason: Option<UpdateManualReason>,
     ) -> Arc<UpdateService> {
+        let target = InstallTarget {
+            kind: UpdateInstallKind::Docker,
+            component: ReleaseComponent::Desktop,
+            asset_keys: vec!["setup"],
+            manual_reason,
+        };
+        agent_service(dir, current, base, target, Arc::new(|| false))
+    }
+
+    fn agent_service(
+        dir: &Path,
+        current: &str,
+        base: &str,
+        target: InstallTarget,
+        metered: MeteredProbe,
+    ) -> Arc<UpdateService> {
         let parts = UpdateParts {
             events: AgentEventHub::new(AgentSnapshot::default()),
             data_dir: dir.to_path_buf(),
-            target: InstallTarget {
-                kind: UpdateInstallKind::Docker,
-                component: ReleaseComponent::Desktop,
-                asset_keys: vec!["setup"],
-                manual_reason,
-            },
+            target,
             egress: Egress::system_default(),
             member: MemberCredentials::none(),
             request_restart: Box::new(|| {}),
+            metered,
         };
         Arc::new(UpdateService::with_version(
             parts,
@@ -1479,6 +1478,136 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// 可一键更新到 2.0.0 的 agent 宿主，网络计费状态由返回的开关控制。
+    async fn metered_service(
+        dir: &Path,
+        version: Arc<Mutex<&'static str>>,
+    ) -> (Arc<UpdateService>, Arc<AtomicBool>) {
+        let base = mobile_site_live(version, Arc::default()).await;
+        let metered = Arc::new(AtomicBool::new(true));
+        let probe = metered.clone();
+        let service = agent_service(
+            dir,
+            "1.0.0",
+            &base,
+            InstallTarget::android(&["arm64-v8a".to_owned()], None),
+            Arc::new(move || probe.load(Ordering::SeqCst)),
+        );
+        (service, metered)
+    }
+
+    fn set_preferences(service: &UpdateService, values: serde_json::Value) {
+        let mut prefs = events(service).inspect(|snapshot| snapshot.preferences.clone());
+        prefs.values = serde_json::from_value(values).unwrap();
+        events(service).publish(AgentEvent::PreferencesChanged(prefs));
+        service.preferences_changed();
+    }
+
+    #[tokio::test]
+    async fn scheduled_check_downloads_on_unmetered_network() {
+        let dir = temp_dir();
+        let (service, metered) = metered_service(&dir, Arc::new(Mutex::new("2.0.0"))).await;
+        metered.store(false, Ordering::SeqCst);
+        service.scheduled_check().await;
+        let status = wait_phase(&service, UpdatePhase::Ready).await;
+        assert!(!status.auto_download_paused);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn metered_network_only_announces_until_a_later_unmetered_check() {
+        let dir = temp_dir();
+        let (service, metered) = metered_service(&dir, Arc::new(Mutex::new("2.0.0"))).await;
+        service.scheduled_check().await;
+        let status = service.status();
+        assert_eq!(status.phase, UpdatePhase::Available);
+        assert!(status.has_update && status.auto_download_paused);
+        assert_eq!(status.latest_version, "2.0.0");
+        assert_eq!(
+            events(&service).inspect(|snapshot| snapshot.update.clone()),
+            status,
+            "clients see the paused notice"
+        );
+        assert!(!dir.join("updates").exists(), "nothing was downloaded");
+
+        // 手动检查从不自动下载，也不抹掉暂停提示。
+        metered.store(false, Ordering::SeqCst);
+        let status = service.check("stable").await.unwrap();
+        assert_eq!(status.phase, UpdatePhase::Available);
+        assert!(status.auto_download_paused);
+
+        service.scheduled_check().await;
+        let status = wait_phase(&service, UpdatePhase::Ready).await;
+        assert!(!status.auto_download_paused);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn user_can_still_download_on_metered_network() {
+        let dir = temp_dir();
+        let (service, _metered) = metered_service(&dir, Arc::new(Mutex::new("2.0.0"))).await;
+        service.scheduled_check().await;
+        assert!(service.status().auto_download_paused);
+        let status = service.download().await.unwrap();
+        assert_eq!(status.phase, UpdatePhase::Downloading);
+        assert!(!status.auto_download_paused);
+        wait_phase(&service, UpdatePhase::Ready).await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn versions_the_user_declined_are_not_reported_as_paused() {
+        let dir = temp_dir();
+        let version = Arc::new(Mutex::new("2.0.0"));
+        let (service, metered) = metered_service(&dir, version.clone()).await;
+        let skipped = fluxdown_protocol::update_prompt::SKIPPED_VERSION_KEY;
+
+        for declined in [
+            serde_json::json!({ (skipped): "2.0.0" }),
+            serde_json::json!({ (PREF_AUTO_CHECK): false }),
+        ] {
+            set_preferences(&service, serde_json::json!({}));
+            service.scheduled_check().await;
+            assert!(service.status().auto_download_paused);
+            set_preferences(&service, declined);
+            assert!(!service.status().auto_download_paused, "cleared at once");
+            service.scheduled_check().await;
+            assert!(!service.status().auto_download_paused);
+        }
+
+        // 取消过下载的版本：不计费网络下也不再自动下载，更高版本恢复。
+        set_preferences(&service, serde_json::json!({}));
+        service.lock().declined_auto = Some("2.0.0".to_owned());
+        service.scheduled_check().await;
+        assert!(!service.status().auto_download_paused);
+        metered.store(false, Ordering::SeqCst);
+        service.scheduled_check().await;
+        assert_eq!(service.status().phase, UpdatePhase::Available);
+        *version.lock().unwrap() = "2.1.0";
+        metered.store(true, Ordering::SeqCst);
+        service.scheduled_check().await;
+        assert!(service.status().auto_download_paused, "newer version");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_only_installs_are_not_reported_as_paused() {
+        let dir = temp_dir();
+        let base = site("2.0.0").await;
+        let target = InstallTarget {
+            kind: UpdateInstallKind::Docker,
+            component: ReleaseComponent::Desktop,
+            asset_keys: vec!["setup"],
+            manual_reason: Some(UpdateManualReason::ManagedPackage),
+        };
+        let service = agent_service(&dir, "1.0.0", &base, target, Arc::new(|| true));
+        service.scheduled_check().await;
+        let status = service.status();
+        assert_eq!(status.phase, UpdatePhase::Available);
+        assert!(!status.auto_download_paused);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     async fn serve(app: Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1517,8 +1646,9 @@ mod tests {
         (Arc::new(service), delegate)
     }
 
+    /// 上限留足 10 秒：繁忙的 CI 上一次本机下载可能超过 2 秒。
     async fn wait_phase(service: &UpdateService, phase: UpdatePhase) -> UpdateStatusDto {
-        for _ in 0..200 {
+        for _ in 0..1000 {
             let status = service.status();
             if status.phase == phase {
                 return status;
