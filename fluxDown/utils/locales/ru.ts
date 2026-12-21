@@ -193,6 +193,9 @@ const ru: Record<MessageKey, string> = {
   "notify.browserDownloadDoneTitle": "Скачано браузером",
   "notify.browserDownloadDoneDetail":
     "Файл {name} сохранён браузером (FluxDown скрывает панель загрузок браузера). Нажмите, чтобы показать в папке",
+  "notify.browserDownloadUiRestoreFailed": "Browser download UI could not be restored",
+  "notify.browserDownloadUiRestoreFailedDetail":
+    "Another extension may be hiding the download UI. Open Downloads from the browser menu to view your downloads.",
   "browserNotice.hint": "Скачано браузером (FluxDown скрывает панель загрузок браузера)",
   "browserNotice.showInFolder": "Показать в папке",
   "notify.videoSourceUnavailableTitle": "Это видео/аудио нельзя скачать",
@@ -582,6 +585,10 @@ const ru: Record<MessageKey, string> = {
   "options.intercept.hintSmart": "Решает совместно по имени файла, типу и размеру",
   "options.intercept.hintAll": "Перехватывать каждую загрузку (кроме сайтов со значением «Не перехватывать»)",
   "options.intercept.localDownloadHint": "Файлы, сгенерированные внутри браузера (ссылки blob:/data:, потоки service worker), перехватить нельзя — их скачает браузер",
+  "options.intercept.archiveBlobData": "Automatically archive blob: and data: downloads",
+  "options.intercept.archiveBlobDataDesc": "The local desktop app moves these files to the FluxDown save folder and removes them from browser download history. Turn off to keep the files where the browser saved them and retain their history.",
+  "options.intercept.keepBrowserUi": "Keep the browser download UI visible",
+  "options.intercept.keepBrowserUiDesc": "Keep the browser’s download button and prompts visible during interception so you can review warnings, including those for non-HTTPS downloads.",
   "options.intercept.magnet": "Перехватывать магнит-ссылки",
   "options.intercept.magnetHint": "В выключенном состоянии магнит-ссылки уходят системному обработчику по умолчанию (например, qBittorrent)",
   "options.intercept.bypassKey": "Клавиша обхода перехвата",

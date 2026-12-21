@@ -193,6 +193,9 @@ const en: Record<MessageKey, string> = {
   "notify.browserDownloadDoneTitle": "Downloaded by Browser",
   "notify.browserDownloadDoneDetail":
     "{name} was saved by the browser (FluxDown hides the browser download bar). Click to show in folder",
+  "notify.browserDownloadUiRestoreFailed": "Browser download UI could not be restored",
+  "notify.browserDownloadUiRestoreFailedDetail":
+    "Another extension may be hiding the download UI. Open Downloads from the browser menu to view your downloads.",
   "browserNotice.hint": "Downloaded by the browser (FluxDown hides the browser download bar)",
   "browserNotice.showInFolder": "Show in folder",
   "notify.videoSourceUnavailableTitle": "Cannot Download This Video/Audio",
@@ -581,7 +584,11 @@ const en: Record<MessageKey, string> = {
   "options.intercept.modeAll": "Intercept All",
   "options.intercept.hintSmart": "Decide using file name, type and size together",
   "options.intercept.hintAll": "Intercept every download (except sites set to \"Don't intercept\")",
-  "options.intercept.localDownloadHint": "Files generated inside the browser (blob:/data: links, service-worker streamed downloads) can't be taken over and use the browser download",
+  "options.intercept.localDownloadHint": "The browser saves files from blob: and data: links and service worker streams.",
+  "options.intercept.archiveBlobData": "Automatically archive blob: and data: downloads",
+  "options.intercept.archiveBlobDataDesc": "The local desktop app moves these files to the FluxDown save folder and removes them from browser download history. Turn off to keep the files where the browser saved them and retain their history.",
+  "options.intercept.keepBrowserUi": "Keep the browser download UI visible",
+  "options.intercept.keepBrowserUiDesc": "Keep the browser’s download button and prompts visible during interception so you can review warnings, including those for non-HTTPS downloads.",
   "options.intercept.magnet": "Take Over Magnet Links",
   "options.intercept.magnetHint": "When off, magnet links go to the system default handler (e.g. qBittorrent)",
   "options.intercept.bypassKey": "Skip Takeover Key",
