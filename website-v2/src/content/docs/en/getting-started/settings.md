@@ -277,7 +277,7 @@ Tabs: **Plugins**, **Site Defaults** (appears only when a site has a saved defau
 |---|---|---|
 | **Current Version**, **Protocol version** | Read-only. | - |
 | **Update Channel** | **Stable** or **Frontier** (preview). | Stable |
-| **Auto Check for Updates** | Check for updates automatically. | On |
+| **Auto Check for Updates** | Check for updates automatically and download them in the background. On Windows and Linux desktops, a metered connection pauses the download: you still see the new version and can download it yourself. | On |
 | **Silent Automatic Updates** | Install updates only when every desktop window is closed and no downloads or seeding are active, without administrator prompts; restarts background services only. Needs automatic checking. | Off |
 | **Check for Updates** | Check now. | - |
 | **Host Log Level** | Log verbosity: Auto, Debug, Info, Warn, Error. Shown when the host reports it. | - |
