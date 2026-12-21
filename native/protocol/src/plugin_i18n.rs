@@ -22,27 +22,31 @@ impl MarketEntryDto {
     #[must_use]
     pub fn localized(&self, locale: &str) -> Cow<'_, Self> {
         let mut result = Cow::Borrowed(self);
+        if self.localizations.is_empty() {
+            return result;
+        }
+        let mut name = None;
+        let mut description = None;
         for candidate in locale_candidates(locale) {
-            let Some(text) = self
+            let Some((_, text)) = self
                 .localizations
                 .iter()
                 .find(|(key, _)| key.eq_ignore_ascii_case(&candidate))
-                .map(|(_, text)| text)
             else {
                 continue;
             };
-            if let Some(name) = text.name.as_deref().filter(|s| !s.trim().is_empty())
-                && result.name == self.name
-                && name != self.name
-            {
-                result.to_mut().name = name.to_owned();
+            name = name.or_else(|| text.name.as_deref().filter(|s| !s.trim().is_empty()));
+            description = description
+                .or_else(|| text.description.as_deref().filter(|s| !s.trim().is_empty()));
+            if name.is_some() && description.is_some() {
+                break;
             }
-            if let Some(description) = text.description.as_deref().filter(|s| !s.trim().is_empty())
-                && result.description == self.description
-                && description != self.description
-            {
-                result.to_mut().description = description.to_owned();
-            }
+        }
+        if let Some(name) = name.filter(|&s| s != self.name) {
+            result.to_mut().name = name.to_owned();
+        }
+        if let Some(description) = description.filter(|&s| s != self.description) {
+            result.to_mut().description = description.to_owned();
         }
         result
     }
@@ -178,7 +182,9 @@ mod tests {
             "contentHash": "sha256:00", "name": "Original", "description": "Original description",
             "localizations": {
                 "ru": { "name": "Название", "description": "Описание" },
-                "ru-RU": { "name": " " }
+                "ru-RU": { "name": " " },
+                "ru-KZ": { "name": "Original", "description": "Original description" },
+                "zh-TW": { "name": "繁體", "description": " " }
             }
         }))
         .unwrap();
@@ -187,6 +193,12 @@ mod tests {
         assert_eq!(display.description, "Описание");
         assert_eq!(display.plugin_id, entry.plugin_id);
         assert_eq!(entry.localized("de").name, "Original");
+        assert!(matches!(entry.localized("ru-KZ"), Cow::Borrowed(_)));
+        let mut unnamed = entry;
+        unnamed.name.clear();
+        let display = unnamed.localized("zh_Hant_HK");
+        assert_eq!(display.name, "繁體");
+        assert_eq!(display.description, "Original description");
     }
 
     fn field() -> SettingFieldDto {

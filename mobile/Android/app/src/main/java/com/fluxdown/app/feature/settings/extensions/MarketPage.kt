@@ -263,7 +263,8 @@ private fun MarketDetailSheet(
     onDismiss: () -> Unit,
 ) {
     val locale = LocalConfiguration.current.locales[0].toLanguageTag()
-    val shown = rememberLastNonNull(entry)?.localized(locale)
+    val original = rememberLastNonNull(entry)
+    val shown = original?.localized(locale)
     FluxPortal {
         FluxSheet(
             visible = entry != null,
@@ -274,16 +275,16 @@ private fun MarketDetailSheet(
                 if (shown != null) FluxSheetHeader(title = shown.displayName, subtitle = "v${shown.version}", onClose = onDismiss)
             },
             footer = {
-                if (shown != null) {
-                    val installed = plugins.firstOrNull { it.identity == shown.pluginId }
-                    val action = PluginMarket.action(shown, installed)
-                    val pending = shown.pluginId in model.marketPending
+                if (original != null) {
+                    val installed = plugins.firstOrNull { it.identity == original.pluginId }
+                    val action = PluginMarket.action(original, installed)
+                    val pending = original.pluginId in model.marketPending
                     FluxSheetFooter {
                         FluxButton(str(R.string.close), onClick = onDismiss, modifier = Modifier.weight(1f))
                         if (action == MarketAction.Install || action == MarketAction.Update || pending) {
                             FluxButton(
                                 str(actionTitle(action, pending)),
-                                onClick = { model.requestInstall(env, shown, installed) },
+                                onClick = { model.requestInstall(env, original, installed) },
                                 modifier = Modifier.weight(1f),
                                 variant = ButtonVariant.Primary,
                                 loading = pending,

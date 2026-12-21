@@ -244,8 +244,26 @@ data class MarketEntry(
     val displayName: String get() = name.ifEmpty { pluginId }
 
     fun localized(locale: String): MarketEntry {
+        if (localizations.isEmpty()) return this
         val language = locale.trim().replace('_', '-').lowercase(Locale.ROOT)
-        val candidates = listOf(language, language.substringBefore('-'), "en")
+        val candidates = buildSet {
+            val chinese = language.substringBefore('-') == "zh"
+            var parent = language
+            while (parent.isNotEmpty() && (!chinese || parent != "zh")) {
+                add(parent)
+                parent = parent.substringBeforeLast('-', "")
+            }
+            if (chinese) {
+                val parts = language.split('-')
+                when (parts.firstOrNull { it == "hans" || it == "hant" } ?: parts.getOrNull(1)) {
+                    "hant", "tw", "hk", "mo" -> addAll(listOf("zh-hant", "zh-tw", "zh"))
+                    "hans", "cn", "sg" -> addAll(listOf("zh-hans", "zh-cn", "zh"))
+                    null -> addAll(listOf("zh", "zh-hans", "zh-cn"))
+                    else -> add("zh")
+                }
+            }
+            add("en")
+        }
         val texts = candidates.mapNotNull { candidate ->
             localizations.entries.firstOrNull { it.key.equals(candidate, ignoreCase = true) }?.value
         }

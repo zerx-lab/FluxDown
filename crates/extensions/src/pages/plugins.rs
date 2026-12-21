@@ -941,14 +941,9 @@ impl ExtensionsView {
             stale,
             ..
         } = frame;
-        let display = entry.localized(translator.locale());
-        let name = if entry.name.is_empty() {
-            entry.plugin_id.clone()
-        } else {
-            display.name.clone()
-        };
-        let yanked = yanked_label(translator, &entry.yanked);
         let detail = PluginDetail::from_market(entry, translator);
+        let name = detail.name.clone();
+        let yanked = yanked_label(translator, &entry.yanked);
         let detail_translator = translator.clone();
         let install_key = match (action, pending) {
             (MarketAction::Install, false) => "marketInstallButton",
@@ -993,7 +988,7 @@ impl ExtensionsView {
                         &entry.homepage,
                         frame,
                     ),
-                    row_description(("market-desc", index), &display.description, frame),
+                    row_description(("market-desc", index), &detail.description, frame),
                     frame,
                 )
                 .when_some(expiry, |this, text| this.child(ui::meta_text(text, frame))),
@@ -1351,10 +1346,11 @@ impl ExtensionsView {
         cx: &mut Context<Self>,
     ) {
         let translator = self.translator.read(cx);
-        let name = if entry.name.is_empty() {
-            entry.plugin_id.clone()
+        let display = entry.localized(translator.locale());
+        let name = if display.name.is_empty() {
+            &entry.plugin_id
         } else {
-            entry.name.clone()
+            &display.name
         };
         let (title_key, body_key, ok_key) = if op == PluginOp::Update {
             (
@@ -1370,7 +1366,7 @@ impl ExtensionsView {
             )
         };
         let request = ConsentRequest {
-            title: translator.text_with(title_key, &[("name", &name)]).into(),
+            title: translator.text_with(title_key, &[("name", name)]).into(),
             intro: {
                 let mut intro = translator
                     .text_with(body_key, &[("version", &entry.version)])

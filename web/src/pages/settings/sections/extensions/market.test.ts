@@ -4,8 +4,10 @@ import {
   MARKET_MAX_AGE_MS,
   beginPrivateLoad,
   failedPrivateLoad,
+  filterMarket,
   installedVersionYanked,
   latestPerPlugin,
+  localizedMarketEntry,
   marketAction,
   marketNeedsLoad,
   permissionsToConfirm,
@@ -33,6 +35,20 @@ function pluginFrom(identity: string, version: string, source: string): PluginDt
 }
 
 describe('market logic', () => {
+  test('市场按字段回退，保留与原名相同的译名，跨语言搜索不改变安装身份', () => {
+    const item = {
+      ...entry('author@plugin', '1.0.0', 1), name: 'Original', description: '', author: '',
+      localizations: {
+        'zh-TW': { name: 'Original', description: '  ' },
+        zh: { name: '中文', description: '说明' },
+        ru: { name: 'Название' },
+      },
+    }
+    expect(localizedMarketEntry(item, 'zh_Hant_HK')).toMatchObject({ name: 'Original', description: '说明' })
+    expect(localizedMarketEntry({ ...item, name: '' }, 'ru-RU').name).toBe('Название')
+    expect(filterMarket([item], 'НАЗВАНИЕ')[0]).toBe(item)
+  })
+
   test('latestPerPlugin：取最新可安装版本，撤回版本让位，保持首次出现顺序', () => {
     const list = latestPerPlugin([
       entry('a', '1.0.0', 1),

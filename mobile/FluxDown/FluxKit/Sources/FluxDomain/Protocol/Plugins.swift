@@ -313,18 +313,40 @@ public struct MarketEntry: Codable, Sendable, Hashable, Identifiable {
     public var displayName: String { name.isEmpty ? pluginId : name }
 
     public func localized(_ locale: String) -> MarketEntry {
+        guard !localizations.isEmpty else { return self }
         let language = locale.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "_", with: "-").lowercased()
-        let candidates = [language, String(language.split(separator: "-").first ?? ""), "en"]
-        let texts = candidates.compactMap { candidate in
-            localizations.first { $0.key.lowercased() == candidate }?.value
+        let parts = language.split(separator: "-", omittingEmptySubsequences: false)
+        var candidates = parts.indices.reversed().compactMap { index -> String? in
+            let parent = parts.prefix(index + 1).joined(separator: "-")
+            return parent.isEmpty || parent == "zh" ? nil : parent
         }
+        if parts.first == "zh" {
+            let script = parts.dropFirst().first { $0 == "hant" || $0 == "hans" }
+            let aliases: [String]
+            switch (script, parts.dropFirst().first) {
+            case ("hant", _), (nil, "tw"), (nil, "hk"), (nil, "mo"): aliases = ["zh-hant", "zh-tw", "zh"]
+            case ("hans", _), (nil, "cn"), (nil, "sg"): aliases = ["zh-hans", "zh-cn", "zh"]
+            case (nil, nil): aliases = ["zh", "zh-hans", "zh-cn"]
+            default: aliases = ["zh"]
+            }
+            for alias in aliases where !candidates.contains(alias) { candidates.append(alias) }
+        }
+        if !candidates.contains("en") { candidates.append("en") }
         func nonblank(_ value: String?) -> String? {
             value.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         }
+        var translatedName: String?
+        var translatedDescription: String?
+        for candidate in candidates {
+            guard let text = localizations.first(where: { $0.key.lowercased() == candidate })?.value else { continue }
+            translatedName = translatedName ?? nonblank(text.name)
+            translatedDescription = translatedDescription ?? nonblank(text.description)
+            if translatedName != nil, translatedDescription != nil { break }
+        }
         var result = self
-        result.name = texts.compactMap { nonblank($0.name) }.first ?? name
-        result.description = texts.compactMap { nonblank($0.description) }.first ?? description
+        result.name = translatedName ?? name
+        result.description = translatedDescription ?? description
         return result
     }
     /// 引擎只安装 `yanked == "none"` 的条目。
