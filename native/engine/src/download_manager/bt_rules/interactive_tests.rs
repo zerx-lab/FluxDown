@@ -98,6 +98,10 @@ struct Fixture {
 
 impl Fixture {
     async fn start(rules: bool) -> Self {
+        Self::create(rules, false).await
+    }
+
+    async fn create(rules: bool, import: bool) -> Self {
         let work = tempfile::tempdir().expect("BT test directory");
         let content = work.path().join("pair");
         std::fs::create_dir(&content).expect("source directory");
@@ -142,6 +146,8 @@ impl Fixture {
             .create_task(NewTaskSpec {
                 save_dir: save.to_string_lossy().into_owned(),
                 torrent_file_bytes: torrent.to_vec(),
+                bt_rule_import: import,
+                unattended_selection: import,
                 ..Default::default()
             })
             .await
@@ -165,18 +171,18 @@ impl Fixture {
             .expect("BT dialog withdrawn before answer");
     }
 
-    async fn dispatch(&mut self) -> TaskDonePhase {
+    async fn dispatch(&mut self) -> TaskDone {
         let event = timeout(DEADLINE, self.events.recv())
             .await
             .expect("BT worker did not report back")
             .expect("task event channel closed");
         assert_eq!(event.task_id, self.id);
         self.manager.on_task_done(&event).await;
-        event.phase
+        event
     }
 
     async fn finish(&mut self) {
-        while !matches!(self.dispatch().await, TaskDonePhase::Finished) {}
+        while !self.dispatch().await.is_terminal() {}
     }
 
     async fn assert_unconfirmed(&self, status: i32, pending: bool) {
@@ -196,14 +202,60 @@ async fn resume_between_cancelled_decision_and_finished_reopens_the_picker() {
     let mut f = Fixture::start(true).await;
     f.answer(BtFileChoice::default()).await;
     assert!(matches!(
-        f.dispatch().await,
+        f.dispatch().await.phase,
         TaskDonePhase::BtRuleDecision(_)
     ));
     f.assert_unconfirmed(2, true).await;
     f.manager.resume_task(&f.id).await;
     f.assert_unconfirmed(2, true).await;
-    assert!(matches!(f.dispatch().await, TaskDonePhase::Finished));
+    assert!(matches!(f.dispatch().await.phase, TaskDonePhase::Finished));
 
+    f.answer(BtFileChoice::default()).await;
+    f.finish().await;
+    f.assert_unconfirmed(2, true).await;
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejection_can_be_retried_before_finished_is_consumed() {
+    let mut f = Fixture::create(true, true).await;
+    assert!(matches!(
+        f.dispatch().await.phase,
+        TaskDonePhase::BtRuleDecision(_)
+    ));
+    let receipt = f.manager.bt_rule_rejection(&f.id).await.unwrap();
+    assert_eq!(receipt, Some((1, "bt_rule_no_match")));
+    assert!(f.manager.retry_bt_rule_import(&f.id, 1).await.unwrap());
+    assert!(!f.manager.retry_bt_rule_import(&f.id, 1).await.unwrap());
+    f.assert_unconfirmed(2, true).await;
+    assert!(matches!(f.dispatch().await.phase, TaskDonePhase::Finished));
+    f.finish().await;
+    assert_eq!(
+        f.manager.bt_rule_rejection(&f.id).await.unwrap(),
+        Some((2, "bt_rule_no_match"))
+    );
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn pause_and_resume_win_over_an_unconsumed_directory_failure() {
+    let mut f = Fixture::start(true).await;
+    let blocked = f.work.path().join("not-a-directory");
+    std::fs::write(&blocked, b"file").unwrap();
+    f.answer(BtFileChoice {
+        indices: vec![1],
+        save_dir: Some(blocked.to_string_lossy().into_owned()),
+        ..Default::default()
+    })
+    .await;
+    // Hold the result at the actor boundary: the mkdir error is already
+    // in flight, so even a final worker-side token check cannot prevent it.
+    let failure = timeout(DEADLINE, f.events.recv()).await.unwrap().unwrap();
+    assert!(matches!(&failure.phase, TaskDonePhase::BtFailed(_)));
+    f.manager.pause_task(&f.id).await;
+    f.manager.resume_task(&f.id).await;
+    f.assert_unconfirmed(2, true).await;
+    f.manager.on_task_done(&failure).await;
     f.answer(BtFileChoice::default()).await;
     f.finish().await;
     f.assert_unconfirmed(2, true).await;
@@ -256,7 +308,7 @@ async fn zero_matches_cancel_and_empty_answer_pause_until_manual_subset() {
     })
     .await;
     assert!(matches!(
-        f.dispatch().await,
+        f.dispatch().await.phase,
         TaskDonePhase::BtRuleDecision(_)
     ));
     f.manager.pause_task(&f.id).await;
@@ -280,7 +332,7 @@ async fn directory_change_publishes_committed_location_before_staging() {
     })
     .await;
     assert!(matches!(
-        f.dispatch().await,
+        f.dispatch().await.phase,
         TaskDonePhase::BtRuleDecision(_)
     ));
     let task = f.manager.db.load_task_by_id(&f.id).await.unwrap().unwrap();
@@ -314,7 +366,7 @@ async fn future_snapshot_never_unpauses_a_cached_handle_for_seeding() {
     })
     .await;
     assert!(matches!(
-        f.dispatch().await,
+        f.dispatch().await.phase,
         TaskDonePhase::BtRuleDecision(_)
     ));
     let bt = f.manager.bt_session.clone().unwrap();

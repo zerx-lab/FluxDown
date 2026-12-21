@@ -94,11 +94,10 @@ pub(super) fn new_state(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "bt"))]
+pub(super) use runtime::test_decision;
 #[cfg(feature = "bt")]
-use runtime::admission;
-#[cfg(feature = "bt")]
-pub(super) use runtime::{Admission, Decision, run};
+pub(super) use runtime::{Admission, Decision, admission, run};
 
 #[cfg(feature = "bt")]
 mod runtime {
@@ -241,6 +240,14 @@ mod runtime {
         submission: Mutex<Option<Submission>>,
     }
 
+    #[cfg(test)]
+    pub(in crate::download_manager) fn test_decision() -> Box<Decision> {
+        Box::new(Decision {
+            before: String::new(),
+            submission: Mutex::new(None),
+        })
+    }
+
     #[derive(Debug)]
     struct Submission {
         identity: Identity,
@@ -316,7 +323,12 @@ mod runtime {
             id: &str,
             expected_revision: u64,
         ) -> Result<bool, DbError> {
-            if self.active_tasks.contains_key(id) || self.pending_pauses.contains_key(id) {
+            if self.pending_pauses.contains_key(id)
+                || self
+                    .active_tasks
+                    .get(id)
+                    .is_some_and(|entry| !entry.is_bt || entry.token.is_cancelled())
+            {
                 return Ok(false);
             }
             let Some(raw) = self.import_state(id).await? else {
@@ -342,8 +354,35 @@ mod runtime {
             if changed != 1 {
                 return Ok(false);
             }
+            // A rejected decision is durable before Finished reaches the actor.
+            // Only the winner of the receipt CAS can park that worker and queue
+            // a resume; without a retry, normal failure notifications still run.
+            self.park_bt_decision(id).await;
             self.resume_task(id).await;
             Ok(true)
+        }
+
+        async fn park_bt_decision(&mut self, id: &str) {
+            let Some((key, entry)) = self.active_tasks.remove_entry(id) else {
+                return;
+            };
+            self.pending_pauses.insert(
+                key,
+                PendingPause {
+                    stop: PendingStop::Paused,
+                    generation: entry.generation,
+                    handle: entry.handle,
+                    hls_discard: entry.hls_discard,
+                    notify: false,
+                    resume_requested: false,
+                    queue_id: entry.queue_id,
+                    is_bt: entry.is_bt,
+                },
+            );
+            if self.priority_task_id.as_deref() == Some(id) {
+                self.clear_priority().await;
+            }
+            self.sync_queue_occupancy();
         }
 
         pub(in crate::download_manager) async fn commit_bt_rule(
@@ -376,27 +415,8 @@ mod runtime {
                 // The worker is waiting for this acknowledgement and cannot
                 // write payload data. Transfer its join handle before replying;
                 // Finished publishes the pause and replays any intervening resume.
-                if stored.is_ok()
-                    && submission.choice.is_none()
-                    && let Some((key, entry)) = self.active_tasks.remove_entry(id)
-                {
-                    self.pending_pauses.insert(
-                        key,
-                        PendingPause {
-                            stop: PendingStop::Paused,
-                            generation,
-                            handle: entry.handle,
-                            hls_discard: entry.hls_discard,
-                            notify: false,
-                            resume_requested: false,
-                            queue_id: entry.queue_id,
-                            is_bt: entry.is_bt,
-                        },
-                    );
-                    if self.priority_task_id.as_deref() == Some(id) {
-                        self.clear_priority().await;
-                    }
-                    self.sync_queue_occupancy();
+                if stored.is_ok() && submission.choice.is_none() {
+                    self.park_bt_decision(id).await;
                 }
                 stored.map(|accepted| if accepted { submission.choice } else { None })
             } else {
@@ -526,33 +546,34 @@ mod runtime {
         snapshot: &mut Snapshot,
     ) -> Result<Resolved, DownloadError> {
         p.db.update_task_status(&p.task_id, 5, "").await?;
-        let (metadata, discovery) = match &p.torrent_source {
-            TorrentSource::TorrentFileBytes(bytes) => (
+        let (metadata, discovery) = match &mut p.torrent_source {
+            TorrentSource::TorrentFileBytes(bytes) => {
                 // BEP 9 may supply only info, already validated against the magnet.
-                match cached {
-                    Some(metadata) => metadata,
-                    None => inspect(bytes, None).map_err(DownloadError::Other)?,
-                },
-                Discovery::default(),
-            ),
-            TorrentSource::Magnet(url) => {
+                let metadata = if let Some(metadata) = cached {
+                    metadata
+                } else {
+                    let owned = std::mem::take(bytes);
+                    let (original, metadata) = tokio::task::spawn_blocking(move || {
+                        let metadata = inspect(&owned, None)?;
+                        Ok::<_, String>((owned, metadata))
+                    })
+                    .await
+                    .map_err(|error| DbError::Io(error.into()))?
+                    .map_err(DownloadError::Other)?;
+                    *bytes = original;
+                    metadata
+                };
+                (metadata, Discovery::default())
+            }
+            TorrentSource::Magnet(_) => {
                 snapshot.result = Outcome::Discovering;
                 let guarded = serde_json::to_string(snapshot).map_err(invalid)?;
                 transition_probe(&p.db, &p.task_id, before, &guarded).await?;
-                let (bytes, discovery) = match rule_discovery::discover(p).await {
+                let (bytes, metadata, discovery) = match rule_discovery::discover(p).await {
                     Ok(result) => result,
                     Err(error) => {
                         transition_probe(&p.db, &p.task_id, &guarded, before).await?;
                         return Err(error);
-                    }
-                };
-                // Malformed lookup results have not established any private
-                // identity; restore the ordinary pending state before reporting.
-                let metadata = match inspect(&bytes, Some(url)) {
-                    Ok(metadata) => metadata,
-                    Err(error) => {
-                        transition_probe(&p.db, &p.task_id, &guarded, before).await?;
-                        return Err(DownloadError::Other(error));
                     }
                 };
                 let metadata =
@@ -582,8 +603,16 @@ mod runtime {
             &mut snapshot,
         )
         .await?;
+        let (resolved, indices) = tokio::task::spawn_blocking(move || {
+            let indices = snapshot.policy.suggested(&resolved.metadata.files);
+            (resolved, indices)
+        })
+        .await
+        .map_err(|error| DbError::Io(error.into()))?;
+        if p.cancel_token.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
         let files = &resolved.metadata.files;
-        let indices = snapshot.policy.suggested(files);
         let choice = if snapshot.import {
             Some(BtFileChoice {
                 indices,
@@ -619,8 +648,16 @@ mod runtime {
                             if *dir == bt_downloader::normalize_save_dir(&p.save_dir) {
                                 choice.save_dir = None;
                             } else {
-                                bt_downloader::prepare_selection_dir(&p.task_id, &p.save_dir, dir)
-                                    .await?;
+                                let prepared = bt_downloader::prepare_selection_dir(
+                                    &p.task_id,
+                                    &p.save_dir,
+                                    dir,
+                                )
+                                .await;
+                                if p.cancel_token.is_cancelled() {
+                                    return Err(DownloadError::Cancelled);
+                                }
+                                prepared?;
                             }
                         }
                         Some(choice)

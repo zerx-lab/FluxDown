@@ -52,6 +52,65 @@ async fn confirmed_magnet_reuses_verified_bytes_but_still_rejects_unsafe_metadat
     db.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_recheck_uses_only_matching_database_magnet_metadata() {
+    use super::super::tests::{bt_test_config, bt_test_manager};
+
+    let work = tempfile::tempdir().unwrap();
+    let database = crate::db::sqlite_url(&work.path().join("tasks.db"));
+    let db = Db::connect(&database).await.unwrap();
+    let bytes =
+        b"d4:infod6:lengthi1e4:name5:a.mkv12:piece lengthi16384e6:pieces20:01234567890123456789ee";
+    let hash = librqbit::torrent_from_bytes(bytes)
+        .unwrap()
+        .info_hash
+        .as_string();
+    let policy = Policy::parse(r#"{"enabled":true,"includeExtensions":["mkv"],"excludeExtensions":[],"minSizeMiB":0,"keepSubtitles":true}"#).unwrap();
+    let mut snapshot: Snapshot =
+        serde_json::from_str(&new_state(Some(&policy), false).unwrap()).unwrap();
+    snapshot.result = Outcome::Selected;
+    snapshot.verified = Some(super::Identity {
+        v1: Some(hash.clone()),
+        v2: None,
+    });
+    for (id, xt) in [("wrong", "ab".repeat(20)), ("cold", hash)] {
+        sqlx::query("INSERT INTO tasks (id,url,file_name,save_dir,created_at,status,bt_rule_state,bt_selected_files) VALUES ($1,$2,'a.mkv',$3,'2026-01-01',2,$4,'0')")
+            .bind(id)
+            .bind(format!("magnet:?xt=urn:btih:{xt}"))
+            .bind(work.path().to_string_lossy().as_ref())
+            .bind(serde_json::to_string(&snapshot).unwrap())
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.save_torrent_file_bytes(id, bytes).await.unwrap();
+    }
+    db.close().await;
+
+    let db = Db::connect(&database).await.unwrap();
+    let port = std::net::TcpListener::bind(("0.0.0.0", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut manager = bt_test_manager(db.clone(), work.path(), bt_test_config(port));
+    assert!(manager.recheck_bt_task("wrong").await.is_err());
+    manager.recheck_bt_task("cold").await.unwrap();
+    let bt = manager.bt_session.as_ref().unwrap();
+    assert!(bt.cached_handle("wrong").await.is_none());
+    let handle = bt.cached_handle("cold").await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        handle.wait_until_initialized(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(handle.is_paused());
+    drop(handle);
+    manager.shutdown().await;
+    db.close().await;
+}
+
 #[tokio::test]
 async fn bt_rule_completed_private_probe_pause_delete_and_failed_save_survive_restart() {
     let work = tempfile::tempdir().unwrap();
