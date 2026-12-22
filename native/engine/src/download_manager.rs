@@ -10123,7 +10123,23 @@ impl DownloadManager {
                 if self.active_tasks.get(task_id).is_some_and(|entry| {
                     entry.generation == generation && !entry.token.is_cancelled()
                 }) {
-                    handle_bt_worker_error(task_id, error, &self.db, &self.progress_tx).await;
+                    if let downloader::DownloadError::Other(message) = error.as_ref()
+                        && message.starts_with(bt_downloader::DUPLICATE_TORRENT_MSG_PREFIX)
+                    {
+                        // Commit discovery's duplicate sentinel only after the generation
+                        // check. The normal completion path removes the placeholder.
+                        if let Err(err) = self.db.update_task_status(task_id, 4, message).await {
+                            handle_bt_worker_error(
+                                task_id,
+                                &err.into(),
+                                &self.db,
+                                &self.progress_tx,
+                            )
+                            .await;
+                        }
+                    } else {
+                        handle_bt_worker_error(task_id, error, &self.db, &self.progress_tx).await;
+                    }
                 }
             }
             TaskDonePhase::AwaitingDecision => {
@@ -27493,9 +27509,10 @@ mod tests {
             task_id: "pause-race".to_string(),
             generation: 51,
             #[cfg(feature = "bt")]
-            phase: TaskDonePhase::BtFailed(Box::new(downloader::DownloadError::Io(
-                std::io::Error::other("directory creation failed after pause"),
-            ))),
+            phase: TaskDonePhase::BtFailed(Box::new(downloader::DownloadError::Other(format!(
+                "{}owner",
+                bt_downloader::DUPLICATE_TORRENT_MSG_PREFIX
+            )))),
             #[cfg(not(feature = "bt"))]
             phase: TaskDonePhase::Finished,
         })

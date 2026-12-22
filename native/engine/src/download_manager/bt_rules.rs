@@ -323,7 +323,14 @@ mod runtime {
             id: &str,
             expected_revision: u64,
         ) -> Result<bool, DbError> {
-            if self.pending_pauses.contains_key(id)
+            if self.bt_move_running(id)
+                || self.bt_move_pending(id).await
+                || self
+                    .db
+                    .get_config(&crate::task_edit::storage::MovePlan::journal_key(id))
+                    .await?
+                    .is_some()
+                || self.pending_pauses.contains_key(id)
                 || self
                     .active_tasks
                     .get(id)
