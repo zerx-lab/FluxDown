@@ -42,19 +42,31 @@
     border-color 0.2s ease;
   touch-action: none;
 }
-.fluxdown-dot.right { left: calc(100% - 18px); }
+.fluxdown-dot.right { left: calc(100% - 18px); --fd-dot-shift: -26px; }
+.fluxdown-dot.left { left: -18px; --fd-dot-shift: 26px; }
+/* 滑出用 transform 而非 left 位移；::before 把热区延伸到圆点滑走后留下的空隙，
+ * 光标停留在原边缘位置仍处于 hover 内，避免滑出→hover 丢失→缩回的来回抖动 */
+.fluxdown-dot.right::before,
+.fluxdown-dot.left::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 26px;
+}
+.fluxdown-dot.right::before { right: -26px; }
+.fluxdown-dot.left::before { left: -26px; }
+.fluxdown-dot.right.active,
+.fluxdown-dot.left.active { transform: translateX(var(--fd-dot-shift, 0px)); }
 .fluxdown-dot.right:hover,
-.fluxdown-dot.right.active { left: calc(100% - 44px); }
-.fluxdown-dot.left { left: -18px; }
-.fluxdown-dot.left:hover,
-.fluxdown-dot.left.active { left: 8px; }
-.fluxdown-dot:hover {
+.fluxdown-dot.left:hover {
   border-color: rgba(59, 130, 246, 0.7);
   box-shadow: 0 2px 20px rgba(59, 130, 246, 0.25);
-  transform: scale(1.08);
+  transform: translateX(var(--fd-dot-shift, 0px)) scale(1.08);
 }
 .fluxdown-dot.active { background: var(--fd-accent-hover); border-color: var(--fd-accent); box-shadow: 0 2px 20px rgba(59, 130, 246, 0.4); }
-.fluxdown-dot.dragging { transition: none !important; transform: scale(1.12); box-shadow: 0 4px 24px rgba(0, 0, 0, 0.35); cursor: grabbing; }
+.fluxdown-dot.right.dragging,
+.fluxdown-dot.left.dragging { transition: none !important; transform: scale(1.12); box-shadow: 0 4px 24px rgba(0, 0, 0, 0.35); cursor: grabbing; }
 .fluxdown-dot .dot-icon { color: var(--fd-accent); }
 .fluxdown-dot.active .dot-icon { color: #fff; }
 .fluxdown-dot .dot-badge {
@@ -135,10 +147,12 @@
   .fluxdown-dot.right:hover { left: calc(100% - 32px); }
   .fluxdown-dot.left,
   .fluxdown-dot.left:hover { left: -8px; }
-  .fluxdown-dot:hover { transform: none; }
-  .fluxdown-dot.right.active { left: calc(100% - 48px); }
-  .fluxdown-dot.left.active { left: 8px; }
-  .fluxdown-dot.dragging { transform: scale(1.12); }
+  .fluxdown-dot.right:hover,
+  .fluxdown-dot.left:hover { transform: none; }
+  .fluxdown-dot.right.active { left: calc(100% - 48px); transform: none; }
+  .fluxdown-dot.left.active { left: 8px; transform: none; }
+  .fluxdown-dot.right.dragging,
+  .fluxdown-dot.left.dragging { transform: scale(1.12); }
 }
 
 .panel-header {
