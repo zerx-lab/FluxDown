@@ -43,12 +43,14 @@ export function getCachedSettings(): Promise<FluxDownSettings> {
   const versionAtStart = settingsVersion;
   settingsInflight = loadSettings()
     .then((s) => {
-      if (settingsVersion === versionAtStart) settingsCache = s;
+      // 冷启动读与设置热更新重叠时，等待旧读的监听器也必须拿到最新策略。
+      if (settingsVersion !== versionAtStart) return getCachedSettings();
+      settingsCache = s;
       settingsInflight = null;
       return s;
     })
     .catch((e) => {
-      settingsInflight = null;
+      if (settingsVersion === versionAtStart) settingsInflight = null;
       throw e;
     });
   return settingsInflight;

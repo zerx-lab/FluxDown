@@ -958,11 +958,12 @@ pub async fn preflight_create(
         .unwrap_or(&directory);
     let file_name = if hls_downloader::is_hls_url(url) {
         hls_downloader::force_ts_extension(&file_name)
-    } else if dash_downloader::is_dash_url(url)
-        && let Some((stem, suffix)) = file_name.rsplit_once('.')
-        && suffix.eq_ignore_ascii_case("mpd")
+    } else if dash_downloader::is_dash_url(url) && file_name.to_ascii_lowercase().ends_with(".mpd")
     {
-        format!("{stem}.mp4")
+        Path::new(&file_name)
+            .with_extension("mp4")
+            .to_string_lossy()
+            .into_owned()
     } else {
         file_name
     };
@@ -1315,7 +1316,7 @@ fn resolve_bt_custom_name(raw_name: &str, dn_echo: &str) -> String {
 }
 
 /// aria2 `out` 语义：`file_name` 可带相对 `save_dir` 的子目录（`folder/file.zip`）。
-/// 目录部分逐段经 [`naming::sanitize_filename`] 清洗后并入 `save_dir`，返回的
+/// 目录部分逐段经 [`naming::sanitize_directory_name`] 清洗后并入 `save_dir`，返回的
 /// `file_name` 只剩末段。空段、`.`、`..` 直接丢弃，根 / 盘符前缀（`C:`）被清洗成普通
 /// 目录名，结果恒落在 `save_dir` 之内。不含分隔符或 `save_dir` 为空时原样返回。
 fn split_relative_file_name(save_dir: &str, file_name: &str) -> (String, String) {
@@ -1332,7 +1333,7 @@ fn split_relative_file_name(save_dir: &str, file_name: &str) -> (String, String)
     };
     let mut dir = PathBuf::from(save_dir);
     for part in parts {
-        dir.push(naming::sanitize_filename(part));
+        dir.push(naming::sanitize_directory_name(part));
     }
     (dir.to_string_lossy().into_owned(), base.to_owned())
 }
@@ -2862,10 +2863,10 @@ async fn finalize_start_file_name(
             } else {
                 params.file_name.clone()
             };
-            let new_name = match base.rfind('.') {
-                Some(pos) => format!("{}.mp4", &base[..pos]),
-                None => format!("{}.mp4", base),
-            };
+            let new_name = Path::new(&base)
+                .with_extension("mp4")
+                .to_string_lossy()
+                .into_owned();
             if new_name != params.file_name {
                 params.file_name = new_name;
                 if let Err(error) = params
@@ -2900,8 +2901,22 @@ async fn finalize_start_file_name(
         }
     }
 
-    if ctx.origin == StartOrigin::RestartMissing && !params.file_name.is_empty() {
+    // 冲突探测和预订必须使用下载器实际打开的名字，不能先预订 `.env.` 再写 `.env`。
+    if !params.file_name.is_empty()
+        && (params.file_name.len() > naming::MAX_FILENAME_BYTES
+            || !naming::is_safe_filename_component(&params.file_name))
+    {
         params.file_name = naming::sanitize_filename(&params.file_name);
+        if ctx.origin != StartOrigin::RestartMissing
+            && let Err(error) = params
+                .db
+                .set_task_file_name(&params.task_id, &params.file_name)
+                .await
+        {
+            return StartPrelude::Failed {
+                error: error.into(),
+            };
+        }
     }
 
     // Step 3.2：分类目录路由（外部捕获）。名字此刻已尽量确定（服务器文件名 / 类型推断 /
@@ -22922,6 +22937,10 @@ mod tests {
         assert_eq!(
             split_relative_file_name("dl", "folder/sub\\file.zip"),
             (joined(&["folder", "sub"]), "file.zip".to_string())
+        );
+        assert_eq!(
+            split_relative_file_name("dl", ".git/.gitattributes"),
+            (joined(&["git"]), ".gitattributes".to_string())
         );
         // 穿越与根前缀不能逃出 save_dir。
         assert_eq!(

@@ -6,7 +6,9 @@
  * 那边按 `(pointer: coarse)` 媒体查询适配触屏，不用本 hook。
  */
 import { useEffect, useState } from "preact/hooks";
-import { hasCommandsApi, hasContextMenusApi, isAndroidPlatform, peekAndroidPlatform } from "@/utils/platform";
+import {
+  downloadUiApi, hasCommandsApi, hasContextMenusApi, hasDownloadsApi, isAndroidPlatform, peekAndroidPlatform,
+} from "@/utils/platform";
 
 export interface PlatformFeatures {
   /** 平台探测已完成。未完成时 `desktopApp` 为 false：依赖桌面 App 的入口先不渲染，避免在手机上闪现。 */
@@ -15,6 +17,10 @@ export interface PlatformFeatures {
   android: boolean;
   /** 本机桌面 App 通道（NMH）可能存在：探测完成且不是 Android。 */
   desktopApp: boolean;
+  /** 桌面 App 可跟踪浏览器下载并归档本机文件。 */
+  browserHandoff: boolean;
+  /** 浏览器允许扩展控制原生下载界面。 */
+  downloadUi: boolean;
   /** 浏览器有快捷键 API。 */
   shortcuts: boolean;
   /** 浏览器有右键菜单 API。 */
@@ -26,6 +32,8 @@ function featuresOf(android: boolean | null): PlatformFeatures {
     ready: android !== null,
     android: android === true,
     desktopApp: android === false,
+    browserHandoff: android === false && hasDownloadsApi(),
+    downloadUi: !!downloadUiApi(),
     shortcuts: hasCommandsApi(),
     contextMenus: hasContextMenusApi(),
   };

@@ -763,7 +763,7 @@
   "docsCompare.rows.live.fd": "Chỉ phát trực tiếp HLS",
   "docsCompare.rows.live.gd": "Phát trực tiếp HLS và DASH, xuất ra định dạng .ts",
   "docsCompare.rows.desktop.label": "Windows / macOS / Linux",
-  "docsCompare.rows.desktop.fd": "Windows 10 trở lên, x64/ARM64 · macOS 10.15 trở lên · Linux x64",
+  "docsCompare.rows.desktop.fd": "Windows 10 trở lên, x64/ARM64 · macOS 12 trở lên · Linux x64",
   "docsCompare.rows.desktop.gd": "Windows 10 trở lên · macOS 13 trở lên · Linux glibc 2.35 trở lên, tất cả đều là x64/arm64",
   "docsCompare.rows.android.label": "Android",
   "docsCompare.rows.android.fd": "Android 8.0 trở lên, tích hợp BitTorrent và eD2K",
