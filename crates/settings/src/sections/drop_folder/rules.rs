@@ -48,17 +48,18 @@ fn valid_extensions(list: &[String]) -> bool {
 }
 
 impl Policy {
-    fn read(raw: &str) -> Option<Self> {
+    fn read(raw: &str) -> Result<Self, &'static str> {
         if raw.is_empty() {
-            return Some(Self::default());
+            return Ok(Self::default());
         }
-        let policy: Self = serde_json::from_str(raw).ok()?;
+        let policy: Self = serde_json::from_str(raw).map_err(|_| "dropRuleReadOnly")?;
         (raw.trim_start().starts_with('{')
             && policy.format_version == version()
             && valid_extensions(&policy.include_extensions)
             && valid_extensions(&policy.exclude_extensions)
             && policy.min_size_mib <= 1_048_576)
             .then_some(policy)
+            .ok_or("dropRuleReadOnly")
     }
 
     fn encode(
@@ -104,6 +105,17 @@ pub(super) fn row(
     busy: bool,
     cx: &App,
 ) -> Div {
+    let snapshot = store.read(cx);
+    let policy = match Policy::read(snapshot.daemon_value(RULE_KEY).unwrap_or_default()) {
+        Ok(policy) => policy,
+        Err(key) => {
+            return v_flex()
+                .w_full()
+                .child(body_text(cx).child(text(translator, "dropRuleTitle")))
+                .child(field_error(text(translator, key), cx));
+        }
+    };
+    let revision = snapshot.drop_rule_revision();
     let store = store.clone();
     let translator = translator.clone();
     let label = if enabled { "dropRuleOn" } else { "dropRuleOff" };
@@ -124,7 +136,9 @@ pub(super) fn row(
                 cx,
             )
             .disabled(busy)
-            .on_click(move |_, window, cx| open(&store, &translator, window, cx)),
+            .on_click(move |_, window, cx| {
+                open(&store, &translator, &policy, revision, window, cx)
+            }),
         )
 }
 
@@ -141,14 +155,16 @@ struct Editor {
     error: Option<&'static str>,
 }
 
-fn open(store: &Entity<SettingsStore>, translator: &Translator, window: &mut Window, cx: &mut App) {
+fn open(
+    store: &Entity<SettingsStore>,
+    translator: &Translator,
+    policy: &Policy,
+    revision: u64,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let title = text(translator, "dropRuleTitle");
-    let snapshot = store.read(cx);
-    let revision = snapshot.drop_rule_revision();
-    let request = snapshot.drop_folder.request;
-    let initial = Policy::read(snapshot.daemon_value(RULE_KEY).unwrap_or_default());
-    let error = initial.is_none().then_some("dropRuleReset");
-    let policy = initial.unwrap_or_default();
+    let request = store.read(cx).drop_folder.request;
     let view = cx.new(|cx| {
         let mut input =
             |value: String| cx.new(|cx| InputState::new(window, cx).default_value(value));
@@ -162,7 +178,7 @@ fn open(store: &Entity<SettingsStore>, translator: &Translator, window: &mut Win
             include: input(policy.include_extensions.join(", ")),
             exclude: input(policy.exclude_extensions.join(", ")),
             minimum: input(policy.min_size_mib.to_string()),
-            error,
+            error: None,
         }
     });
     let focus = view.read(cx).include.clone();
@@ -322,7 +338,14 @@ mod tests {
         for invalid in ["", "-1", "1.5", "1048577", "+2"] {
             assert!(Policy::encode(true, "", "", invalid, false).is_err());
         }
-        assert!(Policy::read("{\"enabled\":true}").is_none());
         assert!(Policy::encode(true, "", "", "1048576", false).is_ok());
+    }
+
+    #[test]
+    fn unreadable_saved_policies_are_read_only_not_empty_drafts() {
+        let future = r#"{"formatVersion":2,"enabled":true,"includeExtensions":["mkv"],"excludeExtensions":[],"minSizeMiB":0,"keepSubtitles":true}"#;
+        for raw in ["{", "{\"enabled\":true}", future] {
+            assert!(matches!(Policy::read(raw), Err("dropRuleReadOnly")));
+        }
     }
 }

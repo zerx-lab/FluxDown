@@ -10167,7 +10167,23 @@ impl DownloadManager {
                 if self.active_tasks.get(task_id).is_some_and(|entry| {
                     entry.generation == generation && !entry.token.is_cancelled()
                 }) {
-                    handle_bt_worker_error(task_id, error, &self.db, &self.progress_tx).await;
+                    if let downloader::DownloadError::Other(message) = error.as_ref()
+                        && message.starts_with(bt_downloader::DUPLICATE_TORRENT_MSG_PREFIX)
+                    {
+                        // Commit discovery's duplicate sentinel only after the generation
+                        // check. The normal completion path removes the placeholder.
+                        if let Err(err) = self.db.update_task_status(task_id, 4, message).await {
+                            handle_bt_worker_error(
+                                task_id,
+                                &err.into(),
+                                &self.db,
+                                &self.progress_tx,
+                            )
+                            .await;
+                        }
+                    } else {
+                        handle_bt_worker_error(task_id, error, &self.db, &self.progress_tx).await;
+                    }
                 }
             }
             TaskDonePhase::AwaitingDecision => {
@@ -14932,6 +14948,7 @@ impl DownloadManager {
             return;
         }
         self.clear_pending_resolve(task_id);
+        let retry_reserved = self.retry_scheduled.contains_key(task_id);
         self.retry_unschedule(task_id);
         // A repeated pause while the previous generation is still flushing is
         // idempotent. Preserve an explicit notification request, but do not
@@ -15072,7 +15089,7 @@ impl DownloadManager {
 
         // 失败任务（可能正等待自动重试）：落 paused 才能让已排程的重试在到点时
         // 被 `is_task_in_error` 拦下（定时器本身不可取消），并结束本轮自动恢复周期。
-        if self.pause_failed_task(task_id).await {
+        if self.pause_failed_task(task_id, retry_reserved).await {
             if notify {
                 self.emit_paused_webhook(task_id).await;
             }
@@ -15181,13 +15198,32 @@ impl DownloadManager {
         }
     }
 
+    // A paused import reserves capacity. An exhausted failure no longer owns
+    // a slot; only resume (with admission), not pause, can reacquire one.
+    async fn can_pause_failure(&self, id: &str) -> bool {
+        if self.retry_scheduled.contains_key(id) || self.active_tasks.contains_key(id) {
+            return true;
+        }
+        match sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM drop_folder_receipts WHERE task_id=$1 AND bt=1 AND conflict=0 UNION ALL SELECT 1 FROM previous_import_tasks WHERE task_id=$1 AND bt=1",
+        ).bind(id).fetch_optional(self.db.pool()).await {
+            Ok(row) => row.is_none(),
+            Err(error) => {
+                crate::logger::report_error("download-manager", "check failed import reservation", &error);
+                false
+            }
+        }
+    }
+
     /// 把失败任务（status 4）落为暂停并发进度帧；非失败任务返回 `false` 不做任何事。
     ///
     /// 自动重试的 sleep 定时器不可取消，到点时由 `is_task_in_error` 判定是否仍需重启，
     /// 所以撤销重试 = 让任务离开失败态。同时结束本轮备用链路排程。
-    async fn pause_failed_task(&mut self, task_id: &str) -> bool {
+    async fn pause_failed_task(&mut self, task_id: &str, retry_reserved: bool) -> bool {
         match self.db.load_task_by_id(task_id).await {
-            Ok(Some(task)) if task.status == 4 => {}
+            Ok(Some(task))
+                if task.status == 4
+                    && (retry_reserved || self.can_pause_failure(task_id).await) => {}
             Ok(_) => return false,
             Err(error) => {
                 crate::logger::report_error("download-manager", "load task state", &error);
@@ -19482,7 +19518,9 @@ impl DownloadManager {
                 continue;
             }
             match self.db.load_task_by_id(id).await {
-                Ok(Some(task)) if task.status == 4 => failed.push(task.task_id),
+                Ok(Some(task)) if task.status == 4 && self.can_pause_failure(id).await => {
+                    failed.push(task.task_id)
+                }
                 Ok(_) => {}
                 Err(error) => {
                     crate::logger::report_error("download-manager", "load task state", &error);
@@ -28206,9 +28244,10 @@ mod tests {
             task_id: "pause-race".to_string(),
             generation: 51,
             #[cfg(feature = "bt")]
-            phase: TaskDonePhase::BtFailed(Box::new(downloader::DownloadError::Io(
-                std::io::Error::other("directory creation failed after pause"),
-            ))),
+            phase: TaskDonePhase::BtFailed(Box::new(downloader::DownloadError::Other(format!(
+                "{}owner",
+                bt_downloader::DUPLICATE_TORRENT_MSG_PREFIX
+            )))),
             #[cfg(not(feature = "bt"))]
             phase: TaskDonePhase::Finished,
         })

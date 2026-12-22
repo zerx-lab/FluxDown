@@ -32,6 +32,7 @@ fn scope() -> ReviewScope {
         selection_ids: Vec::new(),
         status: Some(1),
         game_limit: 0,
+        download_policy_epoch: 0,
         queues: queues::Scope::capture(&Default::default(), Some("task"), &[]),
         directory: "/download".into(),
         retired: CancellationToken::new(),
@@ -180,6 +181,41 @@ fn selection_resolution_only_retires_the_review_owning_the_request() {
     assert!(!fresh.scope.retired.is_cancelled());
     resolve("a1");
     assert!(fresh.scope.retired.is_cancelled());
+}
+
+#[test]
+fn remote_throttle_round_trip_retires_confirmations_and_running_probes() {
+    let mut initial = AgentSnapshot {
+        daemon_connected: true,
+        ..Default::default()
+    };
+    initial.daemon.runtime_stats.download_policy_epoch = 7;
+    let hub = AgentEventHub::new(initial);
+    let (mut pending, _) = snapshot(&hub, None, None);
+    pending.ticket = review().ticket.take();
+    let (mut running, _) = snapshot(&hub, None, None);
+    running.ticket = review().ticket.take();
+    let (_dir, cancel) = running.start("ticket").expect("active probe");
+    let publish = |epoch| {
+        hub.publish(AgentEvent::Daemon(DaemonEvent::RuntimeStatsChanged(
+            fluxdown_protocol::DaemonRuntimeStatsDto {
+                download_policy_epoch: epoch,
+                total_download_bps: 512,
+                ..Default::default()
+            },
+        )));
+    };
+    publish(7);
+    assert!(!pending.scope.retired.is_cancelled() && !cancel.is_cancelled());
+    publish(8);
+    let (limited, _) = snapshot(&hub, None, None);
+    publish(9);
+    assert!(limited.scope.retired.is_cancelled());
+    assert!(pending.start("ticket").is_err());
+    assert!(cancel.is_cancelled());
+    let (fresh, _) = snapshot(&hub, None, None);
+    publish(9);
+    assert!(!fresh.scope.retired.is_cancelled());
 }
 
 #[test]

@@ -218,6 +218,7 @@ data class RuntimeStats(
     val diskFreeBytes: Long? = null,
     val saveDir: String = "",
     val retryPendingTasks: Int = 0,
+    val downloadPolicyEpoch: Long = 0,
 )
 
 /** 引擎发起的选择请求（X1–X3），到期按 [defaultChoice] 处理；[NO_DEADLINE] = 不自动处理。 */

@@ -56,6 +56,7 @@ pub(super) fn game_limit(mode: &fluxdown_protocol::GameModeStatusDto) -> u64 {
 // downloads view, including while closed; only rank-sensitive reports need a scan.
 #[derive(Default)]
 pub(super) struct QueueOrder {
+    download_policy_epoch: u64,
     keys: HashMap<String, i64>,
     loading: bool,
     // task.get only returns scheduling metadata. Track active tasks even while
@@ -67,6 +68,7 @@ pub(super) struct QueueOrder {
 
 impl QueueOrder {
     pub(super) fn replace(&mut self, snapshot: &DaemonSnapshot) {
+        self.download_policy_epoch = snapshot.runtime_stats.download_policy_epoch;
         self.load(&snapshot.queue_positions);
         self.loading = snapshot.queue_total.is_some();
         self.selections.clear();
@@ -115,6 +117,11 @@ impl QueueOrder {
 
     fn update(&mut self, event: &DaemonEvent, diagnostics: &Diagnostics) -> bool {
         match event {
+            DaemonEvent::RuntimeStatsChanged(stats) => {
+                let previous = self.download_policy_epoch;
+                self.download_policy_epoch = stats.download_policy_epoch;
+                previous != self.download_policy_epoch
+            }
             DaemonEvent::SelectionPending(request) => {
                 self.selections
                     .insert(request.request_id.clone(), request.task_id.clone());
@@ -1525,6 +1532,43 @@ mod tests {
         assert!(d.changed(&retry, &queues, &order));
         assert!(d.changed(&changed(1), &queues, &order));
         assert!(!d.changed(&changed(0), &queues, &order));
+    }
+
+    #[gpui::test]
+    fn remote_throttle_round_trip_revokes_confirmations(cx: &mut gpui::TestAppContext) {
+        use fluxdown_protocol::{DaemonRuntimeStatsDto, ServiceEvent};
+        use gpui::AppContext as _;
+
+        let store = cx.new(|_| SettingsStore::new(std::sync::Arc::new(crate::store::NullPort)));
+        store.update(cx, |store, cx| {
+            let mut snapshot = DaemonSnapshot::default();
+            snapshot.runtime_stats.download_policy_epoch = 7;
+            store.diagnostic_order.replace(&snapshot);
+            store.download_diag.visible = true;
+            let mut send = |store: &mut SettingsStore, epoch| {
+                let event = DaemonEvent::RuntimeStatsChanged(DaemonRuntimeStatsDto {
+                    total_download_bps: 512,
+                    download_policy_epoch: epoch,
+                    ..Default::default()
+                });
+                store.apply_event(&ServiceEvent::Agent(AgentEvent::Daemon(event)), cx);
+            };
+            for epoch in [7, 8] {
+                store.download_diag.report = Some(Report {
+                    report_id: "r".into(),
+                    ..Default::default()
+                });
+                store.download_diag.plan = Some(Plan {
+                    ticket: "t".into(),
+                    ..Default::default()
+                });
+                send(store, epoch);
+                assert!(store.download_diag.plan.is_some());
+                send(store, epoch + 1);
+                assert!(store.download_diag.report.is_none());
+                assert!(store.download_diag.plan.is_none());
+            }
+        });
     }
 
     #[gpui::test]

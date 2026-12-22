@@ -36,6 +36,26 @@ pub(crate) async fn configure(
     .bind(id)
     .fetch_optional(&mut **tx)
     .await?;
+    if let Some((provider, url, _)) = &previous
+        && provider == crate::rss::RSS_PROVIDER_ID
+        && (provider != &source.provider_id || url != &source.url)
+    {
+        // Archive on departure, even when the next provider is a directory.
+        // A later feed must not inherit GUIDs or supply credentials for old URLs.
+        let prefix = format!("urn:fluxdown:history:{}:", uuid::Uuid::new_v4());
+        sqlx::query(
+            "UPDATE rss_items SET guid=$2 || guid, episode_key='',
+             reason=CASE WHEN status=0 THEN $3 ELSE reason END,
+             status=CASE WHEN status=0 THEN $4 ELSE status END
+             WHERE source_id=$1 AND guid NOT LIKE 'urn:fluxdown:history:%'",
+        )
+        .bind(id)
+        .bind(prefix)
+        .bind(REASON_SEED_SKIPPED)
+        .bind(RssItemStatus::SeedSkipped.as_i32())
+        .execute(&mut **tx)
+        .await?;
+    }
     if !is_local(&source.provider_id) {
         if let Some((provider, url, scope)) = previous {
             // Removing the scope makes every New row dispatchable, even children
@@ -47,20 +67,6 @@ pub(crate) async fn configure(
                 .bind(id)
                 .bind(RssItemStatus::SeedSkipped.as_i32())
                 .bind(REASON_SEED_SKIPPED)
-                .execute(&mut **tx)
-                .await?;
-            }
-            if provider == crate::rss::RSS_PROVIDER_ID && url != source.url {
-                // GUIDs are scoped to the feed, not the editable source slot.
-                // Keep historical links and task IDs, but never let a new feed
-                // inherit the previous feed's episode claims or credentials.
-                let prefix = format!("urn:fluxdown:history:{}:", uuid::Uuid::new_v4());
-                sqlx::query(
-                    "UPDATE rss_items SET guid=$2 || guid, episode_key='' \
-                     WHERE source_id=$1 AND guid NOT LIKE 'urn:fluxdown:history:%'",
-                )
-                .bind(id)
-                .bind(prefix)
                 .execute(&mut **tx)
                 .await?;
             }
@@ -303,6 +309,30 @@ mod tests {
         listing(&db, &tree, &[]).await?;
         assert!(pending(&db).await?.is_empty());
         assert!(known(&db, "s", &items).await?.contains("z"));
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn feed_history_is_archived_before_a_directory_detour() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let mut feed = RssSourceInfo {
+            source_id: "s".into(),
+            provider_id: crate::rss::RSS_PROVIDER_ID.into(),
+            url: "https://example.org/a".into(),
+            ..Default::default()
+        };
+        db.insert_rss_source(&feed).await?;
+        sqlx::query("INSERT INTO rss_items (source_id,guid,status,episode_key) VALUES ('s','same',0,'episode')")
+            .execute(db.pool()).await?;
+        db.update_rss_source(&source(false), None).await?;
+        feed.url = "https://example.org/b".into();
+        db.update_rss_source(&feed, None).await?;
+        assert!(!db.rss_known_guids("s").await?.contains("same"));
+        let history = db.load_rss_items("s", 10).await?;
+        assert!(history[0].guid.starts_with("urn:fluxdown:history:"));
+        assert_eq!(history[0].status, RssItemStatus::SeedSkipped);
+        assert!(history[0].episode_key.is_empty());
         db.close().await;
         Ok(())
     }

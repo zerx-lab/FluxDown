@@ -582,6 +582,10 @@ CREATE TABLE IF NOT EXISTS drop_folder_receipts (
 );
 CREATE INDEX IF NOT EXISTS idx_drop_folder_refused ON drop_folder_receipts(target, seq) WHERE conflict <> 0;
 CREATE INDEX IF NOT EXISTS idx_drop_folder_active ON tasks(id) WHERE status IN (0,1,2,5);
+CREATE TABLE IF NOT EXISTS previous_import_tasks (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, bt INTEGER NOT NULL,
+    receipt BIGINT NOT NULL REFERENCES drop_folder_receipts(seq)
+);
 CREATE TABLE IF NOT EXISTS drop_folder_keys (
     target TEXT NOT NULL, item TEXT NOT NULL, receipt BIGINT NOT NULL,
     PRIMARY KEY(target, item)
@@ -949,6 +953,10 @@ CREATE TABLE IF NOT EXISTS drop_folder_receipts (
 );
 CREATE INDEX IF NOT EXISTS idx_drop_folder_refused ON drop_folder_receipts(target, seq) WHERE conflict <> 0;
 CREATE INDEX IF NOT EXISTS idx_drop_folder_active ON tasks(id) WHERE status IN (0,1,2,5);
+CREATE TABLE IF NOT EXISTS previous_import_tasks (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, bt INTEGER NOT NULL,
+    receipt BIGINT NOT NULL REFERENCES drop_folder_receipts(seq)
+);
 CREATE TABLE IF NOT EXISTS drop_folder_keys (
     target TEXT NOT NULL, item TEXT NOT NULL, receipt BIGINT NOT NULL,
     PRIMARY KEY(target, item)

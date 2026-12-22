@@ -248,6 +248,7 @@ pub struct RuntimeStatsDto {
     pub disk_free_bytes: Option<u64>,
     pub save_dir: String,
     pub retry_pending_tasks: u32,
+    pub download_policy_epoch: u64,
 }
 
 impl From<&proto::DaemonRuntimeStatsDto> for RuntimeStatsDto {
@@ -260,6 +261,7 @@ impl From<&proto::DaemonRuntimeStatsDto> for RuntimeStatsDto {
             disk_free_bytes: stats.disk_free_bytes,
             save_dir: stats.save_dir.clone(),
             retry_pending_tasks: stats.retry_pending_tasks,
+            download_policy_epoch: stats.download_policy_epoch,
         }
     }
 }

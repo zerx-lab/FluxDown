@@ -25,6 +25,17 @@ impl Receipt<'_> {
         subscription: bool,
     ) -> Result<(), DbError> {
         if let Some(prior) = self.replacing {
+            // The deduplication key moves, but a surviving task remains an import.
+            // The receipt CAS below and this provenance transfer commit together.
+            if subscription {
+                sqlx::query("INSERT INTO previous_import_tasks(task_id,bt,receipt)
+                    SELECT r.task_id,r.bt,r.seq FROM drop_folder_receipts r JOIN tasks t ON t.id=r.task_id
+                    WHERE r.task_id=$1 AND t.status IN (3,4)",
+                )
+                .bind(prior)
+                .execute(&mut **tx)
+                .await?;
+            }
             let changed = sqlx::query(
                 "UPDATE drop_folder_receipts SET task_id=$1,conflict=0,created_at=$2,
                  source_label=$3,source_line=$4
@@ -64,17 +75,26 @@ impl Receipt<'_> {
 }
 
 #[cfg(feature = "bt")]
-pub(super) async fn record_rejection(
+pub(super) enum RuleConflict {
+    None = 0,
+    // 1 is reserved for a removed duplicate that can be replaced.
+    Retryable = 2,
+    Permanent = 3,
+}
+
+#[cfg(feature = "bt")]
+pub(super) async fn set_rule_conflict(
     tx: &mut Transaction<'_, Any>,
     task: &str,
-    rejected: bool,
+    conflict: RuleConflict,
 ) -> Result<(), DbError> {
-    let query = if rejected {
-        sqlx::query("UPDATE drop_folder_receipts SET conflict=2 WHERE task_id=$1")
-    } else {
-        sqlx::query("UPDATE drop_folder_receipts SET conflict=0 WHERE task_id=$1 AND conflict=2")
-    };
-    query.bind(task).execute(&mut **tx).await?;
+    sqlx::query(
+        "UPDATE drop_folder_receipts SET conflict=$1 WHERE task_id=$2 AND conflict IN (0,2)",
+    )
+    .bind(conflict as i32)
+    .bind(task)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -85,11 +105,13 @@ pub(super) async fn verify_aliases(
     v1: Option<&str>,
     v2: Option<&str>,
 ) -> Result<bool, DbError> {
-    let Some(row) =
-        sqlx::query("SELECT target,seq,item FROM drop_folder_receipts WHERE task_id=$1")
-            .bind(task)
-            .fetch_optional(&mut **tx)
-            .await?
+    let Some(row) = sqlx::query(
+        "SELECT target,seq,item FROM drop_folder_receipts WHERE task_id=$1
+            OR seq=(SELECT receipt FROM previous_import_tasks WHERE task_id=$1)",
+    )
+    .bind(task)
+    .fetch_optional(&mut **tx)
+    .await?
     else {
         return Ok(true);
     };
@@ -149,7 +171,7 @@ impl Db {
     #[cfg(feature = "plugins")]
     pub(super) async fn is_folder_import(&self, task: &str) -> Result<bool, DbError> {
         Ok(
-            sqlx::query_scalar::<_, i64>("SELECT seq FROM drop_folder_receipts WHERE task_id=$1 UNION ALL SELECT CAST(1 AS BIGINT) FROM subscription_tasks WHERE task_id=$1 LIMIT 1")
+            sqlx::query_scalar::<_, i64>("SELECT seq FROM drop_folder_receipts WHERE task_id=$1 UNION ALL SELECT CAST(1 AS BIGINT) FROM subscription_tasks WHERE task_id=$1 UNION ALL SELECT CAST(1 AS BIGINT) FROM previous_import_tasks WHERE task_id=$1 LIMIT 1")
                 .bind(task)
                 .fetch_optional(self.pool())
                 .await?
@@ -158,7 +180,7 @@ impl Db {
     }
 
     pub(super) async fn occupied_drop_slots(&self) -> Result<Vec<String>, DbError> {
-        Ok(sqlx::query_scalar("SELECT t.id FROM tasks t WHERE t.status IN (0,1,2,5) AND EXISTS (SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=t.id AND r.bt=1 AND r.conflict=0) LIMIT 4").fetch_all(self.pool()).await?)
+        Ok(sqlx::query_scalar("SELECT t.id FROM tasks t WHERE t.status IN (0,1,2,5) AND EXISTS (SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=t.id AND r.bt=1 AND r.conflict=0 UNION ALL SELECT 1 FROM previous_import_tasks p WHERE p.task_id=t.id AND p.bt=1) LIMIT 4").fetch_all(self.pool()).await?)
     }
 
     /// System-deleted duplicate placeholders alone may be replaced on explicit retry.

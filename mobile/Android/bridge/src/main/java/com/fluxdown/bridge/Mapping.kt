@@ -242,6 +242,7 @@ internal fun RuntimeStatsDto.toCore() = RuntimeStats(
     diskFreeBytes = diskFreeBytes?.toLong(),
     saveDir = saveDir,
     retryPendingTasks = retryPendingTasks.toInt(),
+    downloadPolicyEpoch = downloadPolicyEpoch.toLong(),
 )
 
 internal fun SelectionRequestDto.toCore() = SelectionRequest(

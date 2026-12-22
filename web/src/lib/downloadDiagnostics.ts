@@ -81,6 +81,7 @@ export function diagnosticContext(state: RpcState, taskId?: string, scheduledRan
     hello, session: snapshot.session, connected: snapshot.daemonConnected,
     loading: tablesLoading(daemon), config: daemon.config.revision, policy: policy.key,
     limiterId, queueSpeed: policy.speed, rank, gameLimit: gameDownloadLimit(snapshot.gameMode),
+    downloadPolicyEpoch: daemon.runtimeStats.downloadPolicyEpoch ?? 0,
     taskId, createdAt: task?.createdAt, status: task?.status, seeding: task?.seedingStatus,
     fileName: task?.fileName, fileMissing: task?.fileMissing, queueId: task?.queueId,
     route: task?.autoRoute, proxy: task?.proxyUrl, destination: taskId ? task?.saveDir : daemon.runtimeStats.saveDir, url: task?.url,
@@ -127,6 +128,7 @@ interface ReviewScope {
   status: number | undefined
   destination: string | undefined
   gameLimit: number
+  downloadPolicyEpoch: number
   queueId: string | undefined
   limiterId: string | undefined
   queueSpeed: number | undefined
@@ -257,7 +259,9 @@ function invalidatesReview(frame: ServiceEvent, context: ReviewScope, cursor?: R
   switch (event?.type) {
     case 'snapshotReplaced': case 'tablesReloading': case 'configChanged': return true
     case 'queuesChanged': return queuePolicyChanged(event.data, context)
-    case 'runtimeStatsChanged': return !taskId && event.data.saveDir !== destination
+    case 'runtimeStatsChanged':
+      return (event.data.downloadPolicyEpoch ?? 0) !== context.downloadPolicyEpoch
+        || (!taskId && event.data.saveDir !== destination)
     case 'selectionPending': case 'taskChanged': case 'taskDeleted': return event.data.taskId === taskId
     case 'tasksChanged': return !!taskId && event.data.some((task) => task.taskId === taskId)
     case 'tasksDeleted': return !!taskId && event.data.taskIds.includes(taskId)

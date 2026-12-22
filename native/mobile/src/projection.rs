@@ -859,6 +859,26 @@ mod tests {
     }
 
     #[test]
+    fn remote_throttle_round_trip_survives_incremental_and_snapshot_projection() {
+        let mut projection = projection(1, vec![]);
+        for epoch in [1, 2] {
+            let stats = fluxdown_protocol::DaemonRuntimeStatsDto {
+                download_policy_epoch: epoch,
+                ..Default::default()
+            };
+            let signal = projection.accept(daemon_frame(
+                epoch + 1,
+                DaemonEvent::RuntimeStatsChanged(stats),
+            ));
+            assert!(matches!(
+                only_event(signal),
+                HostEventDto::RuntimeStatsChanged { stats } if stats.download_policy_epoch == epoch
+            ));
+            assert_eq!(projection.snapshot_dto().stats.download_policy_epoch, epoch);
+        }
+    }
+
+    #[test]
     fn limiter_binding_survives_incremental_and_snapshot_projection() {
         let mut projection = projection(1, vec![task("a", 1)]);
         for (sequence, binding) in [(2, Some("source")), (3, Some("")), (4, None)] {

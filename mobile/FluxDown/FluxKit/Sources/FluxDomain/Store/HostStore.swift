@@ -257,8 +257,10 @@ public final class HostStore {
         case let .priorityTaskChanged(taskId):
             w.priorityTaskId = (taskId?.isEmpty ?? true) ? nil : taskId
         case let .runtimeStatsChanged(stats):
+            let policyChanged = w.stats.downloadPolicyEpoch != stats.downloadPolicyEpoch
             w.stats = stats
             w.history = w.history.recording(nowMs: clock(), down: stats.totalDownloadBps, up: stats.totalUploadBps)
+            return policyChanged
         case let .daemonConnectionChanged(connected):
             controlGeneration &+= 1
             if !connected {

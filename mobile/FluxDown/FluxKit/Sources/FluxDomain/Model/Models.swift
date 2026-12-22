@@ -384,6 +384,7 @@ public struct RuntimeStats: Sendable, Hashable {
     public var diskFreeBytes: UInt64?
     public var saveDir: String
     public var retryPendingTasks: UInt32
+    public var downloadPolicyEpoch: UInt64
 
     public init(
         activeTasks: UInt32 = 0,
@@ -392,7 +393,8 @@ public struct RuntimeStats: Sendable, Hashable {
         totalUploadBps: Int64 = 0,
         diskFreeBytes: UInt64? = nil,
         saveDir: String = "",
-        retryPendingTasks: UInt32 = 0
+        retryPendingTasks: UInt32 = 0,
+        downloadPolicyEpoch: UInt64 = 0
     ) {
         self.activeTasks = activeTasks
         self.pendingTasks = pendingTasks
@@ -401,6 +403,7 @@ public struct RuntimeStats: Sendable, Hashable {
         self.diskFreeBytes = diskFreeBytes
         self.saveDir = saveDir
         self.retryPendingTasks = retryPendingTasks
+        self.downloadPolicyEpoch = downloadPolicyEpoch
     }
 }
 

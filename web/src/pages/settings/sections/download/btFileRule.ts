@@ -29,6 +29,11 @@ export function readRule(raw: string): RuleDraft | null {
   }
 }
 
+export function ruleEditor(raw: string, revision: number) {
+  const draft = readRule(raw)
+  return draft ? { draft, revision } : { warning: 'dropRuleReadOnly' as const }
+}
+
 type RuleEdit =
   | { patch: { expectedRevision: number; values: Record<typeof RULE_KEY, string> }; error?: never }
   | { error: 'dropRuleInvalidSize' | 'dropRuleInvalidExtensions'; patch?: never }

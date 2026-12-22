@@ -95,6 +95,24 @@ class HostStoreTest {
     }
 
     @Test
+    fun remoteThrottleRoundTripRetiresDiagnosticContextsBeforeSamplePublication() = runTest {
+        val s = store()
+        s.apply(snapshot(task("a", TaskStatus.Downloading)))
+        fun stats(epoch: Long) = HostSignal.Event(
+            HostEvent.RuntimeStatsChanged(RuntimeStats(totalDownloadBps = 512, downloadPolicyEpoch = epoch)),
+        )
+        val before = s.state.value
+        s.apply(stats(0))
+        assertEquals(before.downloadContext("a"), s.state.value.downloadContext("a"))
+        s.apply(stats(1))
+        val limited = s.state.value
+        assertFalse(before.downloadContext(null) == limited.downloadContext(null))
+        s.apply(stats(2))
+        assertFalse(before.downloadContext("a") == s.state.value.downloadContext("a"))
+        assertFalse(limited.downloadContext("a") == s.state.value.downloadContext("a"))
+    }
+
+    @Test
     fun onlyChangedEffectiveGameLimitRetiresDiagnosticsEvenAcrossFastReverts() = runTest {
         val s = store()
         s.apply(snapshot(task("a", TaskStatus.Downloading)))

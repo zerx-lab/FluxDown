@@ -588,6 +588,67 @@ mod tests {
 
     #[cfg(feature = "bt")]
     #[tokio::test]
+    async fn replaced_bt_import_retains_its_capacity_guard() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        db.set_config(
+            crate::bt_file_rule::KEY,
+            r#"{"enabled":true,"includeExtensions":["mkv"],"excludeExtensions":[],"minSizeMiB":0,"keepSubtitles":true}"#,
+        )
+        .await?;
+        let dir = tempfile::tempdir()?;
+        let source = folder_source(&db, &dir).await?;
+        let mut manager = manager(&db, &dir, Arc::new(RecordingSink::new()));
+        manager.bt_config = crate::download_manager::tests::bt_test_config(0);
+        manager.load_queues().await;
+        manager.rss.load().await;
+        let magnet = |n| format!("magnet:?xt=urn:btih:{n:040x}");
+        let url = magnet(1);
+        assert_eq!(submit(&mut manager, &source, &url, true).await?, 1);
+        let old = db.rss_item("folder", &url).await?.expect("first").task_id;
+        db.update_task_status(&old, 4, "timeout").await?;
+        for n in 1..=4 {
+            assert_eq!(submit(&mut manager, &source, &magnet(n), true).await?, 1);
+        }
+        assert_ne!(
+            db.rss_item("folder", &url).await?.expect("second").task_id,
+            old
+        );
+        #[cfg(feature = "plugins")]
+        assert!(db.is_folder_import(&old).await?);
+        assert!(!manager.may_resume_drop(&old).await?);
+        let other = db.rss_item("folder", &magnet(4)).await?.expect("other");
+        db.delete_task(&other.task_id).await?;
+        assert!(manager.may_resume_drop(&old).await?);
+        let mut tx = db.begin_write().await?;
+        let secondary = "cd".repeat(32);
+        assert!(
+            super::super::import_receipt::verify_aliases(
+                &mut tx,
+                &old,
+                Some(&format!("{:040x}", 1)),
+                Some(&secondary)
+            )
+            .await?
+        );
+        tx.commit().await?;
+        let alias = format!("magnet:?xt=urn:btmh:1220{secondary}");
+        assert_eq!(submit(&mut manager, &source, &alias, false).await?, 0);
+        assert_eq!(
+            db.rss_item("folder", &alias).await?.expect("alias").reason,
+            "duplicate"
+        );
+        manager.retry_schedule(&old, String::new());
+        assert_eq!(manager.available_drop_slots().await?, 0);
+        manager.retry_unschedule(&old);
+        db.update_task_status(&old, 2, "").await?;
+        assert_eq!(manager.available_drop_slots().await?, 0);
+        manager.shutdown().await;
+        db.close().await;
+        Ok(())
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
     async fn folder_bt_refusal_retries_in_place_only_with_a_free_slot() -> Result<(), DbError> {
         let db = Db::connect("sqlite::memory:").await?;
         let dir = tempfile::tempdir()?;
@@ -613,7 +674,8 @@ mod tests {
         .execute(db.pool())
         .await?;
         let mut tx = db.begin_write().await?;
-        super::super::import_receipt::record_rejection(&mut tx, &id, true).await?;
+        use super::super::import_receipt::{RuleConflict, set_rule_conflict};
+        set_rule_conflict(&mut tx, &id, RuleConflict::Retryable).await?;
         tx.commit().await?;
         for n in 2..=5 {
             assert_eq!(submit(&mut manager, &source, &magnet(n), true).await?, 1);

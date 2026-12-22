@@ -1,6 +1,6 @@
 //! Resolve a magnet without allocating live torrent storage or requesting pieces.
 use super::{
-    BtDownloadParams, DownloadError, STATUS_PREPARING, TorrentSource, mark_duplicate_torrent,
+    BtDownloadParams, DUPLICATE_TORRENT_MSG_PREFIX, DownloadError, STATUS_PREPARING, TorrentSource,
     normalize_magnet,
 };
 use crate::bt_rule_metadata::{Metadata, inspect, restore_magnet};
@@ -36,12 +36,11 @@ async fn reject_duplicate(p: &BtDownloadParams, hash: &str) -> Result<(), Downlo
     if let Some(handle) = p.session.get(TorrentIdOrHash::Hash(id)) {
         let owner = p.shared_bt.task_for_torrent(handle.id()).await;
         if owner.as_deref() != Some(&p.task_id) {
-            return Err(mark_duplicate_torrent(
-                &p.db,
-                &p.task_id,
-                owner.as_deref().unwrap_or("unknown"),
-            )
-            .await);
+            // Only the manager can tell whether this probe still owns the task.
+            return Err(DownloadError::Other(format!(
+                "{DUPLICATE_TORRENT_MSG_PREFIX}{}",
+                owner.as_deref().unwrap_or("unknown")
+            )));
         }
         return Err(DownloadError::Other(
             "unexpected live torrent before rule selection".into(),

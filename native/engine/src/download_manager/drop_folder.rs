@@ -75,7 +75,7 @@ impl DownloadManager {
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
-                "SELECT COUNT(*) FROM tasks t WHERE t.status IN (0,1,2,4,5) AND t.id IN ({params}) AND EXISTS (SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=t.id AND r.bt=1 AND r.conflict=0)"
+                "SELECT COUNT(*) FROM tasks t WHERE t.status IN (0,1,2,4,5) AND t.id IN ({params}) AND EXISTS (SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=t.id AND r.bt=1 AND r.conflict=0 UNION ALL SELECT 1 FROM previous_import_tasks p WHERE p.task_id=t.id AND p.bt=1)"
             );
             let mut query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql));
             for id in ids {
@@ -92,7 +92,7 @@ impl DownloadManager {
 
     pub(super) async fn may_resume_drop(&self, id: &str) -> Result<bool, DbError> {
         let conflict = sqlx::query_scalar::<_, i32>(
-            "SELECT conflict FROM drop_folder_receipts WHERE task_id=$1 AND bt=1",
+            "SELECT conflict FROM drop_folder_receipts WHERE task_id=$1 AND bt=1 UNION ALL SELECT 0 FROM previous_import_tasks WHERE task_id=$1 AND bt=1",
         )
         .bind(id)
         .fetch_optional(self.db.pool())
@@ -118,9 +118,9 @@ impl DownloadManager {
         target: &str,
         before: Option<i64>,
     ) -> Result<Vec<Refusal>, DbError> {
-        // A verified hybrid can permanently own both keys. The displaced
-        // placeholder is not a retryable refusal, even after the winner is deleted.
-        let rows=sqlx::query("SELECT seq,task_id,conflict,source_label,source_line FROM drop_folder_receipts r WHERE target=$1 AND seq<$2 AND conflict<>0 AND NOT EXISTS(SELECT 1 FROM drop_folder_keys k WHERE k.target=r.target AND k.item=r.item AND k.receipt<>r.seq) ORDER BY seq DESC LIMIT 21")
+        // Exclude permanent alias conflicts before paging, including a hybrid
+        // that still owns its primary key but cannot claim the secondary key.
+        let rows=sqlx::query("SELECT seq,task_id,conflict,source_label,source_line FROM drop_folder_receipts r WHERE target=$1 AND seq<$2 AND conflict IN (1,2) AND NOT EXISTS(SELECT 1 FROM drop_folder_keys k WHERE k.target=r.target AND k.item=r.item AND k.receipt<>r.seq) ORDER BY seq DESC LIMIT 21")
             .bind(target).bind(before.unwrap_or(i64::MAX)).fetch_all(self.db.pool()).await?;
         let mut out = Vec::new();
         for row in rows {
@@ -139,7 +139,9 @@ impl DownloadManager {
                 });
             } else {
                 #[cfg(feature = "bt")]
-                if let Some((revision, code)) = self.bt_rule_rejection(&task).await? {
+                if let Some((revision, code)) = self.bt_rule_rejection(&task).await?
+                    && code != "duplicate_torrent"
+                {
                     out.push(Refusal {
                         label,
                         line,

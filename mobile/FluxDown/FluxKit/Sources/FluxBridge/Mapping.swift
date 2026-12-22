@@ -158,7 +158,8 @@ extension RuntimeStatsDto {
             totalUploadBps: totalUploadBps,
             diskFreeBytes: diskFreeBytes,
             saveDir: saveDir,
-            retryPendingTasks: retryPendingTasks
+            retryPendingTasks: retryPendingTasks,
+            downloadPolicyEpoch: downloadPolicyEpoch
         )
     }
 }

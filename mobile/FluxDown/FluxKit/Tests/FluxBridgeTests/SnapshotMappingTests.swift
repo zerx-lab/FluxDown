@@ -19,7 +19,7 @@ struct SnapshotMappingTests {
             groups: [],
             stats: RuntimeStatsDto(
                 activeTasks: 0, pendingTasks: 0, totalDownloadBps: 0, totalUploadBps: 0,
-                diskFreeBytes: nil, saveDir: "", retryPendingTasks: 0
+                diskFreeBytes: nil, saveDir: "", retryPendingTasks: 0, downloadPolicyEpoch: 0
             ),
             priorityTaskId: nil,
             pendingSelections: [],

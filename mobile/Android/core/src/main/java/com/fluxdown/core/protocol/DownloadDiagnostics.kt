@@ -197,6 +197,7 @@ class DiagnosticQueueWatch(internal val taskId: String?) {
 data class DownloadContext(
     val generation: Long,
     val diagnosticGeneration: Long,
+    private val downloadPolicyEpoch: Long,
     val connection: Connection,
     val supported: Boolean,
     val revision: Long,
@@ -223,7 +224,8 @@ data class DownloadContext(
 fun HostState.downloadContext(taskId: String?): DownloadContext {
     val task = taskId?.let { task(it) }
     return DownloadContext(
-        snapshotGeneration, diagnosticGeneration, connection, has(HostCapability.agentDownloadDiagnostics), configRevision,
+        snapshotGeneration, diagnosticGeneration, stats.downloadPolicyEpoch, connection,
+        has(HostCapability.agentDownloadDiagnostics), configRevision,
         tasksLoading, taskId, task?.status, task?.createdAt, task?.fileName, task?.status == TaskStatus.Failed && task.canResume,
         task?.autoRoute, task?.queueId, task?.url,
         if (taskId == null) stats.saveDir else task?.saveDir,

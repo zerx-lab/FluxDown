@@ -67,6 +67,7 @@ nonisolated struct DiagnosticScope: Equatable {
     private let queueGeneration: UInt64
     let environmentDirectory: Directory
     private let gameLimitGeneration: UInt64
+    private let downloadPolicyEpoch: UInt64
 
     // 远端文件系统可能区分规范等价但字节不同的路径。
     nonisolated struct Directory: Equatable {
@@ -107,6 +108,7 @@ nonisolated struct DiagnosticScope: Equatable {
         queueGeneration = queueWatch?.generation ?? 0
         environmentDirectory = Directory(path: state.stats.saveDir)
         self.gameLimitGeneration = gameLimitGeneration
+        downloadPolicyEpoch = state.stats.downloadPolicyEpoch
         stage = selected?.resolve(in: state, hostID: host).map { task in
             Stage(status: task.status, route: task.autoRoute, queue: task.queueId,
                   selection: state.selections.first { $0.taskId == task.taskId }, source: task.url,

@@ -435,6 +435,25 @@ test('seeding samples retain the task directory and only a real move or status c
   expect(reviewInvalidator(diagnosticContext(state)!, [])({ service: 'agent', event: progress('/other') })).toBe(false)
 })
 
+test('remote throttle round trips retire both task and environment reviews without a game mode event', () => {
+  for (const task of [undefined, 'a']) {
+    const state = reviewState()
+    const context = diagnosticContext(state, task)!
+    const observe = reviewInvalidator(context, [])
+    const stats = (downloadPolicyEpoch: number) => ({
+      type: 'runtimeStatsChanged', data: { ...state.snapshot!.daemon.runtimeStats, totalDownloadBps: 512, downloadPolicyEpoch },
+    } as const)
+    expect(observe({ service: 'daemon', event: stats(0) })).toBe(false)
+    const change = { type: 'daemon', data: stats(1) } as const
+    const release = { type: 'daemon', data: stats(2) } as const
+    expect(observe({ service: 'agent', event: change })).toBe(true)
+    state.snapshot = applyAgentEvents(state.snapshot!, [change, release])
+    const fresh = diagnosticContext(state, task)!
+    expect(shallowEqual(context, fresh)).toBe(false)
+    expect(reviewInvalidator(fresh, [])({ service: 'agent', event: release })).toBe(false)
+  }
+})
+
 test('environment directory rechecks follow the default directory, not a selected task directory', () => {
   const state = reviewState()
   const environment = diagnosticContext(state)!
@@ -509,7 +528,7 @@ test('speed changes keep a report, while dequeue, route, selection, generation a
   const task = { taskId: 'one', status: 0, autoRoute: 'direct', createdAt: '100', downloadedBytes: 10 } as TaskDto
   const state = {
     connection: { phase: 'ready' }, hello: { instanceId: 'server' },
-    snapshot: { daemonConnected: true, daemon: { config: { revision: 1 }, tasks: [task], taskRuntime: {}, pendingSelections: [], queues: [], queuePositions: [] } },
+    snapshot: { daemonConnected: true, daemon: { config: { revision: 1 }, runtimeStats: {}, tasks: [task], taskRuntime: {}, pendingSelections: [], queues: [], queuePositions: [] } },
   } as unknown as RpcState
   const before = diagnosticContext(state, task.taskId)
   const daemon = state.snapshot!.daemon

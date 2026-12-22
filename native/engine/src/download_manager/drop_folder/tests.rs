@@ -189,6 +189,11 @@ async fn rescan_keeps_the_fourth_slot_during_retry_backoff() {
     db.update_task_status("d", 4, "timeout").await.unwrap();
     manager.retry_schedule("d", String::new());
     assert_eq!(manager.available_drop_slots().await.unwrap(), 0);
+    manager.pause_task("d").await;
+    assert_eq!(db.load_task_by_id("d").await.unwrap().unwrap().status, 2);
+    assert!(!manager.retry_scheduled.contains_key("d"));
+    assert_eq!(manager.available_drop_slots().await.unwrap(), 0);
+    manager.retry_schedule("d", String::new());
     db.update_task_status("d", 5, "").await.unwrap();
     assert_eq!(manager.available_drop_slots().await.unwrap(), 0);
     manager.retry_unschedule("d");
@@ -197,6 +202,13 @@ async fn rescan_keeps_the_fourth_slot_during_retry_backoff() {
     manager.retry_schedule("unrelated", String::new());
     assert_eq!(manager.available_drop_slots().await.unwrap(), 1);
     insert(&db, "out", &digest(b"e"), "e", None).await.unwrap();
+    assert!(!manager.may_resume_drop("d").await.unwrap());
+    sqlx::query("UPDATE tasks SET url='magnet:?xt=urn:btih:0123456789012345678901234567890123456789' WHERE id='d'")
+        .execute(db.pool()).await.unwrap();
+    manager.pause_selected(&["d".into()]).await;
+    manager.pause_task("d").await;
+    manager.resume_task("d").await;
+    assert_eq!(db.load_task_by_id("d").await.unwrap().unwrap().status, 4);
     assert!(!manager.may_resume_drop("d").await.unwrap());
     assert!(manager.may_resume_drop("e").await.unwrap());
     db.delete_task("e").await.unwrap();

@@ -381,6 +381,31 @@ struct DiagnosticsLogicTests {
         }
     }
 
+    @Test func remoteThrottleRoundTripRetiresScopesBeforeSamplePublication() {
+        let store = HostStore(publishInterval: .seconds(3600))
+        defer { store.flush() }
+        let task = DownloadTask(taskId: "a", url: "https://host/file", fileName: "file", status: .downloading)
+        store.apply(.event(.taskChanged(task)))
+        let selected = DiagnosticTask(task, hostID: "NAS")
+        func scope(_ task: DiagnosticTask?) -> DiagnosticScope {
+            DiagnosticScope(state: store.state, host: "NAS", generation: 1, snapshot: store.controlGeneration,
+                            switching: false, selected: task)
+        }
+        func stats(_ epoch: UInt64) {
+            store.apply(.event(.runtimeStatsChanged(RuntimeStats(totalDownloadBps: 512, downloadPolicyEpoch: epoch))))
+        }
+        let initial = scope(selected)
+        let environment = scope(nil)
+        stats(0)
+        #expect(initial == scope(selected))
+        stats(1)
+        let limited = scope(selected)
+        #expect(environment != scope(nil))
+        stats(2)
+        #expect(initial != scope(selected))
+        #expect(limited != scope(selected))
+    }
+
     @Test func effectiveGameLimitInvalidatesScopeEvenAfterFastRevert() {
         let store = HostStore()
         func scope() -> DiagnosticScope {
