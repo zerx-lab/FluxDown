@@ -257,8 +257,10 @@ class HostStore(
             }
             is HostEvent.PriorityTaskChanged -> w.priorityTaskId = e.taskId?.ifEmpty { null }
             is HostEvent.RuntimeStatsChanged -> {
+                val policyChanged = w.stats.downloadPolicyEpoch != e.stats.downloadPolicyEpoch
                 w.stats = e.stats
                 w.history = w.history.record(clock(), e.stats.totalDownloadBps, e.stats.totalUploadBps)
+                return policyChanged
             }
             is HostEvent.DaemonConnectionChanged -> {
                 w.diagnosticGeneration++

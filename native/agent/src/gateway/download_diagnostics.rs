@@ -70,6 +70,7 @@ struct ReviewScope {
     selection_ids: Vec<String>,
     status: Option<i32>,
     game_limit: u64,
+    download_policy_epoch: u64,
     queues: queues::Scope,
     directory: String,
     retired: CancellationToken,
@@ -185,7 +186,8 @@ impl ReviewScope {
                         .binding_changed(&snapshot.daemon, &runtime.task_id)
             }
             DaemonEvent::RuntimeStatsChanged(stats) => {
-                id.is_none() && stats.save_dir != self.directory
+                stats.download_policy_epoch != self.download_policy_epoch
+                    || (id.is_none() && stats.save_dir != self.directory)
             }
             DaemonEvent::ConfigChanged(_)
             | DaemonEvent::SnapshotReplaced(_)
@@ -291,6 +293,7 @@ fn snapshot(
                 .collect(),
             status,
             game_limit: game_limit(&s.game_mode),
+            download_policy_epoch: s.daemon.runtime_stats.download_policy_epoch,
             queues: queues::Scope::capture(&s.daemon, task_id.as_deref(), &findings),
             directory: directory.to_owned(),
             retired: CancellationToken::new(),
