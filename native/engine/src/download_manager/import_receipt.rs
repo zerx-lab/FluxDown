@@ -58,17 +58,26 @@ impl Receipt<'_> {
 }
 
 #[cfg(feature = "bt")]
-pub(super) async fn record_rejection(
+pub(super) enum RuleConflict {
+    None = 0,
+    // 1 is reserved for a removed duplicate that can be replaced.
+    Retryable = 2,
+    Permanent = 3,
+}
+
+#[cfg(feature = "bt")]
+pub(super) async fn set_rule_conflict(
     tx: &mut Transaction<'_, Any>,
     task: &str,
-    rejected: bool,
+    conflict: RuleConflict,
 ) -> Result<(), DbError> {
-    let query = if rejected {
-        sqlx::query("UPDATE drop_folder_receipts SET conflict=2 WHERE task_id=$1")
-    } else {
-        sqlx::query("UPDATE drop_folder_receipts SET conflict=0 WHERE task_id=$1 AND conflict=2")
-    };
-    query.bind(task).execute(&mut **tx).await?;
+    sqlx::query(
+        "UPDATE drop_folder_receipts SET conflict=$1 WHERE task_id=$2 AND conflict IN (0,2)",
+    )
+    .bind(conflict as i32)
+    .bind(task)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 

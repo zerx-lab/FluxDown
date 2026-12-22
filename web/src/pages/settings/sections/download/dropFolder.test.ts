@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { RpcError, transportError } from '../../../../lib/rpc/error'
 import { actionFeedback, btControls, dropFolderCommand, dropFolderConnection, dropFolderError, sourceLabel, splitResults, updateDropFolder } from './dropFolder'
-import { emptyRule, readRule, rulePatch, RULE_KEY } from './btFileRule'
+import { emptyRule, readRule, ruleEditor, rulePatch, RULE_KEY } from './btFileRule'
 import { translate } from '../../../../i18n/catalog'
 
 const en = (key: string, params?: Record<string, string | number>) => translate('en', key, params)
@@ -33,6 +33,17 @@ describe('drop folder controls', () => {
     expect(btControls({ ...configured, btEnabled: true }, true).canRetry).toBe(true)
     const retry = dropFolderCommand({ kind: 'retry', generation: 11, ...receipt })
     expect(retry).toEqual({ kind: 'retry', params: { generation: 11, revision: 8, taskId: 'mp4-only' } })
+  })
+
+  test('unreadable saved policies show a warning instead of an editable replacement', () => {
+    const future = JSON.stringify({
+      formatVersion: 2, enabled: true, includeExtensions: ['mkv'], excludeExtensions: [],
+      minSizeMiB: 0, keepSubtitles: true,
+    })
+    for (const raw of ['{', '{"enabled":true}', future]) {
+      expect(ruleEditor(raw, 7)).toEqual({ warning: 'dropRuleReadOnly' })
+    }
+    expect(ruleEditor('', 7)).toEqual({ draft: emptyRule, revision: 7 })
   })
 
   test('invalid drafts cannot silently drop filters or turn an unsupported policy into an enabled one', () => {

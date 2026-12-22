@@ -225,6 +225,18 @@ async fn rejection_can_be_retried_before_finished_is_consumed() {
     ));
     let receipt = f.manager.bt_rule_rejection(&f.id).await.unwrap();
     assert_eq!(receipt, Some((1, "bt_rule_no_match")));
+    let guard = f.manager.bt_moves.begin(&f.id).unwrap();
+    assert!(!f.manager.retry_bt_rule_import(&f.id, 1).await.unwrap());
+    drop(guard);
+    for key in [
+        crate::bt_move::journal_key(&f.id),
+        crate::task_edit::storage::MovePlan::journal_key(&f.id),
+    ] {
+        f.manager.db.set_config(&key, "pending").await.unwrap();
+        assert!(!f.manager.retry_bt_rule_import(&f.id, 1).await.unwrap());
+        assert_eq!(f.manager.bt_rule_rejection(&f.id).await.unwrap(), receipt);
+        f.manager.db.delete_config(&key).await.unwrap();
+    }
     assert!(f.manager.retry_bt_rule_import(&f.id, 1).await.unwrap());
     assert!(!f.manager.retry_bt_rule_import(&f.id, 1).await.unwrap());
     f.assert_unconfirmed(2, true).await;

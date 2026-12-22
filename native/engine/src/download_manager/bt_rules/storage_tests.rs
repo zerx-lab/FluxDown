@@ -48,6 +48,64 @@ async fn drop_folder_paused_rejection_retries_original_task_once() {
     exercise_drop_retry(&url, work.path()).await;
 }
 
+#[tokio::test]
+async fn deleted_hybrid_alias_owner_blocks_policy_retry() {
+    let work = tempfile::tempdir().unwrap();
+    let db = Db::open(work.path()).await.unwrap();
+    let mut manager = bt_test_manager(db.clone(), work.path(), bt_test_config(0));
+    let policy = r#"{"enabled":true,"includeExtensions":["mkv"],"excludeExtensions":[],"minSizeMiB":0,"keepSubtitles":true}"#;
+    db.set_config(KEY, policy).await.unwrap();
+    let snapshot = new_state(Some(&Policy::parse(policy).unwrap()), true).unwrap();
+    let v1 = "ab".repeat(20);
+    let v2 = "cd".repeat(32);
+    let directory = work.path().to_str().unwrap();
+    for (id, xt) in [
+        ("v1", format!("btih:{v1}")),
+        ("v2", format!("btmh:1220{v2}")),
+    ] {
+        let item = crate::drop_input::parse(format!("magnet:?xt=urn:{xt}").into_bytes(), false)
+            .unwrap()
+            .remove(0)
+            .item
+            .unwrap();
+        super::super::drop_folder::tests::insert_pending(&db, id, &item, directory, &snapshot)
+            .await;
+    }
+    db.delete_task("v2").await.unwrap();
+    let identity = Identity {
+        v1: Some(v1),
+        v2: Some(v2),
+    };
+    let choice = BtFileChoice {
+        indices: vec![0],
+        save_dir: None,
+        custom_name: None,
+    };
+    assert!(
+        !manager
+            .store_bt_rule("v1", &snapshot, identity, Some(&choice))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        manager.bt_rule_rejection("v1").await.unwrap(),
+        Some((1, "duplicate_torrent"))
+    );
+    assert!(manager.drop_refusals("out", None).await.unwrap().is_empty());
+    db.set_config(KEY, &policy.replace("mkv", "mp4"))
+        .await
+        .unwrap();
+    assert!(
+        !manager
+            .retry_drop_refusal("out", directory, "v1", 1)
+            .await
+            .unwrap()
+    );
+    assert!(!manager.retry_bt_rule_import("v1", 1).await.unwrap());
+    manager.shutdown().await;
+    db.close().await;
+}
+
 async fn exercise_drop_retry(url: &str, work: &Path) {
     let db = Db::connect(url).await.unwrap();
     sqlx::raw_sql(

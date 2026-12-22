@@ -103,6 +103,7 @@ pub(super) use runtime::{Admission, Decision, admission, run};
 
 #[cfg(feature = "bt")]
 mod runtime {
+    use super::super::import_receipt::{RuleConflict, set_rule_conflict};
     use super::super::{
         DownloadManager, PendingPause, PendingStop, TaskDone, TaskDonePhase, publish_task_failure,
     };
@@ -353,7 +354,10 @@ mod runtime {
                 return Ok(false);
             };
             let mut s = decode(&raw)?;
-            if !s.import || s.revision != expected_revision || s.result.rejection().is_none() {
+            if !s.import
+                || s.revision != expected_revision
+                || !matches!(s.result, Outcome::NoMatch | Outcome::Changed)
+            {
                 return Ok(false);
             }
             let policy = current_policy(&self.db).await?.map_err(invalid)?;
@@ -373,7 +377,7 @@ mod runtime {
             if changed != 1 {
                 return Ok(false);
             }
-            super::super::import_receipt::record_rejection(&mut tx, id, false).await?;
+            set_rule_conflict(&mut tx, id, RuleConflict::None).await?;
             tx.commit().await?;
             // A rejected decision is durable before Finished reaches the actor.
             // Only the winner of the receipt CAS can park that worker and queue
@@ -526,7 +530,13 @@ mod runtime {
                 return Err(invalid("BT task changed before selection commit"));
             }
             if state.import && state.result.rejection().is_some() {
-                super::super::import_receipt::record_rejection(&mut tx, id, true).await?;
+                // A policy edit cannot change the verified identity or free an alias.
+                let conflict = if unique {
+                    RuleConflict::Retryable
+                } else {
+                    RuleConflict::Permanent
+                };
+                set_rule_conflict(&mut tx, id, conflict).await?;
             }
             tx.commit().await?;
             if let Some(reason) = state.result.rejection() {
