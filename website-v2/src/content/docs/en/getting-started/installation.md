@@ -12,7 +12,7 @@ FluxDown ships full-featured native builds for Windows, macOS, and Linux. Every 
 | Platform | Requirement |
 |---|---|
 | Windows | Windows 10 (64-bit) or later, x64 or ARM64 |
-| macOS | macOS 10.15 (Catalina) or later, Apple Silicon or Intel |
+| macOS | macOS 12 (Monterey) or later, Apple Silicon or Intel |
 | Linux | A 64-bit desktop distribution with a modern GTK3 stack |
 
 ## Windows

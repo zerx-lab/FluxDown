@@ -3,12 +3,12 @@ use std::sync::Arc;
 use crate::{DownloadView, DownloadsPort, DownloadsResult, PortFuture};
 use fluxdown_ui_i18n::{I18nCatalog, I18nError};
 use gpui::{
-    AppContext as _, Bounds, Context, Entity, MouseButton, ParentElement as _, Render, Styled as _,
-    TestApp, Window, WindowBounds, WindowOptions, div, point, px, size,
+    AppContext as _, Bounds, Context, Entity, MouseButton, ParentElement as _, Render, ScrollDelta,
+    ScrollEvent, Styled as _, TestApp, Window, WindowBounds, WindowOptions, div, point, px, size,
 };
 
 use super::{
-    DownloadsCommand, ROW_ACTION_SIZE, TABLE_TRAILING_GUTTER, render_download_table,
+    DownloadsCommand, ROW_ACTION_SIZE, TABLE_TRAILING_GUTTER, ViewGroupBy, render_download_table,
     table_header_height,
 };
 
@@ -82,6 +82,185 @@ fn grouped_snapshot() -> fluxdown_protocol::AgentSnapshot {
         serde_json::json!({"group_by":"status"}),
     );
     snapshot
+}
+
+#[test]
+fn download_table_starts_at_latest_task_after_empty_frame() -> Result<(), I18nError> {
+    use fluxdown_protocol::{AgentEvent, AgentSnapshot, DaemonEvent, ServiceEvent, TaskDto};
+
+    let catalog = I18nCatalog::load_embedded()?;
+    let task = |index: usize| -> TaskDto {
+        // Interleave creation times with task IDs and filenames: task-35 is
+        // newest, task-0 is older than the initial population, and task-81
+        // is older still.
+        let created_at = if index == 81 {
+            99
+        } else {
+            100 + (index * 37) % 81
+        };
+        serde_json::from_value(serde_json::json!({
+            "taskId": format!("task-{index}"), "url": "https://example.invalid/file",
+            "fileName": format!("file-{index:02}.bin"), "saveDir": "/tmp", "status": 3,
+            "downloadedBytes": 1, "totalBytes": 1, "errorMessage": "",
+            "createdAt": created_at.to_string(), "proxyUrl": "", "queueId": "main",
+            "checksum": ""
+        }))
+        .expect("task fixture")
+    };
+    for group_by in [ViewGroupBy::None, ViewGroupBy::Status] {
+        for via_snapshot in [true, false] {
+            let mut snapshot = AgentSnapshot {
+                daemon_connected: true,
+                ..Default::default()
+            };
+            if group_by != ViewGroupBy::None {
+                snapshot.preferences.values.insert(
+                    "desktop.downloads.view".into(),
+                    serde_json::json!({"group_by": group_by}),
+                );
+            }
+            let mut app = TestApp::new();
+            app.update(|cx| {
+                gpui_component::init(cx);
+                fluxdown_ui_theme::init(cx);
+            });
+            let mut win = app.open_window(|window, cx| {
+                let translator = cx.new(|_| catalog.translator("en"));
+                Host(cx.new(|cx| {
+                    let mut view = DownloadView::new(translator, Arc::new(LocalPort), window, cx);
+                    view.replace_snapshot(&snapshot, cx);
+                    view
+                }))
+            });
+            win.simulate_resize(size(px(800.), px(260.)));
+            let draw = |win: &mut gpui::TestAppWindow<Host>| {
+                for _ in 0..3 {
+                    win.draw();
+                    app.run_until_parked();
+                }
+            };
+            let geometry = |host: &Host, cx: &gpui::App| {
+                let table = host.0.read(cx).table_state.read(cx);
+                if group_by == ViewGroupBy::None {
+                    let scroll = table.vertical_scroll_handle.0.borrow();
+                    (
+                        scroll.base_handle.bounds(),
+                        scroll.base_handle.offset().y,
+                        None,
+                    )
+                } else {
+                    let list = &table.delegate().grouped_list.state;
+                    (
+                        list.viewport_bounds(),
+                        list.scroll_px_offset_for_scrollbar().y,
+                        Some(list.logical_scroll_top()),
+                    )
+                }
+            };
+
+            draw(&mut win);
+            win.read(|host, cx| {
+                let delegate = host.0.read(cx).table_state.read(cx).delegate();
+                assert!(delegate.visible.is_empty());
+                assert_eq!(delegate.prefs.group_by, group_by);
+                assert!(delegate.sweep_bounds.get().size.height > px(0.));
+            });
+
+            // The daemon's tasks arrive after the empty list has been laid out.
+            // Exercise both a replacement snapshot and coalesced task events.
+            snapshot.daemon.tasks = (1..=80).map(task).collect();
+            win.update(|host, _, cx| {
+                host.0.update(cx, |view, cx| {
+                    if via_snapshot {
+                        view.replace_snapshot(&snapshot, cx);
+                    } else {
+                        view.apply_event(
+                            &ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TasksChanged(
+                                snapshot.daemon.tasks.clone(),
+                            ))),
+                            cx,
+                        );
+                    }
+                });
+            });
+            draw(&mut win);
+            win.read(|host, cx| {
+                let table = host.0.read(cx).table_state.read(cx);
+                let delegate = table.delegate();
+                let keys = delegate.visible_task_keys();
+                assert_eq!(keys.len(), 80);
+                assert_eq!(keys[0].task_id(), "task-35");
+                // The component's reported visible range can reflect measuring or
+                // overdraw, so assert the actual scroll geometry instead.
+                let (bounds, offset, anchor) = geometry(host, cx);
+                assert!(bounds.size.height > px(0.));
+                assert_eq!(offset, px(0.), "{group_by:?}, via snapshot: {via_snapshot}");
+                if let Some(anchor) = anchor {
+                    assert_eq!(anchor, gpui::ListOffset::default());
+                }
+            });
+
+            let bounds = win.read(geometry).0;
+            win.simulate_event(ScrollEvent {
+                position: bounds.center(),
+                delta: ScrollDelta::Pages(point(0., -1.)),
+                ..Default::default()
+            });
+            draw(&mut win);
+            let (_, scrolled, anchor) = win.read(geometry);
+            assert!(scrolled < px(0.), "wheel must scroll the laid-out list");
+            let assert_scroll_preserved = |host: &Host, cx: &gpui::App| {
+                let (_, offset, current_anchor) = geometry(host, cx);
+                if let Some(anchor) = anchor {
+                    // Remeasurement can adjust the estimated height of rows
+                    // above the viewport. The logical row anchor should stay.
+                    let current = current_anchor.expect("grouped list anchor");
+                    assert_eq!(current.item_ix, anchor.item_ix);
+                    assert!((current.offset_in_item - anchor.offset_in_item).abs() <= px(1.));
+                } else {
+                    assert!((offset - scrolled).abs() <= px(1.));
+                }
+            };
+
+            // Inserting an older task grows the list without moving the rows
+            // already visible. An incremental refresh must preserve the scroll.
+            let older = task(0);
+            snapshot.daemon.tasks.push(older.clone());
+            win.update(|host, _, cx| {
+                host.0.update(cx, |view, cx| {
+                    view.apply_event(
+                        &ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(older))),
+                        cx,
+                    );
+                });
+            });
+            draw(&mut win);
+            win.read(|host, cx| {
+                let delegate = host.0.read(cx).table_state.read(cx).delegate();
+                let keys = delegate.visible_task_keys();
+                assert_eq!(keys.len(), 81);
+                assert_eq!(keys[80].task_id(), "task-0");
+                assert_scroll_preserved(host, cx);
+            });
+
+            // A fresh complete snapshot adds another older row while the user
+            // is reading the list. It must not behave like the first population.
+            snapshot.daemon.tasks.push(task(81));
+            win.update(|host, _, cx| {
+                host.0
+                    .update(cx, |view, cx| view.replace_snapshot(&snapshot, cx));
+            });
+            draw(&mut win);
+            win.read(|host, cx| {
+                let delegate = host.0.read(cx).table_state.read(cx).delegate();
+                let keys = delegate.visible_task_keys();
+                assert_eq!(keys.len(), 82);
+                assert_eq!(keys[81].task_id(), "task-81");
+                assert_scroll_preserved(host, cx);
+            });
+        }
+    }
+    Ok(())
 }
 
 #[gpui::test]

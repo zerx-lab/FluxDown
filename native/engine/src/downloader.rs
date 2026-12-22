@@ -4069,6 +4069,25 @@ fn scan_dir_folded(dir: &Path) -> std::io::Result<std::collections::HashSet<Stri
     Ok(existing)
 }
 
+// 在探测之前给编号留足字节，保证下载器和续传再次清洗时不会把编号截掉。
+fn suffixed_name(original: &str, stem: &str, suffix: impl std::fmt::Display) -> String {
+    let mut name = format!("{stem} ({suffix})");
+    let budget = crate::naming::MAX_FILENAME_BYTES - (name.len() - stem.len());
+    let ext = original.get(stem.len()..).unwrap_or_default();
+    let cut = stem.floor_char_boundary(budget.saturating_sub(ext.len()));
+    if cut > usize::from(stem.starts_with('.')) {
+        if cut < stem.len() {
+            name.replace_range(cut..stem.len(), "");
+        }
+        name.push_str(ext);
+    } else {
+        // 后段太长，按普通正文截断后再加编号，不能把整个后段丢掉。
+        let (prefix, _) = original.split_at(original.floor_char_boundary(budget));
+        name.replace_range(..stem.len(), prefix);
+    }
+    name
+}
+
 /// `name` 加 UUID 后缀的唯一名(编号变体全被占用时的兜底,杜绝覆盖)。
 pub(crate) fn uuid_suffixed_name(name: &str) -> String {
     let path = Path::new(name);
@@ -4076,11 +4095,7 @@ pub(crate) fn uuid_suffixed_name(name: &str) -> String {
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or(name);
-    let unique = uuid::Uuid::new_v4();
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) => format!("{stem} ({unique}).{ext}"),
-        None => format!("{stem} ({unique})"),
-    }
+    suffixed_name(name, stem, uuid::Uuid::new_v4())
 }
 
 /// 按编号升序产出候选名的游标(`name`、`name (1)` … `name (9999)`),每次
@@ -4124,14 +4139,13 @@ impl<'a> DedupCursor<'a> {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or(self.name);
-        let ext = path.extension().and_then(|ext| ext.to_str());
         while self.next <= DEDUP_MAX_NUMBER {
             let index = self.next;
             self.next += 1;
-            let candidate = match (index, ext) {
-                (0, _) => self.name.to_string(),
-                (_, Some(ext)) => format!("{stem} ({index}).{ext}"),
-                (_, None) => format!("{stem} ({index})"),
+            let candidate = if index == 0 {
+                self.name.to_string()
+            } else {
+                suffixed_name(self.name, stem, index)
             };
             let taken = if index <= DEDUP_PROBE_LIMIT {
                 // 原名按 `allow_overwrite` 放行普通文件;编号变体恒按保守语义。

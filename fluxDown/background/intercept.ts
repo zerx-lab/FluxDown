@@ -283,11 +283,66 @@ function localHandoffUrl(url: string, finalUrl: string): string | undefined {
   return isBrowserOnlyScheme(finalUrl) ? finalUrl : isBrowserOnlyScheme(url) ? url : undefined;
 }
 
-async function trackLocalDownload(downloadId: number, url: string, item: DownloadItemInfo): Promise<void> {
-  await whenRestored();
-  const settings = await getCachedSettings();
-  if (!settings.enabled || hasActiveBypass(url) || isHandoffOwnedDownload(downloadId)) return;
-  trackBrowserManagedDownload(settings, downloadId, url, item);
+// 两层共享同一个决策，避免主拦截放行后兜底因设置变化又认领同一下载。
+interface LocalDownloadDecision {
+  claimed: boolean;
+}
+const localDownloadDecisions = new Map<number, LocalDownloadDecision>();
+let localDecisionListenersInstalled = false;
+
+function localDownloadDecision(downloadId: number): LocalDownloadDecision {
+  if (!localDecisionListenersInstalled) {
+    browser.downloads.onChanged.addListener(({ id, state }) => {
+      if (state?.current === "complete" || state?.current === "interrupted") {
+        localDownloadDecisions.delete(id);
+      }
+    });
+    browser.downloads.onErased.addListener((id) => {
+      localDownloadDecisions.delete(id);
+    });
+    localDecisionListenersInstalled = true;
+  }
+  let decision = localDownloadDecisions.get(downloadId);
+  if (!decision) {
+    decision = { claimed: false };
+    localDownloadDecisions.set(downloadId, decision);
+  }
+  return decision;
+}
+
+function considerLocalDownload(
+  download: Browser.downloads.DownloadItem,
+  url: string,
+  item: DownloadItemInfo,
+  fallback: boolean,
+): void {
+  const decision = localDownloadDecision(download.id);
+  const cached = peekCachedSettings();
+  if (cached && (!cached.enabled || !cached.archiveBlobDataDownloads)) {
+    decision.claimed = true;
+  }
+
+  void (async () => {
+    try {
+      if (decision.claimed) return;
+      if (fallback && hasDeterminingFilename) await sleep(120);
+      if (decision.claimed) return;
+      decision.claimed = true;
+      await whenRestored();
+      const settings = await getCachedSettings();
+      if (!settings.enabled || !settings.archiveBlobDataDownloads) return;
+      if (hasActiveBypass(url) || isHandoffOwnedDownload(download.id)) return;
+      trackBrowserManagedDownload(settings, download.id, url, item);
+    } catch (e) {
+      logWarn("[FluxDown] local download handoff decision failed:", e);
+    } finally {
+      // 兜底持有 decision 本身；即使计时期间已到终态，仍不会重新判定。
+      if (download.state !== "in_progress" &&
+          localDownloadDecisions.get(download.id) === decision) {
+        localDownloadDecisions.delete(download.id);
+      }
+    }
+  })();
 }
 
 // Firefox 不支持 onDeterminingFilename，兜底层是唯一拦截路径，
@@ -700,11 +755,11 @@ const handleDeterminingFilename: DeterminingFilenameListener = (
   };
 
   // 本地 scheme（blob:/data:/filesystem: 等）引擎无法重放：不 cancel、不占用文件名决定权；
-  // 其中 blob:/data: 在本地桌面 NMH 模式下走浏览器代管归档，让 FluxDown 显示进度与完成通知。
+  // 其中 blob:/data: 在本地桌面 NMH 模式下可选归档，让 FluxDown 显示进度与完成通知。
   if (!isReplayableUrl(url) || !isReplayableUrl(downloadUrl)) {
     resolveFilename();
     const targetUrl = localHandoffUrl(url, downloadUrl);
-    if (targetUrl) void trackLocalDownload(downloadItem.id, targetUrl, collectItemInfo().itemInfo);
+    if (targetUrl) considerLocalDownload(downloadItem, targetUrl, collectItemInfo().itemInfo, false);
     return;
   }
 
@@ -1046,21 +1101,18 @@ const handleDownloadCreated = (downloadItem: Browser.downloads.DownloadItem): vo
   });
 
   // 本地 scheme（blob:/data:/filesystem: 等）引擎无法重放：其中 blob:/data: 在本地桌面
-  // NMH 模式下走浏览器代管归档（Chrome 优先由 onDeterminingFilename 认领，Firefox 等在此接手）。
+  // NMH 模式下可选归档（Chrome 优先由 onDeterminingFilename 认领，Firefox 等在此接手）。
   const finalUrl = finalDownloadUrl(downloadItem) || url;
   if (!isReplayableUrl(url) || !isReplayableUrl(finalUrl)) {
     const targetUrl = localHandoffUrl(url, finalUrl);
     if (targetUrl) {
-      void (async () => {
-        if (hasDeterminingFilename) await sleep(120);
-        await trackLocalDownload(downloadId, targetUrl, {
-          url,
-          filename: downloadItem.filename,
-          fileSize: downloadItem.fileSize,
-          mime: downloadItem.mime || undefined,
-          referrerUrl: downloadItem.referrer || undefined,
-        });
-      })();
+      considerLocalDownload(downloadItem, targetUrl, {
+        url,
+        filename: downloadItem.filename,
+        fileSize: downloadItem.fileSize,
+        mime: downloadItem.mime || undefined,
+        referrerUrl: downloadItem.referrer || undefined,
+      }, true);
     }
     return;
   }
@@ -1176,29 +1228,4 @@ export async function canCaptureLinkViaBrowser(): Promise<boolean> {
   if (!hasDeterminingFilename || isAppKnownDown()) return false;
   const settings = await getCachedSettings();
   return settings.enabled && interceptListenersActive;
-}
-
-// ===== 同类产品核心策略：隐藏浏览器下载 UI =====
-// IDM / Motrix / FDM 等下载管理器均通过此 API 全局禁用浏览器下载栏，
-// 防止 cancel/erase 下载时下载条/下载栏短暂闪现。
-// Chrome 116+ 使用 setUiOptions，旧版使用 setShelfEnabled（Chrome 117+ 已弃用）。
-// Firefox 不支持这些 API，但 Firefox 下使用 webRequest blocking 方案无此问题。
-export function syncDownloadShelfState(enabled: boolean) {
-  const noop = () => {};
-  try {
-    const downloads = browser.downloads as any;
-    const uiEnabled = !enabled; // 拦截启用时隐藏 UI，拦截禁用时恢复 UI
-    if (downloads.setShelfEnabled) {
-      // 旧版 Chrome（< 117），同步 API，不返回 Promise
-      downloads.setShelfEnabled(uiEnabled);
-    }
-    if (downloads.setUiOptions) {
-      // Chrome 116+，返回 Promise，需要 .catch() 捕获异步权限错误
-      Promise.resolve(downloads.setUiOptions({ enabled: uiEnabled })).catch(
-        noop,
-      );
-    }
-  } catch {
-    // Firefox 等不支持这些 API 的浏览器，静默忽略
-  }
 }

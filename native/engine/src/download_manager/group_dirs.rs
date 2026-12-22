@@ -93,7 +93,7 @@ fn legacy_group_owns_root(name: &str, root: &Path) -> bool {
     }
     root.file_name().is_some_and(|dir| {
         let dir = dir.to_string_lossy();
-        dir == name || dir == crate::naming::sanitize_filename(name)
+        dir == name || dir == crate::naming::sanitize_directory_name(name)
     })
 }
 
