@@ -28,7 +28,8 @@ OUT_DIR=${OUT_DIR:-"$REPO/build/gpui-macos"}
 HOST_ID=com.fluxdown.app
 HELPER_ID="$HOST_ID.agent"
 HELPER_NAME=FluxDownAgent.app
-# GPUI 上游最低支持 10.15.7；Apple Silicon 由系统限定为 11.0 起。
+# GPUI 上游（Zed 1.27.0 起）最低支持 macOS 12.0，两种架构统一。
+# 导入索引取自 MacOSX12.0.sdk（scripts/macos-compat/generate.ts）。
 MIN_X86=$(bun scripts/macos-compat/targets.ts x86_64)
 MIN_ARM=$(bun scripts/macos-compat/targets.ts arm64)
 if [ -z "${VERSION:-}" ]; then

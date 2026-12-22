@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test, vi, type Mock } from "bun:test";
 import { createStorageArea } from "@/utils/storage-mock.test-util";
 import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
-import type { Browser } from "wxt/browser";
+import type { Browser, browser as BrowserApi } from "wxt/browser";
 import { remoteSendDownloadRequest } from "@/utils/remote-server";
 import { BrowserDownloadSourceCapture } from "./browser-download-source";
 import type { PersistedTab } from "./tab-restore";
@@ -33,6 +33,12 @@ async function searchAvailableDownloads({ id }: Browser.downloads.DownloadQuery)
   return [item ?? { state: "in_progress" } as Browser.downloads.DownloadItem];
 }
 const search = mock(searchAvailableDownloads);
+type DownloadChanged = Parameters<typeof BrowserApi.downloads.onChanged.addListener>[0];
+const downloadChangedListeners = new Set<DownloadChanged>();
+const downloadErasedListeners = new Set<(id: number) => void>();
+function emitDownloadChanged(id: number, change: Omit<Parameters<DownloadChanged>[0], "id">) {
+  for (const listener of downloadChangedListeners) listener({ id, ...change });
+}
 const addCreatedListener = mock((_listener: (item: Browser.downloads.DownloadItem) => void) => {});
 type DetermineFilename = Parameters<NonNullable<typeof import("wxt/browser").browser.downloads.onDeterminingFilename>["addListener"]>[0];
 const addFilenameListener = mock((_listener: DetermineFilename) => {});
@@ -50,7 +56,7 @@ const remoteVerified = new Bun.CryptoHasher("sha256")
   .update(JSON.stringify([remoteUrl, remoteToken])).digest("hex");
 const settingsFixture = {
   enabled: true, interceptMode: "all", fallbackOnCancel: true, fallbackOnReject: true, enableFluxdownProtocol: false,
-  askExcludeAfterCancels: false, notifyRemoteTask: false,
+  askExcludeAfterCancels: false, notifyRemoteTask: false, archiveBlobDataDownloads: true,
   remoteUrl, remoteToken, remoteMode: "fallback", remoteVerified,
 } as const;
 mock.module("wxt/browser", () => ({
@@ -112,9 +118,11 @@ mock.module("wxt/browser", () => ({
         if (id === undefined) return [];
         availableDownloads.delete(id);
         erasedDownloads.add(id);
+        for (const listener of downloadErasedListeners) listener(id);
         return [id];
       },
-      onChanged: { addListener: () => {} },
+      onChanged: { addListener: (listener: DownloadChanged) => downloadChangedListeners.add(listener) },
+      onErased: { addListener: (listener: (id: number) => void) => downloadErasedListeners.add(listener) },
       onCreated: { addListener: addCreatedListener, removeListener: () => {} },
       onDeterminingFilename: { addListener: addFilenameListener, removeListener: () => {} },
     },
@@ -142,6 +150,7 @@ let restoreWarmup: () => void;
 // Load after installing the browser fixture; dispatch spies are scoped to each test.
 const { canTakeOverDownload, canUseLegacyProtocol, fallbackAfterSendFailure, manualReplayContext, sendToFluxDown } = await import("./sender");
 const nativeMessaging = await import("@/utils/native-messaging");
+const { isHandoffOwnedDownload } = await import("./browser-handoff");
 const { extractAuthFromCache, installRequestCache, requestHeaderCache, requestRecordCache, sawNetworkRequest } = await import("./request-cache");
 const { isBodylessGet } = await import("./request-record");
 const { isAppKnownDown, markAppDown, markAppUp } = await import("./breaker");
@@ -1050,8 +1059,218 @@ test.each(["blob:https://oa.example.com/archive", "data:application/zip;base64,Y
   },
 );
 
-test("onCreated archives a freshly completed POST even without a filename interception event", async () => {
+test.each(["blob:https://oa.example.com/export", "data:application/zip;base64,YQ=="])(
+  "disabling automatic archive leaves the selected path and history intact for %s",
+  async (localUrl) => {
+    const { onFilename, onCreated } = await listenForDownloadEvents();
+    (await getCachedSettings()).archiveBlobDataDownloads = false;
+    vi.useFakeTimers();
+    const item = { ...downloadItem(145600 + seq, localUrl), filename: "/Users/test/Desktop/custom/export.zip" };
+    availableDownloads.set(item.id, item);
+    const suggest = mock(() => {});
+    const start = observeBrowserHandoff();
+    try {
+      onFilename(item, suggest);
+      await flushBrowserEvents();
+      const completed = { ...item, state: "complete" as const, exists: true };
+      availableDownloads.set(item.id, completed);
+      onCreated(completed);
+      vi.advanceTimersByTime(150);
+      await flushBrowserEvents();
+
+      expect(suggest.mock.calls).toEqual([[]]);
+      expect(start).not.toHaveBeenCalled();
+      expect(cancel).not.toHaveBeenCalled();
+      expect(erasedDownloads.has(item.id)).toBe(false);
+      expect(dispatched).toEqual([]);
+    } finally {
+      start.mockRestore();
+    }
+  },
+);
+
+test.each([true, false])(
+  "a local download refused before archive is re-enabled stays in the browser (onCreated first: %s)",
+  async (createdFirst) => {
+    const { onFilename, onCreated } = await listenForDownloadEvents();
+    const settings = await getCachedSettings();
+    vi.useFakeTimers();
+    const item = downloadItem(1456100 + seq, `blob:https://oa.example.com/disabled-${seq}`);
+    availableDownloads.set(item.id, item);
+    const suggest = mock(() => {});
+    const start = observeBrowserHandoff();
+    try {
+      if (createdFirst) onCreated(item);
+      settings.archiveBlobDataDownloads = false;
+      onFilename(item, suggest);
+      await flushBrowserEvents();
+      settings.archiveBlobDataDownloads = true;
+      if (!createdFirst) onCreated(item);
+      availableDownloads.set(item.id, { ...item, state: "complete", exists: true });
+      emitDownloadChanged(item.id, { state: { previous: "in_progress", current: "complete" } });
+      vi.advanceTimersByTime(150);
+      await flushBrowserEvents();
+
+      expect(suggest.mock.calls).toEqual([[]]);
+      expect(start).not.toHaveBeenCalled();
+      expect(cancel).not.toHaveBeenCalled();
+      expect(erasedDownloads.has(item.id)).toBe(false);
+    } finally {
+      start.mockRestore();
+    }
+  },
+);
+
+test.each([
+  ["confirmation", false], ["start", false], ["active", false],
+  ["confirmation", true], ["start", true], ["active", true],
+] as const)(
+  "disabling blob archive during %s preserves the browser file and history (notice before RPC settles: %s)",
+  async (stage, noticeBeforeRpcSettles) => {
+    const onFilename = await listenForFilenames();
+    const settings = await getCachedSettings();
+    vi.useFakeTimers();
+    const path = "/Users/test/Desktop/custom/export.zip";
+    const item = {
+      ...downloadItem(1456200 + seq, `data:application/zip;base64,YQ==#${seq}`),
+      filename: stage === "confirmation" ? "" : path,
+    };
+    const taskId = `archive-${seq}`;
+    const started = { success: true, data: { taskId } };
+    const pendingStart = Promise.withResolvers<typeof started>();
+    const start = spyOn(nativeMessaging, "nmhBrowserDownloadStart")
+      .mockReturnValue(stage === "start" ? pendingStart.promise : Promise.resolve(started));
+    const complete = spyOn(nativeMessaging, "nmhBrowserDownloadComplete").mockResolvedValue({ success: true });
+    const fail = spyOn(nativeMessaging, "nmhBrowserDownloadFail").mockResolvedValue({ success: true });
+    availableDownloads.set(item.id, item);
+    const suggest = mock(() => {});
+    try {
+      onFilename(item, suggest);
+      await flushBrowserEvents();
+      expect(start.mock.calls).toHaveLength(stage === "confirmation" ? 0 : 1);
+      expect(suggest.mock.calls).toEqual([[]]);
+      expect(isHandoffOwnedDownload(item.id)).toBe(true);
+
+      settings.archiveBlobDataDownloads = false;
+      availableDownloads.set(item.id, { ...item, filename: path, state: "complete", exists: true });
+      emitDownloadChanged(item.id, {
+        filename: { previous: item.filename, current: path },
+        state: { previous: "in_progress", current: "complete" },
+      });
+      if (noticeBeforeRpcSettles) {
+        // Browser completion may be delivered before the desktop start/fail RPC returns.
+        expect(isHandoffOwnedDownload(item.id)).toBe(false);
+        settings.archiveBlobDataDownloads = true;
+        expect(isHandoffOwnedDownload(item.id)).toBe(false);
+      }
+      if (stage === "start") pendingStart.resolve(started);
+      await flushBrowserEvents();
+
+      expect(start.mock.calls).toHaveLength(stage === "confirmation" ? 0 : 1);
+      expect(fail.mock.calls).toEqual(stage === "confirmation" ? [] : [[{
+        taskId, error: "USER_CANCELED", canceled: true,
+      }]]);
+      expect(complete).not.toHaveBeenCalled();
+      expect(cancel).not.toHaveBeenCalled();
+      expect(erasedDownloads.has(item.id)).toBe(false);
+      expect(isHandoffOwnedDownload(item.id)).toBe(false);
+    } finally {
+      pendingStart.resolve(started);
+      start.mockRestore();
+      complete.mockRestore();
+      fail.mockRestore();
+    }
+  },
+);
+
+test("an already dispatched archive completion retains desktop notice ownership", async () => {
+  const onFilename = await listenForFilenames();
+  const settings = await getCachedSettings();
+  vi.useFakeTimers();
+  const item = downloadItem(1456250 + seq, `blob:https://oa.example.com/committing-${seq}`);
+  const taskId = `archive-committing-${seq}`;
+  availableDownloads.set(item.id, item);
+  const start = spyOn(nativeMessaging, "nmhBrowserDownloadStart")
+    .mockResolvedValue({ success: true, data: { taskId } });
+  const completed = Promise.withResolvers<{ success: boolean }>();
+  const complete = spyOn(nativeMessaging, "nmhBrowserDownloadComplete").mockReturnValue(completed.promise);
+  const fail = spyOn(nativeMessaging, "nmhBrowserDownloadFail").mockResolvedValue({ success: true });
+  try {
+    onFilename(item, () => {});
+    await flushBrowserEvents();
+    availableDownloads.set(item.id, { ...item, state: "complete", exists: true });
+    emitDownloadChanged(item.id, { state: { previous: "in_progress", current: "complete" } });
+    await flushBrowserEvents();
+    expect(complete.mock.calls.map(([payload]) => payload.taskId)).toEqual([taskId]);
+
+    settings.archiveBlobDataDownloads = false;
+    expect(isHandoffOwnedDownload(item.id)).toBe(true);
+    completed.resolve({ success: true });
+    await flushBrowserEvents();
+    expect(fail).not.toHaveBeenCalled();
+    expect(erasedDownloads.has(item.id)).toBe(true);
+    expect(isHandoffOwnedDownload(item.id)).toBe(true);
+    vi.advanceTimersByTime(15_000);
+  } finally {
+    completed.resolve({ success: true });
+    start.mockRestore();
+    complete.mockRestore();
+    fail.mockRestore();
+  }
+});
+
+test("disabling blob archive does not cancel a running POST archive", async () => {
+  const onFilename = await listenForFilenames();
+  const { onSendHeaders, respond } = listenForRequests();
+  const request = { url, requestId: "post", method: "POST", type: "main_frame",
+    tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
+  onSendHeaders({ ...request, requestHeaders: [] });
+  respond(request);
+  vi.useFakeTimers();
+  const item = downloadItem(1456300 + seq);
+  const taskId = `post-archive-${seq}`;
+  availableDownloads.set(item.id, item);
+  const start = spyOn(nativeMessaging, "nmhBrowserDownloadStart")
+    .mockResolvedValue({ success: true, data: { taskId } });
+  const complete = spyOn(nativeMessaging, "nmhBrowserDownloadComplete").mockResolvedValue({ success: true });
+  const fail = spyOn(nativeMessaging, "nmhBrowserDownloadFail").mockResolvedValue({ success: true });
+  try {
+    onFilename(item, () => {});
+    await flushBrowserEvents();
+    expect(start.mock.calls.map(([payload]) => payload.requestMethod)).toEqual(["POST"]);
+    (await getCachedSettings()).archiveBlobDataDownloads = false;
+    expect(isHandoffOwnedDownload(item.id)).toBe(true);
+    availableDownloads.set(item.id, { ...item, state: "complete", exists: true });
+    emitDownloadChanged(item.id, { state: { previous: "in_progress", current: "complete" } });
+    await flushBrowserEvents();
+
+    expect(complete.mock.calls.map(([payload]) => payload.taskId)).toEqual([taskId]);
+    expect(fail).not.toHaveBeenCalled();
+    expect(erasedDownloads.has(item.id)).toBe(true);
+    expect(cancel).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(15_000);
+  } finally {
+    start.mockRestore();
+    complete.mockRestore();
+    fail.mockRestore();
+  }
+});
+
+test("keeping browser UI and disabling blob archive still intercepts eligible GET downloads", async () => {
+  const onFilename = await listenForFilenames();
+  Object.assign(await getCachedSettings(), { archiveBlobDataDownloads: false, keepBrowserDownloadUi: true });
+  observeGet("download", {});
+  const item = downloadItem(147600 + seq);
+  availableDownloads.set(item.id, item);
+  onFilename(item, () => {});
+  await flushBrowserEvents();
+  expect(cancel.mock.calls).toEqual([[item.id]]);
+  expect(dispatched.map((request) => request.url)).toEqual([url]);
+});
+
+test("onCreated still archives a freshly completed POST with blob/data archive disabled", async () => {
   const { onCreated } = await listenForDownloadEvents();
+  (await getCachedSettings()).archiveBlobDataDownloads = false;
   const { onSendHeaders, respond } = listenForRequests();
   const request = { url, requestId: "post", method: "POST", type: "main_frame",
     tabId: 1, frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;

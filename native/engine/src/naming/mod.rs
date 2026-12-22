@@ -25,11 +25,16 @@ pub use charset::decode_legacy_bytes;
 pub use disposition::disposition_filename;
 pub use file_name::{has_plausible_extension, is_script_endpoint_name, needs_type_extension};
 pub use mime::mime_to_ext;
+#[cfg(feature = "bt")]
+pub(crate) use sanitize::FLAT_STORAGE_ANCHOR;
+#[cfg(feature = "bt")]
+pub(crate) use sanitize::is_reserved_dotfile;
+pub(crate) use sanitize::{MAX_FILENAME_BYTES, sanitize_directory_name};
 pub use sanitize::{is_dot_directory_component, is_safe_filename_component, sanitize_filename};
 pub use sniff::sniff_extension;
 
 use charset::percent_decode_bytes;
-use file_name::{append_type_extension, reference_extension};
+use file_name::{append_type_extension, is_dotfile, reference_extension};
 
 /// 解码所需的上下文先验。
 #[derive(Debug, Default, Clone, Copy)]
@@ -192,7 +197,7 @@ pub fn extract_from_url(url: &str) -> Option<String> {
 /// `html` 不产出：transit/错误页靠「名字不像网页」被 HTML 安全网拦下，补成 `.html` 会让它们
 /// 被当成正常下载落盘；脚本端点名遇到 HTML 类型证据也不能换。
 fn with_type_extension(name: &str, ext: &str) -> Option<String> {
-    if ext == "html" {
+    if ext == "html" || is_dotfile(name) {
         return None;
     }
     if !has_plausible_extension(name) {
@@ -284,13 +289,20 @@ fn url_derived_filename(request_url: &str, final_url: &str) -> Option<String> {
     {
         return from_request;
     }
+    if let (Some(req), Some(fin)) = (&from_request, &from_final)
+        && is_dotfile(req)
+        && is_script_endpoint_name(fin)
+        && !is_dotfile(fin)
+    {
+        return from_request;
+    }
     if let Some(fin) = &from_final
-        && has_plausible_extension(fin)
+        && (is_dotfile(fin) || has_plausible_extension(fin))
     {
         return from_final;
     }
     if let Some(req) = &from_request
-        && has_plausible_extension(req)
+        && (is_dotfile(req) || has_plausible_extension(req))
     {
         return from_request;
     }
@@ -370,7 +382,9 @@ pub fn refine_inferred_name(current: &str, evidence: &NameEvidence<'_>) -> Optio
         Some(disposition) => {
             let name = sanitize_filename(disposition);
             match type_ext {
-                Some(ext) if ext != "html" && !has_plausible_extension(&name) => {
+                Some(ext)
+                    if ext != "html" && !is_dotfile(&name) && !has_plausible_extension(&name) =>
+                {
                     sanitize_filename(&format!("{name}.{ext}"))
                 }
                 _ => name,
@@ -786,6 +800,15 @@ mod tests {
         // 显式（非脚本）扩展名不动。
         let pdf_url = "https://example.com/files/report.pdf";
         assert_eq!(name_of(&headers, pdf_url, pdf_url), "report.pdf");
+    }
+
+    #[test]
+    fn redirect_prefers_a_dotfile_over_a_script_endpoint() {
+        let headers = headers_with(&[("content-type", "text/plain")]);
+        let script = "https://cdn.test/download.php?id=1";
+        let dotfile = "https://repo.test/.gitattributes";
+        assert_eq!(name_of(&headers, dotfile, script), ".gitattributes");
+        assert_eq!(name_of(&headers, script, dotfile), ".gitattributes");
     }
 
     #[test]

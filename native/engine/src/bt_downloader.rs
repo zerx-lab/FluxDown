@@ -3388,11 +3388,9 @@ fn dedup_name_in_dir(
         return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory));
     }
     // A flat torrent can supply a raw basename, bypassing custom-name sanitization.
-    let name = if name
-        .trim_end_matches([' ', '.'])
-        .eq_ignore_ascii_case(FLAT_STORAGE_ANCHOR)
-    {
-        "fluxdown-bt-storage-anchor"
+    let trimmed = name.trim_end_matches([' ', '.']);
+    let name = if crate::naming::is_reserved_dotfile(trimmed) {
+        trimmed.trim_start_matches('.')
     } else {
         name
     };
@@ -3693,12 +3691,18 @@ fn compute_completion_layout(
         return Ok(None);
     }
 
-    let torrent_root = crate::naming::sanitize_filename(torrent_root_name);
+    let torrent_root = crate::naming::sanitize_directory_name(torrent_root_name);
     // 防御性清洗 custom_name：即便历史 DB 行（如 0.6.10 写入的未清洗 bt_custom_name）
     // 含 `:` / `/` / Windows 保留名等非法字符，落盘前也一律转为合法单路径组件（#1349）。
     let sanitized_custom = {
         let trimmed = custom_name.trim();
-        (!trimmed.is_empty()).then(|| crate::naming::sanitize_filename(trimmed))
+        (!trimmed.is_empty()).then(|| {
+            if is_multi_file_torrent {
+                crate::naming::sanitize_directory_name(trimmed)
+            } else {
+                crate::naming::sanitize_filename(trimmed)
+            }
+        })
     };
     let custom_name = sanitized_custom.as_deref().unwrap_or("");
     // 存量脏哨兵（如旧版写入含 `:` / `/` 的 `bt_completion_top_*`）不得继续复用，
@@ -3728,7 +3732,7 @@ fn compute_completion_layout(
             .is_some_and(|p| !p.as_os_str().is_empty())
     });
     if is_multi_file_torrent && (all_selected || has_selected_subdir || !custom_name.is_empty()) {
-        let final_top = match reuse_top {
+        let final_top = match reuse_top.filter(|name| !name.starts_with('.')) {
             Some(n) if !save_dir.join(n).exists() || save_dir.join(n).is_dir() => n.to_string(),
             _ => dedup_name_in_dir(save_dir, desired_container, claimed, allow_overwrite)?,
         };
@@ -4311,7 +4315,7 @@ struct FlatPublicationStorage {
 
 // One witness per save directory, shared by tasks. The second is scoped to
 // the task's staging directory and is cleaned up with it.
-const FLAT_STORAGE_ANCHOR: &str = ".fluxdown-bt-storage-anchor";
+use crate::naming::FLAT_STORAGE_ANCHOR;
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct FlatPublicationAnchors {

@@ -80,8 +80,8 @@ async function generate(arch: Arch, archive: string) {
 }
 
 if (import.meta.main) {
-  const [, , catalina, bigSur] = process.argv;
-  if (!catalina || !bigSur) throw Error("Pass MacOSX10.15.sdk.tar.xz and MacOSX11.0.sdk.tar.xz from https://github.com/phracker/MacOSX-SDKs/releases/tag/11.3");
-  await generate("x86_64", catalina);
-  await generate("arm64", bigSur);
+  const [, , monterey] = process.argv;
+  if (!monterey) throw Error("Pass MacOSX12.0.sdk.tar.xz from https://github.com/joseluisq/macosx-sdks/releases/tag/12.0");
+  await generate("x86_64", monterey);
+  await generate("arm64", monterey);
 }
