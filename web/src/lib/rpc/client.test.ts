@@ -70,7 +70,13 @@ const flush = async () => {
 const snapshot = {
   epoch: 'epoch',
   sequence: 0,
-  body: { role: 'agent', snapshot: { daemonConnected: true, daemon: { tasks: [], queuePositions: [], taskRuntime: {} } } },
+  body: {
+    role: 'agent',
+    snapshot: {
+      daemonConnected: true,
+      daemon: { tasks: [], queuePositions: [], taskRuntime: {}, runtimeStats: { downloadPolicyEpoch: 0 } },
+    },
+  },
 }
 
 function start(): MockWebSocket {
