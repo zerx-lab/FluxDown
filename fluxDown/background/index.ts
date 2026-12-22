@@ -16,13 +16,12 @@ import { installBackgroundErrorLog } from "@/utils/error-log-background";
 import { loadSettings, persistSettings } from "@/utils/settings";
 import type { ContentMessage } from "./protocol";
 import { installBypassKey, restoreBreakerState } from "./breaker";
-import { installBrowserDownloadNotices } from "./browser-downloads";
+import { installBrowserDownloadUi } from "./browser-downloads";
 import { installCaptureTracker } from "./capture-tracker";
 import {
   installIntercept,
   isInterceptActive,
   setInterceptListenersActive,
-  syncDownloadShelfState,
 } from "./intercept";
 import { installLinkCapture } from "./link-capture";
 import { createContextMenus, installMenus } from "./menus";
@@ -49,13 +48,11 @@ import { updateIcon } from "./toolbar";
 
 const LEGACY_PENDING_QUEUE_KEY = "pendingDownloadQueue";
 
-/** 设置变化 / 启动预热：图标、下载栏隐藏、拦截监听的注册状态、每 tab 资源上限。 */
+/** 设置变化 / 启动预热：图标、拦截监听的注册状态、每 tab 资源上限。 */
 function applyInterceptState(): void {
   getCachedSettings()
     .then((s) => {
       updateIcon(s.enabled);
-      // 同类产品（IDM/Motrix/FDM）共同使用的策略：拦截启用时隐藏下载 UI。
-      syncDownloadShelfState(s.enabled);
       setInterceptListenersActive(s.enabled);
       setSniffLimit(s.sniffMaxResources);
     })
@@ -93,7 +90,7 @@ export function startBackground(): void {
   installMenus();
   installLinkCapture();
   installTaskListeners();
-  installBrowserDownloadNotices();
+  installBrowserDownloadUi();
   installCaptureTracker();
   installMessages();
   installManualTarget();
@@ -131,7 +128,6 @@ export function startBackground(): void {
     const enabled = !settings.enabled;
     await persistSettings({ ...settings, enabled }, settings);
     updateIcon(enabled);
-    syncDownloadShelfState(enabled);
     notify(
       t("shortcut.toggleTitle"),
       enabled ? t("shortcut.interceptOn") : t("shortcut.interceptOff"),

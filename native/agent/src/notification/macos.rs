@@ -89,11 +89,8 @@ mod native {
                 _notification: &UNNotification,
                 completion: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
             ) {
-                // Alert also supports the package's macOS 10.15 deployment target;
-                // Banner/List were introduced in macOS 11.
-                #[allow(deprecated)]
-                let options = UNNotificationPresentationOptions::Alert
-                    | UNNotificationPresentationOptions::Banner
+                // Banner/List exist on every supported macOS (12.0+).
+                let options = UNNotificationPresentationOptions::Banner
                     | UNNotificationPresentationOptions::List;
                 completion.call((options,));
             }

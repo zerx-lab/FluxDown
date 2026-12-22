@@ -28,8 +28,15 @@ fn has_typed_extension(name: &str) -> bool {
             .is_some_and(|ext| ext.bytes().any(|byte| byte.is_ascii_alphabetic()))
 }
 
+// A dotfile's full name is significant, even when its suffix is long or non-ASCII.
+pub(super) fn is_dotfile(name: &str) -> bool {
+    name.strip_prefix('.')
+        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('.'))
+}
+
 pub fn needs_type_extension(name: &str) -> bool {
-    !name.trim().is_empty() && !has_typed_extension(name)
+    let name = name.trim();
+    !name.is_empty() && !is_dotfile(name) && !has_typed_extension(name)
 }
 
 /// Extract a usable reference suffix, preserving compressed tar suffixes like `tar.gz`.

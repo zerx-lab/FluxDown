@@ -65,7 +65,8 @@ export function inspect(report: string, db: Index) {
   }
   const seen = new Set<string>();
   for (const line of lines.slice(start + 1)) {
-    const row = line.match(/^(\S+)\s+(?:(\[weak-import\])\s+)?\(from ([^()]+)\)$/);
+    // minOS 12+ links with chained fixups; dyld_info then prefixes each import with its ordinal.
+    const row = line.match(/^(?:0x[0-9A-Fa-f]+\s+)?(\S+)\s+(?:(\[weak-import\])\s+)?\(from ([^()]+)\)$/);
     if (!row) throw Error(`Unexpected import: ${line}`);
     const [, symbol, weak, owner] = row;
     const path = names.get(owner);

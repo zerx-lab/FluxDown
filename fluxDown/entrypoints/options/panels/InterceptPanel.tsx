@@ -133,6 +133,24 @@ export function InterceptPanel(): JSX.Element | null {
           />
         </SettingRow>
 
+        {platform.browserHandoff ? (
+          <ToggleRow
+            title={t("options.intercept.archiveBlobData")}
+            desc={t("options.intercept.archiveBlobDataDesc")}
+            checked={s.archiveBlobDataDownloads}
+            onChange={(v) => void updateSettings({ archiveBlobDataDownloads: v })}
+          />
+        ) : null}
+
+        {platform.downloadUi ? (
+          <ToggleRow
+            title={t("options.intercept.keepBrowserUi")}
+            desc={t("options.intercept.keepBrowserUiDesc")}
+            checked={s.keepBrowserDownloadUi}
+            onChange={(v) => void updateSettings({ keepBrowserDownloadUi: v })}
+          />
+        ) : null}
+
         <ToggleRow
           title={t("options.intercept.magnet")}
           desc={t("options.intercept.magnetHint")}

@@ -91,8 +91,8 @@ export default defineConfig({
       : {}),
     permissions: [
       "downloads",
-      // setShelfEnabled 隐藏下载栏；Firefox 没有该 API，声明会被判为无效权限。
-      ...(browser === "firefox" ? [] : ["downloads.shelf"]),
+      // setUiOptions 与旧版 setShelfEnabled 需要各自的权限；Firefox 不支持两者。
+      ...(browser === "firefox" ? [] : ["downloads.ui", "downloads.shelf"]),
       "cookies",
       "webRequest",
       // Firefox MV3 仍支持 blocking webRequest：用 onHeadersReceived {cancel:true}
