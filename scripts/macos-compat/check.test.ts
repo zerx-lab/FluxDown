@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, copyFileSync, unlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, copyFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { audit, baseline, inspect, packed } from "./check";
@@ -126,13 +126,26 @@ test.skipIf(process.platform !== "darwin")("universal app rejects a strong new i
     for (const dir of [helper, desktop]) mkdirSync(dir, { recursive: true });
     const bins = [join(desktop, "fluxdown-desktop"), ...["fluxdown-agent", "fluxdownd", "fluxdown_nmh"].map(n => join(helper, n))];
     const archs: Arch[] = ["arm64", "x86_64"];
+    // Model a future export of an existing framework without depending on
+    // which post-baseline symbols happen to ship in the runner's SDK.
+    const stub = join(app, "IOKit.tbd");
+    const platforms = archs.map(arch => `${arch}-macos`).join(", ");
+    writeFileSync(stub, `--- !tapi-tbd
+tbd-version: 4
+targets: [ ${platforms} ]
+install-name: '${io}'
+exports:
+  - targets: [ ${platforms} ]
+    symbols: [ _FluxDownFutureIOKitValue ]
+...
+`);
     for (const weak of [true, false]) {
       const out = join(app, weak ? "weak" : "strong");
       for (const arch of archs) {
         execFileSync("xcrun", ["clang", "-arch", arch, `-mmacosx-version-min=${targets[arch].floor}`,
-          weak ? "-weak_framework" : "-framework", "IOKit", "-x", "c", "-", "-o", `${out}.${arch}`], {
-          input: `extern const unsigned IOCircularDataQueueDestroy ${weak ? "__attribute__((weak_import))" : ""};
-            int main(void) { return ${weak ? "&IOCircularDataQueueDestroy ? IOCircularDataQueueDestroy : 0" : "IOCircularDataQueueDestroy"}; }`,
+          ...(weak ? ["-Xlinker", "-weak_library", "-Xlinker", stub] : [stub]), "-x", "c", "-", "-o", `${out}.${arch}`], {
+          input: `extern const unsigned FluxDownFutureIOKitValue ${weak ? "__attribute__((weak_import))" : ""};
+            int main(void) { return ${weak ? "&FluxDownFutureIOKitValue ? FluxDownFutureIOKitValue : 0" : "FluxDownFutureIOKitValue"}; }`,
         });
       }
       execFileSync("xcrun", ["lipo", "-create", ...archs.map(a => `${out}.${a}`), "-output", out]);
@@ -142,7 +155,7 @@ test.skipIf(process.platform !== "darwin")("universal app rejects a strong new i
     await expect(audit(app, [])).rejects.toThrow("distinct");
     await expect(audit(app, ["arm64"])).rejects.toThrow("expected");
     copyFileSync(join(app, "strong"), bins[3]);
-    await expect(audit(app, archs)).rejects.toThrow(/fluxdown_nmh .*_IOCircularDataQueueDestroy/);
+    await expect(audit(app, archs)).rejects.toThrow(/fluxdown_nmh .*_FluxDownFutureIOKitValue/);
     unlinkSync(bins[0]);
     await expect(audit(app, archs)).rejects.toThrow(/lipo/);
   } finally {
