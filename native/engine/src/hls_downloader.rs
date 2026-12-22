@@ -493,10 +493,22 @@ fn hls_concurrency(segment_count: i32, remaining_segments: usize) -> usize {
 }
 
 pub(crate) fn force_ts_extension(name: &str) -> String {
-    if let Some(dot_pos) = name.rfind('.') {
-        format!("{}.ts", &name[..dot_pos])
+    let clean;
+    let name = if crate::naming::is_safe_filename_component(name) {
+        name
     } else {
-        format!("{}.ts", name)
+        clean = sanitize_filename(name);
+        &clean
+    };
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let ts = format!("{stem}.ts");
+    if ts.len() > crate::naming::MAX_FILENAME_BYTES {
+        sanitize_filename(&ts)
+    } else {
+        ts
     }
 }
 
@@ -1328,6 +1340,10 @@ pub async fn run_hls_download(
     mut params: DownloadParams,
     discard: &CancellationToken,
 ) -> Option<DownloadParams> {
+    // 直接调用不经过 DownloadManager 的新任务定名序幕。
+    if !params.is_resume && !params.file_name.is_empty() {
+        params.file_name = force_ts_extension(&params.file_name);
+    }
     // Legacy callers only have tokens. Latch the reason before interrupting
     // reads, and keep observing deletion while a requested save drains.
     let control = Control::new(&params.task_id);
@@ -2150,18 +2166,17 @@ async fn run_hls_download_with_ffmpeg(
     // fMP4/CMAF 播放列表(存在 EXT-X-MAP)也不例外——其输出是分片 MP4 而非
     // MPEG-TS,但改扩展名统一放到完成后的 finalize(见 `convert_single`:源嗅探为 MP4
     // 时跳过转封装,走同一套占名协议按输出方案改名)。#682
-    let auto_name = if p.file_name.is_empty() {
+    let actual_name = if p.file_name.is_empty() {
         let url_name = extract_from_url(&p.url).unwrap_or_else(|| "download.ts".to_string());
         force_ts_extension(&url_name)
+    } else if crate::naming::is_safe_filename_component(&p.file_name) {
+        // 续传可能已迁移到用户改名的断点，不能再改回 .ts 或截短预订名。
+        p.file_name.clone()
     } else {
-        force_ts_extension(&sanitize_filename(&p.file_name))
+        return Err(DownloadError::Other("invalid HLS output name".into()));
     };
 
     let save_dir = PathBuf::from(&p.save_dir);
-    // 文件名由 DownloadManager 在 do_start_task 同步段统一决策（含 dedup 和
-    // 兄弟任务预订协调），HLS downloader 内不再做名称变更——保留
-    // p.file_name 即可，仅当为空时（兜底）使用 URL 解析结果。
-    let actual_name = auto_name.clone();
 
     let dest_path = save_dir.join(&actual_name);
     let temp_path = PathBuf::from(format!("{}{}", dest_path.display(), TEMP_EXT));

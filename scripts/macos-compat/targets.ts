@@ -1,11 +1,11 @@
 export const targets = {
   x86_64: {
-    floor: "10.15.7", sdk: "10.15", file: `${import.meta.dir}/x86_64.json.gz`,
-    sha256: "ac75d9e0eb619881f5aa6240689fce862dcb8e123f710032b7409ff5f4c3d18b",
+    floor: "12.0", sdk: "12.0", file: `${import.meta.dir}/x86_64.json.gz`,
+    sha256: "ac07f28c09e6a3b09a1c01f1535ee71abe8017beaedd09181c8f08936a510ffd",
   },
   arm64: {
-    floor: "11.0", sdk: "11.0", file: `${import.meta.dir}/arm64.json.gz`,
-    sha256: "d3feee3ef9c6016b526e1901013f264467bb927865a03422a9cb925991cc9783",
+    floor: "12.0", sdk: "12.0", file: `${import.meta.dir}/arm64.json.gz`,
+    sha256: "ac07f28c09e6a3b09a1c01f1535ee71abe8017beaedd09181c8f08936a510ffd",
   },
 } as const;
 export type Arch = keyof typeof targets;

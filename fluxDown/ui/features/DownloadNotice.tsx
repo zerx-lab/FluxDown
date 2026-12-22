@@ -1,8 +1,8 @@
 /**
  * 页内「浏览器下载」提示卡（顶层帧，由 sensor.content.ts 创建）。
  *
- * 拦截开启时浏览器下载 UI 被隐藏，FluxDown 放行给浏览器的下载（blob:/data:、SW 合成等）
- * 不在浏览器里留任何痕迹。background 在浏览器接下下载时发 started、结束时发 done / failed，
+ * 浏览器下载 UI 被隐藏时，FluxDown 放行给浏览器的下载（blob:/data:、SW 合成等）
+ * 缺少原生反馈。background 在浏览器接下下载时发 started、结束时发 done / failed，
  * 这里在页面右下角显示，不依赖系统通知权限。首次收到提示才挂载 Shadow DOM。
  */
 import { render } from "preact";

@@ -810,8 +810,7 @@ fn archive_target(archive: &ArchiveRoute) -> String {
 pub(crate) fn valid_archive_folder(folder: &str) -> bool {
     !folder.is_empty()
         && folder.len() <= 180
-        && folder != "."
-        && folder != ".."
+        && !folder.starts_with('.')
         && !folder.contains(['/', '\\', ':'])
         && !folder.chars().any(char::is_control)
         && crate::naming::sanitize_filename(folder) == folder
@@ -1394,6 +1393,7 @@ mod tests {
         assert!(!valid_archive_folder(""));
         assert!(!valid_archive_folder("."));
         assert!(!valid_archive_folder(".."));
+        assert!(!valid_archive_folder(".git"));
         assert!(!valid_archive_folder("../outside"));
         assert!(!valid_archive_folder("a\\b"));
         assert!(!valid_archive_folder("a:b"));

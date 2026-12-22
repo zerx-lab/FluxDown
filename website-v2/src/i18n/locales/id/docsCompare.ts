@@ -101,7 +101,7 @@ export default {
     },
     desktop: {
       label: "Windows / macOS / Linux",
-      fd: "Windows 10+ x64/ARM64 · macOS 10.15+ · Linux x64",
+      fd: "Windows 10+ x64/ARM64 · macOS 12+ · Linux x64",
       gd: "Windows 10+ · macOS 13+ · Linux glibc 2.35+, semua x64/arm64",
     },
     android: {

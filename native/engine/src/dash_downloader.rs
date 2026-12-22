@@ -968,11 +968,10 @@ fn output_name(p: &DownloadParams) -> String {
         return sanitize_filename(&p.file_name);
     }
     let name = extract_from_url(&p.url).unwrap_or_else(|| "download.mpd".to_string());
-    format!(
-        "{}.mp4",
-        name.rsplit_once('.')
-            .map_or(name.as_str(), |(stem, _)| stem)
-    )
+    Path::new(&name)
+        .with_extension("mp4")
+        .to_string_lossy()
+        .into_owned()
 }
 
 async fn select_video<'a>(
@@ -1595,10 +1594,10 @@ async fn run_track_pair_inner(
     // 输出文件名：轨对合并产物统一为 .mp4（视频轨常见扩展名 .m4s 不适合最终容器）。
     let auto_name = if p.file_name.is_empty() {
         let url_name = extract_from_url(&p.url).unwrap_or_else(|| "download".to_string());
-        match url_name.rfind('.') {
-            Some(dot) => format!("{}.mp4", &url_name[..dot]),
-            None => format!("{}.mp4", url_name),
-        }
+        Path::new(&url_name)
+            .with_extension("mp4")
+            .to_string_lossy()
+            .into_owned()
     } else {
         sanitize_filename(&p.file_name)
     };
