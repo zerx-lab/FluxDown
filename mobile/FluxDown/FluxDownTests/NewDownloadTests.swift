@@ -274,6 +274,146 @@ struct NewDownloadCategoryMemoryTests {
     }
 }
 
+@MainActor
+struct NewDownloadRecordingTests {
+    @Test func unsupportedRecordingIdentifiesTheOldHostEvenWhenItsMessageWasReplaced() {
+        for message in ["method not found", "agent RPC failed", ""] {
+            let error = HostError(.unsupported, message: message)
+            #expect(ErrorText.creation(error, recordFlv: true) == L("recordHttpFlvUnsupported"))
+            #expect(ErrorText.creation(error, recordFlv: false) == ErrorText.describe(error))
+        }
+        let disconnected = HostError(.unavailable)
+        #expect(ErrorText.creation(disconnected, recordFlv: true) == L("localServiceDisconnected"))
+    }
+
+    @Test func onlyLostRecordingReceiptsPreventImmediateResubmission() {
+        let form = NewDownloadForm(state: HostState())
+        let url = "https://host.test/live"
+        let lost = HostError(.unavailable, reason: "rpcReplyLost")
+        form.urlText = url
+        #expect(!form.consumeLostRecordingReceipt(lost))
+        #expect(form.urlText == url)
+
+        form.urlText = ""
+        form.setRecording(true)
+        form.urlText = url
+        #expect(!form.consumeLostRecordingReceipt(HostError(.unavailable)))
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").count == 1)
+        #expect(form.consumeLostRecordingReceipt(lost))
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").isEmpty)
+    }
+
+    @Test func recordingRequiresAnEmptyManualDraft() throws {
+        let url = "https://host.test/video.flv#recordFlv"
+        let prefilled = NewDownloadForm(prefill: url, state: HostState())
+        let capture = ExternalCapture(try #require(URL(string: "fluxdown://download?url=https%3A%2F%2Fhost.test%2Fvideo.flv")))
+        let captured = NewDownloadForm(state: HostState(), confirmation: CaptureConfirmation(capture, sessionGeneration: 1))
+        for form in [prefilled, captured] {
+            form.urlText = ""
+            form.setRecording(true)
+            #expect(!form.recordFlv)
+        }
+        let manual = NewDownloadForm(state: HostState())
+        manual.urlText = url
+        manual.setRecording(true)
+        #expect(!manual.recordFlv)
+        #expect(manual.entries == [UrlEntry(url: url)])
+        manual.urlText = ""
+        manual.targetId = "cloud:other"
+        manual.setRecording(true)
+        #expect(!manual.recordFlv)
+        manual.targetId = nil
+        manual.advanced.checksumHex = "ac"
+        manual.setRecording(true)
+        #expect(!manual.recordFlv)
+    }
+
+    @Test func recordingRejectsWholeInvalidDraftsBeforeDedupe() {
+        let form = NewDownloadForm(state: HostState())
+        form.setRecording(true)
+        let url = "https://host.test/live"
+        for invalid in [
+            "", "http://", "https:///live", "ftp://host.test/file", "magnet:?xt=urn:btih:x",
+            "\(url)\n\(url)", "\(url) https://host.test/other", "\(url)\r\n  out=a.flv", "\(url)\n# comment",
+            "\(url)\n  checksum=sha256=aa", "prefix \(url)"
+        ] {
+            form.urlText = invalid
+            #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").isEmpty)
+        }
+        form.urlText = url
+        form.advanced.checksumHex = String(repeating: "a", count: 64)
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").isEmpty)
+    }
+
+    @Test func recordingPredictsFinalNameWithoutRewritingTheDraft() throws {
+        let form = NewDownloadForm(state: HostState())
+        form.setRecording(true)
+        form.urlText = "https://example.com/channel"
+        let entry = try #require(form.entries.first)
+        #expect(form.filenameText(for: entry) == "live.flv")
+        #expect(form.categoryPredictionKey == "live.flv\n" + entry.url)
+        let longName = String(repeating: "配信  بث  ", count: 48) + "e\u{301}.tar.gz"
+        for (draft, output) in [
+            (longName, longName + ".flv"),
+            ("节目", "节目.flv"), ("  جلسة.FlV  ", "جلسة.FlV"), ("name.mpd", "name.mpd.flv"),
+            ("flv", "flv.flv"), (".FLV", ".FLV"), ("name.", "name..flv"), ("", "live.flv")
+        ] {
+            form.editFilename(draft, for: entry)
+            #expect(form.filenameText(for: entry) == draft)
+            #expect(form.categoryPredictionKey == output + "\n" + entry.url)
+            let request = try #require(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first)
+            #expect(request.fileName == draft.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        form.finishFilenameEditing()
+        #expect(form.filenameText(for: entry) == "live.flv")
+    }
+
+    @Test func rangeHeadersBlockOnlyRecordingsIncludingQueuedStarts() {
+        let form = NewDownloadForm(state: HostState())
+        form.advanced.headers = [HeaderDraft(id: 0, key: "Range", value: "bytes=0-")]
+        form.urlText = "https://example.com/channel"
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first?.headers["Range"] == "bytes=0-")
+        form.urlText = ""
+        form.setRecording(true)
+        form.urlText = "https://example.com/channel"
+        for key in ["  rAnGe ", "\tIF-RaNgE\n"] {
+            form.advanced.headers = [HeaderDraft(id: 1, key: "X-Range", value: "ok"), HeaderDraft(id: 2, key: key)]
+            #expect(form.recordingHeaderConflict)
+            for paused in [false, true] {
+                #expect(form.buildRequests(startPaused: paused, queue: "", manualProxy: "").isEmpty)
+            }
+        }
+        form.advanced.headers.removeLast()
+        #expect(!form.recordingHeaderConflict)
+        #expect(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first?.headers == ["X-Range": "ok"])
+    }
+
+    @Test func oneDirectStreamPreservesSignedURLAndDestination() throws {
+        var state = HostState()
+        state.config["default_segments"] = "8"
+        let form = NewDownloadForm(state: state)
+        form.setRecording(true)
+        let path = "://host.test/live?sig=%2B%2F%3D&token=" + String(repeating: "x", count: 1024)
+        form.appendText("  HTTPS" + path + "\n")
+        form.setRecording(false)
+        #expect(form.recordFlv)
+        #expect(form.dispatchItems().isEmpty)
+        form.saveDir = #"D:\下载  2024\深层目录"#
+        form.advanced.proxyChoice = .direct
+        form.editFilename("بث  直播.flv", for: try #require(form.entries.first))
+        let requests = form.buildRequests(startPaused: true, queue: "later", manualProxy: "")
+        #expect(requests.count == 1)
+        let request = try #require(requests.first)
+        #expect(request.url == "https" + path)
+        #expect(request.fileName == "بث  直播.flv")
+        #expect(request.saveDir == form.saveDir)
+        #expect(request.startPaused && request.queueId == "later")
+        #expect(request.proxyUrl == "direct://")
+        #expect(request.segments == 0)
+        #expect(request.checksum.isEmpty && !request.hlsHint)
+    }
+}
+
 @Suite("New download filename")
 @MainActor
 struct NewDownloadFilenameTests {

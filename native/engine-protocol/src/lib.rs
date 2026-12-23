@@ -195,6 +195,7 @@ pub fn task_runtime_to_dto(
                 active: segment.active,
             })
             .collect(),
+        recording: runtime.recording.map(str::to_owned),
         hls_fragments: runtime
             .hls_fragments
             .map(|(written, total)| HlsFragmentProgress { written, total }),
@@ -279,6 +280,7 @@ pub fn task_info_to_dto(task: TaskInfo) -> TaskDto {
         bt_download_limit_bps: task.bt_download_limit_bps,
         bt_super_seeding: task.bt_super_seeding,
         properties: task_properties_to_dto(task.properties),
+        record_flv: task.record_flv,
         request_method: task.request_method,
     }
 }

@@ -282,6 +282,58 @@ async fn legacy_checkpoint_keeps_hls_but_restarts_unverified_prefix() {
     check_replacement(false, true, false).await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn direct_file_cannot_discard_a_recording_or_a_replaced_partial() {
+    use crate::recording::{Control, store::Track};
+
+    let dir = FiletrackTestDir::new("hls_recording_change");
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let mut manager = sched_manager(&db, 1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve(listener, stopped));
+    let id = paused(&mut manager, &dir, &base, true).await;
+    db.update_task_file_info(&id, "clip.ts", 12).await.unwrap();
+    db.update_task_progress(&id, 12).await.unwrap();
+    let key = format!("hls_resume_{id}");
+    let temp = dir.0.join(format!("clip.ts{TEMP_EXT}"));
+    let mut track = Track::open(&db, &Control::new(&id), &temp, &key, false, "hls:video")
+        .await
+        .unwrap();
+    track.append(5, &[], b"live-prefix!").await.unwrap();
+    drop(track);
+    let proof = db.get_config(&key).await.unwrap().unwrap();
+    manager
+        .change_task_url(&id, &format!("{base}/encfile?sign=direct"), None)
+        .await
+        .unwrap();
+    drop(manager);
+    std::fs::rename(&temp, dir.0.join("original")).unwrap();
+    std::fs::write(&temp, b"foreign-file").unwrap();
+    assert_eq!(resume(&db, &id).await.status, 4);
+    assert_eq!(std::fs::read(&temp).unwrap(), b"foreign-file");
+    assert_eq!(
+        db.get_config(&key).await.unwrap().as_deref(),
+        Some(proof.as_str())
+    );
+    assert!(db.task_source_changed(&id).await.unwrap());
+
+    // 即使只剩独立音轨的旧版歧义断点，也不能在 HTTP 交接时悄悄清除。
+    let audio = format!("hls_audio_resume_{id}");
+    db.set_config(&key, "1:12:0").await.unwrap();
+    db.set_config(&audio, "1:12:5").await.unwrap();
+    assert_eq!(resume(&db, &id).await.status, 4);
+    assert_eq!(
+        db.get_config(&audio).await.unwrap().as_deref(),
+        Some("1:12:5")
+    );
+    assert_eq!(std::fs::read(&temp).unwrap(), b"foreign-file");
+    stop.send(()).unwrap();
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn direct_file_reuses_the_response_without_splicing_hls_bytes() {
     check_replacement(true, true, true).await;

@@ -1,12 +1,55 @@
 import { describe, expect, test } from 'bun:test'
 import {
   activeRename, appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry,
-  captureNameSuggestions, captureResolveParams, capturedReferrer, checkDraftPreflight, downloadFileName,
-  draftPreflight, editUrlDraft, parseEntries, parseManualInput, parseUrlDraft, preflightFileName, removeDraftUrls,
+  captureNameSuggestions, captureResolveParams, capturedReferrer, checkDraftPreflight, downloadFileName, recordingFileName,
+  draftLookups, draftPreflight, editUrlDraft, parseEntries, parseFlvInput, parseManualInput, parseUrlDraft, preflightFileName, removeDraftUrls,
 } from './model'
 import type { DraftOptions } from './model'
 import type { DaemonPreflightCreateResult } from '../../../lib/rpc'
 import { LOCAL_TARGET } from './target'
+
+describe('explicit HTTP-FLV input', () => {
+  test('preview and category use the recording output rather than the signed URL path', () => {
+    expect(recordingFileName(null)).toEqual({ value: 'live.flv', override: '', output: 'live.flv' })
+    expect(recordingFileName('')).toEqual({ value: '', override: '', output: 'live.flv' })
+    expect(recordingFileName('  现场  直播.mpd ').output).toBe('现场  直播.mpd.flv')
+    expect(recordingFileName('جلسة.FLV').output).toBe('جلسة.FLV')
+  })
+
+  test('preserves one literal signed stream URL without expanding it or extracting command options', () => {
+    for (const url of [
+      'https://例子.测试/直播/[01-03]?token=a%2Fb+z',
+      'HTTP://[::1]:8080/live',
+      `https://example.test/مباشر?signature=${'a'.repeat(8192)}`,
+    ]) {
+      expect(parseFlvInput(`  ${url}\r\n`).entries).toEqual([{ url, fileName: '', checksum: '' }])
+    }
+    expect(parseManualInput('https://example.test/[01-03].flv').entries.map((item) => item.url)).toEqual([
+      'https://example.test/01.flv', 'https://example.test/02.flv', 'https://example.test/03.flv',
+    ])
+  })
+
+  test('only explicit mode withholds a pasted link from every pre-submission lookup', () => {
+    const url = 'https://example.test/live.flv#recordFlv=true'
+    const ordinary = parseManualInput(url).entries
+    expect(draftLookups(ordinary, false, true, '')).toEqual({ probeUrl: url, siteUrl: url, preflightUrl: url })
+    const live = parseFlvInput(url).entries
+    expect(draftLookups(live, true, true, '')).toEqual({ probeUrl: '', siteUrl: '', preflightUrl: '' })
+    expect(draftLookups(ordinary, false, true, 'renamed.flv')).toEqual({ probeUrl: '', siteUrl: url, preflightUrl: url })
+  })
+
+  test('does not silently pick one URL or turn unsupported input into a task', () => {
+    const url = 'https://example.test/a'
+    for (const input of [
+      '', 'https://', 'http:///stream', 'https://[bad', 'http://example.test:99999/live',
+      'rtmp://example.test/live', 'ftp://example.test/live.flv', 'magnet:?xt=urn:btih:abc',
+      `${url}\n${url}`, `${url} ${url}`, `${url}\n out=live.flv`, `${url}\n checksum=md5=abc`,
+      `aria2c --header="Authorization: secret" ${url}`, `curl -X POST ${url}`,
+    ]) {
+      expect(parseFlvInput(input).entries).toEqual([])
+    }
+  })
+})
 
 describe('captureEntry', () => {
   test('省略与 URL 末段（含百分号解码后）相同的 out=', () => {

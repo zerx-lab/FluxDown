@@ -10,6 +10,14 @@
 
 ## 引擎：下载与分段
 
+- **录制封卷不能把单独的 Unix ctime 变化直接当成内容替换，也不能忽略它**：iOS 停止保存时遇到过同一文件仅 ctime 后移。须锁定原对象、核对创建时间、长度、mtime、单链接和完整水位摘要，复查路径，水位版本与交付意图同事务更新；回执和退场仍严格匹配 → `native/engine/src/recording/store.rs::verify_source`、`native/engine/src/db/recording.rs::commit_recording_change`。
+
+- **TS→MP4 重排视频不能从解码总长扣首帧偏移**：B 帧会让默认播放丢掉尾帧。断点对齐后按最终 `stts` 与 `ctts` 算呈现跨度，`mdhd` 仍取解码总长；校验默认解码的帧序列，不用忽略编辑列表的结果代替 → `native/engine/src/ts_remux/timing.rs::TrackTiming::finish_video`、`ts_remux::tests::b_frames_get_composition_offsets_and_edit_list`。
+
+- **DASH 静态尾窗的显式重复也受 Period 终点约束**：按每轨 timescale 和 presentationTimeOffset 换算终点，起点已到终点的片段不请求，跨终点的最后一段仍保留。见 `native/engine/src/dash_downloader/live/timeline.rs::expand`、`redirect_duplicate_window_and_static_tail_preserve_independent_tracks`。
+- **停止请求不是交付结果**：直播取消时不能先发插件 Cancel 再发 Done，批量暂停也不能用失败态批写覆盖同代封卷。由 `native/engine/src/download_manager.rs::finish_pending_pause` 按代结算，终态进度排在写者最后一帧之后；回归 `recording_cancel_orders_terminal_after_late_baseline`、`recording_completion_survives_late_cancel_and_settles_once`。
+- **移动不改名也改变交付路径**：`category_route.rs::relocate_completed` 移动成功就返回最终名与长度。已合并原音轨由 `recording/journal.rs` 对原路径核验，不能当成独立副件阻止归档；`db/recording.rs` 退役时同步撤销临时路径认领，否则后来出现的同名文件可能被任务删除误清。回归 `recording_same_name_category_move_confirms_final_location`、`retirement_releases_replaced_audio_before_later_task_removal`。
+
 另见 AGENTS.md §4：anyhow 错误一律 `{e:#}`、pg 字节列必须 `BIGINT`、一个 data_dir 只有一个引擎写入者、RSS 无人值守链路、宿主下载走统一出口。
 - **RSS 恢复补检按站点排队（#1439）**：启动可读到偏旧的上次检查时间，唤醒也可能发现多条同时到期。共用站点名额并按最早到期补检，抓取结束后至少等 1 秒再派发同站请求。等待中的订阅在派发时读取当前配置 → `native/engine/src/rss/mod.rs::RssManager::tick`。
 - **逐任务「重命名」必须撤销全局覆盖授权**：只写 `exists_decision=rename` 不够，恢复路径还得生成 `OverwritePolicy::Never`，否则序幕和最终占名仍可能覆盖原文件 → `native/engine/src/download_manager.rs`。
@@ -22,6 +30,7 @@
 - **成品、主残片、独立音轨分开认领**：旧完成状态不能证明当前 `.fdownloading` 归属；HLS/DASH 类型也不能证明存在独立音轨。删除前查实际音轨名的登记和占用 → `download_manager.rs::{owns_main_partial,audio_cleanup_paths}`、`output.rs::{reserve_audio_partial,publish_audio}`。
 - **HTTP / FTP 单流首字节前失败不能占名（#1340）**：全新下载收到数据才创建 `.fdownloading`；成功的空响应仍须生成空成品。不要按长度扫删旧文件。落点 `downloader.rs::download_single_once`、`ftp_downloader.rs::ftp_download_single`，回归 `single_stream_failure_before_first_byte_leaves_no_partial_and_name_is_reusable`、`refused_retr_leaves_no_temp_file`。
 - **HLS 批删要先停写、再读计划、最后清盘**：停写信号只阻止定稿，不能顺手删除已录数据或断点，否则读计划失败时会保留任务记录却丢掉内容 → `hls_downloader.rs::run_live_recording`、回归 `hls_live_batch_delete_plan_failure_preserves_recording`。
+- **HLS 换源返回普通文件时先核对两轨断点**：HTTP 接管会清除断点并删除旧前缀；直播或模式不明的断点必须保留，不能凭断点存在就删除同名残片 → `hls_downloader/root.rs::RootRequest::replacement`、回归 `direct_file_cannot_discard_a_recording_or_a_replaced_partial`。
 
 - **组件 Release 回退以可用资产为准，不以 HTTP 200 为准**：yt-dlp 列表和安装共用平台二进制与校验资产检查；所有来源失败时保留各来源的错误，避免官网缓存缺 tag 掩盖直连 403 → `native/engine/src/components/{mod.rs,ytdlp.rs}`，回归 `unusable_mirror_falls_back_to_installable_windows_versions`、`github_403_uses_only_the_requested_cached_ytdlp_release`。
 
@@ -188,6 +197,7 @@
 - **headless 首次设置不能匿名接受访问密钥**：默认监听 `[::]:17800`，空 `gateway_user_token` 的 `POST /api/v1/setup` 会让局域网任意调用者抢注管理员密钥并立刻使用管理 API / MCP。不能改默认 bind 为回环（NAS 包与文档依赖该地址；Docker 发布端口后对端也不是 loopback），也不能只把秘密打到 stderr（NAS 经常看不到）。密钥仍空且未预置 `FLUXDOWN_TOKEN` 时，放行 setup 前把高熵一次性引导码以 0600 写入 `<agent data_dir>/setup-bootstrap`，POST 必须另带该值，成功后删除并作废；`GET /api/v1/setup/status` 只增加 `needsBootstrap`，不回传密文 → `native/agent/src/server_mode.rs::SetupGate`、`runtime.rs::await_daemon_ready`，回归 `setup_rejects_missing_and_wrong_bootstrap_without_persisting` / `setup_accepts_bootstrap_once_then_conflicts_and_forgets_it`。
 - **server 网关只监听 `0.0.0.0` 时 IPv6 访问全被拒**：飞牛 FN Connect 经 `[::1]:<端口>` 转发、IPv6 DDNS 公网直连都连不上（局域网 IPv4 正常，飞牛 5666 能开）。默认改为 `[::]` 并经 socket2 显式关 `IPV6_V6ONLY`（Windows 默认只接 IPv6、Linux 可被 `bindv6only` 改），无 IPv6 退回 `0.0.0.0`；双栈 socket 的 IPv4 对端是 `::ffff:a.b.c.d`，必须在 accept 处还原，否则回环判定 / 按来源限流 / 反代信任名单失效 → `native/agent/src/runtime.rs::bind_gateway_socket`、`native/agent/src/gateway/restart.rs::TrackedListener::accept`、回归 `ipv6_wildcard_binding_accepts_ipv4_and_ipv6_clients`、`dual_stack_listener_reports_ipv4_peers_canonically`。
 - **跨进程文件锁争用要识别 Windows 的 `ERROR_LOCK_VIOLATION`**：std 不把它映射为 `WouldBlock`，只看 `kind()` 会把「已有写入者」误当 IO 故障 → `native/engine/src/db.rs::acquire_engine_file_lease`、`native/agent/src/state.rs::is_lock_contended`。
+- **录制测试必须先释放写入轨再另开句柄读文件**：`native/engine/src/recording/store.rs::open_prefix` 持有独占锁，Windows 同进程另开句柄读取也会报错误 33。先完成持锁状态断言，再释放 `Track` 核对实际字节；见 `recording/store/tests.rs::recording_stop_drains_one_admitted_batch_without_accepting_more`。
 - **mimalloc 释放的大块内存默认不立即还给系统**：v3 的 purge 延迟 1s，且只在之后还有分配器活动时才执行；daemon 空闲静默后峰值 RSS 会一直留着（Linux 实测 1GB 收尾后空闲 1s 仍 1GB）。mimalloc 只在进程启动时读 `MIMALLOC_PURGE_DELAY`，所以由拉起方注入 `0`（父环境已设置时沿用）：agent 拉 daemon 在 `native/agent/src/supervisor.rs::allocator_env`，agent 本身由 NAS 包与镜像入口设置（`docker/server.Dockerfile`、`packaging/{openwrt,qnap,synology,fnos}`）。daemon 零 unsafe，不用 FFI 调 `mi_option_set`。
 - **桌面形态 `/rpc` 也必须认访问密钥**（#1131 / #1122）：原生移动端「访问密钥」模式连开启局域网访问的桌面主机时固定发 `Authorization: Bearer <访问密钥>`；桌面分支曾只认 `agent.token` 与设备控制凭据，正确密钥也 401，手机报「访问密钥无效」，而扩展走兼容 API 的 `X-FluxDown-Token` 照常能连，症状像是手机输错密钥。修复：桌面 `/rpc` 接受 Bearer 访问密钥（空密钥永不匹配），会话 `RpcCredential::AccessKey`、非本机来源（拒绝 `agent.platform.*`），改密钥经 `access_key_epoch` 断开旧会话；只认 Bearer（浏览器给不了 WebSocket `Authorization`，跨站网页出示不了凭据），失败计入网关自持的按来源节流（回环不计）→ `native/agent/src/gateway.rs::authorize_desktop_rpc`、`native/agent/src/server_mode.rs::AuthThrottle`，回归 `desktop_host_accepts_the_access_key_as_a_remote_session` / `desktop_rpc_locks_a_remote_source_after_repeated_failures`。
 - **`tokio::sync::broadcast` 按容量整块预分配环形缓冲，帧必须以 `Arc<EventFrame>` 入队**：内联 `EventFrame` 每槽约 600B，agent `EVENT_CAPACITY = 8192` 空闲就常驻 5.0MB（`malloc_history` 实测），daemon 1024 槽 0.64MB；`recv` 还会给每个订阅者深拷贝整帧。hub 的 `publish` 返回并广播 `Arc`，只有要就地合并的 WS 转发器 `event_pump.rs` 才 `Arc::unwrap_or_clone` 出副本 → `native/{agent,daemon}/src/event_hub.rs`、`event_pump.rs`（两份同内容）。新增大容量广播同样放 `Arc`。
@@ -257,6 +267,9 @@
 - **键位上下文覆盖无上下文全局绑定时，单写 `Ctx` 会输**：gpui-fast 的 `Keymap::binding_enabled` 把无谓词绑定的深度记为整条上下文栈长度，`Ctx` 谓词只取到 `Ctx` 所在层；焦点在更深的 `Input` 里时全局绑定胜出（助手面板 cmd-n 曾照样弹新建下载）。覆盖谓词写 `Ctx || (Ctx > !Ctx)` 让面板内任意深度都按最深层匹配，再靠「同深度后装入者胜」→ `crates/app/src/shortcuts.rs::FOLLOWERS`、回归 `assistant_panel_takes_new_download_chord`。
 
 ## Web SPA
+
+- **录制预览不从 URL 猜文件名**：Web `dialogs/model.ts::recordingFileName` 与引擎 `download_manager.rs` 的显式 FLV 命名一致。未改名用 `live.flv`，用户输入缺 `.flv` 时分类按补齐后的名称预测。普通下载的 URL 推名会让预览、分类和成品不一致。
+- **直接运行调试版 headless 要带仓库的栈设置**：从 `target/debug` 启动 agent 不会自动读取 `.cargo/config.toml`，需继承 `RUST_MIN_STACK=8388608` 或从 Cargo 启动。登录报密钥拒绝时先看隔离目录 `fluxdownd.stderr.log` 和 supervisor 日志；daemon 栈溢出反复重启会中断迁移和密钥采纳。
 
 - **新建下载等处生成 UUID 不得用 `crypto.randomUUID()`，一律 `randomUuid()`**：浏览器只在安全上下文（HTTPS / localhost）暴露它，NAS / Docker 经 `http://<局域网 IP>:17800` 访问时缺失，调用即抛错；`getRandomValues` 无此限制 → `web/src/lib/uuid.ts::randomUuid`（使用方 `web/src/pages/downloads/dialogs/importRunner.ts`）。
 - **新增可省略的任务 DTO 字段须同步 Web 归一化契约测试**：Rust `TaskDto.properties` 在全默认时省略，Web `normalizeTask` 会补齐；只更新 `TASK_DEFAULTS` 而漏更新测试的独立期望，会同时破坏任务、快照、事件和转发帧的四个契约用例（#1146 CI）。默认值应对齐 Rust serde，非默认的编辑属性也须验证保留 → `native/protocol/src/task_edit.rs::TaskPropertiesDto`、`web/src/lib/rpc/normalize.ts::TASK_DEFAULTS`、`normalize.test.ts`。

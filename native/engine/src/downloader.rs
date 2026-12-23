@@ -4498,7 +4498,7 @@ async fn finalize_with_interceptors(
 
 /// 完成前收尾（写状态 3 之前）：插件后处理（[`finalize_with_interceptors`]）→ 按最终
 /// 文件名复核分类目录（[`crate::category_route::relocate_completed`]）。返回需随完成帧
-/// 上报的 `(文件名, 大小)`——插件替换了产物，或移入分类目录时因占名改名；`None` = 不变。
+/// 上报的 `(文件名, 大小)`——插件替换了产物，或移入分类目录（含同名移动）；`None` = 不变。
 pub(crate) async fn finalize_output(
     p: &DownloadParams,
     protocol: crate::intercept::ProtocolKind,
@@ -6706,10 +6706,10 @@ fn single_runtime(task_id: &str, downloaded: i64, total: i64, active: bool) -> T
             Vec::new()
         },
         source_bytes: None,
+        recording: None,
         hls_fragments: None,
     }
 }
-
 fn single_segment_progress(
     downloaded: i64,
     total: i64,

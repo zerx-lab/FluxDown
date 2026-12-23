@@ -1,6 +1,10 @@
 // 对话框宿主的内部状态：模块级 store（任何位置都可 `openXxx()`），`DownloadDialogsHost` 订阅渲染。
 
 import { useSyncExternalStore } from 'react'
+import { rpcStore, tablesLoading, TASK_STATUS } from '../../../lib/rpc'
+import { taskById } from '../../../lib/rpc/apply'
+import { stateOfStatus } from '../model/task'
+import { canChangeSegments, canChangeUrl, canEditTaskProperties, canRename } from '../model/taskEdit'
 import { submitTorrentFiles } from './torrents'
 
 /** 已并入过「新建下载」表单的外部捕获事务 id：避免关闭后（忽略失败时）反复弹出。 */
@@ -127,8 +131,22 @@ export function closeGroupDetail(): void {
   publish({ groupDetail: null })
 }
 
+const editChecks = { rename: canRename, changeUrl: canChangeUrl, changeSegments: canChangeSegments, taskEdit: canEditTaskProperties }
+
+/** Recheck the working snapshot at open and submit, before the next React frame is published. */
+export function canEditTaskNow(taskId: string, action: keyof typeof editChecks): boolean {
+  const daemon = rpcStore.peek().snapshot?.daemon
+  if (!daemon || tablesLoading(daemon)) return false
+  const task = taskById(daemon.tasks, taskId)
+  if (!task) return false
+  return editChecks[action]({
+    source: 'local', state: stateOfStatus(task.status), url: task.url, dto: task,
+    preparing: task.status === TASK_STATUS.preparing,
+  })
+}
+
 export function openRename(taskId: string): void {
-  publish({ rename: taskId })
+  if (canEditTaskNow(taskId, 'rename')) publish({ rename: taskId })
 }
 
 export function closeRename(): void {
@@ -136,18 +154,20 @@ export function closeRename(): void {
 }
 
 export function openChangeUrl(taskId: string): void {
-  publish({ changeUrl: taskId })
+  if (canEditTaskNow(taskId, 'changeUrl')) publish({ changeUrl: taskId })
 }
 
 export function closeChangeUrl(): void {
   publish({ changeUrl: null })
 }
-export function openTaskEdit(taskId: string): void { publish({ taskEdit: taskId }) }
+export function openTaskEdit(taskId: string): void {
+  if (canEditTaskNow(taskId, 'taskEdit')) publish({ taskEdit: taskId })
+}
 export function closeTaskEdit(): void { publish({ taskEdit: null }) }
 
 
 export function openChangeSegments(taskId: string): void {
-  publish({ changeSegments: taskId })
+  if (canEditTaskNow(taskId, 'changeSegments')) publish({ changeSegments: taskId })
 }
 
 export function closeChangeSegments(): void {

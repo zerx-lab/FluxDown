@@ -4,9 +4,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use fluxdown_protocol::method::dispatch_task_id_pointer;
+use fluxdown_protocol::method::{DAEMON_TASK_RECORD_FLV, dispatch_task_id_pointer};
 use fluxdown_protocol::{
-    EventFrame, RpcErrorData, RpcErrorObject, RpcRequest, RpcResponse, ServiceHello,
+    ApplicationErrorCode, ErrorReason, EventFrame, RpcErrorData, RpcErrorObject, RpcRequest,
+    RpcResponse, ServiceHello,
 };
 use serde_json::Value;
 
@@ -23,7 +24,12 @@ pub(crate) fn uncertain_dispatch(message: impl Into<String>) -> FluxError {
 }
 
 pub(crate) fn call_result(method: &str, response: RpcResponse) -> Result<Value, FluxError> {
-    let receipt = dispatch_task_id_pointer(method);
+    let recording = method == DAEMON_TASK_RECORD_FLV;
+    let receipt = if recording {
+        Some("/taskId")
+    } else {
+        dispatch_task_id_pointer(method)
+    };
     match response {
         RpcResponse::Success(success)
             if receipt.is_some_and(|pointer| {
@@ -34,11 +40,22 @@ pub(crate) fn call_result(method: &str, response: RpcResponse) -> Result<Value, 
                     .is_some_and(|id| !id.trim().is_empty())
             }) =>
         {
-            Err(uncertain_dispatch("dispatch receipt has no task ID"))
+            if recording {
+                Err(RpcErrorObject::application(
+                    "recording receipt has no task ID",
+                    RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
+                        .with_reason(ErrorReason::RpcReplyLost),
+                )
+                .into())
+            } else {
+                Err(uncertain_dispatch("dispatch receipt has no task ID"))
+            }
         }
         RpcResponse::Success(success) => Ok(success.result),
         RpcResponse::Failure(failure)
-            if receipt.is_some() && failure.error.is_dispatch_delivery_uncertain() =>
+            if !recording
+                && receipt.is_some()
+                && failure.error.is_dispatch_delivery_uncertain() =>
         {
             Err(uncertain_dispatch(failure.error.message))
         }

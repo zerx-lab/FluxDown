@@ -128,7 +128,10 @@ class MappingTest {
 
     @Test
     fun unsignedFieldsConvertToLong() {
-        val runtime = TaskRuntimeDto("t", ULong.MAX_VALUE.shr(1), 3u, null, 10, emptyList(), null).toCore()
+        val runtime = TaskRuntimeDto(
+            "t", ULong.MAX_VALUE.shr(1), 3u, null, 10, emptyList(), recording = "flv", hlsFragments = null,
+        ).toCore()
+        assertTrue(runtime.isRecording(TaskStatus.Downloading))
         assertEquals(Long.MAX_VALUE, runtime.sampleSequence)
         assertEquals(3, runtime.activeTransfers)
         assertNull(runtime.connectedPeers)
@@ -140,7 +143,10 @@ class MappingTest {
 
     @Test
     fun hlsFragmentProgressUsesCountsEvenWithoutAByteEstimate() {
-        val runtime = TaskRuntimeDto("t", 1uL, null, null, 0, emptyList(), HlsFragmentProgressDto(2uL, 8uL)).toCore()
+        val runtime = TaskRuntimeDto(
+            "t", 1uL, null, null, 0, emptyList(), recording = null, hlsFragments = HlsFragmentProgressDto(2uL, 8uL),
+        ).toCore()
+        assertFalse(runtime.isRecording(TaskStatus.Downloading))
         assertEquals(0.25f, runtime.hlsFragments?.fraction)
     }
 
@@ -419,6 +425,12 @@ class MappingTest {
     )
 
     @Test
+    fun taskDtoPreservesExplicitRecordingAfterRuntimeIsGone() {
+        assertTrue(task(status = 3, seeding = 0, recordFlv = true).toCore().recordFlv)
+        assertFalse(task(status = 3, seeding = 0).toCore().recordFlv)
+    }
+
+    @Test
     fun taskDtoPreservesCapturedRequestMethod() {
         assertEquals("POST", task(status = 4, seeding = 0, requestMethod = "POST").toCore().requestMethod)
         assertEquals("", task(status = 4, seeding = 0).toCore().requestMethod)
@@ -434,6 +446,7 @@ class MappingTest {
         btSuperSeeding: Boolean = false,
         isDirectory: Boolean = false,
         duplicateDownload: Boolean = false,
+        recordFlv: Boolean = false,
         requestMethod: String = "",
     ) = TaskDto(
         taskId = "t1", url = "https://example.com/a.bin", originUrl = "", fileName = "a.bin", saveDir = "/data",
@@ -446,6 +459,7 @@ class MappingTest {
         btSequential = btSequential, btFirstLastPiecesFirst = btFirstLastPiecesFirst,
         btDownloadLimitBps = btDownloadLimitBps, seedUploadLimitBps = seedUploadLimitBps, btSuperSeeding = btSuperSeeding,
         duplicateDownload = duplicateDownload,
+        recordFlv = recordFlv,
         requestMethod = requestMethod,
     )
 }

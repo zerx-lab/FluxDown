@@ -17,7 +17,7 @@ import type { CategoryPickMode } from '../../../lib/categoryRoute'
 import { categoriesFromPreference } from '../model/categories'
 import { exportTaskInfo, taskInfoHeader } from '../model/actions'
 import { cloudPresenceKnown } from '../../../lib/cloud-presence'
-import { describeUploadError } from '../../../lib/rpcErrorText'
+import { describeUploadError, recordingFailure } from '../../../lib/rpcErrorText'
 import { ThreadsRiskCallout } from '../../../lib/ThreadsRiskCallout'
 import type { AgentSnapshot, CloudDevice, DaemonPreflightCreateResult, JsonValue, LinkDeviceInfo, PendingCaptureDto, QueueDto, ResolvePreviewResponse } from '../../../lib/rpc'
 import { UserAgentPresetControl } from '../../userAgent/UserAgentPresetControl'
@@ -31,8 +31,8 @@ import type { DraftOptions, ProxyChoice, RenameDraft, ThreadChoice, UrlDraft, Ur
 import {
   activeRename, appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry,
   captureNameSuggestions, captureResolveParams, capturedReferrer, checkDraftPreflight, checksumSpec,
-  customSegments, dispatchInput, downloadFileName, draftPreflight, editUrlDraft, isHttpUrl, isMagnetUrl,
-  manualProxyUrl, parseEntries, parseUrlDraft, preflightFileName, proxyWire, removeDraftUrls, threadChoiceFromSegments,
+  customSegments, dispatchInput, downloadFileName, draftLookups, draftPreflight, editUrlDraft, isHttpUrl, isMagnetUrl,
+  manualProxyUrl, parseEntries, parseFlvInput, parseUrlDraft, preflightFileName, proxyWire, recordingFileName, removeDraftUrls, threadChoiceFromSegments,
 } from './model'
 import { applyHints, emptyHints, emptyTracking, hintsEqual, planFieldFill } from './aria2c'
 import type { FillTracking, RequestHints } from './aria2c'
@@ -173,8 +173,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const txtInput = useRef<HTMLInputElement>(null)
   const resolveToken = useRef(0)
 
+  const [recordFlv, setRecordFlv] = useState(false)
   const { text } = urlDraft
-  const parsed = useMemo(() => parseUrlDraft(urlDraft, captures), [urlDraft, captures])
+  const parsed = useMemo(() => recordFlv ? parseFlvInput(urlDraft.text) : parseUrlDraft(urlDraft, captures), [recordFlv, urlDraft, captures])
   const entries = useMemo(() => retiredUrls.size === 0 ? parsed.entries :
     parsed.entries.filter((entry) => !retiredUrls.has(entry.url)), [parsed.entries, retiredUrls])
 
@@ -247,7 +248,11 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const localDestination = !target && !unavailableTarget && !inferredTarget
   const awaitingRuleConfirmation = inferredTarget && target !== null && !ruleConfirmed
   const routingError = captures.find((capture) => capture.routingError && entries.some((entry) => entry.url === capture.url))?.routingError
-  const canSubmit = localReady && !unavailableCapture && !unavailableTarget && !awaitingRuleConfirmation &&
+  // Cloud/link dispatch and capture confirmation have no recording contract.
+  const manualLocal = localDestination && session.initialUrls.length === 0 && !session.target && captures.length === 0
+  const recordingConflict = recordFlv && headers.some(({ key }) => /^(if-)?range$/i.test(key.trim()))
+  const canSubmit = (!recordFlv || (manualLocal && !recordingConflict)) &&
+    localReady && !unavailableCapture && !unavailableTarget && !awaitingRuleConfirmation &&
     !routedFormContext && !routingBlocked && !remoteContextBlocked && !busy && !parsed.rangeLimitExceeded &&
     count > 0 && (target ? remoteDirCheck === 'ok' : saveDir.trim() !== '')
 
@@ -257,7 +262,8 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const captureId = singleCapture?.transactionId
   const captureFileName = firstCapture?.fileName.trim() ?? ''
   const explicitFileName = firstEntry?.fileName.trim() || captureFileName
-  const probeUrl = localReady && localDestination && !unavailableCapture && count === 1 && !explicitFileName && isHttpUrl(firstEntry.url) ? firstEntry.url : ''
+  const inspectLocal = localReady && localDestination && !unavailableCapture
+  const { probeUrl, preflightUrl, siteUrl } = draftLookups(entries, recordFlv, inspectLocal, explicitFileName)
   const probeScope = useMemo(() => ({ url: probeUrl, captureId }), [probeUrl, captureId])
   const [fileProbe, setFileProbe] = useState<{ scope: typeof probeScope; url: string; fileName: string } | null>(null)
   useEffect(() => {
@@ -274,19 +280,21 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     }
   }, [probeScope])
   const activeProbe = fileProbe?.scope === probeScope ? fileProbe : null
-  const { value: fileNameValue, override: rename } = downloadFileName(entries, activeRename(renameDraft, singleCapture), captureFileName, activeProbe)
+  const nameDraft = activeRename(renameDraft, singleCapture)
+  const recordingName = recordFlv ? recordingFileName(nameDraft) : null
+  const { value: fileNameValue, override: rename } = recordingName ?? downloadFileName(entries, nameDraft, captureFileName, activeProbe)
 
   // Task matches take precedence, using the complete host table rather than the visible download rows.
   const tasksLoading = useTasksLoading()
-  const duplicateUrl = localReady && localDestination && !tasksLoading ? entries[0]?.url : undefined
+  const duplicateUrl = !recordFlv && localReady && localDestination && !tasksLoading ? entries[0]?.url : undefined
   const duplicateTaskName = useDaemon((daemon) => {
     if (duplicateUrl === undefined) return null
     const task = daemon.tasks.find((item) => item.url === duplicateUrl || item.originUrl === duplicateUrl)
     return task ? task.fileName || duplicateUrl : null
   }, null)
-  const { fileName: recognizedFileName, nameHint: preflightNameHint } = preflightFileName(
-    firstEntry, rename, firstCapture && captureFileName, activeProbe?.fileName ?? '',
-  )
+  const { fileName: recognizedFileName, nameHint: preflightNameHint } = recordingName
+    ? { fileName: recordingName.output, nameHint: '' }
+    : preflightFileName(firstEntry, rename, firstCapture && captureFileName, activeProbe?.fileName ?? '')
   // ── 分类下拉：Auto 模式下目录框跟随识别出的文件名（规则见 `lib/categoryRoute.ts`）──
   const categoriesPref = useAgent((snapshot) => snapshot.preferences.values[CUSTOM_CATEGORIES_PREF_KEY], undefined)
   const categories = useMemo(() => categoriesFromPreference(categoriesPref), [categoriesPref])
@@ -347,8 +355,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   }
 
   const submissionRoute = eligibleRoute(categoryRoute, categoryMode, saveDirManuallyChosen, saveDir, context.saveDir)
-  const preflightVisible = localReady && localDestination && !unavailableCapture && !busy && manifest === null && !pickerOpen
-  const preflightUrl = count === 1 ? firstEntry.url : ''
+  const preflightVisible = inspectLocal && !busy && manifest === null && !pickerOpen
   const captured = singleCapture !== undefined
   const preflight = useMemo(() => draftPreflight({
     visible: preflightVisible,
@@ -424,7 +431,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const editedInferredText = useRef<string | null>(null)
 
   useEffect(() => {
-    if (busy || !localReady) return
+    if (recordFlv || busy || !localReady) return
     const previous = capturesRef.current
     const reconciled = reconcileCaptures(previous, pendingCaptures, captureDelivery)
     const retired = reconciled.retiredUrls
@@ -484,7 +491,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       capturesRef.current = next
       setCaptures(next)
     }
-  }, [busy, localReady, pendingCaptures, categoryMode.kind, categoryRoute, context.saveDir, saveDirManuallyChosen, session.target, exactTarget, targetValue, captureDelivery])
+  }, [recordFlv, busy, localReady, pendingCaptures, categoryMode.kind, categoryRoute, context.saveDir, saveDirManuallyChosen, session.target, exactTarget, targetValue, captureDelivery])
 
   useEffect(() => {
     if (editedInferredText.current !== text) return
@@ -522,6 +529,10 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     for (const injection of session.injections) {
       if (injection.id <= injectionsDone.current) continue
       injectionsDone.current = injection.id
+      if (recordFlv) {
+        toast.key('recordHttpFlvHint', 'warning')
+        continue
+      }
       if (injection.urls.length > 0) {
         setUrlDraft((current) => appendLiteralEntries(current, injection.urls
           .filter((url) => !retiredUrls.has(url))
@@ -538,7 +549,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     for (const files of pending) {
       void submitTorrentFiles(files, { saveDir: saveDir.trim(), queueId: context.queueId })
     }
-  }, [session.injections, saveDir, context.queueId, parsed.rangeLimitExceeded, localDestination, localReady, busy, retiredUrls])
+  }, [recordFlv, session.injections, saveDir, context.queueId, parsed.rangeLimitExceeded, localDestination, localReady, busy, retiredUrls])
 
   // ── 站点凭据自动回填 ──
   const [anonymousSite, setAnonymousSite] = useState<string | null>(null)
@@ -546,8 +557,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const authFilled = useRef(false)
   const usesBrowserAuth =
     count === 1 && captures.some((capture) => capture.url === entries[0].url && capture.headerNames.some((name) => name.toLowerCase() === 'authorization'))
-  const siteTarget = count === 1 && isHttpUrl(entries[0].url) && !usesBrowserAuth &&
-    !inferredCapture && !(target && hasRoutedCapture) ? entries[0].url : null
+  const siteTarget = siteUrl && !usesBrowserAuth && !inferredCapture && !(target && hasRoutedCapture) ? siteUrl : null
 
   useEffect(() => {
     setAnonymousSite(null)
@@ -627,13 +637,13 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
 
   const draftOptions = (later: boolean, queueOverride: string | undefined): DraftOptions => ({
     saveDir: saveDir.trim(),
-    segments,
+    segments: recordFlv ? 1 : segments,
     cookies: cookie.trim(),
     referrer: referrer.trim(),
     proxyUrl: proxyWire(proxyChoice, manualProxy, customProxy),
     userAgent: userAgent.trim(),
     queueId: queueOverride ?? (later ? LATER_QUEUE_ID : context.queueId),
-    checksum: checksumSpec(hashAlgorithm, checksum),
+    checksum: recordFlv ? '' : checksumSpec(hashAlgorithm, checksum),
     ignoreTlsErrors: ignoreTls,
     headers: headerMap(),
     startPaused: later,
@@ -807,6 +817,28 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setNotice(null)
     const options = draftOptions(later, queueOverride)
     const requests = buildRequests(entries, options)
+    if (recordFlv) {
+      setPhase('submitting')
+      const request = requests[0]
+      if (submissionRoute) request.saveDir = routeBaseDir(submissionRoute, options.saveDir, context.saveDir)
+      try {
+        await rpc.daemon.task.recordFlv({ request, categoryRoute: submissionRoute ?? undefined })
+      } catch (error) {
+        const failure = recordingFailure(error, t)
+        if (failure.dismiss) {
+          toast.warning(failure.message)
+          closeNewDownload()
+          return
+        }
+        setNotice(failure.message)
+        setPhase('idle')
+        return
+      }
+      rememberSaveDir(options.saveDir)
+      rememberCategoryMode()
+      closeNewDownload()
+      return
+    }
 
     // 单条 http(s) 链接（非外部捕获）：先探测是否为多文件清单。
     const single = requests.length === 1 ? requests[0] : null
@@ -1032,7 +1064,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
 
 
   const showAuth = !batch && !allMagnet
-  const startLabel = count > 1 ? t('startBatchDownload', { count }) : t('startDownload')
+  const startLabel = recordFlv ? t('recordHttpFlv') : count > 1 ? t('startBatchDownload', { count }) : t('startDownload')
 
   const cancelImport = () => {
     setCancelling(true)
@@ -1055,6 +1087,10 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         size="lg"
         modalLocked={phase === 'submitting'}
         onDropFiles={(files) => {
+          if (recordFlv) {
+            toast.key('recordHttpFlvHint', 'warning')
+            return
+          }
           const torrentFiles = files.filter(isTorrentFile)
           if (torrentFiles.length > 0) {
             if (busy) {
@@ -1071,7 +1107,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
           }
         }}
         title={t('newDownload')}
-        description={t('batchDownloadDesc')}
+        description={t(recordFlv ? 'recordHttpFlvHint' : 'batchDownloadDesc')}
         footer={
           phase === 'resolving' ? (
             <div className="flex items-center justify-between gap-3">
@@ -1138,8 +1174,8 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                 disabled={!canSubmit}
                 loading={phase === 'submitting'}
                 menu={queueMenu(false)}
-                menuTitle={t('startDownload')}
-                menuLabel={t('startDownload')}
+                menuTitle={recordFlv ? startLabel : t('startDownload')}
+                menuLabel={recordFlv ? startLabel : t('startDownload')}
                 onClick={() => void submit(false)}
               />}
             </DialogFooter>
@@ -1159,6 +1195,24 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                       'captureRoutingTargetUnavailable')}
             </p>
           ) : null}
+          {manualLocal && (recordFlv || session.injections.length === 0) ? (
+            <OptionGroup>
+              <OptionRow
+                title={t('recordHttpFlv')}
+                control={
+                  <Switch
+                    checked={recordFlv}
+                    disabled={busy || text.trim() !== '' || (!recordFlv && checksum.trim() !== '')}
+                    aria-label={t('recordHttpFlv')}
+                    onCheckedChange={(checked) => {
+                      setNotice(null)
+                      setRecordFlv(checked)
+                    }}
+                  />
+                }
+              />
+            </OptionGroup>
+          ) : null}
           {/* 链接 */}
           <div className="flex w-full flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
@@ -1172,7 +1226,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               readOnly={phase === 'submitting'}
               spellCheck={false}
               autoFocus
-              placeholder={t('newDownloadUrlPlaceholder')}
+              placeholder={t(recordFlv ? 'downloadUrl' : 'newDownloadUrlPlaceholder')}
               onInput={(event) => {
                 // React skips onChange when a selection is replaced with identical text.
                 if (event.currentTarget.value === text && urlDraft.prefills?.size) {
@@ -1195,7 +1249,8 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               }}
               className="resize-none overflow-y-auto font-mono text-xs"
             />
-            <FieldHint>{t('urlRangeHint')}</FieldHint>
+            {!recordFlv ? <FieldHint>{t('urlRangeHint')}</FieldHint> : null}
+            {recordingConflict ? <FieldError>{t('taskHeaders')}: {t('localServiceInvalidArgument')} (Range / If-Range)</FieldError> : null}
             {parsed.rangePreview ? (
               <FieldHint className="min-w-0 font-mono">
                 <div className="truncate whitespace-pre" title={parsed.rangePreview.first}>{parsed.rangePreview.first}</div>
@@ -1208,7 +1263,9 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               </FieldHint>
             ) : null}
             {parsed.rangeLimitExceeded ? <FieldError>{t('urlRangeLimit')}</FieldError> : null}
-            {!parsed.rangeLimitExceeded && text.trim() !== '' && count === 0 ? <FieldError>{t('newDownloadNoValidUrl')}</FieldError> : null}
+            {!parsed.rangeLimitExceeded && text.trim() !== '' && count === 0 ? (
+              <FieldError>{t(recordFlv ? 'recordHttpFlvHint' : 'newDownloadNoValidUrl')}</FieldError>
+            ) : null}
             {duplicateHint ? (
               <div role="status" className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/8 px-3 py-2 text-sm text-warning">
                 <Icon icon={TriangleAlert} size="md" className="shrink-0" />
@@ -1223,7 +1280,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               </FieldError>
             ))}
             {failureOverflow > 0 ? <FieldHint>… +{failureOverflow.toLocaleString()}</FieldHint> : null}
-            <div className="flex flex-wrap gap-2">
+            {!recordFlv ? <div className="flex flex-wrap gap-2">
               <Button variant="ghost" icon={FolderOpen} disabled={busy || parsed.rangeLimitExceeded || !localDestination} onClick={() => torrentInput.current?.click()}>
                 {t('openTorrentFile')}
               </Button>
@@ -1243,11 +1300,11 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               </Button>
               <input ref={torrentInput} type="file" accept=".torrent,application/x-bittorrent" multiple hidden onChange={(event) => void pickTorrents(event)} />
               <input ref={txtInput} type="file" accept=".txt,.text,text/plain" multiple hidden onChange={(event) => void importTxt(event)} />
-            </div>
+            </div> : null}
           </div>
 
           {/* 下载到：本服务器 / 云账号其他设备 / 已配对设备 */}
-          {remoteTargets.length > 0 || unavailableTarget ? (
+          {!recordFlv && (remoteTargets.length > 0 || unavailableTarget) ? (
             <FormField
               label={t('downloadTo')}
               htmlFor="new-download-target"
@@ -1389,7 +1446,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
           ) : null}
 
           {/* 线程数：独占一行，全磁力隐藏；过高时下方风险提示 */}
-          {!allMagnet ? (
+          {!recordFlv && !allMagnet ? (
             <div className="flex flex-col">
               <FormField label={t('threads')}>
                 <div className="flex items-center gap-2">
@@ -1481,14 +1538,14 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                   <Input id="new-download-referrer" value={referrer} placeholder={t('taskReferrerPlaceholder')} spellCheck={false} onChange={(event) => setReferrer(event.target.value)} />
                 </FormField>
 
-                <FormField label={t('taskChecksum')} hint={t('taskChecksumDesc')}>
+                {!recordFlv ? <FormField label={t('taskChecksum')} hint={t('taskChecksumDesc')}>
                   <div className="flex flex-col gap-2 min-[560px]:flex-row">
                     <div className="min-[560px]:w-[140px] min-[560px]:shrink-0">
                       <Select value={hashAlgorithm} options={HASH_ALGORITHMS.map((algo) => ({ value: algo, label: algo }))} aria-label={t('taskChecksum')} onValueChange={setHashAlgorithm} />
                     </div>
                     <Input value={checksum} placeholder={t('taskChecksumPlaceholder')} spellCheck={false} aria-label={t('taskChecksum')} onChange={(event) => setChecksum(event.target.value)} />
                   </div>
-                </FormField>
+                </FormField> : null}
 
                 <FormField label={t('taskHeaders')} hint={t('taskHeadersDesc')}>
                   <div className="flex flex-col gap-2">

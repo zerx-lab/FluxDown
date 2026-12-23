@@ -193,7 +193,8 @@ private struct TaskDetailPage: View {
             return BannerAction(title: L("taskIgnorePluginRetry")) { confirmingIgnoreRetry = true }
         }
         #endif
-        return task.protocol == .bt ? nil : BannerAction(title: L("mobileChangeUrl")) { actions.changeUrl(task) }
+        guard task.canChangeUrl, task.protocol != .bt else { return nil }
+        return BannerAction(title: L("mobileChangeUrl")) { actions.changeUrl(task) }
     }
 
     private var errorText: String {
@@ -291,7 +292,10 @@ private struct TaskDetailPage: View {
         switch model.visual {
         case .downloading, .queued, .pending, .preparing, .verifying:
             guard task.status != .unknown else { return nil }
-            return BarAction(title: L("pause"), systemImage: FluxSymbol.pause) {
+            return BarAction(
+                title: model.isRecording ? L("stopAndSaveRecording") : L("pause"),
+                systemImage: model.isRecording ? FluxSymbol.stop : FluxSymbol.pause
+            ) {
                 FluxHaptic.light.play()
                 actions.pause([id])
             }
@@ -426,7 +430,7 @@ private struct TaskDetailHero: View {
     private var statusLine: some View {
         HStack(spacing: 8) {
             StatusBadge(
-                text: TaskDetailText.statusWord(visual, queuePosition: model.queuePosition, duplicateDownload: task.duplicateDownload),
+                text: TaskDetailText.statusWord(model),
                 tone: visual.badgeTone,
                 systemImage: visual.systemImage
             )
@@ -500,7 +504,7 @@ private struct TaskDetailHero: View {
     }
 
     private var spokenValue: String {
-        var parts = [TaskDetailText.statusWord(visual, queuePosition: model.queuePosition, duplicateDownload: task.duplicateDownload)]
+        var parts = [TaskDetailText.statusWord(model)]
         if let progress = model.progress { parts.append(Format.percent(progress)) }
         if visual == .downloading {
             parts.append("\(L("infoSpeed")) \(Format.speedOrZero(model.speedDown).description)")

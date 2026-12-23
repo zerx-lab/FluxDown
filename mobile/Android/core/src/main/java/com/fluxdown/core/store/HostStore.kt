@@ -199,6 +199,7 @@ class HostStore(
             }
             is HostSignal.Fatal -> {
                 w.connection = Connection.Failed(signal.error)
+                w.runtime.clear()
                 w.speeds.clear()
                 publishNow()
             }
@@ -339,6 +340,7 @@ class HostStore(
     }
 
     private fun inactive(rt: TaskRuntime) = rt.copy(
+        recording = null,
         activeTransfers = 0,
         connectedPeers = 0,
         segments = rt.segments.map { if (it.active == false) it else it.copy(active = false) },
@@ -430,7 +432,12 @@ class HostStore(
             fun from(s: HostSnapshot, prev: Working): Working = Working(prev.snapshotGeneration + 1).apply {
                 info = s.info
                 s.tasks.forEach { tasks[it.taskId] = it }
-                runtime.putAll(s.runtime.filter { (id, _) -> tasks[id]?.status?.retainsRuntime == true })
+                for ((id, rt) in s.runtime) {
+                    val status = tasks[id]?.status ?: continue
+                    if (status.retainsRuntime) {
+                        runtime[id] = if (!status.isActive && rt.recording != null) rt.copy(recording = null) else rt
+                    }
+                }
                 queues = s.queues
                 queueEntries = s.queueOrder
                 groups = s.groups

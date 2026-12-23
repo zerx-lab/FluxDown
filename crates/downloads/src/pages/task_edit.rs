@@ -400,14 +400,17 @@ impl TaskEditTarget {
             .is_some_and(|task| task.share_url() == source.task_url)
     }
 
-    fn allows(&self, allow: fn(&TaskMenuFacts) -> bool) -> bool {
+    pub(super) fn allows(&self, allow: fn(&TaskMenuFacts) -> bool) -> bool {
         task_menu_facts_for(&self.store, &self.key).is_some_and(|facts| allow(&facts))
     }
 }
 
 /// 「更换链接」：HTTP(S) 可从浏览器来源取回新链接，手动输入不等待来源查询。
 pub(crate) fn open_change_url_dialog(target: TaskEditTarget, window: &mut Window, cx: &mut App) {
-    if !target.allows(TaskMenuFacts::can_change_url) {
+    if EditKind::ChangeUrl
+        .current_state(&target.store, &target.key)
+        .is_none()
+    {
         return;
     }
     let Some(current_url) = target.store.get(&target.key).map(|row| row.url.clone()) else {
@@ -461,7 +464,10 @@ pub(crate) fn open_change_segments_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
-    if !target.allows(TaskMenuFacts::can_change_segments) {
+    if EditKind::SetSegments
+        .current_state(&target.store, &target.key)
+        .is_none()
+    {
         return;
     }
     let title = target.strings.edit_threads_title.clone();
@@ -511,6 +517,17 @@ enum EditKind {
     SetSegments,
 }
 
+impl EditKind {
+    fn current_state(self, store: &TaskStore, key: &RowKey) -> Option<TaskState> {
+        let facts = task_menu_facts_for(store, key)?;
+        let allowed = match self {
+            Self::ChangeUrl => facts.can_change_url(),
+            Self::SetSegments => facts.can_change_segments(),
+        };
+        allowed.then_some(facts.state)
+    }
+}
+
 /// 编辑命令本身失败，或编辑成功后补发的 `Resume` 失败。
 enum EditFailure {
     Edit(RpcErrorData),
@@ -525,11 +542,21 @@ fn submit_task_edit(
     window: &mut Window,
     cx: &mut App,
 ) {
-    // 提交时刻的状态决定是否补发 Resume（对话框打开期间状态可能已变）。
-    let was_failed = target
-        .store
-        .get(&target.key)
-        .is_some_and(|row| row.state == TaskState::Failed);
+    // A dialog can outlive its original task state. Authorize the write and
+    // decide whether to resume from the same current row.
+    let Some(state) = kind.current_state(&target.store, &target.key) else {
+        window.push_notification(
+            toast::error(
+                target
+                    .translator
+                    .read(cx)
+                    .text("errReasonTaskStateConflict"),
+            ),
+            cx,
+        );
+        return;
+    };
+    let was_failed = state == TaskState::Failed;
     let task_id = target.key.task_id().to_owned();
     let port = Arc::clone(&target.port);
     let translator = target.translator.clone();
@@ -641,6 +668,30 @@ impl DownloadView {
 #[cfg(test)]
 mod tests {
     use super::{UrlError, parse_task_segments, validate_new_url};
+
+    #[test]
+    fn stale_edit_dialog_cannot_write_or_resume_a_replaced_recording() {
+        use super::{EditKind, RowKey, TaskState, TaskStore};
+        use crate::model::DownloadTaskView;
+
+        let store = TaskStore::default();
+        let key = RowKey::Local("t".into());
+        let mut dto: fluxdown_protocol::TaskDto = serde_json::from_value(serde_json::json!({
+            "taskId": "t", "url": "https://example.test/live.flv", "fileName": "live.flv",
+            "saveDir": "/tmp", "status": 4, "downloadedBytes": 0, "totalBytes": 0, "createdAt": "1"
+        }))
+        .expect("ordinary failed task");
+        store.replace_local(vec![DownloadTaskView::local(&dto, None, false)]);
+        let edits = [EditKind::ChangeUrl, EditKind::SetSegments];
+        for edit in edits {
+            assert_eq!(edit.current_state(&store, &key), Some(TaskState::Failed));
+        }
+        dto.record_flv = true;
+        store.set_local(0, DownloadTaskView::local(&dto, None, false));
+        for edit in edits {
+            assert_eq!(edit.current_state(&store, &key), None);
+        }
+    }
 
     #[test]
     fn segments_input_accepts_zero_to_max_and_rejects_the_rest() {

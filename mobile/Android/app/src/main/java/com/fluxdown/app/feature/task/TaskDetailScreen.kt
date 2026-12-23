@@ -68,6 +68,7 @@ import com.fluxdown.app.R
 import com.fluxdown.app.actions.LocalFileAvailability
 import com.fluxdown.app.actions.LocalTaskActions
 import com.fluxdown.app.actions.TaskActions
+import com.fluxdown.app.actions.canChangeSource
 import com.fluxdown.app.actions.rememberLocalFileAvailability
 import com.fluxdown.app.i18n.localizedTaskError
 import com.fluxdown.app.i18n.str
@@ -367,7 +368,7 @@ private fun DetailHero(modelOf: () -> DetailModel?, gate: FlowInGate) {
                     title = str(R.string.subtitleError),
                     actions = {
                         FluxButton(str(R.string.mobileRetry), { actions.resume(listOf(task.taskId)) }, variant = ButtonVariant.Primary, size = ButtonSize.Xs, icon = FluxIcons.RotateCw)
-                        if (task.protocol != TaskProtocol.Bt) {
+                        if (task.canChangeSource && task.protocol != TaskProtocol.Bt) {
                             FluxButton(str(R.string.mobileChangeUrl), { actions.changeUrl(task) }, size = ButtonSize.Xs, icon = FluxIcons.Link)
                         }
                     },
@@ -400,7 +401,7 @@ private fun StatusLine(model: DetailModel) {
     val type = FluxTheme.type
     val task = model.task
     val visual = model.visual
-    val word = statusWord(visual, model.queuePosition, task.duplicateDownload)
+    val word = model.statusWord()
     val wordColor = when (visual) {
         TaskVisualState.Downloading -> c.accentHi
         TaskVisualState.Failed -> c.coralText
@@ -508,7 +509,7 @@ private fun heroChips(model: DetailModel): List<Pair<String, String>> {
     val task = model.task
     val out = ArrayList<Pair<String, String>>(4)
     if (model.isTransferring) {
-        if (model.hlsFragments == null) {
+        if (!model.isRecording && model.hlsFragments == null) {
             val eta = Format.etaSeconds(task.downloadedBytes, task.totalBytes, model.speedDown)
             out += str(R.string.infoRemaining) to etaText(eta)
         }
@@ -561,8 +562,8 @@ private fun ActionRow(
             primaryIcon = FluxIcons.RotateCw
         }
         else -> {
-            primaryLabel = str(R.string.pause)
-            primaryIcon = FluxIcons.Pause
+            primaryLabel = str(if (model.isRecording) R.string.stopAndSaveRecording else R.string.pause)
+            primaryIcon = if (model.isRecording) FluxIcons.Square else FluxIcons.Pause
         }
     }
     val shareLabel = str(R.string.mobileShareLink)
@@ -592,7 +593,8 @@ private fun ActionRow(
     ) {
         val tile = Modifier.weight(1f).fillMaxHeight()
         if (primaryEnabled || (completed && file == LocalFileAvailability.Pending)) {
-            FluxActionTile(primaryLabel, primaryIcon, onPrimary, tile, prominent = true, enabled = primaryEnabled)
+            val primaryTile = if (model.isRecording) Modifier.weight(2f).fillMaxHeight() else tile
+            FluxActionTile(primaryLabel, primaryIcon, onPrimary, primaryTile, prominent = true, enabled = primaryEnabled)
         }
         if (canShowFolder) {
             FluxActionTile(folderLabel, FluxIcons.FolderOpen, { actions.openContainingFolder(task) }, tile)

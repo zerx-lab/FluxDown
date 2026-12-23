@@ -2231,6 +2231,9 @@ pub struct TaskDto {
     /// 超级做种（`daemon.task.setSuperSeeding`）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub bt_super_seeding: bool,
+    /// Single-connection HTTP-FLV recordings cannot be recreated as ordinary downloads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub record_flv: bool,
     /// 浏览器捕获的非 GET HTTP 方法（如 `"POST"`）；空串 = 普通 GET。
     /// 前端据此在重试 / 恢复前提示用户可能重复提交表单。
     #[serde(default, skip_serializing_if = "String::is_empty")]

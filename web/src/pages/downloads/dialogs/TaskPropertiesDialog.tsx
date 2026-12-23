@@ -4,7 +4,7 @@ import { rpc, CUSTOM_CATEGORIES_PREF_KEY, useAgent, type EditTaskParams, type Ta
 import { rpcErrorText } from '../../../lib/rpcErrorText'
 import { copyText } from '../../../lib/copy'
 import { Button, ConfirmFooter, Dialog, FieldError, Form, FormField, Input, Textarea } from '../../../ui'
-import { closeTaskEdit } from './store'
+import { canEditTaskNow, closeTaskEdit } from './store'
 import { hasTaskEditChanges, taskEditPatch, taskEditValues, type TaskEditValues } from '../model/taskEditPatch'
 import { categoriesFromPreference } from '../model/categories'
 import { categoryLabel } from '../state'
@@ -33,6 +33,7 @@ export function TaskPropertiesDialog({ taskId }: { taskId: string }) {
   const close = () => closeTaskEdit()
   const save = async () => {
     if (!snapshot || !values || pending) return
+    if (!canEditTaskNow(taskId, 'taskEdit')) { setError(t('taskEditUnsupported')); return }
     if (headersInvalid) { setError(t('taskEditHeaders')); return }
     const scheduledAt = unixDateTime(scheduleText)
     if (!Number.isFinite(scheduledAt)) { setError(t('taskEditScheduledAt')); return }

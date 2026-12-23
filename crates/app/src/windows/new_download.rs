@@ -91,6 +91,8 @@ fn capture_groups_remaining(pending: &[PendingCaptureDto], handed: &HashSet<Stri
 #[derive(Default)]
 struct CaptureDispatch {
     form: Option<WeakEntity<NewDownloadView>>,
+    /// Drops belong to the regular editor, even if a recording draft is open.
+    deferred_urls: Vec<String>,
     /// 当前表单按 daemon 未连上时的空环境打开（冷启动：agent 首个快照先于 daemon 就绪，
     /// 不带配置 / 队列 / 运行时目录），daemon 连上后需补投影一次。
     provisional: bool,
@@ -587,12 +589,21 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
     if WindowRegistry::is_opening(cx, &WindowKey::NewDownload) {
         return;
     }
-    let (form, fresh, remaining) = {
-        let dispatch = cx.global_mut::<CaptureDispatch>();
-        let form = dispatch.form.as_ref().and_then(WeakEntity::upgrade);
-        let (fresh, remaining) = dispatch.select_captures(pending, form.is_some());
-        (form, fresh, remaining)
-    };
+    let form = cx
+        .global::<CaptureDispatch>()
+        .form
+        .as_ref()
+        .and_then(WeakEntity::upgrade);
+    // Leave captures pending at the agent, not handed to a form that cannot confirm them.
+    if form
+        .as_ref()
+        .is_some_and(|form| form.read(cx).is_recording_form())
+    {
+        return;
+    }
+    let (fresh, remaining) = cx
+        .global_mut::<CaptureDispatch>()
+        .select_captures(pending, form.is_some());
     let mut fresh = Some(fresh);
     if let (Some(form), Some(handle)) = (form, WindowRegistry::handle(cx, &WindowKey::NewDownload))
     {
@@ -692,6 +703,13 @@ fn open_with(
             cx.observe_release(&form, move |form, cx| {
                 ignore_captures(form.take_captures(), &port, cx);
                 cx.defer(|cx| {
+                    let urls =
+                        std::mem::take(&mut cx.global_mut::<CaptureDispatch>().deferred_urls);
+                    if !urls.is_empty() {
+                        let mut context = snapshot_context(cx);
+                        context.initial_urls = urls;
+                        open(cx, context);
+                    }
                     let pending = Desktop::global(cx)
                         .session
                         .read(cx)
@@ -745,7 +763,13 @@ fn open_with(
             if let Some(form) = form
                 && !initial_urls.is_empty()
             {
-                form.update(cx, |form, cx| form.append_urls(initial_urls, window, cx));
+                if form.read(cx).is_recording_form() {
+                    cx.global_mut::<CaptureDispatch>()
+                        .deferred_urls
+                        .extend(initial_urls);
+                } else {
+                    form.update(cx, |form, cx| form.append_urls(initial_urls, window, cx));
+                }
             }
             crate::windows::bring_to_front(window, cx)
         }) {

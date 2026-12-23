@@ -222,11 +222,9 @@ fn pts_wraparound_is_continuous() {
     assert_eq!(movie.track(b"vide").stts, [(30, 3600)]);
 }
 
-/// B 帧：ctts 按样本写非负偏移，编辑列表从首个呈现帧开始播放。
-#[test]
-fn b_frames_get_composition_offsets_and_edit_list() {
-    // 解码序 I P B B P B B …：P 晚 3 帧呈现，B 晚 1 帧。
-    let video: Vec<(u64, Option<u64>)> = (0..31u64)
+fn b_frame_video() -> Vec<(u64, Option<u64>)> {
+    // 解码序 I P B B P B B …：I 晚 1 帧呈现，P 晚 3 帧，B 无偏移。
+    (0..31u64)
         .map(|i| {
             let dts = BASE + i * 3600;
             let reorder = match i % 3 {
@@ -236,14 +234,96 @@ fn b_frames_get_composition_offsets_and_edit_list() {
             };
             (dts + reorder * 3600, Some(dts))
         })
-        .collect();
-    let ts = clean_stream(&video, &[], SF_44100, 2);
-    let (movie, _) = remux_clean(&ts, "bframes");
+        .collect()
+}
+
+/// B 帧：编辑列表从首个呈现帧开始，不能从整段时长中扣掉重排偏移而裁掉最后一帧。
+#[test]
+fn b_frames_get_composition_offsets_and_edit_list() {
+    let ts = clean_stream(&b_frame_video(), &[], SF_44100, 2);
+    let (movie, summary) = remux_clean(&ts, "bframes");
     let video = movie.track(b"vide");
     let ctts = video.ctts.as_ref().expect("ctts");
     assert_eq!(&ctts[..3], [(1, 3600), (1, 10_800), (2, 0)]);
-    assert_eq!(video.edits, [(31 * 3600 - 3600, 3600)]);
-    assert_eq!(video.tkhd_duration, 31 * 3600 - 3600);
+    assert_eq!(video.edits, [(111_600, 3600)]);
+    assert_eq!(video.mdhd_duration, 111_600);
+    assert_eq!(video.tkhd_duration, 111_600);
+    assert_eq!(movie.mvhd_duration, 111_600);
+    assert_eq!(summary.video_ms, 1240);
+}
+
+/// 最大 CTS 在第二个样本；其后的 DTS 空洞不能再计入最后一个呈现帧的帧长。
+#[test]
+fn vfr_composition_span_uses_nominal_tail_not_decode_gap() {
+    for (first, start, span) in [(2, 7200, 25_200), (0, 0, 32_400)] {
+        let stamps = [(0, first), (1, 8), (5, 5), (6, 6)]
+            .map(|(dts, pts)| (BASE + pts * 3600, Some(BASE + dts * 3600)));
+        let ts = clean_stream(&stamps, &[], SF_48000, 2);
+        let (movie, summary) = remux_clean(&ts, "vfr-gap");
+        let video = movie.track(b"vide");
+        assert_eq!(video.stts, [(1, 3600), (1, 14_400), (2, 3600)]);
+        assert_eq!(video.mdhd_duration, 25_200);
+        // 即使起点、延迟均为零，呈现跨度不同于解码时长也需要显式编辑。
+        assert_eq!(video.edits, [(span, start)]);
+        assert_eq!(video.tkhd_duration, span);
+        assert_eq!(movie.mvhd_duration, span);
+        assert_eq!(summary.video_ms, u64::from(span) / 90);
+    }
+}
+
+#[test]
+fn b_frame_edits_preserve_early_and_late_audio() {
+    let video = b_frame_video();
+    for (audio_start, video_delay, audio_delay) in [(BASE, 3600, 0), (BASE + 12_600, 0, 9000)] {
+        let audio = contiguous_audio(60, audio_start, 48_000);
+        let ts = clean_stream(&video, &audio, SF_48000, 2);
+        let (movie, summary) = remux_clean(&ts, "bframes-audio");
+        let v = movie.track(b"vide");
+        let a = movie.track(b"soun");
+        if video_delay > 0 {
+            assert_eq!(v.edits, [(video_delay, -1), (111_600, 3600)]);
+            assert!(a.edits.is_empty());
+        } else {
+            assert_eq!(v.edits, [(111_600, 3600)]);
+            assert_eq!(a.edits, [(audio_delay, -1), (115_200, 0)]);
+        }
+        assert_eq!(v.tkhd_duration, video_delay + 111_600);
+        assert_eq!(a.tkhd_duration, audio_delay + 115_200);
+        assert_eq!(movie.mvhd_duration, v.tkhd_duration.max(a.tkhd_duration));
+        assert_eq!(summary.video_ms, u64::from(v.tkhd_duration) / 90);
+        assert_eq!(
+            summary.audio.expect("audio").end_ms,
+            u64::from(a.tkhd_duration) / 90
+        );
+    }
+}
+
+/// 对齐前第二帧最早呈现（3000）；断点补齐后第一帧最早（18000）。
+/// AAC 既可能本就早于视频，也可能因起点修正从晚于视频变为早于视频。
+#[test]
+fn realignment_recomputes_earliest_composition_and_normalizes_delays() {
+    let reset = BASE - 9000;
+    let stamps = [(BASE + 18_000, Some(BASE)), (reset, Some(reset))];
+    for (audio_offset, first_delta, video_delay) in [(0, 19_200, 18_000), (9000, 28_200, 9000)] {
+        let mut audio = contiguous_audio(10, BASE + audio_offset, 48_000);
+        audio.extend(contiguous_audio(1, reset, 48_000));
+        let ts = clean_stream(&stamps, &audio, SF_48000, 2);
+        let (movie, summary) = remux_clean(&ts, "composition-reset");
+        let video = movie.track(b"vide");
+        assert_eq!(video.stts, [(1, first_delta), (1, 3000)]);
+        assert_eq!(video.mdhd_duration, first_delta + 3000);
+        assert_eq!(
+            video.edits,
+            [(video_delay, -1), (first_delta + 3000 - 18_000, 18_000)]
+        );
+        assert_eq!(video.tkhd_duration, 22_200);
+        let audio = movie.track(b"soun");
+        assert!(audio.edits.is_empty());
+        assert_eq!(audio.tkhd_duration, 21_120);
+        assert_eq!(movie.mvhd_duration, 22_200);
+        assert_eq!(summary.video_ms, 246);
+        assert_eq!(summary.audio.expect("audio").end_ms, 234);
+    }
 }
 
 /// 音频晚于视频开始时用空编辑推迟音频，而不是裁掉音频开头。
@@ -369,14 +449,23 @@ fn sample_rate_change_mid_stream_is_rejected() {
 }
 
 /// 真实编码器产出的 H.264（B 帧）+ 44.1kHz AAC TS，单段与 PTS 重置拼接两种
-/// （需 `FLUXDOWN_TEST_FFMPEG` 指向带 libx264 的 ffmpeg）。成片须能被 ffmpeg 无错解码。
+/// （需 `FLUXDOWN_TEST_FFMPEG` 指向带 libx264 的 ffmpeg）。按默认编辑列表解码，逐帧比对画面。
 #[test]
 fn ffmpeg_encoded_44k_stream_stays_in_sync() {
     let Some(ffmpeg) = std::env::var_os("FLUXDOWN_TEST_FFMPEG") else {
         eprintln!("[skip] 未设置 FLUXDOWN_TEST_FFMPEG");
         return;
     };
-    let dir = scratch("ffmpeg");
+    struct FixtureDir(PathBuf);
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("remove {}: {error}", self.0.display());
+            }
+        }
+    }
+    let fixture = FixtureDir(scratch("ffmpeg"));
+    let dir = &fixture.0;
     let ts_path = dir.join("clip.ts");
     let status = std::process::Command::new(&ffmpeg)
         .args(["-y", "-loglevel", "error"])
@@ -399,13 +488,50 @@ fn ffmpeg_encoded_44k_stream_stays_in_sync() {
         .status();
     if !status.is_ok_and(|s| s.success()) {
         eprintln!("[skip] ffmpeg 无法编码 H.264 测试素材");
-        std::fs::remove_dir_all(&dir).expect("remove scratch dir");
         return;
     }
+    let frame_hashes = |path: &Path| {
+        // 保留解码器实际输出的每一帧，不用恒定帧率补帧；音频仍须完整无错解码。
+        let decoded = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(path)
+            .args([
+                "-map",
+                "0:v:0",
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "framemd5",
+                "-",
+            ])
+            .args(["-map", "0:a:0", "-f", "null", "-"])
+            .output()
+            .expect("run ffmpeg decode");
+        assert!(
+            decoded.status.success() && decoded.stderr.is_empty(),
+            "{}: {}",
+            path.display(),
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        String::from_utf8(decoded.stdout)
+            .expect("framemd5 output")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| {
+                line.rsplit_once(',')
+                    .expect("frame hash")
+                    .1
+                    .trim()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let reference = frame_hashes(&ts_path);
+    assert_eq!(reference.len(), 150);
     let single = std::fs::read(&ts_path).expect("read fixture");
     let joined = single.repeat(2);
     for (label, ts, expected_ms) in [("single", &single, 6000u64), ("joined", &joined, 12_000)] {
-        let (file, summary) = remux_bytes(ts, &dir, READ_CHUNK).expect("remux fixture");
+        let (file, summary) = remux_bytes(ts, dir, READ_CHUNK).expect("remux fixture");
         let movie = mp4_reader::parse(&file);
         assert_eq!(movie.track(b"soun").timescale, 44_100, "{label}");
         let audio = summary.audio.expect("audio");
@@ -426,19 +552,14 @@ fn ffmpeg_encoded_44k_stream_stays_in_sync() {
             "{label} {sync:?}"
         );
 
-        let out = dir.join(format!("{label}.mp4"));
-        std::fs::write(&out, &file).expect("write mp4");
-        let decoded = std::process::Command::new(&ffmpeg)
-            .args(["-v", "error", "-xerror", "-i"])
-            .arg(&out)
-            .args(["-f", "null", "-"])
-            .output()
-            .expect("run ffmpeg decode");
-        assert!(
-            decoded.status.success() && decoded.stderr.is_empty(),
-            "{label}: {}",
-            String::from_utf8_lossy(&decoded.stderr)
-        );
+        let hashes = frame_hashes(&dir.join("out.mp4"));
+        assert_eq!(hashes.len() as u64, expected_ms / 40, "{label}");
+        for (index, hash) in hashes.iter().enumerate() {
+            assert_eq!(
+                hash,
+                &reference[index % reference.len()],
+                "{label} frame {index}"
+            );
+        }
     }
-    std::fs::remove_dir_all(&dir).expect("remove scratch dir");
 }

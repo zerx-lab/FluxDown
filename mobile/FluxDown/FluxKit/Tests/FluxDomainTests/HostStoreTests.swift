@@ -56,6 +56,26 @@ struct HostStoreTests {
         #expect(rt?.activeTransfers == 1)
     }
 
+    @Test func recordingCannotSurviveAPauseOrReturnFromAnInactiveSample() {
+        let s = store()
+        var sample = runtime("a", 1, [])
+        sample.recording = "flv"
+        s.apply(snapshot([task("a", .downloading)], runtime: ["a": sample]))
+        #expect(s.state.runtime["a"]?.recording == "flv")
+        s.apply(progress("a", .paused, speed: 0))
+        #expect(s.state.runtime["a"]?.recording == nil)
+        sample.sampleSequence += 1
+        s.apply(.event(.taskRuntimeChanged(sample)))
+        s.apply(progress("a", .downloading, speed: 0))
+        #expect(s.state.runtime["a"]?.recording == nil)
+        s.apply(snapshot([task("a", .paused)], runtime: ["a": sample]))
+        s.apply(progress("a", .preparing, speed: 0))
+        #expect(s.state.runtime["a"]?.recording == nil)
+        s.apply(snapshot([task("a", .downloading)], runtime: ["a": sample]))
+        s.apply(.fatal(HostError(.unavailable)))
+        #expect(s.state.runtime["a"]?.recording == nil)
+    }
+
     @Test func pausingClearsActiveSegmentsAndLiveSpeed() {
         let s = store()
         s.apply(snapshot([task("a", .downloading)], runtime: ["a": runtime("a", 1, [seg(0, true), seg(1, nil)])]))
@@ -317,6 +337,7 @@ struct HostStoreTests {
         func close() {}
         func categorySaveDir(fileName _: String, url _: String) -> String? { nil }
         func createTask(_: CreateTaskRequest) async throws(HostError) -> String { "" }
+        func recordFlv(_: CreateTaskRequest) async throws(HostError) -> String { throw HostError(.unsupported) }
         func redownloadTask(_: String, request _: CreateTaskRequest) async throws(HostError) -> String { "" }
         func pause(_: String) async throws(HostError) {}
         func resume(_: String) async throws(HostError) {}

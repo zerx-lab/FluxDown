@@ -54,6 +54,16 @@ impl DownloadManager {
             return Err("edit-busy".into());
         }
         let edit = task_edit::prepare(&self.db, patch).await?;
+        if (edit.original.record_flv && edit.original.status != 3)
+            || self
+                .db
+                .recording_journal(&id)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+        {
+            return Err("edit-busy".into());
+        }
         #[cfg(feature = "bt")]
         if edit.relocate && super::is_bt_url(&edit.original.url) && self.bt_move_pending(&id).await
         {
@@ -409,6 +419,15 @@ impl DownloadManager {
                     .ok_or("not-found")?,
             )
         };
+        // Check both at preflight and after writer shutdown: a live probe can
+        // commit its first watermark while cancellation is in flight. A copy
+        // would invalidate the recording's file identity on either track.
+        if old.status != 3
+            && let Some(task) = &owned
+            && super::RecordingPartial::blocks_move(task)
+        {
+            return Err("edit-busy".into());
+        }
         // A registered audio track starts after the primary video was published.
         // Its segment progress never establishes ownership of a video partial.
         let require_primary = old.status == 3
@@ -718,17 +737,110 @@ async fn resolve_directory(path: &std::path::Path) -> Result<PathBuf, String> {
     }
 }
 
+#[cfg(all(test, any(unix, feature = "bt")))]
+fn test_manager(
+    db: crate::db::Db,
+    root: &std::path::Path,
+    from: &str,
+) -> Result<DownloadManager, crate::downloader::DownloadError> {
+    DownloadManager::new(
+        db,
+        super::DownloadManagerConfig {
+            max_concurrent: 1,
+            speed_limit_bps: 0,
+            upload_limit_bps: 0,
+            default_save_dir: from.to_owned(),
+            app_data_dir: String::new(),
+            data_dir: root.to_path_buf(),
+            bt_config: crate::bt_config::BtConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            proxy_config: Default::default(),
+            user_agent: String::new(),
+        },
+        std::sync::Arc::new(crate::NoopSink),
+        std::sync::Arc::new(crate::NoopSelection),
+    )
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn unsealed_recording_blocks_relocation() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::recording::{Control, fixtures::Directory, store::Track};
+
+    for (url, identity) in [
+        ("https://example.test/live.m3u8", "hls:video"),
+        ("https://example.test/live.mpd", "dash:video"),
+    ] {
+        let root = Directory::new()?;
+        let from = root.0.to_str().ok_or("non-UTF-8 fixture")?;
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        db.seed_builtin_queues().await?;
+        db.insert_task(
+            "live",
+            url,
+            "stream.ts",
+            from,
+            1,
+            0,
+            "",
+            crate::model::MAIN_QUEUE_ID,
+            "",
+            0,
+        )
+        .await?;
+        db.update_task_status("live", 2, "").await?;
+        let mut manager = test_manager(db.clone(), &root.0, from)?;
+        let target = root.0.join("moved");
+        let patch = EditTask {
+            task_id: "live".into(),
+            expected_revision: task_edit::snapshot(&db, "live").await?.revision,
+            save_dir: Some(target.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let pending = task_edit::prepare(&db, patch.clone()).await?;
+        let path = root
+            .0
+            .join(format!("stream.ts{}", crate::downloader::TEMP_EXT));
+        let mut track = Track::open(
+            &db,
+            &Control::new("live"),
+            &path,
+            "hls_resume_live",
+            false,
+            identity,
+        )
+        .await?;
+        track.append(1, b"", b"media").await?;
+        drop(track);
+        assert!(matches!(
+            manager.edit_move_plan(&pending, true).await,
+            Err(error) if error == "edit-busy"
+        ));
+        assert!(matches!(
+            manager.begin_task_edit(patch).await,
+            Err(error) if error == "edit-busy"
+        ));
+        assert_eq!(
+            manager.rename_task("live", "new.ts").await,
+            Err("edit-busy".into())
+        );
+        assert_eq!(std::fs::read(path)?, b"media");
+        assert!(!target.try_exists()?);
+    }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "bt"))]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::{
-        bt_downloader::FlatFileStamp,
-        bt_durability::sync_dir,
-        db::Db,
-        download_manager::{BtMoveStart, DownloadManagerConfig},
+        bt_downloader::FlatFileStamp, bt_durability::sync_dir, db::Db,
+        download_manager::BtMoveStart,
     };
-    use std::{path::Path, sync::Arc};
+    use std::path::Path;
 
     const TASK_ID: &str = "flat-properties";
     const OWNERSHIP_KEY: &str = "bt_completion_flat_flat-properties";
@@ -789,26 +901,7 @@ mod tests {
         .unwrap();
         db.update_task_status(id, 2, "").await.unwrap();
         db.set_config(OWNERSHIP_KEY, &ownership).await.unwrap();
-        let manager = DownloadManager::new(
-            db,
-            DownloadManagerConfig {
-                max_concurrent: 1,
-                speed_limit_bps: 0,
-                upload_limit_bps: 0,
-                default_save_dir: from_path.to_owned(),
-                app_data_dir: String::new(),
-                data_dir: root.to_path_buf(),
-                bt_config: crate::bt_config::BtConfig {
-                    enabled: false,
-                    ..Default::default()
-                },
-                proxy_config: Default::default(),
-                user_agent: String::new(),
-            },
-            Arc::new(crate::NoopSink),
-            Arc::new(crate::NoopSelection),
-        )
-        .unwrap();
+        let manager = test_manager(db, root, from_path).unwrap();
         (manager, ownership)
     }
 

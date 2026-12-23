@@ -172,6 +172,7 @@ public final class HostStore {
             publishNow()
         case let .fatal(error):
             w.connection = .failed(error)
+            w.runtime.removeAll()
             w.speeds.removeAll()
             publishNow()
         }
@@ -310,6 +311,7 @@ public final class HostStore {
 
     private static func inactive(_ runtime: TaskRuntime) -> TaskRuntime {
         var next = runtime
+        next.recording = nil
         next.activeTransfers = 0
         next.connectedPeers = 0
         next.segments = runtime.segments.map { segment in
@@ -391,7 +393,11 @@ private struct Working {
         for task in s.tasks { upsert(task) }
         tasksLoading = s.tasksLoading
         taskTotal = s.tasksLoading ? s.taskTotal : 0
-        runtime = s.runtime.filter { tasks[$0.key]?.status.retainsRuntime == true }
+        for (id, var sample) in s.runtime {
+            guard let status = tasks[id]?.status, status.retainsRuntime else { continue }
+            if !status.isActive { sample.recording = nil }
+            runtime[id] = sample
+        }
         queues = s.queues
         queueEntries = s.queueOrder
         groups = s.groups

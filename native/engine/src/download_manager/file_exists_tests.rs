@@ -248,6 +248,166 @@ fn parked(mgr: &DownloadManager, id: &str) -> bool {
 }
 
 #[tokio::test]
+async fn recording_flv_explicit_intent_survives_queue_without_probing_or_adoption()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (selector, _answers) = FakeSelector::new(false);
+    let mut fx = fixture("flv", 1, selector.clone(), FileExistsBehavior::Rename).await;
+    fx.write_existing("live.flv", b"foreign");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut spec = fx.spec("live");
+    spec.url = format!("http://{}/feed.mpd", listener.local_addr()?);
+    spec.record_flv = true;
+    spec.start_paused = true;
+    spec.hint_file_size = 123;
+    for invalid in [
+        NewTaskSpec {
+            method: Some("POST".into()),
+            ..spec.clone()
+        },
+        NewTaskSpec {
+            audio_url: Some(spec.url.clone()),
+            ..spec.clone()
+        },
+        NewTaskSpec {
+            url: "ftp://example.org/live".into(),
+            ..spec.clone()
+        },
+        NewTaskSpec {
+            hls_hint: true,
+            ..spec.clone()
+        },
+    ] {
+        assert!(fx.mgr.create_task(invalid).await.is_none());
+    }
+    let id = fx.mgr.create_task(spec).await.ok_or("create")?;
+    let row = fx.db.load_task_by_id(&id).await?.ok_or("missing row")?;
+    assert!(row.record_flv);
+    assert_eq!(row.file_name, "live.flv");
+    assert_eq!(row.segments, 1);
+    assert!(
+        fx.mgr
+            .change_task_url(&id, "https://example.org/new", None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fx.mgr
+            .probes_outstanding
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    fx.mgr.resume_task(&id).await;
+    assert_flv_conflict_result(fx, id, listener, &selector).await
+}
+
+#[tokio::test]
+async fn recording_flv_renames_without_asking_or_overwriting()
+-> Result<(), Box<dyn std::error::Error>> {
+    for behavior in [FileExistsBehavior::Ask, FileExistsBehavior::Overwrite] {
+        for start_paused in [false, true] {
+            let (selector, _answers) = FakeSelector::new(true);
+            let mut fx = fixture("flv_conflict", 1, selector.clone(), behavior).await;
+            fx.write_existing("live.flv", b"foreign");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let mut spec = fx.spec("live.flv");
+            spec.url = format!("http://{}/feed.mpd", listener.local_addr()?);
+            spec.record_flv = true;
+            spec.start_paused = start_paused;
+            let id = fx.mgr.create_task(spec).await.ok_or("create recording")?;
+            if start_paused {
+                fx.mgr.resume_task(&id).await;
+            }
+            assert_flv_conflict_result(fx, id, listener, &selector).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn assert_flv_conflict_result(
+    mut fx: Fixture,
+    id: String,
+    listener: tokio::net::TcpListener,
+    selector: &FakeSelector,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    #[cfg(windows)]
+    if crate::recording::fixtures::barrier_denied(&fx.dir).await {
+        // The recording opens its durable track before issuing the GET.
+        fx.pump_until_status(&id, 4).await;
+        assert_eq!(selector.asked_count(), 0);
+        assert_eq!(fx.name(&id).await, "live (1).flv");
+        assert_eq!(std::fs::read(fx.dir.join("live.flv"))?, b"foreign");
+        assert!(!fx.dir.join("live (1).flv").try_exists()?);
+        assert!(fx.db.recording_journal(&id).await?.is_none());
+        fx.mgr.shutdown().await;
+        std::fs::remove_dir_all(&fx.dir)?;
+        return Ok(());
+    }
+
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
+    assert_eq!(fx.name(&id).await, "live (1).flv");
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    assert!(line.starts_with("GET /feed.mpd "));
+    let mut other = fx.spec("other.bin");
+    other.start_paused = true;
+    let other = fx.mgr.create_task(other).await.ok_or("other task")?;
+    assert!(matches!(
+        fx.mgr.set_priority_task(other).await,
+        Err(BoostError::Recording)
+    ));
+    assert!(fx.mgr.active_tasks.contains_key(&id));
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).await?, 0);
+        if line == "\r\n" {
+            break;
+        }
+        assert!(!line.to_ascii_lowercase().starts_with("range:"));
+    }
+    let media = b"FLV\x01\x04\0\0\0\x09\0\0\0\0\x08\0\0\x04\0\0\0\0\0\0\0\xaf\0\x12\x10\0\0\0\x0f\x08\0\0\x03\0\0\0\0\0\0\0\xaf\x01\x21\0\0\0\x0e";
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        media.len()
+    );
+    reader.get_mut().write_all(response.as_bytes()).await?;
+    reader.get_mut().write_all(media).await?;
+    drop(reader);
+    fx.pump_until_status(&id, 3).await;
+    assert_eq!(selector.asked_count(), 0);
+    let name = fx.name(&id).await;
+    assert_eq!(name, "live (1).flv");
+    assert_eq!(std::fs::read(fx.dir.join(name))?, media);
+    assert_eq!(std::fs::read(fx.dir.join("live.flv"))?, b"foreign");
+    assert!(fx.mgr.try_restart_missing_task_file(&id).await.is_err());
+    fx.mgr.shutdown().await;
+    std::fs::remove_dir_all(&fx.dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recording_flv_failure_cannot_auto_seal_or_retry() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (selector, _answers) = FakeSelector::new(false);
+    let mut fx = fixture("flv_retry", 1, selector, FileExistsBehavior::Rename).await;
+    let mut spec = fx.spec("capture.flv");
+    spec.start_paused = true;
+    spec.record_flv = true;
+    fx.mgr.set_max_auto_retries(2);
+    let id = fx.mgr.create_task(spec).await.ok_or("create")?;
+    fx.db.update_task_status(&id, 4, "connection reset").await?;
+    assert!(!fx.mgr.is_task_in_error(&id).await);
+    fx.mgr.resume_task_auto(&id).await;
+    assert!(!fx.mgr.active_tasks.contains_key(&id));
+    assert_eq!(fx.status(&id).await, 4);
+    fx.mgr.shutdown().await;
+    std::fs::remove_dir_all(&fx.dir)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn ask_without_subscriber_renames_without_parking() {
     let (selector, _answers) = FakeSelector::new(false);
     let mut fx = fixture("nosub", 1, selector.clone(), FileExistsBehavior::Ask).await;
@@ -781,7 +941,7 @@ async fn checksum_worker_timeout_keeps_candidate_and_foreign_partial() {
             ActiveTaskEntry {
                 site_user_agent_rules: None,
                 active_identity: None,
-                hls_discard: None,
+                recording: None,
                 token: CancellationToken::new(),
                 generation: 1,
                 handle: Some(tokio::spawn(async move {
@@ -856,7 +1016,7 @@ async fn delete_timeout_keeps_owned_partial_and_record_until_worker_exits() {
             ActiveTaskEntry {
                 site_user_agent_rules: None,
                 active_identity: None,
-                hls_discard: None,
+                recording: None,
                 token: CancellationToken::new(),
                 generation: 1,
                 handle: Some(tokio::spawn(async move {
@@ -983,14 +1143,14 @@ async fn hls_retry_finalizes_after_delete_timeout_and_stale_done() {
         let old_id = id.clone();
         fx.mgr.generation += 1;
         let generation = fx.mgr.generation;
-        let discard = CancellationToken::new();
+        let discard = crate::recording::Control::new(&id);
         fx.mgr.active_tasks.insert(
             id.clone(),
             ActiveTaskEntry {
                 site_user_agent_rules: None,
                 active_identity: None,
                 token: CancellationToken::new(),
-                hls_discard: Some(discard.clone()),
+                recording: Some(discard.clone()),
                 generation,
                 handle: Some(tokio::spawn(async move {
                     stopped.await.unwrap();
@@ -1023,7 +1183,7 @@ async fn hls_retry_finalizes_after_delete_timeout_and_stale_done() {
                 Err(DeleteTaskError::Cleanup(_))
             ));
         }
-        assert_eq!(discard.is_cancelled(), !cancel_first);
+        assert_eq!(discard.is_deleted(), !cancel_first);
         release.send(()).unwrap();
         let old_done = tokio::time::timeout(Duration::from_secs(5), fx.done_rx.recv())
             .await
@@ -1081,7 +1241,7 @@ async fn check_cancelled_hls_stop(delete: bool) {
     spec.start_paused = true;
     let id = fx.mgr.create_task(spec).await.unwrap();
     let stop = CancellationToken::new();
-    let discard = CancellationToken::new();
+    let discard = crate::recording::Control::new(&id);
     let worker_stop = stop.clone();
     let worker_discard = discard.clone();
     let (release, released) = tokio::sync::oneshot::channel();
@@ -1092,12 +1252,12 @@ async fn check_cancelled_hls_stop(delete: bool) {
             site_user_agent_rules: None,
             active_identity: None,
             token: stop,
-            hls_discard: Some(discard.clone()),
+            recording: Some(discard.clone()),
             generation: 1,
             handle: Some(tokio::spawn(async move {
                 worker_stop.cancelled().await;
                 tokio::select! {
-                    () = worker_discard.cancelled() => {}
+                    () = async { while !worker_discard.is_deleted() { tokio::task::yield_now().await; } } => {}
                     released = released => released.unwrap(),
                 }
                 exited.send(()).unwrap();
@@ -1108,12 +1268,12 @@ async fn check_cancelled_hls_stop(delete: bool) {
     );
     fx.mgr.cancel_task(&id).await;
     assert!(
-        !discard.is_cancelled(),
+        !discard.is_deleted(),
         "cancel alone still saves the recording"
     );
     if delete {
         fx.mgr.delete_task(&id, true).await.unwrap();
-        assert!(discard.is_cancelled(), "delete must discard the recording");
+        assert!(discard.is_deleted(), "delete must discard the recording");
         assert_eq!(exit.try_recv(), Ok(()), "delete must await the writer");
         assert!(fx.db.load_task_by_id(&id).await.unwrap().is_none());
     } else {
@@ -1128,7 +1288,7 @@ async fn check_cancelled_hls_stop(delete: bool) {
             .on_task_done(&TaskDone::finished(id.clone(), 1))
             .await;
         assert_eq!(fx.status(&id).await, 2, "pause must not be lost");
-        assert!(!discard.is_cancelled());
+        assert!(!discard.is_deleted());
     }
     fx.mgr.shutdown().await;
     std::fs::remove_dir_all(&fx.dir).unwrap();
@@ -1210,7 +1370,7 @@ async fn check_delete_retry(batch: bool, worker_exits: bool) {
         ActiveTaskEntry {
             site_user_agent_rules: None,
             active_identity: None,
-            hls_discard: None,
+            recording: None,
             token: token.clone(),
             generation: 1,
             handle: Some(handle),
@@ -1495,7 +1655,7 @@ async fn batch_delete_uses_the_name_claimed_when_the_worker_exits() {
         ActiveTaskEntry {
             site_user_agent_rules: None,
             active_identity: None,
-            hls_discard: None,
+            recording: None,
             token,
             generation: 1,
             handle: Some(handle),

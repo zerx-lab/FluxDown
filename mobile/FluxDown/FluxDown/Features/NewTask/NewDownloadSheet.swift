@@ -83,6 +83,7 @@ private struct NewDownloadContent: View {
     @State private var dispatchFailure: String?
     @FocusState private var linksFocused: Bool
     @FocusState private var filenameFocused: Bool
+    @State private var showFullRecordingName = false
 
     private static let probeId = "manifestProbe"
     /// 「下载到」里当前主机的选择键（远端目标为 `cloud:` / `link:` 前缀，不会冲突）。
@@ -105,7 +106,7 @@ private struct NewDownloadContent: View {
 
     var body: some View {
         let entries = form.entries
-        let targets = dispatchTargets
+        let targets = form.recordFlv ? [] : dispatchTargets
         let target = form.target(in: targets)
         let unavailable = unavailableCaptureTarget(target)
         NavigationStack(path: $path) {
@@ -127,7 +128,7 @@ private struct NewDownloadContent: View {
                     } else if form.mixesInferredTarget(with: entries) {
                         Banner(text: L("captureRoutingMixedDraft"), tone: .warning, slim: true)
                     }
-                    if !entries.isEmpty { previewSection(entries) }
+                    if !form.recordFlv, !entries.isEmpty { previewSection(entries) }
                     if !targets.isEmpty || unavailable { targetSection(targets, selected: target) }
                     if let target {
                         remoteDestinationSection(entries, target: target)
@@ -260,10 +261,15 @@ private struct NewDownloadContent: View {
     private func linksSection(_ entries: [UrlEntry], remote: Bool) -> some View {
         let hasText = !form.urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let error: String? =
-            if hasText, entries.isEmpty { L(BuildFlavor.key(full: "newDownloadNoValidUrl", store: "newDownloadNoValidUrlGeneric")) }
+            if hasText, entries.isEmpty, form.recordFlv { L("recordHttpFlvHint") }
+            else if hasText, entries.isEmpty { L(BuildFlavor.key(full: "newDownloadNoValidUrl", store: "newDownloadNoValidUrlGeneric")) }
             else if !hasText, form.showEmptyError { L("mobileEnterUrl") }
             else { nil }
         return Section {
+            if form.allowsRecording, !remote {
+                Toggle(L("recordHttpFlv"), isOn: Binding(get: { form.recordFlv }, set: form.setRecording))
+                    .disabled(!form.canChangeRecording || importingFile)
+            }
             TextEditor(text: $form.urlText)
                 .font(.callout.monospaced())
                 .textInputAutocapitalization(.never)
@@ -274,7 +280,7 @@ private struct NewDownloadContent: View {
                 .frame(minHeight: 110)
                 .overlay(alignment: .topLeading) {
                     if form.urlText.isEmpty {
-                        Text(L(BuildFlavor.key(full: "batchUrlPlaceholder", store: "batchUrlPlaceholderGeneric")))
+                        Text(form.recordFlv ? L("downloadUrl") : L(BuildFlavor.key(full: "batchUrlPlaceholder", store: "batchUrlPlaceholderGeneric")))
                             .font(.callout.monospaced())
                             .foregroundStyle(.tertiary)
                             .padding(.top, 8)
@@ -291,10 +297,12 @@ private struct NewDownloadContent: View {
                     .foregroundStyle(Color.fdStatusFailedText)
             }
             pasteButton
-            #if FULL_FLAVOR
-            torrentButton(remote: remote)
-            #endif
-            importButton
+            if !form.recordFlv {
+                #if FULL_FLAVOR
+                torrentButton(remote: remote)
+                #endif
+                importButton
+            }
         } header: {
             HStack {
                 Text(L("downloadUrl"))
@@ -306,8 +314,20 @@ private struct NewDownloadContent: View {
                 }
             }
         } footer: {
-            Text(L(BuildFlavor.key(full: "batchDownloadDesc", store: "batchDownloadDescGeneric")))
+            if form.recordFlv {
+                if !hasText || !entries.isEmpty { Text(L("recordHttpFlvHint")) }
+            } else {
+                Text(L(BuildFlavor.key(full: "batchDownloadDesc", store: "batchDownloadDescGeneric")))
+            }
         }
+    }
+
+    private var importingFile: Bool {
+        #if FULL_FLAVOR
+        showImporter || importingTorrent
+        #else
+        showImporter
+        #endif
     }
 
     private var pasteButton: some View {
@@ -606,6 +626,18 @@ private struct NewDownloadContent: View {
             .truncationMode(.middle)
             .focused($filenameFocused)
             .disabled(form.submitting || form.probe != nil)
+            if form.recordFlv {
+                let output = form.recordingOutputName
+                if form.filenameText(for: entry) != output {
+                    Label(output, systemImage: "doc")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(showFullRecordingName ? nil : 1)
+                        .truncationMode(.middle)
+                        .onLongPressGesture { showFullRecordingName.toggle() }
+                        .onChange(of: output) { showFullRecordingName = false }
+                }
+            }
         }
     }
 
@@ -634,7 +666,7 @@ private struct NewDownloadContent: View {
 
     @ViewBuilder
     private func optionsSection(_ entries: [UrlEntry]) -> some View {
-        let showThreads = NewDownloadForm.threadsApplicable(entries)
+        let showThreads = !form.recordFlv && NewDownloadForm.threadsApplicable(entries)
         let queues = state.queues
         if showThreads || !queues.isEmpty {
             Section {
@@ -725,6 +757,7 @@ private struct NewDownloadContent: View {
                 }
             }
             .accessibilityElement(children: .combine)
+            if form.recordingHeaderConflict { RecordingHeaderError() }
         }
     }
 
@@ -734,10 +767,12 @@ private struct NewDownloadContent: View {
     private func bottomBar(_ entries: [UrlEntry], target: DispatchTarget?) -> some ToolbarContent {
         let queues = state.queues
         let queueId = currentQueueId(queues)
-        let startLabel = entries.count > 1
-            ? L("startBatchDownload", ["count": entries.count])
-            : L("startDownload")
+        let startLabel =
+            if form.recordFlv { L("recordHttpFlv") }
+            else if entries.count > 1 { L("startBatchDownload", ["count": entries.count]) }
+            else { L("startDownload") }
         let canSubmit = !form.submitting && form.probe == nil && !entries.isEmpty
+            && !form.recordingHeaderConflict
             && !unavailableCaptureTarget(target)
             && !form.mixesInferredTarget(with: entries)
             && (target == nil || !form.captureBlocksRemote(entries))
@@ -864,6 +899,11 @@ private struct NewDownloadContent: View {
         let manualProxy = manualProxyUrl(state.config)
         let requests = form.buildRequests(startPaused: startPaused, queue: queueId, manualProxy: manualProxy)
         let categoryModeToRemember = form.categoryModeToRemember
+        guard !requests.isEmpty else { reject(); return }
+        if form.recordFlv {
+            createTasks(requests, startPaused: startPaused, categoryModeToRemember: categoryModeToRemember, recordFlv: true)
+            return
+        }
         #if FULL_FLAVOR
         // N5：单条 http(s) 链接先探测插件多文件清单；未命中 / 失败 / 超时都静默回退为普通建任务。
         // store 构建不含插件，不探测。
@@ -919,7 +959,8 @@ private struct NewDownloadContent: View {
     #endif
 
     private func createTasks(
-        _ requests: [CreateTaskRequest], startPaused: Bool, categoryModeToRemember: SaveDirCategoryMode?
+        _ requests: [CreateTaskRequest], startPaused: Bool, categoryModeToRemember: SaveDirCategoryMode?,
+        recordFlv: Bool = false
     ) {
         form.submitting = true
         let session = container.session
@@ -940,10 +981,19 @@ private struct NewDownloadContent: View {
                     }
                 }
                 do throws(HostError) {
-                    _ = try await session.createTask(request)
+                    if recordFlv {
+                        _ = try await session.recordFlv(request)
+                    } else {
+                        _ = try await session.createTask(request)
+                    }
                     completed.insert(request.url)
                     successes += 1
                 } catch {
+                    if recordFlv, form.consumeLostRecordingReceipt(error) {
+                        toasts.show(text: L("recordHttpFlvReceiptLost"), tone: .warning)
+                        close()
+                        return
+                    }
                     if isCapture, [.unavailable, .timeout, .cancelled, .internal].contains(error.code) {
                         completed.insert(request.url)
                         uncertain = true
@@ -957,7 +1007,7 @@ private struct NewDownloadContent: View {
             if isCapture, !draftHost.matches(container) { return }
             if let failure {
                 reject()
-                toasts.show(text: ErrorText.describe(failure), tone: .error)
+                toasts.show(text: ErrorText.creation(failure, recordFlv: recordFlv), tone: .error)
             }
             if uncertain {
                 toasts.show(text: L("captureRoutingDeliveryUncertain"), tone: .warning)
@@ -980,7 +1030,7 @@ private struct NewDownloadContent: View {
     /// 「下载到」其他设备：逐条下发链接 / 文件名 / 保存目录；不探测插件清单（由目标设备解析）。
     /// 全部成功关闭表单；有失败时只把失败的链接留在文本框里，成功的不会被重复下发。
     private func submitRemote(_ target: DispatchTarget) {
-        guard !form.submitting, form.probe == nil else { return }
+        guard !form.recordFlv, !form.submitting, form.probe == nil else { return }
         let entries = form.entries
         if NewDownloadForm.blocksP2PSubmission(entries) {
             reject()
@@ -1066,6 +1116,7 @@ private struct NewDownloadContent: View {
             case .failure: unreadable.append(url.lastPathComponent)
             }
         }
+        guard !form.recordFlv else { return }
         if !unreadable.isEmpty {
             FluxHaptic.error.play()
             container.toasts.show(text: L("importTxtReadFailed", ["name": unreadable.joined(separator: ", ")]), tone: .error)
@@ -1096,7 +1147,7 @@ private struct NewDownloadContent: View {
 
     /// N3：以表单当前保存目录与所选队列立即提交；表单里仍有链接时 N1 保留，否则关闭。
     private func importTorrents(_ urls: [URL]) async {
-        guard !urls.isEmpty, !importingTorrent, !form.submitting else { return }
+        guard !form.recordFlv, !urls.isEmpty, !importingTorrent, !form.submitting else { return }
         guard draftHost.matches(container) else {
             reject()
             container.toasts.show(text: L("mobileDownloadDraftHostChanged"), tone: .warning)
@@ -1126,7 +1177,7 @@ private struct NewDownloadContent: View {
 
     /// iPad 拖放：`.txt/.url/.list` → TXT 导入路径；full 构建另支持 `.torrent` → 导入；其余 → 不支持提示。
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard !providers.isEmpty, !form.submitting else { return false }
+        guard !form.recordFlv, !providers.isEmpty, !form.submitting else { return false }
         Task {
             let loaded = await DroppedFiles.load(providers)
             defer { DroppedFiles.discard(loaded.files) }

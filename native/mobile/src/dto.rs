@@ -57,6 +57,7 @@ pub struct TaskDto {
     pub bt_super_seeding: bool,
     /// 自动按内容去重复用现有文件；任务仍为已完成。
     pub duplicate_download: bool,
+    pub record_flv: bool,
     /// 浏览器捕获的非 GET HTTP 方法（如 `"POST"`；普通 GET 为空）。
     pub request_method: String,
 }
@@ -95,6 +96,7 @@ impl From<&proto::TaskDto> for TaskDto {
             seed_upload_limit_bps: task.seed_upload_limit_bps,
             bt_super_seeding: task.bt_super_seeding,
             duplicate_download: task.duplicate_download,
+            record_flv: task.record_flv,
             request_method: task.request_method.clone(),
         }
     }
@@ -138,6 +140,7 @@ pub struct TaskRuntimeDto {
     pub connected_peers: Option<u32>,
     pub total_bytes: i64,
     pub segments: Vec<SegmentDto>,
+    pub recording: Option<String>,
     pub hls_fragments: Option<HlsFragmentProgressDto>,
 }
 
@@ -150,6 +153,7 @@ impl From<&proto::TaskRuntimeDto> for TaskRuntimeDto {
             connected_peers: runtime.connected_peers,
             total_bytes: runtime.total_bytes,
             segments: runtime.segments.iter().map(SegmentDto::from).collect(),
+            recording: runtime.recording.clone(),
             hls_fragments: runtime
                 .hls_fragments
                 .map(|progress| HlsFragmentProgressDto {
@@ -1073,6 +1077,8 @@ mod tests {
 
         let ordinary = task_json(json!({}))?;
         assert!(TaskDto::from(&ordinary).request_method.is_empty());
+        assert!(!TaskDto::from(&ordinary).record_flv);
+        assert!(TaskDto::from(&task_json(json!({"recordFlv":true}))?).record_flv);
         Ok(())
     }
 

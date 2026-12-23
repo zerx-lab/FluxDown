@@ -10,7 +10,8 @@ use super::{CONFIG_UPSERT, Db, DbError};
 mod ios_documents;
 use ios_documents::Documents;
 
-const MARKER: &str = "migration_ios_documents";
+// Revisit containers already migrated without their pending recording receipts.
+const MARKER: &str = "migration_ios_documents_v2";
 
 pub(super) async fn migrate(db: &Db, dir: &Path) -> Result<(), DbError> {
     let Some(documents) = Documents::from_data_dir(dir) else {
@@ -22,6 +23,7 @@ pub(super) async fn migrate(db: &Db, dir: &Path) -> Result<(), DbError> {
 
     let mut tx = db.pool.begin().await?;
     migrate_tasks(&mut tx, &documents).await?;
+    migrate_deliveries(&mut tx, &documents).await?;
     for (select, update) in [
         (
             "SELECT rowid, default_save_dir FROM queues",
@@ -108,6 +110,44 @@ async fn migrate_tasks(
     }
 }
 
+async fn migrate_deliveries(
+    tx: &mut Transaction<'_, Any>,
+    documents: &Documents<'_>,
+) -> Result<(), DbError> {
+    const PREFIX: &str = "recording_seal_";
+    let pattern = format!("{PREFIX}*");
+    let mut cursor = PREFIX.to_owned();
+    loop {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT key, value FROM config WHERE key GLOB $1 AND key > $2 ORDER BY key LIMIT 256",
+        )
+        .bind(&pattern)
+        .bind(&cursor)
+        .fetch_all(&mut **tx)
+        .await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for (key, raw) in rows {
+            let Some(id) = key.strip_prefix(PREFIX) else {
+                cursor = key;
+                continue;
+            };
+            let next =
+                crate::recording::journal::rebase_paths(id, &raw, |path| documents.rebase(path))
+                    .map_err(|error| DbError::InvalidConfig(error.to_string()))?;
+            if let Some(next) = next {
+                sqlx::query("UPDATE config SET value = $1 WHERE key = $2")
+                    .bind(next)
+                    .bind(&key)
+                    .execute(&mut **tx)
+                    .await?;
+            }
+            cursor = key;
+        }
+    }
+}
+
 fn rebase_route(documents: &Documents<'_>, raw: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
@@ -169,12 +209,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relocated_delivery_requires_the_original_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::downloader::TEMP_EXT;
+        use crate::recording::{Control, fixtures::Directory, journal, store::Track};
+        use std::fs;
+
+        for replace_artifact in [false, true] {
+            let root = Directory::new()?;
+            let apps = root.0.join("Containers/Data/Application");
+            let old = apps.join(uuid::Uuid::new_v4().to_string());
+            let new = apps.join(uuid::Uuid::new_v4().to_string());
+            let dir = old.join("Documents");
+            fs::create_dir_all(&dir)?;
+            let db = Db::connect("sqlite::memory:").await?;
+            let saved = dir.to_str().ok_or("path")?;
+            db.insert_task("t", "url", "live.ts", saved, 1, 0, "", "", "", 1)
+                .await?;
+            let video_name = format!("live.ts{TEMP_EXT}");
+            let audio_name = format!("live.m4a{TEMP_EXT}");
+            let video = dir.join(&video_name);
+            let audio = dir.join(&audio_name);
+            db.record_audio_partial("t", &audio_name).await?;
+            let control = Control::new("t");
+            for (path, key) in [(&video, "hls_resume_t"), (&audio, "hls_audio_resume_t")] {
+                let mut track = Track::open(&db, &control, path, key, false, "live").await?;
+                track.append(1, b"", b"media").await?;
+            }
+            let output = dir.join("live.ts");
+            let delivery =
+                journal::begin(&db, "t", control.seal(true)?, &video, Some(&audio), &output)
+                    .await?;
+            fs::write(&output, b"muxed")?;
+            fs::write(dir.join("live.vtt"), b"captions")?;
+            db.add_task_artifact("t", "live.vtt").await?;
+            journal::landed(&db, "t", delivery, &output).await?;
+            db.update_task_status("t", 3, "").await?;
+            let original = db.recording_journal("t").await?.ok_or("journal")?;
+            fs::rename(&old, &new)?;
+            let current = new.join("Documents");
+            if replace_artifact {
+                fs::write(current.join("live.vtt"), b"unrelated")?;
+            }
+            let data = new.join("Library/Application Support/fluxdown");
+            sqlx::query(
+                "CREATE TRIGGER fail BEFORE UPDATE ON config WHEN OLD.key = 'recording_seal_t'
+                 BEGIN SELECT RAISE(ABORT, 'fail'); END",
+            )
+            .execute(&db.pool)
+            .await?;
+            assert!(migrate(&db, &data).await.is_err());
+            assert_eq!(db.recording_journal("t").await?, Some(original));
+            assert_eq!(
+                db.load_task_by_id("t").await?.ok_or("task")?.save_dir,
+                saved
+            );
+            sqlx::query("DROP TRIGGER fail").execute(&db.pool).await?;
+            migrate(&db, &data).await?;
+            let result = journal::reconcile(&db, "t").await;
+            if replace_artifact {
+                result.expect_err("migration must not bless changed media");
+                assert!(db.recording_journal("t").await?.is_some());
+            } else {
+                result?;
+                assert!(db.recording_journal("t").await?.is_none());
+            }
+            assert_eq!(current.join(&video_name).try_exists()?, replace_artifact);
+            assert_eq!(current.join(&audio_name).try_exists()?, replace_artifact);
+            assert_eq!(fs::read(current.join("live.ts"))?, b"muxed");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn migration_rolls_back_and_retries_all_destinations()
     -> Result<(), Box<dyn std::error::Error>> {
         let db = Db::connect("sqlite::memory:").await?;
         let data = format!("{HOME}/Library/Application Support/fluxdown");
         let current = format!("{HOME}/Documents");
         db.set_config("default_save_dir", OLD).await?;
+        let unknown = format!(r#"{{"version":2,"target":"{OLD}/live.ts"}}"#);
+        db.set_config("recording_seal_t", &unknown).await?;
+        db.set_config("recording_seal_bad", "{").await?;
         let route = json!({
             "baseDir": OLD, "otherDir": OLD, "rules": [{"saveDir": OLD, "urlPattern": OLD}],
             "archive": {"categoryDir": OLD, "baseDir": OLD}, "archiveCategories": {"video": OLD},
@@ -203,6 +319,8 @@ mod tests {
         sqlx::query("DROP TRIGGER fail").execute(&db.pool).await?;
         migrate(&db, Path::new(&data)).await?;
         migrate(&db, Path::new(&data)).await?;
+        assert_eq!(db.recording_journal("t").await?, Some(unknown));
+        assert_eq!(db.recording_journal("bad").await?.as_deref(), Some("{"));
         assert_eq!(
             db.get_config("daemon_config_revision").await?.as_deref(),
             Some("1")

@@ -8308,10 +8308,10 @@ fn bt_runtime(
         total_bytes,
         segments: Vec::new(),
         source_bytes: None,
+        recording: None,
         hls_fragments: None,
     }
 }
-
 /// Multi-file torrent: map each file to a segment.
 fn build_multi_file_segments(
     total_bytes: i64,

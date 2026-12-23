@@ -88,6 +88,16 @@ function decodedMetadataName(raw: string | undefined): string {
 }
 
 /** The displayed suggestion and the explicit request override have separate lifetimes. */
+export function recordingFileName(draft: string | null) {
+  const override = draft?.trim() ?? ''
+  const name = override || 'live.flv'
+  return {
+    value: draft ?? name,
+    override,
+    output: /\.flv$/i.test(name) ? name : `${name}.flv`,
+  }
+}
+
 export function downloadFileName(
   entries: readonly UrlEntry[],
   draft: string | null,
@@ -157,6 +167,17 @@ export function preflightFileName(
   return explicitCaptureName(entry, fileName, rename)
     ? { fileName, nameHint: capturedName }
     : { fileName: capturedName }
+}
+
+/** Keep recording URLs out of every debounced lookup, including filename and credential probes. */
+export function draftLookups(entries: readonly UrlEntry[], recordFlv: boolean, inspectLocal: boolean, explicitFileName: string) {
+  const single = !recordFlv && entries.length === 1 ? entries[0].url : ''
+  const http = single && isHttpUrl(single) ? single : ''
+  return {
+    probeUrl: inspectLocal && !explicitFileName ? http : '',
+    preflightUrl: inspectLocal ? single : '',
+    siteUrl: http,
+  }
 }
 
 /** Advisory lookups are only available on the server the web UI controls. */
@@ -289,6 +310,19 @@ export interface ManualInput extends ParsedInput {
   rangeCount: number
   rangeLimitExceeded: boolean
   rangePreview: { first: string; last: string } | null
+}
+
+/** Recording is one literal URL, never a command, options block or expandable filename. */
+export function parseFlvInput(text: string): ManualInput {
+  const url = text.trim()
+  const valid = /^https?:\/\/[^/?#\\]/i.test(url) && !/[\s\p{Cc}\\]/u.test(url) && URL.canParse(url)
+  return {
+    entries: valid ? [entry(url)] : [],
+    hints: emptyHints(),
+    rangeCount: 0,
+    rangeLimitExceeded: false,
+    rangePreview: null,
+  }
 }
 
 /** Expand one decimal range in each manually entered HTTP(S) filename, without rewriting the URL. */

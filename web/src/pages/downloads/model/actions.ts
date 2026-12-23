@@ -241,6 +241,7 @@ export function canRedownload(view: DownloadTaskView): boolean {
   return (
     view.source === 'local' &&
     (view.state === 'completed' || view.state === 'failed') &&
+    !view.dto?.recordFlv &&
     // Failed tasks require recreation; completion discards the captured request body.
     view.requestMethod === '' &&
     !isBrowserOnlyUrl(view.url) &&
@@ -251,8 +252,10 @@ export function canRedownload(view: DownloadTaskView): boolean {
 
 /** Let the host restart in place or authorize recreating the task. */
 export function redownloadViews(views: readonly DownloadTaskView[]): Promise<boolean> {
+  // Match the menu's all-or-nothing eligibility before any restart can remove an original.
+  if (!views.every(canRedownload)) return Promise.resolve(false)
   return guardedAll(
-    views.filter(canRedownload).map((view) => async () => {
+    views.map((view) => async () => {
       const dto = view.dto
       if (!dto) return
       // Read the metadata before restartFile can delete the original record.

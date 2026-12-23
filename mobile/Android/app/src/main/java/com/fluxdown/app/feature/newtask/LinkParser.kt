@@ -132,6 +132,28 @@ internal data class ManualEntries(
     val rangePreview: List<UrlEntry> = emptyList(),
 )
 
+private val NoRecordingUrl = ManualEntries(emptyList())
+
+/** No command parsing, option lines, template expansion or deduplication for live capture. */
+internal fun parseRecordingUrl(text: String): ManualEntries {
+    val raw = text.trim()
+    if (!raw.startsWith("https://", ignoreCase = true) && !raw.startsWith("http://", ignoreCase = true)) return NoRecordingUrl
+    val uri = try {
+        URI(raw)
+    } catch (_: java.net.URISyntaxException) {
+        return NoRecordingUrl
+    }
+    if (uri.rawAuthority.isNullOrBlank()) return NoRecordingUrl
+    // URI.host rejects internationalized domain names. Parse the authority without resolving it.
+    val url = try {
+        uri.toURL()
+    } catch (_: java.net.MalformedURLException) {
+        return NoRecordingUrl
+    }
+    if (url.host.isNullOrBlank() || url.port > 65535 || url.port == 0) return NoRecordingUrl
+    return ManualEntries(listOf(UrlEntry(raw)))
+}
+
 /** Expand one numeric range per manually entered HTTP(S) filename, counting before deduplication. */
 internal fun parseManualEntries(
     text: String,

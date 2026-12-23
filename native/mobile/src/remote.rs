@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fluxdown_protocol::method::{
-    DAEMON_TASK_CREATE, DAEMON_TASK_CREATE_FROM_TORRENT, SERVICE_EVENT, SYSTEM_PING,
-    dispatch_task_id_pointer,
+    DAEMON_TASK_CREATE, DAEMON_TASK_CREATE_FROM_TORRENT, DAEMON_TASK_RECORD_FLV, SERVICE_EVENT,
+    SYSTEM_PING, dispatch_task_id_pointer,
 };
 use fluxdown_protocol::{
     ApplicationErrorCode, CLOSE_REASON_CAPABILITIES_CHANGED, CLOSE_REASON_SERVICE_QUIT,
@@ -284,7 +284,7 @@ impl Outgoing {
         if let Some(started) = self.write_started
             && started.send(()).is_err()
         {
-            tracing::trace!("dispatch caller dropped before socket write");
+            tracing::trace!("RPC caller dropped before socket write");
         }
         self.text
     }
@@ -307,6 +307,7 @@ struct RemoteCaller {
 impl RemoteCaller {
     async fn round_trip(&self, request: RpcRequest) -> Result<RpcResponse, FluxError> {
         let dispatch = dispatch_task_id_pointer(&request.method).is_some();
+        let recording = request.method == DAEMON_TASK_RECORD_FLV;
         let torrent_import = request.method == DAEMON_TASK_CREATE_FROM_TORRENT
             || (request.method == DAEMON_TASK_CREATE
                 && request
@@ -322,7 +323,7 @@ impl RemoteCaller {
             pending: &self.pending,
             id: request.id,
         };
-        let (write_started, started) = if dispatch || torrent_import {
+        let (write_started, started) = if dispatch || torrent_import || recording {
             let (tx, rx) = oneshot::channel();
             (Some(tx), Some(rx))
         } else {
@@ -348,9 +349,9 @@ impl RemoteCaller {
             } else {
                 unsent_dispatch()
             }
-        } else if torrent_import && write_started {
+        } else if (torrent_import || recording) && write_started {
             RpcErrorObject::application(
-                "connection closed before the torrent import reply",
+                "connection closed before the task creation reply",
                 RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
                     .with_reason(ErrorReason::RpcReplyLost),
             )
@@ -551,7 +552,8 @@ fn dispatch(
             id.clone(),
             RpcErrorObject::application(
                 "invalid RPC response envelope",
-                RpcErrorData::new(ApplicationErrorCode::Internal, false),
+                RpcErrorData::new(ApplicationErrorCode::Internal, false)
+                    .with_reason(ErrorReason::RpcReplyLost),
             ),
         ),
     };
@@ -570,7 +572,8 @@ mod tests {
     use std::time::Duration;
 
     use fluxdown_protocol::method::{
-        AGENT_LINK_DISPATCH, DAEMON_TASK_CREATE, DAEMON_TASK_CREATE_FROM_TORRENT, SYSTEM_PING,
+        AGENT_LINK_DISPATCH, DAEMON_TASK_CREATE, DAEMON_TASK_CREATE_FROM_TORRENT,
+        DAEMON_TASK_RECORD_FLV, SYSTEM_PING,
     };
     use futures_util::poll;
     use tokio::sync::mpsc;
@@ -726,8 +729,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn torrent_create_distinguishes_lost_reply_from_closed_write_queue() {
-        for method in [DAEMON_TASK_CREATE_FROM_TORRENT, DAEMON_TASK_CREATE] {
+    async fn recording_and_torrent_create_distinguish_lost_reply_from_closed_write_queue() {
+        for method in [
+            DAEMON_TASK_CREATE_FROM_TORRENT,
+            DAEMON_TASK_CREATE,
+            DAEMON_TASK_RECORD_FLV,
+        ] {
             for write_started in [false, true] {
                 let (caller, mut writes) = single_slot_send_queue();
                 let params = (method == DAEMON_TASK_CREATE)
@@ -736,12 +743,7 @@ mod tests {
                 tokio::pin!(request);
                 assert!(poll!(&mut request).is_pending());
                 if write_started {
-                    drop(
-                        writes
-                            .try_recv()
-                            .expect("queued torrent import")
-                            .begin_write(),
-                    );
+                    drop(writes.try_recv().expect("queued creation").begin_write());
                 }
                 drop(writes);
                 caller.pending.fail_all();
@@ -764,6 +766,52 @@ mod tests {
                     caller.call(method, None).await,
                     Err(FluxError::Transport { .. })
                 ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recording_requires_a_valid_receipt_but_preserves_explicit_rejections() {
+        let rejection = serde_json::json!({"code": -32601, "message": "method not found"});
+        for (mut frame, lost) in [
+            (serde_json::json!({"error": rejection}), false),
+            (serde_json::json!({"result": {"taskId": " "}}), true),
+            (
+                serde_json::json!({"result": null, "error": rejection}),
+                true,
+            ),
+        ] {
+            let (caller, mut writes) = single_slot_send_queue();
+            let request = caller.call(DAEMON_TASK_RECORD_FLV, None);
+            tokio::pin!(request);
+            assert!(poll!(&mut request).is_pending());
+            let text = writes.try_recv().expect("queued recording").begin_write();
+            let sent: serde_json::Value = serde_json::from_str(&text).expect("request");
+            frame["id"] = sent["id"].clone();
+            let (events, _rx) = mpsc::channel(1);
+            assert!(
+                super::dispatch(
+                    serde_json::from_value(frame).expect("response"),
+                    &caller.pending,
+                    &events,
+                )
+                .is_none()
+            );
+            let Err(FluxError::Rpc {
+                code,
+                reason,
+                retryable,
+                ..
+            }) = request.await
+            else {
+                panic!("expected RPC failure");
+            };
+            if lost {
+                assert_eq!(reason.as_deref(), Some("rpcReplyLost"));
+                assert!(!retryable);
+            } else {
+                assert_eq!(code, ErrorCodeDto::Unsupported);
+                assert_ne!(reason.as_deref(), Some("rpcReplyLost"));
             }
         }
     }

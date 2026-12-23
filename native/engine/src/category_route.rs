@@ -381,8 +381,8 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// 完成前按最终文件名复核落点（见模块文档第 2 步）；产物已移入分类目录且文件名因目标目录
-/// 占名而改变时返回 `(新文件名, 大小)`，供完成帧上报。任何失败都只记日志与任务活动、产物
+/// 完成前按最终文件名复核落点（见模块文档第 2 步）；移动后无论是否改名都返回
+/// `(最终文件名, 大小)`，供交付核验和完成帧上报。任何失败都只记日志与任务活动、产物
 /// 留在原目录，绝不让已下载完成的任务失败。
 pub(crate) async fn relocate_completed(
     p: &DownloadParams,
@@ -498,15 +498,30 @@ pub(crate) async fn relocate_completed(
     // mux 降级留下独立音轨（DASH / HLS 音频组 / 轨对）时产物是两个文件：不拆散，整体
     // 留在原目录。无法确认是否存在时同样保守处理。
     match p.db.load_cleanup_task(&p.task_id).await {
-        Ok(Some(task))
-            if !task.audio_partial_name.is_empty() || !task.audio_output_name.is_empty() =>
-        {
-            notes
-                .add("存在独立音轨文件，未移入分类目录".to_string())
-                .await;
-            return None;
+        Ok(Some(task)) => {
+            let mut separate = !task.audio_output_name.is_empty();
+            if !separate && !task.audio_partial_name.is_empty() {
+                let path = Path::new(&row.save_dir).join(task.audio_partial_name);
+                match crate::recording::journal::owns_audio_input(&p.db, &p.task_id, &path).await {
+                    Ok(owned) => separate = !owned,
+                    Err(error) => {
+                        crate::logger::report_warning(
+                            "category-route",
+                            "verify recording input",
+                            &error,
+                        );
+                        return None;
+                    }
+                }
+            }
+            if separate {
+                notes
+                    .add("存在独立音轨文件，未移入分类目录".to_string())
+                    .await;
+                return None;
+            }
         }
-        Ok(_) => {}
+        Ok(None) => return None,
         Err(error) => {
             crate::logger::report_error(
                 "category-route",
@@ -587,7 +602,7 @@ pub(crate) async fn relocate_completed(
             row.total_bytes
         }
     };
-    (chosen != row.file_name).then_some((chosen, size))
+    Some((chosen, size))
 }
 
 /// 新位置随完整任务事实广播（进度帧不携带保存目录）；与整表快照互斥，见 `Db::lock_event_order`。

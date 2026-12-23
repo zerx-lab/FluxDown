@@ -1434,6 +1434,7 @@ impl TaskDetailView {
             format_bytes(row.downloaded_bytes)
         });
         let active = matches!(row.state, TaskState::Downloading | TaskState::Pending);
+        let recording = row.is_recording();
         let bar_color = progress_bar_color(row.state, cx);
         let active_transfers = row.active_transfers().filter(|_| downloading).map(|count| {
             self.runtime
@@ -1507,7 +1508,7 @@ impl TaskDetailView {
                             })
                             .control_icon(cx)
                             .tooltip(if active {
-                                self.strings.pause.clone()
+                                self.strings.pause_action_label(recording)
                             } else {
                                 self.strings.resume.clone()
                             })
@@ -1793,7 +1794,7 @@ impl TaskDetailView {
                             })),
                     )
                 })
-                .when(facts.is_some_and(|facts| facts.is_local), |this| {
+                .when(facts.is_some_and(|facts| facts.can_edit()), |this| {
                     this.child(
                         Button::new("detail-edit-task")
                             .outline()

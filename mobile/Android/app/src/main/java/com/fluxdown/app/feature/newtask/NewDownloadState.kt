@@ -11,6 +11,8 @@ import androidx.compose.runtime.setValue
 import com.fluxdown.core.capture.ExternalDownload
 import com.fluxdown.core.capture.CaptureDeviceRules
 import com.fluxdown.core.host.CreateTaskRequest
+import com.fluxdown.core.host.HostErrorCode
+import com.fluxdown.core.host.HostException
 import com.fluxdown.core.model.TaskProtocol
 import com.fluxdown.core.protocol.CategoryRules
 import com.fluxdown.core.protocol.CustomCategoryDto
@@ -20,6 +22,26 @@ import com.fluxdown.core.protocol.preferences
 import com.fluxdown.core.store.HostState
 
 internal enum class ThreadMode { Auto, Preset, Custom }
+
+internal enum class RecordingFailure { ReceiptLost, Unsupported, Rejected }
+
+internal fun HostException.recordingFailure(): RecordingFailure = when {
+    reason == "rpcReplyLost" -> RecordingFailure.ReceiptLost
+    recordingUnsupported() -> RecordingFailure.Unsupported
+    else -> RecordingFailure.Rejected
+}
+
+/** Older gateways may keep only the JSON-RPC method-not-found detail, without a typed code. */
+internal fun HostException.recordingUnsupported(): Boolean {
+    if (code == HostErrorCode.Unsupported || reason == "-32601") return true
+    val detail = message ?: return false
+    return detail.contains("method not found", ignoreCase = true) || Regex("""(?<![\w-])-32601\b""").containsMatchIn(detail)
+}
+
+internal sealed interface NewDownloadSubmission {
+    data class RecordFlv(val request: CreateTaskRequest) : NewDownloadSubmission
+    data class Import(val requests: List<CreateTaskRequest>) : NewDownloadSubmission
+}
 
 /** 保存目录的分类模式：自动跟随文件名 / 不分类 / 显式选定某分类。 */
 internal sealed interface SaveDirMode {
@@ -108,6 +130,18 @@ internal class NewDownloadState(
     private val externalSaveDir: String? = null,
 ) {
     private var text by mutableStateOf(prefill)
+    private val manualDraft = prefill.isBlank() && initialTargetId == null && externalSaveDir == null
+    var recordFlv by mutableStateOf(false)
+        private set
+
+    val offersRecording: Boolean get() = manualDraft && external.isEmpty() && targetId == null
+    val canChooseRecording: Boolean
+        get() = offersRecording && text.isBlank() && advanced.checksumHex.isBlank() && !submitting
+
+    fun chooseRecording(enabled: Boolean) {
+        if (canChooseRecording) recordFlv = enabled
+    }
+
     private var literalUrls by mutableStateOf(emptySet<String>())
     var urlText: String
         get() = text
@@ -170,7 +204,7 @@ internal class NewDownloadState(
         hasRoutedEntries && targetId != null && target == null && (inferredTargetId == null || hasInferredTarget)
 
     fun chooseTarget(id: String?) {
-        if (id != null && captureContextRequired) return
+        if (id != null && (recordFlv || captureContextRequired)) return
         inferredTargetId = null
         targetId = id
     }
@@ -184,6 +218,12 @@ internal class NewDownloadState(
     /** 下发失败的内联说明（失败的链接留在文本框里供重试）。 */
     var dispatchFailure by mutableStateOf<String?>(null)
     val advanced = AdvancedState()
+    val recordingHeaderConflict by derivedStateOf {
+        recordFlv && advanced.headers.any {
+            val key = it.key.trim()
+            key.equals("Range", ignoreCase = true) || key.equals("If-Range", ignoreCase = true)
+        }
+    }
 
     private val initialSaveDir = defaultSaveDir
     private var offeredSaveDir = offeredSaveDir
@@ -197,7 +237,9 @@ internal class NewDownloadState(
         private set
     private val initialQueueId = defaultQueueId
 
-    private val parsed by derivedStateOf { parseManualEntries(text, literalUrls, external.keys) }
+    private val parsed by derivedStateOf {
+        if (recordFlv) parseRecordingUrl(text) else parseManualEntries(text, literalUrls, external.keys)
+    }
     val entries: List<UrlEntry> get() = parsed.entries
     val hasUrlRanges: Boolean get() = parsed.generatedCount > 0
     val rangePreview: List<UrlEntry> get() = parsed.rangePreview
@@ -209,7 +251,7 @@ internal class NewDownloadState(
 
     /** 全部是磁力 / eD2K：线程数不适用。 */
     val threadsApplicable: Boolean by derivedStateOf {
-        entries.isEmpty() || entries.any { protocolOf(it.url).let { p -> p != TaskProtocol.Bt && p != TaskProtocol.Ed2k } }
+        !recordFlv && (entries.isEmpty() || entries.any { protocolOf(it.url).let { p -> p != TaskProtocol.Bt && p != TaskProtocol.Ed2k } })
     }
 
     val segments: Int
@@ -235,7 +277,7 @@ internal class NewDownloadState(
     }
 
     fun remoteContextSupported(): Boolean {
-        if (captureContextRequired || routedContextRequired || mixesInferredTarget) return false
+        if (recordFlv || captureContextRequired || routedContextRequired || mixesInferredTarget) return false
         if (!hasRoutedEntries) return true
         if (advanced.saveSiteAuth || entries.any { it.checksum.isNotEmpty() }) return false
         val primary = primaryUrl?.let(external::get)
@@ -253,6 +295,7 @@ internal class NewDownloadState(
      * 只带链接 / 文件名，线程、队列与高级选项只对当前主机有意义，不随下发。
      */
     fun dispatchItems(): List<DispatchItem> {
+        if (recordFlv) return emptyList()
         val list = entries
         val renamed = if (list.size == 1) rename.trim() else ""
         return list.map { e ->
@@ -282,6 +325,7 @@ internal class NewDownloadState(
 
     /** Deduplication must not turn an existing manual template into a literal import. */
     fun addImported(entries: List<UrlEntry>): Int {
+        if (recordFlv) return 0
         val (merged, added) = appendEntries(text, entries, external.keys)
         if (added.any { '[' in it.url }) {
             literalUrls = buildSet {
@@ -310,7 +354,15 @@ internal class NewDownloadState(
     private val automaticFileName by derivedStateOf {
         entries.singleOrNull()?.let { entry -> entryFileName(entry).ifEmpty { entry.batchExportName() } }.orEmpty()
     }
-    val displayedFileName: String get() = rename.ifBlank { automaticFileName }
+    val displayedFileName by derivedStateOf {
+        if (!recordFlv) return@derivedStateOf rename.ifBlank { automaticFileName }
+        val name = rename.trim()
+        when {
+            name.isEmpty() -> "live.flv"
+            name.endsWith(".flv", ignoreCase = true) -> name
+            else -> "$name.flv"
+        }
+    }
 
     /** 分类选择器可选项：可见、非「全部」、已配置目录的分类（按 position）；空列表仍提供自动 / 不分类。 */
     val categoryOptions: List<CustomCategoryDto> =
@@ -339,8 +391,13 @@ internal class NewDownloadState(
     /** 预测目录：重命名（仅单条）> 第一条链接已识别的文件名 > 空串（交给 URL 末段回退）。 */
     fun predictedDir(): String? {
         val first = entries.firstOrNull()
-        val renamed = if (entries.size <= 1) rename.trim() else ""
-        val name = renamed.ifEmpty { first?.let(::entryFileName).orEmpty() }
+        val name = if (recordFlv) {
+            if (first == null) return null
+            displayedFileName
+        } else {
+            val renamed = if (entries.size <= 1) rename.trim() else ""
+            renamed.ifEmpty { first?.let(::entryFileName).orEmpty() }
+        }
         return CategoryRules.saveDirFor(categoryOptions, name, first?.url.orEmpty())?.trim()?.takeIf { it.isNotEmpty() }
     }
 
@@ -421,7 +478,7 @@ internal class NewDownloadState(
 
     /** 收下一条外部请求：链接追加进文本框（已存在则忽略）；首条同时预填 Cookie / 来源页 / UA / 请求头。 */
     fun addExternal(request: ExternalDownload) {
-        if (request.url.isEmpty() || external.containsKey(request.url)) return
+        if (recordFlv || request.url.isEmpty() || external.containsKey(request.url)) return
         external[request.url] = request
         if (primaryUrl == null) {
             primaryUrl = request.url
@@ -443,6 +500,18 @@ internal class NewDownloadState(
         }
         text = appendEntries(text, listOf(UrlEntry(request.url)), external.keys).first
         syncAuto()
+    }
+
+    /** Freeze the mode and request together before handing them to the application scope. */
+    fun submission(
+        startPaused: Boolean,
+        queue: String,
+        manualProxy: String,
+        resolvedSaveDir: String,
+    ): NewDownloadSubmission? {
+        if (recordFlv && (!single || advanced.checksumHex.isNotBlank() || recordingHeaderConflict)) return null
+        val requests = buildRequests(startPaused, queue, manualProxy, resolvedSaveDir)
+        return if (recordFlv) NewDownloadSubmission.RecordFlv(requests.single()) else NewDownloadSubmission.Import(requests)
     }
 
     /** 为每条链接构造请求。单条：重命名优先于 `out=`、面板校验值优先于 `checksum=`、附带 HTTP 认证。 */

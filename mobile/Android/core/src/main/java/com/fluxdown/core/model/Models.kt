@@ -80,6 +80,8 @@ data class Task(
     val offlineFailureRevision: Long? = null,
     /** 自动按内容去重复用现有文件；任务仍为已完成。 */
     val duplicateDownload: Boolean = false,
+    /** Persistent HTTP-FLV intent, not evidence that a recording is currently active. */
+    val recordFlv: Boolean = false,
     /** 捕获的非 GET 请求方法；空串表示重新下载无需原请求体。 */
     val requestMethod: String = "",
 ) {
@@ -173,7 +175,13 @@ data class TaskRuntime(
     val totalBytes: Long,
     val segments: List<Segment>,
     val hlsFragments: HlsFragmentProgress? = null,
-)
+    val recording: String? = null,
+) {
+    fun isRecording(status: TaskStatus): Boolean = status.isActive && when (recording) {
+        "hls", "flv", "dash" -> true
+        else -> false
+    }
+}
 
 /** `QueueDto`。 */
 data class Queue(

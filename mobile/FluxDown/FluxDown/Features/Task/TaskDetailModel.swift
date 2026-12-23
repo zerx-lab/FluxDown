@@ -96,6 +96,7 @@ nonisolated struct TaskDetailModel: Equatable {
         boosted = state.priorityTaskId == taskId
     }
 
+    var isRecording: Bool { runtime?.isRecording(for: task.status) == true }
     var isTransferring: Bool { task.status == .downloading }
     var showsMissingFileRedownload: Bool { visual == .missing && task.canRedownload }
 

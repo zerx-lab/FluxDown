@@ -11,7 +11,7 @@ import { usePrefBool } from '../../../lib/rpc'
 import { ActionMenu, Checkbox, ContextMenuArea, Icon } from '../../../ui'
 import type { MenuEntry } from '../../../ui'
 import { notePointerActivity } from '../model/rowOrder'
-import { percentLabel } from '../model/task'
+import { isRecording, percentLabel } from '../model/task'
 import type { DownloadTaskView } from '../model/task'
 import { HIDE_TASK_SOURCE_PREF } from '../model/viewPrefs'
 import { useDownloads } from '../state'
@@ -84,7 +84,7 @@ const TaskCard = memo(function TaskCard({ t, view, depth, conflict, selected, an
           <div className={cn('truncate text-sm', view.metadataPending ? 'text-muted-foreground' : 'text-foreground')}>
             {view.metadataPending ? t('statusPreparing') : view.name}
           </div>
-          {view.state !== 'completed' ? (
+          {view.state !== 'completed' && !isRecording(view) ? (
             <div className="mt-1.5 flex items-center gap-2">
               <SegmentProgress
                 runtime={view.runtime}

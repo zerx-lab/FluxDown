@@ -187,6 +187,7 @@ internal fun TaskDto.toCore() = Task(
     seedUploadLimitBps = seedUploadLimitBps,
     btSuperSeeding = btSuperSeeding,
     duplicateDownload = duplicateDownload,
+    recordFlv = recordFlv,
     requestMethod = requestMethod,
 )
 
@@ -206,6 +207,7 @@ internal fun TaskRuntimeDto.toCore() = TaskRuntime(
     totalBytes = totalBytes,
     segments = segments.map { it.toCore() },
     hlsFragments = hlsFragments?.let { HlsFragmentProgress(it.written.toLong(), it.total.toLong()) },
+    recording = recording,
 )
 
 internal fun QueueDto.toCore() = Queue(

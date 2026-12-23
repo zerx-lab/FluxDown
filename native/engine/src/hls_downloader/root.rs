@@ -43,6 +43,17 @@ impl RootRequest<'_> {
                 }))
             }
             Replacement::File(resp, prefix) => {
+                // HTTP 接管会清理两轨断点和旧前缀。仅允许全新任务或明确的点播断点。
+                for key in [
+                    format!("hls_resume_{}", p.task_id),
+                    super::audio_resume_key(&p.task_id),
+                ] {
+                    let raw = p.db.get_config(&key).await?;
+                    let checkpoint = super::live_resume::Checkpoint::parse(raw.as_deref())?;
+                    if checkpoint.is_recording(false)? {
+                        return Err(super::live_resume::conflict());
+                    }
+                }
                 p.spec = (*spec.current()).clone();
                 p.sync_request_mirrors();
                 p.preprobed = Some(Ok(crate::downloader::inspected_file(

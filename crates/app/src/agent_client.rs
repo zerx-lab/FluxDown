@@ -205,6 +205,7 @@ impl SubmissionKind {
     fn classify(method_name: &str, params: Option<&Value>) -> Self {
         match method_name {
             method::DAEMON_TASK_CREATE
+            | method::DAEMON_TASK_RECORD_FLV
             | method::DAEMON_TASK_CREATE_MANY
             | method::DAEMON_TASK_SEED_LOCAL
             | method::DAEMON_GROUP_CREATE
@@ -272,6 +273,7 @@ struct PendingCommand {
     ack: oneshot::Sender<CaptureReply>,
     capture_id: Option<String>,
     dispatch: bool,
+    record_flv: bool,
     torrent_import: bool,
     legacy_capture_receipt: bool,
     unreceipted_wrapper: bool,
@@ -280,6 +282,21 @@ struct PendingCommand {
 
 impl PendingCommand {
     fn finish(mut self, mut result: Result<Value, RpcErrorData>) {
+        if self.record_flv {
+            // A malformed success may still mean the recording has started.
+            if let Ok(value) = &result
+                && value["taskId"]
+                    .as_str()
+                    .is_none_or(|id| id.trim().is_empty())
+            {
+                result = Err(reply_lost_error());
+            }
+            if let Err(error) = &mut result
+                && error.reason == Some(ErrorReason::RpcReplyLost)
+            {
+                error.retryable = false;
+            }
+        }
         // Older agents used the same untagged error for an unavailable daemon
         // and a lost daemon reply after submitting a URL or torrent.
         if self.legacy_capture_receipt
@@ -1730,6 +1747,8 @@ async fn run_connected(
                                 }
                                 let error = if command.dispatch {
                                     dispatch_rpc_error(failure.error)
+                                } else if command.record_flv {
+                                    recording_rpc_error(failure.error)
                                 } else {
                                     failure.error.data.unwrap_or_else(internal_error)
                                 };
@@ -1883,6 +1902,7 @@ async fn send_command(
             ack: command.ack,
             capture_id,
             dispatch,
+            record_flv: request.method == method::DAEMON_TASK_RECORD_FLV,
             torrent_import,
             legacy_capture_receipt,
             unreceipted_wrapper,
@@ -2144,6 +2164,22 @@ fn reply_lost_error() -> RpcErrorData {
 
 fn internal_error() -> RpcErrorData {
     RpcErrorData::new(ApplicationErrorCode::Internal, false)
+}
+
+/// Older agents can reject the method themselves, or relay an older daemon's
+/// application-level refusal. Keep the two cases distinct for diagnostics.
+fn recording_rpc_error(error: fluxdown_protocol::RpcErrorObject) -> RpcErrorData {
+    let mut data = if error.code == fluxdown_protocol::METHOD_NOT_FOUND_CODE {
+        RpcErrorData::new(ApplicationErrorCode::NotFound, false)
+    } else {
+        let data = error.data.unwrap_or_else(internal_error);
+        if data.code != ApplicationErrorCode::Unsupported {
+            return data;
+        }
+        data
+    };
+    data.field = Some(method::DAEMON_TASK_RECORD_FLV.to_owned());
+    data
 }
 
 fn dispatch_rpc_error(error: fluxdown_protocol::RpcErrorObject) -> RpcErrorData {

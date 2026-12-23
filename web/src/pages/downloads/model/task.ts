@@ -373,6 +373,17 @@ export function sourcePageUrl(view: Pick<DownloadTaskView, 'referrer'>): string 
   return (scheme === 'http' || scheme === 'https') && urlHost(view.referrer) !== '' ? view.referrer : null
 }
 
+export function knownRecording(protocol: string | null | undefined): boolean {
+  return protocol === 'hls' || protocol === 'flv' || protocol === 'dash'
+}
+
+/** Only live runtime evidence can change the meaning of pause. */
+export function isRecording(view: Pick<DownloadTaskView, 'source' | 'state' | 'preparing' | 'runtimeConnected' | 'runtime'>): boolean {
+  return view.source === 'local' && view.runtimeConnected &&
+    (view.state === 'downloading' || (view.state === 'pending' && view.preparing)) &&
+    knownRecording(view.runtime?.recording)
+}
+
 /** 本地任务实时并发连接数（远程 / 未连接为 null）。 */
 export function activeTransfers(view: DownloadTaskView): number | null {
   if (!view.runtimeConnected || view.source !== 'local') return null

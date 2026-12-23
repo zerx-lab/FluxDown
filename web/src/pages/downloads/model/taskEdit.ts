@@ -1,11 +1,16 @@
 // 「重命名 / 更换链接 / 修改线程数」的可用性判定与线程数输入解析（镜像 GPUI `TaskMenuFacts::can_rename` /
 // `can_change_url` / `can_change_segments` 与 `pages/task_edit.rs::parse_task_segments`，改一处须同步另一处）。
 
-import type { SetTaskBtLimitsParams, TaskEditSnapshot } from '../../../lib/rpc'
+import type { SetTaskBtLimitsParams, TaskDto, TaskEditSnapshot } from '../../../lib/rpc'
 import { MAX_TASK_SEGMENTS } from '../../../lib/threadsRisk'
 import type { DownloadTaskView } from './task'
 
-type EditFacts = Pick<DownloadTaskView, 'source' | 'state' | 'url'>
+type EditFacts = Pick<DownloadTaskView, 'source' | 'state' | 'url'> & { dto?: Pick<TaskDto, 'recordFlv'> }
+
+/** The recording owns its source, partial file and settings until delivery. */
+export function canEditTaskProperties(view: EditFacts): boolean {
+  return view.source === 'local' && (!view.dto?.recordFlv || view.state === 'completed')
+}
 
 function hasPrefix(url: string, prefixes: readonly string[]): boolean {
   const lower = url.toLowerCase()
@@ -98,13 +103,13 @@ export function isValidTaskProxyUrl(value: string): boolean {
  * BT 落盘名由完成布局决定、做种期间持有句柄，`bt-unsupported`）。eD2K 与 HTTP 同以 `<名>.fdownloading` 续传，可改名。
  */
 export function canRename(view: EditFacts & Pick<DownloadTaskView, 'preparing'>): boolean {
-  return view.source === 'local' && view.state !== 'downloading' && !view.preparing && !isBtUrl(view.url)
+  return canEditTaskProperties(view) && view.state !== 'downloading' && !view.preparing && !isBtUrl(view.url)
 }
 
 /** 「更换链接」：本地任务，暂停 / 失败 / 等待（引擎拒绝下载中与已完成），源为 http(s) / ftp。 */
 export function canChangeUrl(view: EditFacts): boolean {
   return (
-    view.source === 'local' &&
+    canEditTaskProperties(view) &&
     (view.state === 'paused' || view.state === 'failed' || view.state === 'pending') &&
     isReplaceableUrl(view.url)
   )
@@ -112,7 +117,7 @@ export function canChangeUrl(view: EditFacts): boolean {
 
 /** 「修改线程数」：本地非 BT、未完成的任务（下载中也可，引擎静默暂停后恢复）。 */
 export function canChangeSegments(view: EditFacts): boolean {
-  return view.source === 'local' && view.state !== 'completed' && !isBtUrl(view.url)
+  return canEditTaskProperties(view) && view.state !== 'completed' && !isBtUrl(view.url)
 }
 
 /** 「完整性校验」：本地已完成的 BT 任务且目标文件未丢失（镜像 GPUI `can_verify_integrity`；调用方保证单选）。 */

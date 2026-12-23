@@ -17,7 +17,7 @@ import { shareUrl } from '../model/task'
 import { limitKibText, parseTaskSegments, taskLimitsParams, taskRecoverySource } from '../model/taskEdit'
 import type { BrowserRecoverySource } from '../model/taskEdit'
 import { FsPickerDialog } from './FsPickerDialog'
-import { closeAddWebSeed, closeChangeSegments, closeChangeUrl, closeMoveStorage, closeRename, closeTaskLimits } from './store'
+import { canEditTaskNow, closeAddWebSeed, closeChangeSegments, closeChangeUrl, closeMoveStorage, closeRename, closeTaskLimits } from './store'
 import { mapEngineError } from './utils'
 
 /** 引擎稳定错误码 → 文案键（native/engine `rename_task` 契约，错误消息即错误码）。 */
@@ -55,6 +55,7 @@ function SingleFieldDialog({
   placeholder,
   okLabel,
   initial,
+  canSubmit,
   submit,
   errors,
   timeoutKey,
@@ -69,6 +70,7 @@ function SingleFieldDialog({
   placeholder: string
   okLabel: string
   initial: string
+  canSubmit?: () => boolean
   submit: (value: string) => Promise<unknown>
   errors: Readonly<Record<string, string>>
   timeoutKey?: string
@@ -87,6 +89,10 @@ function SingleFieldDialog({
     if (trimmed === '' || pending) return
     if (trimmed === initial) {
       onClose()
+      return
+    }
+    if (canSubmit && !canSubmit()) {
+      setError(t('taskEditUnsupported'))
       return
     }
     setPending(true)
@@ -176,6 +182,7 @@ function RenameBody({ taskId, fileName }: { taskId: string; fileName: string }) 
       errors={RENAME_ERRORS}
       timeoutKey="renameTaskTimeout"
       onClose={closeRename}
+      canSubmit={() => canEditTaskNow(taskId, 'rename')}
       submit={async (name) => {
         await rpc.daemon.task.rename({ taskId, fileName: name })
         toast.key('renameTaskSuccess', 'success')
@@ -211,6 +218,7 @@ function ChangeUrlBody({ taskId, task }: { taskId: string; task: TaskDto }) {
       afterField={t(http ? 'webChangeUrlProgressHint' : 'webChangeUrlRestartHint')}
       describeError={describeChangeUrlError}
       errors={CHANGE_URL_ERRORS}
+      canSubmit={() => canEditTaskNow(taskId, 'changeUrl')}
       onClose={closeChangeUrl}
       submit={async (next) => {
         if (next === task.url) return
@@ -294,6 +302,10 @@ function ChangeSegmentsBody({ taskId, failed }: { taskId: string; failed: boolea
     if (pending) return
     if (segments === null) {
       setError(t('editThreadsInvalid'))
+      return
+    }
+    if (!canEditTaskNow(taskId, 'changeSegments')) {
+      setError(t('taskEditUnsupported'))
       return
     }
     setPending(true)

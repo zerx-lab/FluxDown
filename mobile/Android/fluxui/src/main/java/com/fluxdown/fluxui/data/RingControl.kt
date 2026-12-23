@@ -47,6 +47,7 @@ import com.fluxdown.fluxui.theme.fluxPressable
  * | kind | 弧 | 字形 |
  * |---|---|---|
  * | Pause | accentHi + 辉光（进度弧） | 实心暂停 |
+ * | Stop | accentHi | Square |
  * | Queued | inkFaint | 实心暂停 |
  * | Spinning | accentHi 弧持续旋转 1.1s | 实心暂停 |
  * | Play | inkMuted | 实心播放 |
@@ -56,7 +57,7 @@ import com.fluxdown.fluxui.theme.fluxPressable
  * | Open | 轨道 inkFaint，无进度弧 | ExternalLink（inkMuted） |
  * | More | 轨道 inkFaint，无进度弧 | Ellipsis（inkMuted）：没有主操作时打开动作菜单 |
  */
-enum class RingKind { Pause, Play, Retry, Redownload, Seeding, Open, Spinning, Queued, More }
+enum class RingKind { Pause, Stop, Play, Retry, Redownload, Seeding, Open, Spinning, Queued, More }
 
 /** 环钮尺寸：sm 32 / md 36 / lg 52（viewBox 36，半径 16，描边 2 按比例缩放）。 */
 enum class RingSize(val dp: Dp) { Sm(32.dp), Md(36.dp), Lg(52.dp) }
@@ -71,7 +72,7 @@ private class RingLook(
 )
 
 private fun ringLook(kind: RingKind, c: FluxColors): RingLook = when (kind) {
-    RingKind.Pause -> RingLook(c.accentHi, true, c.hairlineStrong, c.accentHi, true)
+    RingKind.Pause, RingKind.Stop -> RingLook(c.accentHi, true, c.hairlineStrong, c.accentHi, true)
     RingKind.Spinning -> RingLook(c.accentHi, true, c.hairlineStrong, c.ink, true)
     RingKind.Queued -> RingLook(c.inkFaint, false, c.hairlineStrong, c.ink, true)
     RingKind.Play -> RingLook(c.inkMuted, false, c.hairlineStrong, c.ink, true)
@@ -82,6 +83,7 @@ private fun ringLook(kind: RingKind, c: FluxColors): RingLook = when (kind) {
 }
 
 private fun ringIcon(kind: RingKind): ImageVector? = when (kind) {
+    RingKind.Stop -> FluxIcons.Square
     RingKind.Retry, RingKind.Redownload -> FluxIcons.RotateCw
     RingKind.Seeding -> FluxIcons.Check
     RingKind.Open -> FluxIcons.ExternalLink
