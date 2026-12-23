@@ -3,7 +3,8 @@ name: Release
 # ── 统一发布：一个 vX.Y.Z（预览 vX.Y.Z-rc.N）GitHub Release 承载本次全部组件 ──
 # 流程：changes（变更检测 + 源码解析）→ prepare-release（生成双语说明、建草稿 release）
 #       → 各 build-* 并行构建 → upload-<组件>（上传产物 + SHA256SUMS-<组件>.txt 完成哨兵，
-#       同步 OSS）→ publish-release（汇总校验和、刷新说明头部、全部组件齐全才草稿转正、决定 latest）。
+#       同步 OSS）→ publish-release（汇总校验和、刷新说明头部、全部组件齐全才草稿转正、决定 latest）
+#       → mirror-cnb（转正后同步到 CNB，大陆访客的首选下载源）。
 # 组件之间互不阻断：某组件打包失败只让它自己的 upload 被跳过，其余组件照常上传；
 # 但 release 保持草稿（不触发 published webhook、官网与客户端仍提供上一版本），直到 tag 与历次补发
 # 累计应发布的组件全部有完成哨兵（含 Server Docker）后才由那次运行转正。
@@ -2636,6 +2637,32 @@ jobs:
           args=()
           if [[ "$REHEARSAL" == false ]]; then args+=(--submit); fi
           PYTHONPATH="$PWD/publisher" /usr/bin/python3 -u .github/scripts/release_uos.py "$VERSION" "${args[@]}"
+
+  # ── CNB 镜像：转正后把 tag 与全部资产同步到 cnb.cool/zerx-lab/FluxDown（稳定版与 rc 都同步）──
+  # 以已转正的 GitHub Release 为准、按 sha256 只传差异，所以补发 / Re-run 幂等；完成前官网自动回落 dl-cn。
+  # 失败只标黄，不影响已发布的 release；补传用 cnb-mirror.yml。
+  mirror-cnb:
+    name: Mirror Release to CNB
+    runs-on: ubuntu-latest
+    needs: [changes, publish-release]
+    if: ${{ always() && !cancelled() && needs.changes.outputs.rehearsal == 'false' && needs.publish-release.result == 'success' }}
+    continue-on-error: true
+    timeout-minutes: 90
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Mirror release to CNB
+        uses: ./.github/actions/cnb-mirror
+        with:
+          tag: ${{ needs.changes.outputs.tag }}
+          cnb-token: ${{ secrets.CNB_TOKEN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
   # ── Homebrew Cask：稳定版转正后更新 zerx-lab/homebrew-tap 的 Casks/fluxdown.rb ──
   # 判定与渲染见 .github/scripts/release_homebrew.py：只认已转正的稳定版、带 app 完成哨兵、

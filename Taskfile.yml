@@ -15,6 +15,16 @@ tasks:
     cmds:
       - bun scripts/check-ci-paths.ts
 
+  sync:cnb:
+    desc: "手动把 GitHub Release 同步到 CNB；默认最新正式版，指定版本用 -- vX.Y.Z[-rc.N]。令牌取 CNB_TOKEN 或 ~/.config/cnb/token"
+    cmds:
+      - CNB_TOKEN="${CNB_TOKEN:-$(cat ~/.config/cnb/token)}" bun .github/scripts/cnb_mirror.ts {{.CLI_ARGS}}
+
+  check:cnb-mirror:
+    desc: "验证 CNB 镜像的旧版清理与资产比对"
+    cmds:
+      - bun test ./.github/scripts/cnb_mirror.test.ts
+
   check:changed:
     desc: "运行变更行 lint"
     cmds:

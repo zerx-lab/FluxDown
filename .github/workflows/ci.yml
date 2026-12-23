@@ -144,6 +144,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - uses: go-task/setup-task@v1
       - run: task check:ci-paths
+      # 发版后才跑的 CNB 镜像脚本：清理旧版与比对规则（秒级）。
+      - run: task check:cnb-mirror
 
   memory:
     name: Project memory structure
