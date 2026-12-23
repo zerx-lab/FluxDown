@@ -79,8 +79,11 @@ concurrency:
   group: ${{ inputs.rehearsal && 'rehearsal' || 'release' }}-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
-# Windows 产物暂不代码签名（SignPath 开源项目审核未通过；不使用测试证书），
-# 用户首次运行会看到 SmartScreen 提示。审核通过后在各 Windows 打包步骤前恢复签名。
+# Windows 代码签名（SignPath Foundation 证书，稳定版与预览版都签）：build-windows / build-server-binaries /
+# build-cli-binaries 只产出 unsigned-windows-* artifact，sign-windows 统一签名、打包后才得到发布产物。
+# sign-windows 挂 signpath-release 环境：维护者在运行页 “Review deployments” 批准一次后才开始，
+# 之后由脚本批准本次运行提交的两个 SignPath 请求（程序、安装包）。未批准或签名失败时含 Windows 产物的
+# 组件不上传，release 保持草稿，不会发出未签名的包。演练里签过名的产物随晋升复用，推 tag 不再审批。
 
 jobs:
   # ── 前置 Job: 检测变更基线 tag → 当前 tag 之间哪些组件目录有变更 ──
@@ -457,8 +460,7 @@ jobs:
   # ── 并行 Job 1: GPUI 桌面客户端 Windows（x64 + ARM64）：Inno 安装器 + 便携 zip ──
   # 四个可执行文件同目录：fluxdown-desktop（界面）→ fluxdown-agent（常驻网关/托盘）→ fluxdownd
   # （下载核心），fluxdown_nmh（浏览器扩展中继）由 agent 在同目录查找。
-  # 暂不签名（SignPath 开源审核未过）：用户首次运行会看到 SmartScreen 提示。
-  # 产物名、Inno AppId 与 Flutter 时代一致，旧 Flutter 客户端的自动更新直接覆盖升级为 GPUI。
+  # 只编译并上传未签名程序；签名、安装器与便携包都在 sign-windows。
   build-windows:
     name: Build Windows (${{ matrix.arch }})
     needs: [changes]
@@ -566,58 +568,21 @@ jobs:
           if root.find(dependency, ns) is None:
               raise SystemExit(f"{exe}: manifest #1 must declare Microsoft.Windows.Common-Controls 6.0.0.0")
 
-      - name: Ensure Inno Setup is installed
+      # app/ = 安装目录内容；portable/ = 只进便携包的文件。
+      - name: Collect unsigned files
         shell: pwsh
         run: |
-          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
-            if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
-              choco install innosetup -y --no-progress
-            }
-            echo "C:\Program Files (x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Append
-          }
+          New-Item -ItemType Directory -Force -Path "build\unsigned\portable" | Out-Null
+          Copy-Item "build\gpui\windows-${{ matrix.arch }}" "build\unsigned\app" -Recurse
+          Copy-Item "target\${{ matrix.target }}\release\flux_down.exe" "build\unsigned\portable\"
 
-      # 语言文件已 vendor 进仓库（上游 issrc 移除了 Unofficial 目录）
-      - name: Install Inno Setup Chinese Simplified language file
-        shell: pwsh
-        run: |
-          Copy-Item "installer\windows\ChineseSimplified.isl" -Destination "C:\Program Files (x86)\Inno Setup 6\Languages\ChineseSimplified.isl" -Force
-
-      - name: Build installer with Inno Setup
-        shell: pwsh
-        run: |
-          iscc /DMyAppVersion=${{ steps.version.outputs.VERSION }} /DMyAppArch=${{ matrix.arch }} "/DMySourceDir=$PWD\build\gpui\windows-${{ matrix.arch }}" installer\windows\setup.iss
-
-      # 便携版：根目录放 portable 标记（agent/daemon 据此把数据写在 portable_data）。
-      # flux_down.exe = 轻量转发器（crates/app/src/legacy_launcher.rs）：旧 Flutter 便携版的自动更新器
-      # 覆盖解压后固定重启 <dir>\flux_down.exe，由它带参拉起同目录 fluxdown-desktop.exe。
-      # 只进便携包，不进安装器（setup.iss 升级时删除旧 flux_down.exe）。
-      - name: Create portable zip
-        shell: pwsh
-        run: |
-          $stage = "build\gpui\windows-${{ matrix.arch }}"
-          $portable = "build\gpui\portable-${{ matrix.arch }}"
-          Copy-Item $stage $portable -Recurse
-          New-Item -Path "$portable\portable" -ItemType File -Force | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\flux_down.exe" "$portable\flux_down.exe"
-          Compress-Archive -Path "$portable\*" -DestinationPath "build\installer\FluxDown-${{ steps.version.outputs.VERSION }}-windows-${{ matrix.arch }}-portable.zip"
-          Get-ChildItem build\installer
-
-      - name: Upload installer artifact
+      - name: Upload unsigned app
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
           retention-days: 14
-          name: windows-installer-${{ matrix.arch }}
-          path: build/installer/FluxDown-*-setup.exe
-          if-no-files-found: error
-
-      - name: Upload portable artifact
-        uses: actions/upload-artifact@v4
-        with:
-          overwrite: true
-          retention-days: 14
-          name: windows-portable-${{ matrix.arch }}
-          path: build/installer/FluxDown-*-portable.zip
+          name: unsigned-windows-app-${{ matrix.arch }}
+          path: build/unsigned
           if-no-files-found: error
 
   # ── 并行 Job 2: 构建浏览器扩展 ──
@@ -1505,19 +1470,21 @@ jobs:
           tar -C build/server -czf "release-assets/FluxDown-Server-${VERSION}-${{ matrix.platform }}.tar.gz" "${PKG}"
           ls -la release-assets/
 
-      - name: Package (zip)
+      # Windows zip 由 sign-windows 签名后打包。
+      - name: Upload unsigned server binaries (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $Version = "${{ steps.version.outputs.VERSION }}"
-          $Pkg = "fluxdown-server-$Version-${{ matrix.platform }}"
-          New-Item -ItemType Directory -Force -Path "build\server\$Pkg", "release-assets" | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\fluxdown-agent.exe" "build\server\$Pkg\"
-          Copy-Item "target\${{ matrix.target }}\release\fluxdownd.exe" "build\server\$Pkg\"
-          Compress-Archive -Path "build\server\$Pkg" -DestinationPath "release-assets\FluxDown-Server-$Version-${{ matrix.platform }}.zip"
-          Get-ChildItem release-assets
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          retention-days: 14
+          name: unsigned-windows-server-${{ matrix.platform == 'windows-arm64' && 'arm64' || 'x64' }}
+          path: |
+            target/${{ matrix.target }}/release/fluxdown-agent.exe
+            target/${{ matrix.target }}/release/fluxdownd.exe
+          if-no-files-found: error
 
       - name: Upload server binary artifact
+        if: runner.os != 'Windows'
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
@@ -1752,24 +1719,160 @@ jobs:
           tar -C build/cli -czf "release-assets/FluxDown-CLI-${VERSION}-${{ matrix.platform }}.tar.gz" "${PKG}"
           ls -la release-assets/
 
-      - name: Package (zip)
+      # Windows zip 由 sign-windows 签名后打包。
+      - name: Upload unsigned CLI binary (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $Version = "${{ steps.version.outputs.VERSION }}"
-          $Pkg = "fluxdown-cli-$Version-${{ matrix.platform }}"
-          New-Item -ItemType Directory -Force -Path "build\cli\$Pkg", "release-assets" | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\fluxdown.exe" "build\cli\$Pkg\"
-          Compress-Archive -Path "build\cli\$Pkg" -DestinationPath "release-assets\FluxDown-CLI-$Version-${{ matrix.platform }}.zip"
-          Get-ChildItem release-assets
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          retention-days: 14
+          name: unsigned-windows-cli-${{ matrix.platform == 'windows-arm64' && 'arm64' || 'x64' }}
+          path: target/${{ matrix.target }}/release/fluxdown.exe
+          if-no-files-found: error
 
       - name: Upload CLI binary artifact
+        if: runner.os != 'Windows'
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
           retention-days: 14
           name: cli-bin-${{ matrix.platform }}
           path: release-assets/*
+
+  # ── Windows 签名与打包（桌面 + 服务器 + CLI，x64 + arm64 合并，一次审批）──
+  # 需要 signpath-release 环境审批；等待审批不占用 runner。先签程序再打安装包，然后签安装包。
+  # 某组件构建失败时照签其余组件；修复后 Re-run failed jobs 会连带重跑本 job，需重新审批。
+  # 引擎门禁未过不签名。卸载程序 unins000.exe 由安装器在用户机器上生成，不签名。
+  sign-windows:
+    name: Sign and Package Windows
+    needs: [changes, verify-engine, build-windows, build-server-binaries, build-cli-binaries]
+    if: ${{ !cancelled() && needs.verify-engine.result == 'success'
+      && (needs.build-windows.result == 'success' || needs.build-server-binaries.result == 'success' || needs.build-cli-binaries.result == 'success') }}
+    runs-on: windows-latest
+    environment: signpath-release
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      actions: read
+    env:
+      VERSION: ${{ needs.changes.outputs.version }}
+
+    steps:
+      # 签名脚本取 workflow 所在提交；安装器脚本与图标取构建源码（补发旧 tag 时两者不同）。
+      - name: Checkout signing scripts
+        uses: actions/checkout@v4
+
+      - name: Checkout installer source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.changes.outputs.source }}
+          path: source
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Download unsigned executables
+        uses: actions/download-artifact@v4
+        with:
+          pattern: unsigned-windows-*
+          path: pe
+
+      - name: Sign executables
+        uses: ./.github/actions/signpath-sign
+        with:
+          dir: pe
+          name: executables
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          approver-token: ${{ secrets.SIGNPATH_APPROVER_TOKEN }}
+
+      - name: Package server and CLI
+        shell: pwsh
+        run: |
+          foreach ($arch in "x64", "arm64") {
+            foreach ($kind in "Server", "CLI") {
+              $id = $kind.ToLower()
+              $src = "pe\unsigned-windows-$id-$arch"
+              if (-not (Test-Path $src)) { continue }
+              $pkg = "build\$id\fluxdown-$id-$env:VERSION-windows-$arch"
+              New-Item -ItemType Directory -Force -Path $pkg, "out\$id" | Out-Null
+              Copy-Item "$src\*.exe" $pkg
+              Compress-Archive -Path $pkg -DestinationPath "out\$id\FluxDown-$kind-$env:VERSION-windows-$arch.zip"
+            }
+          }
+
+      # 语言文件已 vendor 进仓库（上游 issrc 移除了 Unofficial 目录）
+      - name: Install Inno Setup with Chinese Simplified
+        shell: pwsh
+        run: |
+          $inno = "C:\Program Files (x86)\Inno Setup 6"
+          if (-not (Test-Path "$inno\ISCC.exe")) { choco install innosetup -y --no-progress }
+          Copy-Item "source\installer\windows\ChineseSimplified.isl" "$inno\Languages\" -Force
+
+      # 产物名、Inno AppId 与 Flutter 时代一致，旧 Flutter 客户端的自动更新直接覆盖升级为 GPUI。
+      # 便携版：根目录放 portable 标记（agent/daemon 据此把数据写在 portable_data）。
+      # flux_down.exe = 轻量转发器（crates/app/src/legacy_launcher.rs）：旧 Flutter 便携版的自动更新器
+      # 覆盖解压后固定重启 <dir>\flux_down.exe，由它带参拉起同目录 fluxdown-desktop.exe。
+      # 只进便携包，不进安装器（setup.iss 升级时删除旧 flux_down.exe）。
+      - name: Build installers and portable zips
+        id: app
+        shell: pwsh
+        run: |
+          foreach ($arch in "x64", "arm64") {
+            $src = "$PWD\pe\unsigned-windows-app-$arch"
+            if (-not (Test-Path $src)) { continue }
+            New-Item -ItemType Directory -Force -Path "installers", "out\app" | Out-Null
+            & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$env:VERSION" "/DMyAppArch=$arch" "/DMySourceDir=$src\app" "/O$PWD\installers" "source\installer\windows\setup.iss"
+            if ($LASTEXITCODE -ne 0) { throw "ISCC failed for $arch" }
+
+            $portable = "build\portable-$arch"
+            New-Item -ItemType Directory -Force -Path $portable | Out-Null
+            Copy-Item "$src\app\*", "$src\portable\*" $portable -Recurse
+            New-Item -Path "$portable\portable" -ItemType File | Out-Null
+            Compress-Archive -Path "$portable\*" -DestinationPath "out\app\FluxDown-$env:VERSION-windows-$arch-portable.zip"
+            "built=true" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Sign installers
+        if: steps.app.outputs.built == 'true'
+        uses: ./.github/actions/signpath-sign
+        with:
+          dir: installers
+          name: installers
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          approver-token: ${{ secrets.SIGNPATH_APPROVER_TOKEN }}
+
+      - name: Collect signed installers
+        if: steps.app.outputs.built == 'true'
+        shell: pwsh
+        run: |
+          Copy-Item "installers\FluxDown-*-setup.exe" "out\app\"
+          Get-ChildItem out -Recurse -File
+
+      - name: Upload app artifact
+        if: hashFiles('out/app/*') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          retention-days: 14
+          name: windows-app
+          path: out/app/*
+
+      - name: Upload server artifact
+        if: hashFiles('out/server/*') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          retention-days: 14
+          name: server-bin-windows
+          path: out/server/*
+
+      - name: Upload CLI artifact
+        if: hashFiles('out/cli/*') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          retention-days: 14
+          name: cli-bin-windows
+          path: out/cli/*
 
   # ── 并行 Job 5c: Docker 镜像（linux/amd64 + linux/arm64，推 ghcr.io）──
   # linux 二进制 tarball 已由 build-server-binaries（musl 静态链接）产出，此处只推镜像。
@@ -2046,10 +2149,10 @@ jobs:
   upload-app:
     name: Upload Desktop App
     runs-on: ubuntu-latest
-    needs: [changes, prepare-release, verify-engine, build-windows, build-linux, build-macos]
+    needs: [changes, prepare-release, verify-engine, build-windows, build-linux, build-macos, sign-windows]
     # 复用演练产物（构建被跳过）或本次构建全部成功；引擎门禁与草稿就绪是发布前提。
     if: ${{ !cancelled() && needs.prepare-release.result == 'success' && needs.verify-engine.result == 'success'
-      && (contains(format(',{0},', needs.changes.outputs.reuse), ',app,') || (needs.build-windows.result == 'success' && needs.build-linux.result == 'success' && needs.build-macos.result == 'success')) }}
+      && (contains(format(',{0},', needs.changes.outputs.reuse), ',app,') || (needs.build-windows.result == 'success' && needs.build-linux.result == 'success' && needs.build-macos.result == 'success' && needs.sign-windows.result == 'success')) }}
 
     steps:
       - name: Checkout repository
@@ -2163,10 +2266,10 @@ jobs:
   upload-server:
     name: Upload Server
     runs-on: ubuntu-latest
-    needs: [changes, prepare-release, verify-engine, build-server-binaries, build-server-nas-packages]
+    needs: [changes, prepare-release, verify-engine, build-server-binaries, build-server-nas-packages, sign-windows]
     # 复用演练产物（构建被跳过）或本次构建全部成功；引擎门禁与草稿就绪是发布前提。
     if: ${{ !cancelled() && needs.prepare-release.result == 'success' && needs.verify-engine.result == 'success'
-      && (contains(format(',{0},', needs.changes.outputs.reuse), ',server,') || (needs.build-server-binaries.result == 'success' && needs.build-server-nas-packages.result == 'success')) }}
+      && (contains(format(',{0},', needs.changes.outputs.reuse), ',server,') || (needs.build-server-binaries.result == 'success' && needs.build-server-nas-packages.result == 'success' && needs.sign-windows.result == 'success')) }}
 
     steps:
       - name: Checkout repository
@@ -2211,10 +2314,10 @@ jobs:
   upload-cli:
     name: Upload CLI
     runs-on: ubuntu-latest
-    needs: [changes, prepare-release, verify-engine, build-cli-binaries]
+    needs: [changes, prepare-release, verify-engine, build-cli-binaries, sign-windows]
     # 复用演练产物（构建被跳过）或本次构建全部成功；引擎门禁与草稿就绪是发布前提。
     if: ${{ !cancelled() && needs.prepare-release.result == 'success' && needs.verify-engine.result == 'success'
-      && (contains(format(',{0},', needs.changes.outputs.reuse), ',cli,') || (needs.build-cli-binaries.result == 'success')) }}
+      && (contains(format(',{0},', needs.changes.outputs.reuse), ',cli,') || (needs.build-cli-binaries.result == 'success' && needs.sign-windows.result == 'success')) }}
 
     steps:
       - name: Checkout repository

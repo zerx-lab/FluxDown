@@ -25,6 +25,11 @@ tasks:
     cmds:
       - bun test ./.github/scripts/cnb_mirror.test.ts
 
+  check:signpath:
+    desc: "验证 SignPath 签名请求的来源核对、批准与文件映射"
+    cmds:
+      - bun test ./.github/scripts/signpath.test.ts
+
   check:changed:
     desc: "运行变更行 lint"
     cmds:
