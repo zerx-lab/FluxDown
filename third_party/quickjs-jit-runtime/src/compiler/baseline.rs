@@ -1249,6 +1249,7 @@ impl BaselineCompiler {
             target: self.isa.triple().clone(),
             host_publishable: self.host_publishable,
             clif: clif_text,
+            #[cfg(feature = "test-support")]
             machine_disassembly: compiled.vcode.clone(),
             osr_codes: Vec::new(),
         };
@@ -1611,6 +1612,7 @@ pub(crate) fn finalize_optimized_machine_with_lowered_text(
         target: isa.triple().clone(),
         host_publishable: isa_is_host_compatible(&**isa),
         clif: clif_text,
+        #[cfg(feature = "test-support")]
         machine_disassembly: compiled.vcode.clone(),
         osr_codes: Vec::new(),
     })
@@ -1982,6 +1984,7 @@ pub struct RelocatableCode {
     target: Triple,
     host_publishable: bool,
     clif: String,
+    #[cfg(feature = "test-support")]
     machine_disassembly: Option<String>,
     osr_codes: Vec<(crate::runtime::OsrMap, RelocatableCode)>,
 }
