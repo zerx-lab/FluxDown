@@ -79,7 +79,7 @@ describe("Cookie 解析", () => {
 // 与其余路由测试共用同一进程的模块表：mock.module 首次注册后导出名集合即固定，须含全部 astro:env/server 导出。
 const envMock = () => ({
   GITHUB_TOKEN: "", GITHUB_REPO: "owner/repo", FLUXCLOUD_API_BASE: "http://cloud.test/", DOWNLOAD_PASS_SECRET: undefined,
-  CN_CDN_DAILY_BUDGET_GB: 0,
+  CN_CDN_DAILY_BUDGET_GB: 0, CNB_DOWNLOAD_ENABLED: false,
 });
 mock.module("astro:env/server", envMock);
 const { reportTrafficHit } = await import("../src/lib/traffic-report");

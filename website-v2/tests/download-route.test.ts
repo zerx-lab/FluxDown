@@ -15,10 +15,11 @@ const COUNTRY: Record<string, string> = {
 const signatures: string[] = [];
 const PASS_SECRET = "pass-secret";
 let budgetGb = 0;
+let cnbEnabled = false;
 // 与 bt-guard-proxy.test.ts / download-pass.test.ts 共用同一进程的模块表：bun 的 mock.module 首次注册后导出名集合即固定，此处必须含全部 astro:env/server 导出。
 const envMock = () => ({
   GITHUB_TOKEN: "", GITHUB_REPO: "owner/repo", FLUXCLOUD_API_BASE: "http://cloud.test", DOWNLOAD_PASS_SECRET: PASS_SECRET,
-  CN_CDN_DAILY_BUDGET_GB: budgetGb,
+  CN_CDN_DAILY_BUDGET_GB: budgetGb, CNB_DOWNLOAD_ENABLED: cnbEnabled,
 });
 /** FluxCloud `GET /api/v1/me` 认得的访问令牌 → 是否有套餐能力 downloadUnlimited。 */
 const CLOUD_TOKENS: Record<string, boolean> = { "member-access-token-01": true, "free-access-token-0001": false };
@@ -54,6 +55,8 @@ let draft = false;
 let prerelease = false;
 let status = 200;
 let headSize = "12";
+/** CNB HEAD 的响应：状态码 + content-length；null = 网络错误。 */
+let cnbHead: { status: number; size: string } | null = { status: 200, size: "12" };
 let requests: string[] = [];
 let sequence = 0;
 
@@ -71,6 +74,8 @@ beforeEach(() => {
   cdnConfigured = true;
   mock.module("../src/lib/oss", ossMock);
   budgetGb = 0;
+  cnbEnabled = false;
+  cnbHead = { status: 200, size: "12" };
   mock.module("astro:env/server", envMock);
   pan123Configured = false;
   pan123Link = "https://pan.example/app.zip";
@@ -90,11 +95,18 @@ beforeEach(() => {
       if (!(token in CLOUD_TOKENS)) return Response.json({ code: "unauthorized" }, { status: 401 });
       return Response.json({ plan: "pro", entitlements: { downloadUnlimited: CLOUD_TOKENS[token] } });
     }
+    if (url.startsWith("https://cnb.cool/")) {
+      if (!cnbHead) throw new Error("cnb unreachable");
+      return new Response(null, { status: cnbHead.status, headers: { "content-length": cnbHead.size } });
+    }
     if (init?.method === "HEAD") return new Response(null, { headers: { "content-length": headSize } });
     if (status !== 200) return new Response(null, { status });
     const release = { tag_name: `v${sequence}`, draft, prerelease, assets: [{
       name: "app.zip", size: 12,
       browser_download_url: `https://github.com/owner/repo/releases/download/v${sequence}/app.zip`,
+    }, {
+      name: "SHA256SUMS-app.txt", size: 12,
+      browser_download_url: `https://github.com/owner/repo/releases/download/v${sequence}/SHA256SUMS-app.txt`,
     }] };
     return Response.json(url.includes("/tags/") ? release : [release]);
   }) as typeof fetch;
@@ -411,6 +423,77 @@ test("123pan only signs assets in the current update manifest, within the per-IP
   expect((await get("", `v${sequence}`, "app.zip", "8.8.8.8", updater)).headers.get("X-Download-Source")).toBe("github");
   expect((await get("", `v${sequence}`, "app.zip", MAINLAND_IP, updater)).headers.get("X-Download-Source")).toBe("pan123");
   expect(signatures.filter((s) => s.startsWith("PAN123")).length).toBe(11);
+});
+
+function enableCnb() {
+  cnbEnabled = true;
+  mock.module("astro:env/server", envMock);
+}
+
+test("mainland visitors get CNB first, without captcha, manifest visit or IPv4", async () => {
+  enableCnb();
+  enablePan123();
+  resetReleaseViewers();
+  for (const [ip, ua] of [
+    [MAINLAND_IP, "Mozilla/5.0"], [MAINLAND_IPV6, "Mozilla/5.0"],
+    ["114.114.114.115", "fluxdown-agent/0.6.14"], ["114.114.115.1", ""],
+  ]) {
+    const response = await get("auto", `v${sequence}`, "app.zip", ip, ua);
+    expect(response.headers.get("X-Download-Source")).toBe("cnb");
+    expect(response.headers.get("Location"))
+      .toBe(`https://cnb.cool/zerx-lab/FluxDown/-/releases/download/v${sequence}/app.zip`);
+  }
+  expect(signatures).toEqual([]);
+});
+
+test("CNB is skipped outside mainland, for scripts, source=github and checksum files", async () => {
+  enableCnb();
+  markReleaseViewer("8.8.8.8");
+  const tag = `v${sequence}`;
+  for (const response of [
+    await get("auto", tag, "app.zip", "8.8.8.8", "fluxdown-agent/0.6.14"),
+    await get("auto", tag, "app.zip", MAINLAND_IP, "curl/8.7.1"),
+    await get("github", tag, "app.zip", MAINLAND_IP, "Mozilla/5.0"),
+    await get("auto", tag, "SHA256SUMS-app.txt", MAINLAND_IP, "fluxdown-agent/0.6.14"),
+  ]) {
+    expect(response.headers.get("X-Download-Source")).toBe("github");
+  }
+  expect(requests.some((url) => url.startsWith("https://cnb.cool/"))).toBe(false);
+});
+
+test("CNB missing, wrong size or unreachable falls back to dl-cn, then GitHub", async () => {
+  enableCnb();
+  for (const head of [{ status: 404, size: "12" }, { status: 200, size: "11" }, null]) {
+    sequence++;
+    manifest();
+    cnbHead = head;
+    headSize = "12";
+    expect((await get("auto")).headers.get("X-Download-Source")).toBe("cdn");
+    sequence++;
+    manifest();
+    headSize = "11";
+    expect((await get("auto")).headers.get("X-Download-Source")).toBe("github");
+  }
+});
+
+test("a repeated request for the same file means CNB failed: updaters move on at once, browsers after three", async () => {
+  enableCnb();
+  const originalNow = Date.now;
+  let now = originalNow();
+  Date.now = () => now;
+  try {
+    const updater = () => get("auto", `v${sequence}`, "app.zip", MAINLAND_IP, "fluxdown-agent/0.6.14");
+    expect((await updater()).headers.get("X-Download-Source")).toBe("cnb");
+    expect((await updater()).headers.get("X-Download-Source")).toBe("cdn");
+    // 只影响这个 IP；窗口过后重新优先 CNB。
+    const browser = () => get("auto", `v${sequence}`, "app.zip", "114.114.114.115", "Mozilla/5.0");
+    for (let i = 0; i < 3; i++) expect((await browser()).headers.get("X-Download-Source")).toBe("cnb");
+    expect((await browser()).headers.get("X-Download-Source")).toBe("github");
+    now += 30 * 60_000;
+    expect((await updater()).headers.get("X-Download-Source")).toBe("cnb");
+  } finally {
+    Date.now = originalNow;
+  }
 });
 
 test("123pan obeys the download gate, source=github and stale metadata", async () => {

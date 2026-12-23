@@ -1,11 +1,13 @@
 import { matchesAssetSize } from "./download-policy";
 
-export function createOssProbe(
-  signHead: (key: string) => string,
+/** 镜像资产探测：HEAD 确认存在且大小一致；结果按资产缓存（存在 `presentTtlMs`、缺失 60s），并发请求合并。 */
+export function createMirrorProbe(
+  headUrl: (key: string) => string,
   request: (input: string, init: RequestInit) => Promise<Response> =
     (input, init) => fetch(input, init),
   now = Date.now,
   capacity = 256,
+  presentTtlMs = 3_600_000,
 ) {
   const cache = new Map<string, { until: number; present: boolean }>();
   const inflight = new Map<string, Promise<boolean>>();
@@ -21,7 +23,7 @@ export function createOssProbe(
     const work = Promise.resolve().then(async () => {
       let present = false;
       try {
-        const response = await request(signHead(key), {
+        const response = await request(headUrl(key), {
           method: "HEAD",
           signal: AbortSignal.timeout(2500),
           redirect: "error",
@@ -33,7 +35,7 @@ export function createOssProbe(
       cache.delete(cacheKey);
       while (cache.size >= capacity) cache.delete(cache.keys().next().value!);
       cache.set(cacheKey, {
-        until: now() + (present ? 3_600_000 : 60_000), present,
+        until: now() + (present ? presentTtlMs : 60_000), present,
       });
       return present;
     }).finally(() => inflight.delete(cacheKey));

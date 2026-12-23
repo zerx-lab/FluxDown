@@ -65,7 +65,7 @@ export type MirrorLimit = "ip-quota" | "budget" | "asset";
 
 export function downloadRedirect(
   location: string,
-  source: "github" | "cdn" | "pan123",
+  source: "github" | "cdn" | "pan123" | "cnb",
   stale = false,
   limit: MirrorLimit | null = null,
   member = false,
