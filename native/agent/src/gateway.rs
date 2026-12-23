@@ -1,5 +1,6 @@
 //! agent 官方 UI Gateway：单一 RPC 会话、agent 快照与 daemon 透明转发。
 
+mod download_diagnostics;
 mod ipc;
 mod local;
 mod restart;
@@ -170,6 +171,7 @@ impl GatewayService {
                 Uuid::new_v4().to_string(),
                 vec![
                     method::CAPABILITY_AGENT_GATEWAY.to_owned(),
+                    method::CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS.to_owned(),
                     method::CAPABILITY_AGENT_AUTH.to_owned(),
                     method::CAPABILITY_AGENT_SYNC.to_owned(),
                     method::CAPABILITY_AGENT_REMOTE_TASKS.to_owned(),
@@ -1065,6 +1067,14 @@ impl GatewayService {
                     crate::platform::set_url_protocol(&params.scheme, params.enabled)
                 })
                 .await
+            }
+            method::AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT
+            | method::AGENT_DOWNLOAD_DIAGNOSTICS_PLAN
+            | method::AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL => {
+                session.diagnostics.dispatch(self, session, request).await
+            }
+            method::AGENT_DOWNLOAD_DIAGNOSTICS_RUN => {
+                session.diagnostics.run(self, session, request.params).await
             }
             method::AGENT_DIAGNOSTICS_RUN => {
                 diagnostics_value(self.diagnostics.run().await).and_then(to_value)
@@ -3277,6 +3287,7 @@ async fn run_socket(
             (ui_acknowledges_bootstrap || legacy_desktop).then(|| events.desktop_launch_gate());
         let _ = owner.stop(gate);
     }
+    session.diagnostics.close();
     finish_writer(out, writer).await;
     drop(events);
     if ui_client {
@@ -3573,6 +3584,10 @@ fn internal_daemon_method(method_name: &str) -> bool {
             | method::DAEMON_PLUGIN_REVOKE_PRIVATE
             | method::DAEMON_TASK_RENEW_OFFLINE
             | method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET
+            | method::DAEMON_NET_MEASURE_ROUTES
+            | method::DAEMON_DIAGNOSTICS_PROBE
+            | method::DAEMON_DIAGNOSTICS_DIRECTORY
+            | method::DAEMON_DIAGNOSTICS_FIX_COMPONENT
     )
 }
 
@@ -3727,6 +3742,8 @@ fn lane_for(method_name: &str) -> Lane {
     } else if method_name.starts_with("agent.link.")
         || method_name == method::AGENT_SOUND_PREVIEW
         || method_name.starts_with("agent.diagnostics.")
+        || method_name == method::AGENT_DOWNLOAD_DIAGNOSTICS_PLAN
+        || method_name == method::AGENT_DOWNLOAD_DIAGNOSTICS_RUN
     {
         Lane::Slow
     } else {
@@ -3735,6 +3752,7 @@ fn lane_for(method_name: &str) -> Lane {
 }
 
 struct RequestLanes {
+    diagnostics: Arc<download_diagnostics::Session>,
     cloud: tokio::sync::mpsc::Sender<RpcRequest>,
     daemon: tokio::sync::mpsc::Sender<RpcRequest>,
     daemon_slow: tokio::sync::mpsc::Sender<RpcRequest>,
@@ -3778,6 +3796,7 @@ impl RequestLanes {
         let repair = start();
         let (daemon_slow, mut receiver) = tokio::sync::mpsc::channel::<RpcRequest>(LANE_QUEUE);
         let service = Arc::clone(service);
+        let diagnostics = Arc::clone(&session.diagnostics);
         let session = session.clone();
         tasks.spawn(async move {
             let mut calls = tokio::task::JoinSet::new();
@@ -3818,6 +3837,7 @@ impl RequestLanes {
             slow,
             repair,
             tasks,
+            diagnostics,
         }
     }
 
@@ -3831,7 +3851,9 @@ impl RequestLanes {
             slow,
             repair,
             mut tasks,
+            diagnostics,
         } = self;
+        diagnostics.close();
         drop((cloud, daemon, daemon_slow, local, icon, slow, repair));
         while let Some(completed) = tasks.join_next().await {
             if let Err(error) = completed {
@@ -6761,6 +6783,10 @@ mod tests {
             method::DAEMON_PLUGIN_REVOKE_PRIVATE,
             method::DAEMON_TASK_RENEW_OFFLINE,
             method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET,
+            method::DAEMON_NET_MEASURE_ROUTES,
+            method::DAEMON_DIAGNOSTICS_PROBE,
+            method::DAEMON_DIAGNOSTICS_DIRECTORY,
+            method::DAEMON_DIAGNOSTICS_FIX_COMPONENT,
         ];
         let forwarded = [
             method::DAEMON_BT_GUARD_STATE,
@@ -8232,6 +8258,7 @@ mod tests {
 
         let (sender, _receiver) = tokio::sync::mpsc::channel(1);
         let lanes = super::RequestLanes {
+            diagnostics: Default::default(),
             cloud: sender.clone(),
             daemon: sender.clone(),
             daemon_slow: sender.clone(),
@@ -8267,6 +8294,18 @@ mod tests {
             Lane::Slow
         ));
         assert!(matches!(lane_for("agent.diagnostics.run"), Lane::Slow));
+        assert!(matches!(
+            lane_for("agent.downloadDiagnostics.plan"),
+            Lane::Slow
+        ));
+        assert!(matches!(
+            lane_for("agent.downloadDiagnostics.run"),
+            Lane::Slow
+        ));
+        assert!(matches!(
+            lane_for("agent.downloadDiagnostics.cancel"),
+            Lane::Local
+        ));
         assert!(matches!(lane_for("system.ping"), Lane::Local));
         assert!(matches!(
             lane_for(fluxdown_protocol::method::AGENT_SOUND_PREVIEW),

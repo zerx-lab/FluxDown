@@ -195,6 +195,152 @@ async fn slow_queue(manager: &mut DownloadManager) -> String {
         .expect("slow queue exists")
 }
 
+#[tokio::test]
+async fn cancelled_and_deleted_workers_release_bound_limiters() {
+    let (mut manager, dir) = fixture(1).await;
+    occupy(&mut manager, "busy", MAIN_QUEUE_ID);
+    for action in ["cancel", "delete", "batch"] {
+        let id = create(&mut manager, &dir, action, MAIN_QUEUE_ID).await;
+        manager.pause_task(&id).await;
+        occupy(&mut manager, &id, MAIN_QUEUE_ID);
+        manager.limiter_for_task(&id, MAIN_QUEUE_ID, 0);
+        assert_eq!(
+            manager
+                .db
+                .speed_history_live()
+                .limiter_queue_id(&id)
+                .as_deref(),
+            Some("")
+        );
+        match action {
+            "cancel" => manager.cancel_task(&id).await,
+            "delete" => {
+                manager.delete_task(&id, false).await.expect("delete");
+            }
+            _ => {
+                let outcome = manager
+                    .delete_tasks_batch(std::slice::from_ref(&id), false)
+                    .await
+                    .expect("batch");
+                assert_eq!(outcome.deleted, 1);
+            }
+        }
+        assert!(
+            manager
+                .db
+                .speed_history_live()
+                .limiter_queue_id(&id)
+                .is_none()
+        );
+        assert!(!manager.task_limiters.contains_key(id.as_str()));
+    }
+    manager.shutdown().await;
+    std::fs::remove_dir_all(dir).expect("isolated fixture");
+}
+
+#[tokio::test]
+async fn moved_worker_keeps_the_original_limiter_until_resume() {
+    use crate::speed_history::observe;
+    let (mut manager, dir) = fixture(1).await;
+    let slow = slow_queue(&mut manager).await;
+    manager
+        .update_queue(
+            slow.clone(),
+            "slow".into(),
+            10,
+            0,
+            1,
+            String::new(),
+            0,
+            String::new(),
+        )
+        .await;
+    for (id, origin, destination) in [
+        ("dedicated", slow.as_str(), MAIN_QUEUE_ID),
+        ("global", MAIN_QUEUE_ID, slow.as_str()),
+    ] {
+        occupy(&mut manager, id, origin);
+        manager.limiter_for_task(id, origin, 0);
+        manager.active_tasks.get_mut(id).expect("active").queue_id = destination.into();
+    }
+    let start = std::time::Instant::now();
+    let first = observe(&manager.db, "dedicated", true, 10, start).await;
+    let second = observe(&manager.db, "global", true, 10, start).await;
+    manager
+        .update_queue(
+            slow.clone(),
+            "slow".into(),
+            20,
+            0,
+            1,
+            String::new(),
+            0,
+            String::new(),
+        )
+        .await;
+    let live = manager.db.speed_history_live();
+    live.publish_window("dedicated", first, |current, binding| {
+        assert!(!current);
+        assert_eq!(binding, Some(slow.as_str()));
+    })
+    .await;
+    live.publish_window("global", second, |current, binding| {
+        assert!(current);
+        assert_eq!(binding, Some(""));
+    })
+    .await;
+    manager.set_speed_limit(1024);
+    manager
+        .db
+        .speed_history_live()
+        .publish_window("global", second, |current, _| assert!(!current))
+        .await;
+    manager.shutdown().await;
+    std::fs::remove_dir_all(dir).expect("isolated fixture");
+}
+
+#[tokio::test]
+async fn queue_migrations_reject_in_flight_evidence_and_require_fresh_windows() {
+    use crate::{diagnostic_windows::DiagnosticWindows, speed_history::observe};
+    use std::time::{Duration, Instant};
+
+    let (mut manager, dir) = fixture(1).await;
+    occupy(&mut manager, "busy", MAIN_QUEUE_ID);
+    let slow = slow_queue(&mut manager).await;
+    let id = create(&mut manager, &dir, "moved.bin", MAIN_QUEUE_ID).await;
+    let other = create(&mut manager, &dir, "untouched.bin", MAIN_QUEUE_ID).await;
+    let start = Instant::now();
+    let unchanged = observe(&manager.db, &other, true, 10, start).await;
+    let mut windows = DiagnosticWindows::default();
+    for round in 0..2 {
+        let mut generation = 0;
+        for tick in 0..=3 {
+            let elapsed = round * 40 + tick * 10;
+            let now = start + Duration::from_secs(elapsed);
+            generation = observe(&manager.db, &id, true, 10, now).await;
+            windows.observe(now, Some(elapsed as i64 * 10), 0, generation, elapsed == 0);
+            assert_eq!(windows.snapshot(now).is_some(), tick == 3);
+        }
+        if round == 0 {
+            manager.move_task_to_queue(id.clone(), slow.clone()).await;
+        } else {
+            manager.delete_queue(slow.clone()).await;
+        }
+        let live = manager.db.speed_history_live();
+        live.publish_window(&id, generation, |current, _| assert!(!current))
+            .await;
+        live.publish_window(&other, unchanged, |current, _| assert!(current))
+            .await;
+        let elapsed = round * 40 + 31;
+        let now = start + Duration::from_secs(elapsed);
+        let next = observe(&manager.db, &id, true, 10, now).await;
+        windows.observe(now, Some(elapsed as i64 * 10), 0, next, false);
+        assert!(windows.snapshot(now).is_none());
+    }
+    manager.shutdown().await;
+    std::fs::remove_dir_all(dir).expect("isolated fixture");
+}
+
 /// 入队 / 暂停 / 删除 / 迁移队列 / 起跑 / 完成之后，增量计数与全量重算一致，
 /// `queue.drained` 判定所用的占用集与真实占用一致。
 #[tokio::test]

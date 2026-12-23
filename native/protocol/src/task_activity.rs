@@ -55,6 +55,20 @@ pub struct TaskRuntimeDto {
     pub active_transfers: Option<u32>,
     pub connected_peers: Option<u32>,
     pub parallelism_limit: Option<u32>,
+    /// Three complete contiguous windows, oldest first, in bytes/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_rates: Option<[u64; 3]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diagnostic_received: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diagnostic_write_stalled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diagnostic_no_progress: bool,
+    #[serde(default)]
+    pub diagnostic_near_limit_bps: u64,
+    /// Bound limiter, not scheduling queue. Empty means global; absent on older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_limiter_queue_id: Option<String>,
     pub total_bytes: i64,
     pub segments: Vec<TaskSegmentDto>,
     /// 与字节区间分段无关；直播与旧主机不提供。

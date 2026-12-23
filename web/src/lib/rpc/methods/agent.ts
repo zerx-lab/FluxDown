@@ -72,6 +72,9 @@ import type {
   DeviceRenameParams,
   DiagnosticRepairParams,
   DiagnosticsReportDto,
+  DownloadDiagnosticCheck,
+  DownloadDiagnosticPlan,
+  DownloadDiagnosticReport,
   GatewayPatchParams,
   GatewayRevealTokenResult,
   GatewayStatusDto,
@@ -345,6 +348,17 @@ const capture = {
     call<CreateGroupResponse>(METHOD.AGENT_CAPTURE_CREATE_GROUP, params),
 };
 
+const downloadDiagnostics = {
+  snapshot: (params: { taskId?: string }) =>
+    call<DownloadDiagnosticReport>(METHOD.AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT, params),
+  plan: (params: { reportId: string; checks: DownloadDiagnosticCheck[] }) =>
+    call<DownloadDiagnosticPlan>(METHOD.AGENT_DOWNLOAD_DIAGNOSTICS_PLAN, params),
+  run: (params: { ticket: string }) =>
+    call<DownloadDiagnosticReport>(METHOD.AGENT_DOWNLOAD_DIAGNOSTICS_RUN, params, { timeoutMs: 30_000 }),
+  cancel: (params: { ticket: string }) =>
+    call<null>(METHOD.AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL, params),
+};
+
 const diagnostics = {
   run: () =>
     call<DiagnosticsReportDto>(METHOD.AGENT_DIAGNOSTICS_RUN, undefined, {
@@ -457,6 +471,7 @@ export const agent = {
   pluginFavorite,
   privatePlugin,
   capture,
+  downloadDiagnostics,
   diagnostics,
   update,
   power,

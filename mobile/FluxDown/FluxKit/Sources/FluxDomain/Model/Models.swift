@@ -276,6 +276,8 @@ public struct TaskRuntime: Sendable, Hashable {
     public var totalBytes: Int64
     public var segments: [Segment]
     public var hlsFragments: HlsFragmentProgress?
+    /// nil 表示旧主机未提供（跟随调度队列）；空串表示只受全局限速。
+    public var diagnosticLimiterQueueId: String?
 
     public init(
         taskId: String,
@@ -284,7 +286,8 @@ public struct TaskRuntime: Sendable, Hashable {
         connectedPeers: UInt32?,
         totalBytes: Int64,
         segments: [Segment],
-        hlsFragments: HlsFragmentProgress? = nil
+        hlsFragments: HlsFragmentProgress? = nil,
+        diagnosticLimiterQueueId: String? = nil
     ) {
         self.taskId = taskId
         self.sampleSequence = sampleSequence
@@ -293,6 +296,7 @@ public struct TaskRuntime: Sendable, Hashable {
         self.totalBytes = totalBytes
         self.segments = segments
         self.hlsFragments = hlsFragments
+        self.diagnosticLimiterQueueId = diagnosticLimiterQueueId
     }
 }
 
@@ -380,6 +384,7 @@ public struct RuntimeStats: Sendable, Hashable {
     public var diskFreeBytes: UInt64?
     public var saveDir: String
     public var retryPendingTasks: UInt32
+    public var downloadPolicyEpoch: UInt64
 
     public init(
         activeTasks: UInt32 = 0,
@@ -388,7 +393,8 @@ public struct RuntimeStats: Sendable, Hashable {
         totalUploadBps: Int64 = 0,
         diskFreeBytes: UInt64? = nil,
         saveDir: String = "",
-        retryPendingTasks: UInt32 = 0
+        retryPendingTasks: UInt32 = 0,
+        downloadPolicyEpoch: UInt64 = 0
     ) {
         self.activeTasks = activeTasks
         self.pendingTasks = pendingTasks
@@ -397,6 +403,7 @@ public struct RuntimeStats: Sendable, Hashable {
         self.diskFreeBytes = diskFreeBytes
         self.saveDir = saveDir
         self.retryPendingTasks = retryPendingTasks
+        self.downloadPolicyEpoch = downloadPolicyEpoch
     }
 }
 

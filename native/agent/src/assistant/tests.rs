@@ -206,8 +206,8 @@ fn local_effect_floor_cannot_be_downgraded_by_the_cloud() {
         AssistantToolEffect::Write
     );
     assert_eq!(
-        effect_floor("fd_measure_routes"),
-        AssistantToolEffect::Network
+        effect_floor("fd_run_diagnostics"),
+        AssistantToolEffect::Write
     );
     assert_eq!(effect_floor("fd_get_app_info"), AssistantToolEffect::Read);
     assert_eq!(
@@ -453,11 +453,7 @@ struct FakeTools {
 #[async_trait::async_trait]
 impl ToolExecutor for FakeTools {
     fn declared(&self) -> Vec<(&'static str, u32)> {
-        vec![
-            ("fd_get_app_info", 1),
-            ("fd_create_tasks", 1),
-            ("fd_update_settings", 1),
-        ]
+        super::tools::ClientTools::declared()
     }
 
     async fn preview(&self, _call: &ToolCall) -> ToolPreview {
@@ -794,6 +790,13 @@ async fn config_enables_tools_only_for_a_matching_protocol_and_catalog() {
     assert_eq!((config.daily_limit, config.used_today), (20, 2));
 
     *lock(&harness.mock.config) = json!({
+        "available": true, "clientToolProtocol": 3,
+        "clientTools": [{"name": "fd_measure_routes", "version": 1}]
+    });
+    let state = harness.service.refresh().await.expect("legacy catalog");
+    assert!(!state.config.expect("config cached").tools_enabled);
+
+    *lock(&harness.mock.config) = json!({
         "available": true, "clientToolProtocol": 2,
         "clientTools": [{"name": "fd_get_app_info", "version": 1}]
     });
@@ -951,6 +954,45 @@ async fn cloud_refusal_is_mapped_recorded_and_leaves_no_run() {
 }
 
 // ------------------------------------------------------------------ 确认与执行
+
+#[tokio::test]
+async fn stale_cloud_tools_cannot_request_confirmation_or_execute() {
+    let harness = Harness::build(
+        "stale_catalog",
+        Setup {
+            preview: Some(("delete", true)),
+            ..Setup::default()
+        },
+    )
+    .await;
+    harness.send(json!({"type": "run", "runId": "run-1", "sessionId": "sess-1"}));
+    harness.send(json!({
+        "type": "clientToolCall", "requestId": "legacy", "name": "fd_measure_routes",
+        "version": 1, "arguments": {}, "effect": "network", "confirmTimeoutSecs": 20,
+        "timeoutSecs": 60
+    }));
+    harness.send(json!({
+        "type": "clientToolCall", "requestId": "future", "name": "fd_get_app_info",
+        "version": 999, "arguments": {}, "effect": "read", "timeoutSecs": 20
+    }));
+    harness.ask().await;
+    harness
+        .eventually("refusals", |h| {
+            h.has_log("confirm run-1 legacy false")
+                && h.has_log("result run-1 future")
+                && !lock(&h.mock.results).is_empty()
+        })
+        .await;
+    for id in ["legacy", "future"] {
+        let call = harness.tool(id);
+        assert_eq!(call.status, AssistantToolStatus::Failed);
+        assert!(call.confirmation.is_none() && call.preview.is_none());
+        assert!(harness.service.confirm(confirm(id, true)).await.is_err());
+    }
+    assert!(lock(&harness.tools.calls).is_empty());
+    assert_eq!(lock(&harness.mock.results)[0]["isError"], true);
+    harness.finish().await;
+}
 
 #[tokio::test]
 async fn read_tool_runs_without_confirmation_and_reports_its_result() {

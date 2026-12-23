@@ -17,6 +17,12 @@ import com.fluxdown.app.AppContainer
 import com.fluxdown.app.ui.defaultLocalSaveDir
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.model.HostRef
+import com.fluxdown.app.R
+import com.fluxdown.app.i18n.str
+import com.fluxdown.core.protocol.DiagnosticLevel
+import com.fluxdown.core.protocol.MobileCheckId
+import com.fluxdown.core.protocol.MobileCode
+import com.fluxdown.core.protocol.MobileText
 import com.fluxdown.core.protocol.EngineState
 import com.fluxdown.core.protocol.LinkHandler
 import com.fluxdown.core.protocol.LinkProbe
@@ -31,7 +37,6 @@ import java.io.File
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.Inet6Address
-import java.util.UUID
 
 private const val TAG = "FluxDiagnostics"
 
@@ -42,15 +47,15 @@ internal object MobileCheckRunner {
         val state = container.store.state.value
         val isLocal = container.host.value is HostRef.Local
         return withContext(Dispatchers.IO) {
-            val dir = storageDir(app, state.config["default_save_dir"].orEmpty(), isLocal)
-            val writable = isWritable(dir)
-            // 本机引擎自己量的剩余空间优先；远端主机的 `diskFreeBytes` 是服务器磁盘，不能算作这台手机的。
-            val free = (if (isLocal) state.stats.diskFreeBytes else null) ?: freeBytes(dir)
             val connection = state.connection
-            listOf(
+            listOfNotNull(
                 MobileChecks.notifications(notificationState(app)),
                 background(app),
-                MobileChecks.storage(writable, free) { Format.bytes(it).toString() },
+                if (isLocal && connection == Connection.Live) {
+                    val configured = state.config["default_save_dir"].orEmpty().trim()
+                    val dir = File(configured).takeIf { it.isAbsolute } ?: defaultLocalSaveDir(app)
+                    storage(app, dir, state.stats.diskFreeBytes)
+                } else null,
                 links(app),
                 MobileChecks.network(networkSnapshot(app)),
                 MobileChecks.engine(
@@ -92,24 +97,25 @@ internal object MobileCheckRunner {
 
     // ───────────────────────────── 存储 ─────────────────────────────
 
-    /** 本机主机检查实际配置的保存目录；远端主机的目录在服务器上，改查手机上的默认保存目录。 */
-    private fun storageDir(context: Context, configured: String, isLocal: Boolean): File {
-        val path = configured.trim()
-        return if (isLocal && path.isNotEmpty() && File(path).isAbsolute) File(path) else defaultLocalSaveDir(context)
-    }
-
-    /** 真实写入探测：在目录里建一个临时文件再删除。 */
-    private fun isWritable(dir: File): Boolean {
-        if (!dir.isDirectory && !dir.mkdirs()) return false
-        val probe = File(dir, ".fluxdown-probe-${UUID.randomUUID()}")
-        try {
-            probe.writeText("ok")
-        } catch (e: IOException) {
-            Log.i(TAG, "write probe failed: ${e.message}")
-            return false
+    /** Only reached after explicit consent. Never create a missing target directory or overwrite an existing file. */
+    private fun storage(context: Context, dir: File, cachedFree: Long?): MobileCheck {
+        val probe = try {
+            File.createTempFile(".fluxdown-probe-", null, dir)
+        } catch (_: IOException) {
+            return MobileChecks.storage(false, null) { Format.bytes(it).toString() }
+        } catch (_: SecurityException) {
+            return MobileChecks.storage(false, null) { Format.bytes(it).toString() }
         }
-        if (!probe.delete()) Log.i(TAG, "write probe cleanup failed: ${probe.path}")
-        return true
+        val removed = try {
+            probe.delete()
+        } catch (_: SecurityException) {
+            false
+        }
+        if (!removed) {
+            val message = context.str(R.string.androidDiagCleanup) + "\n" + probe.name
+            return MobileCheck(MobileCheckId.Storage, DiagnosticLevel.Error, listOf(MobileText(MobileCode.RAW, mapOf("text" to message))))
+        }
+        return MobileChecks.storage(true, cachedFree ?: freeBytes(dir)) { Format.bytes(it).toString() }
     }
 
     /** 目录（或其最近的已存在祖先）所在卷的可用字节；取不到 → null。 */

@@ -266,6 +266,20 @@ impl Projection {
         // 先借出 task_id，再变更投影。
         let geometry_task = geometry_before.as_ref().map(|(id, _)| (*id).to_owned());
         let geometry_prev = geometry_before.and_then(|(_, runtime)| runtime);
+        let moved = match event {
+            DaemonEvent::Engine(WsServerMsg::TaskProgress {
+                task_id, save_dir, ..
+            }) if !save_dir.is_empty()
+                && self
+                    .snapshot
+                    .daemon
+                    .task(task_id)
+                    .is_some_and(|task| task.save_dir != *save_dir) =>
+            {
+                Some(task_id)
+            }
+            _ => None,
+        };
         apply_agent_event(&mut self.snapshot, outer);
         let daemon = &self.snapshot.daemon;
 
@@ -345,6 +359,15 @@ impl Projection {
                 }))
             }
         };
+        if let Some(id) = moved
+            && let Some(task) = self.snapshot.daemon.task(id)
+            && let Some(progress) = single
+        {
+            return vec![
+                event_signal(HostEventDto::TaskChanged { task: task.into() }),
+                progress,
+            ];
+        }
         single.into_iter().collect()
     }
 
@@ -701,6 +724,54 @@ mod tests {
     }
 
     #[test]
+    fn progress_only_republishes_an_actual_directory_move() {
+        let mut projection = projection(1, vec![task("a", 1)]);
+        let mut moved = progress("a", 1, 42, "");
+        if let DaemonEvent::Engine(WsServerMsg::TaskProgress { save_dir, .. }) = &mut moved {
+            *save_dir = "/new".into();
+        }
+        let signals = events(projection.accept(daemon_frame(2, moved.clone())));
+        assert!(
+            matches!(&signals[..], [HostEventDto::TaskChanged { task }, HostEventDto::TaskProgress { speed: 42, .. }] if task.save_dir == "/new")
+        );
+        assert!(matches!(
+            only_event(projection.accept(daemon_frame(3, moved))),
+            HostEventDto::TaskProgress { .. }
+        ));
+        assert!(matches!(
+            only_event(projection.accept(daemon_frame(4, progress("a", 1, 35, "")))),
+            HostEventDto::TaskProgress { .. }
+        ));
+        assert_eq!(task_dtos(&projection)[0].save_dir, "/new");
+    }
+
+    #[test]
+    fn game_mode_only_emits_effective_download_cap_changes() {
+        let mut projection = projection(1, Vec::new());
+        let mode = |active, cpu| {
+            AgentEvent::GameModeChanged(fluxdown_protocol::GameModeStatusDto {
+                active,
+                effective_download_limit_bytes: 123,
+                current_cpu_percent: Some(cpu),
+                ..Default::default()
+            })
+        };
+        assert_eq!(projection.snapshot_dto().sections["agent.gameMode"], "0");
+        assert_eq!(
+            section_events(projection.accept(frame(2, mode(true, 10)))),
+            [("agent.gameMode".to_owned(), "123".to_owned())]
+        );
+        assert_eq!(
+            projection.accept(frame(3, mode(true, 80))),
+            FrameOutcome::Applied(Vec::new())
+        );
+        assert_eq!(
+            section_events(projection.accept(frame(4, mode(false, 80)))),
+            [("agent.gameMode".to_owned(), "0".to_owned())]
+        );
+    }
+
+    #[test]
     fn task_progress_carries_speed_and_patches_projection() {
         let mut projection = projection(1, vec![task("a", 1)]);
         let outcome = projection.accept(daemon_frame(2, progress("a", 1, 1234, "")));
@@ -785,6 +856,49 @@ mod tests {
         };
         assert_eq!((runtime.sample_sequence, runtime.segments.len()), (6, 2));
         assert_eq!(runtime_dtos(&projection)[0].segments.len(), 2);
+    }
+
+    #[test]
+    fn remote_throttle_round_trip_survives_incremental_and_snapshot_projection() {
+        let mut projection = projection(1, vec![]);
+        for epoch in [1, 2] {
+            let stats = fluxdown_protocol::DaemonRuntimeStatsDto {
+                download_policy_epoch: epoch,
+                ..Default::default()
+            };
+            let signal = projection.accept(daemon_frame(
+                epoch + 1,
+                DaemonEvent::RuntimeStatsChanged(stats),
+            ));
+            assert!(matches!(
+                only_event(signal),
+                HostEventDto::RuntimeStatsChanged { stats } if stats.download_policy_epoch == epoch
+            ));
+            assert_eq!(projection.snapshot_dto().stats.download_policy_epoch, epoch);
+        }
+    }
+
+    #[test]
+    fn limiter_binding_survives_incremental_and_snapshot_projection() {
+        let mut projection = projection(1, vec![task("a", 1)]);
+        for (sequence, binding) in [(2, Some("source")), (3, Some("")), (4, None)] {
+            let mut sample = runtime("a", sequence, 0);
+            sample.diagnostic_limiter_queue_id = binding.map(str::to_owned);
+            let signal = projection.accept(daemon_frame(
+                sequence,
+                DaemonEvent::TaskRuntimeChanged(sample),
+            ));
+            let HostEventDto::TaskRuntimeChanged { runtime } = only_event(signal) else {
+                panic!("expected runtime change");
+            };
+            assert_eq!(runtime.diagnostic_limiter_queue_id.as_deref(), binding);
+            assert_eq!(
+                runtime_dtos(&projection)[0]
+                    .diagnostic_limiter_queue_id
+                    .as_deref(),
+                binding
+            );
+        }
     }
 
     #[test]

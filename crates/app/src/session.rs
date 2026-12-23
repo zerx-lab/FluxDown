@@ -201,8 +201,12 @@ impl CompletedResumes {
 /// that are still pending can be offered again.
 pub(crate) struct PendingCaptureReoffers(pub Vec<String>);
 
+/// Revoke session-bound permissions immediately, independently of the UI's offline grace period.
+pub(crate) struct SessionCapabilitiesRevoked;
+
 impl EventEmitter<SessionSignal> for AgentSession {}
 impl EventEmitter<PendingCaptureReoffers> for AgentSession {}
+impl EventEmitter<SessionCapabilitiesRevoked> for AgentSession {}
 
 impl AgentSession {
     /// 创建会话并开始启动宽限计时：首个快照在宽限内到达则视图全程不见连接态。
@@ -477,6 +481,7 @@ impl AgentSession {
             return;
         }
         self.stale = true;
+        cx.emit(SessionCapabilitiesRevoked);
         self.schedule_offline_notice(OFFLINE_NOTICE_GRACE, cx);
     }
 
@@ -977,6 +982,56 @@ mod tests {
             tracker.observe(&id, 3, WindowContext::default(), preferences),
             Some(ProgressWindowEffect::OpenCompletion)
         );
+    }
+
+    #[gpui::test]
+    fn disconnect_revokes_authorization_even_when_reconnected_within_ui_grace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        use std::sync::Arc;
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("detached client runtime"),
+        );
+        let session = cx.new(|cx| AgentSession::new(detached_test_client(&runtime), cx));
+        let notifications = cx.new(|cx| {
+            cx.subscribe(
+                &session,
+                |counts: &mut (usize, usize), _, _: &super::SessionCapabilitiesRevoked, _| {
+                    counts.0 += 1;
+                },
+            )
+            .detach();
+            cx.subscribe(&session, |counts, _, signal: &super::SessionSignal, _| {
+                if matches!(signal, super::SessionSignal::Stale) {
+                    counts.1 += 1;
+                }
+            })
+            .detach();
+            (0, 0)
+        });
+        let connected = || AgentClientEvent::Snapshot {
+            snapshot: Box::new(source_snapshot("same-epoch", 1)),
+            pending_capture_reoffers: Vec::new(),
+        };
+        session.update(cx, |session, cx| {
+            session.ingest(vec![connected()], cx);
+        });
+        session.update(cx, |session, cx| {
+            session.ingest(vec![AgentClientEvent::Stale, AgentClientEvent::Stale], cx);
+        });
+        cx.run_until_parked();
+        notifications.update(cx, |counts, _| assert_eq!(*counts, (1, 0)));
+        session.update(cx, |session, cx| {
+            session.ingest(vec![connected(), AgentClientEvent::Stale, connected()], cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(OFFLINE_NOTICE_GRACE);
+        cx.run_until_parked();
+        notifications.update(cx, |counts, _| assert_eq!(*counts, (2, 0)));
     }
 
     #[gpui::test]

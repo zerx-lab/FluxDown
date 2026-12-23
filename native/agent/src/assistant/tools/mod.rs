@@ -6,14 +6,14 @@
 //! 非只读工具的用户确认在调用方的状态机里完成,执行器只负责执行与策略校验。
 //!
 //! 工具与本机 RPC 的对应关系见各实现模块:
-//! - `read`:应用 / 设置 / 运行时 / 网络 / 插件 / 组件 / 体检 / 网卡 / 测速;
+//! - `read`:应用 / 设置 / 运行时 / 网络 / 插件 / 组件 / 体检 / 网卡;
 //! - `read_tasks`:任务列表与详情、BT 状态(含文件表);
 //! - `read_logs`:日志;
 //! - `tasks`、`task_ops`、`settings`、`admin`:写工具(任务 / 队列 / 设置 / 组件 / 插件 / 体检修复);
 //! - `preview`:待确认写工具的人话预览(任务名、设置新旧值、脱敏地址、危险标记)。
 //!
 //! 写类工具一经用户批准就不再随取消半途丢弃:取消时已发出的 daemon 请求继续在后台跑完(结果写日志),
-//! `execute` 立即返回 `interrupted = true`;只读 / 测速工具照旧直接取消。
+//! `execute` 立即返回 `interrupted = true`;只读工具照旧直接取消。
 
 mod admin;
 mod output;
@@ -51,8 +51,6 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const REPAIR_TIMEOUT: Duration = Duration::from_secs(120);
 /// 组件安装 / 更新的执行时限:要联网下载几十到上百 MB。
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
-/// 测速的执行时限,对应云端目录的 `timeoutSecs`:最多 4 条路线 × 每条 60 秒,另留建连与收尾余量。
-const MEASURE_TIMEOUT: Duration = Duration::from_secs(300);
 /// 首次读取任务实时速率前,等待速率采样器收到第一批进度帧的时间。
 const SPEED_WARMUP: Duration = Duration::from_millis(1500);
 
@@ -210,7 +208,6 @@ impl ToolContext {
             ToolId::RunDiagnostics => read::diagnostics(self, args).await,
             ToolId::GetLogs => read_logs::logs(self, args, limit).await,
             ToolId::GetNetInterfaces => read::net_interfaces(self, args).await,
-            ToolId::MeasureRoutes => read::measure_routes(self, args).await,
             ToolId::CreateTasks => tasks::create_tasks(self, args).await,
             ToolId::ManageTasks => tasks::manage_tasks(self, args, false).await,
             ToolId::ManageTasksV2 => tasks::manage_tasks(self, args, true).await,
@@ -263,7 +260,6 @@ enum ToolId {
     RunDiagnostics,
     GetLogs,
     GetNetInterfaces,
-    MeasureRoutes,
     CreateTasks,
     ManageTasks,
     ManageTasksV2,
@@ -344,12 +340,8 @@ static TOOLS: &[ToolDef] = &[
         ToolId::GetNetInterfaces,
         READ_TIMEOUT,
     ),
-    read_tool(
-        "fd_measure_routes",
-        1,
-        ToolId::MeasureRoutes,
-        MEASURE_TIMEOUT,
-    ),
+    // The v1 measurement tool cannot bind a replay grant or a diagnostic ticket.
+    // Do not advertise it even when the cloud catalog still offers it.
     write_tool("fd_create_tasks", 1, ToolId::CreateTasks, WRITE_TIMEOUT),
     write_tool("fd_manage_tasks", 1, ToolId::ManageTasks, WRITE_TIMEOUT),
     write_tool("fd_manage_tasks", 2, ToolId::ManageTasksV2, WRITE_TIMEOUT),
@@ -597,7 +589,7 @@ mod tests {
         let unique: HashSet<(&str, u32)> = declared.iter().copied().collect();
         assert_eq!(unique.len(), declared.len(), "duplicate (name, version)");
         let names: HashSet<&str> = declared.iter().map(|(name, _)| *name).collect();
-        assert_eq!(names.len(), 20);
+        assert!(lookup("fd_measure_routes", 1).is_err());
         for name in [
             "fd_get_app_info",
             "fd_get_settings",
@@ -611,7 +603,6 @@ mod tests {
             "fd_run_diagnostics",
             "fd_get_logs",
             "fd_get_net_interfaces",
-            "fd_measure_routes",
             "fd_create_tasks",
             "fd_manage_tasks",
             "fd_update_settings",
@@ -655,7 +646,6 @@ mod tests {
     fn timeouts_follow_the_tool_effect() {
         let timeout = |name: &str| lookup(name, 1).map(|tool| tool.timeout);
         assert_eq!(timeout("fd_get_logs"), Ok(Duration::from_secs(30)));
-        assert_eq!(timeout("fd_measure_routes"), Ok(Duration::from_secs(300)));
         assert_eq!(timeout("fd_manage_tasks"), Ok(Duration::from_secs(60)));
         assert_eq!(timeout("fd_update_settings"), Ok(Duration::from_secs(60)));
         assert_eq!(
@@ -802,9 +792,11 @@ mod tests {
     async fn cancellation_returns_without_waiting_for_the_tool() {
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let out = execute_with(call("fd_measure_routes", 1, json!({})), cancel, |_, _| {
-            std::future::pending::<Result<Value, ToolError>>()
-        })
+        let out = execute_with(
+            call("fd_get_network_status", 1, json!({})),
+            cancel,
+            |_, _| std::future::pending::<Result<Value, ToolError>>(),
+        )
         .await;
         assert!(out.is_error);
         assert_eq!(out.output, "cancelled");

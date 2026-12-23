@@ -12,6 +12,8 @@ nonisolated enum QueueRoute: Hashable {
 /// 行 = 运行状态点 + 名称（内置带徽标）+ 摘要 + 启停开关；点按推入 D8 表单；非内置队列可左滑删除（确认）。
 /// 队列自身的顺序主机不支持写入，因此不提供重排。
 struct QueueManagerSheet: View {
+    /// 任务诊断打开时将对应队列置顶；普通入口维持主机顺序。
+    var focusedQueueID: String?
     @Environment(AppContainer.self) private var container
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -20,7 +22,13 @@ struct QueueManagerSheet: View {
 
     var body: some View {
         let state = container.store.state
-        let queues = state.queues.sorted { $0.position < $1.position }
+        let queues = state.queues.sorted { lhs, rhs in
+            if let focusedQueueID, lhs.queueId != rhs.queueId {
+                if lhs.queueId == focusedQueueID { return true }
+                if rhs.queueId == focusedQueueID { return false }
+            }
+            return lhs.position < rhs.position
+        }
         let counts = QueueText.taskCounts(state.tasks)
         NavigationStack(path: $path) {
             List {
@@ -43,6 +51,7 @@ struct QueueManagerSheet: View {
                         ForEach(queues) { queue in
                             // 任务表分页载入中数量未知（nil），不能显示成 0。
                             row(queue, taskCount: state.tasksLoading ? nil : counts[normalizedQueueId(queue.queueId)] ?? 0, readOnly: state.isReadOnly)
+                                .listRowBackground(queue.queueId == focusedQueueID ? Color.accentColor.opacity(0.12) : nil)
                         }
                     } footer: {
                         Text(L("queueTasksOrderHint"))

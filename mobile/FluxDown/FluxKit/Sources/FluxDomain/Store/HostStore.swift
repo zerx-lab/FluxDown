@@ -103,6 +103,11 @@ public struct HostNotice: Sendable, Hashable, Identifiable {
 @Observable
 public final class HostStore {
     public private(set) var state = HostState()
+    /// 重同步、下载服务重连、会话切换或撤销都使旧授权失效，即使任务状态看起来未变。
+    public private(set) var controlGeneration: UInt64 = 0
+    /// SwiftUI 合帧前限速可能已切回原值，旧诊断票据仍须撤销。
+    public private(set) var gameLimitGeneration: UInt64 = 0
+    private static let unlimited = Data("0".utf8)
     /// 最近的一次性通知（最多 ``noticeLimit`` 条，旧→新）。`id` 在 store 生命周期内单调递增（切换主机
     /// 清空日志但不重置计数）；观察者记住已处理的最大 `id`，处理 `id` 更大的条目即可不漏不重。
     public private(set) var notices: [HostNotice] = []
@@ -110,6 +115,36 @@ public final class HostStore {
     @ObservationIgnored private var nextNoticeId = 0
 
     @ObservationIgnored private var w = Working()
+    @ObservationIgnored private var diagnosticQueues: [WeakQueueWatch] = []
+
+    /// 只为打开的诊断页跟踪队列依赖。事件合帧前比较，防止 A → B → A 复用旧票据。
+    public func watchDiagnosticQueue(taskID: String?) -> DiagnosticQueueWatch {
+        diagnosticQueues.removeAll { $0.watch == nil }
+        let watch = DiagnosticQueueWatch(store: self, taskID: taskID, working: &w)
+        diagnosticQueues.append(WeakQueueWatch(watch: watch))
+        return watch
+    }
+
+    private func updateDiagnosticQueues(for event: HostEvent, structural: Bool) {
+        guard !diagnosticQueues.isEmpty else { return }
+        let target: String?
+        switch event {
+        case .queuesChanged:
+            for entry in diagnosticQueues { entry.watch?.update(&w) }
+            return
+        case .queuePositionsChanged, .queueOrderChanged, .selectionPending, .selectionResolved, .daemonConnectionChanged(false):
+            target = nil
+        case let .taskChanged(task): target = task.taskId
+        case let .taskDeleted(id): target = id
+        case let .taskProgress(progress) where structural: target = progress.taskId
+        default: return
+        }
+        for entry in diagnosticQueues {
+            guard let watch = entry.watch, let id = watch.taskID, target == nil || id == target else { continue }
+            watch.update(&w)
+        }
+    }
+
     @ObservationIgnored private var publishTask: Task<Void, Never>?
     @ObservationIgnored private var sessionTask: Task<Void, Never>?
     @ObservationIgnored private let clock: @Sendable () -> Int64
@@ -158,13 +193,18 @@ public final class HostStore {
     public func apply(_ signal: HostSignal) {
         switch signal {
         case let .snapshot(snapshot):
+            controlGeneration &+= 1
             w = Working(snapshot: snapshot, previous: w)
             w.connection = .live
+            for entry in diagnosticQueues { entry.watch?.update(&w) }
             publishNow()
         case let .event(.notice(name, json)):
+            if name == HostNoticeName.sessionRevoked { controlGeneration &+= 1 }
             recordNotice(name: name, json: json)
         case let .event(event):
-            if applyEvent(event) { publishNow() } else { schedulePublish() }
+            let structural = applyEvent(event)
+            updateDiagnosticQueues(for: event, structural: structural)
+            if structural { publishNow() } else { schedulePublish() }
         case .stale:
             w.connection = .stale
             w.runtime.removeAll()
@@ -217,9 +257,12 @@ public final class HostStore {
         case let .priorityTaskChanged(taskId):
             w.priorityTaskId = (taskId?.isEmpty ?? true) ? nil : taskId
         case let .runtimeStatsChanged(stats):
+            let policyChanged = w.stats.downloadPolicyEpoch != stats.downloadPolicyEpoch
             w.stats = stats
             w.history = w.history.recording(nowMs: clock(), down: stats.totalDownloadBps, up: stats.totalUploadBps)
+            return policyChanged
         case let .daemonConnectionChanged(connected):
+            controlGeneration &+= 1
             if !connected {
                 w.runtime.removeAll()
                 w.speeds.removeAll()
@@ -249,6 +292,10 @@ public final class HostStore {
             w.categories = categories
             return true
         case let .sectionChanged(name, json):
+            if name == HostSection.agentSession { controlGeneration &+= 1 }
+            if name == HostSection.agentGameMode, (w.sections[name] ?? Self.unlimited) != json {
+                gameLimitGeneration &+= 1
+            }
             w.sections[name] = json
             return true
         case .notice:
@@ -291,6 +338,12 @@ public final class HostStore {
         if runtime.segments.isEmpty, let previous { next.segments = previous.segments }
         if !task.status.isActive { next = Self.inactive(next) }
         w.runtime[runtime.taskId] = next
+        // 采样合帧前撤销旧确认；普通测速不重扫队列。
+        if task.status == .downloading, previous?.diagnosticLimiterQueueId != next.diagnosticLimiterQueueId {
+            for entry in diagnosticQueues where entry.watch?.taskID == runtime.taskId {
+                entry.watch?.update(&w)
+            }
+        }
     }
 
     /// 任务状态变化后的运行时收尾（对应 Rust `settle_runtime`）：完成即删除条目，其余非活跃状态清零读数。
@@ -312,6 +365,7 @@ public final class HostStore {
         var next = runtime
         next.activeTransfers = 0
         next.connectedPeers = 0
+        next.diagnosticLimiterQueueId = nil
         next.segments = runtime.segments.map { segment in
             var s = segment
             if s.active != false { s.active = false }
@@ -341,6 +395,85 @@ public final class HostStore {
         publishTask?.cancel()
         publishTask = nil
         state = w.snapshot()
+    }
+}
+
+private struct WeakQueueWatch {
+    weak var watch: DiagnosticQueueWatch?
+}
+
+@MainActor @Observable
+public final class DiagnosticQueueWatch: Equatable {
+    public nonisolated static func == (lhs: DiagnosticQueueWatch, rhs: DiagnosticQueueWatch) -> Bool { lhs === rhs }
+
+    public let taskID: String?
+    @ObservationIgnored public private(set) weak var store: HostStore?
+    public private(set) var generation: UInt64 = 0
+    /// 移动端没有 scheduledAt；以主机实际返回的 scheduled 为准，不使用客户端时钟。
+    @ObservationIgnored public var scheduled = false
+    @ObservationIgnored private var projection: Projection
+    @ObservationIgnored private var rank: Int
+
+    private struct Policy: Equatable {
+        let running: Bool
+        let scheduled: Bool
+        let concurrent: Int32
+    }
+
+    private enum Projection: Equatable {
+        case environment(stopped: Int, limited: Int, scheduled: Int)
+        case missing
+        case task(queue: String, created: Int64, status: TaskStatus, policy: Policy?, selecting: Bool,
+                  limiter: String, limit: Int64?)
+
+        func rank(for taskID: String?, in working: inout Working) -> Int {
+            guard let taskID, case let .task(_, _, .pending, policy, false, _, _) = self, policy?.running != false else { return 0 }
+            return working.queueOrder.rank(of: taskID)
+        }
+
+        init(_ taskID: String?, _ w: inout Working) {
+            guard let taskID else {
+                var stopped = 0, limited = 0, scheduled = 0
+                for queue in w.queues {
+                    if !queue.isRunning { stopped += 1 }
+                    if queue.speedLimitKbps > 0 { limited += 1 }
+                    if queue.scheduleEnabled { scheduled += 1 }
+                }
+                self = .environment(stopped: stopped, limited: limited, scheduled: scheduled)
+                return
+            }
+            guard let task = w.tasks[taskID] else { self = .missing; return }
+            func queue(_ id: String) -> TaskQueue? {
+                id.isEmpty ? nil : w.queues.first { $0.queueId == id }
+            }
+            let owner = queue(task.queueId)
+            let policy = owner.map {
+                Policy(running: $0.isRunning, scheduled: $0.scheduleEnabled, concurrent: $0.maxConcurrent)
+            }
+            // 移队不重建下载器；只在下载中使用实际绑定，调度策略仍来自当前队列。
+            let binding = task.status == .downloading ? w.runtime[taskID]?.diagnosticLimiterQueueId : nil
+            let limiter = binding ?? task.queueId
+            let bound = limiter == task.queueId ? owner : queue(limiter)
+            let selecting = w.selections.contains { $0.taskId == taskID }
+            self = .task(queue: task.queueId, created: task.createdAt, status: task.status, policy: policy,
+                         selecting: selecting, limiter: limiter, limit: bound?.speedLimitKbps)
+        }
+    }
+
+    fileprivate init(store: HostStore, taskID: String?, working: inout Working) {
+        self.store = store
+        self.taskID = taskID
+        let initial = Projection(taskID, &working)
+        projection = initial
+        rank = initial.rank(for: taskID, in: &working)
+    }
+
+    fileprivate func update(_ working: inout Working) {
+        let next = Projection(taskID, &working)
+        let nextRank = next.rank(for: taskID, in: &working)
+        if next != projection || (!scheduled && rank != nextRank) { generation &+= 1 }
+        projection = next
+        rank = nextRank
     }
 }
 
@@ -391,7 +524,13 @@ private struct Working {
         for task in s.tasks { upsert(task) }
         tasksLoading = s.tasksLoading
         taskTotal = s.tasksLoading ? s.taskTotal : 0
-        runtime = s.runtime.filter { tasks[$0.key]?.status.retainsRuntime == true }
+        if s.daemonConnected {
+            for (id, var sample) in s.runtime {
+                guard let status = tasks[id]?.status, status.retainsRuntime else { continue }
+                if !status.isActive { sample.diagnosticLimiterQueueId = nil }
+                runtime[id] = sample
+            }
+        }
         queues = s.queues
         queueEntries = s.queueOrder
         groups = s.groups
@@ -408,7 +547,6 @@ private struct Working {
         history = previous.history
         // 载入期间的空任务表不是「任务都被删了」：保留速度曲线，载入完成的快照再按真实任务表裁剪。
         taskHistory = s.tasksLoading ? previous.taskHistory : previous.taskHistory.filter { tasks[$0.key] != nil }
-        if !s.daemonConnected { runtime.removeAll() }
     }
 
     mutating func upsert(_ task: DownloadTask) {

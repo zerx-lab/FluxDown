@@ -309,6 +309,8 @@ pub const DAEMON_DIAGNOSTICS_PREPARE_LOG_EXPORT: &str = "daemon.diagnostics.prep
 /// Doctor 动态探测：在 daemon 进程内真实写入各下载目录 / 数据目录并运行外部组件，
 /// 验证下载链路实际拥有的权限（agent 只读配置判断不出 TCC、只读挂载、隔离属性等）。
 pub const DAEMON_DIAGNOSTICS_PROBE: &str = "daemon.diagnostics.probe";
+/// Local agent only: pin, consume or release a one-use directory check.
+pub const DAEMON_DIAGNOSTICS_DIRECTORY: &str = "daemon.diagnostics.directory";
 /// Doctor 修复：补上托管组件（daemon 数据目录内）缺失的执行权限并重新探测，返回 `ComponentProbeDto`。
 pub const DAEMON_DIAGNOSTICS_FIX_COMPONENT: &str = "daemon.diagnostics.fixComponent";
 pub const DAEMON_MIGRATION_LINK_EXPORT: &str = "daemon.migration.linkExport";
@@ -563,6 +565,10 @@ pub const AGENT_DIAGNOSTICS_RUN: &str = "agent.diagnostics.run";
 pub const AGENT_DIAGNOSTICS_REPAIR: &str = "agent.diagnostics.repair";
 pub const AGENT_DIAGNOSTICS_LOG_PATHS: &str = "agent.diagnostics.logPaths";
 pub const AGENT_DIAGNOSTICS_EXPORT_LOGS: &str = "agent.diagnostics.exportLogs";
+pub const AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT: &str = "agent.downloadDiagnostics.snapshot";
+pub const AGENT_DOWNLOAD_DIAGNOSTICS_PLAN: &str = "agent.downloadDiagnostics.plan";
+pub const AGENT_DOWNLOAD_DIAGNOSTICS_RUN: &str = "agent.downloadDiagnostics.run";
+pub const AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL: &str = "agent.downloadDiagnostics.cancel";
 /// 检查渠道最新版本：`{channel?}` → `UpdateStatusDto`（同时经 `UpdateChanged` 推送）。
 pub const AGENT_UPDATE_CHECK: &str = "agent.update.check";
 /// 后台下载并校验更新包（幂等）；不可一键更新时拒绝（`Unsupported`）。
@@ -596,6 +602,7 @@ pub const CAPABILITY_DAEMON_FILES: &str = "daemon.files";
 /// The host exposes `daemon.task.createFromTorrent`, directly or through the agent gateway.
 pub const CAPABILITY_DAEMON_CREATE_FROM_TORRENT: &str = "daemon.createFromTorrent";
 pub const CAPABILITY_AGENT_GATEWAY: &str = "agent.gateway";
+pub const CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS: &str = "agent.downloadDiagnostics";
 pub const CAPABILITY_AGENT_AUTH: &str = "agent.auth";
 pub const CAPABILITY_AGENT_SYNC: &str = "agent.sync";
 pub const CAPABILITY_AGENT_REMOTE_TASKS: &str = "agent.remoteTasks";
@@ -794,6 +801,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_DIAGNOSTICS_DESCRIBE,
     DAEMON_DIAGNOSTICS_PREPARE_LOG_EXPORT,
     DAEMON_DIAGNOSTICS_PROBE,
+    DAEMON_DIAGNOSTICS_DIRECTORY,
     DAEMON_DIAGNOSTICS_FIX_COMPONENT,
     DAEMON_MIGRATION_LINK_EXPORT,
     DAEMON_MIGRATION_LINK_ACK,
@@ -944,6 +952,10 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_DIAGNOSTICS_REPAIR,
     AGENT_DIAGNOSTICS_LOG_PATHS,
     AGENT_DIAGNOSTICS_EXPORT_LOGS,
+    AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT,
+    AGENT_DOWNLOAD_DIAGNOSTICS_PLAN,
+    AGENT_DOWNLOAD_DIAGNOSTICS_RUN,
+    AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL,
     AGENT_UPDATE_CHECK,
     AGENT_UPDATE_DOWNLOAD,
     AGENT_UPDATE_INSTALL,
@@ -989,6 +1001,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_FS_LIST,
     DAEMON_FS_DEFAULT_FILE_EXISTS,
     DAEMON_DIAGNOSTICS_PROBE,
+    DAEMON_DIAGNOSTICS_DIRECTORY,
     DAEMON_DIAGNOSTICS_FIX_COMPONENT,
     DAEMON_TASK_VERIFY,
     DAEMON_TASK_HASH,
@@ -1017,6 +1030,7 @@ pub const CANCELLABLE_DAEMON_METHODS: &[&str] = &[
     DAEMON_LINK_PROBE,
     DAEMON_CONFIG_PROXY_TEST,
     DAEMON_DIAGNOSTICS_PROBE,
+    DAEMON_DIAGNOSTICS_DIRECTORY,
 ];
 
 /// 是否属于 [`CANCELLABLE_DAEMON_METHODS`]。

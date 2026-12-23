@@ -10,6 +10,8 @@
 
 ## 引擎：下载与分段
 
+- **目录探测由下载进程执行**：agent 与 daemon 的目录权限可能不同。`native/daemon/src/directory_check.rs` 用一次性句柄核对确认前后目录身份；内置诊断的结构化 `Report` / `Finding` 是后续解读的扩展边界，不自带第三方服务。
+
 另见 AGENTS.md §4：anyhow 错误一律 `{e:#}`、pg 字节列必须 `BIGINT`、一个 data_dir 只有一个引擎写入者、RSS 无人值守链路、宿主下载走统一出口。
 - **RSS 恢复补检按站点排队（#1439）**：启动可读到偏旧的上次检查时间，唤醒也可能发现多条同时到期。共用站点名额并按最早到期补检，抓取结束后至少等 1 秒再派发同站请求。等待中的订阅在派发时读取当前配置 → `native/engine/src/rss/mod.rs::RssManager::tick`。
 - **逐任务「重命名」必须撤销全局覆盖授权**：只写 `exists_decision=rename` 不够，恢复路径还得生成 `OverwritePolicy::Never`，否则序幕和最终占名仍可能覆盖原文件 → `native/engine/src/download_manager.rs`。
@@ -86,6 +88,8 @@
 ## BT / eD2K
 
 另见 AGENTS.md §4：BT 判定只认 `magnet:` 与 `torrent-file://`、「复制链接」读 `origin_url`、`dht.json` 撞端口排除区间。
+
+- **诊断里的节点数不是种子完整性证据**：`native/engine/src/ed2k/mod.rs` 也上报 `connected_peers`，仅凭该值不能认定是 BT；`native/agent/src/gateway/download_diagnostics/facts.rs::runtime` 的 `nearTaskLimit` 比较的是普通单任务接收上限，不是 BT 配置。显示速率向下取整，不能用零速率替代 `noProgress`。
 
 - **BT 内部摘挂不能清手动 HTTP 源登记**：文件选择窗改保存目录时，同一 worker 直接重进下载，不再经 manager 从 DB 登记；`SharedBtSession::delete_task` 只摘句柄，永久删除任务才清登记。应用已保存来源与发布句柄须与用户添加互斥，否则容量拒绝会被当成已应用 → `bt_downloader.rs::{store_handle,save_web_seed}`。
 - **BT 磁盘续种不经过普通下载登记**：新会话从本地已完成数据恢复时，`DownloadManager::spawn_reseed_from_disk` 必须在挂载前复用 `register_bt_web_seeds`；否则详情会将未加载的已保存来源误报为拒绝。已有来源的重复添加也必须补回会话登记。

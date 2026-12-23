@@ -8,18 +8,18 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -28,12 +28,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.repeatOnLifecycle
 import com.fluxdown.app.R
-import com.fluxdown.app.actions.LocalTaskActions
+import com.fluxdown.app.nav.DiagnosticScope
+import com.fluxdown.app.nav.Route
+import com.fluxdown.app.feature.devices.localizedName
+import com.fluxdown.app.feature.settings.LocalSettingsFocus
+import com.fluxdown.app.ui.friendlyLocalPath
+import com.fluxdown.app.ui.rememberLocalNetworkAccess
+import com.fluxdown.core.model.HostRef
+import com.fluxdown.core.protocol.HostNotice
 import com.fluxdown.app.feature.settings.SettingRowBox
 import com.fluxdown.app.feature.settings.SettingsCtx
 import com.fluxdown.app.feature.settings.SettingsEntry
@@ -47,6 +51,8 @@ import com.fluxdown.app.nav.LocalNavigator
 import com.fluxdown.app.nav.SettingsPage
 import com.fluxdown.app.shell.LocalAppContainer
 import com.fluxdown.app.shell.hostState
+import com.fluxdown.core.protocol.DiagnosticQueueWatch
+import com.fluxdown.core.protocol.downloadContext
 import com.fluxdown.core.protocol.DiagnosticCheckDto
 import com.fluxdown.core.protocol.DiagnosticLevel
 import com.fluxdown.core.protocol.DiagnosticsLogic
@@ -60,7 +66,6 @@ import com.fluxdown.fluxui.controls.FluxKeyValue
 import com.fluxdown.fluxui.controls.FluxTag
 import com.fluxdown.fluxui.controls.GlassSection
 import com.fluxdown.fluxui.controls.Tone
-import com.fluxdown.fluxui.feedback.FluxSpinner
 import com.fluxdown.fluxui.icons.FluxIcon
 import com.fluxdown.fluxui.icons.FluxIcons
 import com.fluxdown.fluxui.material.rememberFlowInGate
@@ -69,7 +74,7 @@ import com.fluxdown.fluxui.overlay.LocalFluxOverlays
 import com.fluxdown.fluxui.theme.FluxText
 import com.fluxdown.fluxui.theme.FluxTheme
 import com.fluxdown.core.store.Connection
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -82,102 +87,141 @@ private const val DEVICE_KEY = "device"
 private const val HOST_KEY = "host"
 private const val ENV_KEY = "env"
 
-/**
- * S13 · 诊断：汇总 + 运行诊断 / 复制 / 分享报告，「此设备」检查、「下载主机」检查（`agent.diagnostics.run`）、
- * 主机环境信息与日志工具。设备检查进页面 / 回到前台即自动运行（快，纯本地）；
- * 主机诊断慢（≈60 s）：行内进度，页面其余部分照常可用。
- */
 @Composable
 internal fun DiagnosticsPage() {
     val nav = LocalNavigator.current
-    val context = LocalContext.current
+    val route = (nav.top as? Route.Settings)?.takeIf { it.page == SettingsPage.Diagnostics } ?: return
     val container = LocalAppContainer.current
-    val overlays = LocalFluxOverlays.current
-    val actions = LocalTaskActions.current
-    val scope = rememberCoroutineScope()
-    val owner = LocalLifecycleOwner.current
-    val hostState = hostState()
-    val connection by remember { derivedStateOf { hostState.value.connection } }
-    val live = connection == Connection.Live
-    val hostRef by container.host.collectAsStateWithLifecycle()
-
-    val ctx = rememberSettingsCtx { }
-    val model = remember(context, container) { DiagnosticsModel(context, container) }
-    val logModel = rememberLogExportModel()
-    val ui = remember(overlays, actions) {
-        DiagnosticsUi(toast = { text, kind -> overlays.toast(text, kind) }, errorText = { actions.errorText(it) })
+    val origin by container.downloadOrigin.collectAsStateWithLifecycle()
+    val owner = origin?.session ?: container.session
+    val selected = route.diagnosticScope?.takeIf { it.owner === owner }
+    val taskId = selected?.taskId
+    val state = hostState()
+    val generation by remember(taskId) { derivedStateOf { state.value.downloadContext(taskId) } }
+    var revocation by remember(owner) { mutableIntStateOf(0) }
+    LaunchedEffect(owner) {
+        nav.bindDiagnostics(route, owner)
+        container.store.notices.collect { if (it.name == HostNotice.sessionRevoked) revocation++ }
     }
-    val gate = rememberFlowInGate()
-    val copiedText = str(R.string.doctorCopied)
-    val shareTitle = str(R.string.mobileDiagShareReport)
-    val noSettings = str(R.string.mobileNoSettingsApp)
-
-    // 进入页面 / 从系统设置改完权限回来 / 引擎连接状态变化：设备检查自动刷新。
-    LaunchedEffect(owner, connection) {
-        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { model.refreshDevice(ui) }
-    }
-    // 清掉上次日志导出遗留的旧临时文件。
-    LaunchedEffect(Unit) { withContext(Dispatchers.IO) { cleanStaleExports(context) } }
-    // 切换主机：旧主机的报告不再显示（标题已是新主机名），其修复目标也不能发给新会话。
-    LaunchedEffect(hostRef.id) { model.resetForHost(hostRef.id) }
-
-    Box(Modifier.fillMaxSize()) {
-        SettingsPageFrame(title = str(R.string.settingsCatDoctor), onBack = { nav.pop() }) {
+    val networkPermission = rememberLocalNetworkAccess()
+    val queues = remember(owner, selected, generation, revocation) { DiagnosticQueueWatch(taskId) }
+    DisposableEffect(queues) { onDispose(container.store.watchDiagnosticQueues(queues)) }
+    val queueRevision by queues.revision.collectAsStateWithLifecycle()
+    key(owner, selected, generation, revocation, queueRevision) {
+        val context = LocalContext.current
+        val scope = rememberCoroutineScope()
+        val bound = generation
+        val issued = revocation
+        val issuedQueues = queueRevision
+        val current: () -> Boolean = remember {
+            {
+                nav.top === route && container.session === owner && revocation == issued && queues.revision.value == issuedQueues &&
+                    route.diagnosticScope === selected && container.store.state.value.downloadContext(taskId) == bound
+            }
+        }
+        val model = remember(context) { DiagnosticsModel(context, container, owner, scope, taskId, queues, current) }
+        val live = bound.connection == Connection.Live
+        val supported = bound.supported
+        val loading = bound.loading && taskId != null
+        val missing = live && !loading && selected != null && (selected.removed || bound.created != selected.createdAt)
+        LaunchedEffect(missing) { if (missing) selected?.removed = true }
+        val ready = live && supported && !missing && !loading
+        LaunchedEffect(model, ready) { if (ready) model.refresh() }
+        DisposableEffect(model) {
+            onDispose {
+                selected?.conflict = null
+                model.dispose()
+            }
+        }
+        LaunchedEffect(model.plan) {
+            if (model.plan != null) {
+                delay(60_000)
+                if (!model.busy) model.cancel(expired = true)
+            }
+        }
+        DiagnosticDialogs(model, bound, current)
+        val gate = rememberFlowInGate()
+        val ctx = rememberSettingsCtx { }
+        val hostRef by container.host.collectAsStateWithLifecycle()
+        val overlays = LocalFluxOverlays.current
+        val noSettings = str(R.string.mobileNoSettingsApp)
+        val copiedText = str(R.string.doctorCopied)
+        val shareTitle = str(R.string.mobileDiagShareReport)
+        val focus = LocalSettingsFocus.current
+        var logs by remember { mutableStateOf(focus.pendingItemKey == LOGS_ITEM_KEY) }
+        val logModel = rememberLogExportModel()
+        val hostName = hostRef.localizedName()
+        val legacyMessage = str(if (live) R.string.androidDiagLegacyPrompt else R.string.androidDiagPhonePrompt, "host" to hostName)
+        val legacyTitle = str(R.string.androidDiagOther)
+        fun environment() {
+            if (current() && !model.isBusy) model.prompt = DiagnosticPrompt(legacyTitle, legacyMessage, model::runEnvironment)
+        }
+        SettingsPageFrame(title = str(R.string.downloadDiagTitle), onBack = { nav.pop() }) {
             var index = 0
             flowItem(index++, gate, SUMMARY_KEY) {
-                GlassSection(title = str(R.string.doctorTitle), footer = str(R.string.mobileDiagDesc)) {
-                    row {
-                        SettingRowBox(ctx, "diagnostics.summary", null) { SummaryContent(model) }
+                DownloadPanel(
+                    model, hostName, bound, live, missing,
+                    onPick = { task ->
+                        if (current()) route.diagnosticScope = task?.let { DiagnosticScope(owner, it.taskId, it.createdAt) }
+                    },
+                    current = current,
+                    onReconnect = {
+                        if (current()) scope.launch {
+                            if (hostRef is HostRef.Remote) networkPermission.ensure()
+                            if (current() && container.reconnectHost(owner).isFailure && current()) {
+                                overlays.toast(context.str(R.string.androidDiagOffline), FluxToastKind.Error)
+                            }
+                        }
+                    },
+                )
+            }
+            model.report?.takeIf { it.summary.isNotEmpty() }?.let { report ->
+                flowItem(index++, gate, "preview") {
+                    GlassSection {
+                        row { FluxActionRow(str(R.string.androidDiagPreview), { model.preview = !model.preview }, enabled = !model.isBusy) }
+                        if (model.preview) {
+                            custom(padded = true) { FluxText(report.summary, style = FluxTheme.type.mono) }
+                            row {
+                                SettingRowBox(ctx, "diagnostics.copy", null) {
+                                    FluxActionRow(str(R.string.doctorCopyReport), {
+                                        if (current() && report === model.report && !model.isBusy) {
+                                            copyText(context, report.summary)
+                                            overlays.toast(copiedText, FluxToastKind.Success)
+                                        }
+                                    }, icon = FluxIcons.Copy)
+                                }
+                            }
+                            row {
+                                SettingRowBox(ctx, "diagnostics.share", null) {
+                                    FluxActionRow(shareTitle, {
+                                        if (current() && report === model.report && !model.isBusy) shareText(context, report.summary, shareTitle)
+                                    }, icon = FluxIcons.Share2)
+                                }
+                            }
+                        }
                     }
+                }
+            }
+            flowItem(index++, gate, "environment") {
+                GlassSection(title = legacyTitle, footer = str(R.string.mobileDiagDesc)) {
+                    if (model.hasRun) row { SummaryContent(model) }
                     row {
                         SettingRowBox(ctx, "diagnostics.run", null) {
                             FluxActionRow(
                                 title = str(if (model.isRunning) R.string.doctorRunning else R.string.doctorRun),
-                                onClick = { scope.launch { model.run(ui) } },
+                                onClick = ::environment,
                                 icon = FluxIcons.Stethoscope,
                                 loading = model.isRunning,
-                                enabled = !model.isBusy || model.isRunning,
-                            )
-                        }
-                    }
-                    row {
-                        SettingRowBox(ctx, "diagnostics.copy", null) {
-                            FluxActionRow(
-                                title = str(R.string.doctorCopyReport),
-                                onClick = {
-                                    copyText(context, model.reportText())
-                                    overlays.toast(copiedText, FluxToastKind.Success)
-                                },
-                                icon = FluxIcons.Copy,
-                                tone = Tone.Neutral,
-                                enabled = model.device != null,
-                            )
-                        }
-                    }
-                    row {
-                        SettingRowBox(ctx, "diagnostics.share", null) {
-                            FluxActionRow(
-                                title = str(R.string.mobileDiagShareReport),
-                                onClick = { shareText(context, model.reportText(), shareTitle) },
-                                icon = FluxIcons.Share2,
-                                tone = Tone.Neutral,
-                                enabled = model.device != null,
+                                enabled = !model.isBusy,
                             )
                         }
                     }
                 }
             }
-            flowItem(index++, gate, DEVICE_KEY) {
-                GlassSection(title = str(R.string.mobileDiagSectionDevice)) {
-                    val checks = model.device
-                    if (checks == null) {
-                        custom(padded = true) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                FluxSpinner(size = 18.dp, label = str(R.string.doctorRunning))
-                                FluxText(str(R.string.doctorRunning), style = FluxTheme.type.sm, color = FluxTheme.colors.inkMuted)
-                            }
-                        }
-                    } else {
+            val checks = model.device
+            if (checks != null) {
+                flowItem(index++, gate, DEVICE_KEY) {
+                    GlassSection(title = str(R.string.mobileDiagSectionDevice)) {
                         for (check in checks) {
                             row {
                                 val resolved = context.resolve(check)
@@ -203,39 +247,24 @@ internal fun DiagnosticsPage() {
                     }
                 }
             }
-            flowItem(index++, gate, HOST_KEY) {
-                GlassSection(title = str(R.string.mobileDiagSectionHost, "name" to hostRef.displayName)) {
-                    val report = model.host
-                    if (report != null) {
-                        if (report.checks.isEmpty()) {
-                            custom(padded = true) {
-                                StatusLine(FluxIcons.CircleCheck, FluxTheme.colors.mintText, str(R.string.doctorAllHealthy))
-                            }
-                        }
+            model.host?.let { report ->
+                flowItem(index++, gate, HOST_KEY) {
+                    GlassSection(title = str(R.string.mobileDiagSectionHost, "name" to hostName)) {
+                        if (report.checks.isEmpty()) custom(padded = true) { FluxText(str(R.string.downloadDiagUnknown)) }
                         report.checks.forEachIndexed { i, check ->
                             val tag = DiagnosticsLogic.repairTag(i, check)
-                            row {
-                                HostCheckRow(ctx, model, ui, check, tag, live, scope)
-                            }
-                        }
-                    } else if (live) {
-                        custom(padded = true) {
-                            FluxText(str(R.string.mobileDiagHostNotRun), style = FluxTheme.type.sm, color = FluxTheme.colors.inkMuted)
-                        }
-                    }
-                    if (!live) {
-                        custom(padded = true) {
-                            StatusLine(FluxIcons.WifiOff, FluxTheme.colors.amberText, str(R.string.localServiceDisconnected))
+                            row { HostCheckRow(ctx, model, check, tag, live, hostName) }
                         }
                     }
                 }
-            }
-            model.host?.let { report ->
                 flowItem(index++, gate, ENV_KEY) {
                     GlassSection(title = str(R.string.doctorEnvTitle)) {
                         row { FluxKeyValue(str(R.string.currentVersion), report.report.appVersion) }
                         row { FluxKeyValue(str(R.string.mobileDiagEnvPlatform), report.report.platform) }
-                        row { FluxKeyValue(str(R.string.doctorCheckDataDir), report.report.agentDataDir, mono = true) }
+                        row {
+                            val path = report.report.agentDataDir
+                            FluxKeyValue(str(R.string.doctorCheckDataDir), if (hostRef is HostRef.Local) friendlyLocalPath(context, path) else path, mono = true)
+                        }
                         report.env?.let { env ->
                             row {
                                 FluxKeyValue(
@@ -243,12 +272,21 @@ internal fun DiagnosticsPage() {
                                     "${env.service.serviceVersion} · ${model.counts(env)}",
                                 )
                             }
-                            row { FluxKeyValue(str(R.string.doctorCheckLogDir), env.logDir, mono = true) }
+                            row {
+                                FluxKeyValue(str(R.string.doctorCheckLogDir), if (hostRef is HostRef.Local) friendlyLocalPath(context, env.logDir) else env.logDir, mono = true)
+                            }
                         }
                     }
                 }
             }
-            flowItem(index, gate, LOGS_ITEM_KEY) { LogsSection(ctx, logModel, scope) }
+            flowItem(index, gate, LOGS_ITEM_KEY) {
+                if (logs) {
+                    LaunchedEffect(Unit) { withContext(Dispatchers.IO) { cleanStaleExports(context) } }
+                    LogsSection(ctx, logModel, scope)
+                } else {
+                    GlassSection { row { FluxActionRow(str(R.string.mobileLogsTitle), { logs = true }) } }
+                }
+            }
         }
     }
 }
@@ -257,12 +295,10 @@ internal fun DiagnosticsPage() {
 private fun HostCheckRow(
     ctx: SettingsCtx,
     model: DiagnosticsModel,
-    ui: DiagnosticsUi,
     check: DiagnosticCheckDto,
     tag: String,
     live: Boolean,
-    /** 页面级作用域：修复 + 重新诊断耗时长，行所在的 lazy item 滚出视口被销毁时不能随之取消。 */
-    scope: CoroutineScope,
+    hostName: String,
 ) {
     val context = LocalContext.current
     SettingRowBox(ctx, "diagnostics.host.$tag", null) {
@@ -275,7 +311,13 @@ private fun HostCheckRow(
             repairTitle = context.repairLabel(check),
             repairBusy = model.repairingTag == tag,
             repairEnabled = !model.isBusy && live,
-            onRepair = { scope.launch { model.repair(check, tag, ui) } },
+            onRepair = {
+                val title = context.repairLabel(check)
+                if (title != null && !model.isBusy) {
+                    val message = context.str(R.string.androidDiagRepairPrompt, "host" to hostName)
+                    model.prompt = DiagnosticPrompt(title, "$message\n${check.target}") { model.repair(check, tag) }
+                }
+            },
         )
     }
 }
@@ -288,17 +330,17 @@ private fun SummaryContent(model: DiagnosticsModel) {
     val t = FluxTheme.type
     val issues = model.issueCount
     val icon = when {
-        !model.hasRun -> FluxIcons.Stethoscope
+        model.host?.checks.isNullOrEmpty() -> FluxIcons.Stethoscope
         issues == 0 -> FluxIcons.BadgeCheck
         else -> FluxIcons.TriangleAlert
     }
     val tint = when {
-        !model.hasRun -> c.inkMuted
+        model.host?.checks.isNullOrEmpty() -> c.inkMuted
         issues == 0 -> c.mintText
         else -> c.amberText
     }
     val text = when {
-        !model.hasRun -> str(R.string.doctorNeverRun)
+        model.host?.checks.isNullOrEmpty() -> str(R.string.downloadDiagUnknown)
         issues == 0 -> str(R.string.doctorAllHealthy)
         else -> str(R.string.doctorIssuesFound, "n" to issues)
     }
@@ -315,14 +357,6 @@ private fun SummaryContent(model: DiagnosticsModel) {
             FluxText(text, style = t.weight(t.body, 600), color = c.ink)
             if (lastRun != null) FluxText(lastRun, style = t.sm, color = c.inkMuted)
         }
-    }
-}
-
-@Composable
-private fun StatusLine(icon: androidx.compose.ui.graphics.vector.ImageVector, tint: androidx.compose.ui.graphics.Color, text: String) {
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        FluxIcon(icon, null, size = 18.dp, tint = tint)
-        FluxText(text, style = FluxTheme.type.sm, color = FluxTheme.colors.ink)
     }
 }
 
@@ -352,13 +386,13 @@ private fun DiagnosticsCheckRow(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 FluxText(title, style = t.weight(t.body, 450), color = c.ink)
                 if (subtitle != null) {
-                    SelectionContainer { FluxText(subtitle, style = t.mono, color = c.inkMuted) }
+                    FluxText(subtitle, style = t.mono, color = c.inkMuted)
                 }
             }
             LevelTag(level)
         }
         if (detail.isNotEmpty()) {
-            SelectionContainer { FluxText(detail, style = t.sm, color = c.inkMuted) }
+            FluxText(detail, style = t.sm, color = c.inkMuted)
         }
         if (hint.isNotEmpty()) {
             Row(
@@ -440,14 +474,15 @@ private fun deviceRowId(id: MobileCheckId): String = "diagnostics.device.${id.wi
 /** 设置搜索索引：运行 / 复制报告、各设备检查、日志行（主机检查项取决于运行结果，不入索引）。 */
 internal fun diagnosticsSearchEntries(ctx: SettingsSearchContext): List<SettingsEntry> {
     val page = SettingsPage.Diagnostics
-    val name = ctx.str(R.string.settingsCatDoctor)
+    val name = ctx.str(R.string.downloadDiagTitle)
     val entries = ArrayList<SettingsEntry>()
-    entries += ctx.entry("diagnostics.run", page, SUMMARY_KEY, R.string.doctorRun, R.string.mobileDiagDesc, name, FluxIcons.Stethoscope)
+    entries += ctx.entry("diagnostics.quick", page, SUMMARY_KEY, R.string.downloadDiagQuick, R.string.androidDiagDescription, name, FluxIcons.Stethoscope)
+    entries += ctx.entry("diagnostics.run", page, "environment", R.string.doctorRun, R.string.mobileDiagDesc, name, FluxIcons.Stethoscope)
     entries += ctx.entry("diagnostics.copy", page, SUMMARY_KEY, R.string.doctorCopyReport, null, name, FluxIcons.Stethoscope)
     entries += ctx.entry("diagnostics.share", page, SUMMARY_KEY, R.string.mobileDiagShareReport, null, name, FluxIcons.Stethoscope)
     val device = "$name › ${ctx.str(R.string.mobileDiagSectionDevice)}"
     for (id in MobileCheckId.entries) {
-        entries += ctx.entry(deviceRowId(id), page, DEVICE_KEY, id.titleRes(), null, device, FluxIcons.Smartphone)
+        entries += ctx.entry(deviceRowId(id), page, "environment", id.titleRes(), null, device, FluxIcons.Smartphone)
     }
     entries += logSearchEntries(ctx, page, "$name › ${ctx.str(R.string.mobileLogsTitle)}")
     return entries

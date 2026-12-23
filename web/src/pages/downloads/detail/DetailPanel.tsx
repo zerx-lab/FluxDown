@@ -1,4 +1,5 @@
-import { File, PanelBottom, PanelRight, X } from 'lucide-react'
+import { File, PanelBottom, PanelRight, Stethoscope, X } from 'lucide-react'
+import { useDiagnose } from '../dialogs/useDiagnose'
 import { useState } from 'react'
 import { useT } from '../../../i18n'
 import { Button, Icon, SegmentedTabs, Tooltip } from '../../../ui'
@@ -25,6 +26,7 @@ import type { DownloadTaskView } from '../model/task'
 type DetailTab = string
 
 function TaskDetail({ view }: { view: DownloadTaskView }) {
+  const diagnose = useDiagnose()
   const t = useT()
   const [tab, setTab] = useState<DetailTab>('general')
   const isBt = view.protocol === 'bt'
@@ -63,6 +65,9 @@ function TaskDetail({ view }: { view: DownloadTaskView }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 items-center gap-2 px-3 pt-3">
+        <Button iconOnly variant="ghost" aria-label={t('downloadDiagTitle')} title={t('downloadDiagTitle')} onClick={() => diagnose(view.taskId)}>
+          <Icon icon={Stethoscope} />
+        </Button>
         <SegmentedTabs items={items} value={active} onValueChange={setTab} />
       </div>
       <div className="view-viewport min-h-0 flex-1 overflow-auto p-3">

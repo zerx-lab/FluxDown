@@ -15,6 +15,7 @@ pub mod coalesce;
 pub mod daemon;
 pub mod daemon_config;
 mod digest;
+pub mod download_diagnostics;
 pub mod error;
 pub mod event;
 #[path = "../../file_name.rs"]

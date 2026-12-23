@@ -217,6 +217,13 @@ class AppContainer(context: Context) {
         }
     }
 
+    /** Retry only the disconnected session which presented the reconnect action. */
+    internal suspend fun reconnectHost(expected: HostSession): Result<Unit> = switchLock.withLock {
+        if (session !== expected || store.state.value.connection == Connection.Live) return@withLock Result.success(Unit)
+        val ref = _host.value
+        openOrFail(ref).map { adopt(ref, it) }
+    }
+
     private suspend fun reopenIfCurrent(ref: HostRef.Remote) = switchLock.withLock {
         if (_host.value.id == ref.id) openOrFail(ref).onSuccess { adopt(ref, it) }
     }

@@ -57,6 +57,7 @@ pub mod credential_scope;
 pub mod dash_downloader;
 pub mod data_dir;
 pub mod db;
+mod diagnostic_windows;
 pub mod disk_space;
 pub mod download_manager;
 pub mod downloader;

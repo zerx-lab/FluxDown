@@ -1,6 +1,7 @@
 // 对话框宿主的内部状态：模块级 store（任何位置都可 `openXxx()`），`DownloadDialogsHost` 订阅渲染。
 
 import { useSyncExternalStore } from 'react'
+import type { SelectionRequestDto } from '../../../lib/rpc'
 import { submitTorrentFiles } from './torrents'
 
 /** 已并入过「新建下载」表单的外部捕获事务 id：避免关闭后（忽略失败时）反复弹出。 */
@@ -26,7 +27,13 @@ export interface NewDownloadSession {
   injections: { id: number; urls: string[]; torrentFiles: File[] }[]
 }
 
+interface SelectionFocus {
+  request: SelectionRequestDto
+  current: () => boolean
+}
+
 export interface DialogsState {
+  focusedSelection: (SelectionFocus & { nonce: number }) | null
   newDownload: NewDownloadSession | null
   queueManager: { queueId?: string; nonce: number } | null
   groupDetail: string | null
@@ -43,6 +50,7 @@ export interface DialogsState {
 }
 
 let state: DialogsState = {
+  focusedSelection: null,
   newDownload: null,
   queueManager: null,
   groupDetail: null,
@@ -108,6 +116,18 @@ export function openNewDownload(options: NewDownloadOptions = {}): void {
 
 export function closeNewDownload(): void {
   publish({ newDownload: null })
+}
+
+export function focusSelection(target: SelectionFocus | null) {
+  publish({ focusedSelection: target && { ...target, nonce: ++counter } })
+}
+
+/** 旧对话框的关闭或回答回执不能结束后来重新打开的会话。 */
+export function clearSelectionFocus(requestId: string, nonce: number): boolean {
+  const focus = state.focusedSelection
+  if (!focus || focus.request.requestId !== requestId || focus.nonce !== nonce) return false
+  focusSelection(null)
+  return true
 }
 
 export function openQueueManager(queueId?: string): void {

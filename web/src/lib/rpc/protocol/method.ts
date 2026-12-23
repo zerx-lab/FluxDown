@@ -204,6 +204,7 @@ export const METHOD = {
   DAEMON_DIAGNOSTICS_PREPARE_LOG_EXPORT: 'daemon.diagnostics.prepareLogExport',
   /** agent Doctor 专用：daemon 内真实写入下载 / 数据目录并运行外部组件。 */
   DAEMON_DIAGNOSTICS_PROBE: 'daemon.diagnostics.probe',
+  DAEMON_DIAGNOSTICS_DIRECTORY: 'daemon.diagnostics.directory',
   /** agent Doctor 专用：补上托管组件缺失的执行权限并重新探测。 */
   DAEMON_DIAGNOSTICS_FIX_COMPONENT: 'daemon.diagnostics.fixComponent',
   DAEMON_MIGRATION_LINK_EXPORT: 'daemon.migration.linkExport',
@@ -331,6 +332,10 @@ export const METHOD = {
   AGENT_CAPTURE_PREVIEW: 'agent.capture.preview',
   AGENT_CAPTURE_CREATE_GROUP: 'agent.capture.createGroup',
   AGENT_PLUGIN_INSTALL_FILE: 'agent.plugin.installFile',
+  AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT: 'agent.downloadDiagnostics.snapshot',
+  AGENT_DOWNLOAD_DIAGNOSTICS_PLAN: 'agent.downloadDiagnostics.plan',
+  AGENT_DOWNLOAD_DIAGNOSTICS_RUN: 'agent.downloadDiagnostics.run',
+  AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL: 'agent.downloadDiagnostics.cancel',
   AGENT_DIAGNOSTICS_RUN: 'agent.diagnostics.run',
   AGENT_DIAGNOSTICS_REPAIR: 'agent.diagnostics.repair',
   AGENT_DIAGNOSTICS_LOG_PATHS: 'agent.diagnostics.logPaths',
@@ -391,6 +396,7 @@ export const CAPABILITY_DAEMON_SELECTIONS = 'daemon.selections';
 export const CAPABILITY_DAEMON_FILES = 'daemon.files';
 export const CAPABILITY_DAEMON_CREATE_FROM_TORRENT = 'daemon.createFromTorrent';
 export const CAPABILITY_AGENT_GATEWAY = 'agent.gateway';
+export const CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS = 'agent.downloadDiagnostics';
 export const CAPABILITY_AGENT_AUTH = 'agent.auth';
 export const CAPABILITY_AGENT_SYNC = 'agent.sync';
 export const CAPABILITY_AGENT_REMOTE_TASKS = 'agent.remoteTasks';

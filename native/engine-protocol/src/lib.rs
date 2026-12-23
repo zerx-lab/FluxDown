@@ -199,6 +199,12 @@ pub fn task_runtime_to_dto(
             .hls_fragments
             .map(|(written, total)| HlsFragmentProgress { written, total }),
         source_bytes: runtime.source_bytes.map(source_bytes_to_dto),
+        diagnostic_rates: runtime.diagnostic_rates,
+        diagnostic_received: runtime.diagnostic_received,
+        diagnostic_write_stalled: runtime.diagnostic_write_stalled,
+        diagnostic_no_progress: runtime.diagnostic_no_progress,
+        diagnostic_near_limit_bps: runtime.diagnostic_near_limit_bps,
+        diagnostic_limiter_queue_id: runtime.diagnostic_limiter_queue_id,
     }
 }
 

@@ -142,6 +142,36 @@ mod tests {
     }
 
     #[test]
+    fn switching_volumes_never_broadcasts_the_previous_free_space() {
+        let hub = hub_with_save_dir("/a");
+        let change = |dir: &str| {
+            hub.publish_with_runtime_stats(DaemonEvent::ConfigChanged(DaemonConfigSnapshot {
+                revision: 2,
+                values: BTreeMap::from([("default_save_dir".into(), dir.into())]),
+            }));
+        };
+        hub.set_disk_free(Some("/a"), "/a".into(), Some(42));
+        change("/a");
+        assert_eq!(disk_free(&hub), Some(42));
+        let mut events = hub.subscribe();
+        change("/b");
+        events.try_recv().expect("config");
+        assert!(matches!(&events.try_recv().expect("stats").event,
+            ServiceEvent::Daemon(DaemonEvent::RuntimeStatsChanged(stats))
+                if stats.save_dir == "/b" && stats.disk_free_bytes.is_none()));
+        hub.set_disk_free(Some("/a"), "/a".into(), Some(43));
+        assert_eq!(disk_free(&hub), None);
+        hub.set_disk_free(Some("/b"), "/b".into(), Some(11));
+        assert_eq!(disk_free(&hub), Some(11));
+        change("");
+        assert_eq!(
+            hub.inspect(|s| s.runtime_stats.save_dir.clone()),
+            super::stats_save_dir(None)
+        );
+        assert_eq!(disk_free(&hub), None);
+    }
+
+    #[test]
     fn stale_probe_for_replaced_save_dir_is_dropped() {
         let dir = std::env::temp_dir().display().to_string();
         let hub = hub_with_save_dir(&dir);

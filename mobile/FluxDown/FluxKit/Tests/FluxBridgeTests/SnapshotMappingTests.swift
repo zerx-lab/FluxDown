@@ -19,7 +19,7 @@ struct SnapshotMappingTests {
             groups: [],
             stats: RuntimeStatsDto(
                 activeTasks: 0, pendingTasks: 0, totalDownloadBps: 0, totalUploadBps: 0,
-                diskFreeBytes: nil, saveDir: "", retryPendingTasks: 0
+                diskFreeBytes: nil, saveDir: "", retryPendingTasks: 0, downloadPolicyEpoch: 0
             ),
             priorityTaskId: nil,
             pendingSelections: [],
@@ -44,6 +44,35 @@ struct SnapshotMappingTests {
         let snapshot = dto(tasksLoading: false, taskTotal: 0).domain
         #expect(!snapshot.tasksLoading)
         #expect(snapshot.taskTotal == 0)
+    }
+
+    @MainActor
+    @Test func globalOnlySnapshotAndLegacySampleUseDifferentQueueLimits() {
+        var snapshot = dto(tasksLoading: false, taskTotal: 1)
+        var sample = TaskRuntimeDto(
+            taskId: "t", sampleSequence: 1, activeTransfers: 1, connectedPeers: nil,
+            totalBytes: 100, segments: [], hlsFragments: nil, diagnosticLimiterQueueId: ""
+        )
+        snapshot.runtime = [sample]
+        var state = snapshot.domain
+        state.tasks = [DownloadTask(taskId: "t", url: "https://example.com/f", fileName: "f", status: .downloading, queueId: "q")]
+        var queue = TaskQueue(queueId: "q", name: "Q")
+        state.queues = [queue]
+        let store = HostStore()
+        store.apply(.snapshot(state))
+        let watch = store.watchDiagnosticQueue(taskID: "t")
+        let global = watch.generation
+        queue.speedLimitKbps = 10
+        store.apply(.event(.queuesChanged([queue])))
+        #expect(watch.generation == global)
+        sample.sampleSequence = 2
+        sample.diagnosticLimiterQueueId = nil
+        store.apply(.event(.taskRuntimeChanged(sample.domain)))
+        let legacy = watch.generation
+        #expect(legacy != global)
+        queue.speedLimitKbps = 20
+        store.apply(.event(.queuesChanged([queue])))
+        #expect(watch.generation != legacy)
     }
 
     @Test func categoryMappingCarriesUrlPattern() {
