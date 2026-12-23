@@ -25,12 +25,14 @@ const RUN = `docker run -d --name fluxdown-server \\
   -v fluxdown-data:/data \\
   -v ./downloads:/root/Downloads \\
   --restart unless-stopped \\
+  --stop-timeout 100 \\
   ${IMAGE}`;
 const COMPOSE = `services:
   fluxdown-server:
     image: ${IMAGE}
     container_name: fluxdown-server
     restart: unless-stopped
+    stop_grace_period: 100s
     ports:
       - "17800:17800"
     volumes:

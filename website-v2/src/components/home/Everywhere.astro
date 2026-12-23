@@ -24,6 +24,7 @@ const tabs = [
     code: `docker run -d \\
   --name fluxdown-server \\
   --restart unless-stopped \\
+  --stop-timeout 100 \\
   -p 17800:17800 \\
   -v fluxdown-data:/data \\
   -v /path/to/downloads:/root/Downloads \\
