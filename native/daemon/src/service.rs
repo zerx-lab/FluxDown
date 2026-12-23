@@ -90,6 +90,8 @@ pub struct DaemonService {
     ytdlp_installing: AtomicBool,
     actor: DaemonActorHandle,
     demo_url: Option<String>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) drop_folder: Option<crate::drop_folder::Controller>,
     /// BT 防吸血宿主（`daemon.bt.guard.*`）；未接线时这些方法答 `unavailable`。
     #[cfg(feature = "bt")]
     bt_guard: Option<Arc<fluxdown_engine::bt_guard::BtGuardHost>>,
@@ -137,6 +139,8 @@ impl DaemonService {
             ytdlp_installing: AtomicBool::new(false),
             actor,
             demo_url: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            drop_folder: None,
             #[cfg(feature = "bt")]
             bt_guard: None,
             throttle_overrides: Mutex::new(HashMap::new()),
@@ -1027,6 +1031,47 @@ impl DaemonService {
                     delete_files: params.delete_files,
                 })
                 .await
+            }
+            method::DAEMON_DROP_FOLDER_STATUS
+            | method::DAEMON_DROP_FOLDER_RESCAN
+            | method::DAEMON_DROP_FOLDER_CONFIGURE
+            | method::DAEMON_DROP_FOLDER_RETRY => {
+                if method_name == method::DAEMON_DROP_FOLDER_STATUS && self.demo_url.is_some() {
+                    return to_value(fluxdown_protocol::DropFolderStatus {
+                        issue: "demo".into(),
+                        ..Default::default()
+                    });
+                }
+                self.demo_forbid("drop folder")?;
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if let Some(controller) = &self.drop_folder {
+                    let result = match method_name {
+                        method::DAEMON_DROP_FOLDER_STATUS => {
+                            controller.status(parse_optional_params(params)?).await
+                        }
+                        method::DAEMON_DROP_FOLDER_RESCAN => {
+                            #[derive(serde::Deserialize, Default)]
+                            #[serde(deny_unknown_fields)]
+                            struct Empty {}
+                            parse_optional_params::<Empty>(params)?;
+                            controller.rescan().await
+                        }
+                        method::DAEMON_DROP_FOLDER_CONFIGURE => {
+                            controller.configure(parse_params(params)?).await
+                        }
+                        _ => controller.retry(parse_params(params)?).await,
+                    };
+                    return to_value(result.map_err(|code| {
+                        RpcErrorObject::application(
+                            code,
+                            RpcErrorData::new(ApplicationErrorCode::Conflict, false),
+                        )
+                    })?);
+                }
+                to_value(fluxdown_protocol::DropFolderStatus {
+                    issue: "unsupported".into(),
+                    ..Default::default()
+                })
             }
             method::DAEMON_CONFIG_GET => {
                 to_value(self.events.inspect(|snapshot| snapshot.config.clone()))

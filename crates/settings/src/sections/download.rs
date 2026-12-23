@@ -37,6 +37,7 @@ pub(crate) fn page(ctx: &SectionContext, cx: &mut App) -> SettingsPage {
     .tab(
         SettingsTab::new("general", ctx.t("settingsTabGeneral")).sections([
             save_location_section(ctx),
+            super::drop_folder::section(ctx, cx),
             behavior_section(ctx, cx),
             capture_device_rules::group(ctx),
         ]),

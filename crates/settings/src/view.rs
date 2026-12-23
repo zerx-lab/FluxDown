@@ -177,6 +177,7 @@ impl SettingsView {
         // 启用 / 移除，同样重新检测（保留旧结果直到新结果到达）。
         store.update(cx, |store, _| {
             store.reset_load("siteAuth");
+            store.reset_load(crate::store::drop_folder::LOAD);
             store.reset_load("integration");
             store.reset_load(crate::store::BROWSER_EXTENSION_LOAD);
         });
@@ -343,6 +344,11 @@ impl SettingsView {
         if self.selected != key {
             self.store
                 .update(cx, |store, cx| store.clear_page_view_state(cx));
+            if key == "download" {
+                self.store.update(cx, |store, _| {
+                    store.reset_load(crate::store::drop_folder::LOAD)
+                });
+            }
         }
         self.selected = key;
         cx.notify();
@@ -426,6 +432,11 @@ impl SettingsView {
                 // 标签点击回调可能晚于设置窗口关闭。
 
                 let Ok(()) = view.update(cx, |this, cx| {
+                    if key == "download" && id == "general" {
+                        this.store.update(cx, |store, _| {
+                            store.reset_load(crate::store::drop_folder::LOAD);
+                        });
+                    }
                     this.tab_by_page.insert(key, id);
                     cx.notify();
                 }) else {

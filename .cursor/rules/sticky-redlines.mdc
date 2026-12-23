@@ -8,6 +8,8 @@ alwaysApply: true
 完整正文见 [`.omp/RULES.md`](mdc:.omp/RULES.md)。**每次请求都必须遵守该文件全文**；本适配器不复制正文。若上下文中尚未加载，先 Read `.omp/RULES.md`。
 
 涉及用户决定时，按常驻摘要的主题读取 [决定细则](mdc:.omp/knowledge/README.md)。更新或撤销时按 [维护规则](mdc:.omp/rules/agent-docs-maintenance.md) 同步两层。
+涉及交互选片或共享目录投递时，查阅同一份[BT 子文件决定](mdc:.omp/knowledge/README.md#bt-子文件)。
+共享目录的授权与投递边界见[目录投递决定](mdc:.omp/knowledge/README.md#目录投递)。
 
 ## 跨仓相关根（来自 `.omp/config.yml` workspace.additionalDirectories）
 

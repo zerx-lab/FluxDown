@@ -341,6 +341,124 @@ globalThis.intercept = async (ctx) => {
 };
 "#;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_folder_skips_saved_basic_and_interceptors_even_on_resume() {
+    let work = tempfile::tempdir().unwrap();
+    let body = Arc::new(vec![42u8; 16384]);
+    let armed = Arc::new(AtomicBool::new(false));
+    let (port, server) = spawn_range_server(body.clone(), armed.clone());
+    let mut engine = make_engine(work.path()).await;
+    install_plugin(
+        &engine,
+        &work.path().join("plugin"),
+        "tester@drop",
+        r#"["prepare"]"#,
+        SCRIPT_A,
+    )
+    .await;
+    let mut done = engine.manager.take_done_rx().unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let dir = work.path().to_str().unwrap();
+    engine
+        .manager
+        .create_task(NewTaskSpec {
+            url: format!("{base}/control.bin"),
+            save_dir: dir.into(),
+            http_user: "control".into(),
+            http_password: "test".into(),
+            save_site_auth: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(10), done.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    engine.manager.on_task_done(&event).await;
+    {
+        let mut requests = server.requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.headers.contains_key("authorization")
+                    && r.headers.contains_key("x-intercept"))
+        );
+        requests.clear();
+    }
+    armed.store(true, Ordering::SeqCst);
+    let item = fluxdown_engine::drop_input::parse(format!("{base}/import.bin").into_bytes(), false)
+        .unwrap()
+        .remove(0)
+        .item
+        .unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert_eq!(
+        engine
+            .manager
+            .import_drop_page(
+                "out",
+                dir,
+                "main",
+                fluxdown_engine::download_manager::drop_folder::DropPage {
+                    label: "123abc456def".into(),
+                    items: vec![(1, item)],
+                },
+                None,
+                &cancel
+            )
+            .await
+            .unwrap(),
+        ["created"]
+    );
+    let event = tokio::time::timeout(Duration::from_secs(10), done.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    engine.manager.on_task_done(&event).await;
+    let task = engine
+        .db
+        .load_all_tasks()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.url.ends_with("/import.bin"))
+        .unwrap();
+    assert_eq!(task.status, 4);
+    armed.store(false, Ordering::SeqCst);
+    engine.manager.resume_task(&task.task_id).await;
+    let event = tokio::time::timeout(Duration::from_secs(10), done.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    engine.manager.on_task_done(&event).await;
+    let completed = engine
+        .db
+        .load_task_by_id(&task.task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.status, 3, "{}", completed.error_message);
+    assert_eq!(completed.save_dir, dir);
+    assert_eq!(
+        tokio::fs::read(work.path().join(completed.file_name))
+            .await
+            .unwrap(),
+        *body
+    );
+    {
+        let requests = server.requests.lock().unwrap();
+        assert!(requests.iter().any(|r| r.method == "GET"));
+        for request in requests.iter() {
+            assert_eq!(request.path, "/import.bin");
+            assert!(!request.headers.contains_key("authorization"));
+            assert!(!request.headers.contains_key("x-intercept"));
+        }
+    }
+    engine.manager.shutdown().await;
+    engine.db.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prepare_patch_survives_adaptation_and_retry_without_persisting() {
     let work = std::env::temp_dir().join(format!("fluxdown-intercept-a-{}", uniq()));

@@ -72,6 +72,8 @@ mod task_edit;
 
 /// actor 领域操作。
 pub enum ActorOperation {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    DropFolder(Box<crate::drop_folder::Command>),
     CreateTask {
         request: Box<CreateTaskRequest>,
         torrent_file_bytes: Vec<u8>,
@@ -420,6 +422,8 @@ pub enum ActorOperation {
 
 /// actor 操作结果。
 pub enum ActorResult {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    DropFolder(crate::drop_folder::Reply),
     Unit,
     CleanedUnfinished(usize),
     Created(String),
@@ -784,7 +788,7 @@ async fn run_actor(
             event = next_worker_event(&mut receivers.done, &mut redownload_timers) => match event {
                 WorkerEvent::Done(done) => {
                     arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                    let request = if matches!(done.phase, fluxdown_engine::download_manager::TaskDonePhase::Finished)
+                    let request = if done.is_terminal()
                         && redownloads.get(&done.task_id)
                             .is_some_and(|request| request.generation == done.generation)
                     {
@@ -969,6 +973,66 @@ async fn dispatch_operation(
     maintenance_tx: &mpsc::UnboundedSender<MaintenanceEvent>,
 ) {
     match operation {
+        ActorOperation::TorrentShare {
+            task_id,
+            include_torrent,
+        } => {
+            #[cfg(feature = "bt")]
+            {
+                let work = engine.manager.torrent_share(&task_id, include_torrent);
+                tokio::spawn(async move {
+                    let result = async {
+                        use fluxdown_engine::bt_local_seed::LocalSeedError;
+                        let (share, torrent) = work.await.map_err(|error| match error {
+                            LocalSeedError::InvalidArgument(message) => {
+                                ActorError::InvalidArgument(message)
+                            }
+                            error @ LocalSeedError::Duplicate { .. } => {
+                                ActorError::Operation(error.to_string())
+                            }
+                            LocalSeedError::Operation(message) => ActorError::Operation(message),
+                        })?;
+                        let torrent_b64 = match torrent {
+                            Some(bytes) => Some(
+                                tokio::task::spawn_blocking(move || {
+                                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                                })
+                                .await
+                                .map_err(|error| {
+                                    ActorError::Operation(format!("torrent encoding: {error}"))
+                                })?,
+                            ),
+                            None => None,
+                        };
+                        Ok(ActorResult::TorrentShare(Box::new(
+                            fluxdown_protocol::TorrentShareDto {
+                                info_hash: share.info_hash,
+                                info_hash_v2: share.info_hash_v2,
+                                name: share.name,
+                                magnet: share.magnet,
+                                torrent_b64,
+                            },
+                        )))
+                    }
+                    .await;
+                    if ack.send(result).is_err() {
+                        tracing::debug!("torrent share caller disconnected before result");
+                    }
+                });
+            }
+            #[cfg(not(feature = "bt"))]
+            {
+                let _ = (task_id, include_torrent);
+                if ack
+                    .send(Err(ActorError::InvalidArgument(
+                        UNSUPPORTED_PROTOCOL_MESSAGE.to_owned(),
+                    )))
+                    .is_err()
+                {
+                    tracing::debug!("torrent share caller disconnected before rejection");
+                }
+            }
+        }
         ActorOperation::EditTask(params) => {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
             let result = engine.manager.begin_task_edit(*params).await;
@@ -1447,7 +1511,17 @@ async fn dispatch_operation(
             });
         }
         operation => {
-            let result = execute_operation(operation, engine, events).await;
+            // Poll the import pipeline beside, not inside, the large general RPC future.
+            // Otherwise even a consent read adds its frame to the entire creation stack.
+            let result = match operation {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                ActorOperation::DropFolder(command) => {
+                    let job: std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>> =
+                        Box::pin(execute_drop_folder(*command, engine));
+                    job.await
+                }
+                other => execute_operation(other, engine, events).await,
+            };
             if let Err(result) = ack.send(result) {
                 match result {
                     Err(ActorError::Operation(error)) => {
@@ -1460,12 +1534,30 @@ async fn dispatch_operation(
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn execute_drop_folder(
+    command: crate::drop_folder::Command,
+    engine: &mut Engine,
+) -> Result<ActorResult, ActorError> {
+    let queue = if matches!(command, crate::drop_folder::Command::Page { .. }) {
+        resolve_queue_id(&engine.db, String::new()).await?
+    } else {
+        String::new()
+    };
+    command
+        .run(engine, &queue)
+        .await
+        .map(ActorResult::DropFolder)
+}
+
 async fn execute_operation(
     operation: ActorOperation,
     engine: &mut Engine,
     events: &crate::event_hub::DaemonEventHub,
 ) -> Result<ActorResult, ActorError> {
     match operation {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        ActorOperation::DropFolder(_) => unreachable!("handled by dispatch_operation"),
         ActorOperation::CreateTask {
             request,
             mut torrent_file_bytes,
@@ -1850,45 +1942,6 @@ async fn execute_operation(
             #[cfg(not(feature = "ed2k"))]
             {
                 let _ = task_id;
-                return Err(ActorError::InvalidArgument(
-                    UNSUPPORTED_PROTOCOL_MESSAGE.to_owned(),
-                ));
-            }
-        }
-        ActorOperation::TorrentShare {
-            task_id,
-            include_torrent,
-        } => {
-            #[cfg(feature = "bt")]
-            {
-                use fluxdown_engine::bt_local_seed::LocalSeedError;
-                let (share, torrent) = engine
-                    .manager
-                    .torrent_share(&task_id, include_torrent)
-                    .await
-                    .map_err(|error| match error {
-                        LocalSeedError::InvalidArgument(message) => {
-                            ActorError::InvalidArgument(message)
-                        }
-                        error @ LocalSeedError::Duplicate { .. } => {
-                            ActorError::Operation(error.to_string())
-                        }
-                        LocalSeedError::Operation(message) => ActorError::Operation(message),
-                    })?;
-                return Ok(ActorResult::TorrentShare(Box::new(
-                    fluxdown_protocol::TorrentShareDto {
-                        info_hash: share.info_hash,
-                        name: share.name,
-                        magnet: share.magnet,
-                        torrent_b64: torrent
-                            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
-                        info_hash_v2: share.info_hash_v2,
-                    },
-                )));
-            }
-            #[cfg(not(feature = "bt"))]
-            {
-                let _ = (task_id, include_torrent);
                 return Err(ActorError::InvalidArgument(
                     UNSUPPORTED_PROTOCOL_MESSAGE.to_owned(),
                 ));
@@ -2458,6 +2511,7 @@ async fn execute_operation(
         | ActorOperation::RssValidate { .. }
         | ActorOperation::LinkProbe { .. }
         | ActorOperation::VerifyTask { .. }
+        | ActorOperation::TorrentShare { .. }
         | ActorOperation::HashTask { .. }
         | ActorOperation::WebhookTest { .. }
         | ActorOperation::TestProxy { .. }
@@ -3563,13 +3617,26 @@ async fn patch_config(
     engine: &mut Engine,
     events: &crate::event_hub::DaemonEventHub,
     expected_revision: u64,
-    values: BTreeMap<String, String>,
+    mut values: BTreeMap<String, String>,
 ) -> Result<fluxdown_protocol::DaemonConfigSnapshot, ActorError> {
+    use fluxdown_engine::bt_file_rule::{KEY, Policy};
     let mut merged = engine
         .db
         .get_all_config()
         .await
         .map_err(|error| ActorError::Operation(format!("{error:#}")))?;
+    if let Some(raw) = values.get_mut(KEY) {
+        // An older client must not overwrite a policy this daemon cannot read,
+        // including through a reset to the empty, unconfigured value.
+        if let Some(previous) = merged.get(KEY) {
+            Policy::parse(previous).map_err(ActorError::InvalidArgument)?;
+        }
+        if !raw.is_empty() {
+            let policy = Policy::parse(raw).map_err(ActorError::InvalidArgument)?;
+            *raw = serde_json::to_string(&policy)
+                .map_err(|error| ActorError::Operation(format!("{error:#}")))?;
+        }
+    }
     merged.extend(
         values
             .iter()
@@ -3813,6 +3880,7 @@ fn create_task_outcome(outcome: BatchItemOutcome) -> CreateTaskOutcome {
                 | CreateRejection::InvalidThunderLink(_) => "url",
                 CreateRejection::InvalidChecksum(_) => "checksum",
                 CreateRejection::InvalidHeaders(_) => "headers",
+                CreateRejection::InvalidBtRule => "bt_file_rule_policy",
             };
             CreateTaskOutcome {
                 task_id: None,
@@ -4879,6 +4947,24 @@ mod tests {
             Ok(_) => panic!("unexpected actor result"),
             Err(error) => panic!("patch failed: {error}"),
         };
+        // An invalid rule must not partially commit other settings in the same patch.
+        assert!(matches!(
+            execute_operation(
+                patch(&[("bt_guard_enabled", "false"), ("bt_file_rule_policy", "{}")]),
+                &mut engine,
+                &events
+            )
+            .await,
+            Err(ActorError::InvalidArgument(_))
+        ));
+        assert_eq!(
+            engine
+                .db
+                .get_config("bt_guard_enabled")
+                .await
+                .expect("read guard"),
+            None
+        );
         let first = revision_of(
             execute_operation(
                 patch(&[
@@ -4940,8 +5026,55 @@ mod tests {
         {
             *expected_revision = first;
         }
-        revision_of(execute_operation(op, &mut engine, &events).await);
+        let revision = revision_of(execute_operation(op, &mut engine, &events).await);
         assert_eq!(*engine.manager.bt_guard().config(), *config);
+        let key = fluxdown_engine::bt_file_rule::KEY;
+        let legacy = r#"{"enabled":true,"includeExtensions":["mp4"],"excludeExtensions":[],"minSizeMiB":0,"keepSubtitles":true}"#;
+        let saved = super::patch_config(
+            &mut engine,
+            &events,
+            revision,
+            [(key.to_owned(), legacy.to_owned())].into(),
+        )
+        .await
+        .unwrap();
+        let stored = engine.db.get_config(key).await.unwrap().unwrap();
+        assert_eq!(saved.values.get(key), Some(&stored));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stored).unwrap()["formatVersion"],
+            1
+        );
+        let future = stored.replace("\"formatVersion\":1", "\"formatVersion\":2");
+        engine.db.set_config(key, &future).await.unwrap();
+        for value in ["", legacy, &stored] {
+            let mixed = [
+                (key.to_owned(), value.to_owned()),
+                ("bt_seed_max_active".to_owned(), "4".to_owned()),
+            ]
+            .into();
+            assert!(matches!(
+                super::patch_config(&mut engine, &events, saved.revision, mixed).await,
+                Err(ActorError::InvalidArgument(_))
+            ));
+            assert_eq!(
+                engine.db.get_config(key).await.unwrap(),
+                Some(future.clone())
+            );
+            assert_eq!(
+                engine
+                    .db
+                    .get_config("bt_seed_max_active")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("3")
+            );
+        }
+        let other = [("bt_seed_max_active".to_owned(), "4".to_owned())].into();
+        let updated = super::patch_config(&mut engine, &events, saved.revision, other)
+            .await
+            .unwrap();
+        assert_eq!(updated.values.get(key), Some(&future));
 
         drop(engine);
         if let Err(error) = tokio::fs::remove_dir_all(dir).await {
@@ -6321,6 +6454,58 @@ mod tests {
         if let Err(error) = tokio::fs::remove_dir_all(dir).await {
             eprintln!("actor move test directory removal failed: {error}");
         }
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn torrent_share_dispatch_releases_actor_before_reading_metadata() {
+        use futures_util::FutureExt;
+        let dir = std::env::temp_dir().join(format!("fluxdown-share-{}", uuid::Uuid::new_v4()));
+        let mut engine = fluxdown_engine::Engine::new(
+            fluxdown_engine::EngineConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: dir.to_string_lossy().into_owned(),
+                app_data_dir: dir.to_string_lossy().into_owned(),
+                bt_config: Default::default(),
+                proxy_config: Default::default(),
+                user_agent: String::new(),
+                data_dir_override: Some(dir.clone()),
+                database_url: None,
+            },
+            std::sync::Arc::new(fluxdown_engine::NoopSink),
+            std::sync::Arc::new(fluxdown_engine::NoopSelection),
+        )
+        .await
+        .unwrap();
+        let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
+        let (maintenance_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ack, mut response) = tokio::sync::oneshot::channel();
+        // On a current-thread runtime the worker cannot run until we yield.
+        super::dispatch_operation(
+            ActorOperation::TorrentShare {
+                task_id: "missing".into(),
+                include_torrent: true,
+            },
+            ack,
+            &mut engine,
+            &events,
+            &maintenance_tx,
+        )
+        .now_or_never()
+        .expect("dispatch must not wait for the worker");
+        assert!(matches!(
+            response.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            response.await.unwrap(),
+            Err(super::ActorError::InvalidArgument(_))
+        ));
+        engine.manager.shutdown().await;
+        engine.db.close().await;
+        tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
     /// `daemon.task.hash`：已完成单文件任务经 off-actor 计算、maintenance 回流写回并返回

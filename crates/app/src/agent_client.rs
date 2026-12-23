@@ -1730,6 +1730,10 @@ async fn run_connected(
                                 }
                                 let error = if command.dispatch {
                                     dispatch_rpc_error(failure.error)
+                                } else if failure.error.code
+                                    == fluxdown_protocol::METHOD_NOT_FOUND_CODE
+                                {
+                                    RpcErrorData::new(ApplicationErrorCode::Unsupported, false)
                                 } else {
                                     failure.error.data.unwrap_or_else(internal_error)
                                 };

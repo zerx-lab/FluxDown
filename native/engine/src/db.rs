@@ -297,6 +297,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     checksum TEXT NOT NULL DEFAULT '',
     ignore_tls_errors INTEGER NOT NULL DEFAULT 0,
     bt_selected_files TEXT NOT NULL DEFAULT '',
+    bt_rule_state TEXT NOT NULL DEFAULT '',
     bt_custom_name TEXT NOT NULL DEFAULT '',
     orig_etag TEXT NOT NULL DEFAULT '',
     orig_last_modified TEXT NOT NULL DEFAULT '',
@@ -536,6 +537,22 @@ CREATE TABLE IF NOT EXISTS task_create_batches (
     created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_task_create_batches_created ON task_create_batches(created_at);
+CREATE TABLE IF NOT EXISTS drop_folder_settings (
+    singleton INTEGER PRIMARY KEY, identity TEXT NOT NULL, generation BIGINT NOT NULL,
+    enabled INTEGER NOT NULL, bt_enabled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drop_folder_receipts (
+    seq BIGINT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE, target TEXT NOT NULL,
+    item TEXT NOT NULL, created_at BIGINT NOT NULL, bt INTEGER NOT NULL,
+    source_label TEXT NOT NULL DEFAULT '', source_line BIGINT NOT NULL DEFAULT 0,
+    verified INTEGER NOT NULL DEFAULT 0, conflict INTEGER NOT NULL DEFAULT 0, UNIQUE(target, item)
+);
+CREATE INDEX IF NOT EXISTS idx_drop_folder_refused ON drop_folder_receipts(target, seq) WHERE conflict <> 0;
+CREATE INDEX IF NOT EXISTS idx_drop_folder_active ON tasks(id) WHERE status IN (0,1,2,5);
+CREATE TABLE IF NOT EXISTS drop_folder_keys (
+    target TEXT NOT NULL, item TEXT NOT NULL, receipt BIGINT NOT NULL,
+    PRIMARY KEY(target, item)
+);
 -- BT 防吸血（bt_guard）：过滤条目 / strike / 账本 / 事件环（语义见 bt_guard 模块）。
 -- 新表一律 CREATE IF NOT EXISTS：旧库升级即建，无需列迁移。
 CREATE TABLE IF NOT EXISTS bt_guard_entries (
@@ -615,6 +632,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     checksum TEXT NOT NULL DEFAULT '',
     ignore_tls_errors INTEGER NOT NULL DEFAULT 0,
     bt_selected_files TEXT NOT NULL DEFAULT '',
+    bt_rule_state TEXT NOT NULL DEFAULT '',
     bt_custom_name TEXT NOT NULL DEFAULT '',
     orig_etag TEXT NOT NULL DEFAULT '',
     orig_last_modified TEXT NOT NULL DEFAULT '',
@@ -853,6 +871,22 @@ CREATE TABLE IF NOT EXISTS task_create_batches (
     created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_task_create_batches_created ON task_create_batches(created_at);
+CREATE TABLE IF NOT EXISTS drop_folder_settings (
+    singleton INTEGER PRIMARY KEY, identity TEXT NOT NULL, generation BIGINT NOT NULL,
+    enabled INTEGER NOT NULL, bt_enabled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drop_folder_receipts (
+    seq BIGINT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE, target TEXT NOT NULL,
+    item TEXT NOT NULL, created_at BIGINT NOT NULL, bt INTEGER NOT NULL,
+    source_label TEXT NOT NULL DEFAULT '', source_line BIGINT NOT NULL DEFAULT 0,
+    verified INTEGER NOT NULL DEFAULT 0, conflict INTEGER NOT NULL DEFAULT 0, UNIQUE(target, item)
+);
+CREATE INDEX IF NOT EXISTS idx_drop_folder_refused ON drop_folder_receipts(target, seq) WHERE conflict <> 0;
+CREATE INDEX IF NOT EXISTS idx_drop_folder_active ON tasks(id) WHERE status IN (0,1,2,5);
+CREATE TABLE IF NOT EXISTS drop_folder_keys (
+    target TEXT NOT NULL, item TEXT NOT NULL, receipt BIGINT NOT NULL,
+    PRIMARY KEY(target, item)
+);
 -- BT 防吸血（语义见 SQLITE_SCHEMA；字节列 BYTEA）。
 CREATE TABLE IF NOT EXISTS bt_guard_entries (
     id BIGINT PRIMARY KEY,
@@ -1222,6 +1256,8 @@ pub struct NewTaskRow<'a> {
     pub unattended: bool,
     /// `bt_selected_files` 列的编码值（`""` / `"all"` / `"0,2,5"`）。
     pub bt_selected_files: &'a str,
+    /// Empty for legacy tasks, otherwise the immutable policy and its decision.
+    pub bt_rule_state: &'a str,
     /// 分类目录路由列值（`CategoryRoute` JSON；空串 = 不路由）。
     pub category_route: &'a str,
     /// 浏览器捕获的非 GET 请求方法（`POST` 等）；空串 = GET。请求体不落库。
@@ -1896,6 +1932,20 @@ impl Db {
             .await?;
         self.add_column_if_missing("tasks", "bt_selected_files", "TEXT NOT NULL DEFAULT ''")
             .await?;
+        self.add_column_if_missing("tasks", "bt_rule_state", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing(
+            "drop_folder_receipts",
+            "source_label",
+            "TEXT NOT NULL DEFAULT ''",
+        )
+        .await?;
+        self.add_column_if_missing(
+            "drop_folder_receipts",
+            "source_line",
+            "BIGINT NOT NULL DEFAULT 0",
+        )
+        .await?;
         self.add_column_if_missing("tasks", "bt_custom_name", "TEXT NOT NULL DEFAULT ''")
             .await?;
         self.add_column_if_missing("tasks", "orig_etag", "TEXT NOT NULL DEFAULT ''")
@@ -2324,6 +2374,15 @@ impl Db {
         rows: &[NewTaskRow<'_>],
         batch: Option<CreateBatchRecord<'_>>,
     ) -> Result<Vec<TaskInfo>, DbError> {
+        self.insert_with_drop_receipt(rows, batch, None).await
+    }
+
+    pub(crate) async fn insert_with_drop_receipt(
+        &self,
+        rows: &[NewTaskRow<'_>],
+        batch: Option<CreateBatchRecord<'_>>,
+        receipt: Option<crate::download_manager::import_receipt::Receipt<'_>>,
+    ) -> Result<Vec<TaskInfo>, DbError> {
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -2392,9 +2451,9 @@ impl Db {
                  created_at, proxy_url, queue_id, checksum, ignore_tls_errors, queue_order, cookies, referrer, \
                  extra_headers, origin_url, audio_url, resolver_plugin_id, group_id, resolver_item, unattended, \
                  bt_selected_files, resolver_choice_pending, category_route, request_method, \
-                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, hls_hint, manifest_singleton) \
+                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, hls_hint, manifest_singleton, bt_rule_state) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, \
-                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33)",
+                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)",
             )
             .bind(row.id)
             .bind(row.url)
@@ -2429,6 +2488,7 @@ impl Db {
             .bind(edit_properties)
             .bind(i32::from(row.hls_hint))
             .bind(i32::from(row.manifest_singleton))
+            .bind(row.bt_rule_state)
             .execute(&mut *tx)
             .await?;
             if let Some(profile) = row.inline_credentials {
@@ -2470,6 +2530,9 @@ impl Db {
             tasks.push(loaded.remove(row.id).ok_or(sqlx::Error::RowNotFound)?);
         }
 
+        if let Some(receipt) = receipt {
+            receipt.store(&mut tx, now_secs as i64).await?;
+        }
         if let Some(batch) = batch {
             sqlx::query(
                 "INSERT INTO task_create_batches (batch_id, results, created_at) VALUES ($1, $2, $3)",
@@ -3787,7 +3850,7 @@ impl Db {
     /// 若写锁被占或读快照已过期会立即返回 SQLITE_BUSY（不走 busy_timeout）；
     /// `BEGIN IMMEDIATE` 在开始时就拿写锁，冲突时按 busy_timeout 等待。
     /// PostgreSQL 的 READ COMMITTED 无此问题，沿用普通事务。
-    async fn begin_write(&self) -> Result<sqlx::Transaction<'static, Any>, sqlx::Error> {
+    pub(crate) async fn begin_write(&self) -> Result<sqlx::Transaction<'static, Any>, sqlx::Error> {
         match self.backend {
             Backend::Sqlite => self.pool.begin_with("BEGIN IMMEDIATE").await,
             Backend::Postgres => self.pool.begin().await,
@@ -3981,6 +4044,12 @@ impl Db {
     ) -> Result<Vec<String>, DbError> {
         // RAII 事务：任何 `?` 提前返回时 Drop 自动 ROLLBACK，不会泄漏事务。
         let mut tx = self.pool.begin().await?;
+        // 1 = system-removed duplicate, 2 = live rule refusal. User deletion keeps only the key.
+        sqlx::query("UPDATE drop_folder_receipts SET conflict=$1 WHERE task_id=$2 AND bt=1")
+            .bind(i32::from(reason == "duplicate_torrent"))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
             .bind(id)
             .execute(&mut *tx)
@@ -4098,6 +4167,14 @@ impl Db {
             for id in chunk {
                 query = query.bind(id.as_str());
             }
+            let clear = format!(
+                "UPDATE drop_folder_receipts SET conflict=0 WHERE conflict=2 AND task_id IN ({placeholders})"
+            );
+            let mut refusals = sqlx::query(AssertSqlSafe(clear));
+            for id in chunk {
+                refusals = refusals.bind(id.as_str());
+            }
+            refusals.execute(&mut *tx).await?;
             let properties: Vec<Option<String>> = query.fetch_all(&mut *tx).await?;
             for properties in properties.into_iter().flatten() {
                 crate::task_edit::delete_inline_credential(&mut tx, &properties).await?;
@@ -4526,11 +4603,21 @@ impl Db {
             // Confirmed: download all files.
             return Ok(Some(Vec::new()));
         }
-        let indices = value
+        Self::decode_bt_indices(&value).map(Some)
+    }
+
+    pub(crate) fn decode_bt_indices(value: &str) -> Result<Vec<i32>, DbError> {
+        let mut seen = std::collections::HashSet::new();
+        value
             .split(',')
-            .filter_map(|s| s.trim().parse::<i32>().ok())
-            .collect();
-        Ok(Some(indices))
+            .map(|s| {
+                s.trim()
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|&index| index >= 0 && seen.insert(index))
+                    .ok_or_else(|| DbError::InvalidConfig("invalid persisted BT selection".into()))
+            })
+            .collect()
     }
 
     /// 持久化音频轨 URL（离散音视频轨对下载）。空串 = 普通单 URL 任务。
@@ -5398,7 +5485,8 @@ impl Db {
     pub(crate) async fn can_search_reuse(&self, id: &str) -> Result<bool, DbError> {
         Ok(sqlx::query_scalar::<_, i32>(
             "SELECT 1 FROM tasks WHERE id = $1 AND exists_decision = ''
-               AND group_id = '' AND resolver_item = '' AND manifest_singleton = 0",
+               AND group_id = '' AND resolver_item = '' AND manifest_singleton = 0
+               AND NOT EXISTS (SELECT 1 FROM drop_folder_receipts WHERE task_id = $1)",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -5499,7 +5587,8 @@ impl Db {
                     name_inferred = 0, file_missing = 0, is_directory = 0, error_message = ''
              WHERE id = $7 AND exists_decision = $8
                AND (status IN (0, 1, 5) OR (status = 2 AND save_dir = $1 AND file_name = $2))
-               AND (rss_source_id = '' OR save_dir = $1)
+               AND (save_dir = $1 OR (rss_source_id = '' AND NOT EXISTS
+                    (SELECT 1 FROM drop_folder_receipts WHERE task_id = $7)))
                AND (($8 = '' AND group_id = '' AND resolver_item = '' AND manifest_singleton = 0)
                     OR (save_dir = $1 AND file_name = $2))",
         )

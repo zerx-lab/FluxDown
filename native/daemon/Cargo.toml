@@ -50,3 +50,7 @@ windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
 
 [target."cfg(windows)".build-dependencies]
 winresource.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+notify = "9.0.0"
+rustix = { version = "1.1.6", features = ["fs"] }

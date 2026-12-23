@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { DAEMON_SYNC_KEYS, daemonSyncKey, prefSyncKey, resolveDaemonOverlay, SYNCED_PREF_KEYS } from './writeStore'
+import { DAEMON_SYNC_KEYS, daemonSyncKey, normalizeDaemonValue, prefSyncKey, resolveDaemonOverlay, SYNCED_PREF_KEYS } from './writeStore'
 
 // tsconfig 未引入 Bun 类型，仅声明测试用到的最小接口。
 declare const Bun: { file(path: URL): { text(): Promise<string> } }
@@ -31,6 +31,15 @@ describe('同步目录镜像', () => {
     const specs = await readSyncSpecs()
     expect(Object.fromEntries(specs.daemon)).toEqual({ ...DAEMON_SYNC_KEYS })
   })
+})
+
+test('仅空串可清空 BT 子文件规则，纯空白不能清空', () => {
+  const key = 'bt_file_rule_policy'
+  expect(normalizeDaemonValue(key, '')).toBe('')
+  expect(normalizeDaemonValue(key, ' \t\n') instanceof Error).toBe(true)
+  expect(normalizeDaemonValue(key, '\u0085') instanceof Error).toBe(true)
+  expect(normalizeDaemonValue(key, '\u0085 {} \t')).toBe('{}')
+  expect(normalizeDaemonValue(key, '\uFEFF')).toBe('\uFEFF')
 })
 
 describe('resolveDaemonOverlay', () => {
