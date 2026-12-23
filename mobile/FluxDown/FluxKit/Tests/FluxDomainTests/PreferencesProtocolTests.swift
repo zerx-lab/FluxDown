@@ -283,6 +283,15 @@ struct PreferencesProtocolTests {
         #expect(rejected("file_exists_behavior", "prompt"))
     }
 
+    @Test func onlyEmptyStringClearsBtFileRulePolicy() {
+        let key = "bt_file_rule_policy"
+        #expect(accepted(key, "") == "")
+        #expect(rejected(key, " \t\n"))
+        #expect(rejected(key, "\u{85}"))
+        #expect(accepted(key, "\u{85} {} \t") == "{}")
+        #expect(accepted(key, "\u{FEFF}") == "\u{FEFF}")
+    }
+
     @Test func textRulesAndReadOnlyKeys() {
         #expect(accepted("proxy_host", "  127.0.0.1  ") == "127.0.0.1")
         #expect(accepted("global_user_agent", "  Mozilla/5.0\t(X) 中文 ") == "Mozilla/5.0\t(X) 中文")

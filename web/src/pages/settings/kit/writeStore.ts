@@ -213,8 +213,16 @@ export function normalizeDaemonValue(key: string, value: string): string | Error
       const v = value.trim()
       return field.options?.includes(v) ? v : new Error(`${key}: must be one of ${field.options?.join(', ')}`)
     }
-    case 'text':
-      return value.trim()
+    case 'text': {
+      if (key !== 'bt_file_rule_policy' || value === '') return value.trim()
+      // Rust trims Unicode White_Space, unlike JS trim() for U+0085 and U+FEFF.
+      const start = value.search(/\P{White_Space}/u)
+      if (start < 0) return new Error(`${key}: expected a BT file rule object or an empty string`)
+      const whitespace = /\p{White_Space}/u
+      let end = value.length
+      while (end > start + 1 && whitespace.test(value.charAt(end - 1))) end--
+      return value.slice(start, end)
+    }
   }
 }
 

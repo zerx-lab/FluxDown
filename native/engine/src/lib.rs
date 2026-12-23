@@ -17,6 +17,7 @@ pub mod bt_config;
 pub mod bt_downloader;
 #[cfg(feature = "bt")]
 pub(crate) mod bt_durability;
+pub mod bt_file_rule;
 /// BT 防吸血（peer 行为检测 / 封禁账本 / 云名单应用）。与 `bt` feature 同门控。
 #[cfg(feature = "bt")]
 pub mod bt_guard;
@@ -29,6 +30,8 @@ pub mod bt_move;
 /// BT 部分选择做种的 parts 边车（选中文件路径映射 + 跨文件边界字节）。
 #[cfg(feature = "bt")]
 pub mod bt_partfile;
+#[cfg(feature = "bt")]
+mod bt_rule_metadata;
 pub mod bt_seeding;
 /// Windows 的 NTFS sparse 标记（HTTP 多段预分配与 BT staging 共用）；BT staging
 /// 存储包装仅 `bt` feature 下编译。

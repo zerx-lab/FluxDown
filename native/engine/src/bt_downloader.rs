@@ -2693,6 +2693,17 @@ pub struct BtDownloadParams {
 /// runtime; this function bridges between the main `current_thread` runtime
 /// and the BT runtime.
 pub async fn run_bt_download(params: BtDownloadParams) -> Result<(), DownloadError> {
+    run_with_discovery(params, Discovery::default(), None).await
+}
+
+pub(crate) mod rule_discovery;
+use rule_discovery::Discovery;
+
+pub(crate) async fn run_with_discovery(
+    params: BtDownloadParams,
+    mut discovery: Discovery,
+    selection_ready: Option<Arc<AtomicBool>>,
+) -> Result<(), DownloadError> {
     let task_id = params.task_id.clone();
 
     // 1. Switch to "preparing" status
@@ -2772,6 +2783,8 @@ pub async fn run_bt_download(params: BtDownloadParams) -> Result<(), DownloadErr
         };
         let save_dir_now = save_dir.clone();
         let inner_params = BtInnerParams {
+            selection_ready: selection_ready.clone(),
+            discovery: std::mem::take(&mut discovery),
             task_id: task_id.clone(),
             torrent_source: source,
             save_dir: save_dir_now.clone(),
@@ -2859,6 +2872,8 @@ pub async fn run_bt_download(params: BtDownloadParams) -> Result<(), DownloadErr
 
 /// Parameters for the inner BT download loop (avoids too-many-arguments warning).
 struct BtInnerParams {
+    selection_ready: Option<Arc<AtomicBool>>,
+    discovery: Discovery,
     task_id: String,
     torrent_source: TorrentSource,
     save_dir: String,
@@ -9228,7 +9243,7 @@ async fn apply_only_files_after_init(
 }
 
 /// 选择窗传来的落盘名：去首尾空白后为空 = 不改名；否则按文件名规则清洗成单段名字。
-fn accepted_custom_name(raw: Option<&str>) -> Option<String> {
+pub(crate) fn accepted_custom_name(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     (!trimmed.is_empty()).then(|| crate::naming::sanitize_filename(trimmed))
 }
@@ -9295,6 +9310,22 @@ pub(crate) fn normalize_save_dir(dir: &str) -> String {
     } else {
         text.into_owned()
     }
+}
+
+pub(crate) async fn prepare_selection_dir(
+    task_id: &str,
+    current_dir: &str,
+    new_dir: &str,
+) -> Result<(), DownloadError> {
+    let stage = bt_stage_dir(current_dir, task_id);
+    if save_dir_inside_stage(Path::new(new_dir), &stage) {
+        return Err(DownloadError::Other(format!(
+            "cannot use '{new_dir}' as the save directory: it is inside the temporary staging folder '{}'",
+            stage.display()
+        )));
+    }
+    ensure_save_dir(Path::new(new_dir)).await?;
+    Ok(())
 }
 
 fn same_stage_path(left: &Path, right: &Path) -> bool {
@@ -9562,15 +9593,7 @@ async fn relocate_bt_save_dir(
             ));
         }
     };
-    let stage = bt_stage_dir(current_dir, task_id);
-    if save_dir_inside_stage(Path::new(&new_dir), &stage) {
-        return Err(DownloadError::Other(format!(
-            "cannot use '{new_dir}' as the save directory: it is inside the temporary staging folder '{}'",
-            stage.display()
-        )));
-    }
-    // 先建并确认新目录。失败不摘会话、不删已暂存的数据、不改库。
-    ensure_save_dir(Path::new(&new_dir)).await?;
+    prepare_selection_dir(task_id, current_dir, &new_dir).await?;
     if cancelled.load(Ordering::SeqCst) {
         return Err(DownloadError::Cancelled);
     }
@@ -9721,6 +9744,8 @@ async fn readd_if_output_folder_mismatch(
 
 async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadError> {
     let BtInnerParams {
+        selection_ready,
+        discovery,
         task_id,
         torrent_source,
         save_dir,
@@ -9893,6 +9918,7 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
         let mut add_opts =
             build_add_torrent_options(&selection_strategy, stage_dir_str.clone(), upload_limit_bps);
         shared_bt.apply_task_options(&task_id, &mut add_opts).await;
+        discovery.apply(&mut add_opts);
         let add_input = shared_bt.add_input(&torrent_source, &mut add_opts);
 
         log_info!(
@@ -10858,6 +10884,9 @@ async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadErro
     // -----------------------------------------------------------------------
     // Phase 4: Download progress loop
     // -----------------------------------------------------------------------
+    if let Some(ready) = selection_ready {
+        ready.store(true, Ordering::Release);
+    }
 
     let mut last_report = Instant::now();
     let mut last_db_save = Instant::now();
@@ -12924,6 +12953,8 @@ mod tests {
             let (progress_tx, progress_rx) = mpsc::channel(32);
             (
                 BtInnerParams {
+                    selection_ready: None,
+                    discovery: Default::default(),
                     task_id: "selection-task".to_string(),
                     torrent_source: TorrentSource::TorrentFileBytes(torrent.to_vec()),
                     save_dir: save_dir.to_string_lossy().into_owned(),
