@@ -19,8 +19,9 @@ use crate::daemon_client::{DaemonClient, DaemonClientConfig};
 use crate::supervisor::DaemonSupervisor;
 use fluxdown_protocol::{CLOSE_REASON_SERVICE_QUIT, CLOSE_REASON_SERVICE_RESTART};
 
-/// 等 daemon 收尾（actor 关停、日志 flush）并释放 `daemon.lock` 的上限。
-const DAEMON_EXIT_BUDGET: Duration = Duration::from_secs(20);
+/// 等 daemon 收尾（actor 关停、日志 flush）并释放 `daemon.lock` 的上限；须大于 daemon 自己的
+/// 停机上限（关停确认 10 秒 + 归档 6 秒 + 引擎 24 秒，另加收尾）。
+pub(crate) const DAEMON_EXIT_BUDGET: Duration = Duration::from_secs(50);
 /// daemon 未连接或无响应时，`system.shutdown` 调用本身的上限。
 const DAEMON_SHUTDOWN_CALL_BUDGET: Duration = Duration::from_secs(5);
 
@@ -179,7 +180,13 @@ fn daemon_lease_released(lock_path: &Path) -> bool {
         Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
     };
     match file.try_lock() {
-        Ok(()) => true,
+        Ok(()) => {
+            // 显式解锁：只关文件时，刚派生的子进程可能还继承着锁，挡住随后启动的 daemon。
+            if let Err(error) = file.unlock() {
+                tracing::warn!(%error, "release probed fluxdownd lease failed");
+            }
+            true
+        }
         Err(std::fs::TryLockError::WouldBlock) => false,
         Err(std::fs::TryLockError::Error(error)) => {
             tracing::warn!(error = %error, "could not probe fluxdownd lease");

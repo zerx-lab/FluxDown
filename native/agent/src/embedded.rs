@@ -38,6 +38,10 @@ mod ios_paths;
 /// 等 daemon 首次连上并投影进快照的上限；超时说明宿主提供的 daemon 不可用。
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// 关停时等 `agent.lock` 释放的上限，须大于云端请求的 15 秒超时：已丢弃的连接要等在途请求结束。
+/// 只有宿主仍握着连接时才会等满。
+const LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// 嵌入式 agent 的启动参数。
 #[derive(Clone, Debug)]
 pub struct EmbeddedConfig {
@@ -360,6 +364,8 @@ pub async fn start_embedded(
         store,
     };
     if let Err(error) = wait_daemon_connected(&events, &agent.cancel).await {
+        // 互联服务也握着状态目录，不放手关停会等满时限。
+        drop(link);
         agent.shutdown().await;
         return Err(error);
     }
@@ -425,8 +431,16 @@ impl EmbeddedAgent {
                 }
             }
         }
+        // 已丢弃的连接在后台收尾，期间仍握着服务与状态目录：等它们放手，调用方才能立即重启。
+        let released = store.lock_released();
         drop(service);
         drop(store);
+        if tokio::time::timeout(LOCK_RELEASE_TIMEOUT, released.cancelled())
+            .await
+            .is_err()
+        {
+            tracing::warn!("agent data directory is still held by an open connection");
+        }
     }
 }
 

@@ -22,7 +22,7 @@
   <WebUI>http://[IP]:[PORT:17800]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/zerx-lab/unraid-templates/main/FluxDown/fluxdown.xml</TemplateURL>
   <Icon>https://cdn.jsdelivr.net/gh/zerx-lab/FluxDown@main/assets/logo/fluxdown_logo.svg</Icon>
-  <ExtraParams/>
+  <ExtraParams>--stop-timeout=100</ExtraParams>
   <PostArgs/>
   <CPUset/>
   <DateInstalled/>

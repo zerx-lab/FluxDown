@@ -27,7 +27,7 @@ use crate::link::{
 /// daemon 首次启动（含数据库迁移）到开始监听的上限。
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(120);
 /// 停止时等待 daemon 优雅退出的上限。
-const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(50);
 /// 停止时等待会话驱动释放连接的上限。
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 

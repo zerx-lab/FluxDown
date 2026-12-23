@@ -16,6 +16,8 @@ services:
     #   dockerfile: docker/server.Dockerfile
     container_name: fluxdown-server
     restart: unless-stopped
+    # 停机时要保存下载进度与 BT 状态；Docker 默认 10 秒后强杀，慢盘上可能来不及。
+    stop_grace_period: 100s
     ports:
       - "17800:17800"
     volumes:
