@@ -1,9 +1,9 @@
 /**
- * Release 下载入口（仅 302，不代理文件流量）。
+ * Release 下载入口（安装包仅 302，不代理文件流量；`SHA256SUMS*.txt` 直接返回正文，见 checksum-file.ts）。
  * 下载源优先级：CNB（中国大陆访客，浏览器与应用内更新）→ 123 云盘直链（仅应用内更新）→ dl-cn 镜像（中国大陆访客）→ GitHub。
  * 镜像都不能自己回退 GitHub，302 前必须确认镜像有该资产且大小与 GitHub 资产一致。
  * CNB（cnb.ts）不收流量费：只排除脚本 User-Agent，不要求读过清单、验证码、IPv4 或成本配额；同一 IP 短时间内
- * 重复请求同一文件视为 CNB 下载失败，改走后续来源（shouldTryCnb）。校验和文件不走 CNB，避免安装包与校验值同源。
+ * 重复请求同一文件视为 CNB 下载失败，改走后续来源（shouldTryCnb）。
  * 以下准入只针对 123 与 dl-cn：只发给像正常客户端的请求（24 小时内读过发布清单、非脚本 User-Agent，见 download-gate.ts）；
  * 浏览器等非更新器请求还须带验证码通行证 Cookie（ESA AI 验证码换取，见 download-pass.ts / pass.ts），
  * 更新器类请求只能经镜像拿当前更新清单里的资产（mirrorAssetAllowed）。
@@ -43,6 +43,7 @@ import {
   recordPan123Link,
   shouldTryCnb,
 } from "@/lib/download-gate";
+import { checksumText, isChecksumFile } from "@/lib/checksum-file";
 import { cnbDownloadUrl, cnbHasAsset } from "@/lib/cnb";
 import { cdnConfigured, cdnDownloadUrl, ossConfigured, presignOssHeadUrl, releaseObjectKey } from "@/lib/oss";
 import { DownloadLookupCache } from "@/lib/download-cache";
@@ -149,7 +150,7 @@ async function serveDownload({ params, url, request, clientAddress }: APIContext
   const network = mirrorNetworkId(ip);
   const mainland = getClientCountry(request) === "CN";
   const wantsCnb = CNB_DOWNLOAD_ENABLED && source !== "github" && mainland &&
-    !isScriptUserAgent(userAgent) && !filename.startsWith("SHA256SUMS");
+    !isScriptUserAgent(userAgent) && !isChecksumFile(filename);
   const wantsMirror = admitted && network !== null && mainland;
   const wantsPan123 = admitted && isPan123Updater(userAgent);
   let limit: MirrorLimit | null = null;
@@ -168,6 +169,19 @@ async function serveDownload({ params, url, request, clientAddress }: APIContext
     const asset = release.assets.find((a) => a.name === filename);
     if (!asset) {
       return jsonError(404, `Asset "${filename}" not found in release "${release.tag_name}"`);
+    }
+
+    if (source !== "github" && isChecksumFile(filename)) {
+      const text = await checksumText(release.tag_name, asset, CNB_DOWNLOAD_ENABLED);
+      if (text !== null) {
+        return new Response(text, {
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "private, no-cache",
+            "X-Download-Source": "site",
+          },
+        });
+      }
     }
 
     // 只有 GitHub 新鲜元数据确认的 tag + asset 才有资格获得镜像链接；探测结果按资产缓存。

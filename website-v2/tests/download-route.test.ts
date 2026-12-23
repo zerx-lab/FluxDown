@@ -59,6 +59,12 @@ let headSize = "12";
 let cnbHead: { status: number; size: string } | null = { status: 200, size: "12" };
 let requests: string[] = [];
 let sequence = 0;
+/** 各来源返回的校验和正文；`null` = 连不上。`digest` 始终按 `sums()` 计算。 */
+const sums = () => `${"a".repeat(64)}  app-${sequence}.zip\n`;
+let cnbSums: string | null = null;
+let githubSums: string | null = null;
+let hasDigest = true;
+const sha256 = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
 
 /** 把当前 `v${sequence}/app.zip` 登记为更新清单资产（/api/release 生成清单时登记）：更新器只能经镜像拿它。 */
 function manifest() {
@@ -86,10 +92,18 @@ beforeEach(() => {
   signatures.length = 0;
   requests = [];
   sequence++;
+  cnbSums = null;
+  githubSums = null;
+  hasDigest = true;
   manifest();
   globalThis.fetch = (async (input, init) => {
     const url = String(input);
     requests.push(url);
+    if (url.endsWith("/SHA256SUMS-app.txt") && init?.method !== "HEAD") {
+      const text = url.startsWith("https://cnb.cool/") ? cnbSums : githubSums;
+      if (text === null) throw new Error("unreachable");
+      return new Response(text);
+    }
     if (url === "http://cloud.test/api/v1/me") {
       const token = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
       if (!(token in CLOUD_TOKENS)) return Response.json({ code: "unauthorized" }, { status: 401 });
@@ -107,6 +121,7 @@ beforeEach(() => {
     }, {
       name: "SHA256SUMS-app.txt", size: 12,
       browser_download_url: `https://github.com/owner/repo/releases/download/v${sequence}/SHA256SUMS-app.txt`,
+      digest: hasDigest ? `sha256:${sha256(sums())}` : null,
     }] };
     return Response.json(url.includes("/tags/") ? release : [release]);
   }) as typeof fetch;
@@ -425,6 +440,45 @@ test("123pan only signs assets in the current update manifest, within the per-IP
   expect(signatures.filter((s) => s.startsWith("PAN123")).length).toBe(11);
 });
 
+const getSums = (source = "") =>
+  get(source, `v${sequence}`, "SHA256SUMS-app.txt", MAINLAND_IP, "fluxdown-agent/0.6.14");
+
+test("checksums are served by the site from CNB on every request, even when GitHub is unreachable", async () => {
+  enableCnb();
+  cnbSums = sums();
+  // 更新器检查一次、下载前再查一次：重复请求不能被换到 GitHub。
+  for (let i = 0; i < 3; i++) {
+    const response = await getSums();
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(sums());
+  }
+  expect(requests.filter((url) => url.endsWith("/SHA256SUMS-app.txt")).length).toBe(1);
+});
+
+test("checksums that differ from the GitHub digest are never served", async () => {
+  enableCnb();
+  cnbSums = `${"b".repeat(64)}  app.zip\n`;
+  githubSums = sums();
+  expect(await (await getSums()).text()).toBe(sums());
+
+  sequence++;
+  githubSums = null;
+  expect((await getSums()).headers.get("X-Download-Source")).toBe("github");
+
+  sequence++;
+  cnbSums = sums();
+  hasDigest = false;
+  expect((await getSums()).status).toBe(302);
+});
+
+test("checksums skip CNB when it is disabled and redirect for source=github", async () => {
+  cnbSums = sums();
+  githubSums = sums();
+  expect((await getSums("github")).status).toBe(302);
+  expect((await getSums()).status).toBe(200);
+  expect(requests.some((url) => url.startsWith("https://cnb.cool/"))).toBe(false);
+});
+
 function enableCnb() {
   cnbEnabled = true;
   mock.module("astro:env/server", envMock);
@@ -454,7 +508,6 @@ test("CNB is skipped outside mainland, for scripts, source=github and checksum f
     await get("auto", tag, "app.zip", "8.8.8.8", "fluxdown-agent/0.6.14"),
     await get("auto", tag, "app.zip", MAINLAND_IP, "curl/8.7.1"),
     await get("github", tag, "app.zip", MAINLAND_IP, "Mozilla/5.0"),
-    await get("auto", tag, "SHA256SUMS-app.txt", MAINLAND_IP, "fluxdown-agent/0.6.14"),
   ]) {
     expect(response.headers.get("X-Download-Source")).toBe("github");
   }

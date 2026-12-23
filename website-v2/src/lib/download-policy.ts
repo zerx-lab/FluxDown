@@ -2,6 +2,8 @@ export interface DownloadAsset {
   name: string;
   size: number;
   browser_download_url: string;
+  /** GitHub 计算的 `sha256:<hex>`；较早的发布没有。 */
+  digest?: string | null;
 }
 
 export interface DownloadRelease {
