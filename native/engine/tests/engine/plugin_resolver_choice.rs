@@ -19,6 +19,8 @@ use fluxdown_engine::selection::{
 };
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 
+use crate::driver::next_finished;
+
 const FILE_BODY: &[u8] = b"fluxdown plugin choice payload\n";
 const PAGE_URL: &str = "https://www.origin.test/watch?v=1";
 
@@ -136,9 +138,6 @@ impl HostSelection for ChoosingSelection {
 struct Fixture {
     work: std::path::PathBuf,
     engine: Engine,
-    resolve_rx:
-        tokio::sync::mpsc::UnboundedReceiver<fluxdown_engine::download_manager::ResolveOutcome>,
-    done_rx: tokio::sync::mpsc::Receiver<fluxdown_engine::download_manager::TaskDone>,
 }
 
 impl Fixture {
@@ -149,7 +148,7 @@ impl Fixture {
         ));
         tokio::fs::create_dir_all(&work).await.expect("mkdir work");
         let port = spawn_server();
-        let mut engine = Engine::new(
+        let engine = Engine::new(
             EngineConfig {
                 max_concurrent: 4,
                 speed_limit_bps: 0,
@@ -178,14 +177,7 @@ impl Fixture {
             .await;
             pm.install_from_dir(&src).await.expect("install");
         }
-        let resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
-        let done_rx = engine.manager.take_done_rx().expect("done_rx");
-        Self {
-            work,
-            engine,
-            resolve_rx,
-            done_rx,
-        }
+        Self { work, engine }
     }
 
     async fn create(&mut self, name: &str, unattended: bool) -> String {
@@ -203,25 +195,21 @@ impl Fixture {
             .expect("create task")
     }
 
-    /// 驱动 resolve 回流直到下载完成（`expect_done`）或任务被取消。
-    async fn drive(&mut self, task_id: &str, expect_done: bool) {
-        loop {
-            tokio::select! {
-                Some(out) = self.resolve_rx.recv() => {
-                    self.engine.manager.on_resolve_ready(out).await;
-                    if !expect_done {
-                        break;
-                    }
-                }
-                Some(finished) = self.done_rx.recv() => {
-                    self.engine.manager.on_task_done(&finished).await;
-                    if finished.task_id == task_id {
-                        break;
-                    }
-                }
-                () = tokio::time::sleep(Duration::from_secs(15)) => panic!("timeout driving {task_id}"),
-            }
-        }
+    /// 驱动引擎直到该任务的下载收尾。
+    async fn finish(&mut self, task_id: &str) {
+        while next_finished(&mut self.engine, Duration::from_secs(15))
+            .await
+            .task_id
+            != task_id
+        {}
+    }
+
+    /// 只处理下一个事件：取消选择后唯一的 resolve 回流。
+    async fn handle_cancelled_resolve(&mut self) {
+        let wake = tokio::time::timeout(Duration::from_secs(15), self.engine.next())
+            .await
+            .expect("timeout waiting for the cancelled resolve");
+        self.engine.handle(wake).await;
     }
 
     async fn cleanup(self) {
@@ -244,7 +232,7 @@ async fn asks_once_then_remembers_site_default() {
     let first = fx.create("first.bin", false).await;
     // 建任务即起跑，off-actor worker 与此处并发定案并清除待选标记，这里断言待选必然竞态；
     // 下方选择框恰好被询问一次即证明建任务时已落库待选（起跑按库内标记决定是否询问）。
-    fx.drive(&first, true).await;
+    fx.finish(&first).await;
 
     assert_eq!(selector.calls.load(Ordering::SeqCst), 1);
     let request = selector.last.lock().unwrap().clone().expect("request");
@@ -292,7 +280,7 @@ async fn asks_once_then_remembers_site_default() {
         fx.engine.db.get_task_resolver(&second).await.unwrap(),
         "beta@site"
     );
-    fx.drive(&second, true).await;
+    fx.finish(&second).await;
     assert_eq!(selector.calls.load(Ordering::SeqCst), 1);
 
     // 删除站点默认后恢复询问。
@@ -320,7 +308,7 @@ async fn asks_once_then_remembers_site_default() {
 async fn unattended_uses_fallback_and_records_unconfirmed_choice() {
     let mut fx = Fixture::new(Arc::new(NoopSelection)).await;
     let task = fx.create("auto.bin", true).await;
-    fx.drive(&task, true).await;
+    fx.finish(&task).await;
 
     assert_eq!(
         fx.engine.db.get_task_resolver(&task).await.unwrap(),
@@ -361,7 +349,7 @@ async fn cancelling_choice_pauses_task_and_asks_again_on_resume() {
     let selector = ChoosingSelection::new(PluginChoice::Cancel);
     let mut fx = Fixture::new(selector.clone()).await;
     let task = fx.create("cancel.bin", false).await;
-    fx.drive(&task, false).await;
+    fx.handle_cancelled_resolve().await;
 
     assert_eq!(selector.calls.load(Ordering::SeqCst), 1);
     let info = fx
@@ -384,7 +372,7 @@ async fn cancelling_choice_pauses_task_and_asks_again_on_resume() {
 
     // 恢复时仍待选择：重新询问。
     fx.engine.manager.resume_task(&task).await;
-    fx.drive(&task, false).await;
+    fx.handle_cancelled_resolve().await;
     assert_eq!(selector.calls.load(Ordering::SeqCst), 2);
     fx.cleanup().await;
 }

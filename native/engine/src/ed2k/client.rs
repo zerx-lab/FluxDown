@@ -32,7 +32,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tokio::task::JoinSet;
 
-use crate::downloader::DownloadError;
 use crate::ed2k::proto::{
     self, Ed2kMessage, LOWID_THRESHOLD, MAX_SERVER_FRAME, OP_CALLBACK_FAIL, OP_CALLBACKREQUEST,
     OP_GETSOURCES, OP_HELLO, OP_HELLOANSWER, OP_LOGINREQUEST,
@@ -43,6 +42,7 @@ use crate::ed2k::server::{
 };
 use crate::ed2k::status::{ClientNetwork, IdKind, UpnpState};
 use crate::ed2k::upnp::{MappingOutcome, UpnpMapping};
+use crate::error::DownloadError;
 use crate::logger::{log_error, log_info};
 
 /// 单次服务器登录超时。
@@ -63,6 +63,10 @@ const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 单服务器常常没有目标文件 → 必须多服务器并发聚合，见 goed2k
 /// "多个 ED2K server 并发找源"）。
 const MAX_QUERY_SERVERS: usize = 12;
+
+/// 找源前等待会话登录的上限。登录逐台尝试整个列表，全部不通时可长达数分钟；到时先去
+/// 查询与走 Kad，会话由 [`Ed2kClient::run_reconnector`] 在后台继续建立。
+const SESSION_LOGIN_BUDGET: Duration = Duration::from_secs(16);
 
 /// HighID / LowID 检测等待映射结果的上限（SSDP 一轮搜索约 10s，之后才取设备描述并映射）。
 const UPNP_SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -95,6 +99,9 @@ pub enum IdCheckTarget {
     /// 指定的一台服务器 `host:port`。
     Server(String),
 }
+
+/// 服务器已登录、但没有回源列表；它连得上，可能只是没有源。
+pub(crate) const GETSOURCES_TIMED_OUT: &str = "getsources timed out";
 
 /// 一台服务器的找源结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,13 +181,30 @@ pub(crate) struct ActiveTask(Arc<Ed2kClient>);
 
 impl Drop for ActiveTask {
     fn drop(&mut self) {
-        self.0.active_tasks.fetch_sub(1, Ordering::AcqRel);
-        self.0.session_changed.notify_one();
+        if self.0.active_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.session_changed.notify_one();
+        }
     }
 }
 
 fn next_reconnect_delay(delay: Duration) -> Duration {
     delay.saturating_mul(2).min(RECONNECT_MAX_DELAY)
+}
+
+fn query_order(servers: Vec<String>, connected: Option<String>) -> Vec<String> {
+    let mut targets: Vec<String> = servers
+        .into_iter()
+        .filter(|server| parse_hostport(server).is_some())
+        .take(MAX_QUERY_SERVERS)
+        .collect();
+    if let Some(connected) = connected
+        && targets.len() == MAX_QUERY_SERVERS
+        && !targets.contains(&connected)
+        && let Some(last) = targets.last_mut()
+    {
+        *last = connected;
+    }
+    targets
 }
 
 /// 进程级共享 eD2K 客户端。
@@ -200,6 +224,8 @@ pub struct Ed2kClient {
     active_tasks: AtomicU32,
     reconnect_started: AtomicBool,
     session_changed: Notify,
+    /// 代理设置变化；等待中的任务据此立即重试先前连不上的源。
+    proxy_changed: tokio::sync::watch::Sender<()>,
     /// 待匹配的入站 callback。
     pending: PendingCallbacks,
     /// 已连通的服务器地址（重连/日志用）。
@@ -228,6 +254,7 @@ impl Ed2kClient {
             active_tasks: AtomicU32::new(0),
             reconnect_started: AtomicBool::new(false),
             session_changed: Notify::new(),
+            proxy_changed: tokio::sync::watch::Sender::new(()),
             pending: Arc::new(StdMutex::new(VecDeque::new())),
             connected_server: StdMutex::new(None),
             upnp: StdMutex::new(UpnpSlot::default()),
@@ -246,10 +273,12 @@ impl Ed2kClient {
             poison.into_inner()
         });
         let proxy_changed = guard.proxy_protocol_ed2k != config.proxy_protocol_ed2k;
+        let servers_changed = guard.servers != config.servers;
         *guard = config;
         drop(guard);
         self.sync_upnp(false);
         if proxy_changed {
+            self.proxy_changed.send_replace(());
             let this = Arc::clone(self);
             tokio::spawn(async move {
                 let mut session = this.server_tx.lock().await;
@@ -264,7 +293,11 @@ impl Ed2kClient {
                 this.session_changed.notify_one();
             });
         }
-        self.session_changed.notify_one();
+        // 通知会让进行中的登录从列表头重来：每轮找源都会重配一次，内容没变就不通知，
+        // 否则列表前几台不通时永远轮不到后面的服务器。
+        if proxy_changed || servers_changed {
+            self.session_changed.notify_one();
+        }
     }
 
     /// 让端口映射与设置一致：启用且监听器已就绪 → 启动映射器（之后由它自己周期重试、续租）；
@@ -421,17 +454,18 @@ impl Ed2kClient {
         crate::ed2k::proxy::Socks5::parse(&config.proxy_protocol_ed2k)
     }
 
-    /// 本轮找源会查询的服务器（配置顺序的前 [`MAX_QUERY_SERVERS`] 台合法地址）。
+    /// 本轮找源会查询的服务器（配置顺序的前 [`MAX_QUERY_SERVERS`] 台合法地址；
+    /// 已登录的会话服务器排在后面时替换最后一台，它是已知连得上的）。
     pub(crate) fn query_targets(&self) -> Vec<String> {
         let servers = match self.config.lock() {
             Ok(config) => config.servers.clone(),
             Err(_) => Vec::new(),
         };
-        servers
-            .into_iter()
-            .filter(|server| parse_hostport(server).is_some())
-            .take(MAX_QUERY_SERVERS)
-            .collect()
+        let connected = match self.connected_server.lock() {
+            Ok(connected) => connected.clone(),
+            Err(_) => None,
+        };
+        query_order(servers, connected)
     }
 
     /// 等 UPnP 映射出结果（成功 / 失败 / 未启用），最多 [`UPNP_SETTLE_TIMEOUT`]。
@@ -532,13 +566,20 @@ impl Ed2kClient {
         Err(last_error.unwrap_or_else(|| DownloadError::Ed2k("no ed2k servers configured".into())))
     }
 
+    /// 只报告订阅之后的代理变化。
+    pub(crate) fn proxy_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.proxy_changed.subscribe()
+    }
+
     pub(crate) fn begin_task(self: &Arc<Self>) -> ActiveTask {
-        self.active_tasks.fetch_add(1, Ordering::AcqRel);
+        let first = self.active_tasks.fetch_add(1, Ordering::AcqRel) == 0;
         if !self.reconnect_started.swap(true, Ordering::AcqRel) {
             let this = Arc::clone(self);
             tokio::spawn(async move { this.run_reconnector().await });
         }
-        self.session_changed.notify_one();
+        if first {
+            self.session_changed.notify_one();
+        }
         ActiveTask(Arc::clone(self))
     }
 
@@ -769,12 +810,13 @@ impl Ed2kClient {
             }
         }
         let listen_port = self.ensure_listener().await?;
-        let servers = self
-            .config
-            .lock()
-            .map_err(|error| DownloadError::Ed2k(format!("server config lock poisoned: {error}")))?
-            .servers
-            .clone();
+        let config_poisoned = |error: &dyn std::fmt::Display| {
+            DownloadError::Ed2k(format!("server config lock poisoned: {error}"))
+        };
+        let (servers, proxy_setting) = {
+            let config = self.config.lock().map_err(|e| config_poisoned(&e))?;
+            (config.servers.clone(), config.proxy_protocol_ed2k.clone())
+        };
         if servers.is_empty() {
             return Err(DownloadError::Ed2k("no ed2k servers configured".into()));
         }
@@ -793,6 +835,19 @@ impl Ed2kClient {
                 Ok(Ok((stream, client_id))) => {
                     let (reader, writer) = stream.into_split();
                     let mut guard = self.server_tx.lock().await;
+                    // 登录途中换了代理：旧出口建立的连接不能留作会话。更晚的改动由
+                    // [`Self::configure`] 拿到同一把锁后清掉。
+                    if self
+                        .config
+                        .lock()
+                        .map_err(|e| config_poisoned(&e))?
+                        .proxy_protocol_ed2k
+                        != proxy_setting
+                    {
+                        return Err(DownloadError::Ed2k(
+                            "the proxy changed while logging in".into(),
+                        ));
+                    }
                     let session = self.session_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     *guard = Some(writer);
                     self.client_id.store(client_id, Ordering::Relaxed);
@@ -874,7 +929,10 @@ impl Ed2kClient {
                 0
             }
         };
-        if self.ensure_server_session().await.is_err() {
+        if !matches!(
+            tokio::time::timeout(SESSION_LOGIN_BUDGET, self.ensure_server_session()).await,
+            Ok(Ok(()))
+        ) {
             tracing::debug!("eD2K persistent session unavailable; using standalone queries");
         }
 
@@ -910,11 +968,24 @@ impl Ed2kClient {
 
         let my_id = self.client_id.load(Ordering::Relaxed);
         let am_high = self.is_high_id();
+        let session_server = self
+            .connected_server
+            .lock()
+            .map_err(|_| DownloadError::Ed2k("server session lock poisoned".into()))?
+            .clone();
         let mut seen: HashSet<Source> = HashSet::new();
         let mut query = SourceQuery::default();
         while let Some(res) = join.join_next().await {
-            let (server, raw) = match res {
-                Ok((server, Ok(sources))) => (server, sources),
+            let (callback, raw) = match res {
+                Ok((server, Ok(sources))) => {
+                    // LowID 只在分配它的服务器内有效，而 callback 只能经会话服务器中转。
+                    let callback = am_high && session_server.as_ref() == Some(&server);
+                    query.servers.push(ServerQuery {
+                        addr: server,
+                        result: Ok(u32::try_from(sources.len()).unwrap_or(u32::MAX)),
+                    });
+                    (callback, sources)
+                }
                 Ok((server, Err(error))) => {
                     tracing::debug!("eD2K standalone server source query failed");
                     query.servers.push(ServerQuery {
@@ -933,10 +1004,6 @@ impl Ed2kClient {
                     )));
                 }
             };
-            query.servers.push(ServerQuery {
-                addr: server,
-                result: Ok(u32::try_from(raw.len()).unwrap_or(u32::MAX)),
-            });
             for (id, port) in raw {
                 if id >= LOWID_THRESHOLD {
                     if port == 0 || id == my_id {
@@ -949,7 +1016,7 @@ impl Ed2kClient {
                     if seen.insert(src) {
                         query.sources.push(src);
                     }
-                } else if am_high {
+                } else if callback {
                     // LowID 源仅在我方 HighID 时可用（经持久会话 callback 中转）。
                     let src = Source::LowId(id);
                     if seen.insert(src) {
@@ -1017,14 +1084,10 @@ fn parse_hello_client_id(proto_byte: u8, opcode: u8, payload: &[u8]) -> Option<u
     Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-/// 构造 HELLOANSWER payload（user_hash + 本机 id/port/tag 计数=0）。
+/// 构造 HELLOANSWER payload：与 HELLO 相同，只少开头的 hash 长度字节。缺末尾的 server
+/// endpoint 时对端会判为畸形并断开。
 fn build_hello_answer() -> Vec<u8> {
-    let mut p = Vec::with_capacity(26);
-    p.extend_from_slice(&crate::ed2k::identity::user_hash());
-    p.extend_from_slice(&0u32.to_le_bytes()); // client id
-    p.extend_from_slice(&0u16.to_le_bytes()); // port
-    p.extend_from_slice(&0u32.to_le_bytes()); // tag count
-    p
+    crate::ed2k::peer::build_hello_payload().split_off(1)
 }
 
 /// 连接并登录一个服务器，返回 `(已登录流, 分配的 client_id)`。
@@ -1078,7 +1141,7 @@ async fn query_one_server(
     {
         Ok(Ok(sources)) => Ok(sources),
         Ok(Err(e)) => Err(e),
-        Err(_) => Err(DownloadError::Ed2k("getsources timed out".into())),
+        Err(_) => Err(DownloadError::Ed2k(GETSOURCES_TIMED_OUT.into())),
     }
 }
 
@@ -1100,6 +1163,21 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
+
+    /// 前 12 台都不通时，已登录的那台也要问到。
+    #[test]
+    fn the_connected_server_is_always_queried() {
+        use super::{MAX_QUERY_SERVERS, query_order};
+        let servers: Vec<String> = (1..=20).map(|n| format!("10.0.0.{n}:4661")).collect();
+        let connected = servers.last().cloned();
+        let targets = query_order(servers.clone(), connected.clone());
+        assert_eq!(targets.len(), MAX_QUERY_SERVERS);
+        assert_eq!(targets.last(), connected.as_ref());
+        assert_eq!(
+            query_order(servers.clone(), servers.first().cloned()),
+            servers[..MAX_QUERY_SERVERS]
+        );
+    }
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -1165,10 +1243,7 @@ mod tests {
             .await
             .expect("immediate failure")
             .expect("join");
-        assert!(matches!(
-            result,
-            Err(crate::downloader::DownloadError::Ed2k(_))
-        ));
+        assert!(matches!(result, Err(crate::error::DownloadError::Ed2k(_))));
         assert!(
             !second.is_finished(),
             "one failure only consumes the oldest request"
@@ -1254,6 +1329,38 @@ mod tests {
         );
     }
 
+    /// 登录还没完成就换了代理：按旧出口建立的连接要丢掉，否则一直绕过新代理。
+    #[tokio::test]
+    async fn a_proxy_change_during_login_discards_the_connection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let client = Arc::new(Ed2kClient::new());
+        client.listen_port.store(4662, Ordering::Relaxed);
+        let config = ClientConfig {
+            servers: vec![listener.local_addr()?.to_string()],
+            ..ClientConfig::default()
+        };
+        client.configure(config.clone());
+        let logging_in = Arc::clone(&client);
+        let login = tokio::spawn(async move { logging_in.ensure_server_session().await });
+        let (mut stream, _) =
+            tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
+        assert_eq!(read_opcode(&mut stream).await, OP_LOGINREQUEST);
+        client.configure(ClientConfig {
+            proxy_protocol_ed2k: "socks5://127.0.0.1:1".to_owned(),
+            ..config
+        });
+        // 让清理旧会话的任务先跑完：此刻还没有会话可清。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stream
+            .write_all(&proto::frame(OP_IDCHANGE, &0x0100_0001u32.to_le_bytes()))
+            .await?;
+        assert!(login.await?.is_err());
+        expect_closed(&mut stream).await;
+        assert_eq!(client.client_id.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn failed_login_waits_before_background_retry() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1309,6 +1416,61 @@ mod tests {
             .await
             .expect("connection must close");
         assert!(matches!(read, Ok(0)), "expected EOF, got {read:?}");
+    }
+
+    /// LowID 只在分配它的服务器内有效：别的服务器给出的 LowID 源无法回连，不能当作可用源。
+    #[tokio::test]
+    async fn low_id_sources_come_only_from_the_session_server()
+    -> Result<(), Box<dyn std::error::Error>> {
+        async fn serve(listener: TcpListener, low_id: u32) {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    while let Ok((_, opcode, payload)) =
+                        proto::read_frame(&mut stream, MAX_SERVER_FRAME).await
+                    {
+                        let reply = match opcode {
+                            OP_LOGINREQUEST => {
+                                proto::frame(OP_IDCHANGE, &0x0100_0001u32.to_le_bytes())
+                            }
+                            proto::OP_GETSOURCES => {
+                                let mut body = payload[..16].to_vec();
+                                body.push(1);
+                                body.extend_from_slice(&low_id.to_le_bytes());
+                                body.extend_from_slice(&0u16.to_le_bytes());
+                                proto::frame(proto::OP_FOUNDSOURCES, &body)
+                            }
+                            _ => continue,
+                        };
+                        if stream.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+
+        let session = TcpListener::bind("127.0.0.1:0").await?;
+        let other = TcpListener::bind("127.0.0.1:0").await?;
+        let client = Arc::new(Ed2kClient::new());
+        client.listen_port.store(4662, Ordering::Relaxed);
+        client.configure(ClientConfig {
+            servers: vec![
+                session.local_addr()?.to_string(),
+                other.local_addr()?.to_string(),
+            ],
+            ..ClientConfig::default()
+        });
+        let servers = [
+            tokio::spawn(serve(session, 7)),
+            tokio::spawn(serve(other, 9)),
+        ];
+        let query = client.find_sources(&[0u8; 16], 1, false).await?;
+        assert_eq!(query.sources, [Source::LowId(7)]);
+        assert_eq!(query.servers.len(), 2);
+        for server in servers {
+            server.abort();
+        }
+        Ok(())
     }
 
     #[tokio::test]

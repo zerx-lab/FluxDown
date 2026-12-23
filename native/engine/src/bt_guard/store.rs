@@ -12,7 +12,8 @@ use super::state::{
     LEDGER_RETENTION_SECS, Ledger, OBSERVE_GATE_SECS, STRIKE_DECAY_SECS, StrikeRec, TakenKeys,
     ledger_row,
 };
-use crate::db::{BtGuardBatch, BtGuardPrune, BtGuardStrikeRow, Db, DbError};
+use crate::db::{BtGuardBatch, BtGuardPrune, BtGuardStrikeRow, Db};
+use crate::error::DbError;
 
 /// 云名单文档元数据（`bt_guard_cloud_meta` 单行 JSON）。
 #[derive(serde::Serialize, serde::Deserialize)]

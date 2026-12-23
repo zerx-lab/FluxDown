@@ -64,7 +64,7 @@ pub const HASH_ALGORITHMS: &[&str] = &["md5", "sha1", "sha256", "sha512"];
 pub const MEDIA_OUTPUT_CONTAINERS: &[&str] = &["auto", "mp4", "mkv", "original"];
 
 /// 单任务连接（线程）数上限：设置、队列默认值与新建任务共用；
-/// 与引擎 `segment_coordinator::MAX_SEGMENTS` 保持一致。
+/// 与引擎 `segment_advisor::SEGMENT_HARD_CAP` 保持一致。
 pub const MAX_TASK_SEGMENTS: i32 = 512;
 /// 线程数超过该值时 UI 须动态提示可能触发服务器限速或安全风控封禁 IP（提醒档）。
 pub const HIGH_SEGMENTS_WARN_ABOVE: i32 = 64;

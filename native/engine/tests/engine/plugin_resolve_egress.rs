@@ -16,11 +16,13 @@ use std::time::Duration;
 
 use fluxdown_engine::bt_config::BtConfig;
 use fluxdown_engine::download_manager::NewTaskSpec;
+use fluxdown_engine::proxy_config::rules::ProxyRuleSet;
 use fluxdown_engine::proxy_config::{ProxyConfig, ProxyMode, ProxyType};
-use fluxdown_engine::proxy_rules::ProxyRuleSet;
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+use crate::driver::next_finished;
 
 const FILE_BODY: &[u8] =
     b"fluxdown plugin resolve egress payload: same exit for resolve and download\n";
@@ -207,8 +209,6 @@ async fn run_task(
     .expect("engine");
     let pm = engine.manager.plugin_manager().expect("pm installed");
     pm.install_from_dir(&plugin_src).await.expect("install");
-    let mut resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
 
     let task_id = engine
         .manager
@@ -222,17 +222,7 @@ async fn run_task(
         })
         .await
         .expect("create task");
-    let done = loop {
-        tokio::select! {
-            Some(out) = resolve_rx.recv() => engine.manager.on_resolve_ready(out).await,
-            Some(done) = done_rx.recv() => break done,
-            () = tokio::time::sleep(Duration::from_secs(30)) => {
-                let row = engine.db.load_task_by_id(&task_id).await.expect("load task");
-                panic!("timeout waiting for download; task = {row:?}");
-            }
-        }
-    };
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, Duration::from_secs(30)).await;
     let row = engine
         .db
         .load_task_by_id(&task_id)

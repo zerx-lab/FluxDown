@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use fluxdown_engine::bt_config::BtConfig;
 use fluxdown_engine::bt_task_files::{BtTaskFiles, BtTaskOpError};
-use fluxdown_engine::download_manager::{BtMoveStart, NewTaskSpec, TaskDone};
+use fluxdown_engine::download_manager::{BtMoveStart, NewTaskSpec};
 use fluxdown_engine::model::TaskInfo;
 use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
@@ -23,8 +23,9 @@ use librqbit::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
 use tokio::time::timeout;
+
+use crate::driver::{drive, next_finished};
 
 pub const PIECE_LEN: u32 = 16 * 1024;
 
@@ -359,6 +360,13 @@ impl Seeder {
         bytes
     }
 
+    /// 几乎停掉上传：还需要下载就跑不完。
+    pub fn throttle(&self) {
+        self.session
+            .ratelimits
+            .set_upload_bps(Some(std::num::NonZeroU32::MIN));
+    }
+
     /// 放开上传限速，让剩下的下载尽快跑完。
     pub fn unthrottle(&self) {
         self.session.ratelimits.set_upload_bps(None);
@@ -369,7 +377,6 @@ impl Seeder {
 pub struct Downloader {
     pub engine: Engine,
     pub work: PathBuf,
-    done_rx: mpsc::Receiver<TaskDone>,
 }
 
 impl Downloader {
@@ -423,7 +430,7 @@ impl Downloader {
         };
         let mut proxy_config = ProxyConfig::default();
         configure(&mut bt_config, &mut proxy_config);
-        let mut engine = Engine::new(
+        let engine = Engine::new(
             EngineConfig {
                 max_concurrent: 2,
                 speed_limit_bps: 0,
@@ -441,17 +448,7 @@ impl Downloader {
         )
         .await
         .expect("engine");
-        let done_rx = engine.manager.take_done_rx().expect("done receiver");
-        let mut progress_rx = engine
-            .manager
-            .take_progress_rx()
-            .expect("progress receiver");
-        tokio::spawn(async move { while progress_rx.recv().await.is_some() {} });
-        Self {
-            engine,
-            work,
-            done_rx,
-        }
+        Self { engine, work }
     }
 
     pub async fn add(&mut self, seeder: &Seeder, selected: &[u32], start_paused: bool) -> String {
@@ -534,11 +531,10 @@ impl Downloader {
                 !remaining.is_zero(),
                 "timed out waiting for BT archive destination"
             );
-            let done = timeout(remaining, self.done_rx.recv())
+            let wake = timeout(remaining, self.engine.next())
                 .await
-                .expect("BT archive work did not finish in time")
-                .expect("done channel open");
-            self.engine.manager.on_task_done(&done).await;
+                .expect("BT archive work did not finish in time");
+            self.engine.handle(wake).await;
         }
     }
 
@@ -614,45 +610,40 @@ impl Downloader {
 
     /// 等任务的下载过程结束并交回 manager 收尾，返回落库的任务行。
     pub async fn wait_done(&mut self, task_id: &str) -> TaskInfo {
-        loop {
-            let done = timeout(Duration::from_secs(120), self.done_rx.recv())
-                .await
-                .expect("download did not end in time")
-                .expect("done channel open");
-            let finished = done.task_id == task_id;
-            self.engine.manager.on_task_done(&done).await;
-            if finished {
-                return self.task(task_id).await;
-            }
-        }
+        while next_finished(&mut self.engine, Duration::from_secs(120))
+            .await
+            .task_id
+            != task_id
+        {}
+        self.task(task_id).await
     }
 
-    /// 移动任务数据，走与 daemon actor 相同的流程：下载中的任务先暂停，等它的 TaskDone 交回
-    /// manager 再继续；搬移作业在这里 await，结果交回 manager 落库并恢复任务状态。
+    /// 移动任务数据，走与 daemon actor 相同的流程：需要等待时驱动引擎并定时重试；搬移作业在这里 await，结果交回 manager 落库并恢复任务状态。
     pub async fn move_storage(
         &mut self,
         task_id: &str,
         save_dir: &Path,
     ) -> Result<(), BtTaskOpError> {
         let save_dir = save_dir.to_string_lossy().into_owned();
-        let mut resume_after = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the move never started"
+            );
             match self
                 .engine
                 .manager
-                .begin_bt_move(task_id, &save_dir, resume_after)
+                .begin_bt_move(task_id, &save_dir)
                 .await?
             {
                 BtMoveStart::Unchanged => return Ok(()),
-                BtMoveStart::Wait {
-                    resume_after: again,
-                } => {
-                    resume_after = again;
-                    let done = timeout(Duration::from_secs(60), self.done_rx.recv())
-                        .await
-                        .expect("the paused download did not stop in time")
-                        .expect("done channel open");
-                    self.engine.manager.on_task_done(&done).await;
+                BtMoveStart::Wait => {
+                    drive(
+                        &mut self.engine,
+                        tokio::time::sleep(Duration::from_millis(50)),
+                    )
+                    .await;
                 }
                 BtMoveStart::Started(job) => {
                     let outcome = job.await;

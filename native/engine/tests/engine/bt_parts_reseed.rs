@@ -97,6 +97,7 @@ async fn reseed_with_parts_sidecar_passes_check_without_recreating_files() {
         };
         files.push(PartsFileMeta {
             relative_path: fd.filename.to_pathbuf(),
+            original_path: fd.filename.to_pathbuf(),
             len,
             offset_in_torrent: offset,
             piece_range,

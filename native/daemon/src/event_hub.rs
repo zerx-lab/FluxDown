@@ -1345,7 +1345,7 @@ mod tests {
         assert_eq!(groups[0].name, "Collection");
 
         sink.emit(EngineEvent::WebhookDeliveriesChanged(vec![
-            fluxdown_engine::webhook::WebhookDelivery {
+            fluxdown_engine::model::WebhookDelivery {
                 delivery_id: "delivery-1".into(),
                 timestamp_ms: 1,
                 event: "task.completed".into(),
@@ -1379,13 +1379,13 @@ mod tests {
         let (mut subscriber, _) = hub.subscribe_and_snapshot();
         let sink = DaemonEngineEventSink(hub);
         sink.emit(EngineEvent::TaskNotice(
-            fluxdown_engine::webhook::TaskNotice {
+            fluxdown_engine::model::TaskNotice {
                 delivery_id: "d-1".into(),
                 event: "task.completed".into(),
                 timestamp_ms: 42,
                 queue_id: "default".into(),
                 queue_name: "Default".into(),
-                task: Some(fluxdown_engine::webhook::WebhookTask {
+                task: Some(fluxdown_engine::model::WebhookTask {
                     id: "t-1".into(),
                     file_name: "a.bin".into(),
                     url: "https://example.com/a.bin".into(),

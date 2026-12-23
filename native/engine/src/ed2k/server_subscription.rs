@@ -20,15 +20,6 @@ use std::time::Duration;
 
 use crate::logger::{log_error, log_info};
 
-/// 默认社区订阅源（`server.met`）。
-///
-/// - `upd.emule-security.org` —— eMule Security Team 官方列表，社区最常用。
-/// - `shortypower.org` —— 长期维护的备用列表，https。
-const DEFAULT_SERVER_MET_URLS: &[&str] = &[
-    "https://upd.emule-security.org/server.met",
-    "https://www.shortypower.org/server.met",
-];
-
 /// 缓存超过此时长即重新拉取（24 小时）。
 pub const REFRESH_INTERVAL_SECS: i64 = 24 * 3600;
 
@@ -46,12 +37,6 @@ const MAX_SERVERS_PER_SOURCE: usize = 10_000;
 
 /// 拉取单个订阅源的 HTTP 超时。
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// 返回内置订阅 URL 列表（换行分隔），用于首次启动填充默认配置。
-#[must_use]
-pub fn default_server_met_urls() -> String {
-    DEFAULT_SERVER_MET_URLS.join("\n")
-}
 
 /// 解析 `server.met` 二进制内容为 `ip:port` 字符串列表。
 ///

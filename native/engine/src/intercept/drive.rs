@@ -9,20 +9,22 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
+use super::ActivityNotes;
 use super::ctx::{
     ConnectionsCtx, FailedCtx, FailedResult, FinalizeCtx, FinalizeResult, PrepareCtx, ProbeCtx,
-    ProbedCtx, ProbedResult, RefreshCtx, RemuxCtx, RemuxResult, RequestCtx, RunMeta, SegmentItem,
+    ProbedCtx, ProbedResult, RefreshCtx, RemuxCtx, RemuxResult, RequestCtx, SegmentItem,
     SegmentsHeader, SegmentsResult, SelectResult, TaskCtx,
 };
 use super::patch::{
     RequestPatch, RequestTarget, apply_request_patch, check_refresh_patch, request_snapshot,
 };
-use super::{
-    ActivityNotes, FileScope, InterceptAbort, InterceptStage, InterceptorEntry, TaskInterceptor,
-};
 use crate::db::Db;
-use crate::download_manager::content_reuse::{ReusePublication, is_linked_path};
+use crate::intercept_port::RunMeta;
+use crate::intercept_port::{
+    FileScope, InterceptAbort, InterceptStage, InterceptorEntry, TaskInterceptor,
+};
 use crate::logger::log_warn;
+use crate::publication::{ReusePublication, is_linked_path};
 
 /// 单次插件调用的结果。
 pub(crate) enum Invoke<T> {
@@ -299,7 +301,7 @@ pub async fn run_probed(
                     });
                 }
                 if let Some(s) = r.segments
-                    && !(0..=crate::segment_coordinator::MAX_SEGMENTS).contains(&s)
+                    && !(0..=crate::segment_advisor::SEGMENT_HARD_CAP).contains(&s)
                 {
                     tolerate(notes, entry, stage, "segments 超出 0..=512".to_string()).await?;
                     continue;
@@ -644,19 +646,19 @@ pub async fn run_finalize(
 /// `remux` 的输入：轨道和输出路径都相对独立工作区。
 pub struct RemuxInput<'a> {
     pub task: &'a TaskCtx,
-    pub source: crate::media_output::SourceFormat,
+    pub source: crate::media_plan::SourceFormat,
     pub file_name: &'a str,
     pub total_bytes: i64,
     pub ffmpeg_available: bool,
-    pub workspace: &'a Arc<crate::media_output::RemuxWorkspace>,
+    pub workspace: &'a Arc<crate::media_plan::RemuxWorkspace>,
     /// 全局设置的方案。
-    pub plan: crate::media_output::OutputPlan,
+    pub plan: crate::media_plan::OutputPlan,
 }
 
 /// `remux` 的合并结果。
 pub enum RemuxDecision {
     /// 引擎按方案封装（全局设置 + 插件声明式覆盖）。
-    Plan(crate::media_output::OutputPlan),
+    Plan(crate::media_plan::OutputPlan),
     /// 插件自产成品：`path` 已校验位于独立工作区的成品位置。
     Product { path: PathBuf, file_name: String },
     /// 任务被暂停 / 删除。
@@ -685,7 +687,7 @@ pub async fn run_remux(
             file_name: input.file_name.to_string(),
             total_bytes: input.total_bytes,
             ffmpeg_available: input.ffmpeg_available,
-            scratch_dir: crate::media_output::RemuxWorkspace::OUTPUT_DIR.to_string(),
+            scratch_dir: crate::media_plan::RemuxWorkspace::OUTPUT_DIR.to_string(),
             output: &plan,
         };
         let arg = match ctx_value(&ctx) {
@@ -721,17 +723,16 @@ pub async fn run_remux(
             });
         }
         if let Some(output) = result.output {
-            let product = match crate::media_output::resolve_product(input.workspace, &output).await
-            {
+            let product = match crate::media_plan::resolve_product(input.workspace, &output).await {
                 Ok(path) => path,
                 Err(e) => {
                     tolerate(notes, entry, stage, e).await?;
                     continue;
                 }
             };
-            let file_name = result.file_name.unwrap_or_else(|| {
-                crate::media_output::product_file_name(input.file_name, &product)
-            });
+            let file_name = result
+                .file_name
+                .unwrap_or_else(|| crate::media_plan::product_file_name(input.file_name, &product));
             if !super::patch::valid_file_name(&file_name) {
                 tolerate(notes, entry, stage, format!("fileName '{file_name}' 非法")).await?;
                 continue;
@@ -821,10 +822,10 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::downloader::RequestSpec;
     use crate::events::{EngineEvent, EventSink};
-    use crate::intercept::ProtocolKind;
-    use crate::media_output::RemuxWorkspace;
+    use crate::media_plan::RemuxWorkspace;
+    use crate::request_spec::RequestSpec;
+    use crate::url_kind::ProtocolKind;
 
     /// 按 `(identity, stage)` 返回预设结果的拦截器，并记录收到的上下文。
     pub(crate) struct ScriptedInterceptor {
@@ -926,7 +927,7 @@ pub(crate) mod tests {
 
     async fn plugin_notes(db: &Db) -> Vec<String> {
         let page = db
-            .query_task_activity(&crate::task_activity::TaskActivityQuery {
+            .query_task_activity(&crate::model::TaskActivityQuery {
                 task_id: "t1".to_string(),
                 limit: 100,
                 ..Default::default()
@@ -1342,12 +1343,12 @@ pub(crate) mod tests {
     fn remux_input<'a>(task: &'a TaskCtx, workspace: &'a Arc<RemuxWorkspace>) -> RemuxInput<'a> {
         RemuxInput {
             task,
-            source: crate::media_output::SourceFormat::Ts,
+            source: crate::media_plan::SourceFormat::Ts,
             file_name: "a.ts",
             total_bytes: 1,
             ffmpeg_available: true,
             workspace,
-            plan: crate::media_output::OutputPlan::global("mp4"),
+            plan: crate::media_plan::OutputPlan::global("mp4"),
         }
     }
 

@@ -19,6 +19,8 @@ use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 use fluxdown_offline_worker::worker::Exit;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use super::fake_node::{FakeNode, wait_until};
 use super::harness::{MIB, Running, Tuning, sample_bytes, start_worker_tuned};
@@ -37,7 +39,9 @@ fn pack() -> Vec<(&'static str, Vec<u8>)> {
 
 /// 做种端：一台完整引擎，把磁盘上已有的内容登记为本机做种。
 struct Seeder {
-    engine: Engine,
+    /// 驱动引擎的后台任务，收到 `stop` 后关停引擎并结束。
+    engine: JoinHandle<()>,
+    stop: oneshot::Sender<()>,
     _dir: TempDir,
     torrent: Vec<u8>,
     /// 非 padding 文件：（种子内下标，种子内相对路径（不含种子名），内容）。
@@ -79,16 +83,9 @@ impl Seeder {
                 (u32::try_from(idx).unwrap(), rel.clone(), bytes.clone())
             })
             .collect();
-        let engine = start_engine(&dir.path().join("engine"), &node.tracker_url()).await;
-        let mut seeder = Self {
-            engine,
-            _dir: dir,
-            torrent,
-            files,
-        };
-        let plan = plan_local_seed(&content, seeder.torrent.clone()).unwrap();
-        seeder
-            .engine
+        let mut engine = start_engine(&dir.path().join("engine"), &node.tracker_url()).await;
+        let plan = plan_local_seed(&content, torrent.clone()).unwrap();
+        engine
             .manager
             .create_local_seed(
                 plan,
@@ -101,6 +98,14 @@ impl Seeder {
             )
             .await
             .unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let seeder = Self {
+            engine: tokio::spawn(run_engine(engine, stopped)),
+            stop,
+            _dir: dir,
+            torrent,
+            files,
+        };
         wait_until("seeder announced to the tracker", 30, || {
             !node.inner.bt_peers.lock().unwrap().is_empty()
         })
@@ -124,9 +129,23 @@ impl Seeder {
             .collect()
     }
 
-    async fn stop(mut self) {
-        self.engine.manager.shutdown().await;
+    async fn stop(self) {
+        self.stop.send(()).unwrap();
+        self.engine.await.unwrap();
     }
+}
+
+/// 像真实宿主一样驱动引擎，直到收到停止信号，然后关停它。
+async fn run_engine(mut engine: Engine, mut stopped: oneshot::Receiver<()>) {
+    loop {
+        tokio::select! {
+            wake = engine.next() => {
+                engine.handle(wake).await;
+            }
+            _ = &mut stopped => break,
+        }
+    }
+    engine.manager.shutdown().await;
 }
 
 /// 引擎只开 TCP 监听：不碰 DHT / 端口映射 / 局域网发现 / uTP，追加 tracker 只有测试 tracker（否则公开种子会去连
@@ -139,7 +158,7 @@ async fn start_engine(work: &Path, tracker: &str) -> Engine {
         .unwrap()
         .port();
     let port_start = port.min(u16::MAX - 15);
-    let mut engine = Engine::new(
+    Engine::new(
         EngineConfig {
             max_concurrent: 2,
             speed_limit_bps: 0,
@@ -166,12 +185,7 @@ async fn start_engine(work: &Path, tracker: &str) -> Engine {
         Arc::new(NoopSelection),
     )
     .await
-    .unwrap();
-    let mut done_rx = engine.manager.take_done_rx().unwrap();
-    let mut progress_rx = engine.manager.take_progress_rx().unwrap();
-    tokio::spawn(async move { while done_rx.recv().await.is_some() {} });
-    tokio::spawn(async move { while progress_rx.recv().await.is_some() {} });
-    engine
+    .unwrap()
 }
 
 async fn wait_complete(node: &FakeNode) {

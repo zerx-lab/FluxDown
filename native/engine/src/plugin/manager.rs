@@ -4,33 +4,28 @@
 //! install/uninstall/toggle 写（整表原子替换），resolve/hook match 读。**不用 arc-swap**
 //! （workspace 无此依赖且约束禁新增）。
 
+use crate::model::PluginInfo;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use std::{fs, io};
 
 use serde::Deserialize;
 use tokio::sync::RwLock;
 
 use crate::db::Db;
-#[cfg(feature = "bt")]
-use crate::download_manager::content_reuse::overlaps_protected_paths;
-use crate::download_manager::content_reuse::{canonicalize_lenient, paths_overlap};
 use crate::events::{EngineEvent, EventSink};
-use crate::file_hash::{FileIdentity, file_identity};
 use crate::logger::log_info;
-use crate::rss::parser::{ParsedFeed, ParsedItem};
+use crate::subscription::{ParsedFeed, ParsedItem};
 use crate::subscription::{
     SubscriptionFetchFuture, SubscriptionFetchRequest, SubscriptionProvider,
 };
 
 use super::call_egress::{CallEgress, EgressOutcome, EgressPlan, PlanTask, plan_call, route_name};
-use super::diagnostic::PluginFailureDiagnostic;
 use super::manifest::{
-    PERMISSION_AUTH, PERMISSION_FFMPEG, PERMISSION_YTDLP, PluginManifest, SettingField,
-    SettingType, is_safe_relative_path, is_valid_identity,
+    PERMISSION_AUTH, PERMISSION_FFMPEG, PERMISSION_YTDLP, PluginManifest, is_safe_relative_path,
+    is_valid_identity,
 };
 use super::quickjs::{HARD_TIMEOUT_CEILING, RESOLVE_TIMEOUT_CEILING};
 use super::runtime::{
@@ -38,6 +33,8 @@ use super::runtime::{
     PluginEntryKind, PluginError, PluginEvent, PluginScript, ResolveManifest, ResolveRequest,
     ResolveResult, ScriptRuntime, SubscriptionRequest,
 };
+use crate::model::PluginFailureDiagnostic;
+use crate::model::{SettingField, SettingType};
 
 #[path = "archive_rules_manager.rs"]
 mod archive_rules_manager;
@@ -345,57 +342,6 @@ impl SubscriptionProvider for PluginSubscriptionRouter {
     }
 }
 
-/// 传给 UI 的插件视图。
-#[derive(Debug, Clone)]
-pub struct PluginInfo {
-    pub identity: String,
-    pub name: String,
-    pub version: String,
-    pub description: String,
-    pub homepage: String,
-    pub enabled: bool,
-    pub dev_mode: bool,
-    pub disabled_reason: String,
-    pub settings: Vec<SettingField>,
-    /// 当前设置值（key → value 字符串）。
-    pub settings_values: Vec<(String, String)>,
-    /// manifest 声明的能力权限（供 UI 展示授权，如 `["ffmpeg"]`）。
-    pub permissions: Vec<String>,
-    /// 是否声明平台登录入口。
-    pub auth_supported: bool,
-    /// manifest 声明的订阅 provider ID；仅启用插件会被前端作为可选订阅来源展示。
-    pub subscription_provider_ids: Vec<String>,
-    /// manifest resolvers[0].match.urls（glob，语义见 url_glob_match）。
-    pub resolver_urls: Vec<String>,
-    /// 加载状态：`Loaded` 表示已通过启动时的 manifest/源码加载，`Failed` 表示
-    /// 目录仍存在但加载失败。与 `enabled` 分离：手动禁用的插件仍可能已加载。
-    pub load_status: String,
-    /// Safe loading diagnostic for a failed plugin; loaded plugins have none.
-    pub load_detail: Option<PluginFailureDiagnostic>,
-    /// manifest 声明的贡献点（视图 / 命令 / 嗅探规则）；加载失败的插件为空。
-    pub contributions: super::manifest::ContributesDecl,
-    /// 视图图标 SVG 文本（view id → 内容）；加载失败的插件为空。
-    pub view_icons: Vec<(String, String)>,
-    /// manifest 是否声明了 `main`（可移植视图由 main 提供）。
-    pub has_main: bool,
-    /// 由权限推导的风险等级。
-    pub risk: super::manifest::PluginRisk,
-    /// 所有 desktop 视图声明的网络主机（排序去重）。
-    pub network_hosts: Vec<String>,
-    /// 尚未授权的权限（manifest 请求 − `plugin.<id>.consent` 已授权）。
-    pub consent_pending: Vec<String>,
-    /// 尚未授权的网络主机。
-    pub consent_pending_hosts: Vec<String>,
-    /// 插件包修订号：包代码被替换（安装 / 升级 / dev 安装 / dev 重载）后变化，只做相等比较。
-    pub package_revision: u64,
-    /// 插件包绝对目录；仅已加载插件为 Some。
-    pub package_dir: Option<String>,
-    /// 安装来源：空 = 公开市场 / 本机包 / 旧版安装（及 dev 副本）；[`SOURCE_PRIVATE`] = 私有商店。
-    pub source: String,
-    /// 云同步用安装来源（[`PluginOrigin::as_str`]）：`market` / `private` / `local` / `dev` / `legacy`。
-    pub origin: String,
-}
-
 /// 目录或 dev 配置仍存在、但没有进入运行时快照的插件。
 ///
 /// 失败插件不能混入 `LoadedPlugin`，否则解析链路会误把它当作可运行插件；
@@ -409,326 +355,6 @@ struct FailedPlugin {
     manifest: Option<Box<PluginManifest>>,
     dev_mode: bool,
     error: PluginError,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct CompletionHookOutputs(Arc<CompletionHookState>);
-
-#[derive(Default)]
-struct CompletionHookState {
-    paths: Mutex<Vec<Arc<Path>>>,
-    tools: Mutex<Vec<Arc<ToolWriteScope>>>,
-    finished: tokio::sync::Notify,
-}
-
-// Register before releasing the publication gate. Until the first actual
-// conflict check, an uninspected scope prevents opportunistic reuse without
-// walking the user's download tree.
-struct ToolWriteScope {
-    work: PathBuf,
-    area: tokio::sync::OnceCell<Arc<ToolWriteArea>>,
-}
-
-impl ToolWriteScope {
-    async fn inspect(&self) -> io::Result<&Arc<ToolWriteArea>> {
-        self.area
-            .get_or_try_init(|| async {
-                let work = self.work.clone();
-                tokio::task::spawn_blocking(move || ToolWriteArea::observe(work).map(Arc::new))
-                    .await?
-            })
-            .await
-    }
-}
-
-/// Relative tool arguments and implicit outputs stay under the working
-/// directory. Also account for existing aliases that can write outside it.
-pub(super) struct ToolWriteArea {
-    roots: Vec<PathBuf>,
-    aliases: HashSet<FileIdentity>,
-}
-
-impl ToolWriteArea {
-    fn observe(work: PathBuf) -> io::Result<Self> {
-        let work = canonicalize_lenient(&work)?;
-        let mut roots = vec![work.clone()];
-        let mut aliases = HashSet::new();
-        let mut directories = vec![work];
-        let mut visited = HashSet::new();
-        while let Some(dir) = directories.pop() {
-            if !visited.insert(dir.clone()) {
-                continue;
-            }
-            let entries = match fs::read_dir(dir) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            for entry in entries {
-                let entry = entry?;
-                let path = entry.path();
-                let metadata = entry.metadata()?;
-                #[cfg(windows)]
-                let is_alias = {
-                    use std::os::windows::fs::MetadataExt as _;
-                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-                    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                };
-                #[cfg(not(windows))]
-                let is_alias = metadata.is_symlink();
-                // Track a file symlink's target path as well as its current
-                // identity: a later publication could replace the target.
-                // Unresolved aliases cannot be classified safely.
-                let (path, metadata) = if is_alias {
-                    let resolved = fs::canonicalize(path)?;
-                    if !resolved.starts_with(&roots[0]) && !roots.contains(&resolved) {
-                        roots.push(resolved.clone());
-                    }
-                    let metadata = fs::metadata(&resolved)?;
-                    (resolved, metadata)
-                } else {
-                    (path, metadata)
-                };
-                if metadata.is_dir() {
-                    directories.push(path);
-                } else if let Some(identity) = file_identity(&path, &metadata, !is_alias)? {
-                    aliases.insert(identity);
-                }
-            }
-        }
-        Ok(Self { roots, aliases })
-    }
-
-    pub(super) async fn contains(self: &Arc<Self>, path: &Path) -> io::Result<bool> {
-        self.conflicts(path, false).await
-    }
-
-    pub(super) async fn overlaps(self: &Arc<Self>, path: &Path) -> io::Result<bool> {
-        self.conflicts(path, true).await
-    }
-
-    fn overlaps_root(&self, path: &Path, descendants: bool) -> bool {
-        self.roots
-            .iter()
-            .any(|root| path.starts_with(root) || descendants && root.starts_with(path))
-    }
-
-    async fn conflicts(self: &Arc<Self>, path: &Path, descendants: bool) -> io::Result<bool> {
-        if self.overlaps_root(path, descendants) {
-            return Ok(true);
-        }
-        let area = Arc::clone(self);
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let path = canonicalize_lenient(&path)?;
-            if area.overlaps_root(&path, descendants) {
-                return Ok(true);
-            }
-            if area.aliases.is_empty() {
-                return Ok(false);
-            }
-            let metadata = match fs::metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(error),
-            };
-            if descendants && metadata.is_dir() {
-                let moving = Self::observe(path)?;
-                return Ok(!area.aliases.is_disjoint(&moving.aliases));
-            }
-            Ok(file_identity(&path, &metadata, false)?
-                .is_some_and(|identity| area.aliases.contains(&identity)))
-        })
-        .await?
-    }
-}
-
-impl CompletionHookOutputs {
-    pub(crate) fn protect(&self, path: PathBuf) -> CompletionHookOutput {
-        let path = Arc::<Path>::from(path);
-        self.0
-            .paths
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(path.clone());
-        CompletionHookOutput {
-            path,
-            state: self.0.clone(),
-        }
-    }
-
-    pub(super) fn protect_tool(&self, work: PathBuf) -> ToolWriteLease {
-        let scope = Arc::new(ToolWriteScope {
-            work,
-            area: tokio::sync::OnceCell::new(),
-        });
-        self.0
-            .tools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(scope.clone());
-        ToolWriteLease {
-            scope,
-            state: self.0.clone(),
-        }
-    }
-
-    // BT publication must distinguish actual conflicts from unrelated tools.
-    // A tool can start during inspection, so recheck while holding the same
-    // gate the bridge takes to register its lease.
-    #[cfg(feature = "bt")]
-    pub(crate) async fn lock_for_move<'a>(
-        &self,
-        db: &'a Db,
-    ) -> io::Result<tokio::sync::MutexGuard<'a, ()>> {
-        loop {
-            let publication = db.lock_reuse_publication().await;
-            let finished = self.0.finished.notified();
-            let pending = self
-                .0
-                .tools
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-                .find(|scope| scope.area.get().is_none())
-                .cloned();
-            let Some(scope) = pending else {
-                return Ok(publication);
-            };
-            drop(publication);
-            if let Err(error) = scope.inspect().await {
-                // If the tree is inaccessible, wait for the writer to retire
-                // rather than guessing at aliases or failing an unrelated BT job.
-                tracing::debug!(%error, "waiting for uninspectable plugin tool to finish");
-                finished.await;
-            }
-        }
-    }
-
-    fn live_tools(&self) -> Vec<Arc<ToolWriteScope>> {
-        self.0
-            .tools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    fn live_paths(&self) -> Vec<Arc<Path>> {
-        self.0
-            .paths
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    async fn hook_contains(&self, path: &Path) -> bool {
-        for root in self.live_paths() {
-            if paths_overlap(&root, path).await {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(crate) async fn contains(&self, path: &Path) -> bool {
-        if self.hook_contains(path).await {
-            return true;
-        }
-        for scope in self.live_tools() {
-            let Some(area) = scope.area.get() else {
-                return true;
-            };
-            if area.contains(path).await.unwrap_or(true) {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[cfg(feature = "bt")]
-    pub(crate) async fn overlaps(&self, path: &Path) -> bool {
-        if overlaps_protected_paths(self.live_paths(), path).await {
-            return true;
-        }
-        for scope in self.live_tools() {
-            let Some(area) = scope.area.get() else {
-                return true;
-            };
-            if area.overlaps(path).await.unwrap_or(true) {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(crate) async fn wait_for(&self, path: &Path) {
-        loop {
-            let finished = self.0.finished.notified();
-            if !self.hook_contains(path).await && !self.inspect_tool_conflicts(path).await {
-                return;
-            }
-            finished.await;
-        }
-    }
-
-    // Hashing can inspect a live tool off-actor without taking the publication
-    // gate. An unknown scope must not delay every hash until its tool exits.
-    async fn inspect_tool_conflicts(&self, path: &Path) -> bool {
-        for scope in self.live_tools() {
-            if paths_overlap(&scope.work, path).await {
-                return true;
-            }
-            let area = match scope.inspect().await {
-                Ok(area) => area,
-                Err(error) => {
-                    tracing::debug!(%error, "waiting for uninspectable plugin tool to finish");
-                    return true;
-                }
-            };
-            if area.contains(path).await.unwrap_or(true) {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-pub(crate) struct CompletionHookOutput {
-    path: Arc<Path>,
-    state: Arc<CompletionHookState>,
-}
-
-impl Drop for CompletionHookOutput {
-    fn drop(&mut self) {
-        self.state
-            .paths
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|path| !Arc::ptr_eq(path, &self.path));
-        self.state.finished.notify_waiters();
-    }
-}
-
-pub(super) struct ToolWriteLease {
-    scope: Arc<ToolWriteScope>,
-    state: Arc<CompletionHookState>,
-}
-
-impl ToolWriteLease {
-    pub(super) async fn inspect(&self) -> io::Result<&Arc<ToolWriteArea>> {
-        self.scope.inspect().await
-    }
-}
-
-impl Drop for ToolWriteLease {
-    fn drop(&mut self) {
-        self.state
-            .tools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|scope| !Arc::ptr_eq(scope, &self.scope));
-        self.state.finished.notify_waiters();
-    }
 }
 
 /// 插件管理器。
@@ -785,7 +411,7 @@ struct PreparedResolve {
 
 /// 计划内所有路径都断在网络层：错误文案附上已尝试的出口，便于用户判断是网络问题。
 /// 只改写插件运行时错误的文案；`Timeout` 等变体保持原样（调用方按变体分支）。
-fn with_tried_routes(error: PluginError, failed: &[crate::auto_proxy::RoutePath]) -> PluginError {
+fn with_tried_routes(error: PluginError, failed: &[crate::route::RoutePath]) -> PluginError {
     match error {
         PluginError::Runtime(message) if failed.len() > 1 => {
             let tried: Vec<&str> = failed
@@ -2804,36 +2430,29 @@ impl PluginManager {
         // 认 `self.plugins` 里的已加载插件，不合法 identity 不可能有 setting
         // 键要清）。
         if is_valid_identity(identity) {
-            for prefix in [
-                format!("plugin.{identity}."),
-                format!("plugin.dev.{identity}"),
-            ] {
-                let entries = self
-                    .db
-                    .list_config_with_prefix(&prefix)
-                    .await
-                    .map_err(|e| PluginError::Runtime(e.to_string()))?;
-
-                for (k, _) in entries {
-                    // 认证凭据（`plugin.<id>.auth.<site>`）虽然共享这个前缀
-                    // 命名空间，但只能由用户主动 uninstall 清（M-4）——
-                    // purge 是安装回滚复用路径，不该连带删掉已登录成功的
-                    // 凭据。
-                    if crate::auth::is_sensitive_config_key(&k) {
-                        continue;
-                    }
-                    self.db
-                        .delete_config(&k)
-                        .await
-                        .map_err(|e| PluginError::Runtime(e.to_string()))?;
+            let entries = self
+                .db
+                .list_config_with_prefix(&format!("plugin.{identity}."))
+                .await
+                .map_err(|e| PluginError::Runtime(e.to_string()))?;
+            for (k, _) in entries {
+                // 认证凭据（`plugin.<id>.auth.<site>`）虽然共享这个前缀
+                // 命名空间，但只能由用户主动 uninstall 清（M-4）——
+                // purge 是安装回滚复用路径，不该连带删掉已登录成功的
+                // 凭据。
+                if crate::auth::is_sensitive_config_key(&k) {
+                    continue;
                 }
-
-                // plugin.dev.<id> 是精确键（无尾点），单独删。
                 self.db
-                    .delete_config(&prefix)
+                    .delete_config(&k)
                     .await
                     .map_err(|e| PluginError::Runtime(e.to_string()))?;
             }
+            // `plugin.dev.<id>` 是精确键：按前缀删会连带清掉以它开头的其他插件。
+            self.db
+                .delete_config(&format!("plugin.dev.{identity}"))
+                .await
+                .map_err(|e| PluginError::Runtime(e.to_string()))?;
         } else {
             for key in [
                 format!("plugin.{identity}.enabled"),
@@ -3249,7 +2868,7 @@ impl PluginManager {
             }
             SettingType::String => {
                 // select：成员必须 ∈ options。
-                if field.effective_widget() == super::manifest::SettingWidget::Select
+                if field.effective_widget() == crate::model::SettingWidget::Select
                     && !field.options.iter().any(|o| o.value == value)
                 {
                     return bad(format!("'{}' 不是合法选项", field.key));
@@ -3391,14 +3010,14 @@ impl PluginManager {
                     PluginFailureDiagnostic::from_error(&p.error)
                         .unwrap_or(PluginFailureDiagnostic::LoadFailed),
                 ),
-                contributions: super::manifest::ContributesDecl::default(),
+                contributions: crate::model::ContributesDecl::default(),
                 view_icons: Vec::new(),
                 has_main: false,
                 risk: p
                     .manifest
                     .as_ref()
                     .map(|m| m.risk())
-                    .unwrap_or(super::manifest::PluginRisk::Standard),
+                    .unwrap_or(crate::model::PluginRisk::Standard),
                 network_hosts: p
                     .manifest
                     .as_ref()
@@ -3919,7 +3538,7 @@ impl PluginManager {
         target: impl Into<String>,
         detail: impl Into<String>,
     ) {
-        self.audit.record(super::audit::PluginAuditRow::new(
+        self.audit.record(crate::model::PluginAuditRow::new(
             identity, "daemon", action, target, "ok", detail,
         ));
     }
@@ -4099,7 +3718,7 @@ impl PluginManager {
         identity: Option<&str>,
         before_id: Option<i64>,
         limit: u32,
-    ) -> Result<(Vec<super::audit::PluginAuditRow>, Option<i64>), PluginError> {
+    ) -> Result<(Vec<crate::model::PluginAuditRow>, Option<i64>), PluginError> {
         let limit = limit.clamp(1, 1000);
         // 先落盘缓冲中的记录，保证读到最新。
         self.audit.flush().await;
@@ -4160,7 +3779,7 @@ impl PluginManager {
             }
         }
         for entry in entries {
-            self.audit.record(super::audit::PluginAuditRow::new(
+            self.audit.record(crate::model::PluginAuditRow::new(
                 &entry.identity,
                 "desktop",
                 &entry.action,
@@ -4657,8 +4276,8 @@ mod tests {
 
     // ---- 市场撤回（Revoked）----
 
-    use super::PluginInfo;
     use super::PluginManager;
+    use crate::model::PluginInfo;
     use std::sync::atomic::Ordering;
 
     async fn streak_arc(manager: &PluginManager, identity: &str) -> Arc<AtomicU32> {
@@ -4772,8 +4391,8 @@ mod tests {
         );
         let mut plugin = test_loaded_plugin(identity, false, &plugin_dir.to_string_lossy());
         plugin.manifest.permissions.push("archive".to_string());
-        plugin.manifest.contributes = Some(crate::plugin::manifest::ContributesDecl {
-            archive_rules: Some(crate::plugin::manifest::ArchiveRulesDecl {
+        plugin.manifest.contributes = Some(crate::model::ContributesDecl {
+            archive_rules: Some(crate::model::ArchiveRulesDecl {
                 entry: "archive-rules.json".to_string(),
                 public_key: public_key.to_string(),
                 update_url: None,
@@ -4854,8 +4473,8 @@ mod tests {
         );
         let mut plugin = test_loaded_plugin(identity, false, &plugin_dir.to_string_lossy());
         plugin.manifest.permissions.push("archive".to_string());
-        plugin.manifest.contributes = Some(crate::plugin::manifest::ContributesDecl {
-            archive_rules: Some(crate::plugin::manifest::ArchiveRulesDecl {
+        plugin.manifest.contributes = Some(crate::model::ContributesDecl {
+            archive_rules: Some(crate::model::ArchiveRulesDecl {
                 entry: "archive-rules.json".to_string(),
                 public_key: old_public,
                 update_url: None,
@@ -4873,8 +4492,8 @@ mod tests {
         .unwrap();
         let mut plugin = test_loaded_plugin(identity, false, &plugin_dir.to_string_lossy());
         plugin.manifest.permissions.push("archive".to_string());
-        plugin.manifest.contributes = Some(crate::plugin::manifest::ContributesDecl {
-            archive_rules: Some(crate::plugin::manifest::ArchiveRulesDecl {
+        plugin.manifest.contributes = Some(crate::model::ContributesDecl {
+            archive_rules: Some(crate::model::ArchiveRulesDecl {
                 entry: "archive-rules.json".to_string(),
                 public_key: new_public.clone(),
                 update_url: None,
@@ -4929,12 +4548,12 @@ mod tests {
         );
         let mut plugin = test_loaded_plugin(identity, false, &plugin_dir.to_string_lossy());
         plugin.manifest.permissions.push("archive".to_string());
-        let declaration = crate::plugin::manifest::ArchiveRulesDecl {
+        let declaration = crate::model::ArchiveRulesDecl {
             entry: "archive-rules.json".to_string(),
             public_key: public_key.clone(),
             update_url: None,
         };
-        plugin.manifest.contributes = Some(crate::plugin::manifest::ContributesDecl {
+        plugin.manifest.contributes = Some(crate::model::ContributesDecl {
             archive_rules: Some(declaration.clone()),
             ..Default::default()
         });

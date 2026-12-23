@@ -17,6 +17,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// 堆在空闲时也常驻（10 核机实测 20 → 13 线程省约 3MB）。BT 与插件各有专用 runtime，不受此限。
 const MAX_WORKER_THREADS: usize = 4;
 
+/// 停机完成后等阻塞线程的上限。默认会一直等：跨盘复制或卡住的网络盘会让已放开数据目录的
+/// 旧进程留在后台，与新进程同时读写。
+const BLOCKING_STOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(windows)]
     if !portable_process::admit()? {
@@ -25,11 +29,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let workers = std::thread::available_parallelism()
         .map_or(2, std::num::NonZeroUsize::get)
         .clamp(2, MAX_WORKER_THREADS);
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .enable_all()
-        .build()?
-        .block_on(run())
+        .build()?;
+    let result = runtime.block_on(run());
+    runtime.shutdown_timeout(BLOCKING_STOP_BUDGET);
+    result
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

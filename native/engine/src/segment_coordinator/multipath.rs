@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::{LiveSegment, SegState};
-use crate::auto_proxy::{AutoProxyCtx, RoutePath, UrlReplaySafety, route};
+use crate::auto_proxy::{AutoProxyCtx, UrlReplaySafety};
 use crate::cdn::NodePool;
 use crate::db::Db;
 use crate::events::{EngineEvent, EventSink};
@@ -24,6 +24,8 @@ use crate::path_scheduler::{
     completion_secs, evaluate_switch, sample_quality_weight, should_preempt,
     should_preempt_for_winner, window_rate,
 };
+use crate::route;
+use crate::route::RoutePath;
 
 /// 剩余字节低于此值不再探索冷路径——探索连接来不及进入稳态。
 const EXPLORE_MIN_REMAINING: i64 = 4 * 1024 * 1024;
@@ -182,7 +184,7 @@ impl Multipath {
             let mut alternates = Vec::with_capacity(ctx.alternates.len());
             if ctx.replay_safety != UrlReplaySafety::SingleShot {
                 for alt in &ctx.alternates {
-                    match crate::downloader::build_client_with_tls_policy(
+                    match crate::http_client::build_client_with_tls_policy(
                         &alt.config,
                         &ctx.user_agent,
                         false,
@@ -825,8 +827,8 @@ impl Multipath {
 fn route_order_key(route: RoutePath) -> (u8, u32) {
     match route {
         RoutePath::Direct => (0, 0),
-        RoutePath::Proxy(crate::auto_proxy::CandidateSource::ManualFields) => (1, 0),
-        RoutePath::Proxy(crate::auto_proxy::CandidateSource::System) => (2, 0),
+        RoutePath::Proxy(crate::route::CandidateSource::ManualFields) => (1, 0),
+        RoutePath::Proxy(crate::route::CandidateSource::System) => (2, 0),
         RoutePath::Link(idx) => (3, idx),
     }
 }
@@ -868,7 +870,7 @@ pub(super) fn in_flight(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::auto_proxy::CandidateSource;
+    use crate::route::CandidateSource;
     use std::time::Duration;
 
     const MANUAL: RoutePath = RoutePath::Proxy(CandidateSource::ManualFields);
@@ -942,7 +944,7 @@ mod tests {
         use crate::cdn::node_pool::LeaseRequest;
         let pool = NodePool::single(reqwest::Client::new());
         pool.add_links(vec![(
-            Arc::new(crate::multi_nic::LinkBinding {
+            Arc::new(crate::http_client::LinkBinding {
                 name: "en-guard".into(),
                 index: 2,
                 v4: Some("172.20.10.2".parse().unwrap()),

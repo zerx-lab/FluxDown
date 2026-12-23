@@ -1,7 +1,7 @@
 //! 离线任务的取源请求上下文：把新建表单 / 外部捕获的请求（Cookie、请求头、来源页、UA、
 //! HTTP Basic、方法与请求体）规范化成云端 `POST /api/v1/offline/tasks` 的 `request`。
 //!
-//! 合并规则与本机下载一致（引擎 `http_request.rs` / `download_manager.rs::apply_site_auth`）：
+//! 合并规则与本机下载一致（引擎 `http_request.rs` / `download_manager/egress.rs::apply_site_auth`）：
 //! - 请求头里的 `Cookie` / `Referer` / `User-Agent` 优先于同义字段；`Referer` 只接受 http(s) 地址；
 //! - 没有任何 UA 时取全局 UA 设置（`global_user_agent`），再没有才由离线节点用默认 UA；
 //! - `httpUser` 非空时注入的 `Authorization: Basic …` 覆盖同名头；留空且没有 Authorization 头时

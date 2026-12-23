@@ -7,21 +7,13 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::ProtocolKind;
-use crate::downloader::{CapturedRequestBody, DownloadParams, OriginHeaders};
+use crate::job::DownloadParams;
 use crate::model::TaskInfo;
+use crate::url_kind::ProtocolKind;
+use crate::{request_spec::CapturedRequestBody, site_request_headers::OriginHeaders};
 
 /// `manifestText` 上限；超出时传空串并置 `manifestTextOmitted`。
 pub const MANIFEST_TEXT_LIMIT: usize = 4 * 1024 * 1024;
-
-/// 本次运行的只读网络信息与有效 UA。
-#[derive(Debug, Clone, Default)]
-pub struct RunMeta {
-    pub proxy_url: String,
-    pub ignore_tls_errors: bool,
-    /// 任务 / 队列 / 全局解析出的 UA（请求头未显式携带 UA 时生效的值）。
-    pub user_agent: String,
-}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -285,7 +277,7 @@ pub struct RemuxCtx<'a> {
     pub total_bytes: i64,
     pub ffmpeg_available: bool,
     pub scratch_dir: String,
-    pub output: &'a crate::media_output::OutputPlan,
+    pub output: &'a crate::media_plan::OutputPlan,
 }
 
 #[derive(Debug, Clone, Serialize)]

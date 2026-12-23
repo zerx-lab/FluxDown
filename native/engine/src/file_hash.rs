@@ -4,6 +4,7 @@
 //! 只哈希单个常规文件。读盘和写回在 actor 外进行，以计算开始时的 `completed_at`
 //! 作代际；宿主 actor 只发布仍属于同一完成记录的结果。
 
+use std::fs;
 use std::io::Read;
 use std::path::Path;
 
@@ -85,66 +86,6 @@ pub enum FileHashError {
     Cancelled,
     #[error("hashing failed: {0}")]
     Failed(String),
-}
-
-/// 一次哈希作业的结果，回流宿主 actor 发布任务行。
-#[derive(Debug)]
-pub struct FileHashOutcome {
-    pub(crate) task_id: String,
-    /// 计算开始时任务的 `completed_at`（写回代际）。
-    pub(crate) completed_at: String,
-    pub(crate) save_dir: String,
-    pub(crate) file_name: String,
-    pub(crate) expected_hash: Option<String>,
-    pub(crate) guard: crate::task_jobs::TaskJobGuard,
-    /// The digest (`algo=hex`) already recorded by the worker.
-    pub(crate) result: Result<String, FileHashError>,
-}
-
-impl FileHashOutcome {
-    /// 作业所属任务。
-    #[must_use]
-    pub fn task_id(&self) -> &str {
-        &self.task_id
-    }
-
-    pub(crate) async fn persist(
-        &self,
-        db: &crate::db::Db,
-        path: std::path::PathBuf,
-        spec: &str,
-        verified: VerifiedFile,
-    ) -> Result<(), FileHashError> {
-        let token = self.guard.token();
-        let _publication = tokio::select! {
-            biased;
-            () = token.cancelled() => return Err(FileHashError::Cancelled),
-            guard = db.lock_reuse_publication() => guard,
-        };
-        if db.is_bt_move_path(&path).await {
-            return Err(FileHashError::Stale);
-        }
-        // Keep the original file handle alive through the conditional update.
-        let _verified = tokio::task::spawn_blocking(move || {
-            verified.recheck(&path)?;
-            Ok::<_, FileHashError>(verified)
-        })
-        .await
-        .map_err(|error| FileHashError::Failed(format!("hash identity check failed: {error}")))??;
-        if token.is_cancelled() {
-            return Err(FileHashError::Cancelled);
-        }
-        let updated = db
-            .commit_task_file_hash(
-                &self.task_id,
-                &self.completed_at,
-                (&self.save_dir, &self.file_name),
-                spec,
-            )
-            .await
-            .map_err(|error| FileHashError::Failed(format!("{error:#}")))?;
-        updated.then_some(()).ok_or(FileHashError::Stale)
-    }
 }
 
 /// 读取缓冲：与校验和路径一致的 1 MiB。
@@ -638,6 +579,26 @@ fn digest_reader<D: sha2::Digest>(
 #[must_use]
 pub(crate) fn hash_spec(algorithm: HashAlgorithm, hex: &str) -> String {
     format!("{}={hex}", algorithm.as_str())
+}
+
+/// Check the version and remove it in the same blocking operation.
+pub(crate) async fn remove_staged_file(path: &Path, claimed: VerifiedFile) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        claimed.recheck_stage(&path)?;
+        fs::remove_file(path)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// After adoption, only remove the exact version previously claimed by this worker.
+pub(crate) async fn discard_staged_file(task_id: &str, path: &Path, claimed: VerifiedFile) {
+    if let Err(error) = remove_staged_file(path, claimed).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(task_id, %error, "could not clean staged download after SHA-256 reuse");
+    }
 }
 
 #[cfg(test)]

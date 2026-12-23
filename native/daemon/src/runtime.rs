@@ -7,20 +7,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use fluxdown_engine::db::{Db, DbError, EngineWriteGuard};
-use fluxdown_engine::download_manager;
+use fluxdown_engine::db::{Db, EngineWriteGuard};
+use fluxdown_engine::error::DbError;
 use fluxdown_engine::events::EventSink;
 use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::selection::HostSelection;
-use fluxdown_engine::{Engine, EngineConfig};
+use fluxdown_engine::{Engine, EngineConfig, StopReport};
 use fluxdown_protocol::{DaemonConfigSnapshot, DaemonSnapshot};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::actor::EngineReceivers;
-#[cfg(feature = "plugins")]
-use crate::actor::PluginEvent;
 use crate::blob_store::BlobStore;
 use crate::config::{DaemonConfig, bt_config_from_map};
 use crate::event_hub::{DaemonEngineEventSink, DaemonEventHub};
@@ -227,15 +224,8 @@ pub async fn run_with(
     // 引擎随后被 actor 独占：先取走租约句柄，供下面的心跳在引擎之外校验。
     let lease_guard = engine.write_guard();
 
-    let activity_journal = engine.activity_journal();
-    let progress_task = engine.manager.take_progress_rx().map(|progress| {
-        tokio::spawn(download_manager::progress_reporter(
-            progress,
-            engine.db.clone(),
-            engine.activity_sink.clone(),
-        ))
-    });
     let service_db = engine.db.clone();
+    let closing_db = engine.db.clone();
     #[cfg(feature = "bt")]
     let service_bt_guard = engine.manager.bt_guard().clone();
     let service_data_dir = data_dir.clone();
@@ -243,14 +233,8 @@ pub async fn run_with(
     let service_plugin_manager = engine.manager.plugin_manager();
     #[cfg(feature = "plugins")]
     let host_plugin_manager = service_plugin_manager.clone();
-    let receivers = take_engine_receivers(&mut engine)?;
-    let (actor, mut actor_task) = crate::actor::spawn_actor(
-        engine,
-        receivers,
-        selections.clone(),
-        events.clone(),
-        cancel.clone(),
-    );
+    let (actor, mut actor_task) =
+        crate::actor::spawn_actor(engine, selections.clone(), events.clone(), cancel.clone());
     let maintenance_actor = actor.clone();
     let startup_config = all_config.clone();
     let startup_maintenance_task = tokio::spawn(async move {
@@ -361,8 +345,8 @@ pub async fn run_with(
         joined = &mut actor_task => {
             actor_finished = true;
             let error = match joined {
-                Ok(()) if cancel.is_cancelled() => None,
-                Ok(()) => Some(std::io::Error::other("daemon actor stopped unexpectedly")),
+                Ok(report) if cancel.is_cancelled() => stop_error(report),
+                Ok(_) => Some(std::io::Error::other("daemon actor stopped unexpectedly")),
                 Err(error) if error.is_cancelled() && cancel.is_cancelled() => {
                     tracing::debug!("daemon actor task cancelled during shutdown");
                     None
@@ -403,6 +387,8 @@ pub async fn run_with(
             };
             if let Some(error) = error {
                 lease_lost = true;
+                // 先于取消：actor 收到取消会停机写库，而库已归别的进程。
+                actor_task.abort();
                 cancel.cancel();
                 if let Err(serve_error) = serve_fut.await {
                     tracing::error!(%serve_error, "daemon control plane shutdown failed after lease loss");
@@ -416,27 +402,15 @@ pub async fn run_with(
     if lease_lost {
         // 租约已丢失，不再执行会写库的常规收尾；仍回收任务，区分主动取消和 panic。
         actor_task.abort();
-        if let Some(progress_task) = &progress_task {
-            progress_task.abort();
-        }
         startup_maintenance_task.abort();
         sweep_task.abort();
         if !actor_finished {
             match actor_task.await {
-                Ok(()) => {}
+                Ok(_) => {}
                 Err(error) if error.is_cancelled() => {
                     tracing::debug!("daemon actor aborted after lease loss")
                 }
                 Err(error) => tracing::error!(%error, "daemon actor failed after lease loss"),
-            }
-        }
-        if let Some(progress_task) = progress_task {
-            match progress_task.await {
-                Ok(()) => {}
-                Err(error) if error.is_cancelled() => {
-                    tracing::debug!("progress reporter aborted after lease loss")
-                }
-                Err(error) => tracing::error!(%error, "progress reporter failed after lease loss"),
             }
         }
         match startup_maintenance_task.await {
@@ -453,6 +427,7 @@ pub async fn run_with(
             }
             Err(error) => tracing::error!(%error, "blob sweeper failed after lease loss"),
         }
+        close_database(&closing_db).await;
         return result.map_err(Into::into);
     }
     if !actor_finished {
@@ -468,11 +443,9 @@ pub async fn run_with(
                     result = Err(std::io::Error::other(error));
                 }
             }
+            // 停机走取消时 actor 停完才应答：成败以下面 join 到的结果为准。
             Err(error) => {
-                tracing::error!(%error, "daemon actor shutdown acknowledgement timed out");
-                if result.is_ok() {
-                    result = Err(std::io::Error::new(std::io::ErrorKind::TimedOut, error));
-                }
+                tracing::warn!(%error, "daemon actor is still shutting down");
             }
         }
     }
@@ -510,8 +483,14 @@ pub async fn run_with(
         }
     }
     if !actor_finished {
-        match tokio::time::timeout(Duration::from_secs(10), &mut actor_task).await {
-            Ok(Ok(())) => {}
+        match tokio::time::timeout(ACTOR_STOP_BUDGET, &mut actor_task).await {
+            Ok(Ok(report)) => {
+                if let Some(error) = stop_error(report)
+                    && result.is_ok()
+                {
+                    result = Err(error);
+                }
+            }
             Ok(Err(error)) if error.is_cancelled() => {
                 tracing::debug!("daemon actor cancelled during shutdown")
             }
@@ -528,7 +507,7 @@ pub async fn run_with(
                 }
                 actor_task.abort();
                 match actor_task.await {
-                    Ok(()) => {}
+                    Ok(_) => {}
                     Err(error) if error.is_cancelled() => {
                         tracing::debug!("daemon actor aborted after shutdown timeout")
                     }
@@ -536,51 +515,6 @@ pub async fn run_with(
                         tracing::error!(%error, "daemon actor failed after shutdown timeout")
                     }
                 }
-            }
-        }
-    }
-    if let Some(mut progress_task) = progress_task {
-        match tokio::time::timeout(Duration::from_secs(10), &mut progress_task).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) if error.is_cancelled() => {
-                tracing::debug!("progress reporter cancelled before journal flush")
-            }
-            Ok(Err(error)) => {
-                tracing::error!(%error, "progress reporter stopped before journal flush");
-                if result.is_ok() {
-                    result = Err(std::io::Error::other(error));
-                }
-            }
-            Err(error) => {
-                tracing::error!(%error, "progress reporter did not drain before journal flush");
-                if result.is_ok() {
-                    result = Err(std::io::Error::new(std::io::ErrorKind::TimedOut, error));
-                }
-                progress_task.abort();
-                match progress_task.await {
-                    Ok(()) => {}
-                    Err(error) if error.is_cancelled() => {
-                        tracing::debug!("progress reporter aborted after shutdown timeout")
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "progress reporter failed after shutdown timeout")
-                    }
-                }
-            }
-        }
-    }
-    match tokio::time::timeout(Duration::from_secs(10), activity_journal.flush()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            tracing::error!(%error, "task activity journal final flush failed");
-            if result.is_ok() {
-                result = Err(std::io::Error::other(error));
-            }
-        }
-        Err(error) => {
-            tracing::error!(%error, "task activity journal final flush timed out");
-            if result.is_ok() {
-                result = Err(std::io::Error::new(std::io::ErrorKind::TimedOut, error));
             }
         }
     }
@@ -599,6 +533,7 @@ pub async fn run_with(
             }
         }
     }
+    close_database(&closing_db).await;
     if let Err(error) = blobs.cleanup_all().await {
         tracing::warn!(%error, "daemon temporary cleanup failed");
         if result.is_ok() {
@@ -612,7 +547,16 @@ pub async fn run_with(
 /// It is intentionally distinct from the engine writer lease: another host may legitimately hold
 /// the latter, which remains a startup error for this daemon.
 struct DaemonProcessLease {
-    _file: File,
+    file: File,
+}
+
+impl Drop for DaemonProcessLease {
+    fn drop(&mut self) {
+        // 只关文件不够：刚派生、还没 exec 的子进程仍继承着锁，紧接着的重启会被挡下。
+        if let Err(error) = self.file.unlock() {
+            tracing::warn!(%error, "release fluxdownd process lease failed");
+        }
+    }
 }
 
 impl DaemonProcessLease {
@@ -625,7 +569,7 @@ impl DaemonProcessLease {
             .write(true)
             .open(data_dir.join("daemon.lock"))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _file: file })),
+            Ok(()) => Ok(Some(Self { file })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(error)) => Err(error),
         }
@@ -634,7 +578,7 @@ impl DaemonProcessLease {
 async fn open_database(
     config: &DaemonConfig,
     data_dir: &std::path::Path,
-) -> Result<(Db, EngineWriteGuard), fluxdown_engine::db::DbError> {
+) -> Result<(Db, EngineWriteGuard), fluxdown_engine::error::DbError> {
     match &config.database_url {
         Some(url) => Db::connect_exclusive(url, data_dir).await,
         None => Db::open_exclusive(data_dir).await,
@@ -653,8 +597,11 @@ async fn open_database(
 async fn bootstrap_database(
     db: &Db,
     default_save_dir: &str,
-) -> Result<(HashMap<String, String>, DaemonSnapshot), fluxdown_engine::db::DbError> {
+) -> Result<(HashMap<String, String>, DaemonSnapshot), fluxdown_engine::error::DbError> {
     db.init_default_config(default_save_dir).await?;
+    // 引擎构造时才补写的话，快照里的 Kad 节点数会一直停在 0。
+    #[cfg(feature = "ed2k")]
+    fluxdown_engine::ed2k::backfill_nodes_count(db).await?;
     db.seed_builtin_queues().await?;
     if let Err(error) = db.repair_default_queue().await {
         tracing::warn!(%error, "default queue repair failed at startup");
@@ -667,7 +614,7 @@ async fn bootstrap_database(
 async fn initial_snapshot(
     db: &Db,
     config: &HashMap<String, String>,
-) -> Result<DaemonSnapshot, fluxdown_engine::db::DbError> {
+) -> Result<DaemonSnapshot, fluxdown_engine::error::DbError> {
     Ok(DaemonSnapshot {
         task_runtime: Default::default(),
         tasks: db
@@ -705,69 +652,35 @@ async fn initial_snapshot(
     })
 }
 
-pub(crate) fn take_engine_receivers(
-    engine: &mut Engine,
-) -> Result<EngineReceivers, std::io::Error> {
-    let done = engine
-        .manager
-        .take_done_rx()
-        .ok_or_else(|| std::io::Error::other("done receiver already taken"))?;
-    let retry = engine
-        .manager
-        .take_retry_rx()
-        .ok_or_else(|| std::io::Error::other("retry receiver already taken"))?;
-    let missing_cleanup = engine
-        .manager
-        .take_missing_cleanup_rx()
-        .ok_or_else(|| std::io::Error::other("missing cleanup receiver already taken"))?;
-    let retention_purge = engine
-        .manager
-        .take_retention_purge_rx()
-        .ok_or_else(|| std::io::Error::other("retention purge receiver already taken"))?;
-    let file_hash = engine
-        .manager
-        .take_file_hash_rx()
-        .ok_or_else(|| std::io::Error::other("file hash receiver already taken"))?;
-    let (plugin_tx, plugin) = tokio::sync::mpsc::unbounded_channel();
-    #[cfg(feature = "plugins")]
+/// 归档与引擎停机的上限之外，再留一点时间拒绝排队中的命令。
+const ACTOR_STOP_BUDGET: Duration = Duration::from_secs(
+    crate::actor::ARCHIVE_STOP_BUDGET.as_secs()
+        + crate::actor::ARCHIVE_ABANDON_BUDGET.as_secs()
+        + fluxdown_engine::STOP_BUDGET.as_secs()
+        + 1,
+);
+
+/// 等在途写入归还连接的上限。
+const DATABASE_CLOSE_BUDGET: Duration = Duration::from_secs(1);
+
+/// 放开进程租约前关掉连接池：脱离 actor 的后台作业（改目录复制等）可能还卡在磁盘上，之后再写库
+/// 会盖掉接替进程的恢复结果。调用即拒绝新的写入，超时只是不再等在途的。
+async fn close_database(db: &Db) {
+    if tokio::time::timeout(DATABASE_CLOSE_BUDGET, db.close())
+        .await
+        .is_err()
     {
-        let mut resolve = engine
-            .manager
-            .take_resolve_rx()
-            .ok_or_else(|| std::io::Error::other("resolve receiver already taken"))?;
-        let resolve_tx = plugin_tx.clone();
-        tokio::spawn(async move {
-            while let Some(outcome) = resolve.recv().await {
-                if resolve_tx
-                    .send(PluginEvent::Resolve(Box::new(outcome)))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        let mut retry_events = engine
-            .manager
-            .take_plugin_retry_rx()
-            .ok_or_else(|| std::io::Error::other("plugin retry receiver already taken"))?;
-        let retry_tx = plugin_tx.clone();
-        tokio::spawn(async move {
-            while let Some(event) = retry_events.recv().await {
-                if retry_tx.send(PluginEvent::Retry(event)).is_err() {
-                    break;
-                }
-            }
-        });
+        tracing::warn!("database connections are still busy at exit");
     }
-    drop(plugin_tx);
-    Ok(EngineReceivers {
-        done,
-        retry,
-        plugin,
-        missing_cleanup,
-        retention_purge,
-        file_hash,
-    })
+}
+
+fn stop_error(report: StopReport) -> Option<std::io::Error> {
+    if report.errors.is_empty() {
+        return None;
+    }
+    let message = report.errors.join("; ");
+    tracing::error!(error = %message, "engine shutdown was incomplete");
+    Some(std::io::Error::other(message))
 }
 
 fn apply_manager_settings(engine: &mut Engine, config: &HashMap<String, String>) {
@@ -801,8 +714,8 @@ fn apply_manager_settings(engine: &mut Engine, config: &HashMap<String, String>)
     engine.manager.set_file_exists_behavior(
         config
             .get("file_exists_behavior")
-            .map(|value| download_manager::FileExistsBehavior::from_config_str(value))
-            .unwrap_or(download_manager::FileExistsBehavior::Rename),
+            .map(|value| fluxdown_engine::file_exists::FileExistsBehavior::from_config_str(value))
+            .unwrap_or(fluxdown_engine::file_exists::FileExistsBehavior::Rename),
     );
     engine.manager.set_missing_file_auto_delete(
         config
@@ -955,7 +868,13 @@ where
         }
         let mut attempt = 1;
         loop {
-            match verify().await {
+            // 已有结论的校验优先于取消；卡住的校验不能拖住停机。
+            let verified = tokio::select! {
+                biased;
+                verified = verify() => verified,
+                () = cancel.cancelled() => return Ok(()),
+            };
+            match verified {
                 Ok(()) => break,
                 Err(error @ DbError::WriterLeaseHeld(_)) => return Err(error),
                 Err(error) if attempt >= attempts => return Err(error),
@@ -1018,7 +937,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use fluxdown_engine::db::DbError;
+    use fluxdown_engine::error::DbError;
     use tokio_util::sync::CancellationToken;
 
     use super::{
@@ -1168,6 +1087,23 @@ mod tests {
             std::future::ready(next)
         };
         (verify, calls)
+    }
+
+    /// 校验卡在断掉的连接上时，停机不等它返回。
+    #[tokio::test]
+    async fn a_hung_lease_check_stops_on_cancel() -> Result<(), Box<dyn std::error::Error>> {
+        let cancel = CancellationToken::new();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let entered = started.clone();
+        let verify = move || {
+            entered.notify_one();
+            std::future::pending::<Result<(), DbError>>()
+        };
+        let monitor = tokio::spawn(monitor_writer_lease(verify, cancel.clone(), TICK, TICK, 3));
+        started.notified().await;
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), monitor).await???;
+        Ok(())
     }
 
     fn transient() -> DbError {

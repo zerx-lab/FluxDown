@@ -1,17 +1,21 @@
 //! `refresh` 阶段：运行中的请求被拒（401 / 403 / 410）时，请插件换发凭据，
 //! 本次运行内的后续请求立即改用新凭据，无需整轮失败重来。
 //!
-//! 共享状态（当前请求身份、单飞闸门、刷新计数）由 [`crate::downloader::DownloadSpec`]
+//! 共享状态（当前请求身份、单飞闸门、刷新计数）由 [`crate::http_exchange::DownloadSpec`]
 //! 持有；本模块只负责与插件交互并把补丁应用到副本上。
 
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-use super::ctx::{RunMeta, TaskCtx, task_ctx};
+use super::ctx::{TaskCtx, task_ctx};
 use super::patch::RequestTarget;
-use super::{ActivityNotes, InterceptAbort, InterceptStage, ProtocolKind, TaskInterceptor, wants};
-use crate::downloader::{DownloadParams, RequestSpec};
+use super::{ActivityNotes, wants};
+use crate::intercept_port::RunMeta;
+use crate::intercept_port::{InterceptAbort, InterceptStage, TaskInterceptor};
+use crate::job::DownloadParams;
+use crate::request_spec::RequestSpec;
+use crate::url_kind::ProtocolKind;
 
 /// 连续换发凭据却都没换来成功响应的上限：凭据始终无效时停止换发，避免无限刷新。
 /// 被拒身份此前成功过（凭据被正常消耗，如每请求一个令牌）时计数归零。

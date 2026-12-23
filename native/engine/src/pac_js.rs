@@ -309,7 +309,7 @@ fn resolve_all(name: &str, deadline: Instant, resolver: &Resolver) -> Option<Vec
         return Some(vec![ip]);
     }
     let r = Arc::clone(resolver);
-    match crate::pac::resolve_bounded(name, 0, deadline, move |n, p| {
+    match resolve_bounded(name, 0, deadline, move |n, p| {
         r(&n).map(|ips| ips.into_iter().map(|ip| SocketAddr::new(ip, p)).collect())
     }) {
         Ok(addrs) => Some(addrs.into_iter().map(|a| a.ip()).collect()),
@@ -438,6 +438,51 @@ fn run(script: &str, url: &str, host: &str, budget: Duration, env: Env) -> Resul
     match result {
         Err(_) if Instant::now() >= deadline => Err(format!("PAC 执行超时（{budget:?}）")),
         other => other,
+    }
+}
+
+/// 剩余预算；耗尽返回错误（`recv_timeout` 的 0 时长没有意义）。
+#[cfg_attr(not(feature = "plugins"), allow(dead_code))] // 仅 PAC 脚本内 DNS（plugins）调用
+pub(crate) fn remaining(deadline: Instant) -> Result<Duration, String> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err("超时".to_string())
+    } else {
+        Ok(left)
+    }
+}
+
+/// 在独立线程里解析域名，调用方最多等到 `deadline`；超时按失败处理，解析线程
+/// 自然结束、不 join。`localhost` 直接解析（走 hosts，不会卡网络）。PAC 脚本里
+/// 的 `dnsResolve` 等经此保证有界。
+#[cfg_attr(not(feature = "plugins"), allow(dead_code))] // 仅 PAC 脚本内 DNS（plugins）调用
+pub(crate) fn resolve_bounded<F>(
+    name: &str,
+    port: u16,
+    deadline: Instant,
+    resolver: F,
+) -> Result<Vec<SocketAddr>, String>
+where
+    F: FnOnce(String, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    if name.eq_ignore_ascii_case("localhost") {
+        return resolver(name.to_string(), port).map_err(|e| format!("解析 {name} 失败: {e}"));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owned = name.to_string();
+    std::thread::Builder::new()
+        .name("pac-dns".to_string())
+        .spawn(move || {
+            // 接收端超时后已丢弃，发送失败属预期。
+            if tx.send(resolver(owned, port)).is_err() {
+                crate::logger::log_info!("[pac] DNS 结果在超时后到达，已丢弃");
+            }
+        })
+        .map_err(|e| format!("启动解析线程失败: {e}"))?;
+    match rx.recv_timeout(remaining(deadline)?) {
+        Ok(Ok(addrs)) => Ok(addrs),
+        Ok(Err(e)) => Err(format!("解析 {name} 失败: {e}")),
+        Err(_) => Err(format!("解析 {name} 超时")),
     }
 }
 
@@ -907,5 +952,33 @@ mod tests {
     fn my_ip_address_returns_ipv4_literal() {
         let ip = eval_expr("myIpAddress()", None);
         assert!(ip.parse::<std::net::Ipv4Addr>().is_ok(), "{ip}");
+    }
+
+    #[test]
+    fn dns_resolution_is_bounded_by_the_deadline() {
+        let started = Instant::now();
+        let result = resolve_bounded(
+            "slow.invalid",
+            80,
+            Instant::now() + Duration::from_millis(200),
+            |_, _| {
+                std::thread::sleep(Duration::from_secs(3));
+                Ok(Vec::new())
+            },
+        );
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn dns_resolution_returns_resolver_addresses_in_time() {
+        let addr: SocketAddr = "127.0.0.1:80".parse().expect("addr");
+        let got = resolve_bounded(
+            "fast.invalid",
+            80,
+            Instant::now() + Duration::from_secs(1),
+            move |_, _| Ok(vec![addr]),
+        );
+        assert_eq!(got, Ok(vec![addr]));
     }
 }

@@ -71,7 +71,7 @@ pub enum SourceResolveOutcome {
 /// HLS / DASH 分段清单地址（忽略查询串与片段）。
 #[must_use]
 pub fn is_segmented_url(url: &str) -> bool {
-    crate::hls_downloader::is_hls_url(url) || crate::dash_downloader::is_dash_url(url)
+    crate::url_kind::is_hls_url(url) || crate::url_kind::is_dash_url(url)
 }
 
 /// 在插件专用 runtime 上选插件并解析（同下载任务的 resolve worker；panic 由 `JoinError` 隔离）。
@@ -284,9 +284,9 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{ResolvedSource, SourceResolveRequest, Unsupported, settle};
-    use crate::downloader::OriginHeaders;
     use crate::intercept::RequestPatch;
     use crate::plugin::{ResolveManifest, ResolveResult, ResolveVariant};
+    use crate::site_request_headers::OriginHeaders;
 
     fn request() -> SourceResolveRequest {
         SourceResolveRequest {

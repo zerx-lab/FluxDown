@@ -21,9 +21,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fluxdown_engine::db::Db;
-use fluxdown_engine::downloader::{ProgressUpdate, RequestSpec, build_client, resolve_file_info};
+use fluxdown_engine::downloader::resolve_file_info;
 use fluxdown_engine::events::{EngineEvent, EventSink};
+use fluxdown_engine::http_client::build_client;
+use fluxdown_engine::job::ProgressUpdate;
 use fluxdown_engine::proxy_config::ProxyConfig;
+use fluxdown_engine::request_spec::RequestSpec;
 use fluxdown_engine::segment_coordinator::run_coordinated_download;
 use fluxdown_engine::speed_limiter::SpeedLimiter;
 use sha2::{Digest, Sha256};
@@ -144,6 +147,8 @@ struct ServerState {
     /// `/redirect` 签发的终点签名（`/file?sig=N`）；签名小于该值的终点请求 403，
     /// 模拟签名过期的 CDN 终点。
     valid_sig: AtomicUsize,
+    /// 过期终点不回 403，而是对 Range 请求回一段 HTML 错误页（206）。
+    expired_sig_serves_html: bool,
     redirect_hits: AtomicUsize,
     /// 前 N 条连接读完请求后不回任何字节直接断开（模拟代理链路 TLS/连接抖动）。
     drop_first_conns: AtomicUsize,
@@ -206,6 +211,7 @@ impl ServerState {
             segment_accepted: AtomicUsize::new(0),
             segment_rejection_until: Mutex::new(None),
             valid_sig: AtomicUsize::new(0),
+            expired_sig_serves_html: false,
             redirect_hits: AtomicUsize::new(0),
             drop_first_conns: AtomicUsize::new(0),
             head_count: AtomicUsize::new(0),
@@ -396,7 +402,15 @@ async fn handle_conn(mut stream: TcpStream, st: Arc<ServerState>) -> std::io::Re
         && sig < st.valid_sig.load(Ordering::SeqCst)
     {
         st.rejected_range_count.fetch_add(1, Ordering::SeqCst);
-        let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let resp = match req.range {
+            Some((start, _)) if st.expired_sig_serves_html => format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: text/html\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: 6\r\nConnection: close\r\n\r\n<html>",
+                start + 5,
+                start + 6
+            ),
+            _ => "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+        };
         write_all(&mut stream, resp.as_bytes()).await?;
         return Ok(());
     }
@@ -1014,7 +1028,7 @@ async fn run_coord(
     etag: &str,
     cancel: &CancellationToken,
 ) -> (
-    Result<(), fluxdown_engine::downloader::DownloadError>,
+    Result<(), fluxdown_engine::error::DownloadError>,
     std::path::PathBuf,
 ) {
     let (result, dest, _) =
@@ -1035,7 +1049,7 @@ async fn run_coord_opts(
     cancel: &CancellationToken,
     allow_uncap: bool,
 ) -> (
-    Result<(), fluxdown_engine::downloader::DownloadError>,
+    Result<(), fluxdown_engine::error::DownloadError>,
     std::path::PathBuf,
     Db,
 ) {
@@ -1060,7 +1074,7 @@ async fn run_coord_opts(
     let speed_limiter = SpeedLimiter::new(0);
     let (tx, rx) = mpsc::channel::<ProgressUpdate>(256);
     let dh = drain(rx);
-    let spec = std::sync::Arc::new(fluxdown_engine::downloader::DownloadSpec::new(
+    let spec = std::sync::Arc::new(fluxdown_engine::http_exchange::DownloadSpec::new(
         RequestSpec::empty_get(),
     ));
     let sink = NoopTestSink;
@@ -1074,7 +1088,7 @@ async fn run_coord_opts(
         segments,
         fluxdown_engine::cdn::NodePool::single(client.clone()),
         &db,
-        &tx,
+        &tx.clone().into(),
         cancel,
         &speed_limiter,
         &spec,
@@ -1204,7 +1218,9 @@ async fn validated_plain_range_rejects_changed_version() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
 async fn single_stream_resume_uses_plain_range_without_if_range() {
-    use fluxdown_engine::downloader::{DownloadParams, TEMP_EXT, run_download};
+    use fluxdown_engine::downloader::run_download;
+    use fluxdown_engine::job::DownloadParams;
+    use fluxdown_engine::path_guard::TEMP_EXT;
 
     let work_dir = unique_dir("single_if_range_403");
 
@@ -1276,7 +1292,7 @@ async fn single_stream_resume_uses_plain_range_without_if_range() {
         range_verified: true,
         db,
         client: test_client(),
-        progress_tx: tx,
+        progress_tx: tx.into(),
         cancel_token: CancellationToken::new(),
         speed_limiter: SpeedLimiter::new(0),
         cookies: String::new(),
@@ -1299,7 +1315,7 @@ async fn single_stream_resume_uses_plain_range_without_if_range() {
         preprobed: None,
         interceptor: fluxdown_engine::intercept::noop(),
         connection_cap: 0,
-        run_meta: fluxdown_engine::intercept::RunMeta::default(),
+        run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
     })
@@ -1914,14 +1930,19 @@ async fn uncap_overshoot_rejection_reverts_without_learning_cap() {
 }
 
 /// 经 302 下载：返回 (源站跳转命中次数, 分段 range GET 次数, 被拒请求数)。
-/// `expire_after` = 下载开始后多久让已签发的终点签名全部过期。
-async fn redirect_scenario(tag: &str, expire_after: Option<u64>) -> (usize, usize, usize) {
+/// `expire_after` = 下载开始后多久让已签发的终点签名全部过期；`html` = 过期后回 HTML 的 206。
+async fn redirect_scenario(
+    tag: &str,
+    expire_after: Option<u64>,
+    html: bool,
+) -> (usize, usize, usize) {
     let work_dir = unique_dir(tag);
     let size = 8 * 1024 * 1024usize;
     let body = Arc::new(gen_body(size, 11));
     let expected = sha256_bytes(&body);
     let mut st = ServerState::new(body.clone(), "etag-redirect");
     st.throttle_range_ms = 600;
+    st.expired_sig_serves_html = html;
     let st = Arc::new(st);
     let server = start_server(st.clone()).await;
     let url = server.url("/redirect");
@@ -1968,7 +1989,7 @@ async fn redirect_scenario(tag: &str, expire_after: Option<u64>) -> (usize, usiz
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
 async fn segments_reuse_learned_redirect_target() {
-    let (redirect_hits, range_gets, _) = redirect_scenario("redirect_reuse", None).await;
+    let (redirect_hits, range_gets, _) = redirect_scenario("redirect_reuse", None, false).await;
     assert!(range_gets >= 8, "场景必须产生多个分段请求（{range_gets}）");
     // probe 的 HEAD + Range 0-0 与首个分段各跳一次；其余分段直连终点。
     assert!(
@@ -1977,16 +1998,18 @@ async fn segments_reuse_learned_redirect_target() {
     );
 }
 
-/// 终点签名中途过期：直连终点的 403 不得被当成服务器拒绝或让任务失败，
+/// 终点签名中途过期：直连终点的 403 或 HTML 错误页不得被当成服务器拒绝或让任务失败，
 /// 必须改回源站 URL 重新跳转并下完。
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
 async fn expired_redirect_target_falls_back_to_origin() {
     // 400ms：首批连接（起步 4 条，600ms 节流）已用上学到的终点，第二批请求必然
     // 撞上过期签名。
-    let (redirect_hits, _, rejected) = redirect_scenario("redirect_expire", Some(400)).await;
-    assert!(rejected >= 1, "场景必须真的命中过期终点");
-    assert!(redirect_hits > 3, "过期后必须回源重新跳转");
+    for (tag, html) in [("redirect_expire", false), ("redirect_expire_html", true)] {
+        let (redirect_hits, _, rejected) = redirect_scenario(tag, Some(400), html).await;
+        assert!(rejected >= 1, "{tag}：场景必须真的命中过期终点");
+        assert!(redirect_hits > 3, "{tag}：过期后必须回源重新跳转");
+    }
 }
 
 /// 隔离复现：2 字节单段下载是否稳定 hang。
@@ -2179,7 +2202,7 @@ async fn resume_after_cancel_is_byte_exact() {
     let speed_limiter = SpeedLimiter::new(0);
     let (tx, rx) = mpsc::channel::<ProgressUpdate>(256);
     let dh = drain(rx);
-    let spec = std::sync::Arc::new(fluxdown_engine::downloader::DownloadSpec::new(
+    let spec = std::sync::Arc::new(fluxdown_engine::http_exchange::DownloadSpec::new(
         RequestSpec::empty_get(),
     ));
     let sink = NoopTestSink;
@@ -2200,7 +2223,7 @@ async fn resume_after_cancel_is_byte_exact() {
         8,
         fluxdown_engine::cdn::NodePool::single(client.clone()),
         &db,
-        &tx,
+        &tx.clone().into(),
         &cancel,
         &speed_limiter,
         &spec,
@@ -2247,7 +2270,7 @@ async fn resume_after_cancel_is_byte_exact() {
         8,
         fluxdown_engine::cdn::NodePool::single(client.clone()),
         &db,
-        &tx2,
+        &tx2.clone().into(),
         &cancel_done,
         &speed_limiter,
         &spec,
@@ -2515,7 +2538,8 @@ async fn run_full_with_spec(
     cancel: &CancellationToken,
     spec: RequestSpec,
 ) -> (i32, std::path::PathBuf, Option<i64>) {
-    use fluxdown_engine::downloader::{DownloadParams, run_download};
+    use fluxdown_engine::downloader::run_download;
+    use fluxdown_engine::job::DownloadParams;
 
     let client = test_client();
     let speed_limiter = SpeedLimiter::new(0);
@@ -2540,7 +2564,7 @@ async fn run_full_with_spec(
         preprobed: None,
         interceptor: fluxdown_engine::intercept::noop(),
         connection_cap: 0,
-        run_meta: fluxdown_engine::intercept::RunMeta::default(),
+        run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
         auto_max_connections: 0, // 测试不裁剪 advisor
@@ -2556,7 +2580,7 @@ async fn run_full_with_spec(
         range_verified: hint_file_size == 0,
         db: db.clone(),
         client,
-        progress_tx: tx,
+        progress_tx: tx.into(),
         cancel_token: cancel.clone(),
         speed_limiter,
         cookies: String::new(),
@@ -2618,7 +2642,8 @@ async fn run_full_server_time(
     file_name: &str,
     use_server_time: bool,
 ) -> (i32, std::path::PathBuf) {
-    use fluxdown_engine::downloader::{DownloadParams, run_download};
+    use fluxdown_engine::downloader::run_download;
+    use fluxdown_engine::job::DownloadParams;
 
     let client = test_client();
     let speed_limiter = SpeedLimiter::new(0);
@@ -2639,7 +2664,7 @@ async fn run_full_server_time(
         preprobed: None,
         interceptor: fluxdown_engine::intercept::noop(),
         connection_cap: 0,
-        run_meta: fluxdown_engine::intercept::RunMeta::default(),
+        run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
         auto_max_connections: 0,
@@ -2652,7 +2677,7 @@ async fn run_full_server_time(
         range_verified: true,
         db: db.clone(),
         client,
-        progress_tx: tx,
+        progress_tx: tx.into(),
         cancel_token: CancellationToken::new(),
         speed_limiter,
         cookies: String::new(),
@@ -2750,7 +2775,9 @@ async fn use_server_time_applies_last_modified_to_file_mtime() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
 async fn use_server_time_uses_new_last_modified_after_version_change() {
-    use fluxdown_engine::downloader::{DownloadParams, TEMP_EXT, run_download};
+    use fluxdown_engine::downloader::run_download;
+    use fluxdown_engine::job::DownloadParams;
+    use fluxdown_engine::path_guard::TEMP_EXT;
 
     let work_dir = unique_dir("servertime_swap");
 
@@ -2807,7 +2834,7 @@ async fn use_server_time_uses_new_last_modified_after_version_change() {
         preprobed: None,
         interceptor: fluxdown_engine::intercept::noop(),
         connection_cap: 0,
-        run_meta: fluxdown_engine::intercept::RunMeta::default(),
+        run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
         auto_max_connections: 0,
@@ -2820,7 +2847,7 @@ async fn use_server_time_uses_new_last_modified_after_version_change() {
         range_verified: true,
         db: db.clone(),
         client,
-        progress_tx: tx,
+        progress_tx: tx.into(),
         cancel_token: CancellationToken::new(),
         speed_limiter,
         cookies: String::new(),
@@ -3014,7 +3041,6 @@ async fn verified_checksum_is_recorded_as_file_hash() {
 // BUG-HTTP-NO-CL-TRUNCATION：已知大小 + 无 Content-Length + 中途断流 → 截断文件被当成功
 // ---------------------------------------------------------------------------
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "binds a local port; run with --ignored"]
 async fn no_content_length_truncation_must_not_be_accepted() {
     let work_dir = unique_dir("nocl");
 
@@ -3040,12 +3066,12 @@ async fn no_content_length_truncation_must_not_be_accepted() {
     let url = server.url("/file");
 
     let db = Db::open(&work_dir).await.expect("db");
-    // 走 probe 路径（hint=0）：HEAD 报告可信的完整大小 N；下载响应却无 CL 且只
-    // 收到 K<N 字节。可信大小 + 截断 + 无 CL → 必须判失败而非把截断文件当完成。
+    // 续传走 HEAD 探测（全新任务只发一次 GET，无从得知大小）：HEAD 报告可信的完整
+    // 大小 N；下载响应却无 CL 且只收到 K<N 字节 → 必须判失败而非把截断文件当完成。
     insert_simple_task(&db, &work_dir, "nc", &url, "out.bin", 0, 0).await;
     let cancel = CancellationToken::new();
     let (status, dest) = run_full(
-        &work_dir, &db, "nc", &url, "out.bin", 0, 0, false, "", &cancel,
+        &work_dir, &db, "nc", &url, "out.bin", 0, 0, true, "", &cancel,
     )
     .await;
 
@@ -3064,15 +3090,13 @@ async fn no_content_length_truncation_must_not_be_accepted() {
         full.len()
     );
     // 正确行为：已知完整大小却只收到部分字节且无 CL 兜底 → 必须判失败，绝不能把截断文件当完成。
-    if status == 3 {
-        assert_eq!(
-            dlen as usize,
-            full.len(),
-            "❌ 截断文件（{}/{}）被当作成功完成——静默数据丢失",
-            dlen,
-            full.len()
-        );
-    }
+    assert_ne!(
+        status,
+        3,
+        "❌ 截断文件（{}/{}）被当作成功完成——静默数据丢失",
+        dlen,
+        full.len()
+    );
     drop(server);
 }
 
@@ -3822,7 +3846,7 @@ enum RangeRestartCase {
 async fn assert_ignored_range_restart(case: RangeRestartCase) {
     use std::time::Duration;
 
-    use fluxdown_engine::downloader::TEMP_EXT;
+    use fluxdown_engine::path_guard::TEMP_EXT;
 
     let tag = match case {
         RangeRestartCase::Success => "range-restart",
@@ -4133,6 +4157,39 @@ async fn range_hostile_hint_first_shot_is_plain_get() {
     drop(server);
 }
 
+/// hint 偏小且源站拒绝 Range：扩容出的尾段由重发的那次普通 GET 一并下完，不得再发 Range 请求。
+#[tokio::test(flavor = "current_thread")]
+async fn undersized_hint_on_a_range_hostile_server_finishes_on_one_stream()
+-> Result<(), Box<dyn std::error::Error>> {
+    let work_dir = unique_dir("range400under");
+    tokio::fs::create_dir_all(&work_dir).await?;
+    let size = 3_000_017usize;
+    let hint = 1_400_000i64;
+    let body = Arc::new(gen_body(size, 411));
+    let expected = sha256_bytes(&body);
+    let mut state = ServerState::new(body, "etag-range400under");
+    state.reject_range_with_400 = true;
+    state.advertise_accept_ranges = false;
+    let state = Arc::new(state);
+    let server = start_server(state.clone()).await;
+    let url = server.url("/file");
+    let db = Db::open(&work_dir).await?;
+    insert_simple_task(&db, &work_dir, "r400u", &url, "out.bin", 8, hint).await;
+    let cancel = CancellationToken::new();
+    let (status, dest) = run_full(
+        &work_dir, &db, "r400u", &url, "out.bin", 8, hint, false, "", &cancel,
+    )
+    .await;
+    assert_eq!(status, 3);
+    assert_eq!(sha256_file(&dest).await, expected);
+    assert_eq!(state.rejected_range_count.load(Ordering::SeqCst), 0);
+    assert_eq!(state.full_get_count.load(Ordering::SeqCst), 2);
+    drop(server);
+    db.close().await;
+    tokio::fs::remove_dir_all(&work_dir).await?;
+    Ok(())
+}
+
 /// 取舍固化：服务器【真支持 Range】但 200 响应不主动宣告 `Accept-Ranges`
 /// （部分 CDN 只在收到 Range 请求时才回显该头）。hint 保守启动只凭首响应
 /// 被动裁决——此形态被判 UNSUPPORTED，整任务退化为单流。
@@ -4209,7 +4266,8 @@ async fn hint_on_non_advertising_range_server_degrades_to_single_stream() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
 async fn resume_of_unverified_hint_task_stays_plain_get() {
-    use fluxdown_engine::downloader::{DownloadParams, run_download};
+    use fluxdown_engine::downloader::run_download;
+    use fluxdown_engine::job::DownloadParams;
 
     let work_dir = unique_dir("resumeplain");
 
@@ -4261,7 +4319,7 @@ async fn resume_of_unverified_hint_task_stays_plain_get() {
         preprobed: None,
         interceptor: fluxdown_engine::intercept::noop(),
         connection_cap: 0,
-        run_meta: fluxdown_engine::intercept::RunMeta::default(),
+        run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
         auto_max_connections: 16,
@@ -4274,7 +4332,7 @@ async fn resume_of_unverified_hint_task_stays_plain_get() {
         range_verified: false,
         db: db.clone(),
         client,
-        progress_tx: tx,
+        progress_tx: tx.into(),
         cancel_token: cancel.clone(),
         speed_limiter,
         cookies: String::new(),
@@ -4516,7 +4574,8 @@ async fn hint_plain_first_upgrades_to_multi_segment_on_accept_ranges() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "manual: requires FLUXDOWN_RT_URL pointing at a live endpoint"]
 async fn manual_real_url_hint_download() {
-    use fluxdown_engine::downloader::{DownloadParams, run_download};
+    use fluxdown_engine::downloader::run_download;
+    use fluxdown_engine::job::DownloadParams;
 
     let Ok(url) = std::env::var("FLUXDOWN_RT_URL") else {
         eprintln!("FLUXDOWN_RT_URL 未设置 — 跳过");
@@ -4576,7 +4635,7 @@ async fn manual_real_url_hint_download() {
         preprobed: None,
         interceptor: fluxdown_engine::intercept::noop(),
         connection_cap: 0,
-        run_meta: fluxdown_engine::intercept::RunMeta::default(),
+        run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
         auto_max_connections: 16, // 与桌面 App 默认 user_cap 一致
@@ -4589,7 +4648,7 @@ async fn manual_real_url_hint_download() {
         range_verified: false, // 真实 hint 场景:Range 未验证
         db: db.clone(),
         client,
-        progress_tx: tx,
+        progress_tx: tx.into(),
         cancel_token: cancel.clone(),
         speed_limiter,
         cookies,
@@ -4650,9 +4709,108 @@ async fn transient_200_on_resume_is_absorbed_byte_exact() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "binds a local port; run with --ignored"]
 async fn mislabelled_partial_content_downloads_byte_exact() {
     assert_coordinated_resume_byte_exact("range-mislabelled-206", true).await;
+}
+
+/// 链接失效后跳到支持 Range 的错误页：206 的起点对得上，但不是同一个文件。
+/// 不得写进分段，也不得当成「文件已更新」清掉已有进度。
+#[tokio::test(flavor = "current_thread")]
+async fn an_html_error_page_range_keeps_the_checkpoint() -> Result<(), Box<dyn std::error::Error>> {
+    let size = 1_000_000i64;
+    let half = size / 2;
+    // 错误页可能是 206，也可能无视 Range 直接回 200。
+    for (expected_etag, whole_page) in [("", false), ("original", false), ("original", true)] {
+        let work_dir = unique_dir("html-error-range");
+        tokio::fs::create_dir_all(&work_dir).await?;
+        let mut state = ServerState::new(Arc::new(gen_body(5_000, 77)), "etag-login");
+        state.content_type = "text/html".to_owned();
+        state.force_full_on_segment_range = whole_page;
+        let st = Arc::new(state);
+        let server = start_server(st.clone()).await;
+        let url = server.url("/file");
+
+        let task_id = "expired";
+        let dest = work_dir.join("file.bin");
+        let db = Db::open(&work_dir).await?;
+        db.insert_task(
+            task_id,
+            &url,
+            "file.bin",
+            &work_dir.to_string_lossy(),
+            2,
+            size,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await?;
+        db.insert_segments(task_id, &[(0, 0, half - 1), (1, half, size - 1)])
+            .await?;
+        db.update_segment_progress(task_id, 1, size - half).await?;
+        let mut on_disk = vec![0u8; half as usize];
+        on_disk.extend(gen_body(half as usize, 78));
+        tokio::fs::write(&dest, &on_disk).await?;
+
+        let (tx, rx) = mpsc::channel::<ProgressUpdate>(256);
+        let dh = drain(rx);
+        let result = run_coordinated_download(
+            task_id,
+            &url,
+            &dest,
+            size,
+            false,
+            2,
+            fluxdown_engine::cdn::NodePool::single(test_client()),
+            &db,
+            &tx.clone().into(),
+            &CancellationToken::new(),
+            &SpeedLimiter::new(0),
+            &Arc::new(fluxdown_engine::http_exchange::DownloadSpec::new(
+                RequestSpec::empty_get(),
+            )),
+            &NoopTestSink,
+            expected_etag,
+            "",
+            fluxdown_engine::segment_coordinator::ReportScope::whole_task(),
+            0,
+            false,
+            None,
+            None,
+        )
+        .await;
+        drop(tx);
+        dh.await?;
+
+        use fluxdown_engine::error::DownloadError;
+        assert!(
+            if whole_page {
+                matches!(result, Err(DownloadError::RangeNotSupported(_)))
+            } else {
+                matches!(result, Err(DownloadError::UnexpectedHtml(_)))
+            },
+            "etag={expected_etag:?} whole_page={whole_page}: {result:?}"
+        );
+        let served = if whole_page {
+            &st.full_get_count
+        } else {
+            &st.range_get_count
+        };
+        assert!(served.load(Ordering::SeqCst) > 0);
+        let progress: Vec<i64> = db
+            .load_segments(task_id)
+            .await?
+            .iter()
+            .map(|segment| segment.downloaded_bytes)
+            .collect();
+        assert_eq!(progress, [0, size - half]);
+        assert_eq!(tokio::fs::read(&dest).await?, on_disk);
+        drop(server);
+        db.close().await;
+        tokio::fs::remove_dir_all(&work_dir).await?;
+    }
+    Ok(())
 }
 
 async fn assert_coordinated_resume_byte_exact(tag: &str, mislabelled: bool) {
@@ -4736,7 +4894,7 @@ async fn assert_coordinated_resume_byte_exact(tag: &str, mislabelled: bool) {
     let speed_limiter = SpeedLimiter::new(0);
     let (tx, rx) = mpsc::channel::<ProgressUpdate>(256);
     let dh = drain(rx);
-    let spec = std::sync::Arc::new(fluxdown_engine::downloader::DownloadSpec::new(
+    let spec = std::sync::Arc::new(fluxdown_engine::http_exchange::DownloadSpec::new(
         RequestSpec::empty_get(),
     ));
     let sink = NoopTestSink;
@@ -4750,7 +4908,7 @@ async fn assert_coordinated_resume_byte_exact(tag: &str, mislabelled: bool) {
         segs_count,
         fluxdown_engine::cdn::NodePool::single(client.clone()),
         &db,
-        &tx,
+        &tx.clone().into(),
         &cancel,
         &speed_limiter,
         &spec,

@@ -31,7 +31,7 @@ pub enum ExitCode {
     Auth = 24,
     /// 参数非法（400 / 用户输入错误）。
     BadRequest = 32,
-    /// 用户中断（Ctrl-C）时仍有未完成下载（对齐 aria2 code 7）。
+    /// 退出时仍有未完成下载，如用户中断（Ctrl-C）或结果未能写入数据库（对齐 aria2 code 7）。
     Unfinished = 7,
 }
 

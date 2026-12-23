@@ -14,7 +14,7 @@ use std::io::Read;
 use flate2::bufread::ZlibDecoder;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::downloader::DownloadError;
+use crate::error::DownloadError;
 
 // ---------------------------------------------------------------------------
 // proto 头字节

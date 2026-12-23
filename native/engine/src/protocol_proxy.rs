@@ -10,8 +10,8 @@ pub const BT_KEY: &str = "proxy_protocol_bt";
 /// eD2K proxy override setting.
 pub const ED2K_KEY: &str = "proxy_protocol_ed2k";
 
-pub(crate) const DIRECT_ROUTE: &str = crate::auto_proxy::route::PROTOCOL_DIRECT;
-pub(crate) const PROXY_ROUTE: &str = crate::auto_proxy::route::PROTOCOL_PROXY;
+pub(crate) const DIRECT_ROUTE: &str = crate::route::PROTOCOL_DIRECT;
+pub(crate) const PROXY_ROUTE: &str = crate::route::PROTOCOL_PROXY;
 
 pub(crate) fn is_fixed_route(label: &str) -> bool {
     matches!(label, DIRECT_ROUTE | PROXY_ROUTE)
@@ -44,7 +44,7 @@ impl DownloadProtocol {
     }
 
     pub(crate) fn for_source(url: &str, has_audio: bool, hls_hint: bool) -> Self {
-        use crate::intercept::{ProtocolKind, protocol_kind_for_source};
+        use crate::url_kind::{ProtocolKind, protocol_kind_for_source};
         match protocol_kind_for_source(url, has_audio, hls_hint) {
             ProtocolKind::Http => Self::Http,
             ProtocolKind::Ftp => Self::Ftp,
@@ -96,10 +96,10 @@ pub(crate) fn parse(
     if value == ProxyConfig::DIRECT_SENTINEL {
         return Ok(Some(ProxyConfig::default()));
     }
-    if value.len() > crate::proxy_rules::MAX_PROXY_URL_CHARS
+    if value.len() > crate::proxy_config::rules::MAX_PROXY_URL_CHARS
         || value.chars().any(char::is_whitespace)
         || value.chars().any(char::is_control)
-        || crate::proxy_rules::check_proxy_url(value).is_err()
+        || crate::proxy_config::rules::check_proxy_url(value).is_err()
         || url::Url::parse(value).is_err()
     {
         return Err("expected a proxy URL with a host and explicit port, or direct://");
@@ -173,9 +173,9 @@ impl ProtocolProxies {
     pub(crate) fn route(
         &self,
         protocol: DownloadProtocol,
-    ) -> Result<Option<ProxyConfig>, crate::downloader::DownloadError> {
+    ) -> Result<Option<ProxyConfig>, crate::error::DownloadError> {
         parse(protocol, self.raw(protocol)).map_err(|error| {
-            crate::downloader::DownloadError::Other(format!("{}: {error}", protocol.key()))
+            crate::error::DownloadError::Other(format!("{}: {error}", protocol.key()))
         })
     }
 }

@@ -1,231 +1,32 @@
 //! Reuse is based on the current bytes, never a name, length or cached digest.
 
+use crate::file_hash::discard_staged_file;
+use crate::path_guard::paths_overlap;
+use crate::publication::is_linked_path;
 use std::collections::HashSet;
 use std::fs::{self, ReadDir};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-
-use base64::Engine as _;
-use reqwest::{StatusCode, header};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) use crate::content_reuse::{
+    ReuseBackend, ReuseFuture, ReuseReply, ReusedOutput, StagedReuse,
+};
 use crate::db::Db;
-use crate::downloader::{DownloadError, TEMP_EXT};
+use crate::db::EDIT_JOURNAL_PREFIX;
+use crate::error::DownloadError;
 use crate::file_exists::ExistsDecision;
 use crate::file_hash::{FileHashError, HashAlgorithm, VerifiedFile, hash_verified_file};
-use crate::task_edit::storage::{JOURNAL_PREFIX, MovePlan};
+use crate::path_guard::TEMP_EXT;
+use crate::task_edit::storage::MovePlan;
 
-use super::{
-    DownloadManager, TaskDone, TaskDonePhase, is_safe_file_name, send_task_done, task_target_path,
-};
+use super::{DownloadManager, TaskDone, TaskDonePhase, send_task_done};
+use crate::path_guard::{is_safe_file_name, task_target_path};
 
 const BT_STAGING_PREFIX: &str = ".bt_stage_";
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ReusedOutput {
-    pub size: i64,
-    pub save_dir: String,
-    pub file_name: String,
-}
-
-type ReuseReply = Result<Option<ReusedOutput>, crate::db::DbError>;
-type StagedReuse = (Option<ReusedOutput>, Option<(String, VerifiedFile)>);
-
-/// Paths that an in-flight disk operation can still remove or rewrite.
-#[derive(Default)]
-pub(crate) struct IntermediateOutputs(Mutex<Vec<Weak<Path>>>);
-
-impl IntermediateOutputs {
-    pub(crate) fn protect(&self, path: PathBuf) -> Arc<Path> {
-        let path: Arc<Path> = path.into();
-        self.register(std::iter::once(Arc::downgrade(&path)));
-        path
-    }
-
-    /// Register a batch with one prune and one mutex acquisition.
-    #[cfg(feature = "bt")]
-    pub(crate) fn protect_many(&self, paths: Vec<PathBuf>) -> Vec<Arc<Path>> {
-        let paths: Vec<_> = paths.into_iter().map(Arc::<Path>::from).collect();
-        self.register(paths.iter().map(Arc::downgrade));
-        paths
-    }
-
-    fn register(&self, new_paths: impl Iterator<Item = Weak<Path>>) {
-        let mut paths = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        paths.retain(|path| path.strong_count() != 0);
-        paths.extend(new_paths);
-    }
-
-    pub(crate) fn has_live_paths(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|path| path.strong_count() != 0)
-    }
-
-    pub(crate) fn live_paths(&self) -> Vec<Arc<Path>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect()
-    }
-
-    pub(crate) async fn contains(&self, path: &Path) -> bool {
-        self.contains_except(path, None).await
-    }
-
-    async fn contains_except(&self, path: &Path, own: Option<&Arc<Path>>) -> bool {
-        let paths = self.live_paths();
-        for protected in paths {
-            if own.is_some_and(|own| Arc::ptr_eq(own, &protected)) {
-                continue;
-            }
-            if paths_overlap(&protected, path).await {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Unlike `contains`, also protect deletion or relocation of an ancestor.
-    /// A not-yet-created destination can still be reached through aliases.
-    pub(crate) async fn overlaps(&self, path: &Path) -> bool {
-        overlaps_protected_paths(self.live_paths(), path).await
-    }
-}
-
-pub(crate) async fn overlaps_protected_paths(paths: Vec<Arc<Path>>, path: &Path) -> bool {
-    if paths.is_empty() {
-        return false;
-    }
-    let overlap = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
-    if paths.iter().any(|root| overlap(root, path)) {
-        return true;
-    }
-    let path = path.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let Ok(path) = canonicalize_lenient(&path) else {
-            return false;
-        };
-        paths
-            .iter()
-            .any(|root| canonicalize_lenient(root).is_ok_and(|root| overlap(&root, &path)))
-    })
-    .await
-    .unwrap_or(true)
-}
-
-/// Resolve the nearest existing ancestor when the leaf does not exist yet.
-pub(crate) fn canonicalize_lenient(path: &Path) -> std::io::Result<PathBuf> {
-    let mut rest = Vec::new();
-    let mut current = path;
-    loop {
-        match fs::canonicalize(current) {
-            Ok(mut resolved) => {
-                for component in rest.iter().rev() {
-                    resolved.push(component);
-                }
-                return Ok(resolved);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
-                    return Err(error);
-                };
-                rest.push(name.to_os_string());
-                current = parent;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// A disk worker's exclusive access against new reuse links until a file
-/// publication, destructive operation, or its rollback is committed.
-pub(crate) struct ReusePublication<'a> {
-    db: &'a Db,
-    _guard: tokio::sync::MutexGuard<'a, ()>,
-}
-
-impl<'a> ReusePublication<'a> {
-    pub(crate) async fn lock(db: &'a Db) -> Self {
-        Self {
-            db,
-            _guard: db.lock_reuse_publication().await,
-        }
-    }
-
-    /// Register the actual name before releasing the publication lock. Keeping
-    /// the returned path alive protects just that file during a lengthy remux.
-    pub(crate) fn protect_intermediate(&self, path: PathBuf) -> Arc<Path> {
-        self.db.intermediate_outputs.protect(path)
-    }
-
-    pub(crate) async fn is_protected(&self, path: &Path) -> bool {
-        self.is_protected_except(path, None).await
-    }
-
-    pub(crate) async fn is_protected_except(&self, path: &Path, own: Option<&Arc<Path>>) -> bool {
-        self.db
-            .intermediate_outputs
-            .contains_except(path, own)
-            .await
-            || self.is_moving(path).await
-            || is_linked_path(self.db, path, &[]).await
-    }
-
-    pub(crate) async fn is_moving(&self, path: &Path) -> bool {
-        self.db.is_bt_move_path(path).await
-    }
-
-    pub(crate) async fn ensure_not_moving(&self, path: &Path) -> std::io::Result<()> {
-        if self.is_moving(path).await {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                format!("a BT storage move is in progress at {}", path.display()),
-            ));
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn remove_unlinked_file(&self, path: &Path) -> std::io::Result<()> {
-        if self.is_protected(path).await {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "file is used by another download",
-            ));
-        }
-        tokio::fs::remove_file(path).await
-    }
-}
-
-/// Check the version and remove it in the same blocking operation.
-pub(crate) async fn remove_staged_file(path: &Path, claimed: VerifiedFile) -> std::io::Result<()> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        claimed.recheck_stage(&path)?;
-        fs::remove_file(path)
-    })
-    .await
-    .map_err(std::io::Error::other)?
-}
-
-/// After adoption, only remove the exact version previously claimed by this worker.
-pub(crate) async fn discard_staged_file(task_id: &str, path: &Path, claimed: VerifiedFile) {
-    if let Err(error) = remove_staged_file(path, claimed).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(task_id, %error, "could not clean staged download after SHA-256 reuse");
-    }
-}
 
 pub(super) fn expected_sha256(checksum: &str) -> Option<&str> {
     let (algorithm, hex) = crate::downloader::parse_checksum_spec(checksum).ok()?;
@@ -237,21 +38,18 @@ enum ReuseQuery<'a> {
     Staged { path: &'a Path, size: u64 },
 }
 
-/// Only HTTP GET transfers managed by the download actor receive this context.
+/// Finds a match and lets the download actor commit it.
 #[derive(Debug)]
-pub(crate) struct ReuseSession {
+pub(super) struct ActorReuse {
     pub(super) default_dir: String,
     pub(super) gate: Arc<Semaphore>,
     pub(super) done_tx: mpsc::Sender<TaskDone>,
     pub(super) generation: u64,
     pub(super) reservation: Option<PathBuf>,
-    pub(super) checked_header: AtomicBool,
-    pub(super) probe_checksum: Option<String>,
-    pub(crate) record_sha256: bool,
 }
 
-impl ReuseSession {
-    pub(crate) async fn try_reuse(
+impl ActorReuse {
+    async fn publish_expected(
         &self,
         db: &Db,
         task_id: &str,
@@ -278,7 +76,7 @@ impl ReuseSession {
         }
     }
 
-    pub(crate) async fn try_reuse_staged(
+    async fn publish_staged(
         &self,
         db: &Db,
         task_id: &str,
@@ -333,8 +131,33 @@ impl ReuseSession {
     }
 }
 
+impl ReuseBackend for ActorReuse {
+    fn expected<'a>(
+        &'a self,
+        db: &'a Db,
+        task_id: &'a str,
+        cancel: &'a CancellationToken,
+        digest: &'a str,
+        size: Option<u64>,
+    ) -> ReuseFuture<'a, ReuseReply> {
+        Box::pin(self.publish_expected(db, task_id, cancel, digest, size))
+    }
+
+    fn staged<'a>(
+        &'a self,
+        db: &'a Db,
+        task_id: &'a str,
+        cancel: &'a CancellationToken,
+        path: &'a Path,
+        size: u64,
+        checksum: Option<(&'a str, &'a VerifiedFile)>,
+    ) -> ReuseFuture<'a, Result<StagedReuse, DownloadError>> {
+        Box::pin(self.publish_staged(db, task_id, cancel, path, size, checksum))
+    }
+}
+
 pub(super) async fn adopt_verified_existing(
-    params: &crate::downloader::DownloadParams,
+    params: &crate::job::DownloadParams,
     version: VerifiedFile,
     checksum: String,
     decision: ExistsDecision,
@@ -406,142 +229,6 @@ async fn publish_candidate(
     }
 }
 
-impl ReuseSession {
-    pub(crate) async fn check_probe(
-        &self,
-        db: &Db,
-        task_id: &str,
-        cancel: &CancellationToken,
-        info: &crate::downloader::FileInfo,
-    ) -> Result<(), crate::downloader::DownloadError> {
-        let size = u64::try_from(info.total_bytes)
-            .ok()
-            .filter(|&size| size > 0);
-        let digest = match &self.probe_checksum {
-            Some(checksum) if size.is_some() => Some(checksum.as_str()),
-            Some(_) => None,
-            None => info.sha256.as_deref(),
-        };
-        self.check_early(db, task_id, cancel, digest, size).await
-    }
-
-    pub(crate) fn may_check_response(&self) -> bool {
-        !self.checked_header.load(Ordering::Relaxed)
-    }
-
-    pub(crate) async fn check_response(
-        &self,
-        db: &Db,
-        task_id: &str,
-        cancel: &CancellationToken,
-        response: &reqwest::Response,
-    ) -> Result<(), crate::downloader::DownloadError> {
-        if !self.may_check_response() {
-            return Ok(());
-        }
-        let size = if response.status() == StatusCode::OK {
-            response.content_length()
-        } else {
-            crate::downloader::parse_content_range_total(response.headers())
-                .and_then(|size| u64::try_from(size).ok())
-        };
-        if let Some(checksum) = &self.probe_checksum {
-            // The digest-only history lookup was already tried before networking.
-            if size.is_none() {
-                return Ok(());
-            }
-            self.check_early(db, task_id, cancel, Some(checksum), size)
-                .await
-        } else {
-            let digest = response_sha256(response.status(), response.headers(), false);
-            self.check_early(db, task_id, cancel, digest.as_deref(), size)
-                .await
-        }
-    }
-
-    async fn check_early(
-        &self,
-        db: &Db,
-        task_id: &str,
-        cancel: &CancellationToken,
-        digest: Option<&str>,
-        size: Option<u64>,
-    ) -> Result<(), crate::downloader::DownloadError> {
-        if let Some(digest) = digest
-            && !self.checked_header.swap(true, Ordering::Relaxed)
-            && let Some(output) = self.try_reuse(db, task_id, cancel, digest, size).await?
-        {
-            return Err(crate::downloader::DownloadError::ReusedFile {
-                size: output.size,
-                name: output.file_name,
-                save_dir: output.save_dir,
-                after_transfer: false,
-            });
-        }
-        Ok(())
-    }
-}
-
-/// RFC 9530: Repr-Digest hashes the full representation; Content-Digest only
-/// hashes this message, so use it exclusively for a whole, identity GET.
-pub(crate) fn response_sha256(
-    status: StatusCode,
-    headers: &header::HeaderMap,
-    head: bool,
-) -> Option<String> {
-    if (status != StatusCode::OK && (head || status != StatusCode::PARTIAL_CONTENT))
-        || headers
-            .get_all(header::CONTENT_ENCODING)
-            .iter()
-            .any(|value| {
-                !value
-                    .to_str()
-                    .is_ok_and(|value| value.trim().eq_ignore_ascii_case("identity"))
-            })
-    {
-        return None;
-    }
-    let repr = digest_header(headers, "repr-digest")?;
-    let content =
-        if !head && status == StatusCode::OK && !headers.contains_key(header::CONTENT_RANGE) {
-            digest_header(headers, "content-digest")?
-        } else {
-            None
-        };
-    match (repr, content) {
-        (Some(a), Some(b)) if a != b => None,
-        (Some(digest), _) | (_, Some(digest)) => Some(hex::encode(digest)),
-        (None, None) => None,
-    }
-}
-
-// Outer None means malformed or ambiguous, not merely absent.
-fn digest_header(headers: &header::HeaderMap, name: &'static str) -> Option<Option<[u8; 32]>> {
-    let mut result = None;
-    for value in headers.get_all(name).iter() {
-        for member in value.to_str().ok()?.split(',') {
-            let (key, value) = member.trim().split_once('=')?;
-            if key != "sha-256" {
-                continue;
-            }
-            if result.is_some() {
-                return None;
-            }
-            let encoded = value
-                .split(';')
-                .next()?
-                .strip_prefix(':')?
-                .strip_suffix(':')?;
-            let mut bytes = [0; 33];
-            let count = base64::engine::general_purpose::STANDARD
-                .decode_slice(encoded, &mut bytes)
-                .ok()?;
-            result = Some(bytes.get(..count)?.try_into().ok()?);
-        }
-    }
-    Some(result)
-}
-
 /// A matching file observed by the hashing worker, pending association by the actor.
 #[derive(Debug)]
 pub struct ReuseCandidate {
@@ -558,7 +245,7 @@ pub struct ReuseCandidate {
 }
 
 impl ReuseCandidate {
-    pub(super) fn respond(&self, result: Result<Option<i64>, crate::db::DbError>) {
+    pub(super) fn respond(&self, result: Result<Option<i64>, crate::error::DbError>) {
         if let Some(reply) = self.reply.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let result = result.map(|size| {
                 size.map(|size| ReusedOutput {
@@ -859,14 +546,52 @@ fn check_file(
     )
 }
 
+/// 磁盘上的 `path` 是否正被别的任务搬移或收尾：现在认领它，稍后会随那个任务消失。
+/// 调用方须持有发布锁。
+pub(super) async fn output_in_flux(db: &Db, path: &Path) -> Result<bool, crate::error::DbError> {
+    if db.is_bt_move_path(path).await || db.intermediate_outputs.contains(path).await {
+        return Ok(true);
+    }
+    // The move journals are written before any target becomes visible and
+    // retained until cleanup ends. A matching target can still be rolled
+    // back, and its source can still be removed after the edit commits.
+    for (_, raw) in db.list_config_with_prefix(EDIT_JOURNAL_PREFIX).await? {
+        let plan: MovePlan = serde_json::from_str(&raw).map_err(|_| {
+            crate::error::DbError::InvalidConfig("invalid task relocation journal".into())
+        })?;
+        for (source, target) in plan.pairs {
+            if paths_overlap(&source, path).await || paths_overlap(&target, path).await {
+                return Ok(true);
+            }
+        }
+    }
+    #[cfg(feature = "bt")]
+    for (_, raw) in db
+        .list_config_with_prefix(crate::bt_move::JOURNAL_PREFIX)
+        .await?
+    {
+        let journal = crate::bt_move::MoveJournal::parse(&raw).ok_or_else(|| {
+            crate::error::DbError::InvalidConfig("invalid BT move journal".into())
+        })?;
+        for name in journal.names {
+            if paths_overlap(&Path::new(&journal.from).join(&name), path).await
+                || paths_overlap(&Path::new(&journal.to).join(&name), path).await
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 impl DownloadManager {
     pub(super) async fn commit_content_reuse(
         &self,
         task_id: &str,
         generation: u64,
         candidate: &ReuseCandidate,
-    ) -> Result<Option<i64>, crate::db::DbError> {
-        let Some(active) = self.active_tasks.get(task_id) else {
+    ) -> Result<Option<i64>, crate::error::DbError> {
+        let Some(active) = self.runs.active(task_id) else {
             return Ok(None);
         };
         if active.generation != generation
@@ -882,9 +607,7 @@ impl DownloadManager {
         let Some(_gate) = self.db.try_lock_reuse_publication() else {
             return Ok(None);
         };
-        if self.db.is_bt_move_path(&path).await
-            || self.db.intermediate_outputs.contains(&path).await
-        {
+        if output_in_flux(&self.db, &path).await? {
             return Ok(None);
         }
         // Search only uses a snapshot. A DASH worker may have published its
@@ -934,36 +657,6 @@ impl DownloadManager {
                 }
             }
         }
-        // The move journals are written before any target becomes visible and
-        // retained until cleanup ends. A matching target can still be rolled
-        // back, and its source can still be removed after the edit commits.
-        for (_, raw) in self.db.list_config_with_prefix(JOURNAL_PREFIX).await? {
-            let plan: MovePlan = serde_json::from_str(&raw).map_err(|_| {
-                crate::db::DbError::InvalidConfig("invalid task relocation journal".into())
-            })?;
-            for (source, target) in plan.pairs {
-                if paths_overlap(&source, &path).await || paths_overlap(&target, &path).await {
-                    return Ok(None);
-                }
-            }
-        }
-        #[cfg(feature = "bt")]
-        for (_, raw) in self
-            .db
-            .list_config_with_prefix(crate::bt_move::JOURNAL_PREFIX)
-            .await?
-        {
-            let journal = crate::bt_move::MoveJournal::parse(&raw).ok_or_else(|| {
-                crate::db::DbError::InvalidConfig("invalid BT move journal".into())
-            })?;
-            for name in journal.names {
-                if paths_overlap(&Path::new(&journal.from).join(&name), &path).await
-                    || paths_overlap(&Path::new(&journal.to).join(&name), &path).await
-                {
-                    return Ok(None);
-                }
-            }
-        }
         #[cfg(feature = "plugins")]
         if self.db.completion_hook_outputs.contains(&path).await
             || self.completion_hook_blocks_reuse(task_id, &path).await?
@@ -1008,14 +701,21 @@ impl DownloadManager {
         &self,
         task_id: &str,
         path: &Path,
-    ) -> Result<bool, crate::db::DbError> {
+    ) -> Result<bool, crate::error::DbError> {
         let Some(plugins) = &self.plugin_manager else {
             return Ok(false);
         };
         if !plugins.has_completion_writers().await {
             return Ok(false);
         }
-        let active_ids: Vec<_> = self.active_tasks.keys().cloned().collect();
+        // 暂停后仍可能完成的、等待补写状态 3 的任务同样还没派发 onDone。
+        let active_ids: Vec<_> = self
+            .runs
+            .active_ids()
+            .chain(self.runs.stopping_ids())
+            .chain(self.uncommitted.keys())
+            .cloned()
+            .collect();
         for task in self.db.load_tasks_by_ids(&active_ids).await? {
             if task.html_only || !plugins.completion_writer_matches(&task.url).await {
                 continue;
@@ -1035,48 +735,6 @@ impl DownloadManager {
         }
         Ok(false)
     }
-}
-
-/// `root` can be the containing directory of a reused file (e.g. a BT artifact).
-pub(crate) async fn paths_overlap(root: &Path, file: &Path) -> bool {
-    if root == file || file.starts_with(root) {
-        return true;
-    }
-    let Ok(root) = tokio::fs::canonicalize(root).await else {
-        return false;
-    };
-    tokio::fs::canonicalize(file)
-        .await
-        .is_ok_and(|file| file.starts_with(root))
-}
-
-/// Fail closed for destructive operations. Compare on the actual file system
-/// so a linked path cannot be removed through another spelling or its parent.
-pub(crate) async fn is_linked_path(db: &Db, path: &Path, exclude: &[String]) -> bool {
-    let links = match db.reused_file_paths().await {
-        Ok(links) => links,
-        Err(error) => {
-            tracing::warn!(%error, "could not check for references to an existing download");
-            return true;
-        }
-    };
-    linked_path_in(&links, path, exclude).await
-}
-
-pub(crate) async fn linked_path_in(
-    links: &[(String, String, String)],
-    path: &Path,
-    exclude: &[String],
-) -> bool {
-    for (id, dir, name) in links {
-        if !exclude.contains(id)
-            && let Some(link) = task_target_path(dir, name)
-            && paths_overlap(path, &link).await
-        {
-            return true;
-        }
-    }
-    false
 }
 
 pub(super) async fn task_has_linked_artifacts(db: &Db, task: &crate::model::TaskInfo) -> bool {
@@ -1100,7 +758,10 @@ pub(super) async fn task_has_linked_artifacts(db: &Db, task: &crate::model::Task
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::download_manager::{ActiveTaskEntry, DownloadManagerConfig};
+    use crate::content_reuse::ReuseSession;
+    use crate::download_manager::DownloadManagerConfig;
+    use crate::download_manager::run_registry::ActiveRun;
+    use crate::http_resume::response_sha256;
     use futures_util::FutureExt as _;
     use reqwest::{
         StatusCode,
@@ -1129,9 +790,10 @@ mod tests {
 
     fn activate(mgr: &mut DownloadManager, id: &str) -> CancellationToken {
         let token = CancellationToken::new();
-        mgr.active_tasks.insert(
+        mgr.runs.insert_active(
             id.into(),
-            ActiveTaskEntry {
+            ActiveRun {
+                awaiting_decision: false,
                 hls_discard: None,
                 token: token.clone(),
                 generation: 1,
@@ -1206,11 +868,13 @@ mod tests {
         let (db, mgr, cancel) = reuse_fixture(&root).await;
         let (done_tx, mut done_rx) = mpsc::channel(1);
         let session = ReuseSession {
-            default_dir: root.to_string_lossy().into_owned(),
-            gate: Arc::new(Semaphore::new(1)),
-            done_tx,
-            generation: 1,
-            reservation: None,
+            backend: Box::new(ActorReuse {
+                default_dir: root.to_string_lossy().into_owned(),
+                gate: Arc::new(Semaphore::new(1)),
+                done_tx,
+                generation: 1,
+                reservation: None,
+            }),
             checked_header: AtomicBool::new(false),
             probe_checksum: None,
             record_sha256: true,
@@ -1253,7 +917,7 @@ mod tests {
             let mut version = Some(stage_hash.expect("verified staged version").1);
             let destination = root.join("incoming.bin");
             assert!(
-                crate::downloader::claim_rename_checked(&stage, &destination, &mut version)
+                crate::output::claim_rename_checked(&stage, &destination, &mut version)
                     .await
                     .is_err()
             );
@@ -1295,7 +959,7 @@ mod tests {
         };
         let guard = db.lock_reuse_publication().await;
         assert!(
-            mgr.handle_task_done(&done).now_or_never().is_some(),
+            mgr.handle_task_done(done).now_or_never().is_some(),
             "actor waited for a disk worker"
         );
         assert_eq!(response.await.expect("reply").expect("reuse result"), None);
@@ -1312,11 +976,13 @@ mod tests {
         let (db, mgr, active) = reuse_fixture(&root).await;
         let (done_tx, mut done_rx) = mpsc::channel(1);
         let session = ReuseSession {
-            default_dir: root.to_string_lossy().into_owned(),
-            gate: Arc::new(Semaphore::new(1)),
-            done_tx,
-            generation: 1,
-            reservation: None,
+            backend: Box::new(ActorReuse {
+                default_dir: root.to_string_lossy().into_owned(),
+                gate: Arc::new(Semaphore::new(1)),
+                done_tx,
+                generation: 1,
+                reservation: None,
+            }),
             checked_header: AtomicBool::new(false),
             probe_checksum: None,
             record_sha256: false,
@@ -1434,10 +1100,10 @@ mod tests {
             async fn run_ffmpeg(
                 &self,
                 _: &str,
-                jail_root: crate::intercept::FileScope,
+                jail_root: crate::intercept_port::FileScope,
                 spec: FfmpegSpec,
             ) -> Result<FfmpegOutcome, PluginError> {
-                let crate::intercept::FileScope::Directory(jail_root) = jail_root else {
+                let crate::intercept_port::FileScope::Directory(jail_root) = jail_root else {
                     panic!("expected completion jail");
                 };
                 self.started.notify_one();
@@ -1532,8 +1198,36 @@ mod tests {
             None,
             "completion is persisted but its hook has not been dispatched"
         );
-        mgr.handle_task_done(&TaskDone::finished("producer".into(), 1))
+        // 状态 3 第一次没写成：运行登记已释放，但 onDone 仍未派发。
+        assert!(db.update_task_status("producer", 1, "").await.is_ok());
+        let rejected = sqlx::query("CREATE TRIGGER reject_done BEFORE UPDATE OF status ON tasks WHEN NEW.id = 'producer' BEGIN SELECT RAISE(FAIL, 'rejected'); END")
+            .execute(db.pool())
             .await;
+        assert!(rejected.is_ok());
+        mgr.handle_task_done(TaskDone::finished(
+            "producer".into(),
+            1,
+            crate::downloader::outcome::WorkerOutcome::completed(
+                "producer".into(),
+                5,
+                String::new(),
+            ),
+        ))
+        .await;
+        assert!(!mgr.runs.is_active("producer"));
+        assert!(
+            matches!(
+                mgr.commit_content_reuse("reuse", 1, &candidate).await,
+                Ok(None)
+            ),
+            "the hook of an uncommitted completion can still rewrite"
+        );
+        let restored = sqlx::query("DROP TRIGGER reject_done")
+            .execute(db.pool())
+            .await;
+        assert!(restored.is_ok());
+        let retry = mgr.receipts.next().await;
+        mgr.handle_task_done(retry).await;
         tokio::time::timeout(Duration::from_secs(2), hook.started.notified())
             .await
             .expect("onDone called the FFmpeg bridge");
@@ -1593,7 +1287,8 @@ mod tests {
 
     #[tokio::test]
     async fn unpublished_edit_target_cannot_be_adopted_before_rollback() {
-        use crate::download_manager::{ActiveTaskEntry, DownloadManagerConfig, TaskEditStep};
+        use crate::download_manager::run_registry::ActiveRun;
+        use crate::download_manager::{DownloadManagerConfig, TaskEditStep};
         use crate::task_edit::{EditTask, snapshot};
 
         let root = std::env::temp_dir().join(format!("reuse-edit-{}", uuid::Uuid::new_v4()));
@@ -1636,9 +1331,10 @@ mod tests {
             std::sync::Arc::new(crate::NoopSelection),
         )
         .expect("manager");
-        mgr.active_tasks.insert(
+        mgr.runs.insert_active(
             "reuse".into(),
-            ActiveTaskEntry {
+            ActiveRun {
+                awaiting_decision: false,
                 hls_discard: None,
                 token: tokio_util::sync::CancellationToken::new(),
                 generation: 1,
@@ -1685,7 +1381,8 @@ mod tests {
     #[tokio::test]
     async fn interrupted_bt_move_excludes_both_sides_and_preserves_existing_links() {
         use crate::bt_move::{MoveJournal, journal_key};
-        use crate::download_manager::{ActiveTaskEntry, BtMoveStart, DownloadManagerConfig};
+        use crate::download_manager::run_registry::ActiveRun;
+        use crate::download_manager::{BtMoveStart, DownloadManagerConfig};
 
         let db = crate::db::Db::connect("sqlite::memory:").await.expect("db");
         let root = std::env::temp_dir().join(format!("fluxdown-bt-reuse-{}", uuid::Uuid::new_v4()));
@@ -1743,9 +1440,10 @@ mod tests {
             std::sync::Arc::new(crate::NoopSelection),
         )
         .expect("manager");
-        mgr.active_tasks.insert(
+        mgr.runs.insert_active(
             "reuse".into(),
-            ActiveTaskEntry {
+            ActiveRun {
+                awaiting_decision: false,
                 hls_discard: None,
                 token: tokio_util::sync::CancellationToken::new(),
                 generation: 1,
@@ -1789,7 +1487,7 @@ mod tests {
             b"target"
         );
         let BtMoveStart::Started(retry) = mgr
-            .begin_bt_move("moving", &journal.to, false)
+            .begin_bt_move("moving", &journal.to)
             .await
             .expect("begin retry")
         else {

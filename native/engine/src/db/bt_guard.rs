@@ -5,7 +5,8 @@
 
 use sqlx::{AssertSqlSafe, Row};
 
-use super::{Db, DbError};
+use super::Db;
+use crate::error::DbError;
 
 /// 事件环保留条数。
 pub const BT_GUARD_EVENT_RING: i64 = 5000;

@@ -171,8 +171,8 @@ impl From<FileChangeError> for BtTaskOpError {
     }
 }
 
-impl From<crate::db::DbError> for BtTaskOpError {
-    fn from(error: crate::db::DbError) -> Self {
+impl From<crate::error::DbError> for BtTaskOpError {
+    fn from(error: crate::error::DbError) -> Self {
         Self::Operation(format!("{error:#}"))
     }
 }
@@ -350,7 +350,7 @@ pub fn normalize_rename(
             return Err(FileChangeError::InvalidPath);
         }
     }
-    if !crate::bt_downloader::torrent_relative_path_is_safe(Path::new(&normalized), windows_rules) {
+    if !crate::bt_types::torrent_relative_path_is_safe(Path::new(&normalized), windows_rules) {
         return Err(FileChangeError::InvalidPath);
     }
 

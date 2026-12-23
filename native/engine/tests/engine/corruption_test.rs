@@ -20,8 +20,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fluxdown_engine::db::Db;
-use fluxdown_engine::downloader::{ProgressUpdate, build_client, resolve_file_info};
+use fluxdown_engine::downloader::resolve_file_info;
 use fluxdown_engine::events::{EngineEvent, EventSink};
+use fluxdown_engine::http_client::build_client;
+use fluxdown_engine::job::ProgressUpdate;
 use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::segment_coordinator::run_coordinated_download;
 use fluxdown_engine::speed_limiter::SpeedLimiter;
@@ -192,7 +194,7 @@ async fn run_one_real_download(
     let (progress_tx, progress_rx) = mpsc::channel::<ProgressUpdate>(256);
     let drain_handle = spawn_progress_drain(progress_rx);
 
-    let spec = fluxdown_engine::downloader::RequestSpec::empty_get();
+    let spec = fluxdown_engine::request_spec::RequestSpec::empty_get();
     let sink = NoopTestSink;
 
     let started = Instant::now();
@@ -206,10 +208,10 @@ async fn run_one_real_download(
         INITIAL_SEGMENTS,
         fluxdown_engine::cdn::NodePool::single(client.clone()),
         &db,
-        &progress_tx,
+        &progress_tx.clone().into(),
         &cancel,
         &speed_limiter,
-        &std::sync::Arc::new(fluxdown_engine::downloader::DownloadSpec::new(spec)),
+        &std::sync::Arc::new(fluxdown_engine::http_exchange::DownloadSpec::new(spec)),
         &sink,
         etag,
         last_modified,
@@ -290,7 +292,7 @@ async fn real_multi_segment_corruption_repeat() {
     let info = resolve_file_info(
         &client,
         TEST_URL,
-        &fluxdown_engine::downloader::RequestSpec::empty_get(),
+        &fluxdown_engine::request_spec::RequestSpec::empty_get(),
     )
     .await
     .expect("resolve_file_info");

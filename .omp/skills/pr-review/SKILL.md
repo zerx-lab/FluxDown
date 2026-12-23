@@ -60,7 +60,7 @@ Rust 构建复用主目录 target 免全量编译：worktree 内每条 cargo 命
 ### 功能
 - 实际行为是否等于 PR 描述与关联 issue 的诉求；有没有描述外的顺手改动（夹带 = 退回拆分）。
 - 边界与错误路径：空值、超大文件 >2GB、取消/暂停/恢复、重试、并发竞态、状态码转移（见 `.omp/knowledge/engine.md`）。
-- 硬不变式（`AGENTS.md` §4）：actor drain `resolve_rx`/`plugin_retry_rx`、PG 字节列 `BIGINT` + 双 schema + 迁移、子进程 `proc::no_console_window`、anyhow `{e:#}`、BT 只认哨兵、复制链接读 `origin_url`、RSS 无人值守、单写者锁、空闲静默。
+- 硬不变式（`AGENTS.md` §4）：宿主只驱动 `Engine::next`/`handle`、终态只经 `settle.rs`、引擎分层棘轮、PG 字节列 `BIGINT` + 双 schema + 迁移、子进程 `proc::no_console_window`、anyhow `{e:#}`、BT 只认哨兵、复制链接读 `origin_url`、RSS 无人值守、单写者锁、空闲静默。
 - wire 兼容：protocol DTO/事件改动不破坏 GPUI、Web、原生移动端；严格事件枚举新增要升协议版本。
 - 跨平台：Windows/macOS/Linux 路径、权限、编码；移动端 feature 关闭时（`plugins`/`components`）主链路零变化。
 

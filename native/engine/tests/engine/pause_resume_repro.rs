@@ -21,6 +21,8 @@ use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::driver::{drive, next_finished};
+
 // ---------------------------------------------------------------------------
 // 慢速本地服务器：完整支持 HEAD / Range GET，统计并发 Range 连接峰值
 // ---------------------------------------------------------------------------
@@ -347,12 +349,6 @@ async fn run_scenario(
         .await
         .expect("engine");
 
-    // 排空进度/完成通道，防止通道塞满阻塞下载端。
-    if let Some(mut rx) = engine.manager.take_progress_rx() {
-        tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    }
-    let mut done_rx = engine.manager.take_done_rx().expect("done receiver");
-
     let hint = if use_hint { size as i64 } else { 0 };
     let task_id = engine
         .manager
@@ -394,12 +390,8 @@ async fn run_scenario(
             tokio::time::sleep(Duration::from_millis(100)).await;
             waited += 100;
         }
-        let done = tokio::time::timeout(Duration::from_secs(10), done_rx.recv())
-            .await
-            .expect("paused downloader should stop")
-            .expect("done channel should stay open");
-        assert_eq!(done.task_id, task_id);
-        engine.manager.on_task_done(&done).await;
+        let stopped = next_finished(&mut engine, Duration::from_secs(10)).await;
+        assert_eq!(stopped.task_id, task_id);
 
         tokio::time::sleep(Duration::from_millis(300)).await;
         let segs = engine.db.load_segments(&task_id).await.unwrap();
@@ -416,7 +408,8 @@ async fn run_scenario(
             .reject_reprobes
             .store(reject_reprobes, Ordering::SeqCst);
         engine.manager.resume_task(&task_id).await;
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        // 完成状态由引擎处理结束回执时写入，等待期间须持续驱动。
+        drive(&mut engine, tokio::time::sleep(Duration::from_secs(4))).await;
         let peak = gauge.peak.load(Ordering::SeqCst);
         let status = engine
             .db
@@ -614,10 +607,6 @@ async fn run_change_segments(
     let mut engine = Engine::new(config, Arc::new(NoopSink), Arc::new(NoopSelection))
         .await
         .expect("engine");
-    if let Some(mut rx) = engine.manager.take_progress_rx() {
-        tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    }
-    let mut done_rx = engine.manager.take_done_rx().expect("done receiver");
 
     let task_id = engine
         .manager
@@ -661,12 +650,8 @@ async fn run_change_segments(
             waited += 100;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let done = tokio::time::timeout(Duration::from_secs(10), done_rx.recv())
-            .await
-            .expect("paused downloader should stop")
-            .expect("done channel should stay open");
-        assert_eq!(done.task_id, task_id);
-        engine.manager.on_task_done(&done).await;
+        let stopped = next_finished(&mut engine, Duration::from_secs(10)).await;
+        assert_eq!(stopped.task_id, task_id);
     }
 
     // 改线程数前快照。
@@ -689,12 +674,8 @@ async fn run_change_segments(
     if !pause_first {
         // 活跃改线程数内部走 pause→resume。resume 会等旧 writer 的 TaskDone，
         // 与生产 actor 相同地消费完成信号后才允许新世代起飞。
-        let done = tokio::time::timeout(Duration::from_secs(10), done_rx.recv())
-            .await
-            .expect("segment-change pause should stop")
-            .expect("done channel should stay open");
-        assert_eq!(done.task_id, task_id);
-        engine.manager.on_task_done(&done).await;
+        let stopped = next_finished(&mut engine, Duration::from_secs(10)).await;
+        assert_eq!(stopped.task_id, task_id);
     }
 
     // 改后快照：段行必须保留、tasks.segments 已更新、已下字节不减少。
@@ -710,7 +691,7 @@ async fn run_change_segments(
     let mut status = -1;
     let mut waited = 0u64;
     while waited < 30_000 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        drive(&mut engine, tokio::time::sleep(Duration::from_millis(200))).await;
         waited += 200;
         status = engine
             .db

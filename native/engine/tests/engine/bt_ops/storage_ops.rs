@@ -6,8 +6,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fluxdown_engine::bt_move::{MoveJournal, journal_key};
-use fluxdown_engine::bt_seeding::SEEDING_STATUS_ACTIVE;
 use fluxdown_engine::bt_task_files::{BtTaskFiles, BtTaskOpError};
+use fluxdown_engine::model::SEEDING_STATUS_ACTIVE;
 
 use super::swarm::{Downloader, PIECE_LEN, Seeder, TORRENT_NAME, Tracker, patterned};
 
@@ -170,7 +170,9 @@ async fn partial_seed_uploads_cross_file_piece_after_staging_cleanup() {
         "{}",
         task.seeding_message
     );
-    assert!(!host.stage_dir(&id).await.try_exists().unwrap());
+    // 暂存目录在完成状态落库后由后台清理。
+    let stage = host.stage_dir(&id).await;
+    wait_until("staging cleanup", || async { !stage.try_exists().unwrap() }).await;
     assert!(host.landed(&task, "b.bin").await.is_none());
     origin.session.stop().await;
     receive_and_check(
@@ -580,6 +582,62 @@ async fn moving_a_download_and_a_seed_keeps_them_going() {
     leech.shutdown().await;
 }
 
+/// 文件都已落盘、还没记成完成时被强杀：下次接着完成，不重下，也不多出「(1)」。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kill_between_landing_and_completion_does_not_download_again() {
+    let tracker = Tracker::start().await;
+    // 整块对齐：只选一个文件时不依赖未选文件的边界字节（真实强杀时它们还在暂存目录里）。
+    let size = 4 * PIECE_LEN as usize;
+    let files = [
+        ("a.bin", patterned(size, 1)),
+        ("sub/b.bin", patterned(size, 2)),
+    ];
+    let seeder = Seeder::start(&files, &tracker, None).await;
+    for selected in [&["a.bin", "sub/b.bin"][..], &["sub/b.bin"][..]] {
+        seeder.unthrottle();
+        let mut leech = Downloader::start(&tracker).await;
+        let indices: Vec<_> = selected.iter().map(|rel| seeder.index_of(rel)).collect();
+        let id = leech.add(&seeder, &indices, false).await;
+        let done = leech.wait_done(&id).await;
+        assert_eq!(done.status, 3, "{}", done.error_message);
+
+        // 回到落盘后、提交前的样子：哨兵还在，状态未完成；做种者已离线。
+        let mut leech = leech.restart(&tracker).await;
+        let db = leech.engine.db.clone();
+        db.set_config(&format!("bt_completion_top_{id}"), &done.file_name)
+            .await
+            .expect("sentinel");
+        db.update_task_status(&id, 2, "").await.expect("unfinished");
+        seeder.throttle();
+
+        leech.engine.manager.load_and_send_all_tasks().await;
+        leech.engine.manager.resume_task(&id).await;
+        let again = leech.wait_done(&id).await;
+        assert_eq!(again.status, 3, "{}", again.error_message);
+        assert_eq!(again.file_name, done.file_name);
+        for rel in selected {
+            assert_eq!(
+                leech.landed(&again, rel).await.as_deref(),
+                Some(seeder.content_of(rel)),
+                "{rel}"
+            );
+        }
+        let work = leech.work.clone();
+        let extra = move |mark: &str| {
+            std::fs::read_dir(&work)
+                .expect("work dir")
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .any(|name| name.contains(mark))
+        };
+        assert!(!extra("(1)"));
+        wait_until("the staging folder to go", || {
+            std::future::ready(!extra(".bt_stage_"))
+        })
+        .await;
+        leech.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_interrupted_move_is_finished_on_the_next_start() {
     let tracker = Tracker::start().await;
@@ -769,5 +827,46 @@ async fn bt_archive_moves_only_the_single_selected_file_and_preserves_torrent_la
     let done = downloader.wait_done(&explicit_dir).await;
     assert_eq!(done.status, 3, "download failed: {}", done.error_message);
     assert_eq!(Path::new(&done.save_dir), downloader.work);
+    downloader.shutdown().await;
+}
+
+/// 下载刚完成、归档还没开始就退出：下次启动补做，只做一次。
+#[cfg(feature = "plugins")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archive_interrupted_by_quitting_is_done_on_the_next_start() {
+    use fluxdown_engine::category_route::CategoryRoute;
+
+    const ARCHIVE: &str =
+        r#"globalThis.archive = ctx => ctx.phase === "complete" ? {category:"image"} : null;"#;
+    let tracker = Tracker::start().await;
+    let files = vec![("photo.bin", patterned(PIECE_LEN as usize + 37, 7))];
+    let seeder = Seeder::start(&files, &tracker, None).await;
+    let mut downloader = Downloader::start(&tracker).await;
+    downloader.install_archive_plugin(ARCHIVE).await;
+    let destination = downloader.work.join("Photos");
+    let route = CategoryRoute {
+        base_dir: downloader.work.to_string_lossy().into_owned(),
+        archive_categories: [(
+            "image".to_owned(),
+            destination.to_string_lossy().into_owned(),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let task_id = downloader
+        .add_with_route(&seeder, &[0], false, Some(route))
+        .await;
+    let done = downloader.wait_done(&task_id).await;
+    assert_eq!(done.status, 3, "download failed: {}", done.error_message);
+    assert_eq!(Path::new(&done.save_dir), downloader.work);
+
+    let mut downloader = downloader.restart(&tracker).await;
+    downloader.engine.manager.load_and_send_all_tasks().await;
+    downloader
+        .drain_done_until_save_dir(&task_id, &destination)
+        .await;
+    let pending = format!("bt_pending_archive_{task_id}");
+    let record = downloader.engine.db.get_config(&pending).await;
+    assert_eq!(record.expect("read pending archive"), None);
     downloader.shutdown().await;
 }

@@ -19,10 +19,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use super::manager::PluginInfo;
 use super::manifest::validate_sniff_pack;
 use super::runtime::PluginError;
 use crate::db::Db;
+use crate::model::PluginInfo;
 
 pub const SEQUENCE_KEY: &str = "plugin.sniff_rules.sequence";
 pub const HASH_KEY: &str = "plugin.sniff_rules.hash";
@@ -296,7 +296,7 @@ fn parse_plugin_rules(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::plugin::manifest::{ContributesDecl, PluginRisk};
+    use crate::model::{ContributesDecl, PluginRisk};
 
     async fn open_db() -> (Db, std::path::PathBuf) {
         let nanos = std::time::SystemTime::now()

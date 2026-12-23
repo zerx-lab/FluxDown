@@ -1,9 +1,12 @@
 //! 「文件已存在」询问流程的行为测试：假宿主选择器驱动真实的 manager 序幕、
 //! 挂起/答复/重入状态机。下载目标指向只接受不应答的本机端口，任务不会真正落盘。
 
+use crate::download_manager::create::dedup_filename_sync;
+use crate::download_manager::run_registry::ActiveRun;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use uuid::Uuid;
 
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
@@ -197,7 +200,7 @@ impl Fixture {
             )
             .await
             {
-                self.mgr.on_task_done(&done).await;
+                self.mgr.on_task_done(done).await;
             }
         }
     }
@@ -213,7 +216,7 @@ impl Fixture {
             if let Ok(Some(done)) =
                 tokio::time::timeout(Duration::from_millis(50), self.done_rx.recv()).await
             {
-                self.mgr.on_task_done(&done).await;
+                self.mgr.on_task_done(done).await;
             }
         }
     }
@@ -242,9 +245,9 @@ impl Fixture {
 }
 
 fn parked(mgr: &DownloadManager, id: &str) -> bool {
-    mgr.active_tasks
-        .get(id)
-        .is_some_and(|entry| mgr.is_awaiting_decision(id, entry.generation))
+    mgr.runs
+        .active(id)
+        .is_some_and(|entry| entry.awaiting_decision)
 }
 
 #[tokio::test]
@@ -254,7 +257,9 @@ async fn ask_without_subscriber_renames_without_parking() {
     fx.write_existing("a.bin", b"old");
     let id = fx.mgr.create_task(fx.spec("a.bin")).await.expect("create");
     fx.pump_until("task renamed and running", |mgr| {
-        mgr.active_tasks.contains_key(&id) && mgr.awaiting_decision.is_empty()
+        mgr.runs
+            .active(&id)
+            .is_some_and(|entry| !entry.awaiting_decision)
     })
     .await;
     let name = {
@@ -297,9 +302,9 @@ async fn ask_parks_task_and_releases_slot_for_queued_task() {
         .create_task(fx.spec("b.bin"))
         .await
         .expect("create b");
-    assert!(fx.mgr.pending_queue.iter().any(|q| q.task_id == b));
+    assert!(fx.mgr.queue.pending.iter().any(|q| q.task_id == b));
     fx.pump_until("a parked and b started", |mgr| {
-        parked(mgr, &a) && mgr.active_tasks.contains_key(&b) && mgr.pending_queue.is_empty()
+        parked(mgr, &a) && mgr.runs.is_active(&b) && mgr.queue.pending.is_empty()
     })
     .await;
     assert_eq!(fx.status(&a).await, 0, "parked task keeps pending status");
@@ -339,7 +344,7 @@ async fn overwrite_answer_keeps_name_and_binds_decision() {
     fx.pump_until("parked", |mgr| parked(mgr, &id)).await;
     answers.send(FileExistsChoice::Overwrite).expect("answer");
     fx.pump_until("re-entered after answer", |mgr| {
-        !parked(mgr, &id) && mgr.active_tasks.contains_key(&id)
+        !parked(mgr, &id) && mgr.runs.is_active(&id)
     })
     .await;
     assert_eq!(fx.decision(&id).await, "overwrite");
@@ -385,6 +390,28 @@ async fn skip_answer_adopts_existing_file_and_delete_recreate_keeps_it() {
         std::fs::read(fx.dir.join("a (1).bin")).expect("new output"),
         b"abc"
     );
+    server.abort();
+    fx.mgr.shutdown().await;
+    std::fs::remove_dir_all(fx.dir).expect("remove fixture");
+}
+
+/// 答了「跳过」，起跑前旧文件却已消失：自己下载的文件归本任务，不再当作别人的。
+#[tokio::test]
+async fn a_skip_answer_is_dropped_when_the_file_is_gone() {
+    let (selector, answers) = FakeSelector::new(true);
+    let mut fx = fixture("skip-gone", 1, selector, FileExistsBehavior::Ask).await;
+    let (url, server) = checksum_fixture_server();
+    fx.base_url = url;
+    fx.write_existing("a.bin", b"mine");
+    let id = fx.mgr.create_task(fx.spec("a.bin")).await.expect("create");
+    fx.pump_until("parked", |mgr| parked(mgr, &id)).await;
+    std::fs::remove_file(fx.dir.join("a.bin")).expect("remove existing");
+    answers.send(FileExistsChoice::Skip).expect("answer");
+    fx.pump_until_status(&id, 3).await;
+    assert_eq!(fx.name(&id).await, "a.bin");
+    assert_eq!(fx.decision(&id).await, "");
+    fx.mgr.delete_task(&id, true).await.expect("delete");
+    assert!(!fx.dir.join("a.bin").exists());
     server.abort();
     fx.mgr.shutdown().await;
     std::fs::remove_dir_all(fx.dir).expect("remove fixture");
@@ -482,7 +509,7 @@ async fn checksum_match_adopts_without_prompt_and_mismatch_cannot_skip() {
         restart.clone(),
         Arc::new(Mutex::new(ChecksumPartial::Unclaimed)),
     );
-    let foreign_partial = format!("restart.bin{}", downloader::TEMP_EXT);
+    let foreign_partial = format!("restart.bin{}", crate::path_guard::TEMP_EXT);
     fx.write_existing(&foreign_partial, b"another task");
     redownload_from_missing(&mut fx, &restart).await;
     assert_eq!(
@@ -518,7 +545,7 @@ async fn checksum_match_adopts_without_prompt_and_mismatch_cannot_skip() {
     answers.send(FileExistsChoice::Cancel).expect("cancel");
     fx.pump_until_status(&mismatch, 2).await;
 
-    let partial = format!("match.bin{}", downloader::TEMP_EXT);
+    let partial = format!("match.bin{}", crate::path_guard::TEMP_EXT);
     fx.write_existing(&partial, b"sibling data");
     fx.mgr
         .delete_task(&matched, true)
@@ -602,10 +629,8 @@ async fn recreated_redownload_keeps_fresh_bytes_despite_matching_local_files() {
         assert_eq!(task.file_name, expected);
         assert!(!task.duplicate_download);
         assert_eq!(std::fs::read(fx.dir.join(expected)).unwrap(), b"abc");
-        fx.pump_until("fresh task retired", |manager| {
-            !manager.active_tasks.contains_key(&id)
-        })
-        .await;
+        fx.pump_until("fresh task retired", |manager| !manager.runs.is_active(&id))
+            .await;
     }
     assert_eq!(std::fs::read(fx.dir.join("history.bin")).unwrap(), b"abc");
     server.abort();
@@ -624,10 +649,8 @@ async fn checksum_redownload_does_not_adopt_the_replacement_file() {
     spec.checksum = CHECKSUM.into();
     let id = fx.mgr.create_task(spec).await.expect("create");
     fx.pump_until_status(&id, 3).await;
-    fx.pump_until("adopted task retired", |mgr| {
-        !mgr.active_tasks.contains_key(&id)
-    })
-    .await;
+    fx.pump_until("adopted task retired", |mgr| !mgr.runs.is_active(&id))
+        .await;
     std::fs::remove_file(fx.dir.join("match.bin")).expect("remove adopted file");
     assert!(
         fx.db
@@ -776,9 +799,10 @@ async fn checksum_worker_timeout_keeps_candidate_and_foreign_partial() {
             .checksum_preludes
             .insert(id.clone(), Arc::new(Mutex::new(ChecksumPartial::Unclaimed)));
         let (release, stopped) = tokio::sync::oneshot::channel();
-        fx.mgr.active_tasks.insert(
+        fx.mgr.runs.insert_active(
             id.clone(),
-            ActiveTaskEntry {
+            ActiveRun {
+                awaiting_decision: false,
                 site_user_agent_rules: None,
                 active_identity: None,
                 hls_discard: None,
@@ -791,7 +815,7 @@ async fn checksum_worker_timeout_keeps_candidate_and_foreign_partial() {
                 queue_id: String::new(),
             },
         );
-        let partial = format!("candidate.bin{}", downloader::TEMP_EXT);
+        let partial = format!("candidate.bin{}", crate::path_guard::TEMP_EXT);
         fx.write_existing("candidate.bin", b"abc");
         fx.write_existing(&partial, b"sibling data");
         let reserved = fx.dir.join(&partial);
@@ -844,16 +868,17 @@ async fn delete_timeout_keeps_owned_partial_and_record_until_worker_exits() {
         let mut spec = fx.spec("owned.bin");
         spec.start_paused = true;
         let id = fx.mgr.create_task(spec).await.expect("create");
-        let partial = format!("owned.bin{}", downloader::TEMP_EXT);
+        let partial = format!("owned.bin{}", crate::path_guard::TEMP_EXT);
         fx.write_existing(&partial, b"owned partial");
         fx.db
             .record_http_partial(&id, &partial)
             .await
             .expect("register owned partial");
         let (release, stopped) = tokio::sync::oneshot::channel();
-        fx.mgr.active_tasks.insert(
+        fx.mgr.runs.insert_active(
             id.clone(),
-            ActiveTaskEntry {
+            ActiveRun {
+                awaiting_decision: false,
                 site_user_agent_rules: None,
                 active_identity: None,
                 hls_discard: None,
@@ -911,8 +936,8 @@ async fn delete_timeout_keeps_owned_partial_and_record_until_worker_exits() {
             .expect("record kept");
         // 超时后不能停在「下载中」却没有 worker：转入暂停，等迟到的 TaskDone 收尾。
         assert_eq!(kept.status, 2);
-        assert!(!fx.mgr.active_tasks.contains_key(&id));
-        assert!(fx.mgr.pending_pauses.contains_key(&id));
+        assert!(!fx.mgr.runs.is_active(&id));
+        assert!(fx.mgr.runs.is_stopping(&id));
         assert_eq!(
             std::fs::read(fx.dir.join(&partial)).unwrap(),
             b"owned partial"
@@ -935,7 +960,7 @@ async fn delete_timeout_keeps_owned_partial_and_record_until_worker_exits() {
 async fn hls_retry_finalizes_after_delete_timeout_and_stale_done() {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-    async fn check(batch: bool, cancel_first: bool) {
+    async fn check(batch: bool) {
         const SEGMENT: &[u8] = b"recorded segment";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -981,12 +1006,12 @@ async fn hls_retry_finalizes_after_delete_timeout_and_stale_done() {
         let done_tx = fx.mgr.done_tx.clone();
         let db = fx.db.clone();
         let old_id = id.clone();
-        fx.mgr.generation += 1;
-        let generation = fx.mgr.generation;
+        let generation = fx.mgr.runs.next_generation();
         let discard = CancellationToken::new();
-        fx.mgr.active_tasks.insert(
+        fx.mgr.runs.insert_active(
             id.clone(),
-            ActiveTaskEntry {
+            ActiveRun {
+                awaiting_decision: false,
                 site_user_agent_rules: None,
                 active_identity: None,
                 token: CancellationToken::new(),
@@ -998,7 +1023,7 @@ async fn hls_retry_finalizes_after_delete_timeout_and_stale_done() {
                         .await
                         .unwrap();
                     done_tx
-                        .send(TaskDone::finished(old_id, generation))
+                        .send(TaskDone::committed(old_id, generation))
                         .await
                         .unwrap();
                 })),
@@ -1006,11 +1031,7 @@ async fn hls_retry_finalizes_after_delete_timeout_and_stale_done() {
                 queue_id: String::new(),
             },
         );
-        if cancel_first {
-            fx.mgr.cancel_task(&id).await;
-            fx.mgr.resume_task(&id).await;
-            assert_eq!(fx.status(&id).await, 4, "retry waits for the old writer");
-        } else if batch {
+        if batch {
             let result = fx
                 .mgr
                 .delete_tasks_batch(std::slice::from_ref(&id), true)
@@ -1023,20 +1044,18 @@ async fn hls_retry_finalizes_after_delete_timeout_and_stale_done() {
                 Err(DeleteTaskError::Cleanup(_))
             ));
         }
-        assert_eq!(discard.is_cancelled(), !cancel_first);
+        assert!(discard.is_cancelled());
         release.send(()).unwrap();
         let old_done = tokio::time::timeout(Duration::from_secs(5), fx.done_rx.recv())
             .await
             .unwrap()
             .unwrap();
-        if !cancel_first {
-            if batch {
-                fx.mgr.batch_resume(std::slice::from_ref(&id)).await;
-            } else {
-                fx.mgr.resume_task(&id).await;
-            }
+        if batch {
+            fx.mgr.batch_resume(std::slice::from_ref(&id)).await;
+        } else {
+            fx.mgr.resume_task(&id).await;
         }
-        fx.mgr.on_task_done(&old_done).await;
+        fx.mgr.on_task_done(old_done).await;
 
         tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(update) = progress.recv().await {
@@ -1061,20 +1080,11 @@ async fn hls_retry_finalizes_after_delete_timeout_and_stale_done() {
         std::fs::remove_dir_all(&fx.dir).unwrap();
     }
 
-    tokio::join!(check(false, false), check(true, false), check(false, true));
+    tokio::join!(check(false), check(true));
 }
 
 #[tokio::test]
-async fn deleting_cancelled_hls_waits_for_recording_to_discard() {
-    check_cancelled_hls_stop(true).await;
-}
-
-#[tokio::test]
-async fn pause_after_hls_cancel_is_applied_when_the_worker_stops() {
-    check_cancelled_hls_stop(false).await;
-}
-
-async fn check_cancelled_hls_stop(delete: bool) {
+async fn deleting_paused_hls_waits_for_recording_to_discard() {
     let (selector, _answers) = FakeSelector::new(false);
     let mut fx = fixture("hls_cancel_delete", 1, selector, FileExistsBehavior::Rename).await;
     let mut spec = fx.spec("live.m3u8");
@@ -1084,11 +1094,11 @@ async fn check_cancelled_hls_stop(delete: bool) {
     let discard = CancellationToken::new();
     let worker_stop = stop.clone();
     let worker_discard = discard.clone();
-    let (release, released) = tokio::sync::oneshot::channel();
     let (exited, mut exit) = tokio::sync::oneshot::channel();
-    fx.mgr.active_tasks.insert(
+    fx.mgr.runs.insert_active(
         id.clone(),
-        ActiveTaskEntry {
+        ActiveRun {
+            awaiting_decision: false,
             site_user_agent_rules: None,
             active_identity: None,
             token: stop,
@@ -1096,40 +1106,22 @@ async fn check_cancelled_hls_stop(delete: bool) {
             generation: 1,
             handle: Some(tokio::spawn(async move {
                 worker_stop.cancelled().await;
-                tokio::select! {
-                    () = worker_discard.cancelled() => {}
-                    released = released => released.unwrap(),
-                }
+                worker_discard.cancelled().await;
                 exited.send(()).unwrap();
             })),
             is_bt: false,
             queue_id: String::new(),
         },
     );
-    fx.mgr.cancel_task(&id).await;
+    fx.mgr.pause_task(&id).await;
     assert!(
         !discard.is_cancelled(),
-        "cancel alone still saves the recording"
+        "pause alone still saves the recording"
     );
-    if delete {
-        fx.mgr.delete_task(&id, true).await.unwrap();
-        assert!(discard.is_cancelled(), "delete must discard the recording");
-        assert_eq!(exit.try_recv(), Ok(()), "delete must await the writer");
-        assert!(fx.db.load_task_by_id(&id).await.unwrap().is_none());
-    } else {
-        fx.mgr.pause_task(&id).await;
-        assert_eq!(fx.status(&id).await, 4, "pause must await the writer");
-        release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), exit)
-            .await
-            .unwrap()
-            .unwrap();
-        fx.mgr
-            .on_task_done(&TaskDone::finished(id.clone(), 1))
-            .await;
-        assert_eq!(fx.status(&id).await, 2, "pause must not be lost");
-        assert!(!discard.is_cancelled());
-    }
+    fx.mgr.delete_task(&id, true).await.unwrap();
+    assert!(discard.is_cancelled(), "delete must discard the recording");
+    assert_eq!(exit.try_recv(), Ok(()), "delete must await the writer");
+    assert!(fx.db.load_task_by_id(&id).await.unwrap().is_none());
     fx.mgr.shutdown().await;
     std::fs::remove_dir_all(&fx.dir).unwrap();
 }
@@ -1176,7 +1168,7 @@ async fn check_delete_retry(batch: bool, worker_exits: bool) {
     spec.checksum = CHECKSUM.into();
     spec.start_paused = true;
     let id = fx.mgr.create_task(spec).await.expect("create paused");
-    let partial = format!("owned.bin{}", downloader::TEMP_EXT);
+    let partial = format!("owned.bin{}", crate::path_guard::TEMP_EXT);
     fx.write_existing(&partial, b"owned");
     let path = fx.dir.join(partial);
     let reservation = ReservedTempPath::try_new(&fx.mgr.reserved_temp_paths, path.clone())
@@ -1198,16 +1190,17 @@ async fn check_delete_retry(batch: bool, worker_exits: bool) {
             cancel.cancelled().await;
             finish_worker_reservation(Some(&claim)).await;
             done_tx
-                .send(TaskDone::finished(id, 1))
+                .send(TaskDone::committed(id, 1))
                 .await
                 .expect("send completion");
         })
     } else {
         tokio::spawn(async move { stopped.await.expect("release worker") })
     };
-    fx.mgr.active_tasks.insert(
+    fx.mgr.runs.insert_active(
         id.clone(),
-        ActiveTaskEntry {
+        ActiveRun {
+            awaiting_decision: false,
             site_user_agent_rules: None,
             active_identity: None,
             hls_discard: None,
@@ -1258,7 +1251,7 @@ async fn check_delete_retry(batch: bool, worker_exits: bool) {
     // or it joins the worker itself while processing the delete request.
     if worker_exits && !batch {
         token.cancel();
-        fx.pump_until("worker exited", |mgr| !mgr.active_tasks.contains_key(&id))
+        fx.pump_until("worker exited", |mgr| !mgr.runs.is_active(&id))
             .await;
     }
     let first_failed = if batch {
@@ -1350,7 +1343,7 @@ async fn checksum_task_with_zero_recorded_bytes_cleans_its_own_partial() {
             .await
             .expect("range state");
         // The previous worker left a partial before any progress was saved.
-        let partial = format!("own{}", downloader::TEMP_EXT);
+        let partial = format!("own{}", crate::path_guard::TEMP_EXT);
         fx.write_existing(&partial, b"unreported bytes");
         let path = fx.dir.join(&partial);
         let file = std::fs::File::open(&path).expect("open own partial");
@@ -1371,7 +1364,7 @@ async fn checksum_task_with_zero_recorded_bytes_cleans_its_own_partial() {
         fx.mgr.pause_task(&id).await;
         release_tx.send(()).expect("release probe");
         fx.pump_until("retry stopped", |mgr| {
-            !mgr.active_tasks.contains_key(&id) && !mgr.pending_pauses.contains_key(&id)
+            !mgr.runs.is_active(&id) && !mgr.runs.is_stopping(&id)
         })
         .await;
         server.await.expect("server stopped");
@@ -1411,7 +1404,7 @@ async fn resume_keeps_the_name_of_a_registered_zero_byte_partial() {
     let mut spec = fx.spec("owned.bin");
     spec.start_paused = true;
     let id = fx.mgr.create_task(spec).await.expect("create task");
-    let partial = format!("owned.bin{}", downloader::TEMP_EXT);
+    let partial = format!("owned.bin{}", crate::path_guard::TEMP_EXT);
     fx.write_existing(&partial, b"");
     fx.db
         .record_http_partial(&id, &partial)
@@ -1465,10 +1458,10 @@ async fn batch_delete_uses_the_name_claimed_when_the_worker_exits() {
             .expect("queue restart")
     );
 
-    let old_partial = format!("candidate.bin{}", downloader::TEMP_EXT);
+    let old_partial = format!("candidate.bin{}", crate::path_guard::TEMP_EXT);
     let new_partial = fx
         .dir
-        .join(format!("candidate (1).bin{}", downloader::TEMP_EXT));
+        .join(format!("candidate (1).bin{}", crate::path_guard::TEMP_EXT));
     fx.write_existing(&old_partial, b"another task's partial");
     let token = CancellationToken::new();
     let cancelled = token.clone();
@@ -1490,9 +1483,10 @@ async fn batch_delete_uses_the_name_claimed_when_the_worker_exits() {
             .await
             .expect("persist the new path's checkpoint");
     });
-    fx.mgr.active_tasks.insert(
+    fx.mgr.runs.insert_active(
         id.clone(),
-        ActiveTaskEntry {
+        ActiveRun {
+            awaiting_decision: false,
             site_user_agent_rules: None,
             active_identity: None,
             hls_discard: None,
@@ -1528,7 +1522,7 @@ async fn checksum_task_does_not_reuse_or_remove_a_replaced_partial() {
         spec.start_paused = true;
         spec.checksum = CHECKSUM.into();
         let id = fx.mgr.create_task(spec).await.expect("create paused");
-        let partial = format!("shared.bin{}", downloader::TEMP_EXT);
+        let partial = format!("shared.bin{}", crate::path_guard::TEMP_EXT);
         let path = fx.dir.join(&partial);
         fx.write_existing(&partial, b"abc");
         let old = std::fs::File::open(&path).expect("open original partial");
@@ -1541,7 +1535,9 @@ async fn checksum_task_does_not_reuse_or_remove_a_replaced_partial() {
             })),
         );
         // Keep the old inode available without presenting it as a finished reuse candidate.
-        let displaced = fx.dir.join(format!("old-partial{}", downloader::TEMP_EXT));
+        let displaced = fx
+            .dir
+            .join(format!("old-partial{}", crate::path_guard::TEMP_EXT));
         std::fs::rename(&path, &displaced).expect("move original partial aside");
         fx.write_existing(&partial, b"xyz");
 
@@ -1557,7 +1553,7 @@ async fn checksum_task_does_not_reuse_or_remove_a_replaced_partial() {
             std::fs::read(fx.dir.join("shared (1).bin")).expect("read new result"),
             b"abc"
         );
-        fx.pump_until("worker retired", |mgr| !mgr.active_tasks.contains_key(&id))
+        fx.pump_until("worker retired", |mgr| !mgr.runs.is_active(&id))
             .await;
         fx.mgr.delete_task(&id, true).await.expect("delete result");
         assert!(!fx.dir.join("shared (1).bin").exists());
@@ -1592,7 +1588,7 @@ async fn checksum_delete_preserves_a_replaced_partial_despite_a_checkpoint() {
         spec.start_paused = true;
         spec.checksum = CHECKSUM.into();
         let id = fx.mgr.create_task(spec).await.expect("create paused");
-        let name = format!("shared.bin{}", downloader::TEMP_EXT);
+        let name = format!("shared.bin{}", crate::path_guard::TEMP_EXT);
         let path = fx.dir.join(&name);
         fx.write_existing(&name, b"own");
         fx.db
@@ -1646,7 +1642,7 @@ async fn checksum_task_without_claim_or_checkpoint_preserves_same_name_partial()
         spec.start_paused = true;
         spec.checksum = CHECKSUM.into();
         let id = fx.mgr.create_task(spec).await.expect("create paused");
-        let partial = format!("{file_name}{}", downloader::TEMP_EXT);
+        let partial = format!("{file_name}{}", crate::path_guard::TEMP_EXT);
         fx.write_existing(&partial, b"xyz");
 
         match name {
@@ -1663,7 +1659,7 @@ async fn checksum_task_without_claim_or_checkpoint_preserves_same_name_partial()
                     std::fs::read(fx.dir.join(chosen)).expect("new file"),
                     b"abc"
                 );
-                fx.pump_until("worker retired", |mgr| !mgr.active_tasks.contains_key(&id))
+                fx.pump_until("worker retired", |mgr| !mgr.runs.is_active(&id))
                     .await;
             }
             "delete" => fx.mgr.delete_task(&id, true).await.expect("delete"),
@@ -1695,7 +1691,7 @@ async fn checksum_task_without_claim_or_checkpoint_preserves_same_name_partial()
         .insert_segments(&id, &[(0, 0, 2)])
         .await
         .expect("persist segment plan");
-    let partial = format!("checkpoint.bin{}", downloader::TEMP_EXT);
+    let partial = format!("checkpoint.bin{}", crate::path_guard::TEMP_EXT);
     fx.write_existing(&partial, b"abc");
     let outcome = fx
         .mgr
@@ -1826,7 +1822,9 @@ async fn check_hls_fallback_resume(restart: bool) {
     let id = fx.mgr.create_task(spec).await.expect("create task");
     fx.mgr.resume_task(&id).await;
     let name = "data (1).m3u8";
-    let partial = fx.dir.join(format!("{name}{}", downloader::TEMP_EXT));
+    let partial = fx
+        .dir
+        .join(format!("{name}{}", crate::path_guard::TEMP_EXT));
     tokio::time::timeout(Duration::from_secs(10), async {
         prefix_sent.notified().await;
         // Get past the legacy alignment point, with room for a buffered tail.
@@ -1838,10 +1836,8 @@ async fn check_hls_fallback_resume(restart: bool) {
     .await
     .expect("HTTP fallback wrote a resumable prefix");
     fx.mgr.pause_task(&id).await;
-    fx.pump_until("fallback paused", |mgr| {
-        !mgr.pending_pauses.contains_key(&id)
-    })
-    .await;
+    fx.pump_until("fallback paused", |mgr| !mgr.runs.is_stopping(&id))
+        .await;
     let paused = fx
         .db
         .load_task_by_id(&id)
@@ -1891,10 +1887,8 @@ async fn check_hls_fallback_resume(restart: bool) {
         std::fs::read(fx.dir.join("data.m3u8")).expect("sibling"),
         b"sibling"
     );
-    fx.pump_until("fallback retired", |mgr| {
-        !mgr.active_tasks.contains_key(&id)
-    })
-    .await;
+    fx.pump_until("fallback retired", |mgr| !mgr.runs.is_active(&id))
+        .await;
     server.abort();
     assert!(server.await.expect_err("server aborted").is_cancelled());
     fx.mgr.shutdown().await;
@@ -1909,10 +1903,8 @@ async fn cancel_answer_pauses_and_resume_asks_again() {
     let id = fx.mgr.create_task(fx.spec("a.bin")).await.expect("create");
     fx.pump_until("parked", |mgr| parked(mgr, &id)).await;
     answers.send(FileExistsChoice::Cancel).expect("answer");
-    fx.pump_until("paused after cancel", |mgr| {
-        !mgr.active_tasks.contains_key(&id)
-    })
-    .await;
+    fx.pump_until("paused after cancel", |mgr| !mgr.runs.is_active(&id))
+        .await;
     assert_eq!(fx.status(&id).await, 2);
     assert_eq!(fx.decision(&id).await, "");
 
@@ -1931,11 +1923,11 @@ async fn pause_during_wait_ignores_late_answer() {
     fx.mgr.pause_task(&id).await;
     // 暂停取消了等待中的询问；迟到的答复不会被任何人消费，也不得改动任务。
     answers.send(FileExistsChoice::Overwrite).expect("answer");
-    fx.pump_until("pause flushed", |mgr| mgr.pending_pauses.is_empty())
+    fx.pump_until("pause flushed", |mgr| mgr.runs.none_stopping())
         .await;
     assert_eq!(fx.status(&id).await, 2);
     assert_eq!(fx.decision(&id).await, "");
-    assert!(!fx.mgr.active_tasks.contains_key(&id));
+    assert!(!fx.mgr.runs.is_active(&id));
 }
 
 #[tokio::test]
@@ -1949,6 +1941,74 @@ async fn never_started_task_resumed_honours_global_skip() {
     assert_eq!(fx.status(&id).await, 2);
     fx.mgr.resume_task(&id).await;
     fx.pump_until_status(&id, 3).await;
+    assert_eq!(fx.decision(&id).await, ExistsDecision::Skip.as_db());
+}
+
+/// 同名文件正被别的任务改目录、搬移或收尾：不能记为本任务的成品，否则会随对方的收尾消失。
+#[tokio::test]
+async fn global_skip_does_not_adopt_a_file_in_flux() {
+    for owner in ["edit", "bt", "publishing"] {
+        let (selector, _answers) = FakeSelector::new(false);
+        let mut fx = fixture("skip-moving", 1, selector, FileExistsBehavior::Skip).await;
+        let (url, server) = checksum_fixture_server();
+        fx.base_url = url;
+        fx.write_existing("a.bin", b"mine");
+        let path = fx.dir.join("a.bin");
+        let moved = fx.dir.join("moved");
+        let mut lease = None;
+        match owner {
+            "edit" => {
+                let mut plan = serde_json::to_value(crate::task_edit::storage::MovePlan::default())
+                    .expect("plan");
+                plan["pairs"] = serde_json::json!([(&path, moved.join("a.bin"))]);
+                fx.db
+                    .set_config(
+                        &format!("{}other", crate::db::EDIT_JOURNAL_PREFIX),
+                        &plan.to_string(),
+                    )
+                    .await
+                    .expect("journal");
+            }
+            #[cfg(feature = "bt")]
+            "bt" => {
+                let journal = crate::bt_move::MoveJournal {
+                    from: fx.dir.to_string_lossy().into_owned(),
+                    to: moved.to_string_lossy().into_owned(),
+                    names: vec!["a.bin".to_owned()],
+                    reseed: false,
+                    track_flat: None,
+                };
+                fx.db
+                    .set_config(&crate::bt_move::journal_key("other"), &journal.encode())
+                    .await
+                    .expect("journal");
+            }
+            _ => lease = Some(fx.db.intermediate_outputs.protect(path.clone())),
+        }
+        let id = fx.mgr.create_task(fx.spec("a.bin")).await.expect("create");
+        fx.pump_until_status(&id, 3).await;
+        assert_eq!(fx.name(&id).await, "a (1).bin", "{owner}");
+        assert_eq!(fx.decision(&id).await, ExistsDecision::Rename.as_db());
+        assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+        assert_eq!(std::fs::read(fx.dir.join("a (1).bin")).unwrap(), b"abc");
+        drop(lease);
+        server.abort();
+        fx.mgr.shutdown().await;
+        std::fs::remove_dir_all(fx.dir).expect("remove fixture");
+    }
+}
+
+/// 完成钩子登记的是整个目录：它在处理别的成品时，「跳过」仍直接完成，不重新下载。
+#[cfg(feature = "plugins")]
+#[tokio::test]
+async fn global_skip_ignores_a_completion_hook_in_the_same_folder() {
+    let (selector, _answers) = FakeSelector::new(false);
+    let mut fx = fixture("skip-hook", 1, selector, FileExistsBehavior::Skip).await;
+    fx.write_existing("a.bin", b"mine");
+    let _hook = fx.db.completion_hook_outputs.protect(fx.dir.clone());
+    let id = fx.mgr.create_task(fx.spec("a.bin")).await.expect("create");
+    fx.pump_until_status(&id, 3).await;
+    assert_eq!(fx.name(&id).await, "a.bin");
     assert_eq!(fx.decision(&id).await, ExistsDecision::Skip.as_db());
 }
 
@@ -1977,7 +2037,7 @@ async fn never_started_task_does_not_resume_another_tasks_partial() {
     let (selector, _answers) = FakeSelector::new(false);
     let mut fx = fixture("retained_partial", 1, selector, FileExistsBehavior::Rename).await;
     // Leftover data with no task-bound checkpoint or ownership record.
-    let partial = format!("same.bin{}", downloader::TEMP_EXT);
+    let partial = format!("same.bin{}", crate::path_guard::TEMP_EXT);
     fx.write_existing(&partial, b"x\0\0");
 
     let (url, server) = checksum_fixture_server();
@@ -2015,7 +2075,7 @@ async fn never_started_task_deletion_preserves_another_tasks_partial() {
         FileExistsBehavior::Rename,
     )
     .await;
-    let partial = format!("same.bin{}", downloader::TEMP_EXT);
+    let partial = format!("same.bin{}", crate::path_guard::TEMP_EXT);
     let mut spec = fx.spec("same.bin");
     spec.start_paused = true;
     // Plant a foreign partial independently of task deletion: deleting its
@@ -2163,7 +2223,9 @@ async fn assert_start_preserves_a_running_download(restart_missing: bool) {
     let mut first = fx.spec("same.bin");
     first.segments = 1;
     let first = fx.mgr.create_task(first).await.expect("start first task");
-    let partial = fx.dir.join(format!("same.bin{}", downloader::TEMP_EXT));
+    let partial = fx
+        .dir
+        .join(format!("same.bin{}", crate::path_guard::TEMP_EXT));
     wait_for_partial(&partial, 1).await;
     assert_eq!(fx.status(&first).await, 1);
 
@@ -2268,7 +2330,9 @@ async fn single_stream_delete_before_first_byte_leaves_no_partial() {
             .await
             .expect("server saw the request")
             .expect("headers were sent");
-        let path = fx.dir.join(format!("same.bin{}", downloader::TEMP_EXT));
+        let path = fx
+            .dir
+            .join(format!("same.bin{}", crate::path_guard::TEMP_EXT));
         assert!(
             !path.exists(),
             "waiting for the first byte must not claim a file"
@@ -2308,7 +2372,9 @@ async fn single_stream_failure_before_first_byte_leaves_no_partial_and_name_is_r
         } else {
             "resume.bin"
         };
-        let partial = fx.dir.join(format!("{name}{}", downloader::TEMP_EXT));
+        let partial = fx
+            .dir
+            .join(format!("{name}{}", crate::path_guard::TEMP_EXT));
         let mut spec = fx.spec(name);
         spec.segments = 1;
         let id = fx.mgr.create_task(spec).await.expect("start single stream");
@@ -2365,7 +2431,7 @@ async fn single_stream_empty_response_still_completes_as_empty_file() {
     assert_eq!(std::fs::metadata(&output).expect("output").len(), 0);
     assert!(
         !fx.dir
-            .join(format!("empty.bin{}", downloader::TEMP_EXT))
+            .join(format!("empty.bin{}", crate::path_guard::TEMP_EXT))
             .exists()
     );
     server.abort();
@@ -2451,7 +2517,7 @@ async fn hls_delete_only_removes_registered_audio_outputs() {
                 .await
                 .expect("completed");
             let audio = "clip.audio.m4a";
-            let partial = format!("{audio}{}", downloader::TEMP_EXT);
+            let partial = format!("{audio}{}", crate::path_guard::TEMP_EXT);
             fx.write_existing("clip.ts", b"video");
             fx.write_existing(audio, b"audio");
             fx.write_existing(&partial, b"partial");
@@ -2469,7 +2535,12 @@ async fn hls_delete_only_removes_registered_audio_outputs() {
             let other = if registered && batch {
                 let mut spec = fx.spec(audio);
                 spec.start_paused = true;
-                Some(fx.mgr.create_task(spec).await.expect("create audio task"))
+                let other = fx.mgr.create_task(spec).await.expect("create audio task");
+                fx.db
+                    .update_task_status(&other, 3, "")
+                    .await
+                    .expect("audio task completed");
+                Some(other)
             } else {
                 None
             };

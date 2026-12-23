@@ -4,108 +4,18 @@
 //! `flux.fetch` 会按插件和站点自动查找并复用凭据。认证结果不放入插件自己的
 //! KV 空间，避免每个插件重复实现持久化和过期判断。
 
-use std::collections::{BTreeMap, HashMap};
+use crate::credential_scope::site_key_for_url;
+use crate::model::AuthProfile;
+use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
-
-use crate::db::{Db, DbError};
+use crate::db::Db;
+use crate::error::DbError;
 use crate::logger::log_warn;
 
 /// 插件认证凭据配置键。
 ///
 /// 仅作为旧版本整表存储的迁移兼容键；新写入按认证档案拆成独立 config 行。
 pub const AUTH_PROFILES_CONFIG_KEY: &str = "plugin_auth_profiles";
-
-/// 一份可复用的插件认证凭据。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuthProfile {
-    /// 稳定引用。默认格式为 `plugin_id::site-key`。
-    #[serde(default)]
-    pub auth_ref: String,
-    /// 创建该凭据的插件 ID。
-    #[serde(default)]
-    pub plugin_id: String,
-    /// 站点键（`{scheme}://{host}[:port]`，见 [`site_key`]）。
-    #[serde(default)]
-    pub site: String,
-    /// 平台账户名，可为空。
-    #[serde(default)]
-    pub account: String,
-    /// `basic` / `cookie` / `bearer` / `headers` / `session`。
-    #[serde(default)]
-    pub kind: String,
-    /// Cookie 请求头值。
-    #[serde(default)]
-    pub cookies: String,
-    /// 需要注入的额外请求头。
-    #[serde(default)]
-    pub headers: HashMap<String, String>,
-    /// Bearer access token。保存后自动注入 `Authorization`，除非 headers 已提供。
-    #[serde(default)]
-    pub access_token: String,
-    /// HTTP Basic 用户名（`kind = "basic"` 时使用）。
-    #[serde(default)]
-    pub username: String,
-    /// HTTP Basic 密码（`kind = "basic"` 时使用）。
-    #[serde(default)]
-    pub password: String,
-    /// 平台刷新流程使用的 token，由插件自行消费。
-    #[serde(default)]
-    pub refresh_token: String,
-    /// Unix 秒；为空表示由服务端状态决定有效期（典型 Cookie）。
-    #[serde(default)]
-    pub expires_at: Option<i64>,
-    /// Unix 秒；仅作为插件刷新提示，不会触发通用猜测式刷新。
-    #[serde(default)]
-    pub refresh_at: Option<i64>,
-    /// 平台特有的非敏感元数据。
-    #[serde(default)]
-    pub metadata: BTreeMap<String, String>,
-}
-
-impl AuthProfile {
-    /// 当前时间下凭据是否仍可使用。
-    pub fn is_valid_at(&self, now: i64) -> bool {
-        self.expires_at.is_none_or(|expires_at| expires_at > now)
-    }
-
-    /// 将通用认证材料注入请求头。插件自定义 headers 优先于自动生成的 Bearer。
-    ///
-    /// 调用方须先用 [`site_key`] 校验 `self.site` 与目标请求同源（含 scheme）——
-    /// 本方法本身不做该判断，只负责字段→请求头的映射（见
-    /// `plugin::bridge::EngineBridge::http_request` 的调用点）。
-    pub fn apply_to_headers(&self, headers: &mut HashMap<String, String>) {
-        if !self.cookies.is_empty() && !headers.keys().any(|key| key.eq_ignore_ascii_case("cookie"))
-        {
-            headers.insert("Cookie".to_string(), self.cookies.clone());
-        }
-        if !self.access_token.is_empty()
-            && !headers
-                .keys()
-                .any(|key| key.eq_ignore_ascii_case("authorization"))
-        {
-            headers.insert(
-                "Authorization".to_string(),
-                format!("Bearer {}", self.access_token),
-            );
-        }
-        if self.kind.eq_ignore_ascii_case("basic")
-            && (!self.username.is_empty() || !self.password.is_empty())
-            && !headers
-                .keys()
-                .any(|key| key.eq_ignore_ascii_case("authorization"))
-        {
-            headers.insert(
-                "Authorization".to_string(),
-                crate::site_auth::basic_auth_value(&self.username, &self.password),
-            );
-        }
-        for (name, value) in &self.headers {
-            headers.insert(name.clone(), value.clone());
-        }
-    }
-}
 
 /// 从 URL 生成站点默认认证引用。
 pub fn default_auth_ref(plugin_id: &str, url: &str) -> Option<String> {
@@ -121,18 +31,6 @@ pub fn default_auth_ref(plugin_id: &str, url: &str) -> Option<String> {
 /// http（而不是让宿主替它悄悄补 scheme）。
 pub fn site_key(url: &str) -> Option<String> {
     site_key_for_url(&reqwest::Url::parse(url).ok()?)
-}
-
-pub(crate) fn site_key_for_url(url: &reqwest::Url) -> Option<String> {
-    let scheme = url.scheme();
-    if !matches!(scheme, "http" | "https") {
-        return None;
-    }
-    let host = url.host_str()?;
-    Some(match url.port() {
-        Some(port) => format!("{scheme}://{host}:{port}"),
-        None => format!("{scheme}://{host}"),
-    })
 }
 
 /// 规范化 UI/插件输入的站点：接受完整 URL（含 scheme）或裸 `host[:port]`。
@@ -318,6 +216,7 @@ pub fn now_unix() -> i64 {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn default_ref_uses_normalized_site() {

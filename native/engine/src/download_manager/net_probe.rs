@@ -16,8 +16,8 @@ use reqwest::{Client, Method, StatusCode, Url};
 use tokio_util::sync::CancellationToken;
 
 use crate::download_manager::DownloadManager;
-use crate::downloader::RequestSpec;
 use crate::proxy_config::{ProxyConfig, ProxyMode, ProxyType};
+use crate::request_spec::RequestSpec;
 
 /// 单次测量的路线数上限。
 pub const MAX_ROUTES: usize = 4;
@@ -44,7 +44,7 @@ pub(crate) struct ProbeEgress {
     pub(crate) client: Client,
     pub(crate) proxy: ProxyConfig,
     pub(crate) route_label: String,
-    pub(crate) router: Option<Arc<crate::rule_route::EgressRouter>>,
+    pub(crate) router: Option<Arc<crate::egress_router::EgressRouter>>,
 }
 
 /// 一次测量请求。`task_id` 与 `url` 恰好给一个。
@@ -812,7 +812,7 @@ async fn open_range(
     source: &Source,
     offset: u64,
 ) -> Result<reqwest::Response, String> {
-    let request = crate::downloader::build_request(
+    let request = crate::http_exchange::build_request(
         &prepared.client,
         source.url.as_str(),
         Method::GET,
@@ -1016,12 +1016,12 @@ mod tests {
         db.set_task_unattended(id).await.unwrap();
         db.update_task_status(id, 4, "HTTP 403").await.unwrap();
         let delivery = serde_json::to_string(&[
-            crate::downloader::OfflineDeliverySource {
+            crate::model::OfflineDeliverySource {
                 url: issued_url.clone(),
                 headers: HashMap::from([("X-Fd-Key".into(), "video".into())]),
                 domain: None,
             },
-            crate::downloader::OfflineDeliverySource {
+            crate::model::OfflineDeliverySource {
                 url: audio_url.clone(),
                 headers: HashMap::from([("X-Fd-Key".into(), "audio".into())]),
                 domain: None,

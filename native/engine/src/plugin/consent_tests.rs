@@ -92,7 +92,7 @@ pub(super) fn fxplug(version: &str, permissions: &[&str]) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
-async fn info(f: &Fixture) -> crate::plugin::PluginInfo {
+async fn info(f: &Fixture) -> crate::model::PluginInfo {
     f.manager
         .list()
         .await
@@ -192,6 +192,31 @@ async fn consent_corrupt_record_is_treated_as_ungranted() {
         .unwrap();
     f.manager.load_all().await;
     assert_eq!(info(&f).await.consent_pending, ["tasks"]);
+}
+
+/// 标识互为前缀的两个开发插件：卸载较短的那个不影响另一个。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uninstalling_a_dev_plugin_keeps_others_sharing_its_prefix()
+-> Result<(), Box<dyn std::error::Error>> {
+    let f = fixture().await;
+    let other = format!("{ID}-extra");
+    for identity in [ID, other.as_str()] {
+        f.manager
+            .install_dev(&write_dev_plugin(&f, identity))
+            .await?;
+    }
+    f.manager.uninstall(ID).await?;
+    let left: Vec<String> = f
+        .manager
+        .list()
+        .await
+        .into_iter()
+        // 夹具的源码目录在安装根内，同一份还会按已安装插件列出。
+        .filter(|plugin| plugin.dev_mode)
+        .map(|plugin| plugin.identity)
+        .collect();
+    assert_eq!(left, [other]);
+    Ok(())
 }
 
 fn write_dev_plugin(f: &Fixture, identity: &str) -> PathBuf {

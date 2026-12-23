@@ -5,7 +5,9 @@ use std::path::Path;
 use serde_json::Value;
 use sqlx::{Any, Transaction};
 
-use super::{CONFIG_UPSERT, Db, DbError};
+use super::Db;
+use super::config::CONFIG_UPSERT;
+use crate::error::DbError;
 #[path = "../../../ios_documents.rs"]
 mod ios_documents;
 use ios_documents::Documents;

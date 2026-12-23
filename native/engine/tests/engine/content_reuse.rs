@@ -7,11 +7,9 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use fluxdown_engine::bt_config::BtConfig;
-use fluxdown_engine::download_manager::{
-    FileExistsBehavior, NewTaskSpec, TaskDone, TaskDonePhase, progress_reporter,
-};
-use fluxdown_engine::downloader::ProgressUpdate;
+use fluxdown_engine::download_manager::NewTaskSpec;
 use fluxdown_engine::events::{EngineEvent, EventSink};
+use fluxdown_engine::file_exists::FileExistsBehavior;
 use fluxdown_engine::model::{SourceBytes, TaskInfo};
 use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::task_edit::EditTask;
@@ -20,6 +18,10 @@ use sha2::{Digest, Sha256, Sha512};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
+
+#[cfg(feature = "plugins")]
+use crate::driver::drive;
+use crate::driver::next_finished;
 
 const DATA: &[u8] = b"published artifact contents";
 const DIFFERENT: &[u8] = b"changed artifact contents!!";
@@ -188,25 +190,18 @@ fn checksum() -> String {
     format!("sha256={:x}", Sha256::digest(DATA))
 }
 
-async fn fixture() -> (Work, Engine, mpsc::Receiver<TaskDone>) {
-    let (work, engine, done, mut progress) = fixture_with_progress().await;
-    tokio::spawn(async move { while progress.recv().await.is_some() {} });
-    (work, engine, done)
+async fn fixture() -> (Work, Engine) {
+    fixture_with_sink(Arc::new(NoopSink)).await
 }
 
-async fn fixture_with_progress() -> (
-    Work,
-    Engine,
-    mpsc::Receiver<TaskDone>,
-    mpsc::Receiver<ProgressUpdate>,
-) {
+async fn fixture_with_sink(sink: Arc<dyn EventSink>) -> (Work, Engine) {
     let root =
         std::env::temp_dir().join(format!("fluxdown-content-reuse-{}", uuid::Uuid::new_v4()));
     let work = Work(root);
     for dir in ["default/nested", "history", "requested", "outside", "db"] {
         tokio::fs::create_dir_all(work.0.join(dir)).await.unwrap();
     }
-    let mut engine = Engine::new(
+    let engine = Engine::new(
         EngineConfig {
             max_concurrent: 1,
             speed_limit_bps: 0,
@@ -219,14 +214,12 @@ async fn fixture_with_progress() -> (
             data_dir_override: Some(work.0.join("db")),
             database_url: None,
         },
-        Arc::new(NoopSink),
+        sink,
         Arc::new(NoopSelection),
     )
     .await
     .unwrap();
-    let progress = engine.manager.take_progress_rx().unwrap();
-    let done = engine.manager.take_done_rx().unwrap();
-    (work, engine, done, progress)
+    (work, engine)
 }
 
 struct CompletionSink(mpsc::UnboundedSender<(String, PathBuf)>);
@@ -247,20 +240,48 @@ impl EventSink for CompletionSink {
     }
 }
 
-async fn fixture_with_completion_events() -> (
-    Work,
-    Engine,
-    mpsc::Receiver<TaskDone>,
-    mpsc::UnboundedReceiver<(String, PathBuf)>,
-) {
-    let (work, engine, done, progress) = fixture_with_progress().await;
+async fn fixture_with_completion_events()
+-> (Work, Engine, mpsc::UnboundedReceiver<(String, PathBuf)>) {
     let (events, receiver) = mpsc::unbounded_channel();
-    tokio::spawn(progress_reporter(
-        progress,
-        engine.db.clone(),
-        Arc::new(CompletionSink(events)),
-    ));
-    (work, engine, done, receiver)
+    let (work, engine) = fixture_with_sink(Arc::new(CompletionSink(events))).await;
+    (work, engine, receiver)
+}
+
+/// Forwards the digest of every completed task the engine publishes.
+#[cfg(feature = "plugins")]
+struct HashSink(mpsc::UnboundedSender<(String, String)>);
+
+#[cfg(feature = "plugins")]
+impl EventSink for HashSink {
+    fn emit(&self, event: EngineEvent) {
+        if let EngineEvent::TaskChanged(task) = event
+            && task.status == 3
+            && !task.file_hash.is_empty()
+        {
+            // The test can finish while the engine still publishes changes.
+            drop(self.0.send((task.task_id, task.file_hash)));
+        }
+    }
+}
+
+/// Drives the engine until it publishes a digest for `id`.
+#[cfg(feature = "plugins")]
+async fn published_hash(
+    engine: &mut Engine,
+    hashes: &mut mpsc::UnboundedReceiver<(String, String)>,
+    id: &str,
+) -> String {
+    let published = async {
+        loop {
+            let (task_id, hash) = hashes.recv().await.expect("engine sink closed");
+            if task_id == id {
+                return hash;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), drive(engine, published))
+        .await
+        .expect("automatic hash was not published in time")
 }
 
 async fn first_completion_path(
@@ -303,23 +324,18 @@ async fn add(
         .unwrap()
 }
 
-async fn terminal(engine: &mut Engine, done: &mut mpsc::Receiver<TaskDone>, id: &str) -> TaskInfo {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let next = done.recv().await.unwrap();
-            engine.manager.on_task_done(&next).await;
-            if next.task_id == id && matches!(next.phase, TaskDonePhase::Finished) {
-                break;
-            }
-        }
+async fn terminal(engine: &mut Engine, id: &str) -> TaskInfo {
+    let limit = Duration::from_secs(10);
+    tokio::time::timeout(limit, async {
+        while next_finished(engine, limit).await.task_id != id {}
     })
     .await
     .expect("download reached a terminal state");
     engine.db.load_task_by_id(id).await.unwrap().unwrap()
 }
 
-async fn completed(engine: &mut Engine, done: &mut mpsc::Receiver<TaskDone>, id: &str) -> TaskInfo {
-    let task = terminal(engine, done, id).await;
+async fn completed(engine: &mut Engine, id: &str) -> TaskInfo {
+    let task = terminal(engine, id).await;
     assert_eq!(task.status, 3, "{}", task.error_message);
     task
 }
@@ -373,7 +389,8 @@ async fn wait_for_mux(dir: &Path) {
 async fn completion_hook_hashes_published_bytes_not_staged_bytes() {
     use fluxdown_engine::file_hash::HashAlgorithm;
 
-    let (work, mut engine, mut done) = fixture().await;
+    let (published, mut hashes) = mpsc::unbounded_channel();
+    let (work, mut engine) = fixture_with_sink(Arc::new(HashSink(published))).await;
     let target = work.0.join("requested");
     tokio::fs::write(work.0.join("default/history.bin"), DIFFERENT)
         .await
@@ -406,7 +423,6 @@ async fn completion_hook_hashes_published_bytes_not_staged_bytes() {
     engine
         .manager
         .set_hash_after_download(Some(HashAlgorithm::Sha256));
-    let mut hashes = engine.manager.take_file_hash_rx().unwrap();
     let server = Http::start(DATA).await;
     let id = add(
         &mut engine,
@@ -417,12 +433,9 @@ async fn completion_hook_hashes_published_bytes_not_staged_bytes() {
         false,
     )
     .await;
-    let completion = tokio::time::timeout(Duration::from_secs(5), done.recv())
+    let completion = tokio::time::timeout(Duration::from_secs(5), engine.next())
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(completion.task_id, id);
-    assert!(matches!(completion.phase, TaskDonePhase::Finished));
     let staged = engine.db.load_task_by_id(&id).await.unwrap().unwrap();
     assert_eq!(
         staged.file_hash,
@@ -430,7 +443,8 @@ async fn completion_hook_hashes_published_bytes_not_staged_bytes() {
         "reuse compared the staged bytes"
     );
 
-    engine.manager.on_task_done(&completion).await;
+    let finished = engine.handle(completion).await.finished;
+    assert_eq!(finished.expect("run finished").task_id, id);
     wait_for_mux(&target).await;
     let processing = engine.db.load_task_by_id(&id).await.unwrap().unwrap();
     assert!(
@@ -441,11 +455,7 @@ async fn completion_hook_hashes_published_bytes_not_staged_bytes() {
         .await
         .unwrap();
 
-    let hash = tokio::time::timeout(Duration::from_secs(5), hashes.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let hash = engine.manager.commit_file_hash(hash).await.unwrap();
+    let hash = published_hash(&mut engine, &mut hashes, &id).await;
     let completed = engine.db.load_task_by_id(&id).await.unwrap().unwrap();
     assert_eq!(
         tokio::fs::read(path(&completed)).await.unwrap(),
@@ -455,13 +465,13 @@ async fn completion_hook_hashes_published_bytes_not_staged_bytes() {
         completed.file_hash,
         format!("sha256={:x}", Sha256::digest(b"remuxed contents"))
     );
-    assert_eq!(hash.file_hash, completed.file_hash);
+    assert_eq!(hash, completed.file_hash);
     engine.manager.shutdown().await;
 }
 
 #[tokio::test]
 async fn default_directory_match_completes_without_request_or_copy() {
-    let (work, mut engine, mut done) = fixture().await;
+    let (work, mut engine) = fixture().await;
     let server = Http::start(DATA).await;
     let existing = work.0.join("default/nested/original.bin");
     tokio::fs::write(&existing, DATA).await.unwrap();
@@ -473,7 +483,7 @@ async fn default_directory_match_completes_without_request_or_copy() {
     ] {
         engine.manager.set_file_exists_behavior(behavior);
         let id = add(&mut engine, &server, &target, "different.bin", spec, false).await;
-        let task = completed(&mut engine, &mut done, &id).await;
+        let task = completed(&mut engine, &id).await;
         assert!(task.duplicate_download);
         assert_eq!(path(&task), existing);
         assert_eq!(task.file_hash, checksum());
@@ -489,7 +499,7 @@ async fn default_directory_match_completes_without_request_or_copy() {
 
 #[tokio::test]
 async fn case_only_rename_never_overwrites_a_distinct_reused_destination() {
-    let (work, mut engine, mut done) = fixture().await;
+    let (work, mut engine) = fixture().await;
     let dir = work.0.join("default");
     let old = dir.join("Video.bin");
     let new = dir.join("video.bin");
@@ -514,7 +524,7 @@ async fn case_only_rename_never_overwrites_a_distinct_reused_destination() {
             false,
         )
         .await;
-        let link = completed(&mut engine, &mut done, &reused).await;
+        let link = completed(&mut engine, &reused).await;
         assert!(link.duplicate_download);
         assert_eq!(path(&link), new);
 
@@ -531,7 +541,7 @@ async fn case_only_rename_never_overwrites_a_distinct_reused_destination() {
 #[cfg(unix)]
 #[tokio::test]
 async fn resumed_hls_intermediate_cannot_be_reused_during_remux() {
-    let (work, mut engine, mut done) = fixture().await;
+    let (work, mut engine) = fixture().await;
     engine.manager.set_max_concurrent(2).await;
     let dir = work.0.join("default");
     let intermediate = dir.join("clip.ts");
@@ -577,7 +587,7 @@ async fn resumed_hls_intermediate_cannot_be_reused_during_remux() {
         false,
     )
     .await;
-    let downloaded = completed(&mut engine, &mut done, &incoming).await;
+    let downloaded = completed(&mut engine, &incoming).await;
 
     let stable = dir.join("stable.bin");
     tokio::fs::write(&stable, DIFFERENT).await.unwrap();
@@ -591,14 +601,14 @@ async fn resumed_hls_intermediate_cannot_be_reused_during_remux() {
         false,
     )
     .await;
-    let reused = completed(&mut engine, &mut done, &matching).await;
+    let reused = completed(&mut engine, &matching).await;
     assert!(reused.duplicate_download);
     assert_eq!(path(&reused), stable);
 
     tokio::fs::write(dir.join("remux-release"), [])
         .await
         .unwrap();
-    let remuxed = completed(&mut engine, &mut done, &recording).await;
+    let remuxed = completed(&mut engine, &recording).await;
     assert_eq!(path(&remuxed), dir.join("clip.mp4"));
     assert!(!intermediate.exists());
     assert!(!downloaded.duplicate_download);
@@ -609,7 +619,7 @@ async fn resumed_hls_intermediate_cannot_be_reused_during_remux() {
 
 #[tokio::test]
 async fn checksum_skip_verifies_the_same_name_in_a_custom_destination() {
-    let (work, mut engine, mut done) = fixture().await;
+    let (work, mut engine) = fixture().await;
     let server = Http::start(DATA).await;
     let target = work.0.join("requested");
     let existing = target.join("incoming.bin");
@@ -627,7 +637,7 @@ async fn checksum_skip_verifies_the_same_name_in_a_custom_destination() {
         false,
     )
     .await;
-    let task = completed(&mut engine, &mut done, &id).await;
+    let task = completed(&mut engine, &id).await;
     assert_eq!(server.requests(), 0);
     assert_eq!(path(&task), existing);
     assert_eq!(task.file_hash, checksum());
@@ -645,7 +655,7 @@ async fn checksum_skip_verifies_the_same_name_in_a_custom_destination() {
         false,
     )
     .await;
-    let output = completed(&mut engine, &mut done, &replace_id).await;
+    let output = completed(&mut engine, &replace_id).await;
     assert_ne!(
         path(&output),
         existing,
@@ -659,7 +669,7 @@ async fn checksum_skip_verifies_the_same_name_in_a_custom_destination() {
 
 #[tokio::test]
 async fn checksum_without_size_uses_response_length_before_reading_body() {
-    let (work, mut engine, mut done) = fixture().await;
+    let (work, mut engine) = fixture().await;
     let server = Http::serve(DATA, false, false).await;
     let existing = work.0.join("default/nested/original.bin");
     tokio::fs::write(&existing, DATA).await.unwrap();
@@ -677,7 +687,7 @@ async fn checksum_without_size_uses_response_length_before_reading_body() {
         })
         .await
         .unwrap();
-    let task = completed(&mut engine, &mut done, &id).await;
+    let task = completed(&mut engine, &id).await;
     assert!(task.duplicate_download);
     assert_eq!(path(&task), existing);
     assert_eq!(server.requests(), 1);
@@ -687,7 +697,7 @@ async fn checksum_without_size_uses_response_length_before_reading_body() {
 
 #[tokio::test]
 async fn history_match_protects_the_source_from_edit_delete_and_restart() {
-    let (work, mut engine, mut done) = fixture().await;
+    let (work, mut engine) = fixture().await;
     let server = Http::start(DATA).await;
     let history = work.0.join("history");
     let target = work.0.join("requested");
@@ -704,7 +714,7 @@ async fn history_match_protects_the_source_from_edit_delete_and_restart() {
     tokio::fs::write(&original, DATA).await.unwrap();
     engine.db.update_task_status(&owner, 3, "").await.unwrap();
     let id = add(&mut engine, &server, &target, "new.bin", checksum(), false).await;
-    let task = completed(&mut engine, &mut done, &id).await;
+    let task = completed(&mut engine, &id).await;
     assert_eq!(path(&task), original);
     assert_eq!(server.requests(), 0);
 
@@ -768,7 +778,7 @@ async fn history_match_protects_the_source_from_edit_delete_and_restart() {
             .await
             .unwrap()
     );
-    let downloaded = completed(&mut engine, &mut done, &owner).await;
+    let downloaded = completed(&mut engine, &owner).await;
     assert!(!downloaded.duplicate_download);
     assert_ne!(path(&downloaded), original);
     assert!(server.requests() > 0);
@@ -784,7 +794,7 @@ async fn history_match_protects_the_source_from_edit_delete_and_restart() {
         false,
     )
     .await;
-    let overwritten = completed(&mut engine, &mut done, &other).await;
+    let overwritten = completed(&mut engine, &other).await;
     assert_ne!(path(&overwritten), original);
     assert!(!overwritten.duplicate_download);
     assert_eq!(
@@ -806,7 +816,7 @@ async fn history_match_protects_the_source_from_edit_delete_and_restart() {
 
 #[tokio::test]
 async fn deleting_owner_and_all_reuse_tasks_removes_shared_file() {
-    let (work, mut engine, mut done) = fixture().await;
+    let (work, mut engine) = fixture().await;
     let server = Http::start(DATA).await;
     let history = work.0.join("history");
     let owner = add(
@@ -831,10 +841,7 @@ async fn deleting_owner_and_all_reuse_tasks_removes_shared_file() {
         false,
     )
     .await;
-    assert_eq!(
-        path(&completed(&mut engine, &mut done, &first).await),
-        original
-    );
+    assert_eq!(path(&completed(&mut engine, &first).await), original);
     let second = add(
         &mut engine,
         &server,
@@ -844,10 +851,7 @@ async fn deleting_owner_and_all_reuse_tasks_removes_shared_file() {
         false,
     )
     .await;
-    assert_eq!(
-        path(&completed(&mut engine, &mut done, &second).await),
-        original
-    );
+    assert_eq!(path(&completed(&mut engine, &second).await), original);
 
     let deleted = engine
         .manager
@@ -864,7 +868,7 @@ async fn deleting_owner_and_all_reuse_tasks_removes_shared_file() {
 
 #[tokio::test]
 async fn out_of_scope_or_same_size_changed_bytes_are_not_reused() {
-    let (work, mut engine, mut done) = fixture().await;
+    let (work, mut engine) = fixture().await;
     assert_eq!(DIFFERENT.len(), DATA.len());
     let server = Http::start(DATA).await;
     let target = work.0.join("requested");
@@ -912,7 +916,7 @@ async fn out_of_scope_or_same_size_changed_bytes_are_not_reused() {
         false,
     )
     .await;
-    let downloaded = completed(&mut engine, &mut done, &id).await;
+    let downloaded = completed(&mut engine, &id).await;
     assert!(!downloaded.duplicate_download);
     assert_ne!(path(&downloaded), target.join("incoming.bin"));
     assert_eq!(tokio::fs::read(path(&downloaded)).await.unwrap(), DATA);
@@ -933,7 +937,7 @@ async fn out_of_scope_or_same_size_changed_bytes_are_not_reused() {
         false,
     )
     .await;
-    let plain = completed(&mut engine, &mut done, &plain).await;
+    let plain = completed(&mut engine, &plain).await;
     assert_eq!(path(&plain), target.join("unchecked.bin"));
     assert!(!plain.duplicate_download);
     assert_eq!(tokio::fs::read(path(&plain)).await.unwrap(), DIFFERENT);
@@ -943,7 +947,7 @@ async fn out_of_scope_or_same_size_changed_bytes_are_not_reused() {
 
 #[tokio::test]
 async fn recorded_artifact_outside_default_directory_is_reused_and_kept() {
-    let (work, mut engine, mut done, mut events) = fixture_with_completion_events().await;
+    let (work, mut engine, mut events) = fixture_with_completion_events().await;
     let server = Http::start(DATA).await;
     let history = work.0.join("history");
     let original = history.join("transcoded.bin");
@@ -972,7 +976,7 @@ async fn recorded_artifact_outside_default_directory_is_reused_and_kept() {
         false,
     )
     .await;
-    let task = completed(&mut engine, &mut done, &id).await;
+    let task = completed(&mut engine, &id).await;
     assert_eq!(path(&task), original);
     assert_eq!(first_completion_path(&mut events, &id).await, original);
     assert_eq!(server.requests(), 0);
@@ -991,7 +995,7 @@ async fn recorded_artifact_outside_default_directory_is_reused_and_kept() {
 
 #[tokio::test]
 async fn complete_response_digest_reuses_without_reading_body() {
-    let (work, mut engine, mut done, mut events) = fixture_with_completion_events().await;
+    let (work, mut engine, mut events) = fixture_with_completion_events().await;
     // This origin deliberately supplies headers only. Attempting to download
     // the body instead of recognizing the digest would fail with a short read.
     let server = Http::serve(DATA, true, false).await;
@@ -1007,7 +1011,7 @@ async fn complete_response_digest_reuses_without_reading_body() {
         false,
     )
     .await;
-    let task = completed(&mut engine, &mut done, &id).await;
+    let task = completed(&mut engine, &id).await;
     assert!(task.duplicate_download);
     assert_eq!(path(&task), existing);
     assert_eq!(first_completion_path(&mut events, &id).await, existing);
@@ -1021,7 +1025,7 @@ async fn complete_response_digest_reuses_without_reading_body() {
 #[tokio::test]
 async fn segmented_size_hint_does_not_reuse_an_unexpected_html_response() {
     static LOGIN_PAGE: [u8; 2 * 1024 * 1024] = [b' '; 2 * 1024 * 1024];
-    let (work, mut engine, mut done) = fixture().await;
+    let (work, mut engine) = fixture().await;
     let existing = work.0.join("default/nested/cached-page.bin");
     tokio::fs::write(&existing, LOGIN_PAGE.as_slice())
         .await
@@ -1047,13 +1051,12 @@ async fn segmented_size_hint_does_not_reuse_an_unexpected_html_response() {
         })
         .await
         .unwrap();
-    let next = tokio::time::timeout(Duration::from_secs(10), done.recv())
+    // The very first event must end the run: no reuse candidate comes before it.
+    let wake = tokio::time::timeout(Duration::from_secs(10), engine.next())
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(next.task_id, id);
-    assert!(matches!(&next.phase, TaskDonePhase::Finished));
-    engine.manager.on_task_done(&next).await;
+    let finished = engine.handle(wake).await.finished.expect("run finished");
+    assert_eq!(finished.task_id, id);
     let task = engine.db.load_task_by_id(&id).await.unwrap().unwrap();
     assert_eq!(task.status, 4);
     assert!(
@@ -1068,7 +1071,7 @@ async fn segmented_size_hint_does_not_reuse_an_unexpected_html_response() {
 #[tokio::test]
 async fn pre_body_reuse_preserves_a_foreign_partial_created_during_the_request() {
     static PAYLOAD: [u8; 2 * 1024 * 1024] = [42; 2 * 1024 * 1024];
-    let (work, mut engine, mut done) = fixture().await;
+    let (work, mut engine) = fixture().await;
     let existing = work.0.join("default/nested/header-match.bin");
     tokio::fs::write(&existing, &PAYLOAD).await.unwrap();
     let target = work.0.join("requested");
@@ -1100,7 +1103,7 @@ async fn pre_body_reuse_preserves_a_foreign_partial_created_during_the_request()
             })
             .await
             .unwrap();
-        let task = completed(&mut engine, &mut done, &id).await;
+        let task = completed(&mut engine, &id).await;
         assert!(task.duplicate_download);
         assert_eq!(path(&task), existing);
         assert_eq!(server.requests(), 1);
@@ -1112,7 +1115,7 @@ async fn pre_body_reuse_preserves_a_foreign_partial_created_during_the_request()
 #[tokio::test]
 async fn segmented_first_response_reuses_without_reading_body_or_leaving_preallocation() {
     static PAYLOAD: [u8; 2 * 1024 * 1024] = [42; 2 * 1024 * 1024];
-    let (work, mut engine, mut done, mut events) = fixture_with_completion_events().await;
+    let (work, mut engine, mut events) = fixture_with_completion_events().await;
     let server = Http::serve(&PAYLOAD, true, false).await;
     let existing = work.0.join("default/nested/header-match.bin");
     tokio::fs::write(&existing, &PAYLOAD).await.unwrap();
@@ -1129,24 +1132,29 @@ async fn segmented_first_response_reuses_without_reading_body_or_leaving_preallo
         })
         .await
         .unwrap();
-    let candidate = tokio::time::timeout(Duration::from_secs(10), done.recv())
+    let candidate = tokio::time::timeout(Duration::from_secs(10), engine.next())
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(candidate.task_id, id);
-    assert!(matches!(&candidate.phase, TaskDonePhase::ReuseCandidate(_)));
     let source_bytes = SourceBytes {
         cdn: 10,
         proxy: 20,
         nic: 30,
     };
+    let generation = engine
+        .manager
+        .redownload_worker_generation(&id)
+        .expect("the run is still active while its candidate is held");
     engine
         .db
-        .add_task_source_bytes(&id, candidate.generation as i64, source_bytes)
+        .add_task_source_bytes(&id, generation as i64, source_bytes)
         .await
         .unwrap();
-    engine.manager.on_task_done(&candidate).await;
-    let task = completed(&mut engine, &mut done, &id).await;
+    let handled = engine.handle(candidate).await;
+    assert!(
+        handled.active && handled.finished.is_none(),
+        "the held event must be the reuse candidate, not the end of the run"
+    );
+    let task = completed(&mut engine, &id).await;
     assert!(task.duplicate_download);
     assert_eq!(task.downloaded_bytes, PAYLOAD.len() as i64);
     assert_eq!(
@@ -1163,7 +1171,7 @@ async fn segmented_first_response_reuses_without_reading_body_or_leaving_preallo
 
 #[tokio::test]
 async fn no_header_hashes_staged_bytes_and_discards_only_the_duplicate() {
-    let (work, mut engine, mut done, mut events) = fixture_with_completion_events().await;
+    let (work, mut engine, mut events) = fixture_with_completion_events().await;
     let server = Http::start(DATA).await;
     let history = work.0.join("history");
     let owner = add(
@@ -1175,7 +1183,7 @@ async fn no_header_hashes_staged_bytes_and_discards_only_the_duplicate() {
         false,
     )
     .await;
-    let original = completed(&mut engine, &mut done, &owner).await;
+    let original = completed(&mut engine, &owner).await;
     assert!(!original.duplicate_download);
     assert!(original.file_hash.is_empty());
     let target = work.0.join("requested");
@@ -1189,7 +1197,7 @@ async fn no_header_hashes_staged_bytes_and_discards_only_the_duplicate() {
         false,
     )
     .await;
-    let reused = completed(&mut engine, &mut done, &id).await;
+    let reused = completed(&mut engine, &id).await;
     assert!(reused.duplicate_download);
     assert_eq!(reused.downloaded_bytes, DATA.len() as i64);
     assert_eq!(path(&reused), path(&original));
@@ -1208,7 +1216,7 @@ async fn no_header_hashes_staged_bytes_and_discards_only_the_duplicate() {
             .await
             .unwrap()
     );
-    let redownloaded = completed(&mut engine, &mut done, &id).await;
+    let redownloaded = completed(&mut engine, &id).await;
     assert!(!redownloaded.duplicate_download);
     assert_ne!(path(&redownloaded), path(&original));
     assert_eq!(tokio::fs::read(path(&original)).await.unwrap(), DATA);
@@ -1218,7 +1226,7 @@ async fn no_header_hashes_staged_bytes_and_discards_only_the_duplicate() {
 
 #[tokio::test]
 async fn staged_reuse_preserves_verified_sha512_checksum() {
-    let (work, mut engine, mut done) = fixture().await;
+    let (work, mut engine) = fixture().await;
     let server = Http::start(DATA).await;
     let default_dir = work.0.join("default");
     tokio::fs::write(default_dir.join("original.bin"), DATA)
@@ -1235,7 +1243,7 @@ async fn staged_reuse_preserves_verified_sha512_checksum() {
         false,
     )
     .await;
-    let task = completed(&mut engine, &mut done, &id).await;
+    let task = completed(&mut engine, &id).await;
     assert!(task.duplicate_download);
     assert_eq!(path(&task), default_dir.join("original.bin"));
     assert_eq!(task.checksum, checksum);
@@ -1257,7 +1265,7 @@ async fn failed_redownload_of_the_last_duplicate_preserves_the_original() {
 async fn redownload_last_duplicate(checksum_must_fail: bool) {
     use std::sync::atomic::AtomicBool;
 
-    let (work, mut engine, mut done) = fixture().await;
+    let (work, mut engine) = fixture().await;
     let changed = Arc::new(AtomicBool::new(false));
     let switch = Arc::clone(&changed);
     let server = Http::responses(String::new(), true, move |_| {
@@ -1297,7 +1305,7 @@ async fn redownload_last_duplicate(checksum_must_fail: bool) {
         false,
     )
     .await;
-    let task = completed(&mut engine, &mut done, &duplicate).await;
+    let task = completed(&mut engine, &duplicate).await;
     assert!(task.duplicate_download);
     assert_eq!(path(&task), original);
 
@@ -1313,7 +1321,7 @@ async fn redownload_last_duplicate(checksum_must_fail: bool) {
             .await
             .unwrap()
     );
-    let copy = terminal(&mut engine, &mut done, &duplicate).await;
+    let copy = terminal(&mut engine, &duplicate).await;
     assert!(!copy.duplicate_download);
     assert_ne!(path(&copy), original);
     assert_eq!(tokio::fs::read(&original).await.unwrap(), DATA);
@@ -1339,7 +1347,7 @@ async fn redownload_last_duplicate(checksum_must_fail: bool) {
 async fn rename_and_missing_file_redownload_keep_their_new_copy_after_pause() {
     static PAYLOAD: [u8; 2 * 1024 * 1024] = [42; 2 * 1024 * 1024];
     for redownload in [false, true] {
-        let (work, mut engine, mut done) = fixture().await;
+        let (work, mut engine) = fixture().await;
         let (release, gate) = watch::channel(false);
         let server = Http::responses(String::new(), true, move |head| {
             (&PAYLOAD, (!head).then(|| gate.clone()))
@@ -1396,13 +1404,11 @@ async fn rename_and_missing_file_redownload_keep_their_new_copy_after_pause() {
         .expect("new output bound and opened before pause");
         assert_ne!(chosen, original);
         engine.manager.pause_task(&id).await;
-        let stopped = tokio::time::timeout(Duration::from_secs(5), done.recv())
+        let wake = tokio::time::timeout(Duration::from_secs(5), engine.next())
             .await
-            .unwrap()
             .unwrap();
+        let stopped = engine.handle(wake).await.finished.expect("run finished");
         assert_eq!(stopped.task_id, id);
-        assert!(matches!(stopped.phase, TaskDonePhase::Finished));
-        engine.manager.on_task_done(&stopped).await;
         release.send_replace(true);
         assert_eq!(
             engine
@@ -1416,7 +1422,7 @@ async fn rename_and_missing_file_redownload_keep_their_new_copy_after_pause() {
         );
 
         engine.manager.resume_task(&id).await;
-        let copy = completed(&mut engine, &mut done, &id).await;
+        let copy = completed(&mut engine, &id).await;
         assert!(!copy.duplicate_download);
         assert_eq!(path(&copy), chosen);
         assert_eq!(tokio::fs::read(&original).await.unwrap(), &PAYLOAD[..]);
@@ -1428,7 +1434,7 @@ async fn rename_and_missing_file_redownload_keep_their_new_copy_after_pause() {
 #[tokio::test]
 async fn staged_reuse_preserves_a_replacement_created_while_the_actor_decides() {
     for verified in [false, true] {
-        let (work, mut engine, mut done) = fixture().await;
+        let (work, mut engine) = fixture().await;
         let original = work.0.join("default/existing.bin");
         let candidate = original.clone();
         let server = Http::serve_before_reply(DATA, false, true, move || {
@@ -1446,21 +1452,22 @@ async fn staged_reuse_preserves_a_replacement_created_while_the_actor_decides() 
             false,
         )
         .await;
-        let reuse = tokio::time::timeout(Duration::from_secs(5), done.recv())
+        let reuse = tokio::time::timeout(Duration::from_secs(5), engine.next())
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(reuse.task_id, id);
-        assert!(matches!(reuse.phase, TaskDonePhase::ReuseCandidate(_)));
         let partial = dir.join("new.bin.fdownloading");
         assert_eq!(tokio::fs::read(&partial).await.unwrap(), DATA);
         tokio::fs::rename(&partial, dir.join("previous.part"))
             .await
             .unwrap();
         tokio::fs::write(&partial, DIFFERENT).await.unwrap();
-        engine.manager.on_task_done(&reuse).await;
+        let handled = engine.handle(reuse).await;
+        assert!(
+            handled.active && handled.finished.is_none(),
+            "the held event must be the reuse candidate, not the end of the run"
+        );
 
-        let adopted = completed(&mut engine, &mut done, &id).await;
+        let adopted = completed(&mut engine, &id).await;
         assert!(adopted.duplicate_download);
         assert_eq!(path(&adopted), original);
         assert_eq!(tokio::fs::read(partial).await.unwrap(), DIFFERENT);
@@ -1471,7 +1478,7 @@ async fn staged_reuse_preserves_a_replacement_created_while_the_actor_decides() 
 #[cfg(unix)]
 #[tokio::test]
 async fn late_deduplicated_dash_track_cannot_be_reused_during_remux() {
-    let (work, mut engine, mut done) = fixture().await;
+    let (work, mut engine) = fixture().await;
     engine.manager.set_max_concurrent(2).await;
     gated_mux(&engine, &work).await;
     let dir = work.0.join("default");
@@ -1517,7 +1524,7 @@ async fn late_deduplicated_dash_track_cannot_be_reused_during_remux() {
         false,
     )
     .await;
-    let downloaded = completed(&mut engine, &mut done, &http).await;
+    let downloaded = completed(&mut engine, &http).await;
     assert!(!downloaded.duplicate_download);
     assert_eq!(path(&downloaded), requested.join("incoming.bin"));
     assert_eq!(tokio::fs::read(path(&downloaded)).await.unwrap(), DATA);
@@ -1525,7 +1532,7 @@ async fn late_deduplicated_dash_track_cannot_be_reused_during_remux() {
     tokio::fs::write(dir.join("remux-release"), [])
         .await
         .unwrap();
-    let remuxed = completed(&mut engine, &mut done, &recording).await;
+    let remuxed = completed(&mut engine, &recording).await;
     assert_eq!(
         tokio::fs::read(path(&remuxed)).await.unwrap(),
         b"remuxed contents"
@@ -1555,7 +1562,7 @@ async fn paused_dash_tracks_are_not_reused_until_completion_or_removal() {
         </Period>
       </MPD>"#;
     for (direct, remove) in [(true, false), (false, false), (true, true)] {
-        let (work, mut engine, mut done) = fixture().await;
+        let (work, mut engine) = fixture().await;
         gated_mux(&engine, &work).await;
         let dir = work.0.join("default");
         let requested = work.0.join("requested");
@@ -1588,13 +1595,11 @@ async fn paused_dash_tracks_are_not_reused_until_completion_or_removal() {
             .unwrap();
         wait_for_mux(&dir).await;
         engine.manager.pause_task(&id).await;
-        let stopped = tokio::time::timeout(Duration::from_secs(5), done.recv())
+        let wake = tokio::time::timeout(Duration::from_secs(5), engine.next())
             .await
-            .unwrap()
             .unwrap();
+        let stopped = engine.handle(wake).await.finished.expect("run finished");
         assert_eq!(stopped.task_id, id);
-        assert!(matches!(stopped.phase, TaskDonePhase::Finished));
-        engine.manager.on_task_done(&stopped).await;
         let paused = engine.db.load_task_by_id(&id).await.unwrap().unwrap();
         assert_eq!(paused.status, 2);
         let intermediate = path(&paused);
@@ -1611,7 +1616,7 @@ async fn paused_dash_tracks_are_not_reused_until_completion_or_removal() {
             false,
         )
         .await;
-        let downloaded = completed(&mut engine, &mut done, &incoming).await;
+        let downloaded = completed(&mut engine, &incoming).await;
         assert!(!downloaded.duplicate_download);
         assert_eq!(path(&downloaded), requested.join("incoming.bin"));
         engine.manager.delete_task(&incoming, true).await.unwrap();
@@ -1629,7 +1634,7 @@ async fn paused_dash_tracks_are_not_reused_until_completion_or_removal() {
             false,
         )
         .await;
-        let adopted = completed(&mut engine, &mut done, &copy).await;
+        let adopted = completed(&mut engine, &copy).await;
         assert!(adopted.duplicate_download);
         assert_eq!(path(&adopted), unrelated);
         engine.manager.delete_task(&copy, false).await.unwrap();
@@ -1650,7 +1655,7 @@ async fn paused_dash_tracks_are_not_reused_until_completion_or_removal() {
             tokio::fs::write(dir.join("remux-release"), [])
                 .await
                 .unwrap();
-            let remuxed = completed(&mut engine, &mut done, &id).await;
+            let remuxed = completed(&mut engine, &id).await;
             assert_eq!(path(&remuxed), intermediate);
             b"remuxed contents"
         };
@@ -1674,7 +1679,7 @@ async fn paused_dash_tracks_are_not_reused_until_completion_or_removal() {
             })
             .await
             .unwrap();
-        let adopted = completed(&mut engine, &mut done, &released).await;
+        let adopted = completed(&mut engine, &released).await;
         assert!(adopted.duplicate_download);
         assert_eq!(path(&adopted), intermediate);
         engine.manager.shutdown().await;
@@ -1686,12 +1691,12 @@ async fn paused_dash_tracks_are_not_reused_until_completion_or_removal() {
 async fn refined_http_output_cannot_be_reused_during_plugin_finalize() {
     use fluxdown_engine::file_hash::HashAlgorithm;
 
-    let (work, mut engine, mut done) = fixture().await;
+    let (published, mut hashes) = mpsc::unbounded_channel();
+    let (work, mut engine) = fixture_with_sink(Arc::new(HashSink(published))).await;
     engine.manager.set_max_concurrent(2).await;
     engine
         .manager
         .set_hash_after_download(Some(HashAlgorithm::Sha256));
-    let mut hashes = engine.manager.take_file_hash_rx().unwrap();
     let dir = work.0.join("default");
     let target = dir.join("replaced.bin");
     assert_eq!(DIFFERENT.len(), DATA.len());
@@ -1772,13 +1777,13 @@ async fn refined_http_output_cannot_be_reused_during_plugin_finalize() {
         false,
     )
     .await;
-    let downloaded = completed(&mut engine, &mut done, &http).await;
+    let downloaded = completed(&mut engine, &http).await;
     assert!(!downloaded.duplicate_download);
     assert_eq!(path(&downloaded), requested.join("incoming.bin"));
     assert_eq!(tokio::fs::read(path(&downloaded)).await.unwrap(), DATA);
 
     release.send_replace(true);
-    let finished = completed(&mut engine, &mut done, &publisher).await;
+    let finished = completed(&mut engine, &publisher).await;
     assert_eq!(path(&finished), target);
     assert!(!finished.duplicate_download);
     let expected_hash = format!("sha256={:x}", Sha256::digest(DIFFERENT));
@@ -1786,19 +1791,15 @@ async fn refined_http_output_cannot_be_reused_during_plugin_finalize() {
     assert!(!refined.exists());
     assert_eq!(tokio::fs::read(&target).await.unwrap(), DIFFERENT);
 
-    let outcome = tokio::time::timeout(Duration::from_secs(5), hashes.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let hash = engine.manager.commit_file_hash(outcome).await.unwrap();
-    assert_eq!(hash.file_hash, expected_hash);
+    let hash = published_hash(&mut engine, &mut hashes, &publisher).await;
+    assert_eq!(hash, expected_hash);
     let persisted = engine
         .db
         .load_task_by_id(&publisher)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(persisted.file_hash, hash.file_hash);
+    assert_eq!(persisted.file_hash, hash);
 
     // A same-name replacement must retain the digest verified for this file.
     engine.manager.delete_task(&http, true).await.unwrap();
@@ -1812,7 +1813,7 @@ async fn refined_http_output_cannot_be_reused_during_plugin_finalize() {
         false,
     )
     .await;
-    let unchanged = completed(&mut engine, &mut done, &unchanged).await;
+    let unchanged = completed(&mut engine, &unchanged).await;
     assert!(plugin_gate.requests() > before);
     assert_eq!(path(&unchanged), dir.join("unchanged.pdf"));
     assert_eq!(unchanged.file_hash, checksum());

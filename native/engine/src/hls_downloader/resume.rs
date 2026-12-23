@@ -13,6 +13,32 @@ use super::{
 use crate::db::Db;
 
 const VERSION: &str = "vod1|";
+/// 直播录制检查点的标识。流结束后清单只剩最后一个窗口,不能当点播前缀校验。
+const LIVE: &str = "live1|";
+
+/// 直播检查点:`已录分片数:字节:下一个期望序号:live1|变体`。
+pub(super) fn format_live_checkpoint(
+    recorded: usize,
+    bytes: i64,
+    next_sequence: u64,
+    tag: Option<&str>,
+) -> String {
+    format!(
+        "{recorded}:{bytes}:{next_sequence}:{LIVE}{}",
+        tag.unwrap_or_default()
+    )
+}
+
+/// 检查点属于一次已录到内容的直播录制。
+pub(crate) fn has_live_recording(checkpoint: &str) -> bool {
+    let (recorded, bytes, _) = parse_resume_checkpoint(checkpoint);
+    recorded > 0
+        && bytes > 0
+        && checkpoint
+            .splitn(4, ':')
+            .nth(3)
+            .is_some_and(|tag| tag.starts_with(LIVE))
+}
 
 pub(super) fn has_vod_proof(checkpoint: &str) -> bool {
     checkpoint
@@ -34,7 +60,8 @@ pub(super) fn checkpoint_tag(checkpoint: &str) -> Option<&str> {
     if has_vod_proof(checkpoint) {
         return proof_fields(checkpoint).map(|(_, _, tag)| tag);
     }
-    checkpoint.splitn(4, ':').nth(3)
+    let tag = checkpoint.splitn(4, ':').nth(3)?;
+    Some(tag.strip_prefix(LIVE).unwrap_or(tag))
 }
 
 #[derive(Default)]

@@ -9,7 +9,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use reqwest::Client;
 
-use crate::downloader::{self, DownloadError};
+use crate::error::DownloadError;
 use crate::proxy_config::ProxyConfig;
 use crate::tls::HttpVersion;
 
@@ -68,7 +68,7 @@ pub(crate) fn lookup(
 }
 
 /// 取（或构建并缓存）client。构建在锁外进行；并发未命中时可能重复构建，后写者覆盖。
-/// `HttpVersion::Http1` 为普通下载 client，`Any` 见 [`downloader::build_http2_client`]。
+/// `HttpVersion::Http1` 为普通下载 client，`Any` 见 [`crate::http_client::build_http2_client`]。
 pub(crate) fn get(
     proxy: &ProxyConfig,
     user_agent: &str,
@@ -80,9 +80,11 @@ pub(crate) fn get(
     }
     let client = match http {
         HttpVersion::Http1 => {
-            downloader::build_client_with_tls_policy(proxy, user_agent, ignore_tls_errors)?
+            crate::http_client::build_client_with_tls_policy(proxy, user_agent, ignore_tls_errors)?
         }
-        HttpVersion::Any => downloader::build_http2_client(proxy, user_agent, ignore_tls_errors)?,
+        HttpVersion::Any => {
+            crate::http_client::build_http2_client(proxy, user_agent, ignore_tls_errors)?
+        }
     };
     let mut cache = lock();
     if cache.len() >= CLIENT_CACHE_CAP {

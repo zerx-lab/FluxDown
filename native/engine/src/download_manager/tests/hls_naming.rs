@@ -6,7 +6,8 @@ use tokio::net::TcpListener;
 
 use super::{FiletrackTestDir, sched_manager};
 use crate::db::Db;
-use crate::download_manager::{DownloadManager, FileExistsBehavior, NewTaskSpec};
+use crate::download_manager::{DownloadManager, NewTaskSpec};
+use crate::file_exists::FileExistsBehavior;
 
 const MEDIA: &str = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n\
     #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\nclip\n#EXT-X-ENDLIST\n";
@@ -78,8 +79,9 @@ async fn finish_download(manager: &mut DownloadManager, id: &str) {
             .await
             .unwrap()
             .unwrap();
-        manager.on_task_done(&done).await;
-        if done.task_id == id {
+        let last = done.task_id == id;
+        manager.on_task_done(done).await;
+        if last {
             break;
         }
     }

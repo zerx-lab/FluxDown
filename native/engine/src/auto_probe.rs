@@ -22,23 +22,26 @@
 //! 8305 建议上限，给已知可用路径充分机会）；无先验 → 1s；已知走不通 → 0。
 //! 只在 GET 类请求上竞速：POST 等有副作用的请求不得经两条路径重放。
 
+use crate::job::PathSignal;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use reqwest::Client;
 
-use crate::auto_proxy::{AutoProxyCtx, PathCandidate, RoutePath, UrlReplaySafety, route};
-use crate::downloader::{
-    DownloadError, DownloadParams, FileInfo, PreprobedInfo, ProbeKind, RequestSpec,
-    adapt_probe_request,
-};
+use crate::auto_proxy::{AutoProxyCtx, PathCandidate, UrlReplaySafety};
+use crate::error::DownloadError;
 use crate::events::EngineEvent;
+use crate::http_exchange::adapt_probe_request;
+use crate::job::{DownloadParams, FileInfo, PreprobedInfo, ProbeKind};
 use crate::logger::log_info;
 use crate::proxy_config::ProxyConfig;
+use crate::request_spec::RequestSpec;
+use crate::route;
+use crate::route::RoutePath;
 
 /// 起飞路径近期被验证过时的错峰延迟。
 const STAGGER_PROVEN: Duration = Duration::from_secs(2);
@@ -111,28 +114,6 @@ struct RaceOutcome {
     /// 断在传输层的腿序号。
     failed: Vec<usize>,
     cancelled: bool,
-}
-
-/// 起飞路径探测的进展信号：探测阶梯（[`adapt_probe_request`]）每轮失败后
-/// 上报一次。断在传输层 → 竞速立即放出备选路径；拿到服务器应答（HTTP 层
-/// 失败，阶梯会换请求头重试）→ 链路可达，撤销错峰计时，不再因「慢」竞速。
-#[derive(Default)]
-pub(crate) struct PathSignal {
-    notify: tokio::sync::Notify,
-    answered: AtomicBool,
-    transport_failed: AtomicBool,
-}
-
-impl PathSignal {
-    /// 记录一轮探测失败的类别并唤醒竞速。
-    pub(crate) fn observe(&self, error: &DownloadError) {
-        if crate::net_failure::classify_download_error(error).is_some() {
-            self.transport_failed.store(true, Ordering::Release);
-        } else {
-            self.answered.store(true, Ordering::Release);
-        }
-        self.notify.notify_one();
-    }
 }
 
 /// 错峰延迟（见模块文档）。
@@ -342,7 +323,7 @@ async fn run_race(params: &DownloadParams, ctx: &AutoProxyCtx, kind: ProbeKind) 
             launched = true;
             tcp_probe = None;
             for (offset, alt) in ctx.alternates.iter().enumerate() {
-                match crate::downloader::build_client_with_tls_policy(
+                match crate::http_client::build_client_with_tls_policy(
                     &alt.config,
                     &ctx.user_agent,
                     false,
@@ -499,7 +480,7 @@ async fn adopt_alternate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auto_proxy::CandidateSource;
+    use crate::route::CandidateSource;
 
     fn ctx(start: RoutePath, alternates: Vec<RoutePath>) -> AutoProxyCtx {
         AutoProxyCtx {
@@ -605,7 +586,7 @@ mod tests {
                 .await?;
         // 生产的起飞 client 在竞速前就已构建。用同一装配路径初始化共享根证书库，
         // 不把 nextest 独立进程首次读取系统证书的时间算进错峰断言。
-        params.client = crate::downloader::build_client(&params.proxy_config, "")?;
+        params.client = crate::http_client::build_client(&params.proxy_config, "")?;
         // 生产选起飞路径时已读取路由先验。测试直接组装 AutoProxyCtx，
         // 也在计时前填充网络快照，避免首次同步探测系统代理占用竞速时间。
         let _ = crate::route_health::path_prior(host, RoutePath::Direct);

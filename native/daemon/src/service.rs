@@ -34,6 +34,38 @@ use crate::selection::DaemonSelection;
 #[cfg(feature = "bt")]
 const SEED_LOCAL_TORRENT_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
+/// 写出 `.torrent`。内容必须是种子；已有文件只有是空的或本身是种子才覆盖：路径由客户端给出，
+/// 不能借此改写主机上的其他文件。
+#[cfg(feature = "bt")]
+async fn write_torrent_output(path: &std::path::Path, bytes: &[u8]) -> Result<(), RpcErrorObject> {
+    let is_torrent =
+        |bytes: &[u8]| fluxdown_engine::bt_local_seed::torrent_share(bytes, &[]).is_ok();
+    let failed = |error: std::io::Error| invalid_argument("torrentOutput", &error.to_string());
+    if !is_torrent(bytes) {
+        return Err(invalid_argument(
+            "torrentPath",
+            "torrentPath is not a valid .torrent file",
+        ));
+    }
+    match tokio::fs::metadata(path).await {
+        Ok(existing) => {
+            let replaceable = existing.is_file()
+                && (existing.len() == 0
+                    || (existing.len() <= SEED_LOCAL_TORRENT_MAX_BYTES
+                        && is_torrent(&tokio::fs::read(path).await.map_err(failed)?)));
+            if !replaceable {
+                return Err(invalid_argument(
+                    "torrentOutput",
+                    "torrentOutput already exists and is not a .torrent file",
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(failed(error)),
+    }
+    tokio::fs::write(path, bytes).await.map_err(failed)
+}
+
 /// `daemon.task.seedLocal` 的生成种子参数 → 引擎选项；不合法的字段在哈希之前就报出来。
 #[cfg(feature = "bt")]
 fn seed_local_build_options(
@@ -118,7 +150,7 @@ impl DaemonService {
         let egress = fluxdown_engine::egress::Egress::new(db.clone());
         #[cfg(feature = "plugins")]
         let egress = match &plugin_manager {
-            Some(manager) => egress.with_plugins(Arc::clone(manager)),
+            Some(manager) => egress.with_rewriter(manager.clone()),
             None => egress,
         };
         Self {
@@ -322,7 +354,7 @@ impl DaemonService {
                 let query = parse_params::<TaskActivityQuery>(params)?;
                 let page = self
                     .db
-                    .query_task_activity(&fluxdown_engine::task_activity::TaskActivityQuery {
+                    .query_task_activity(&fluxdown_engine::model::TaskActivityQuery {
                         task_id: query.task_id,
                         before_id: query.before_id,
                         after_id: query.after_id,
@@ -330,7 +362,7 @@ impl DaemonService {
                     })
                     .await
                     .map_err(|error| match error {
-                        fluxdown_engine::db::DbError::InvalidActivityQuery(message) => {
+                        fluxdown_engine::error::DbError::InvalidActivityQuery(message) => {
                             invalid_argument("params", message)
                         }
                         other => internal_error(other.to_string()),
@@ -1140,20 +1172,20 @@ impl DaemonService {
                     .map_err(|error| internal_error(format!("{error:#}")))?;
                 if let Some(rules) = params.rules {
                     map.insert(
-                        fluxdown_engine::proxy_rules::PROXY_RULES_KEY.to_owned(),
+                        fluxdown_engine::proxy_config::rules::PROXY_RULES_KEY.to_owned(),
                         rules,
                     );
                 }
                 let url = params.url;
                 let response = tokio::task::spawn_blocking(move || {
                     let raw = map
-                        .get(fluxdown_engine::proxy_rules::PROXY_RULES_KEY)
+                        .get(fluxdown_engine::proxy_config::rules::PROXY_RULES_KEY)
                         .map(String::as_str)
                         .unwrap_or_default();
-                    let issues = fluxdown_engine::proxy_rules::validate(raw);
+                    let issues = fluxdown_engine::proxy_config::rules::validate(raw);
                     let url = url.trim();
                     let explanation = (!url.is_empty()).then(|| {
-                        fluxdown_engine::proxy_rules::explain(
+                        fluxdown_engine::proxy_config::rules::explain(
                             &fluxdown_engine::proxy_config::ProxyConfig::from_config_map(&map),
                             url,
                         )
@@ -2555,9 +2587,7 @@ impl DaemonService {
             }
         };
         if !torrent_output.is_empty() {
-            tokio::fs::write(torrent_output, &torrent_bytes)
-                .await
-                .map_err(|error| invalid_argument("torrentOutput", &error.to_string()))?;
+            write_torrent_output(std::path::Path::new(torrent_output), &torrent_bytes).await?;
         }
         if params.create_only {
             return to_value(fluxdown_protocol::SeedLocalResultDto {
@@ -2770,7 +2800,7 @@ impl DaemonService {
             ignore_tls_errors: request.ignore_tls_errors,
             start_paused: request.start_paused,
             browser_source: request.browser_source.and_then(|source| {
-                fluxdown_engine::task_edit::BrowserSource::from_urls(
+                fluxdown_engine::model::BrowserSource::from_urls(
                     source.page_url.as_deref(),
                     source.first_url.as_deref(),
                 )
@@ -3613,7 +3643,7 @@ fn actor_error(error: ActorCallError) -> RpcErrorObject {
         }
         ActorCallError::Operation(ActorError::BrowserRequestRequired) => {
             RpcErrorObject::application(
-                fluxdown_engine::downloader::POST_ONLY_RESUME_MESSAGE,
+                fluxdown_engine::error::POST_ONLY_RESUME_MESSAGE,
                 RpcErrorData::new(ApplicationErrorCode::Conflict, false)
                     .with_reason(fluxdown_protocol::ErrorReason::BrowserRequestRequired),
             )
@@ -3698,7 +3728,7 @@ fn plugin_package_error(
     let mut data = RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
         .with_reason(fluxdown_protocol::ErrorReason::PluginPackageInvalid);
     data.field = field.map(str::to_owned);
-    data.plugin_detail = fluxdown_engine::plugin::PluginFailureDiagnostic::from_error(error)
+    data.plugin_detail = fluxdown_engine::model::PluginFailureDiagnostic::from_error(error)
         .map(fluxdown_engine_protocol::plugin_failure_detail_to_dto);
     RpcErrorObject::application("invalid plugin package", data)
 }
@@ -4404,7 +4434,8 @@ mod tests {
 
     #[tokio::test]
     async fn redownload_projection_preserves_name_intent_without_loading_credentials() {
-        use fluxdown_engine::{db::NewTaskRow, task_edit::BrowserSource};
+        use fluxdown_engine::db::NewTaskRow;
+        use fluxdown_engine::model::BrowserSource;
         use fluxdown_protocol::method;
 
         let dir =
@@ -4557,6 +4588,35 @@ mod tests {
         tokio::fs::remove_dir_all(&dir)
             .await
             .expect("remove proxy route dir");
+    }
+
+    /// 写出种子的路径来自客户端：不是种子的内容不写，不是种子的已有文件不覆盖。
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn torrent_output_never_replaces_other_files() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("fluxdown_torrent_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let content = dir.join("data.bin");
+        std::fs::write(&content, b"content")?;
+        let torrent = fluxdown_engine::bt_local_seed::build_torrent(&content, &Default::default())
+            .await
+            .map_err(|error| error.to_string())?;
+        let write = async |name: &str, bytes: &[u8]| {
+            super::write_torrent_output(&dir.join(name), bytes)
+                .await
+                .is_ok()
+        };
+
+        assert!(!write("new.torrent", b"not a torrent").await);
+        assert!(!dir.join("new.torrent").exists());
+        assert!(!write("data.bin", &torrent).await);
+        assert_eq!(std::fs::read(&content)?, b"content");
+        for _ in 0..2 {
+            assert!(write("new.torrent", &torrent).await);
+        }
+        assert_eq!(std::fs::read(dir.join("new.torrent"))?, torrent);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[tokio::test]

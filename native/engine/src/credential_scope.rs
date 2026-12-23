@@ -106,7 +106,7 @@ pub(crate) fn same_origin(a: &Url, b: &Url) -> bool {
 
 /// 名为 `name` 的凭据类请求头（只受同源约束，不随 Cookie 作用域放宽）。
 pub fn is_authorization_header(name: &str) -> bool {
-    !name.eq_ignore_ascii_case("cookie") && crate::task_edit::secret_header(name)
+    !name.eq_ignore_ascii_case("cookie") && secret_header(name)
 }
 
 fn cookie_name(pair: &str) -> &str {
@@ -141,6 +141,36 @@ pub fn merge_cookies<'a>(captured: &'a str, learned: Option<&str>) -> Cow<'a, st
         merged.push_str(pair);
     }
     Cow::Owned(merged)
+}
+
+pub(crate) fn site_key_for_url(url: &reqwest::Url) -> Option<String> {
+    let scheme = url.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+pub(crate) fn secret_header(name: &str) -> bool {
+    [
+        "authorization",
+        "cookie",
+        "token",
+        "secret",
+        "password",
+        "api-key",
+        "api_key",
+    ]
+    .iter()
+    .any(|part| {
+        name.as_bytes()
+            .windows(part.len())
+            .any(|bytes| bytes.eq_ignore_ascii_case(part.as_bytes()))
+    })
 }
 
 #[cfg(test)]

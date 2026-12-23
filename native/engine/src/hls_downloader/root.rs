@@ -182,7 +182,7 @@ async fn inspect_replacement(mut resp: reqwest::Response) -> Result<Replacement,
     };
     if resp.status() != reqwest::StatusCode::OK
         || resp.headers().contains_key(reqwest::header::CONTENT_RANGE)
-        || crate::downloader::detect_content_encoding(resp.headers()).is_some()
+        || crate::http_resume::detect_content_encoding(resp.headers()).is_some()
     {
         return Err(invalid());
     }

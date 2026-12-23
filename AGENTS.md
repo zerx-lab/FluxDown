@@ -36,7 +36,7 @@
 |契约|位置|
 |---|---|
 |设置键|`native/protocol/src/{daemon_config,settings}.rs` 的规范目录；下载设置存引擎 `db.rs` 的 `config` 表，客户端偏好由 agent 管理|
-|DB schema|`native/engine/src/db.rs`：`SQLITE_SCHEMA` + `POSTGRES_SCHEMA` + `add_column_if_missing`|
+|DB schema|`native/engine/src/db/schema.rs`：`SQLITE_SCHEMA` + `POSTGRES_SCHEMA` + `add_column_if_missing`|
 |HTTP 契约|`native/protocol/src/`（wire，camelCase）+ `native/api/src/routes.rs`；规范文件 `website-v2/public/openapi.json`|
 |本机服务协议 / daemon 双向鉴权|`native/protocol/src/{rpc,handshake}.rs`：角色、版本、挑战应答与会话 HTTP 凭据；daemon 保留旧 agent 静态 Bearer 兼容，新 agent 不发送长期密钥|
 |本机端点 / 启动失败记录|`native/protocol/src/local_service.rs`：`gateway-endpoint.json`、`daemon-endpoint.json`（各与对应 token 同目录）、`agent-startup-failure.json`|
@@ -124,7 +124,9 @@ cd mobile/FluxDown && xcodebuild build -project FluxDown.xcodeproj -scheme FluxD
 - **headless Web UI 编译期内嵌**（`web-ui` feature，`FLUXDOWN_EMBED_WEBROOT` 缺省 `web/dist`）：改前端必须先 `cd web && bun run build` 再重编 agent；Vite 别名引用 `assets/i18n` 与 `website-v2/src/lib/gpui-theme`，打包上下文须包含两处。
 
 **运行期不变式**
-- 持有引擎的宿主 actor **必须** drain `resolve_rx` 与 `plugin_retry_rx`，否则命中 resolver 的下载永久挂起。
+- 宿主只驱动一个循环：`Engine::start` → `next` / `handle` → `stop`（`engine/src/event_loop.rs`）。`next` 可取消，放进宿主 `select!`；`handle` 写库，**不得**放进会被取消的分支。引擎不再向外交出内部通道，新增通道只改 `event_loop.rs`。
+- 下载终态（状态 3 / 4）只由 actor 经 `download_manager/settle.rs` 提交；worker 只返回 `WorkerOutcome`。同一任务最多一个 writer，由 `run_registry.rs` 保证。
+- 引擎顶层模块按层依赖，`task check:engine-layers`（接入 CI）拒绝向上依赖与同层环；新增顶层模块在 `scripts/check-engine-layers.ts` 登记层级。
 - pg 字节列必须 `BIGINT`（`INTEGER` >2GB 静默截断）；新表同时进 `SQLITE_SCHEMA` + `POSTGRES_SCHEMA` + 迁移。
 - 每个 console 子进程 spawn 都包 `proc::no_console_window`（Windows 闪黑窗）。
 - **anyhow 错误一律 `{e:#}`**：`{e}` 吞掉根因（BT `dht.json` 撞 Windows 端口排除区间致全部 BT 任务失败就是这么被吞的）。
@@ -189,5 +191,5 @@ cd mobile/FluxDown && xcodebuild build -project FluxDown.xcodeproj -scheme FluxD
 - 复用已有 trait / error 类型；单文件 >600 行考虑拆分，单函数 >80 行需说明。
 - **一个 crate 只有一个集成测试二进制**：`tests/<名>/main.rs` + 按领域分模块，不新建 `tests/*.rs`；feature 门控模块文件头写 `#![cfg(feature = "…")]`。
 - **并行子代理**：子代理只跑自己改动 crate 的精准命令（`cargo check|clippy|nextest run -p <crate>`）；全量 clippy、无 `-p` 的构建 / 测试、gradlew / xcodebuild / `build-core.sh` 由主会话或 `build-verifier` 串行跑一次（`guard.ts` 强制），子代理在报告里写明需要跑的命令。
-- **高风险路径（主会话实现，不派 `task` 任务）**：`native/engine/src/{download_manager,bt_downloader,downloader,db}.rs`、`native/{protocol,daemon}/**`、`native/agent/src/{server_mode,egress}.rs` 与鉴权 / 凭据代码、`installer/**`。
+- **高风险路径（主会话实现，不派 `task` 任务）**：`native/engine/src/{download_manager,bt_downloader,downloader,db}{.rs,/**}`、`native/engine/src/event_loop.rs`、`native/{protocol,daemon}/**`、`native/agent/src/{server_mode,egress}.rs` 与鉴权 / 凭据代码、`installer/**`。
 - 查文档：`cargo path <crate>` 本地源码 > docs.rs > web 搜索。新增 / 改 public API、trait、error 类型、unsafe / FFI / 性能关键路径、新增 crate、写 doc comment 前先读 `rust-router` skill；本机未安装时按本节、§4、`rule://dependency-policy` 和 `rule://no-unsafe-in-rust` 核对。

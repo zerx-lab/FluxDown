@@ -165,6 +165,54 @@ fn progress_event(task: usize, downloaded: i64) -> DaemonEvent {
     })
 }
 
+/// 停机时还有没传完的请求：到时限就退出，不等客户端。
+#[tokio::test]
+async fn an_unfinished_request_does_not_hold_the_shutdown() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory =
+        std::env::temp_dir().join(format!("fluxdown-http-drain-{}", uuid::Uuid::new_v4()));
+    let db = fluxdown_engine::db::Db::connect("sqlite::memory:").await?;
+    let events = crate::event_hub::DaemonEventHub::new(DaemonSnapshot::default(), 16);
+    let selections = crate::selection::DaemonSelection::new(events.clone());
+    let blobs = Arc::new(crate::blob_store::BlobStore::open(directory.join("blobs")).await?);
+    let (actor, _commands) = DaemonActorHandle::test_channel();
+    let service = Arc::new(crate::service::DaemonService::new(
+        crate::service_hello("drain-test", Vec::new()),
+        events,
+        selections,
+        blobs,
+        actor,
+        db,
+        directory.clone(),
+        #[cfg(feature = "plugins")]
+        None,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let cancel = CancellationToken::new();
+    let server = tokio::spawn(super::serve(
+        listener,
+        service,
+        "test-token".into(),
+        cancel.clone(),
+    ));
+    let mut socket = TcpStream::connect(address).await?;
+    // `100 Continue` 说明处理函数已经在读正文，请求确实在途。
+    socket
+        .write_all(
+            b"POST /blobs/torrents HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-token\r\nExpect: 100-continue\r\nContent-Length: 1000\r\n\r\n",
+        )
+        .await?;
+    let mut head = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut head)).await??;
+    assert_eq!(&head, b"HTTP/1.1 100");
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), server).await???;
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
 /// 慢消费者（握手后一直不读套接字）在进度风暴下不会被 4009 断开：转发器及时接收广播并合并，
 /// 恢复读取后收到的帧链按 `judge_frame` 无缺口地追到最后一帧。
 #[tokio::test]

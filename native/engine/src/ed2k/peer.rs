@@ -20,7 +20,6 @@ use tokio::net::TcpStream;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
-use crate::downloader::DownloadError;
 use crate::ed2k::Ed2kBlockError;
 use crate::ed2k::hash::{self, BLOCK_SIZE};
 use crate::ed2k::proto::{
@@ -30,6 +29,7 @@ use crate::ed2k::proto::{
 };
 use crate::ed2k::server::PeerAddr;
 use crate::ed2k::status::{PeerInfo, PeerLive};
+use crate::error::DownloadError;
 use crate::speed_limiter::SpeedLimiter;
 use crate::transfer_activity::TransferTracker;
 
@@ -293,7 +293,7 @@ impl PeerSession {
             .write(true)
             .open(dest)
             .await
-            .map_err(DownloadError::Io)?;
+            .map_err(DownloadError::LocalFile)?;
 
         // --- 分片请求循环 ---
         // received：已收且落盘的区间（相对块起点，半开），合并去重。
@@ -416,7 +416,7 @@ impl PeerSession {
         }
 
         // --- 落盘 flush + 整块 MD4 ---
-        file.flush().await.map_err(DownloadError::Io)?;
+        file.flush().await.map_err(DownloadError::LocalFile)?;
         let buf = std::mem::take(&mut hasher_buf);
         let md4 = tokio::task::spawn_blocking(move || hash::hash_part(&buf))
             .await
@@ -437,7 +437,7 @@ const MISCOPTIONS2_LARGE_FILES: u32 = 1 << 4;
 /// port(2) + tagCount(4) + tags + serverIP(4) + serverPort(2)`。
 /// 未声明 LargeFiles 位的客户端会被 eMule 系对端视为不支持 >4GB 文件，
 /// 对 `OP_REQUESTFILENAME` 直接静默不回包。
-fn build_hello_payload() -> Vec<u8> {
+pub(super) fn build_hello_payload() -> Vec<u8> {
     let user_hash = crate::ed2k::identity::user_hash();
     // 能力 tag：名称 + eDonkey 版本 + eMule 版本（aMule 软件 id 3）+ MISCOPTIONS2。
     let name_tag = encode_peer_string_tag(0x01, "FluxDown");
@@ -852,8 +852,10 @@ async fn accept_part(
     // seek + write 落盘（绝对偏移）。
     file.seek(std::io::SeekFrom::Start(start))
         .await
-        .map_err(DownloadError::Io)?;
-    file.write_all(data).await.map_err(DownloadError::Io)?;
+        .map_err(DownloadError::LocalFile)?;
+    file.write_all(data)
+        .await
+        .map_err(DownloadError::LocalFile)?;
 
     // 写入块内缓冲（用于整块 MD4）。相对块起点。
     let rel = (start - block_start) as usize;
@@ -892,11 +894,9 @@ async fn wait_for_accept(stream: &mut TcpStream, live: &PeerLive) -> Result<(), 
         if remaining.is_zero() {
             return Err(DownloadError::Ed2k("queue timeout".into()));
         }
-        let frame = tokio::time::timeout(
-            remaining.min(PEER_STALL_TIMEOUT),
-            proto::read_frame(stream, MAX_PEER_FRAME),
-        )
-        .await;
+        // 对端排队时本来就会长时间不发数据，不套用传输中的停滞超时。
+        let frame =
+            tokio::time::timeout(remaining, proto::read_frame(stream, MAX_PEER_FRAME)).await;
         match frame {
             Ok(Ok((proto_byte, opcode, payload))) => {
                 match proto::dispatch(proto_byte, opcode, &payload, false)? {

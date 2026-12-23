@@ -325,6 +325,13 @@ impl PreparedCall {
         method::is_slow_daemon_method(&self.request.method)
     }
 
+    /// 是否不占慢调用名额。浏览器归档的文件已经下完，名额占满时被拒会把任务记为失败；
+    /// 每条 NMH 连接同时最多一个归档，并发自然有界。
+    #[must_use]
+    pub fn is_uncapped(&self) -> bool {
+        self.request.method == method::DAEMON_TASK_BROWSER_COMPLETE
+    }
+
     /// 是否可经 `system.cancel` 中止（[`method::CANCELLABLE_DAEMON_METHODS`]）。
     #[must_use]
     pub fn is_cancellable(&self) -> bool {
@@ -518,6 +525,18 @@ impl SlowCalls {
         self.tasks.is_empty()
     }
 
+    /// 后台执行 `call`，不检查在途上限（见 [`PreparedCall::is_uncapped`]）。
+    pub fn spawn_uncapped<F>(&mut self, id: RequestId, cancellable: bool, call: F)
+    where
+        F: Future<Output = RpcResponse> + Send + 'static,
+    {
+        let handle = self.tasks.spawn(call);
+        self.ids.insert(handle.id(), id.clone());
+        if cancellable {
+            self.handles.insert(id, handle);
+        }
+    }
+
     /// 后台执行 `call`；在途数已达上限时返回应立即回给客户端的拒绝响应。`cancellable` 的调用
     /// 可经 [`Self::cancel`] 单独中止，其余只随连接断开中止。
     pub fn spawn<F>(
@@ -538,11 +557,7 @@ impl SlowCalls {
                 ),
             )));
         }
-        let handle = self.tasks.spawn(call);
-        self.ids.insert(handle.id(), id.clone());
-        if cancellable {
-            self.handles.insert(id, handle);
-        }
+        self.spawn_uncapped(id, cancellable, call);
         Ok(())
     }
 
@@ -967,6 +982,13 @@ mod tests {
         let data = failure.error.data.expect("error data");
         assert_eq!(data.code, ApplicationErrorCode::Unavailable);
         assert!(data.retryable);
+        // 名额占满时，不占名额的调用照常执行。
+        slow.spawn_uncapped(RequestId::Integer(5), false, async { success(5) });
+        let uncapped = tokio::time::timeout(Duration::from_secs(2), slow.next())
+            .await
+            .expect("uncapped call runs")
+            .expect("response");
+        assert_eq!(response_id(&uncapped), Some(RequestId::Integer(5)));
 
         for release in releases {
             release

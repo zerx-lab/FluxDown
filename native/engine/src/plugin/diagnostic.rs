@@ -1,23 +1,6 @@
 use super::{manifest::is_safe_relative_path, runtime::PluginError};
-
-/// Public-safe plugin failure category. Original exception and parser text stays in logs.
-#[derive(Debug, Clone)]
-pub enum PluginFailureDiagnostic {
-    ManifestUnreadable,
-    ManifestUnknownField,
-    ManifestJsonInvalid,
-    ManifestIdentityInvalid,
-    ManifestNameMissing,
-    ManifestVersionInvalid,
-    ManifestMinAppVersionInvalid,
-    ManifestUnknownPermission,
-    ManifestAuthPermissionMissing,
-    ScriptCompileFailed,
-    ScriptCompileFailedAt { line: u32, column: u32 },
-    MissingFile { path: String },
-    LoadFailed,
-    NotDevPlugin,
-}
+#[cfg(feature = "plugins")]
+use crate::model::PluginFailureDiagnostic;
 
 impl PluginFailureDiagnostic {
     #[must_use]

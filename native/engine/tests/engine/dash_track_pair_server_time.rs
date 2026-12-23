@@ -12,9 +12,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fluxdown_engine::db::Db;
-use fluxdown_engine::downloader::{DownloadParams, ProgressUpdate, RequestSpec, build_client};
 use fluxdown_engine::events::{EngineEvent, EventSink};
+use fluxdown_engine::http_client::build_client;
+use fluxdown_engine::job::{DownloadParams, ProgressUpdate};
 use fluxdown_engine::proxy_config::ProxyConfig;
+use fluxdown_engine::request_spec::RequestSpec;
 use fluxdown_engine::speed_limiter::SpeedLimiter;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -129,7 +131,7 @@ async fn run_pair(use_server_time: bool, tag: &str) -> (PathBuf, PathBuf, PathBu
         preprobed: None,
         interceptor: fluxdown_engine::intercept::noop(),
         connection_cap: 0,
-        run_meta: fluxdown_engine::intercept::RunMeta::default(),
+        run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
         task_id: "tp".to_string(),
@@ -141,7 +143,7 @@ async fn run_pair(use_server_time: bool, tag: &str) -> (PathBuf, PathBuf, PathBu
         range_verified: true,
         db: db.clone(),
         client: build_client(&ProxyConfig::default(), "FluxDownRealTest/1.0").expect("client"),
-        progress_tx: tx,
+        progress_tx: tx.into(),
         cancel_token: CancellationToken::new(),
         sink: Arc::new(NoopTestSink),
         cookies: String::new(),

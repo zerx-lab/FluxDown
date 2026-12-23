@@ -57,9 +57,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::auto_proxy::{CandidateSource, RoutePath};
 use crate::db::Db;
 use crate::logger::log_info;
+use crate::route::{CandidateSource, RoutePath};
 
 /// config 表 key。
 const ROUTE_CONFIG_KEY: &str = "auto_route_health";
@@ -464,7 +464,7 @@ fn compute_snapshot() -> NetSnapshot {
     let Some(lan) = lan_ip() else {
         return NetSnapshot::default();
     };
-    let sys = crate::proxy_config::detect_auto_system_proxy()
+    let sys = crate::pac::detect_auto_system_proxy()
         .map(|p| system_endpoint_of(&format!("{}:{}", p.host, p.port)))
         .unwrap_or_default();
     NetSnapshot {

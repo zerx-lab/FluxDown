@@ -77,7 +77,7 @@ async fn verified_payloads_follow_plugin_resolvers_with_original_fallback() {
         write_plugin(&src, identity, pattern, script).await;
         pm.install_from_dir(&src).await.expect("install");
     }
-    let egress = Egress::new(engine.db.clone()).with_plugins(pm);
+    let egress = Egress::new(engine.db.clone()).with_rewriter(pm);
 
     let source = "https://secure.origin.test/releases/a.bin";
     let route = egress.route_verified(source).await;

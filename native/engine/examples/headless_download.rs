@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use fluxdown_engine::bt_config::BtConfig;
 use fluxdown_engine::proxy_config::ProxyConfig;
-use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
+use fluxdown_engine::{Engine, EngineConfig, LoopOptions, NoopSelection, NoopSink};
 
 /// 固定内容,便于校验下载结果字节完全一致。
 const FILE_BODY: &[u8] = b"fluxdown-engine headless download example payload\n";
@@ -102,10 +102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
 
-    let mut done_rx = engine
-        .manager
-        .take_done_rx()
-        .ok_or("take_done_rx should return Some on first call")?;
+    engine.start(LoopOptions::ONE_SHOT).await;
 
     engine
         .manager
@@ -119,11 +116,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
 
     // 等待任务完成通知(带超时,避免示例在 CI 中意外挂起)。
-    let done = tokio::time::timeout(Duration::from_secs(10), done_rx.recv())
+    let finished = async {
+        loop {
+            let wake = engine.next().await;
+            if engine.handle(wake).await.finished.is_some() {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), finished)
         .await
-        .map_err(|_| "timed out waiting for download to complete")?
-        .ok_or("done channel closed unexpectedly")?;
-    engine.manager.on_task_done(&done).await;
+        .map_err(|_| "timed out waiting for download to complete")?;
+    let report = engine.stop().await;
+    if !report.errors.is_empty() {
+        return Err(report.errors.join("; ").into());
+    }
 
     let dest = work_dir.join("payload.bin");
     let downloaded = tokio::fs::read(&dest).await?;

@@ -18,12 +18,12 @@ use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 use url::{Host, Url};
 
-use crate::auto_proxy::route;
 use crate::logger::log_info;
 use crate::proxy_config::{
     ProxyConfig, ProxyMode, detect_system_proxy, host_matches_no_proxy, is_loopback_bypassed,
     proxy_bypass_list, system_pac_url,
 };
+use crate::route;
 
 /// daemon 配置键。
 pub const PROXY_RULES_KEY: &str = "proxy_rules";
@@ -468,6 +468,13 @@ impl ProxyRuleSet {
 
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    /// 有规则的出口取自系统代理。
+    pub(crate) fn uses_system_proxy(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| matches!(rule.egress, RuleEgress::System))
     }
 
     /// 启用且有效的规则条数。

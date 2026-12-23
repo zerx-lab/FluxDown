@@ -6,9 +6,12 @@ use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ActiveTaskEntry, BtConfig, Db, DownloadManager, DownloadManagerConfig, EngineEvent, EventSink,
-    MAIN_QUEUE_ID, NewTaskSpec, ProxyConfig, TaskDone, TaskDonePhase,
+    BtConfig, Db, DownloadManager, DownloadManagerConfig, EngineEvent, EventSink, NewTaskSpec,
+    ProxyConfig, TaskDone, TaskDonePhase,
 };
+use crate::download_manager::run_registry::ActiveRun;
+use crate::downloader::outcome::WorkerOutcome;
+use crate::model::MAIN_QUEUE_ID;
 use crate::pac_route::PacRouting;
 use crate::protocol_proxy::DownloadProtocol;
 
@@ -95,7 +98,7 @@ async fn unmatched_url_in_auto_mode_keeps_the_auto_decision_and_has_no_base_rule
             None,
         )
         .expect("task egress");
-    assert!(!crate::auto_proxy::route::is_rule_label(egress.route));
+    assert!(!crate::route::is_rule_label(egress.route));
     let router = egress.router.expect("router");
     assert_eq!(router.base_rule(), None);
     assert_eq!(egress.pac, PacRouting::Auto);
@@ -115,7 +118,7 @@ async fn task_level_proxy_ignores_rules_entirely() {
         )
         .expect("task egress");
     assert!(egress.router.is_none());
-    assert_eq!(egress.route, crate::auto_proxy::route::TASK_DIRECT);
+    assert_eq!(egress.route, crate::route::TASK_DIRECT);
 }
 
 #[tokio::test]
@@ -186,9 +189,10 @@ async fn failover_pending_after_transport_error(auto_route: &str, override_url: 
     db.set_task_auto_route(&id, auto_route)
         .await
         .expect("route label");
-    manager.active_tasks.insert(
+    manager.runs.insert_active(
         id.clone(),
-        ActiveTaskEntry {
+        ActiveRun {
+            awaiting_decision: false,
             hls_discard: None,
             token: CancellationToken::new(),
             generation: 1,
@@ -200,13 +204,13 @@ async fn failover_pending_after_transport_error(auto_route: &str, override_url: 
         },
     );
     manager
-        .handle_task_done(&TaskDone {
+        .handle_task_done(TaskDone {
             task_id: id.clone(),
             generation: 1,
-            phase: TaskDonePhase::Finished,
+            phase: TaskDonePhase::Finished(WorkerOutcome::Committed(None)),
         })
         .await;
-    manager.auto_failover_pending.contains_key(&id)
+    manager.retry.failover(&id).is_some()
 }
 
 #[tokio::test]

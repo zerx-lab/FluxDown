@@ -1247,10 +1247,10 @@ impl DownloadStrings {
     }
 }
 
-/// 镜像引擎 `native/engine/src/downloader.rs` 的 `POST_ONLY_ENDPOINT_MESSAGE`；改动须同步。
+/// 镜像引擎 `native/engine/src/http_exchange.rs` 的 `POST_ONLY_ENDPOINT_MESSAGE`；改动须同步。
 const POST_ONLY_ENDPOINT_MESSAGE: &str =
     "This link only accepts POST requests (HTTP 405); start the download from the browser";
-/// 镜像引擎 `native/engine/src/downloader.rs` 的 `POST_ONLY_RESUME_MESSAGE`；改动须同步。
+/// 镜像引擎 `native/engine/src/error.rs` 的 `POST_ONLY_RESUME_MESSAGE`；改动须同步。
 const POST_ONLY_RESUME_MESSAGE: &str = "This task was started by a browser POST request and cannot be resumed; start it again from the browser";
 /// 镜像引擎 `native/engine/src/downloader.rs` 的 `BROWSER_ONLY_RESUME_MESSAGE`；改动须同步。
 const BROWSER_ONLY_RESUME_MESSAGE: &str = "This task was started from a browser-only link (blob:/data:) and cannot be resumed; start it again from the browser";
