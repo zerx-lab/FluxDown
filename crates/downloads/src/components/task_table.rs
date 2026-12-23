@@ -689,6 +689,7 @@ pub(crate) enum MenuEntry {
     DeleteWithFiles,
     /// 在主窗口停靠详情面板中查看（独立窗口经面板头部「在独立窗口打开」）。
     ShowDetail,
+    Diagnose,
     /// 插件贡献的命令（下标对应 [`DownloadView`] 上的插件命令列表）。
     Plugin(u16),
 }
@@ -754,6 +755,9 @@ fn context_menu_items(selection: &[TaskMenuFacts], torrent_import_enabled: bool)
     }
     if selection.iter().any(|task| task.is_local) {
         items.push(MenuEntry::ShowDetail);
+    }
+    if matches!(selection, [only] if only.is_local) {
+        items.push(MenuEntry::Diagnose);
     }
     items
 }
@@ -3236,6 +3240,9 @@ impl DownloadTableDelegate {
                 RowAction::Pause => (FluxIcon::Pause, self.strings.pause.clone()),
                 RowAction::Resume => (FluxIcon::Play, self.strings.resume.clone()),
                 RowAction::Retry => (FluxIcon::RotateCw, self.strings.resume.clone()),
+                RowAction::Diagnose => {
+                    (FluxIcon::Search, self.strings.download_diagnostics.clone())
+                }
                 RowAction::Open => (FluxIcon::ExternalLink, self.strings.open_file.clone()),
                 RowAction::Reveal => (FluxIcon::FolderOpen, self.strings.open_folder.clone()),
                 RowAction::Detail => (FluxIcon::PanelRight, self.strings.detail.clone()),
@@ -3255,11 +3262,13 @@ impl DownloadTableDelegate {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
-                    let key = key.clone();
-
                     let Ok(()) = host.update(cx, |view, cx| {
+                        if action == RowAction::Diagnose {
+                            view.diagnose_task(&key, window, cx);
+                            return;
+                        }
                         let Some(command) = action.command() else {
-                            view.show_row_detail(key, window, cx);
+                            view.show_row_detail(key.clone(), window, cx);
                             return;
                         };
                         let command = view
@@ -3538,6 +3547,22 @@ impl DownloadTableDelegate {
                 FluxIcon::PanelRight,
                 Box::new(crate::actions::ShowSelectedDetail),
             ),
+            MenuEntry::Diagnose => {
+                let (Some(host), [key @ RowKey::Local(_)]) = (self.host.clone(), selected) else {
+                    return menu;
+                };
+                // Bind the actual row, not the selection at the time the popup closes.
+                let key = key.clone();
+                menu.item(
+                    PopupMenuItem::new(self.strings.download_diagnostics.clone())
+                        .icon(FluxIcon::Search)
+                        .on_click(move |_, window, cx| {
+                            if let Some(host) = host.upgrade() {
+                                host.update(cx, |view, cx| view.diagnose_task(&key, window, cx));
+                            }
+                        }),
+                )
+            }
             MenuEntry::Plugin(index) => self.append_plugin_command(menu, index, selected),
         }
     }
@@ -4395,13 +4420,14 @@ impl SelectionTally {
     }
 }
 
-/// 行悬停操作；除「详情」外执行时映射为 [`ToolbarCommand`]，与工具栏 / 右键菜单同一命令路径。
+/// 行悬停操作；除导航外执行时映射为 [`ToolbarCommand`]，与工具栏 / 右键菜单同一命令路径。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowAction {
     Pause,
     Resume,
     /// 失败任务的「继续」，图标换成重试。
     Retry,
+    Diagnose,
     Open,
     Reveal,
     /// 在停靠面板中查看详情（与右键「详情」同一入口）。
@@ -4409,14 +4435,14 @@ pub(crate) enum RowAction {
 }
 
 impl RowAction {
-    /// 对应的工具栏命令；「详情」不是任务命令，返回 `None`。
+    /// 对应的工具栏命令；导航操作返回 `None`。
     fn command(self) -> Option<ToolbarCommand> {
         match self {
             Self::Pause => Some(ToolbarCommand::Pause),
             Self::Resume | Self::Retry => Some(ToolbarCommand::Resume),
             Self::Open => Some(ToolbarCommand::Open),
             Self::Reveal => Some(ToolbarCommand::Reveal),
-            Self::Detail => None,
+            Self::Detail | Self::Diagnose => None,
         }
     }
 
@@ -4425,7 +4451,7 @@ impl RowAction {
         match self {
             Self::Pause => Some(RemoteCommandAction::Pause),
             Self::Resume | Self::Retry => Some(RemoteCommandAction::Resume),
-            Self::Open | Self::Reveal | Self::Detail => None,
+            Self::Open | Self::Reveal | Self::Detail | Self::Diagnose => None,
         }
     }
 
@@ -4434,6 +4460,7 @@ impl RowAction {
             Self::Pause => "download-row-action-pause",
             Self::Resume => "download-row-action-resume",
             Self::Retry => "download-row-action-retry",
+            Self::Diagnose => "download-row-action-diagnose",
             Self::Open => "download-row-action-open",
             Self::Reveal => "download-row-action-reveal",
             Self::Detail => "download-row-action-detail",
@@ -4441,7 +4468,7 @@ impl RowAction {
     }
 }
 
-/// 行悬停操作集合：下载中 / 排队 → 暂停；暂停 → 继续；失败 → 重试；完成 → 打开
+/// 行悬停操作集合：下载中 / 排队 → 暂停；暂停 → 继续；本机失败 → 重试、诊断；完成 → 打开
 /// 文件（仅本地，且文件仍在下载目录）；做种中的完成任务先给「暂停」、做种已停止 / 达标的
 /// 先给「继续」；本地任务再加「在文件夹中显示」，`with_detail`
 /// 时最后加「详情」（远程任务没有本机详情）。远程任务只给可用操作：已结束的远程任务
@@ -4469,6 +4496,7 @@ pub(crate) fn row_actions(
     seeding
         .into_iter()
         .chain(primary)
+        .chain((is_local && task.state == TaskState::Failed).then_some(RowAction::Diagnose))
         .chain(is_local.then_some(RowAction::Reveal))
         .chain((is_local && with_detail).then_some(RowAction::Detail))
 }
@@ -8341,20 +8369,20 @@ mod tests {
         assert_eq!(actions(TaskState::Pending, false), [RowAction::Pause]);
         assert_eq!(
             actions(TaskState::Failed, true),
-            [RowAction::Retry, RowAction::Reveal]
+            [RowAction::Retry, RowAction::Diagnose, RowAction::Reveal]
         );
         // blob:/data: 浏览器本地链接无法由引擎重试：失败行不提供行内「重试」。
         let mut blob_failed = local_view(4, 0, false);
         blob_failed.url = "blob:https://app.example/1234".to_owned();
         assert_eq!(
             row_actions(&blob_failed, true, false).collect::<Vec<_>>(),
-            [RowAction::Reveal]
+            [RowAction::Diagnose, RowAction::Reveal]
         );
         let mut data_failed = local_view(4, 0, false);
         data_failed.url = "DATA:text/csv;base64,YSxi".to_owned();
         assert_eq!(
             row_actions(&data_failed, true, false).collect::<Vec<_>>(),
-            [RowAction::Reveal]
+            [RowAction::Diagnose, RowAction::Reveal]
         );
         assert_eq!(
             actions(TaskState::Completed, true),
@@ -8653,6 +8681,18 @@ mod context_menu_tests {
         remote_stopped.controllable = false;
         remote_stopped.can_resume_seeding = true;
         assert!(!resume_targets_only_seeds(&[remote_stopped]));
+    }
+
+    #[test]
+    fn diagnostics_never_use_a_cloud_projection_or_choose_between_multiple_tasks() {
+        let local = task(true, TaskState::Failed);
+        let remote = task(false, TaskState::Failed);
+        let queued = task(true, TaskState::Pending);
+        assert!(context_menu_items(&[local]).contains(&MenuEntry::Diagnose));
+        assert!(context_menu_items(&[queued]).contains(&MenuEntry::Diagnose));
+        assert!(!context_menu_items(&[remote]).contains(&MenuEntry::Diagnose));
+        assert!(!context_menu_items(&[local, queued]).contains(&MenuEntry::Diagnose));
+        assert!(!context_menu_items(&[remote, local]).contains(&MenuEntry::Diagnose));
     }
 
     #[test]

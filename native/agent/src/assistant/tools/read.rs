@@ -1,4 +1,4 @@
-//! 只读工具:应用 / 设置 / 运行时 / 网络 / 插件 / 组件 / 体检 / 网卡 / 测速。
+//! 只读工具:应用 / 设置 / 运行时 / 网络 / 插件 / 组件 / 体检 / 网卡。
 //!
 //! 每个函数对应云端目录里的一个客户端工具(注册表见 `mod.rs`):参数按目录 Schema 解析,多余字段
 //! 一律拒绝;结果是 JSON,脱敏、去主目录、截断由 `mod.rs` 统一收尾。这里仍按字段做最小化:
@@ -13,29 +13,23 @@
 //! - `fd_list_components`:`daemon.component.get` + `daemon.component.listVersions`;
 //! - `fd_run_diagnostics`:`agent.diagnostics.run`;
 //! - `fd_get_net_interfaces`:`daemon.net.interfaces`;
-//! - `fd_measure_routes`:`daemon.net.measureRoutes`。
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use fluxdown_protocol::net_diag::{
-    NET_MEASURE_MAX_CONNECTIONS, NET_MEASURE_MAX_MEGABYTES, NET_MEASURE_MAX_ROUTES,
-    NET_MEASURE_MAX_SECONDS, NET_MEASURE_MIN_SECONDS,
-};
 use fluxdown_protocol::proxy_rules::{parse_proxy_rules, proxy_display_endpoint};
 use fluxdown_protocol::{
     APP_VERSION, AgentPreferencesDto, ComponentKind, ComponentStatusDto, ComponentVersions,
     DAEMON_CONFIG_FIELDS, DaemonConfigSnapshot, DaemonRuntimeStatsDto, DiagnosticLevel,
-    DiagnosticsReportDto, NetInterfacesDto, NetMeasureParams, NetMeasureResultDto,
-    NetRouteMeasureDto, PROTOCOL_VERSION, PluginDto, QueueDto, SYNC_SETTING_SPECS, ServiceHello,
-    SettingOwner, SystemProxyDto, UpdateStatusDto, daemon_config_default, daemon_config_field,
-    method, setting_spec,
+    DiagnosticsReportDto, NetInterfacesDto, PROTOCOL_VERSION, PluginDto, QueueDto,
+    SYNC_SETTING_SPECS, ServiceHello, SettingOwner, SystemProxyDto, UpdateStatusDto,
+    daemon_config_default, daemon_config_field, method, setting_spec,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::output::{display_path, iso_millis, truncate_chars, url_host};
+use super::output::{display_path, iso_millis, truncate_chars};
 use super::settings::{denied_setting_reason, display_setting_value, wire_to_json};
 use super::tasks::{check_max, invalid};
 use super::{ToolContext, ToolError, expect_no_args, parse_args, to_json};
@@ -521,7 +515,7 @@ pub(super) async fn network_status(ctx: &ToolContext, args: Value) -> Result<Val
                 "state": to_json("cloud connection state", &cloud.state)?,
                 "lastError": cloud.last_error.as_deref().map_or(Value::Null, short_text),
             },
-            "note": "use fd_run_diagnostics for service / port / environment checks and fd_measure_routes for real throughput",
+            "note": "use fd_run_diagnostics for service / port / environment checks",
         },
     }))
 }
@@ -778,409 +772,11 @@ pub(super) async fn net_interfaces(ctx: &ToolContext, args: Value) -> Result<Val
     to_json("net interfaces", &interfaces)
 }
 
-// ───────────────────────── fd_measure_routes ─────────────────────────
-
-const MIB: u64 = 1024 * 1024;
-const MAX_MEASURE_TASK_ID_CHARS: usize = 128;
-const MAX_MEASURE_URL_CHARS: usize = 8192;
-const MAX_MEASURE_ROUTE_CHARS: usize = 300;
-/// 测速不得指向 FluxDown 自己的服务器:官网 / 下载分发 / FluxCloud 的域名(含全部子域)。
-const FLUXDOWN_DOMAINS: [&str; 3] = ["fluxdown.com", "fluxdown.zerx.dev", "zerx.dev"];
-/// 源站与运维服务器的 IP。
-const FLUXDOWN_IPS: [[u8; 4]; 2] = [[123, 57, 37, 142], [8, 216, 57, 80]];
-/// 阿里云 OSS 发布桶:`zerx-lab.oss-<region>[-internal | -accelerate].aliyuncs.com`。
-const FLUXDOWN_OSS_PREFIX: &str = "zerx-lab.oss-";
-const ALIYUN_SUFFIX: &str = ".aliyuncs.com";
-/// 123 云盘发布空间:直链形如 `<UID>.cdn.123clouddisk.cn`。
-const PAN123_UID: &str = "1860494902";
-const PAN123_SUFFIXES: [&str; 4] = [
-    ".123clouddisk.cn",
-    ".123clouddisk.com",
-    ".123pan.cn",
-    ".123pan.com",
-];
-/// `routes` 里的关键字路线;其余必须是不含凭据的代理 URL。
-const ROUTE_KEYWORDS: [&str; 4] = ["current", "direct", "system", "manual"];
-const ROUTE_PROXY_SCHEMES: [&str; 4] = ["http", "https", "socks5", "socks5h"];
-const MEASURE_URL_SCHEMES: [&str; 3] = ["http", "https", "ftp"];
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct MeasureArgs {
-    #[serde(default)]
-    pub(super) task_id: Option<String>,
-    #[serde(default)]
-    pub(super) url: Option<String>,
-    #[serde(default)]
-    pub(super) routes: Option<Vec<String>>,
-    #[serde(default)]
-    pub(super) connections: Option<u32>,
-    #[serde(default)]
-    pub(super) max_megabytes: Option<u32>,
-    #[serde(default)]
-    pub(super) max_seconds: Option<u32>,
-}
-
-/// 主机是否属于 FluxDown 自己的服务器(域名及子域、OSS 发布桶、源站 IP、123 云盘发布直链)。
-fn is_fluxdown_host(host: &str) -> bool {
-    let host = host
-        .trim_matches(['[', ']'])
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        let v4 = match ip {
-            std::net::IpAddr::V4(v4) => Some(v4),
-            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped(),
-        };
-        return v4.is_some_and(|v4| FLUXDOWN_IPS.contains(&v4.octets()));
-    }
-    if FLUXDOWN_DOMAINS
-        .iter()
-        .any(|own| host == *own || host.ends_with(&format!(".{own}")))
-    {
-        return true;
-    }
-    if host.starts_with(FLUXDOWN_OSS_PREFIX) && host.ends_with(ALIYUN_SUFFIX) {
-        return true;
-    }
-    PAN123_SUFFIXES.iter().any(|suffix| host.ends_with(suffix))
-        && host.split('.').any(|label| label.contains(PAN123_UID))
-}
-
-fn check_measure_url(url: &str) -> Result<(), ToolError> {
-    let parsed = reqwest::Url::parse(url).map_err(|_| invalid("url is not a valid URL"))?;
-    if !MEASURE_URL_SCHEMES.contains(&parsed.scheme()) {
-        return Err(invalid("url must be an http, https or ftp URL"));
-    }
-    match url_host(url) {
-        Some(host) if is_fluxdown_host(&host) => Err(ToolError::Refused(
-            "measuring FluxDown's own servers is not allowed".to_owned(),
-        )),
-        Some(_) => Ok(()),
-        None => Err(invalid("url has no host")),
-    }
-}
-
-fn check_route(route: &str) -> Result<(), ToolError> {
-    if route.is_empty() {
-        return Err(invalid("routes must not contain empty entries"));
-    }
-    check_max("routes[]", route, MAX_MEASURE_ROUTE_CHARS)?;
-    if ROUTE_KEYWORDS.contains(&route) {
-        return Ok(());
-    }
-    let parsed = reqwest::Url::parse(route).map_err(|_| {
-        invalid("each route must be 'current', 'direct', 'system', 'manual' or a proxy URL")
-    })?;
-    if !ROUTE_PROXY_SCHEMES.contains(&parsed.scheme()) || parsed.host_str().is_none() {
-        return Err(invalid(
-            "a proxy route must be an http, https, socks5 or socks5h URL with a host",
-        ));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(invalid("a proxy route must not contain credentials"));
-    }
-    Ok(())
-}
-
-fn check_range(field: &str, value: Option<u32>, min: u32, max: u32) -> Result<(), ToolError> {
-    match value {
-        Some(value) if !(min..=max).contains(&value) => {
-            Err(invalid(format!("{field} must be between {min} and {max}")))
-        }
-        _ => Ok(()),
-    }
-}
-
-/// 把参数映射成 `daemon.net.measureRoutes` 的参数:`taskId` 与 `url` 恰好给一个,其余按目录 Schema 校验。
-fn measure_params(args: MeasureArgs) -> Result<NetMeasureParams, ToolError> {
-    let MeasureArgs {
-        task_id,
-        url,
-        routes,
-        connections,
-        max_megabytes,
-        max_seconds,
-    } = args;
-    if task_id.is_some() == url.is_some() {
-        return Err(invalid("give exactly one of taskId / url"));
-    }
-    if let Some(task_id) = &task_id {
-        if task_id.is_empty() {
-            return Err(invalid("taskId must not be empty"));
-        }
-        check_max("taskId", task_id, MAX_MEASURE_TASK_ID_CHARS)?;
-    }
-    if let Some(url) = &url {
-        if url.is_empty() {
-            return Err(invalid("url must not be empty"));
-        }
-        check_max("url", url, MAX_MEASURE_URL_CHARS)?;
-        check_measure_url(url)?;
-    }
-    let routes = match routes {
-        None => Vec::new(),
-        Some(routes) if routes.is_empty() || routes.len() > NET_MEASURE_MAX_ROUTES => {
-            return Err(invalid(format!(
-                "routes must contain 1 to {NET_MEASURE_MAX_ROUTES} entries"
-            )));
-        }
-        Some(routes) => {
-            for route in &routes {
-                check_route(route)?;
-            }
-            routes
-        }
-    };
-    check_range("connections", connections, 1, NET_MEASURE_MAX_CONNECTIONS)?;
-    check_range("maxMegabytes", max_megabytes, 1, NET_MEASURE_MAX_MEGABYTES)?;
-    check_range(
-        "maxSeconds",
-        max_seconds,
-        NET_MEASURE_MIN_SECONDS,
-        NET_MEASURE_MAX_SECONDS,
-    )?;
-    Ok(NetMeasureParams {
-        task_id,
-        url,
-        routes,
-        connections,
-        max_megabytes,
-        max_seconds,
-    })
-}
-
-fn round2(value: f64) -> f64 {
-    (value * 100.0).round() / 100.0
-}
-
-/// 字节 / 秒 → Mbps(十进制,与运营商标称带宽同口径)。
-fn mbps(bytes_per_sec: u64) -> f64 {
-    round2(bytes_per_sec as f64 * 8.0 / 1_000_000.0)
-}
-
-fn route_report(route: &NetRouteMeasureDto) -> Value {
-    let per_connection: Vec<f64> = route
-        .per_connection_bytes_per_sec
-        .iter()
-        .copied()
-        .map(mbps)
-        .collect();
-    json!({
-        "route": route.route,
-        "egress": route.egress,
-        "routeLabel": text_or_null(&route.route_label),
-        "ok": route.ok,
-        "error": route.error.as_deref().map_or(Value::Null, short_text),
-        "httpStatus": route.http_status,
-        "timingTarget": text_or_null(&route.timing_target),
-        "dnsMs": route.dns_ms,
-        "connectMs": route.connect_ms,
-        "tlsMs": route.tls_ms,
-        "firstByteMs": route.first_byte_ms,
-        "rangeSupported": route.range_supported,
-        "totalBytes": route.total_bytes,
-        "bytes": route.bytes,
-        "seconds": round2(route.seconds),
-        "avgMbps": mbps(route.avg_bytes_per_sec),
-        "peakMbps": mbps(route.peak_bytes_per_sec),
-        "connectionsUsed": route.connections_used,
-        "perConnectionAvgMbps": per_connection,
-        "stoppedBy": text_or_null(&route.stopped_by),
-    })
-}
-
-fn measure_report(result: &NetMeasureResultDto) -> Value {
-    let routes: Vec<Value> = result.routes.iter().map(route_report).collect();
-    json!({
-        "source": {
-            "scheme": result.source.scheme,
-            "host": result.source.host,
-            "taskId": result.source.task_id,
-            "plannedConnections": result.source.connections,
-            "maxMegabytes": result.source.max_bytes / MIB,
-            "maxSeconds": result.source.max_seconds,
-        },
-        "routes": routes,
-    })
-}
-
-pub(super) async fn measure_routes(ctx: &ToolContext, args: Value) -> Result<Value, ToolError> {
-    let params = measure_params(parse_args(args)?)?;
-    // 按任务测速时,任务地址同样不得指向 FluxDown 自己的服务器。
-    if let Some(task_url) = params.task_id.as_deref().and_then(|id| {
-        ctx.inspect(|snapshot| snapshot.daemon.task(id).map(|task| task.url.clone()))
-    }) && url_host(&task_url).is_some_and(|host| is_fluxdown_host(&host))
-    {
-        return Err(ToolError::Refused(
-            "measuring FluxDown's own servers is not allowed".to_owned(),
-        ));
-    }
-    let request = to_json("net measure params", &params)?;
-    let result: NetMeasureResultDto = ctx
-        .call_as(method::DAEMON_NET_MEASURE_ROUTES, request)
-        .await?;
-    Ok(measure_report(&result))
-}
-
 #[cfg(test)]
 mod tests {
-    use fluxdown_protocol::net_diag::NetMeasureSourceDto;
     use serde_json::json;
 
     use super::*;
-
-    fn measure(args: Value) -> Result<NetMeasureParams, ToolError> {
-        measure_params(parse_args(args)?)
-    }
-
-    fn message(error: ToolError) -> String {
-        error.to_string()
-    }
-
-    #[test]
-    fn measure_maps_task_with_defaults() {
-        let params = measure(json!({ "taskId": "t-1" })).expect("valid");
-        assert_eq!(params.task_id.as_deref(), Some("t-1"));
-        assert_eq!(params.url, None);
-        assert!(
-            params.routes.is_empty(),
-            "daemon applies the default routes"
-        );
-        assert_eq!(params.connections, None);
-        assert_eq!(params.max_megabytes, None);
-        assert_eq!(params.max_seconds, None);
-    }
-
-    #[test]
-    fn measure_maps_every_field() {
-        let params = measure(json!({
-            "url": "https://cdn.example.com/big.bin",
-            "routes": ["current", "direct", "system", "manual"],
-            "connections": 8,
-            "maxMegabytes": 64,
-            "maxSeconds": 20,
-        }))
-        .expect("valid");
-        assert_eq!(
-            params.url.as_deref(),
-            Some("https://cdn.example.com/big.bin")
-        );
-        assert_eq!(params.task_id, None);
-        assert_eq!(params.routes, ["current", "direct", "system", "manual"]);
-        assert_eq!(params.connections, Some(8));
-        assert_eq!(params.max_megabytes, Some(64));
-        assert_eq!(params.max_seconds, Some(20));
-    }
-
-    #[test]
-    fn measure_accepts_credential_free_proxy_routes() {
-        let params = measure(json!({
-            "taskId": "t",
-            "routes": ["socks5://127.0.0.1:1080", "http://proxy.local:8080"],
-        }))
-        .expect("valid");
-        assert_eq!(params.routes.len(), 2);
-    }
-
-    #[test]
-    fn measure_needs_exactly_one_source() {
-        assert!(message(measure(json!({})).unwrap_err()).contains("exactly one"));
-        let both = measure(json!({ "taskId": "t", "url": "https://a.example/x" }));
-        assert!(message(both.unwrap_err()).contains("exactly one"));
-    }
-
-    #[test]
-    fn measure_rejects_unknown_fields() {
-        let error = measure(json!({ "taskId": "t", "proxy": "http://x:1" })).unwrap_err();
-        assert!(matches!(error, ToolError::InvalidArguments(_)), "{error}");
-    }
-
-    #[test]
-    fn measure_rejects_bad_routes() {
-        for routes in [
-            json!([]),
-            json!(["current", "direct", "system", "manual", "current"]),
-            json!(["http://user:pw@proxy:8080"]),
-            json!(["ftp://proxy:21"]),
-            json!(["fastest"]),
-            json!([""]),
-        ] {
-            let result = measure(json!({ "taskId": "t", "routes": routes }));
-            assert!(result.is_err(), "{routes}");
-        }
-    }
-
-    #[test]
-    fn measure_rejects_out_of_range_limits() {
-        for patch in [
-            json!({ "connections": 0 }),
-            json!({ "connections": 33 }),
-            json!({ "maxMegabytes": 0 }),
-            json!({ "maxMegabytes": 513 }),
-            json!({ "maxSeconds": 2 }),
-            json!({ "maxSeconds": 61 }),
-        ] {
-            let mut args = json!({ "taskId": "t" });
-            if let (Some(args), Some(patch)) = (args.as_object_mut(), patch.as_object()) {
-                args.extend(patch.clone());
-            }
-            assert!(measure(args).is_err(), "{patch}");
-        }
-    }
-
-    #[test]
-    fn measure_rejects_non_transfer_urls_and_own_servers() {
-        for url in ["not a url", "file:///etc/passwd", "magnet:?xt=urn:btih:abc"] {
-            assert!(measure(json!({ "url": url })).is_err(), "{url}");
-        }
-        for url in [
-            "https://fluxdown.com/download",
-            "https://dl.fluxdown.com/app.zip",
-            "https://fluxdown.zerx.dev/x",
-            "https://api.zerx.dev/",
-        ] {
-            let error = measure(json!({ "url": url })).unwrap_err();
-            assert!(matches!(error, ToolError::Refused(_)), "{url}: {error}");
-        }
-        assert!(measure(json!({ "url": "https://evilfluxdown.com/x" })).is_ok());
-        assert!(measure(json!({ "url": "https://fluxdown.com.evil.example/x" })).is_ok());
-    }
-
-    #[test]
-    fn measure_report_converts_units() {
-        let result = NetMeasureResultDto {
-            source: NetMeasureSourceDto {
-                scheme: "https".to_owned(),
-                host: "cdn.example.com".to_owned(),
-                task_id: Some("t".to_owned()),
-                connections: 4,
-                max_bytes: 32 * MIB,
-                max_seconds: 15,
-            },
-            routes: vec![NetRouteMeasureDto {
-                route: "direct".to_owned(),
-                egress: "direct".to_owned(),
-                ok: true,
-                bytes: 10_000_000,
-                seconds: 2.0,
-                avg_bytes_per_sec: 5_000_000,
-                peak_bytes_per_sec: 6_250_000,
-                connections_used: 2,
-                per_connection_bytes_per_sec: vec![2_500_000, 2_500_000],
-                stopped_by: "bytes".to_owned(),
-                ..NetRouteMeasureDto::default()
-            }],
-        };
-        let report = measure_report(&result);
-        assert_eq!(report["source"]["maxMegabytes"], 32);
-        let route = &report["routes"][0];
-        assert_eq!(route["avgMbps"], 40.0);
-        assert_eq!(route["peakMbps"], 50.0);
-        assert_eq!(route["perConnectionAvgMbps"], json!([20.0, 20.0]));
-        assert_eq!(route["seconds"], 2.0);
-        assert_eq!(route["error"], Value::Null);
-    }
 
     #[test]
     fn settings_filters_parse_and_match() {

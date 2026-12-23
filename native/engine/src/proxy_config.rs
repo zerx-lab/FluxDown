@@ -782,11 +782,36 @@ fn system_proxy_snapshot() -> SystemProxySnapshot {
             Some(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
             _ => return SystemProxySnapshot::default(),
         };
-        SystemProxySnapshot {
-            static_proxy: parse_scutil_proxy_output(&text),
-            pac_url: parse_scutil_pac_url(&text),
-        }
+        scutil_snapshot(&text)
     })
+}
+
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn scutil_snapshot(text: &str) -> SystemProxySnapshot {
+    let static_proxy = parse_scutil_proxy_output(text);
+    let pac_url = parse_scutil_pac_url(text);
+    // An enabled but malformed endpoint is not evidence that direct access is OK.
+    let confirmed_direct = static_proxy.is_none()
+        && pac_url.is_none()
+        && text.trim_start().starts_with("<dictionary> {")
+        && text.trim_end().ends_with('}')
+        && !text.lines().any(|line| {
+            line.split_once(':').is_some_and(|(key, value)| {
+                matches!(
+                    key.trim(),
+                    "SOCKSEnable"
+                        | "HTTPSEnable"
+                        | "HTTPEnable"
+                        | "ProxyAutoConfigEnable"
+                        | "ProxyAutoDiscoveryEnable"
+                ) && value.trim() != "0"
+            })
+        });
+    SystemProxySnapshot {
+        static_proxy,
+        pac_url,
+        confirmed_direct,
+    }
 }
 
 /// Linux 系统代理检测：先看 `https_proxy`/`http_proxy`/`all_proxy` 环境变量
@@ -802,18 +827,36 @@ pub fn detect_system_proxy() -> Result<Option<ProxyConfig>, DownloadError> {
 #[cfg(target_os = "linux")]
 fn system_proxy_snapshot() -> SystemProxySnapshot {
     cached_system_proxy_probe(|| {
-        let static_proxy = detect_proxy_from_env().or_else(detect_proxy_from_gsettings);
-        // 静态代理优先；只有没有静态代理时才多问一次 gsettings 取 PAC URL。
-        let pac_url = if static_proxy.is_none() {
-            detect_pac_url_from_gsettings()
-        } else {
-            None
-        };
-        SystemProxySnapshot {
-            static_proxy,
-            pac_url,
+        let env_proxy = first_nonempty_env(&["https_proxy", "HTTPS_PROXY"])
+            .or_else(|| first_nonempty_env(&["http_proxy", "HTTP_PROXY"]))
+            .or_else(|| first_nonempty_env(&["all_proxy", "ALL_PROXY"]));
+        if let Some(proxy) = env_proxy.as_deref().and_then(parse_env_proxy_url) {
+            return SystemProxySnapshot {
+                static_proxy: Some(proxy),
+                ..Default::default()
+            };
         }
+        let mode = gsettings_get("org.gnome.system.proxy", "mode");
+        gsettings_snapshot(mode.as_deref(), env_proxy.is_some())
     })
+}
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+fn gsettings_snapshot(mode: Option<&str>, malformed_env: bool) -> SystemProxySnapshot {
+    match mode {
+        Some("manual") => SystemProxySnapshot {
+            static_proxy: detect_proxy_from_gsettings(),
+            ..Default::default()
+        },
+        Some("auto") => SystemProxySnapshot {
+            pac_url: Some(detect_pac_url_from_gsettings()),
+            ..Default::default()
+        },
+        _ => SystemProxySnapshot {
+            confirmed_direct: mode == Some("none") && !malformed_env,
+            ..Default::default()
+        },
+    }
 }
 
 /// macOS/Linux 一次探测的产物：静态代理与 PAC URL 来自同一次探测，避免多跑子进程。
@@ -822,6 +865,22 @@ fn system_proxy_snapshot() -> SystemProxySnapshot {
 struct SystemProxySnapshot {
     static_proxy: Option<ProxyConfig>,
     pac_url: Option<String>,
+    confirmed_direct: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl SystemProxySnapshot {
+    fn verified_route(self) -> Option<ProxyConfig> {
+        self.static_proxy
+            .or_else(|| self.confirmed_direct.then(ProxyConfig::default))
+    }
+}
+
+/// Unlike best-effort downloads, an untrusted preview must not treat a failed
+/// local probe or a PAC-only configuration as permission to connect directly.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn verified_system_route() -> Option<ProxyConfig> {
+    system_proxy_snapshot().verified_route()
 }
 
 /// macOS/Linux 探测结果的短时缓存 TTL。`ProxyConfig::resolve()` 在 actor 线程
@@ -1027,18 +1086,6 @@ fn parse_scutil_pac_url(text: &str) -> Option<String> {
     enabled("ProxyAutoDiscoveryEnable").then(|| crate::pac::WPAD_URL.to_string())
 }
 
-/// 按 `https_proxy` > `http_proxy` > `all_proxy` 优先读取代理环境变量
-/// （同时兼容大小写变体），用 `url` crate 解析出协议/host/port/凭据。
-/// 纯读取无子进程，Windows/macOS 上调用也无害（多数情况下这些变量本就
-/// 未设置），因此不做平台 cfg 限制，方便跨平台单测覆盖解析逻辑。
-#[allow(dead_code)] // 仅 Linux 探测路径实际调用；其余平台保留供跨平台单测覆盖解析逻辑
-fn detect_proxy_from_env() -> Option<ProxyConfig> {
-    let raw = first_nonempty_env(&["https_proxy", "HTTPS_PROXY"])
-        .or_else(|| first_nonempty_env(&["http_proxy", "HTTP_PROXY"]))
-        .or_else(|| first_nonempty_env(&["all_proxy", "ALL_PROXY"]))?;
-    parse_env_proxy_url(&raw)
-}
-
 #[allow(dead_code)] // 仅 Linux 探测路径实际调用；其余平台保留供跨平台单测覆盖解析逻辑
 fn first_nonempty_env(names: &[&str]) -> Option<String> {
     names.iter().find_map(|name| {
@@ -1089,10 +1136,6 @@ fn parse_env_proxy_url(raw: &str) -> Option<ProxyConfig> {
 /// 理由与 [`parse_scutil_proxy_output`] 相同。
 #[allow(dead_code)] // 仅 Linux 探测路径实际调用；其余平台保留供跨平台单测覆盖解析逻辑
 fn detect_proxy_from_gsettings() -> Option<ProxyConfig> {
-    let mode = gsettings_get("org.gnome.system.proxy", "mode")?;
-    if mode != "manual" {
-        return None;
-    }
     let candidates: [(&str, ProxyType); 3] = [
         ("socks", ProxyType::Socks5),
         ("https", ProxyType::Http),
@@ -1123,16 +1166,10 @@ fn detect_proxy_from_gsettings() -> Option<ProxyConfig> {
 /// GNOME `gsettings` PAC 配置：`mode` 为 `auto` 时取 `autoconfig-url`；URL 为空
 /// 即 WPAD 自动发现，给出 WPAD 地址。
 #[allow(dead_code)] // 仅 Linux 探测路径实际调用；其余平台保留供跨平台单测覆盖解析逻辑
-fn detect_pac_url_from_gsettings() -> Option<String> {
-    let mode = gsettings_get("org.gnome.system.proxy", "mode")?;
-    if mode != "auto" {
-        return None;
-    }
-    Some(
-        gsettings_get("org.gnome.system.proxy", "autoconfig-url")
-            .filter(|url| !url.trim().is_empty())
-            .unwrap_or_else(|| crate::pac::WPAD_URL.to_string()),
-    )
+fn detect_pac_url_from_gsettings() -> String {
+    gsettings_get("org.gnome.system.proxy", "autoconfig-url")
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| crate::pac::WPAD_URL.to_string())
 }
 
 /// 剥掉 GNOME dconf 字符串取值外层的单引号（固定输出 `'value'`）；整数
@@ -3113,6 +3150,32 @@ mod tests {
     // -----------------------------------------------------------------------
     // scutil --proxy 字典解析
     // -----------------------------------------------------------------------
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn strict_proxy_routes_distinguish_failed_probes_from_confirmed_direct() {
+        use super::{SystemProxySnapshot, gsettings_snapshot, scutil_snapshot};
+        for snapshot in [
+            SystemProxySnapshot::default(),
+            scutil_snapshot(""),
+            scutil_snapshot("<dictionary> {\n  HTTPEnable : 1\n}"),
+            scutil_snapshot("<dictionary> {\n  ProxyAutoDiscoveryEnable : 1\n}"),
+            gsettings_snapshot(None, false),
+            gsettings_snapshot(Some("none"), true),
+        ] {
+            assert!(snapshot.verified_route().is_none());
+        }
+        for snapshot in [
+            scutil_snapshot("<dictionary> {\n  HTTPEnable : 0\n}"),
+            gsettings_snapshot(Some("none"), false),
+        ] {
+            assert!(
+                snapshot
+                    .verified_route()
+                    .is_some_and(|route| route.mode == ProxyMode::None)
+            );
+        }
+    }
 
     #[test]
     fn parse_scutil_dict_flattens_top_level_scalars() {

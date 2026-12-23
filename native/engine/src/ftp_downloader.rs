@@ -33,7 +33,11 @@ use crate::naming::{extract_from_url, sanitize_filename};
 use crate::output;
 use crate::proxy_config::{self, ProxyConfig, host_matches_no_proxy};
 use crate::speed_limiter::SpeedLimiter;
+use crate::subscription_local::FtpSubscription;
 use crate::transfer_activity::{TaskRuntime, TaskSegment, TransferTracker};
+
+pub(crate) mod listing;
+pub(crate) use listing::{FtpEntry, entry_parent, list_directory};
 
 fn ftp_runtime(
     task_id: &str,
@@ -61,8 +65,7 @@ fn ftp_runtime(
                 active: s.active,
             })
             .collect(),
-        source_bytes: None,
-        hls_fragments: None,
+        ..Default::default()
     }
 }
 
@@ -169,7 +172,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn url_decode(s: &str) -> String {
+pub(crate) fn url_decode(s: &str) -> String {
     let mut result = Vec::new();
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -366,7 +369,7 @@ fn ftp_connect_sync(
 
     stream
         .login(&ftp_url.username, &ftp_url.password)
-        .map_err(|e| DownloadError::Other(format!("FTP login error: {}", e)))?;
+        .map_err(|_| DownloadError::Other("FTP login failed".into()))?;
 
     stream
         .transfer_type(FileType::Binary)
@@ -447,8 +450,14 @@ pub async fn resolve_ftp_file_info(
     proxy: &ProxyConfig,
     query_mtime: bool,
 ) -> Result<FileInfo, DownloadError> {
-    let ftp_url = parse_ftp_url(url)?;
+    probe_ftp_url(&parse_ftp_url(url)?, proxy, query_mtime).await
+}
 
+async fn probe_ftp_url(
+    ftp_url: &FtpUrl,
+    proxy: &ProxyConfig,
+    query_mtime: bool,
+) -> Result<FileInfo, DownloadError> {
     let mut last_err = None;
     for attempt in 0..PROBE_MAX_RETRIES {
         let fu = ftp_url.clone();
@@ -552,12 +561,15 @@ pub async fn probe_ftp_bandwidth(
     cancel_token: &CancellationToken,
     proxy: &ProxyConfig,
 ) -> Option<f64> {
-    const PROBE_BYTES: u64 = 512 * 1024;
+    probe_ftp_bandwidth_url(parse_ftp_url(url).ok()?, cancel_token, proxy).await
+}
 
-    let ftp_url = match parse_ftp_url(url) {
-        Ok(u) => u,
-        Err(_) => return None,
-    };
+async fn probe_ftp_bandwidth_url(
+    ftp_url: FtpUrl,
+    cancel_token: &CancellationToken,
+    proxy: &ProxyConfig,
+) -> Option<f64> {
+    const PROBE_BYTES: u64 = 512 * 1024;
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancelled_clone = cancelled.clone();
@@ -922,7 +934,7 @@ pub async fn run_ftp_download(params: DownloadParams) {
     }
 }
 
-async fn compute_ftp_segments(p: &DownloadParams, info: &FileInfo) -> i32 {
+async fn compute_ftp_segments(p: &DownloadParams, ftp_url: &FtpUrl, info: &FileInfo) -> i32 {
     use crate::segment_advisor::{AdvisorInput, advise_static, advise_with_bandwidth};
 
     let advisor_input = AdvisorInput {
@@ -939,7 +951,7 @@ async fn compute_ftp_segments(p: &DownloadParams, info: &FileInfo) -> i32 {
     );
 
     let result = if static_advice.segments > 1 {
-        match probe_ftp_bandwidth(&p.url, &p.cancel_token, &p.proxy_config).await {
+        match probe_ftp_bandwidth_url(ftp_url.clone(), &p.cancel_token, &p.proxy_config).await {
             Some(bw) => {
                 let bw_advice = advise_with_bandwidth(&advisor_input, bw);
                 log_info!(
@@ -974,11 +986,50 @@ async fn compute_ftp_segments(p: &DownloadParams, info: &FileInfo) -> i32 {
     result
 }
 
+const FTP_VERSION_CHANGED: &str = "FTP file changed since discovery";
+
+async fn subscription_matches(
+    subscription: &FtpSubscription,
+    url: &str,
+    proxy: &ProxyConfig,
+    cancel_token: &CancellationToken,
+) -> Result<bool, DownloadError> {
+    tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => Err(DownloadError::Cancelled),
+        result = subscription.matches(url, proxy) => result.map_err(DownloadError::Other),
+    }
+}
+
+async fn resolve_ftp_task_url(
+    db: &Db,
+    task_id: &str,
+    url: &str,
+    proxy: &ProxyConfig,
+    cancel_token: &CancellationToken,
+) -> Result<(FtpUrl, Option<FtpSubscription>), DownloadError> {
+    let mut ftp_url = parse_ftp_url(url)?;
+    let subscription = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => return Err(DownloadError::Cancelled),
+        result = db.ftp_task_subscription(task_id, url) => result.map_err(DownloadError::Other)?,
+    };
+    if let Some(source) = &subscription {
+        if !subscription_matches(source, url, proxy, cancel_token).await? {
+            return Err(DownloadError::Other(FTP_VERSION_CHANGED.into()));
+        }
+        if let Some((user, password)) = &source.login {
+            ftp_url.username.clone_from(user);
+            ftp_url.password.clone_from(password);
+        }
+    }
+    Ok((ftp_url, subscription))
+}
+
 async fn run_ftp_download_inner(
     p: &DownloadParams,
 ) -> Result<(i64, String, Arc<Path>), DownloadError> {
     log_info!("[ftp-download] task {} starting", p.task_id);
-
     // Transition to status=5 (preparing) — probing FTP server, resolving file info
     p.db.update_task_status(&p.task_id, 5, "").await?;
     if p.progress_tx
@@ -998,10 +1049,17 @@ async fn run_ftp_download_inner(
         tracing::debug!("FTP progress receiver closed");
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::subscription_local::remote_url(&p.url) {
+        return crate::subscription_local::remote::output::download(p).await;
+    }
+
+    let (ftp_url, subscription) =
+        resolve_ftp_task_url(&p.db, &p.task_id, &p.url, &p.proxy_config, &p.cancel_token).await?;
     // 探测期间的暂停/删除要立即生效，不能等阻塞线程里的握手超时。
     let info = tokio::select! {
         _ = p.cancel_token.cancelled() => return Err(DownloadError::Cancelled),
-        r = resolve_ftp_file_info(&p.url, &p.proxy_config, p.use_server_time) => r?,
+        r = probe_ftp_url(&ftp_url, &p.proxy_config, p.use_server_time) => r?,
     };
     log_info!(
         "[ftp-download] task {} resolved: name={}, size={}, range={}",
@@ -1132,10 +1190,10 @@ async fn run_ftp_download_inner(
             if !existing.is_empty() {
                 existing.len() as i32
             } else {
-                compute_ftp_segments(p, &info).await
+                compute_ftp_segments(p, &ftp_url, &info).await
             }
         } else {
-            compute_ftp_segments(p, &info).await
+            compute_ftp_segments(p, &ftp_url, &info).await
         }
     } else {
         requested_segments
@@ -1155,9 +1213,7 @@ async fn run_ftp_download_inner(
     // 忽略（Some(false)）时降级为单流。探测出错/不确定（None）不降级，避免误伤
     // 合规服务器。
     if use_segments {
-        match verify_ftp_rest_honoured(&parse_ftp_url(&p.url)?, &p.proxy_config, info.total_bytes)
-            .await
-        {
+        match verify_ftp_rest_honoured(&ftp_url, &p.proxy_config, info.total_bytes).await {
             Some(false) => {
                 log_info!(
                     "[ftp-download] task {} server ignores REST offset; \
@@ -1194,7 +1250,6 @@ async fn run_ftp_download_inner(
         segments,
     );
 
-    let ftp_url = parse_ftp_url(&p.url)?;
     let tracker = TransferTracker::new();
 
     if use_segments {
@@ -1349,8 +1404,6 @@ async fn run_ftp_download_inner(
 
     // When total_bytes is unknown (server didn't report size), read actual file
     // size so the completion signal carries accurate byte counts.
-    let _local_work = crate::transfer_activity::LocalWorkGuard::new(p.sink.clone());
-
     let actual_total = if info.total_bytes > 0 {
         info.total_bytes
     } else {
@@ -1367,6 +1420,37 @@ async fn run_ftp_download_inner(
         }
     };
 
+    // REST and parallel RETRs can splice different revisions even when SIZE is unchanged.
+    if let Some(source) = subscription
+        && !subscription_matches(&source, &p.url, &p.proxy_config, &p.cancel_token).await?
+    {
+        // Single-stream resume trusts the file length; segments trust the database.
+        if let Err(error) = tokio::fs::remove_file(&temp_path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+        p.db.delete_segments(&p.task_id).await?;
+        return Err(DownloadError::Other(FTP_VERSION_CHANGED.into()));
+    }
+
+    let _local_work = crate::transfer_activity::LocalWorkGuard::new(p.sink.clone());
+    let (chosen, landed) = publish_output(p, &temp_path, &actual_name, &p.overwrite, None).await?;
+    if p.use_server_time {
+        crate::downloader::apply_server_mtime(&landed, &info.last_modified, &p.task_id).await;
+    }
+
+    Ok((actual_total, chosen, landed))
+}
+
+pub(crate) async fn publish_output(
+    p: &DownloadParams,
+    temp_path: &Path,
+    actual_name: &str,
+    overwrite: &crate::file_exists::OverwritePolicy,
+    verified: Option<&std::fs::Metadata>,
+) -> Result<(String, Arc<Path>), DownloadError> {
+    let save_dir = Path::new(&p.save_dir);
     let avoid =
         p.db.list_active_sibling_file_names(&p.save_dir, &p.task_id)
             .await?
@@ -1374,12 +1458,23 @@ async fn run_ftp_download_inner(
             .map(|name| name.to_lowercase())
             .collect();
     let publication = ReusePublication::lock(&p.db).await;
+    if let Some(expected) = verified
+        && !crate::file_hash::same_file_version(
+            expected,
+            &tokio::fs::symlink_metadata(temp_path).await?,
+        )
+    {
+        return Err(DownloadError::UnverifiedSource);
+    }
+    if p.cancel_token.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
     let chosen = crate::downloader::claim_output_name_locked(
         &publication,
-        &temp_path,
-        &save_dir,
-        &actual_name,
-        &p.overwrite,
+        temp_path,
+        save_dir,
+        actual_name,
+        overwrite,
         &avoid,
         false,
     )
@@ -1388,19 +1483,12 @@ async fn run_ftp_download_inner(
     if chosen != actual_name
         && let Err(error) = p.db.set_task_file_name(&p.task_id, &chosen).await
     {
-        if let Err(rollback) = crate::downloader::claim_rename(&landed, &temp_path).await {
+        if let Err(rollback) = crate::downloader::claim_rename(&landed, temp_path).await {
             crate::logger::report_error("ftp-download", "roll back output publication", &rollback);
         }
         return Err(error.into());
     }
-    let landed = publication.protect_intermediate(landed);
-    drop(publication);
-
-    if p.use_server_time {
-        crate::downloader::apply_server_mtime(&landed, &info.last_modified, &p.task_id).await;
-    }
-
-    Ok((actual_total, chosen, landed))
+    Ok((chosen, publication.protect_intermediate(landed)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1422,7 +1510,39 @@ const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
 /// connection refusals and potential IP bans.
 const MAX_CONCURRENT_FTP_CONNECTIONS: usize = 4;
 
-async fn persist_ftp_single_checkpoint(
+pub(crate) fn single_progress(
+    task_id: &str,
+    total_bytes: i64,
+    downloaded: i64,
+    tracker: &TransferTracker,
+) -> ProgressUpdate {
+    let segment = SegmentProgressInfo {
+        index: 0,
+        start_byte: 0,
+        end_byte: if total_bytes > 0 { total_bytes - 1 } else { 0 },
+        downloaded_bytes: downloaded,
+        active: Some(tracker.is_active(0)),
+    };
+    let runtime = ftp_runtime(
+        task_id,
+        total_bytes,
+        1,
+        tracker,
+        std::slice::from_ref(&segment),
+        crate::transfer_activity::next_sample_sequence(),
+    );
+    ProgressUpdate {
+        task_id: task_id.to_owned(),
+        downloaded_bytes: downloaded,
+        total_bytes,
+        status: 1,
+        segment_details: Some(vec![segment]),
+        runtime: Some(runtime),
+        ..Default::default()
+    }
+}
+
+pub(crate) async fn persist_ftp_single_checkpoint(
     file: Option<&mut tokio::io::BufWriter<File>>,
     db: &Db,
     task_id: &str,
@@ -1698,31 +1818,8 @@ async fn ftp_download_single(
                 offset = end;
             }
             if last_report.elapsed().as_millis() >= 200 && !progress_tx.is_closed() {
-                let segment = SegmentProgressInfo {
-                    index: 0,
-                    start_byte: 0,
-                    end_byte: if total_bytes > 0 { total_bytes - 1 } else { 0 },
-                    downloaded_bytes: downloaded,
-                    active: Some(tracker.is_active(0)),
-                };
-                let runtime = ftp_runtime(
-                    &task_id,
-                    total_bytes,
-                    1,
-                    &tracker,
-                    std::slice::from_ref(&segment),
-                    crate::transfer_activity::next_sample_sequence(),
-                );
                 if progress_tx
-                    .send(ProgressUpdate {
-                        task_id: task_id.clone(),
-                        downloaded_bytes: downloaded,
-                        total_bytes,
-                        status: 1,
-                        segment_details: Some(vec![segment]),
-                        runtime: Some(runtime),
-                        ..Default::default()
-                    })
+                    .send(single_progress(&task_id, total_bytes, downloaded, &tracker))
                     .await
                     .is_err()
                 {
@@ -3159,6 +3256,177 @@ mod tests {
             password: "p".to_string(),
             path: "/file.bin".to_string(),
         }
+    }
+
+    async fn serve_resumed_subscription(
+        listener: tokio::net::TcpListener,
+        replace: bool,
+    ) -> std::io::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let data = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = data.local_addr()?.port();
+        let [hi, lo] = port.to_be_bytes();
+        let mut transferred = false;
+        loop {
+            let (socket, _) = listener.accept().await?;
+            let (reader, mut writer) = socket.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            writer.write_all(b"220 Ready\r\n").await?;
+            let mut resumed = false;
+            while let Some(command) = lines.next_line().await? {
+                let reply = match command.as_str() {
+                    "USER anonymous" => "331 Password\r\n".into(),
+                    "PASS anonymous@" => "230 OK\r\n".into(),
+                    "TYPE I" => "200 OK\r\n".into(),
+                    "SIZE /f.bin" => "213 8\r\n".into(),
+                    "REST 3" => {
+                        resumed = true;
+                        "350 Restarting\r\n".into()
+                    }
+                    "EPSV" => format!("229 Passive (|||{port}|)\r\n"),
+                    "PASV" => format!("227 Passive (127,0,0,1,{hi},{lo})\r\n"),
+                    "MLSD /" | "RETR /f.bin" => {
+                        writer.write_all(b"150 Opening\r\n").await?;
+                        let (mut stream, _) = data.accept().await?;
+                        if command.starts_with("MLSD") {
+                            let second = u8::from(transferred && replace);
+                            let row = format!(
+                                "type=file;unique=id;size=8;modify=2026122012121{second}; f.bin\r\n"
+                            );
+                            stream.write_all(row.as_bytes()).await?;
+                        } else {
+                            assert!(resumed, "expected RETR to append to the old prefix");
+                            stream.write_all(b"-tail").await?;
+                            transferred = true;
+                        }
+                        stream.shutdown().await?;
+                        "226 Done\r\n".into()
+                    }
+                    "QUIT" => "221 Bye\r\n".into(),
+                    _ => return Err(std::io::Error::other(command)),
+                };
+                writer.write_all(reply.as_bytes()).await?;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resumed_subscription_rechecks_same_size_revision_before_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for replace in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let directory = format!("ftp://{}/", listener.local_addr()?);
+            let url = format!("{directory}f.bin");
+            let mut p = crate::downloader::test_support::params_with_interceptor(
+                &url,
+                crate::intercept::noop(),
+            )
+            .await?;
+            let version = crate::subscription_local::ftp_version(&super::FtpEntry {
+                name: "f.bin".into(),
+                url: url.clone(),
+                size: 8,
+                revision: "20261220121210:8".into(),
+                identity: "unique:id".into(),
+                nested: false,
+            });
+            sqlx::query(
+                "INSERT INTO subscription_tasks(task_id,credential_ref,original_url,directory_url,version_id)
+                 VALUES($1,'',$2,$3,$4)",
+            )
+            .bind(&p.task_id)
+            .bind(&url)
+            .bind(directory)
+            .bind(version)
+            .execute(p.db.pool())
+            .await?;
+            let dir = new_test_dir("subscription_resume").await?;
+            p.save_dir = dir.to_string_lossy().into_owned();
+            p.segment_count = 1;
+            p.is_resume = true;
+            let partial = dir.join(format!("f.bin{}", super::TEMP_EXT));
+            let output = dir.join("f.bin");
+            tokio::fs::write(&partial, b"abc").await?;
+            p.db.update_task_progress(&p.task_id, 3).await?;
+            let outcome = tokio::select! {
+                result = serve_resumed_subscription(listener, replace) => {
+                    remove_test_dir(&dir).await;
+                    result?;
+                    return Err("FTP server stopped unexpectedly".into());
+                }
+                result = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    super::run_ftp_download_inner(&p),
+                ) => result,
+            };
+            let partial_exists = partial.try_exists();
+            let published = tokio::fs::read(&output).await;
+            remove_test_dir(&dir).await;
+            let outcome = outcome?;
+            assert!(!partial_exists?);
+            if replace {
+                assert!(matches!(outcome, Err(super::DownloadError::Other(message))
+                    if message == super::FTP_VERSION_CHANGED));
+                assert_eq!(stored_progress(&p.db, &p.task_id).await?, 0);
+                assert_eq!(published.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+            } else {
+                assert_eq!(outcome?.0, 8);
+                assert_eq!(published?, b"abc-tail");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pause_interrupts_ftp_subscription_revalidation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let directory = format!("ftp://{}/", listener.local_addr()?);
+        let url = format!("{directory}file.bin");
+        let db = single_stream_db("revalidate", 1, 0).await?;
+        sqlx::query(
+            "INSERT INTO subscription_tasks(task_id,credential_ref,original_url,directory_url,version_id)
+             VALUES('revalidate','',$1,$2,'version')",
+        )
+        .bind(&url)
+        .bind(directory)
+        .execute(db.pool())
+        .await?;
+
+        let token = super::CancellationToken::new();
+        let proxy = super::ProxyConfig::default();
+        let lookup = super::resolve_ftp_task_url(&db, "revalidate", &url, &proxy, &token);
+        tokio::pin!(lookup);
+        // Withhold the greeting until the task has returned, not just until cancellation.
+        let (_control, _) = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => result??,
+            _ = &mut lookup => panic!("lookup ended before the listing connected"),
+        };
+        token.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(1), lookup).await?;
+        assert!(matches!(result, Err(super::DownloadError::Cancelled)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bandwidth_probe_uses_resolved_ftp_credentials()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (port, _, commands) = spawn_fake_ftp(false, false, b"sample")?;
+        let mut url = parse_ftp_url(&format!("ftp://127.0.0.1:{port}/file.bin"))?;
+        url.username = "subscriber".into();
+        url.password = "private@pass".into();
+        let sample = super::probe_ftp_bandwidth_url(
+            url,
+            &super::CancellationToken::new(),
+            &super::ProxyConfig::default(),
+        )
+        .await;
+        assert!(sample.is_none(), "short sample cannot estimate bandwidth");
+        let seen = commands.lock().expect("FTP command log");
+        assert_eq!(&seen[..2], ["USER subscriber", "PASS private@pass"]);
+        assert!(seen.iter().any(|cmd| cmd == "RETR /file.bin"));
+        Ok(())
     }
 
     #[tokio::test]

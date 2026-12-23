@@ -177,6 +177,7 @@ public enum SettingsCatalog {
         daemon("bt_guard_ipv6_prefix", .integer(min: 48, max: 128), "64"),
         daemon("bt_guard_filter_urls", .text, ""),
         daemon("bt_guard_client_rules", .text, ""),
+        daemon("bt_file_rule_policy", .text, ""),
         daemon("bt_guard_cloud_enabled", .bool, "true"),
         daemon("bt_guard_report_enabled", .bool, "false"),
         // ED2K
@@ -481,6 +482,14 @@ public enum SettingsCatalog {
                     return fail("must not contain control characters")
                 }
                 return .success(trimmed)
+            case "bt_file_rule_policy":
+                if value.isEmpty { return .success("") }
+                let scalars = value.unicodeScalars
+                guard let first = scalars.firstIndex(where: { !$0.properties.isWhitespace }),
+                      let last = scalars.lastIndex(where: { !$0.properties.isWhitespace }) else {
+                    return fail("expected a BT file rule object or an empty string")
+                }
+                return .success(String(scalars[first...last]))
             default:
                 return .success(value.trimmingCharacters(in: .whitespacesAndNewlines))
             }

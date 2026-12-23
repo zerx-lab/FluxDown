@@ -9,6 +9,14 @@ object FileConflicts {
     fun pending(selections: List<SelectionRequest>): List<SelectionRequest> =
         selections.filter { it.kind is SelectionKind.FileExists }
 
+    /** A task-scoped diagnostic must never fall through to the global batch on expiry or replacement. */
+    fun forDiagnosis(selections: List<SelectionRequest>, taskId: String, requestId: String?): SelectionRequest? {
+        if (requestId == null) return null
+        return selections.singleOrNull {
+            it.taskId == taskId && it.requestId == requestId && it.kind is SelectionKind.FileExists
+        }
+    }
+
     /** 有待选 fileExists 的任务 id（任务行「待确认」角标）。 */
     fun taskIds(selections: List<SelectionRequest>): Set<String> {
         val ids = HashSet<String>()

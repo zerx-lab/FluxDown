@@ -67,16 +67,19 @@ export function logExportUrl(exportId: string): string {
 }
 
 /** 触发浏览器原生下载（附件响应；不离开当前页）。 */
-export function triggerDownload(url: string): void {
+export function triggerDownload(url: string, filename = ''): void {
   const anchor = document.createElement('a')
   anchor.href = url
   anchor.rel = 'noopener'
-  anchor.download = ''
+  anchor.download = filename
   // 用户脚本据此放行，避免从局域网 IP 访问时下载被劫持回 FluxDown 自身。
   anchor.setAttribute('data-fluxdown-skip', '1')
   document.body.append(anchor)
-  anchor.click()
-  anchor.remove()
+  try {
+    anchor.click()
+  } finally {
+    anchor.remove()
+  }
 }
 
 export function downloadTaskFile(taskId: string): void {

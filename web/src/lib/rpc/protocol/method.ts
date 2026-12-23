@@ -91,6 +91,11 @@ export const METHOD = {
   DAEMON_GROUP_RESUME: 'daemon.group.resume',
   DAEMON_GROUP_DELETE: 'daemon.group.delete',
 
+  DAEMON_DROP_FOLDER_STATUS: 'daemon.dropFolder.status',
+  DAEMON_DROP_FOLDER_CONFIGURE: 'daemon.dropFolder.configure',
+  DAEMON_DROP_FOLDER_RESCAN: 'daemon.dropFolder.rescan',
+  DAEMON_DROP_FOLDER_RETRY: 'daemon.dropFolder.retry',
+
   DAEMON_CONFIG_GET: 'daemon.config.get',
   DAEMON_CONFIG_PATCH: 'daemon.config.patch',
   DAEMON_CONFIG_ARIA2_OPTIONS: 'daemon.config.aria2Options',
@@ -119,10 +124,12 @@ export const METHOD = {
   DAEMON_RSS_CREATE_SOURCE: 'daemon.rss.createSource',
   DAEMON_RSS_UPDATE_SOURCE: 'daemon.rss.updateSource',
   DAEMON_RSS_REORDER_SOURCES: 'daemon.rss.reorderSources',
+  DAEMON_RSS_DISABLE_SOURCE: 'daemon.rss.disableSource',
   DAEMON_RSS_DELETE_SOURCE: 'daemon.rss.deleteSource',
   DAEMON_RSS_REFRESH_SOURCE: 'daemon.rss.refreshSource',
   DAEMON_RSS_ITEM_ACTION: 'daemon.rss.itemAction',
   DAEMON_RSS_VALIDATE: 'daemon.rss.validate',
+  DAEMON_RSS_TRANSFER: 'daemon.rss.transfer',
   DAEMON_LINK_PROBE: 'daemon.link.probe',
 
   DAEMON_PLUGIN_LIST: 'daemon.plugin.list',
@@ -204,6 +211,7 @@ export const METHOD = {
   DAEMON_DIAGNOSTICS_PREPARE_LOG_EXPORT: 'daemon.diagnostics.prepareLogExport',
   /** agent Doctor 专用：daemon 内真实写入下载 / 数据目录并运行外部组件。 */
   DAEMON_DIAGNOSTICS_PROBE: 'daemon.diagnostics.probe',
+  DAEMON_DIAGNOSTICS_DIRECTORY: 'daemon.diagnostics.directory',
   /** agent Doctor 专用：补上托管组件缺失的执行权限并重新探测。 */
   DAEMON_DIAGNOSTICS_FIX_COMPONENT: 'daemon.diagnostics.fixComponent',
   DAEMON_MIGRATION_LINK_EXPORT: 'daemon.migration.linkExport',
@@ -331,6 +339,10 @@ export const METHOD = {
   AGENT_CAPTURE_PREVIEW: 'agent.capture.preview',
   AGENT_CAPTURE_CREATE_GROUP: 'agent.capture.createGroup',
   AGENT_PLUGIN_INSTALL_FILE: 'agent.plugin.installFile',
+  AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT: 'agent.downloadDiagnostics.snapshot',
+  AGENT_DOWNLOAD_DIAGNOSTICS_PLAN: 'agent.downloadDiagnostics.plan',
+  AGENT_DOWNLOAD_DIAGNOSTICS_RUN: 'agent.downloadDiagnostics.run',
+  AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL: 'agent.downloadDiagnostics.cancel',
   AGENT_DIAGNOSTICS_RUN: 'agent.diagnostics.run',
   AGENT_DIAGNOSTICS_REPAIR: 'agent.diagnostics.repair',
   AGENT_DIAGNOSTICS_LOG_PATHS: 'agent.diagnostics.logPaths',
@@ -356,6 +368,11 @@ export const METHOD = {
   AGENT_CLOUD_NOTIFY_DELIVERIES: 'agent.cloudNotify.deliveries',
   AGENT_CLOUD_NOTIFY_SEND_EMAIL_CODE: 'agent.cloudNotify.sendEmailCode',
   AGENT_CLOUD_NOTIFY_VERIFY_EMAIL: 'agent.cloudNotify.verifyEmail',
+
+  AGENT_SUBSCRIPTION_FOLDERS: 'agent.subscription.folders',
+  AGENT_SUBSCRIPTION_AUTHORIZE: 'agent.subscription.authorize',
+  AGENT_SUBSCRIPTION_REVOKE: 'agent.subscription.revoke',
+  AGENT_SUBSCRIPTION_CREDENTIAL: 'agent.subscription.credential',
 
   AGENT_ASSISTANT_GET: 'agent.assistant.get',
   AGENT_ASSISTANT_REFRESH: 'agent.assistant.refresh',
@@ -391,6 +408,8 @@ export const CAPABILITY_DAEMON_SELECTIONS = 'daemon.selections';
 export const CAPABILITY_DAEMON_FILES = 'daemon.files';
 export const CAPABILITY_DAEMON_CREATE_FROM_TORRENT = 'daemon.createFromTorrent';
 export const CAPABILITY_AGENT_GATEWAY = 'agent.gateway';
+export const CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS = 'agent.downloadDiagnostics';
+export const CAPABILITY_AGENT_SUBSCRIPTION_TOOLS = 'agent.subscription.tools';
 export const CAPABILITY_AGENT_AUTH = 'agent.auth';
 export const CAPABILITY_AGENT_SYNC = 'agent.sync';
 export const CAPABILITY_AGENT_REMOTE_TASKS = 'agent.remoteTasks';

@@ -53,6 +53,7 @@ struct TaskMenuItems: View {
         }
         piecePickingSection
         Section {
+            TaskDiagnosticsButton(task: task)
             if task.canRedownload {
                 Button(L("redownloadTask"), systemImage: FluxSymbol.retry) { actions.confirmRedownload(task) }
             }

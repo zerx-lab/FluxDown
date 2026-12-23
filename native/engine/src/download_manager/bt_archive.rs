@@ -174,8 +174,18 @@ impl DownloadManager {
             | Some(WorkResult::Pending)
             | None => {}
         }
-        if let Some(algorithm) = self.hash_after_download {
-            self.spawn_auto_file_hash(task_id, algorithm, None).await;
+        match self.db.load_task_by_id(task_id).await {
+            Ok(Some(task)) if task.status == 3 && !task.is_directory => {
+                self.finish_file_hashes(
+                    task_id,
+                    task.completed_at,
+                    task.file_hash.is_empty(),
+                    None,
+                )
+                .await;
+            }
+            Ok(_) => {}
+            Err(error) => crate::logger::report_warning("file-hash", "load archived task", &error),
         }
     }
 }

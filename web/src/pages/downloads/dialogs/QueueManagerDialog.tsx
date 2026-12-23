@@ -51,7 +51,7 @@ function isBuiltin(queueId: string | null): boolean {
   return queueId === MAIN_QUEUE_ID || queueId === LATER_QUEUE_ID
 }
 
-export function QueueManagerDialog({ initialQueueId }: { initialQueueId?: string }) {
+export function QueueManagerDialog({ initialQueueId, onClose = closeQueueManager }: { initialQueueId?: string; onClose?: () => void }) {
   const t = useT()
   const mobile = useIsMobile()
   const queues = useDaemon((daemon) => [...daemon.queues].sort((a, b) => a.position - b.position), EMPTY_QUEUES, shallowQueues)
@@ -78,7 +78,7 @@ export function QueueManagerDialog({ initialQueueId }: { initialQueueId?: string
   return (
     <Dialog
       open
-      onOpenChange={(open) => !open && closeQueueManager()}
+      onOpenChange={(open) => !open && onClose()}
       size="xl"
       title={t('manageQueueAction')}
       className="desktop:h-[min(620px,85dvh)]"

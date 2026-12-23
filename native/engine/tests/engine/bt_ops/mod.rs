@@ -4,8 +4,10 @@
 #![cfg(feature = "bt")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod bt_rules;
 mod file_priorities;
 mod proxy;
+mod rule_restart;
 mod storage_ops;
 mod swarm;
 mod versions;

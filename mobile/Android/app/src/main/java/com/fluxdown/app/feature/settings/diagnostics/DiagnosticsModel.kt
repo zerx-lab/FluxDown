@@ -1,7 +1,7 @@
 package com.fluxdown.app.feature.settings.diagnostics
 
 import android.content.Context
-import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -9,222 +9,313 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.fluxdown.app.AppContainer
 import com.fluxdown.app.R
-import com.fluxdown.app.feature.settings.appVersionName
 import com.fluxdown.app.i18n.str
+import com.fluxdown.core.host.HostErrorCode
 import com.fluxdown.core.host.HostException
+import com.fluxdown.core.host.HostSession
+import com.fluxdown.core.model.Queue
+import com.fluxdown.core.protocol.RecheckResult
+import com.fluxdown.core.protocol.diagnosticQueues
+import com.fluxdown.core.protocol.DiagnosticRecheck
+import com.fluxdown.core.protocol.DiagnosticQueueWatch
+import com.fluxdown.core.protocol.jsonObject
 import com.fluxdown.core.protocol.DaemonDiagnosticsDescribe
 import com.fluxdown.core.protocol.DiagnosticCheckDto
 import com.fluxdown.core.protocol.DiagnosticsLogic
 import com.fluxdown.core.protocol.DiagnosticsReportDto
+import com.fluxdown.core.protocol.DownloadCheck
+import com.fluxdown.core.protocol.DownloadContext
+import com.fluxdown.core.protocol.DownloadPlan
+import com.fluxdown.core.protocol.DownloadReport
 import com.fluxdown.core.protocol.HostMethod
+import com.fluxdown.core.protocol.JsonValue
 import com.fluxdown.core.protocol.MobileCheck
 import com.fluxdown.core.protocol.MobileChecks
 import com.fluxdown.core.protocol.callJson
 import com.fluxdown.core.protocol.callUnit
+import com.fluxdown.core.protocol.jsonObjectOmitNulls
 import com.fluxdown.core.store.Connection
-import com.fluxdown.fluxui.overlay.FluxToastKind
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
-private const val TAG = "FluxDiagnostics"
-
-/** 诊断页向用户反馈的出口（toast 与 HostException 本地化由页面提供）。 */
-internal class DiagnosticsUi(
-    val toast: (String, FluxToastKind) -> Unit,
-    val errorText: (HostException) -> String,
-)
-
-/** 主机诊断结果：已滤掉桌面专属项。 */
 internal class HostReport(
     val report: DiagnosticsReportDto,
     val checks: List<DiagnosticCheckDto>,
     val env: DaemonDiagnosticsDescribe?,
 )
 
-/**
- * 诊断页状态：设备检查（快、本地）+ 主机诊断（`agent.diagnostics.run`，慢 ≈60 s）+ 修复。
- * 设备检查进入页面 / 回到前台时自动刷新；主机诊断只在用户点「运行诊断」或修复后运行。
- */
+internal class DiagnosticPrompt(val title: String, val message: String, val confirm: () -> Unit)
+
+internal class DiagnosticFailure(val notice: Int, val retireReport: Boolean = false)
+
+internal fun diagnosticFailure(
+    error: HostException,
+    taskId: String?,
+    planning: DownloadCheck? = null,
+): DiagnosticFailure = when (error.code) {
+    HostErrorCode.Conflict -> DiagnosticFailure(R.string.androidDiagExpired, retireReport = true)
+    HostErrorCode.NotFound -> DiagnosticFailure(
+        if (taskId != null) R.string.androidDiagMissing else R.string.androidDiagFailed, retireReport = true,
+    )
+    HostErrorCode.Unauthorized -> DiagnosticFailure(R.string.androidDiagOffline, retireReport = true)
+    HostErrorCode.Unavailable -> when {
+        planning == DownloadCheck.Directory && error.reason == "saveDirUnavailable" ->
+            DiagnosticFailure(R.string.diagDirectoryUnavailable, retireReport = true)
+        error.retryable -> DiagnosticFailure(R.string.androidDiagOffline)
+        else -> DiagnosticFailure(R.string.androidDiagExpired, retireReport = true)
+    }
+    HostErrorCode.Unsupported -> DiagnosticFailure(R.string.androidDiagLegacy)
+    else -> DiagnosticFailure(R.string.androidDiagFailed)
+}
+
+/** Page work is replaceable; releasing the original session's ticket is not. Main dispatcher only. */
+internal class DiagnosticOperations(private val current: () -> Boolean) {
+    private var generation = 0L
+    private var job: Job? = null
+    var busy by mutableStateOf(false)
+        private set
+    var notice by mutableStateOf<Int?>(null)
+
+    fun perform(scope: CoroutineScope, onFailure: (HostException) -> Unit, block: suspend () -> Unit) {
+        if (busy || !current()) return
+        val issued = ++generation
+        busy = true
+        notice = null
+        job = scope.launch {
+            try {
+                if (issued == generation && current()) block()
+            } catch (e: HostException) {
+                if (issued == generation && current()) onFailure(e)
+            } finally {
+                if (issued == generation) busy = false
+            }
+        }
+    }
+
+    fun stop() {
+        generation++
+        job?.cancel()
+        job = null
+        busy = false
+    }
+
+    fun revoke(
+        appScope: CoroutineScope,
+        owner: HostSession,
+        session: () -> HostSession,
+        pending: DownloadPlan,
+        log: (HostErrorCode) -> Unit,
+    ) {
+        val issued = generation
+        appScope.launch {
+            // adopt() closes the old UniFFI handle; never send its ticket to a replacement.
+            if (session() !== owner) return@launch
+            try {
+                owner.callUnit(HostMethod.agentDownloadDiagnosticsCancel, pending.params())
+            } catch (e: HostException) {
+                log(e.code)
+                if (issued == generation && current()) notice = R.string.androidDiagFailed
+            }
+        }
+    }
+}
+
+/** One page/scope generation. All RPCs, including cancellation, use the original session. */
 @Stable
-internal class DiagnosticsModel(private val context: Context, private val container: AppContainer) {
-    /** null = 尚未完成首次设备检查。 */
+internal class DiagnosticsModel(
+    private val context: Context,
+    private val container: AppContainer,
+    private val owner: HostSession,
+    private val scope: CoroutineScope,
+    private val taskId: String?,
+    private val queues: DiagnosticQueueWatch,
+    stillBound: () -> Boolean,
+) {
+    private var disposed = false
+    private val current = { !disposed && stillBound() }
+    private val operations = DiagnosticOperations(current)
+    var observation by mutableStateOf<DownloadObservation?>(null)
+        private set
+    val report get() = observation?.report
+    var collectedAt by mutableStateOf<Long?>(null)
+        private set
+    var notice: Int?
+        get() = operations.notice
+        private set(value) { operations.notice = value }
+    val busy get() = operations.busy
+    var plan by mutableStateOf<DownloadPlan?>(null)
+        private set
+    var prompt by mutableStateOf<DiagnosticPrompt?>(null)
+    var preview by mutableStateOf(false)
+    var queueReport by mutableStateOf<DownloadReport?>(null)
+    private val recheck = DiagnosticRecheck()
     var device by mutableStateOf<List<MobileCheck>?>(null)
         private set
     var host by mutableStateOf<HostReport?>(null)
         private set
     var isRunning by mutableStateOf(false)
         private set
-
-    /** 正在修复的检查项（[DiagnosticsLogic.repairTag]）。 */
     var repairingTag by mutableStateOf<String?>(null)
         private set
     var lastRunAtMs by mutableStateOf<Long?>(null)
         private set
+    val hasRun get() = host != null
+    val issueCount get() = MobileChecks.issueCount(device.orEmpty()) + (host?.let { DiagnosticsLogic.issueCount(it.checks) } ?: 0)
+    val isBusy get() = busy || plan != null || prompt != null
 
-    /** 点过「运行诊断」（汇总据此区分「尚未运行」）。 */
-    var hasRun by mutableStateOf(false)
-        private set
-
-    val isBusy: Boolean get() = isRunning || repairingTag != null
-
-    /** [host] 报告所属主机：切换主机后旧报告不再显示，修复也不能把旧主机的目标发给新会话。 */
-    private var reportHostId: String? = null
-
-    /** 当前主机变化（页面按主机 id 调用）：丢弃属于其它主机的报告与汇总。 */
-    fun resetForHost(hostId: String) {
-        if (reportHostId == null || reportHostId == hostId) return
-        host = null
-        hasRun = false
-        lastRunAtMs = null
-        reportHostId = null
-    }
-
-    /** warn + error 的条数（设备 + 主机）。 */
-    val issueCount: Int
-        get() = MobileChecks.issueCount(device.orEmpty()) + (host?.let { DiagnosticsLogic.issueCount(it.checks) } ?: 0)
-
-    suspend fun refreshDevice(ui: DiagnosticsUi) {
-        device = MobileCheckRunner.run(context, container, ui.errorText)
-    }
-
-    suspend fun run(ui: DiagnosticsUi) {
-        if (isBusy) return
-        isRunning = true
-        hasRun = true
-        val startedOn = container.host.value.id
-        try {
-            // 设备检查先出结果；主机诊断随后（慢）。
-            refreshDevice(ui)
-            var hostFailed = false
-            if (container.store.state.value.connection == Connection.Live) {
-                try {
-                    val fetched = fetchHost(previousEnv = null)
-                    if (container.host.value.id != startedOn) return // 期间切换了主机：结果属于旧主机，丢弃
-                    host = fetched
-                    reportHostId = startedOn
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: HostException) {
-                    hostFailed = true
-                    ui.toast(ui.errorText(e), FluxToastKind.Error)
-                }
-            } else {
+    private fun perform(planning: DownloadCheck? = null, block: suspend () -> Unit) {
+        operations.perform(scope, { e ->
+            val failure = diagnosticFailure(e, taskId, planning)
+            notice = failure.notice
+            if (failure.retireReport) {
+                retireReport()
                 host = null
-                reportHostId = null
-                hostFailed = true
-                ui.toast(context.str(R.string.localServiceDisconnected), FluxToastKind.Warn)
             }
+        }) {
+            preview = false
+            block()
+        }
+    }
+
+    fun refresh() {
+        if (!isBusy) perform { snapshot() }
+    }
+
+    private fun retireReport() {
+        observation = null
+        collectedAt = null
+        queueReport = null
+        preview = false
+    }
+
+    fun canDispatch(source: DownloadReport, bound: DownloadContext, action: String): Boolean =
+        current() && !isBusy && report === source && container.store.state.value.guideAction(bound, action) == action
+
+    private suspend fun snapshot() {
+        retireReport()
+        queues.beginReport()
+        val result = owner.callJson(HostMethod.agentDownloadDiagnosticsSnapshot, jsonObjectOmitNulls("taskId" to taskId))
+        accept(result, null)
+    }
+
+    private fun accept(result: JsonValue, performed: DownloadPlan?) {
+        if (!current()) return
+        val receivedAt = SystemClock.elapsedRealtime()
+        val next = DownloadReport.decode(result, taskId) { context.stringByKey("downloadDiag_$it") != null }
+            ?: throw HostException(HostErrorCode.Internal)
+        queues.observe(next)
+        observation = DownloadObservation(next, result, taskId != null, receivedAt)
+        collectedAt = System.currentTimeMillis()
+        notice = when (recheck.observe(next, performed)) {
+            RecheckResult.Persists -> R.string.diagPcStill
+            RecheckResult.Inconclusive -> R.string.diagPcUnverified
+            RecheckResult.Resolved -> R.string.diagPcResolved
+            null -> null
+        }
+    }
+
+    fun startQueue(source: DownloadReport, bound: DownloadContext, queue: Queue) {
+        if (!canDispatch(source, bound, "queue") || queue.isRunning) return
+        perform {
+            val state = container.store.state.value
+            if (report !== source || state.guideAction(bound, "queue") == null || state.diagnosticQueues(taskId).singleOrNull() != queue) return@perform
+            owner.callUnit(HostMethod.daemonQueueStart, jsonObject("queueId" to queue.queueId))
+            if (current()) snapshot()
+        }
+    }
+
+    fun prepare(source: DownloadReport, check: DownloadCheck) {
+        if (source !== report || isBusy || check !in source.checks) return
+        perform(planning = check) {
+            val response = owner.callJson(HostMethod.agentDownloadDiagnosticsPlan, check.plan(source.id))
+            val pending = DownloadPlan.decode(response, check) ?: throw HostException(HostErrorCode.Internal)
+            if (current() && source === report) plan = pending else cancelTicket(pending)
+        }
+    }
+
+    fun run(pending: DownloadPlan) {
+        if (pending !== plan || busy) return
+        perform {
+            retireReport()
+            queues.beginReport()
+            try {
+                val result = owner.callJson(HostMethod.agentDownloadDiagnosticsRun, pending.params())
+                if (pending === plan) accept(result, pending)
+            } catch (cancelled: CancellationException) {
+                if (pending === plan) cancelTicket(pending)
+                throw cancelled
+            } finally {
+                if (pending === plan) plan = null
+            }
+        }
+    }
+
+    fun cancel(expired: Boolean = false) {
+        val pending = plan ?: return
+        plan = null
+        operations.stop()
+        retireReport()
+        notice = if (expired) R.string.androidDiagExpired else R.string.androidDiagCanceled
+        cancelTicket(pending)
+    }
+
+    fun dispose() {
+        disposed = true
+        if (plan != null) cancel() else operations.stop()
+    }
+
+    private fun cancelTicket(pending: DownloadPlan) {
+        operations.revoke(container.appScope, owner, { container.session }, pending) { code ->
+            Log.i("FluxDiagnostics", "ticket cancellation unavailable: $code")
+        }
+    }
+
+    fun runEnvironment() = perform {
+        isRunning = true
+        host = null
+        try {
+            val checks = MobileCheckRunner.run(context, container) { context.str(R.string.androidDiagOffline) }
+            if (!current()) return@perform
+            device = checks
+            if (container.store.state.value.connection != Connection.Live) return@perform
+            val result = DiagnosticsReportDto.fromJson(owner.callJson(HostMethod.agentDiagnosticsRun))
+            if (!current()) return@perform
+            val env = try {
+                DaemonDiagnosticsDescribe.fromJson(owner.callJson(HostMethod.daemonDiagnosticsDescribe))
+            } catch (e: HostException) {
+                if (e.code == HostErrorCode.Unauthorized) throw e
+                null
+            }
+            if (!current()) return@perform
+            host = HostReport(result, DiagnosticsLogic.visibleChecks(result.checks), env)
             lastRunAtMs = System.currentTimeMillis()
-            publish()
-            if (hostFailed) return
-            val issues = issueCount
-            if (issues == 0) {
-                ui.toast(context.str(R.string.doctorRunDoneHealthy), FluxToastKind.Success)
-            } else {
-                ui.toast(context.str(R.string.doctorRunDoneIssues, "n" to issues), FluxToastKind.Warn)
+            if (!host?.checks.isNullOrEmpty()) {
+                DiagnosticsSummary.record(container.host, container.store.state.value.snapshotGeneration, issueCount)
             }
         } finally {
             isRunning = false
         }
     }
 
-    /** 执行修复；成功与否都重新诊断（可能只完成了一部分）。 */
-    suspend fun repair(check: DiagnosticCheckDto, tag: String, ui: DiagnosticsUi) {
-        if (isBusy) return
-        val hostId = reportHostId ?: return
-        if (hostId != container.host.value.id) return // 报告属于另一台主机：不发修复
+    fun repair(check: DiagnosticCheckDto, tag: String) {
+        if (host?.checks?.none { it === check } != false) return
         val action = DiagnosticsLogic.repair(check) { context.stringByKey(it) != null } ?: return
-        repairingTag = tag
-        try {
+        perform {
+            repairingTag = tag
             try {
-                container.session.callUnit(HostMethod.agentDiagnosticsRepair, action.toJson())
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: HostException) {
-                ui.toast(repairErrorText(e, ui), FluxToastKind.Error)
+                owner.callUnit(HostMethod.agentDiagnosticsRepair, action.toJson())
+                if (current()) {
+                    host = null
+                    notice = R.string.androidDiagRecheck
+                }
+            } finally {
+                repairingTag = null
             }
-            try {
-                val fetched = fetchHost(previousEnv = host?.env)
-                if (container.host.value.id != hostId) return
-                host = fetched
-                lastRunAtMs = System.currentTimeMillis()
-                publish()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: HostException) {
-                ui.toast(ui.errorText(e), FluxToastKind.Error)
-            }
-        } finally {
-            repairingTag = null
         }
     }
 
-    private fun repairErrorText(e: HostException, ui: DiagnosticsUi): String {
-        val localized = DiagnosticsLogic.repairErrorKey(e.reason)?.let { context.stringByKey(it) }
-        return localized ?: context.str(R.string.doctorRepairFailed, "error" to ui.errorText(e))
-    }
-
-    /** `agent.diagnostics.run` + `daemon.diagnostics.describe`（后者失败不影响报告）。 */
-    private suspend fun fetchHost(previousEnv: DaemonDiagnosticsDescribe?): HostReport {
-        val report = DiagnosticsReportDto.fromJson(container.session.callJson(HostMethod.agentDiagnosticsRun))
-        var env = previousEnv
-        try {
-            env = DaemonDiagnosticsDescribe.fromJson(container.session.callJson(HostMethod.daemonDiagnosticsDescribe))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: HostException) {
-            Log.i(TAG, "describe unavailable: ${e.code} ${e.message}")
-        }
-        return HostReport(report, DiagnosticsLogic.visibleChecks(report.checks), env)
-    }
-
-    private fun publish() {
-        DiagnosticsSummary.record(container.host, issueCount)
-    }
-
-    // ───────────────────────────── 报告 ─────────────────────────────
-
-    fun reportText(): String {
-        val deviceLines = device.orEmpty().map { check ->
-            val resolved = context.resolve(check)
-            DiagnosticsLogic.ReportLine(resolved.level, resolved.title, "", resolved.detail, resolved.hint)
-        }
-        val hostPart = host?.let { h ->
-            DiagnosticsLogic.HostPart(
-                name = container.host.value.displayName,
-                appVersion = h.report.appVersion,
-                platform = h.report.platform,
-                dataDir = h.report.agentDataDir,
-                daemonConnected = h.report.daemonConnected,
-                daemonSummary = h.env?.let { envSummary(it) },
-                lines = h.checks.map { check ->
-                    DiagnosticsLogic.ReportLine(
-                        level = check.level,
-                        label = context.checkLabel(check),
-                        target = check.target,
-                        detail = check.detail,
-                        hint = context.hintText(check) ?: check.hint,
-                    )
-                },
-            )
-        }
-        return DiagnosticsLogic.renderReport(
-            DiagnosticsLogic.ReportInput(
-                appVersion = context.appVersionName(),
-                deviceDescription = "Android ${Build.VERSION.RELEASE} · ${Build.MANUFACTURER} ${Build.MODEL}",
-                generatedAtUnixMs = lastRunAtMs ?: System.currentTimeMillis(),
-                device = deviceLines,
-                host = hostPart,
-            ),
-        )
-    }
-
-    private fun envSummary(env: DaemonDiagnosticsDescribe): String = listOf(
-        env.service.serviceVersion,
-        counts(env),
-        "log dir ${env.logDir}",
-    ).joinToString(" · ")
-
-    /** 「N 任务 · N 队列 · N 任务组」。 */
     fun counts(env: DaemonDiagnosticsDescribe): String =
         context.str(R.string.mobileDiagEnvCounts, "tasks" to env.tasks, "queues" to env.queues, "groups" to env.groups)
 }

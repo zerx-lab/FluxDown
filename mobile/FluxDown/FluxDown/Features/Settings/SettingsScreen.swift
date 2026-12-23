@@ -154,7 +154,7 @@ private struct SettingsHomeList: View {
         }
 
         Section {
-            tile(.diagnostics, L("settingsCatDoctor"), DiagnosticsPage.readout(ctx) ?? L("settingsCatDoctorDesc"), "stethoscope", .mint)
+            tile(.diagnostics, L("downloadDiagTitle"), L("mobileDownloadDiagDesc"), "stethoscope", .mint)
             tile(.about, L("settingsCatAbout"), "v\(SettingsAppVersion.current)", "info.circle.fill", .gray)
         } header: {
             Text(L("settingsGroupMaintenance"))

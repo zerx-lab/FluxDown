@@ -356,8 +356,8 @@ impl DownloadManager {
         Ok(())
     }
 
-    /// 不在会话里的任务的种子字节（离线校验要靠它加入会话）：.torrent 建的任务取库里的，
-    /// 磁力任务取会话目录缓存的 `{info_hash}.torrent`（须与任务一致）。
+    /// 离线校验优先用库里的种子。规则磁力复用恢复时的身份和路径校验；
+    /// 普通磁力仍从会话目录读取 `{info_hash}.torrent`。
     async fn bt_check_source(
         &self,
         task: &TaskInfo,
@@ -374,9 +374,13 @@ impl DownloadManager {
                 .ok_or_else(not_known)?;
             return Ok(TorrentSource::TorrentFileBytes(bytes));
         }
-        let expected = TorrentSource::Magnet(task.url.clone())
-            .info_hash_hex()
-            .ok_or_else(not_known)?;
+        let source = super::bt_rules::admission(&self.db, &task.task_id)
+            .await?
+            .source(TorrentSource::Magnet(task.url.clone()));
+        if matches!(source, TorrentSource::TorrentFileBytes(_)) {
+            return Ok(source);
+        }
+        let expected = source.info_hash_hex().ok_or_else(not_known)?;
         let bytes = match tokio::fs::read(bt.torrent_path(&expected)).await {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

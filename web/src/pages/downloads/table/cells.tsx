@@ -7,6 +7,7 @@ import { usePrefBool } from '../../../lib/rpc'
 import { FileIcon } from '../../../lib/icon-pack'
 import { Badge, Icon, Tooltip } from '../../../ui'
 import { reopenFileConflicts } from '../dialogs/fileConflict'
+import { FailureDiagnosis } from '../dialogs/DiagnosticOverlay'
 import { percentLabel } from '../model/task'
 import { localizeTaskError } from '../model/taskError'
 import type { DownloadTaskView } from '../model/task'
@@ -98,6 +99,7 @@ export function StatusCell({ t, view, density }: { t: Translate; view: DownloadT
     <div className="tabular flex min-w-0 flex-col justify-center text-xs" title={tooltip}>
       <div className="flex min-w-0 items-center gap-1.5">
         <span className={cn('truncate', taskStatusClass(view))} title={view.duplicateDownload ? label : undefined}>{label}</span>
+        {view.state === 'failed' && view.source === 'local' ? <FailureDiagnosis taskId={view.taskId} /> : null}
       </div>
       {twoLine && detail ? <div className="truncate text-xs text-text-tertiary">{detail}</div> : null}
     </div>

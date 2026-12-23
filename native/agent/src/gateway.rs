@@ -1,5 +1,6 @@
 //! agent 官方 UI Gateway：单一 RPC 会话、agent 快照与 daemon 透明转发。
 
+mod download_diagnostics;
 mod ipc;
 mod local;
 mod restart;
@@ -170,6 +171,7 @@ impl GatewayService {
                 Uuid::new_v4().to_string(),
                 vec![
                     method::CAPABILITY_AGENT_GATEWAY.to_owned(),
+                    method::CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS.to_owned(),
                     method::CAPABILITY_AGENT_AUTH.to_owned(),
                     method::CAPABILITY_AGENT_SYNC.to_owned(),
                     method::CAPABILITY_AGENT_REMOTE_TASKS.to_owned(),
@@ -1066,6 +1068,14 @@ impl GatewayService {
                 })
                 .await
             }
+            method::AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT
+            | method::AGENT_DOWNLOAD_DIAGNOSTICS_PLAN
+            | method::AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL => {
+                session.diagnostics.dispatch(self, session, request).await
+            }
+            method::AGENT_DOWNLOAD_DIAGNOSTICS_RUN => {
+                session.diagnostics.run(self, session, request.params).await
+            }
             method::AGENT_DIAGNOSTICS_RUN => {
                 diagnostics_value(self.diagnostics.run().await).and_then(to_value)
             }
@@ -1093,6 +1103,70 @@ impl GatewayService {
                 .map_err(update_error)
                 .and_then(to_value),
             method::AGENT_UPDATE_CANCEL => to_value(self.update.cancel()),
+            method::DAEMON_RSS_TRANSFER => {
+                let desktop = cfg!(target_os = "macos")
+                    && !self.server_mode
+                    && session.allow_local_platform
+                    && matches!(session.auth.credential(), RpcCredential::Agent);
+                let server = cfg!(target_os = "linux")
+                    && self.server_mode
+                    && !matches!(session.auth.credential(), RpcCredential::Device { .. });
+                if !desktop && !server {
+                    return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
+                }
+                self.daemon
+                    .call::<serde_json::Value, serde_json::Value>(&request.method, request.params)
+                    .await
+            }
+            method::AGENT_SUBSCRIPTION_AUTHORIZE
+            | method::AGENT_SUBSCRIPTION_REVOKE
+            | method::AGENT_SUBSCRIPTION_FOLDERS
+            | method::AGENT_SUBSCRIPTION_CREDENTIAL
+            | method::DAEMON_RSS_VALIDATE
+            | method::DAEMON_RSS_CREATE_SOURCE
+            | method::DAEMON_RSS_UPDATE_SOURCE => {
+                let desktop = cfg!(target_os = "macos")
+                    && !self.server_mode
+                    && session.allow_local_platform
+                    && matches!(session.auth.credential(), RpcCredential::Agent);
+                let server = cfg!(target_os = "linux")
+                    && self.server_mode
+                    && !matches!(session.auth.credential(), RpcCredential::Device { .. });
+                let mut params = request.params.unwrap_or_else(|| serde_json::json!({}));
+                let obj = subscription_params(&mut params, &request.method, desktop, server)?;
+                if request.method == method::AGENT_SUBSCRIPTION_CREDENTIAL {
+                    obj.insert(
+                        "_remoteSession".into(),
+                        serde_json::json!(session.subscription_session),
+                    );
+                }
+                if desktop {
+                    obj.insert(
+                        "_subscriptionSession".into(),
+                        serde_json::json!(session.subscription_session),
+                    );
+                }
+                let mut result = self
+                    .daemon
+                    .call::<_, serde_json::Value>(&request.method, Some(params))
+                    .await?;
+                if request.method == method::AGENT_SUBSCRIPTION_FOLDERS
+                    && let Some(obj) = result.as_object_mut()
+                {
+                    obj.insert(
+                        "remoteDirectories".into(),
+                        serde_json::json!(
+                            self.server_mode
+                                && cfg!(target_os = "linux")
+                                && !matches!(
+                                    session.auth.credential(),
+                                    RpcCredential::Device { .. }
+                                )
+                        ),
+                    );
+                }
+                Ok(result)
+            }
             name if name.starts_with("daemon.") => {
                 self.daemon
                     .call::<serde_json::Value, serde_json::Value>(name, request.params)
@@ -2300,6 +2374,40 @@ fn sound_preview_error(error: crate::sound::PreviewError) -> RpcErrorData {
     }
 }
 
+fn subscription_params<'a>(
+    params: &'a mut serde_json::Value,
+    name: &str,
+    desktop: bool,
+    server: bool,
+) -> Result<&'a mut serde_json::Map<String, serde_json::Value>, RpcErrorData> {
+    let obj = params
+        .as_object_mut()
+        .ok_or_else(|| invalid_field("params"))?;
+    obj.remove("_subscriptionSession");
+    obj.remove("_remoteSession");
+    let local_grant = matches!(
+        name,
+        method::AGENT_SUBSCRIPTION_AUTHORIZE | method::AGENT_SUBSCRIPTION_REVOKE
+    );
+    let directory = matches!(
+        name,
+        method::AGENT_SUBSCRIPTION_CREDENTIAL | method::AGENT_SUBSCRIPTION_FOLDERS
+    ) || obj
+        .get("providerId")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(crate::api_host::directory_provider);
+    if (!desktop && local_grant) || (!desktop && !server && directory) {
+        return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
+    }
+    if name == method::DAEMON_RSS_VALIDATE && !desktop && !server {
+        if obj.get("discoveryPage").is_some_and(|page| !page.is_null()) {
+            return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
+        }
+        obj.remove("discover");
+    }
+    Ok(obj)
+}
+
 fn invalid_field(field: &str) -> RpcErrorData {
     RpcErrorData {
         field: Some(field.to_owned()),
@@ -3129,6 +3237,11 @@ async fn run_socket(
                             responses = Some(response_rx);
                             advertised_torrent_import = *torrent_import.borrow_and_update();
                             let mut hello = service.session_hello(session.allow_local_platform, advertised_torrent_import);
+                            if cfg!(target_os = "linux") && service.server_mode
+                                && !matches!(session.auth.credential(), RpcCredential::Device { .. })
+                            {
+                                hello.capabilities.push(method::CAPABILITY_AGENT_SUBSCRIPTION_TOOLS.to_owned());
+                            }
                             if ui_acknowledges_bootstrap {
                                 events.desktop_launch_gate().begin_bootstrap();
                                 hello.capabilities.push(method::CAPABILITY_CLIENT_UI_READY.to_owned());
@@ -3277,6 +3390,7 @@ async fn run_socket(
             (ui_acknowledges_bootstrap || legacy_desktop).then(|| events.desktop_launch_gate());
         let _ = owner.stop(gate);
     }
+    session.diagnostics.close();
     finish_writer(out, writer).await;
     drop(events);
     if ui_client {
@@ -3568,11 +3682,16 @@ fn internal_daemon_method(method_name: &str) -> bool {
     matches!(
         method_name,
         method::DAEMON_BT_GUARD_CLOUD_APPLY
+            | method::DAEMON_RSS_CATEGORY_ROUTE
             | method::DAEMON_BT_GUARD_EVIDENCE_DRAIN
             | method::DAEMON_PLUGIN_INSTALL_PRIVATE
             | method::DAEMON_PLUGIN_REVOKE_PRIVATE
             | method::DAEMON_TASK_RENEW_OFFLINE
             | method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET
+            | method::DAEMON_NET_MEASURE_ROUTES
+            | method::DAEMON_DIAGNOSTICS_PROBE
+            | method::DAEMON_DIAGNOSTICS_DIRECTORY
+            | method::DAEMON_DIAGNOSTICS_FIX_COMPONENT
     )
 }
 
@@ -3648,12 +3767,11 @@ fn lane_for(method_name: &str) -> Lane {
     if method_name == method::AGENT_REMOTE_RECONNECT {
         return Lane::Local;
     }
+    if fluxdown_protocol::method::is_slow_daemon_method(method_name) {
+        return Lane::DaemonSlow;
+    }
     if method_name.starts_with("daemon.") {
-        return if fluxdown_protocol::method::is_slow_daemon_method(method_name) {
-            Lane::DaemonSlow
-        } else {
-            Lane::Daemon
-        };
+        return Lane::Daemon;
     }
     // 助手方法是云端往返(建会话、提问等响应头),且 `cancel` / `confirm` 必须能越过在途的提问:
     // 与慢 daemon 调用同道并发下发,不占用串行的 Local / Cloud 通道。
@@ -3727,6 +3845,8 @@ fn lane_for(method_name: &str) -> Lane {
     } else if method_name.starts_with("agent.link.")
         || method_name == method::AGENT_SOUND_PREVIEW
         || method_name.starts_with("agent.diagnostics.")
+        || method_name == method::AGENT_DOWNLOAD_DIAGNOSTICS_PLAN
+        || method_name == method::AGENT_DOWNLOAD_DIAGNOSTICS_RUN
     {
         Lane::Slow
     } else {
@@ -3735,6 +3855,7 @@ fn lane_for(method_name: &str) -> Lane {
 }
 
 struct RequestLanes {
+    diagnostics: Arc<download_diagnostics::Session>,
     cloud: tokio::sync::mpsc::Sender<RpcRequest>,
     daemon: tokio::sync::mpsc::Sender<RpcRequest>,
     daemon_slow: tokio::sync::mpsc::Sender<RpcRequest>,
@@ -3778,6 +3899,7 @@ impl RequestLanes {
         let repair = start();
         let (daemon_slow, mut receiver) = tokio::sync::mpsc::channel::<RpcRequest>(LANE_QUEUE);
         let service = Arc::clone(service);
+        let diagnostics = Arc::clone(&session.diagnostics);
         let session = session.clone();
         tasks.spawn(async move {
             let mut calls = tokio::task::JoinSet::new();
@@ -3818,6 +3940,7 @@ impl RequestLanes {
             slow,
             repair,
             tasks,
+            diagnostics,
         }
     }
 
@@ -3831,7 +3954,9 @@ impl RequestLanes {
             slow,
             repair,
             mut tasks,
+            diagnostics,
         } = self;
+        diagnostics.close();
         drop((cloud, daemon, daemon_slow, local, icon, slow, repair));
         while let Some(completed) = tasks.join_next().await {
             if let Err(error) = completed {
@@ -3923,6 +4048,38 @@ mod tests {
         GatewayService, GatewayShell, Lane, ensure_exposed_auth_token, lane_for,
         load_or_create_bearer,
     };
+    #[test]
+    fn subscription_parameters_require_named_fields_and_an_authorized_host() {
+        use super::{method, subscription_params};
+        for name in [
+            method::DAEMON_RSS_VALIDATE,
+            method::DAEMON_RSS_CREATE_SOURCE,
+            method::DAEMON_RSS_UPDATE_SOURCE,
+        ] {
+            let mut array = serde_json::json!(["fluxdown.ftp", "ftp://example.test/"]);
+            assert!(subscription_params(&mut array, name, true, false).is_err());
+            for provider in [
+                "fluxdown.ftp",
+                "fluxdown.folder",
+                "fluxdown.sftp",
+                "fluxdown.dav",
+                "fluxdown.ftps",
+            ] {
+                let mut params = serde_json::json!({"providerId": provider, "_subscriptionSession":"fake", "_remoteSession":"fake"});
+                assert!(subscription_params(&mut params, name, false, false).is_err());
+                assert!(subscription_params(&mut params, name, false, true).is_ok());
+                assert_eq!(params, serde_json::json!({"providerId":provider}));
+            }
+        }
+        let mut feed = serde_json::json!({"url":"https://example.test/rss", "discover":true});
+        assert!(subscription_params(&mut feed, method::DAEMON_RSS_VALIDATE, false, false).is_ok());
+        assert!(feed.get("discover").is_none());
+        assert!(
+            subscription_params(&mut feed, method::AGENT_SUBSCRIPTION_AUTHORIZE, false, true)
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn service_bearer_is_exact_stable_and_private() {
         let dir = std::env::temp_dir().join(format!(
@@ -4471,6 +4628,7 @@ mod tests {
                 blobs.clone(),
                 link.clone(),
                 None,
+                server_mode,
             ));
             let mut api_config = fluxdown_api::server::ApiServerConfig::from_config_map(
                 &std::collections::HashMap::new(),
@@ -6712,8 +6870,12 @@ mod tests {
             .filter(|name| name.starts_with("agent."))
             .enumerate()
         {
-            // 版本检查会真的访问官方站点；用非法渠道让它在触网前返回 InvalidArgument。
-            let params = if method_name == fluxdown_protocol::method::AGENT_UPDATE_CHECK {
+            // 订阅分支先校验具名参数，再检查宿主支持；用数组区分平台限制与分发缺失。
+            let subscription = method_name.starts_with("agent.subscription.");
+            let params = if subscription {
+                serde_json::json!([])
+            } else if method_name == fluxdown_protocol::method::AGENT_UPDATE_CHECK {
+                // 版本检查会真的访问官方站点；用非法渠道让它在触网前返回 InvalidArgument。
                 serde_json::json!({ "channel": "offline-test" })
             } else if method_name == fluxdown_protocol::method::AGENT_CLOUD_ENDPOINT_SET {
                 serde_json::json!({ "baseUrl": &cloud_base })
@@ -6733,7 +6895,18 @@ mod tests {
             )
             .await
             .unwrap_or_else(|_| panic!("{method_name} dispatch timed out"));
-            if let RpcResponse::Failure(failure) = response
+            if subscription {
+                let RpcResponse::Failure(failure) = response else {
+                    panic!("{method_name} accepted positional parameters");
+                };
+                let data = failure.error.data.expect("subscription error data");
+                assert_eq!(
+                    data.code,
+                    ApplicationErrorCode::InvalidArgument,
+                    "{method_name}"
+                );
+                assert_eq!(data.field.as_deref(), Some("params"), "{method_name}");
+            } else if let RpcResponse::Failure(failure) = response
                 && failure.error.data.as_ref().map(|data| data.code)
                     == Some(ApplicationErrorCode::Unsupported)
             {
@@ -6761,6 +6934,10 @@ mod tests {
             method::DAEMON_PLUGIN_REVOKE_PRIVATE,
             method::DAEMON_TASK_RENEW_OFFLINE,
             method::DAEMON_TASK_OFFLINE_RENEWAL_TARGET,
+            method::DAEMON_NET_MEASURE_ROUTES,
+            method::DAEMON_DIAGNOSTICS_PROBE,
+            method::DAEMON_DIAGNOSTICS_DIRECTORY,
+            method::DAEMON_DIAGNOSTICS_FIX_COMPONENT,
         ];
         let forwarded = [
             method::DAEMON_BT_GUARD_STATE,
@@ -8232,6 +8409,7 @@ mod tests {
 
         let (sender, _receiver) = tokio::sync::mpsc::channel(1);
         let lanes = super::RequestLanes {
+            diagnostics: Default::default(),
             cloud: sender.clone(),
             daemon: sender.clone(),
             daemon_slow: sender.clone(),
@@ -8267,6 +8445,18 @@ mod tests {
             Lane::Slow
         ));
         assert!(matches!(lane_for("agent.diagnostics.run"), Lane::Slow));
+        assert!(matches!(
+            lane_for("agent.downloadDiagnostics.plan"),
+            Lane::Slow
+        ));
+        assert!(matches!(
+            lane_for("agent.downloadDiagnostics.run"),
+            Lane::Slow
+        ));
+        assert!(matches!(
+            lane_for("agent.downloadDiagnostics.cancel"),
+            Lane::Local
+        ));
         assert!(matches!(lane_for("system.ping"), Lane::Local));
         assert!(matches!(
             lane_for(fluxdown_protocol::method::AGENT_SOUND_PREVIEW),

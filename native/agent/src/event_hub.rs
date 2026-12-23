@@ -1,7 +1,7 @@
 //! agent 自有状态与 daemon 缓存的原子投影和事件序列。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, DaemonEvent, DaemonSnapshot, EventFrame, ServiceEvent, Snapshot,
@@ -16,10 +16,17 @@ use uuid::Uuid;
 const EVENT_CAPACITY: usize = 8192;
 const RECENT_TASK_RUN_CAPACITY: usize = 1024;
 
+/// Called synchronously under the projection lock, after applying each event.
+/// Never re-enter the hub or take a session lock. Return false to stop observing.
+pub(crate) trait ProjectionObserver: Send + Sync {
+    fn observe(&self, snapshot: &AgentSnapshot, event: &AgentEvent) -> bool;
+}
+
 struct AgentEventState {
     epoch: String,
     sequence: u64,
     snapshot: AgentSnapshot,
+    observers: Vec<Weak<dyn ProjectionObserver>>,
     /// Sequence of a real transition into a new run, not a completion snapshot.
     recent_task_runs: VecDeque<ObservedTaskRun>,
     failure_annotations: FailureAnnotations,
@@ -598,6 +605,7 @@ impl AgentEventHub {
                 epoch: Uuid::new_v4().to_string(),
                 sequence: 0,
                 snapshot,
+                observers: Vec::new(),
                 recent_task_runs: VecDeque::new(),
                 failure_annotations: FailureAnnotations::default(),
                 #[cfg(all(feature = "desktop", any(windows, test)))]
@@ -722,6 +730,20 @@ impl AgentEventHub {
     pub fn inspect<R>(&self, read: impl FnOnce(&AgentSnapshot) -> R) -> R {
         let state = lock_or_recover(&self.state);
         read(&state.snapshot)
+    }
+
+    /// Capture state and start observing at exactly the same projection boundary.
+    /// The caller owns the observer; no broadcast receiver or event backlog is needed.
+    pub(crate) fn inspect_and_observe<O: ProjectionObserver + 'static, R>(
+        &self,
+        read: impl FnOnce(&AgentSnapshot) -> (Arc<O>, R),
+    ) -> (Arc<O>, R) {
+        let mut state = lock_or_recover(&self.state);
+        let (observer, result) = read(&state.snapshot);
+        state.observers.retain(|weak| weak.strong_count() != 0);
+        let weak = Arc::downgrade(&observer);
+        state.observers.push(weak);
+        (observer, result)
     }
 
     pub(crate) fn cursor(&self) -> u64 {
@@ -971,6 +993,10 @@ impl AgentEventHub {
             tray.sequence = *sequence;
             tray.apply(&event, &mut snapshot.daemon);
         }
+        state.observers.retain(|weak| {
+            weak.upgrade()
+                .is_some_and(|observer| observer.observe(&state.snapshot, &event))
+        });
         let frame = Arc::new(EventFrame {
             epoch: state.epoch.clone(),
             sequence: state.sequence,

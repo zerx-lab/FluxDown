@@ -6,9 +6,11 @@ use std::sync::Arc;
 use fluxdown_ui_account::{AccountView, ReferralView};
 use fluxdown_ui_extensions::{ExtensionsEvent, ExtensionsView};
 use fluxdown_ui_i18n::keys;
-use fluxdown_ui_settings::{SettingsContentSlots, SettingsTarget, SettingsView, VisibleSlot};
+use fluxdown_ui_settings::{
+    DownloadDiagnosticsAction, SettingsContentSlots, SettingsTarget, SettingsView, VisibleSlot,
+};
 use fluxdown_ui_shell::{AuxiliaryWindowView, auxiliary_window_options};
-use gpui::{App, AppContext as _, px, size};
+use gpui::{App, AppContext as _, Context, Window, px, size};
 use gpui_component::Root;
 
 use crate::{
@@ -66,6 +68,22 @@ pub fn open(cx: &mut App) {
             )
         });
         Desktop::global_mut(cx).settings_view = Some(settings.downgrade());
+        cx.subscribe(&settings, |_, event: &DownloadDiagnosticsAction, cx| {
+            // Only navigate. The destination retains its own user confirmation flow.
+            match event.action.as_str() {
+                "queue" => cx.defer(crate::windows::queue_manager::open),
+                "retry" => {
+                    let task_id = event.task_id.clone();
+                    cx.defer(move |cx| crate::windows::task_detail::open(cx, task_id));
+                }
+                "selection" => {
+                    let task_id = event.task_id.clone();
+                    cx.defer(move |cx| crate::windows::selection::reveal_for_task(cx, task_id));
+                }
+                _ => {}
+            }
+        })
+        .detach();
         attach(&session, &extensions, cx);
         extensions.update(cx, |extensions, cx| {
             extensions
@@ -93,15 +111,45 @@ pub fn open(cx: &mut App) {
 }
 
 /// 打开（或聚焦）设置窗口并定位到 `target`。
-///
+pub fn reveal(cx: &mut App, target: SettingsTarget) {
+    reveal_with(cx, move |view, window, cx| view.reveal(&target, window, cx));
+}
+
+pub(super) fn reveal_download_diagnostics(cx: &mut App, task_id: String) {
+    reveal_with(cx, move |view, window, cx| {
+        view.reveal_download_diagnostics(task_id, window, cx);
+    });
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn reveal_rss_diagnosis(cx: &mut App, event: &fluxdown_ui_rss::RssDiagnosis) {
+    let current = event.current.clone();
+    let task = event.task_id.clone();
+    let created = event.created.clone();
+    cx.defer(move |cx| {
+        if *current.read(cx) {
+            reveal_now(cx, move |view, window, cx| {
+                view.reveal_rss_diagnosis(task, created, current, window, cx);
+            });
+        }
+    });
+}
+
 /// 一律 defer：菜单 / 快捷键 / 命令面板触发时都处于活动窗口的 update 栈内
 /// （`App::dispatch_action` 经活动窗口分发），同步 `handle.update` 会静默失败。
-pub fn reveal(cx: &mut App, target: SettingsTarget) {
-    cx.defer(move |cx| {
-        open(cx);
-        let Some(handle) = WindowRegistry::handle(cx, &WindowKey::Settings) else {
-            return;
-        };
+fn reveal_with(
+    cx: &mut App,
+    reveal: impl FnOnce(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
+) {
+    cx.defer(move |cx| reveal_now(cx, reveal));
+}
+
+fn reveal_now(
+    cx: &mut App,
+    reveal: impl FnOnce(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
+) {
+    open(cx);
+    WindowRegistry::reveal_settings(cx, move |handle, cx| {
         let Some(view) = Desktop::global(cx)
             .settings_view
             .as_ref()
@@ -110,7 +158,7 @@ pub fn reveal(cx: &mut App, target: SettingsTarget) {
             return;
         };
         if let Err(error) = handle.update(cx, |_, window, cx| {
-            view.update(cx, |view, cx| view.reveal(&target, window, cx));
+            view.update(cx, |view, cx| reveal(view, window, cx));
         }) {
             log::debug!("view or window released before lifecycle update: {error:#}");
         }

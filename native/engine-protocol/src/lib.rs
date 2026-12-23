@@ -199,6 +199,12 @@ pub fn task_runtime_to_dto(
             .hls_fragments
             .map(|(written, total)| HlsFragmentProgress { written, total }),
         source_bytes: runtime.source_bytes.map(source_bytes_to_dto),
+        diagnostic_rates: runtime.diagnostic_rates,
+        diagnostic_received: runtime.diagnostic_received,
+        diagnostic_write_stalled: runtime.diagnostic_write_stalled,
+        diagnostic_no_progress: runtime.diagnostic_no_progress,
+        diagnostic_near_limit_bps: runtime.diagnostic_near_limit_bps,
+        diagnostic_limiter_queue_id: runtime.diagnostic_limiter_queue_id,
     }
 }
 
@@ -319,10 +325,41 @@ pub fn group_info_to_dto(group: GroupInfo) -> GroupDto {
 /// 将引擎 RSS 源投影转换为 wire DTO。
 #[must_use]
 pub fn rss_source_info_to_dto(source: RssSourceInfo) -> RssSourceDto {
+    let (last_error, health_code) = if source.provider_id == fluxdown_engine::rss::RSS_PROVIDER_ID
+        && let Some(code) = source.last_error.strip_prefix("rss-health:")
+    {
+        let message = if let Some(status) = code
+            .strip_prefix("http:")
+            .filter(|raw| raw.len() == 3)
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|n| (400..=599).contains(n))
+        {
+            Some(format!("Subscription request failed (HTTP {status})"))
+        } else if let Some(tag) = code.strip_prefix("network:")
+            && fluxdown_protocol::download_diagnostics::network_failure(tag).is_some()
+        {
+            Some(format!("Subscription network error ({tag})"))
+        } else {
+            match code {
+                "invalid" => Some("Invalid subscription feed".to_owned()),
+                "unsafe" => Some("Unsafe subscription address".to_owned()),
+                "limit" => Some("Subscription feed exceeds the size or item limit".to_owned()),
+                "unknown" => Some("Subscription fetch failed".to_owned()),
+                _ => None,
+            }
+        };
+        match message {
+            Some(text) => (text, Some(source.last_error)),
+            None => ("Subscription fetch failed".to_owned(), None),
+        }
+    } else {
+        (source.last_error, None)
+    };
     RssSourceDto {
         source_id: source.source_id,
         provider_id: source.provider_id,
         provider_config: source.provider_config,
+        include_existing: source.include_existing,
         url: source.url,
         name: source.name,
         enabled: source.enabled,
@@ -345,7 +382,8 @@ pub fn rss_source_info_to_dto(source: RssSourceInfo) -> RssSourceDto {
         proxy_url: source.proxy_url,
         last_fetch_at: source.last_fetch_at,
         last_success_at: source.last_success_at,
-        last_error: source.last_error,
+        last_error,
+        health_code,
         fail_count: source.fail_count,
         seeded: source.seeded,
         position: source.position,
@@ -365,6 +403,7 @@ pub fn rss_source_dto_to_engine(source: RssSourceDto) -> RssSourceInfo {
             source.provider_id
         },
         provider_config: source.provider_config,
+        include_existing: source.include_existing,
         url: source.url,
         name: source.name,
         enabled: source.enabled,

@@ -30,12 +30,15 @@ export interface ItemRowProps {
   onToggle: (guid: string) => void
   onAct: (guids: readonly string[], action: ItemAction) => void
   onViewImages: (item: RssItemDto) => void
+  directory: boolean
+  onDiagnose?: (item: RssItemDto) => void
 }
 
-function ItemRowImpl({ item, statusKey, selected, busy, canAct, stale, mobile, onToggle, onAct, onViewImages }: ItemRowProps) {
+function ItemRowImpl({ item, statusKey, selected, busy, canAct, stale, mobile, onToggle, onAct, onViewImages, directory, onDiagnose }: ItemRowProps) {
   const units = useFileSizeUnits()
   const t = useT()
-  const reason = reasonKey(item.reason)
+  const reasonCode = reasonKey(item.reason, directory)
+  const reason = reasonCode ? t(reasonCode) : null
   const date = dateText(item.pubDate)
   const size = bytesText(item.enclosureLength, units)
   const meta = [date !== '' ? `${t('rssPublishedAt')} · ${date}` : '', size].filter((part) => part !== '').join(' · ')
@@ -43,11 +46,18 @@ function ItemRowImpl({ item, statusKey, selected, busy, canAct, stale, mobile, o
   const hasImages = (item.imageCount ?? 0) > 0
   const taskMissing = item.status === RSS_ITEM_STATUS.downloaded && statusKey === 'rssTaskMissing'
   const downloadLabel = busy ? t('rssActionPreparing') : item.status === RSS_ITEM_STATUS.downloaded ? t('rssActionRedownload') : t('rssActionDownload')
-  const status = (
-    <Badge tone={taskMissing ? 'destructive' : 'neutral'} className="max-w-full truncate">
+  const failed = statusKey === 'statusError'
+  const badge = (
+    <Badge tone={taskMissing || failed ? 'destructive' : 'neutral'} className="max-w-full truncate">
       {t(statusKey)}
     </Badge>
   )
+  const status = failed && onDiagnose && canAct ? (
+    <button type="button" className="max-w-full cursor-pointer underline" title={t('webDiagDiagnose')}
+      aria-label={`${t(statusKey)} · ${t('webDiagDiagnose')}`} onClick={() => onDiagnose(item)}>
+      {badge}
+    </button>
+  ) : badge
   const select = (
     <label className="flex size-8 shrink-0 cursor-pointer items-center justify-center coarse:size-11">
       <Checkbox checked={selected} onCheckedChange={() => onToggle(item.guid)} aria-label={t('rssSelectVisible')} />
@@ -72,7 +82,7 @@ function ItemRowImpl({ item, statusKey, selected, busy, canAct, stale, mobile, o
           {meta !== '' ? <div className="truncate text-xs text-text-tertiary tabular">{meta}</div> : null}
           <div className="flex min-w-0 items-center gap-2">
             <div className="shrink-0">{status}</div>
-            {reason ? <span className="truncate text-xs text-text-tertiary">{t(reason)}</span> : null}
+            {reason ? <span className="truncate text-xs text-text-tertiary" title={reason}>{reason}</span> : null}
           </div>
         </div>
         <ActionMenu
@@ -92,7 +102,7 @@ function ItemRowImpl({ item, statusKey, selected, busy, canAct, stale, mobile, o
           {item.title}
         </div>
         {meta !== '' ? <div className="truncate text-xs text-text-tertiary tabular">{meta}</div> : null}
-        {reason ? <div className="truncate text-xs text-text-tertiary">{t(reason)}</div> : null}
+        {reason ? <div className="truncate text-xs text-text-tertiary" title={reason}>{reason}</div> : null}
       </div>
       <div className="flex w-[120px] shrink-0 justify-end">{status}</div>
       {hasImages ? (

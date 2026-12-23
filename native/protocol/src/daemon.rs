@@ -252,6 +252,9 @@ pub struct DaemonRuntimeStatsDto {
     /// consumers must not infer that it is safe to execute a low-speed power action.
     #[serde(default)]
     pub local_work_count: Option<u32>,
+    /// Advances on download throttle changes, including a change back to the original cap.
+    #[serde(default)]
+    pub download_policy_epoch: u64,
 }
 
 /// daemon 托管组件标识。
@@ -3897,6 +3900,9 @@ pub struct RssSourceDto {
     /// provider 专属配置 JSON；缺省为空。
     #[serde(default)]
     pub provider_config: String,
+    /// 首次成功抓取也按过滤规则处理已有条目。
+    #[serde(default)]
+    pub include_existing: bool,
     pub url: String,
     /// 空 = 用 feed 标题回填。
     #[serde(default)]
@@ -3955,6 +3961,9 @@ pub struct RssSourceDto {
     /// 只读：上次失败原因（空 = 健康）。
     #[serde(default)]
     pub last_error: String,
+    /// Read-only built-in feed diagnosis, separate from the human-readable error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_code: Option<String>,
     /// 只读：连续失败次数（驱动指数退避）。
     #[serde(default)]
     pub fail_count: i32,
@@ -4027,6 +4036,14 @@ pub struct RssItemActionRequest {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RssValidateRequest {
+    /// Opt in to HTML discovery during this preview only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discover: bool,
+    /// Original page when verifying a selected candidate. Never persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_page: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
     /// 订阅来源 provider；缺省/空为内置 RSS provider。
     #[serde(default = "default_rss_provider_id")]
     pub provider_id: String,
@@ -4042,12 +4059,27 @@ pub struct RssValidateRequest {
     pub proxy_url: String,
 }
 
+/// A page declaration, not yet verified as a feed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RssFeedCandidate {
+    pub title: String,
+    pub url: String,
+    pub same_origin: bool,
+}
+
 /// feed 验证结果。`error` 非空即验证失败（HTTP 状态仍是 200——这是一次
 /// **诊断**调用，失败原因本身就是有效载荷）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RssValidateResponse {
+    /// Nonempty means selection is required before saving.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<RssFeedCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding: Option<crate::download_diagnostics::Finding>,
     pub url: String,
     /// feed 标题（供回填订阅名）。
     pub feed_title: String,

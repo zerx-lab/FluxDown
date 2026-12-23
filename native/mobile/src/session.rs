@@ -228,6 +228,10 @@ fn encode<T: Serialize>(value: &T, what: &str) -> Result<Value, FluxError> {
 const AGENT_ONLY_METHODS: &[&str] = &[
     fluxdown_protocol::method::DAEMON_BT_GUARD_CLOUD_APPLY,
     fluxdown_protocol::method::DAEMON_BT_GUARD_EVIDENCE_DRAIN,
+    fluxdown_protocol::method::DAEMON_DIAGNOSTICS_PROBE,
+    fluxdown_protocol::method::DAEMON_DIAGNOSTICS_DIRECTORY,
+    fluxdown_protocol::method::DAEMON_DIAGNOSTICS_FIX_COMPONENT,
+    fluxdown_protocol::method::DAEMON_NET_MEASURE_ROUTES,
 ];
 
 /// 通用调用的前置校验：只放行 `daemon.*` / `agent.*`（`system.*` 属会话层，不对外开放；
@@ -623,15 +627,23 @@ mod tests {
     use crate::testkit::{LinkHandle, Recorder, session_with_recorder};
 
     #[test]
-    fn generic_call_rejects_agent_only_bt_guard_methods_but_allows_ui_ones() {
+    fn generic_call_rejects_agent_only_methods_but_allows_ui_ones() {
         use fluxdown_protocol::method;
         for blocked in [
+            method::DAEMON_DIAGNOSTICS_PROBE,
+            method::DAEMON_DIAGNOSTICS_DIRECTORY,
+            method::DAEMON_DIAGNOSTICS_FIX_COMPONENT,
+            method::DAEMON_NET_MEASURE_ROUTES,
             method::DAEMON_BT_GUARD_CLOUD_APPLY,
             method::DAEMON_BT_GUARD_EVIDENCE_DRAIN,
         ] {
             assert!(super::prepare_call(blocked, None).is_err(), "{blocked}");
         }
         for allowed in [
+            method::AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT,
+            method::AGENT_DOWNLOAD_DIAGNOSTICS_PLAN,
+            method::AGENT_DOWNLOAD_DIAGNOSTICS_RUN,
+            method::AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL,
             method::DAEMON_BT_GUARD_STATE,
             method::DAEMON_BT_GUARD_ENTRIES_LIST,
             method::DAEMON_BT_GUARD_ENTRIES_ADD,

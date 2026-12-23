@@ -7,6 +7,7 @@ export * from './cloudNotify';
 export * from './cloudTheme';
 export * from './common';
 export * from './config';
+export * from './dropFolder';
 export * from './error';
 export * from './event';
 export * from './method';

@@ -658,6 +658,80 @@ async fn checksum_skip_verifies_the_same_name_in_a_custom_destination() {
 }
 
 #[tokio::test]
+async fn indexed_reuse_survives_a_different_display_hash_but_not_a_file_replacement() {
+    let (work, mut engine, mut done) = fixture().await;
+    let server = Http::start(DATA).await;
+    let existing = work.0.join("default/nested/original.bin");
+    tokio::fs::write(&existing, DATA).await.unwrap();
+    let target = work.0.join("requested");
+    let first = add(
+        &mut engine,
+        &server,
+        &target,
+        "first.bin",
+        checksum(),
+        false,
+    )
+    .await;
+    let adopted = completed(&mut engine, &mut done, &first).await;
+    assert_eq!(path(&adopted), existing);
+    assert_eq!(server.requests(), 0);
+
+    // With neither a matching display hash nor a size hint, only the verified
+    // index can find this output before a request supplies the file size.
+    let display = format!("sha512={:x}", Sha512::digest(DATA));
+    engine
+        .db
+        .set_task_file_hash(&first, &display)
+        .await
+        .unwrap();
+    let spec = |name: &str| NewTaskSpec {
+        url: server.url(name),
+        save_dir: target.to_str().unwrap().to_owned(),
+        file_name: name.to_owned(),
+        checksum: checksum(),
+        hint_file_size: -1,
+        segments: 1,
+        ..Default::default()
+    };
+    let second = engine
+        .manager
+        .create_task(spec("second.bin"))
+        .await
+        .unwrap();
+    let indexed = completed(&mut engine, &mut done, &second).await;
+    assert!(indexed.duplicate_download);
+    assert_eq!(path(&indexed), existing);
+    assert_eq!(server.requests(), 0);
+    engine
+        .db
+        .set_task_file_hash(&second, &display)
+        .await
+        .unwrap();
+
+    let third = engine.manager.create_task(spec("third.bin")).await.unwrap();
+    let pending = tokio::time::timeout(Duration::from_secs(5), done.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.task_id, third);
+    assert!(matches!(pending.phase, TaskDonePhase::ReuseCandidate(_)));
+    assert_eq!(server.requests(), 0);
+    tokio::fs::rename(&existing, work.0.join("outside/old.bin"))
+        .await
+        .unwrap();
+    tokio::fs::write(&existing, DIFFERENT).await.unwrap();
+    engine.manager.on_task_done(&pending).await;
+    let fresh = completed(&mut engine, &mut done, &third).await;
+    assert!(!fresh.duplicate_download);
+    assert_eq!(path(&fresh), target.join("third.bin"));
+    assert_eq!(tokio::fs::read(path(&fresh)).await.unwrap(), DATA);
+    assert_eq!(tokio::fs::read(&existing).await.unwrap(), DIFFERENT);
+    assert!(server.requests() > 0);
+    engine.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn checksum_without_size_uses_response_length_before_reading_body() {
     let (work, mut engine, mut done) = fixture().await;
     let server = Http::serve(DATA, false, false).await;

@@ -17,8 +17,10 @@ internal object DiagnosticsSummary {
     private val record = DiagnosticsRecord()
     private var hostFlow: StateFlow<HostRef>? = null
     private var version by mutableIntStateOf(0)
+    private var generation = -1L
 
-    fun record(host: StateFlow<HostRef>, issues: Int) {
+    fun record(host: StateFlow<HostRef>, snapshot: Long, issues: Int) {
+        generation = snapshot
         hostFlow = host
         record.record(host.value.id, issues)
         version++
@@ -28,6 +30,7 @@ internal object DiagnosticsSummary {
     fun readout(ctx: SettingsSearchContext): String? {
         if (version < 0) return null // 读取快照状态：记录变化时重组（version 恒 ≥ 0）
         val flow = hostFlow ?: return null
+        if (ctx.state.isReadOnly || ctx.state.snapshotGeneration != generation) return null
         record.reset(ifHostIsNot = flow.value.id)
         val issues = record.issues ?: return null
         return if (issues == 0) ctx.str(R.string.doctorAllHealthy) else ctx.str(R.string.doctorIssuesFound, "n" to issues)

@@ -215,6 +215,14 @@ export interface TaskRuntimeDto {
   activeTransfers: number | null;
   connectedPeers: number | null;
   parallelismLimit: number | null;
+  /** 主机提供的三个完整连续窗口，按从旧到新排列，单位 B/s。旧主机缺省，布尔量默认 false，限速默认 0。 */
+  diagnosticRates?: [number, number, number] | null;
+  diagnosticReceived?: boolean;
+  diagnosticWriteStalled?: boolean;
+  diagnosticNoProgress?: boolean;
+  diagnosticNearLimitBps?: number;
+  /** 实际限速器绑定；空串只跟随全局，null/缺省回退任务当前队列。 */
+  diagnosticLimiterQueueId?: string | null;
   totalBytes: number;
   segments: TaskSegmentDto[];
   /** HLS 点播媒体分片计数；直播与旧主机不提供。 */

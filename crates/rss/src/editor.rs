@@ -1,15 +1,24 @@
-//! RSS 订阅向导与管理表单：验证 feed 后创建，编辑时保留只读运行态字段。
+//! 订阅向导：仅显式预览才读取来源，目录绑定由本机授权管理。
+
+mod access;
+mod fields;
+mod preview;
+mod remote;
+mod source;
+
+use preview::{Preview, same_request};
+use remote::{Challenge, Intent, TemporaryLogin};
+use source::{Auth, Directory, Kind};
 
 use std::sync::Arc;
 
 use fluxdown_protocol::{
-    ApplicationErrorCode, ErrorReason, PluginDto, QueueDto, RpcErrorData, RssSourceDto,
+    ApplicationErrorCode, ErrorReason, PluginDto, QueueDto, RpcErrorData, RssItemDto, RssSourceDto,
     RssValidateRequest, RssValidateResponse, method,
 };
 use fluxdown_ui_components::{
     BusyExt as _, ControlExt as _, FluxIcon, card, dialog_scroll_body, dialog_title, field_error,
-    field_hint, form, form_field, form_row, input_with_action, option_group, option_row,
-    segmented_tabs,
+    field_hint, form, form_field, form_row, option_group, option_row, segmented_tabs,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
@@ -31,8 +40,8 @@ use gpui_component::{
 use crate::{
     RssPort,
     provider::{
-        BUILTIN_PROVIDER_ID, ProviderChoice, ProviderKind, normalize_provider_id, provider_choices,
-        validate_provider_config,
+        BUILTIN_PROVIDER_ID, FOLDER, ProviderChoice, ProviderKind, directory_provider,
+        normalize_provider_id, provider_choices, validate_provider_config,
     },
 };
 
@@ -49,7 +58,8 @@ enum Tab {
 struct ValidatedFeed {
     request: RssValidateRequest,
     title: String,
-    item_count: usize,
+    items: Vec<RssItemDto>,
+    filter: Option<serde_json::Value>,
 }
 
 struct Editor {
@@ -63,6 +73,13 @@ struct Editor {
     name: Entity<InputState>,
     url: Entity<InputState>,
     provider_config: Entity<InputState>,
+    directory: Directory,
+    login: Option<TemporaryLogin>,
+    challenge: Option<Challenge>,
+    username: Entity<InputState>,
+    password: Entity<InputState>,
+    include_existing: bool,
+    revision: u64,
     save_dir: Entity<InputState>,
     include: Entity<InputState>,
     exclude: Entity<InputState>,
@@ -84,7 +101,7 @@ struct Editor {
     validating: bool,
     saving: bool,
     picking_dir: bool,
-    validated: Option<ValidatedFeed>,
+    preview: Preview,
     error: Option<String>,
 }
 
@@ -109,17 +126,25 @@ pub(super) fn open_editor(
     );
     let editor = cx.new(|cx| Editor::new(translator, port, source, queues, plugins, window, cx));
     let url = editor.read(cx).url.clone();
+    let editor_unbound = editor.read(cx).directory.selected.is_none();
+    if !editor_unbound {
+        editor.update(cx, |this, cx| this.load_folders(cx));
+    }
     window.open_dialog(cx, move |dialog, _, cx| {
         let editor = editor.clone();
+        let cancel = editor.clone();
         dialog
             .title(dialog_title(title.clone(), cx))
             .w(active_theme(cx).text_extent(640.))
             .overlay_closable(false)
             .keyboard(!editor.read(cx).saving)
+            .on_cancel(move |_, _, cx| cancel.update(cx, |this, cx| this.cancel(cx)))
             .close_button(false)
             .content(move |content, _, _| content.min_h_0().child(editor.clone()))
     });
-    url.update(cx, |input, cx| input.focus(window, cx));
+    if editor_unbound {
+        url.update(cx, |input, cx| input.focus(window, cx));
+    }
 }
 
 impl Editor {
@@ -147,12 +172,20 @@ impl Editor {
             cx,
         );
         let url = input(
-            source.map_or_else(String::new, |s| s.url.clone()),
-            "rssUrlHint",
+            source
+                .filter(|s| s.provider_id != FOLDER)
+                .map_or_else(String::new, |s| s.url.clone()),
+            if cfg!(target_os = "macos") {
+                "rssRemoteAddressHint"
+            } else {
+                "rssUrlHint"
+            },
             cx,
         );
         let provider_config = input(
-            source.map_or_else(String::new, |s| s.provider_config.clone()),
+            source
+                .filter(|s| !directory_provider(&s.provider_id))
+                .map_or_else(String::new, |s| s.provider_config.clone()),
             "rssProviderConfigPlaceholder",
             cx,
         );
@@ -210,19 +243,84 @@ impl Editor {
             "rssMaxPerFetchLabel",
             cx,
         );
-        for field in [&url, &provider_config, &cookies, &user_agent, &proxy] {
-            cx.subscribe(field, |this, _, event: &InputEvent, cx| {
+        let username = input(String::new(), "rssFtpUsername", cx);
+        let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        for field in [&provider_config, &cookies, &user_agent, &proxy] {
+            cx.subscribe(field, |this, field, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.validated = None;
-                    this.error = None;
+                    if field == this.cookies || field == this.provider_config {
+                        this.preview.bind_credentials(this.url.read(cx).value());
+                    }
+                    if field == this.provider_config {
+                        this.include_existing = false;
+                    }
+                    this.invalidate();
                     cx.notify();
                 }
             })
             .detach();
         }
+        for field in [&username, &password] {
+            cx.subscribe_in(
+                field,
+                window,
+                |this, field, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) && this.directory.auth == Auth::Account {
+                        if field == &this.username && this.kind(cx).optional_test() {
+                            this.directory.recursive = false;
+                            if !this.password.read(cx).value().is_empty() {
+                                this.password
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                            }
+                        }
+                        this.invalidate();
+                        cx.notify();
+                    }
+                },
+            )
+            .detach();
+        }
+        cx.subscribe_in(&url, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.change_address(window, cx);
+                this.reset_auth(window, cx);
+                this.directory.allow_bt = false;
+                this.directory.recursive = false;
+                this.invalidate();
+                this.include_existing = false;
+                cx.notify();
+            }
+        })
+        .detach();
+        for field in [
+            &name,
+            &save_dir,
+            &include,
+            &exclude,
+            &size_min,
+            &size_max,
+            &max_per_fetch,
+        ] {
+            cx.subscribe(field, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if this.kind(cx).optional_test() {
+                        this.invalidate();
+                    }
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        cx.on_release(|this: &mut Self, cx| this.discard_temporary(cx))
+            .detach();
         cx.observe(&translator, |_, _, cx| cx.notify()).detach();
+        let directory = Directory::new(source.filter(|_| cfg!(target_os = "macos")));
         let provider_id =
-            normalize_provider_id(source.map_or("", |s| s.provider_id.as_str())).to_owned();
+            match normalize_provider_id(source.map_or("", |s| s.provider_id.as_str())) {
+                id if directory_provider(id) => BUILTIN_PROVIDER_ID,
+                other => other,
+            }
+            .to_owned();
         let choices = provider_choices(&plugins, &provider_id);
         let queue_id = source
             .map(|s| s.queue_id.clone())
@@ -247,13 +345,21 @@ impl Editor {
             smart_episode: source.is_some_and(|s| s.smart_episode),
             send_referer: source.is_none_or(|s| s.send_referer),
             notify_on_download: source.is_none_or(|s| s.notify_on_download),
-            existing,
             queues,
             choices,
             provider_id,
             name,
+            preview: Preview::new(url.read(cx).value()),
             url,
             provider_config,
+            directory,
+            login: None,
+            challenge: None,
+            username,
+            password,
+            include_existing: source.is_some_and(source::initial_history),
+            revision: 0,
+            existing,
             save_dir,
             include,
             exclude,
@@ -266,7 +372,6 @@ impl Editor {
             validating: false,
             saving: false,
             picking_dir: false,
-            validated: None,
             error: None,
         }
     }
@@ -279,19 +384,68 @@ impl Editor {
         field.read(cx).value().trim().to_owned()
     }
 
-    fn request(&self, cx: &App) -> RssValidateRequest {
-        RssValidateRequest {
-            provider_id: self.provider_id.clone(),
-            provider_config: if self.provider_id == BUILTIN_PROVIDER_ID {
-                String::new()
+    fn kind(&self, cx: &App) -> Kind {
+        if self.directory.selected.is_some() {
+            return if self.directory.folder().is_some_and(|folder| {
+                Kind::detect(&folder.path, BUILTIN_PROVIDER_ID) == Kind::Share
+            }) {
+                Kind::Share
             } else {
+                Kind::Folder
+            };
+        }
+        Kind::detect(&self.url.read(cx).value(), &self.provider_id)
+    }
+
+    fn invalidate(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.challenge = None;
+        self.preview.validated = None;
+        self.error = None;
+        self.directory.confirming_revoke = false;
+        self.directory.revoked = false;
+    }
+
+    fn request(&self, cx: &App) -> RssValidateRequest {
+        let kind = self.kind(cx);
+        let source_id = self.existing.as_ref().map(|s| s.source_id.clone());
+        if kind.directory() {
+            return self
+                .directory
+                .request(kind, &self.url.read(cx).value(), source_id);
+        }
+        RssValidateRequest {
+            discover: cfg!(target_os = "macos") && kind == Kind::Feed,
+            discovery_page: self.preview.discovery_page().map(str::to_owned),
+            source_id,
+            provider_id: self.provider_id.clone(),
+            provider_config: if kind == Kind::Plugin {
                 Self::value(&self.provider_config, cx)
+            } else {
+                String::new()
             },
             url: Self::value(&self.url, cx),
             cookies: Self::value(&self.cookies, cx),
             user_agent: Self::value(&self.user_agent, cx),
             proxy_url: Self::value(&self.proxy, cx),
         }
+    }
+
+    fn eligible(&self, cx: &App) -> bool {
+        let kind = self.kind(cx);
+        if kind.optional_test() {
+            return self.directory.auth != Auth::Account
+                || (!self.username.read(cx).value().trim().is_empty()
+                    && !self.password.read(cx).value().is_empty());
+        }
+        if kind == Kind::Invalid
+            || (kind.local() && self.directory.folder().is_none())
+            || (kind == Kind::Ftp && self.directory.auth == Auth::Account)
+        {
+            return false;
+        }
+        let request = self.request(cx);
+        self.preview.eligible(&request, self.existing.as_ref())
     }
 
     /// 插件 provider 的配置必须留空或为合法 JSON；非法时回到基础页提示。
@@ -308,7 +462,7 @@ impl Editor {
 
     fn provider_label(&self, choice: &ProviderChoice, cx: &App) -> SharedString {
         match choice.kind {
-            ProviderKind::Builtin => self.t("rssProviderBuiltin", cx),
+            ProviderKind::Builtin => self.t("rssSourceAuto", cx),
             ProviderKind::Plugin => SharedString::from(choice.name.clone()),
             ProviderKind::Missing => SharedString::from(choice.id.clone()),
         }
@@ -319,53 +473,89 @@ impl Editor {
         cx.notify();
     }
 
-    fn validate(&mut self, cx: &mut Context<Self>) {
-        if self.validating || self.saving {
+    fn validate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.validating
+            || self.saving
+            || self.directory.loading
+            || self.preview.needs_choice()
+            || !self.check_provider_config(cx)
+        {
             return;
         }
-        let request = self.request(cx);
-        if request.url.is_empty() {
+        let kind = self.kind(cx);
+        if kind == Kind::Invalid || (kind.local() && self.directory.folder().is_none()) {
             self.tab = Tab::Basic;
-            self.fail("rssFeedRequired", cx);
+            self.fail(
+                if kind.local() {
+                    "rssFolderUnavailable"
+                } else if cfg!(target_os = "macos") {
+                    "rssSourceInvalid"
+                } else {
+                    "webChangeUrlErrInvalidUrl"
+                },
+                cx,
+            );
             return;
         }
-        if !self.check_provider_config(cx) {
-            return;
+        if kind.remote() {
+            self.challenge = None;
+            self.preview.validated = None;
+            if self.prepare_remote(Intent::Test, window, cx) {
+                return;
+            }
         }
-        let Ok(params) = serde_json::to_value(&request) else {
+        self.fetch_preview(window, cx);
+    }
+
+    fn fetch_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let request = self.request(cx);
+        let Ok(mut params) = serde_json::to_value(&request) else {
+            self.fail("localServiceInvalidArgument", cx);
             return;
         };
+        let filter = if self.tab == Tab::Filter {
+            let Some(filter) = self.filter(cx) else {
+                self.fail("rssInvalidSizeRange", cx);
+                return;
+            };
+            params["filter"] = filter.clone();
+            Some(filter)
+        } else {
+            None
+        };
+        let revision = self.revision;
         self.validating = true;
-        self.validated = None;
+        self.preview.begin(self.url.read(cx).value());
         self.error = None;
         cx.notify();
         let future = self.port.call(method::DAEMON_RSS_VALIDATE, params);
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = future.await;
 
-            let Ok(()) = this.update(cx, |this, cx| {
+            let Ok(()) = this.update_in(cx, |this, window, cx| {
                 this.validating = false;
                 // 编辑过程中即使旧请求晚到，也不接受与当前输入不同的结果。
-                if !same_request(&this.request(cx), &request) {
+                if this.revision != revision
+                    || !same_request(&this.request(cx), &request)
+                    || ((request.discover || this.kind(cx).optional_test())
+                        && filter.is_some()
+                        && this.filter(cx) != filter)
+                {
                     cx.notify();
                     return;
                 }
                 match result {
                     Ok(value) => match serde_json::from_value::<RssValidateResponse>(value) {
-                        Ok(response) if response.error.is_empty() => {
-                            this.validated = Some(ValidatedFeed {
-                                request,
-                                title: response.feed_title,
-                                item_count: response.items.len(),
-                            });
-                            this.tab = Tab::Basic;
+                        Ok(response) => {
+                            this.receive_preview(request, response, filter, window, cx);
                         }
-                        Ok(response) => this.error = Some(response.error),
+                        Err(_) if this.kind(cx).optional_test() => {
+                            this.fail("rssRemoteTestFailed", cx)
+                        }
+                        Err(_) if request.discover => this.fail("localServiceActionFailed", cx),
                         Err(error) => this.error = Some(error.to_string()),
                     },
-                    Err(error) => {
-                        this.error = Some(rpc_error(this.translator.read(cx), &error));
-                    }
+                    Err(error) => this.request_failed(&error, Intent::Test, window, cx),
                 }
                 cx.notify();
             }) else {
@@ -377,7 +567,11 @@ impl Editor {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || self.validating {
+        if self.saving
+            || self.validating
+            || self.directory.loading
+            || self.directory.confirming_revoke
+        {
             return;
         }
         let request = self.request(cx);
@@ -389,12 +583,7 @@ impl Editor {
         if !self.check_provider_config(cx) {
             return;
         }
-        if self.existing.is_none()
-            && self
-                .validated
-                .as_ref()
-                .is_none_or(|feed| !same_request(&feed.request, &request))
-        {
+        if !self.eligible(cx) {
             self.tab = Tab::Basic;
             self.fail("rssValidateBeforeSave", cx);
             return;
@@ -425,6 +614,9 @@ impl Editor {
             self.fail("rssInvalidNumber", cx);
             return;
         };
+        if self.kind(cx).optional_test() && self.prepare_remote(Intent::Save, window, cx) {
+            return;
+        }
         let mut source = self.existing.clone().unwrap_or_else(|| RssSourceDto {
             source_id: String::new(),
             provider_id: "rss".to_owned(),
@@ -433,6 +625,7 @@ impl Editor {
             name: String::new(),
             enabled: true,
             auto_download: true,
+            include_existing: false,
             start_paused: false,
             queue_id: String::new(),
             save_dir: String::new(),
@@ -452,18 +645,21 @@ impl Editor {
             last_fetch_at: 0,
             last_success_at: 0,
             last_error: String::new(),
+            health_code: None,
             fail_count: 0,
             seeded: false,
             position: 0,
             updated_at: 0,
             unread_count: 0,
         });
-        source.provider_id = self.provider_id.clone();
+        source.include_existing = self.include_existing;
+        source.provider_id = request.provider_id;
         source.provider_config = request.provider_config;
         source.url = request.url;
         source.name = Self::value(&self.name, cx);
         if self.existing.is_none() && source.name.is_empty() {
             source.name = self
+                .preview
                 .validated
                 .as_ref()
                 .map_or_else(String::new, |feed| feed.title.clone());
@@ -473,7 +669,10 @@ impl Editor {
         source.start_paused = self.start_paused;
         source.interval_minutes = self.interval;
         source.queue_id = self.queue_id.clone();
-        source.save_dir = Self::value(&self.save_dir, cx);
+        source.save_dir = self.directory.folder().map_or_else(
+            || Self::value(&self.save_dir, cx),
+            |folder| folder.output.clone(),
+        );
         source.include_pattern = Self::value(&self.include, cx);
         source.exclude_pattern = Self::value(&self.exclude, cx);
         source.use_regex = self.use_regex;
@@ -484,7 +683,7 @@ impl Editor {
         source.user_agent = request.user_agent;
         source.proxy_url = request.proxy_url;
         source.max_per_fetch = max_per_fetch;
-        source.send_referer = self.send_referer;
+        source.send_referer = !self.kind(cx).directory() && self.send_referer;
         source.notify_on_download = self.notify_on_download;
         let method = if self.existing.is_some() {
             method::DAEMON_RSS_UPDATE_SOURCE
@@ -492,37 +691,48 @@ impl Editor {
             method::DAEMON_RSS_CREATE_SOURCE
         };
         let Ok(params) = serde_json::to_value(source) else {
+            self.fail("localServiceInvalidArgument", cx);
             return;
         };
         self.error = None;
         self.saving = true;
         cx.notify();
         let future = self.port.call(method, params);
+        // Window release must not revoke access while the host is committing the source.
+        let mut access = access::SaveAccess::take(&mut self.directory, &mut self.login);
+        let port = self.port.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = future.await;
-
-            let Ok(()) = this.update_in(cx, |this, window, cx| {
-                this.saving = false;
-                match result {
-                    Ok(_) => window.close_dialog(cx),
-                    Err(error) => {
-                        this.error = Some(rpc_error(this.translator.read(cx), &error));
-                        cx.notify();
+            let failed = result.is_err();
+            if this
+                .update_in(cx, |this, window, cx| {
+                    this.saving = false;
+                    match result {
+                        Ok(_) => {
+                            window.close_dialog(cx);
+                        }
+                        Err(error) => {
+                            access.restore(&mut this.directory, &mut this.login);
+                            this.request_failed(&error, Intent::Save, window, cx);
+                            cx.notify();
+                        }
                     }
-                }
-            }) else {
-                // 编辑器或窗口已释放，停止回写异步结果。
-                return;
-            };
+                })
+                .is_err()
+                && failed
+            {
+                access.discard(&*port).await;
+            }
         })
         .detach();
     }
 
-    fn pick_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_dir(&mut self, address: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.picking_dir {
             return;
         }
         self.picking_dir = true;
+        let revision = self.revision;
         cx.notify();
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -532,15 +742,34 @@ impl Editor {
         });
         cx.spawn_in(window, async move |this, cx| {
             let picked = match receiver.await {
-                Ok(Ok(Some(paths))) => paths.first().map(|path| path.display().to_string()),
-                _ => None,
+                Ok(Ok(Some(paths))) => paths.first().map(|path| path.to_str().map(str::to_owned)),
+                Ok(Ok(None)) | Err(_) => None,
+                Ok(Err(_)) => Some(None),
             };
 
             let Ok(()) = this.update_in(cx, |this, window, cx| {
                 this.picking_dir = false;
-                if let Some(path) = picked {
-                    this.save_dir
-                        .update(cx, |input, cx| input.set_value(path, window, cx));
+                if cfg!(target_os = "macos")
+                    && (this.revision != revision || this.saving || this.validating)
+                {
+                    cx.notify();
+                    return;
+                }
+                match picked {
+                    Some(Some(path)) => {
+                        let field = if address { &this.url } else { &this.save_dir };
+                        field.update(cx, |input, cx| input.set_value(path, window, cx));
+                        if address {
+                            this.change_address(window, cx);
+                            this.reset_auth(window, cx);
+                            this.directory.recursive = false;
+                            this.invalidate();
+                        } else if this.kind(cx).optional_test() {
+                            this.invalidate();
+                        }
+                    }
+                    Some(None) => this.fail("localServiceInvalidArgument", cx),
+                    None => {}
                 }
                 cx.notify();
             }) else {
@@ -558,7 +787,10 @@ impl Editor {
     fn field(&self, key: &str, input: &Entity<InputState>, cx: &App) -> Div {
         form_field(
             self.t(key, cx),
-            Input::new(input).control(cx).w_full(),
+            Input::new(input)
+                .control(cx)
+                .w_full()
+                .disabled((self.validating || self.saving) && self.kind(cx).optional_test()),
             None,
             cx,
         )
@@ -579,7 +811,13 @@ impl Editor {
             Some(self.t(description, cx)),
             Switch::new(id).checked(checked).on_click(cx.listener(
                 move |this, checked: &bool, _, cx| {
+                    if this.saving || this.validating {
+                        return;
+                    }
                     on_change(this, *checked);
+                    if this.kind(cx).optional_test() {
+                        this.invalidate();
+                    }
                     cx.notify();
                 },
             )),
@@ -594,7 +832,7 @@ impl Editor {
         id: &'static str,
         label: SharedString,
         choices: Vec<(String, SharedString)>,
-        on_select: fn(&mut Self, String),
+        on_select: fn(&mut Self, String, &mut Window, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let this = cx.weak_entity();
@@ -605,20 +843,29 @@ impl Editor {
             .control(cx)
             .w_full()
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                let menu = menu.max_w(px(480.)).max_h(px(320.)).scrollable(true);
                 choices.iter().fold(menu, |menu, (value, label)| {
                     let this = this.clone();
                     let value = value.clone();
-                    menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, _, cx| {
-                        let value = value.clone();
+                    menu.item(
+                        PopupMenuItem::new(label.clone()).on_click(move |_, window, cx| {
+                            let value = value.clone();
 
-                        let Ok(()) = this.update(cx, |this, cx| {
-                            on_select(this, value);
-                            cx.notify();
-                        }) else {
-                            // 订阅视图已释放，结束回调，不再提交后续操作。
-                            return;
-                        };
-                    }))
+                            let Ok(()) = this.update(cx, |this, cx| {
+                                if this.saving || this.validating {
+                                    return;
+                                }
+                                on_select(this, value, window, cx);
+                                if this.challenge.is_some() {
+                                    this.invalidate();
+                                }
+                                cx.notify();
+                            }) else {
+                                // 订阅视图已释放，结束回调，不再提交后续操作。
+                                return;
+                            };
+                        }),
+                    )
                 })
             })
     }
@@ -638,6 +885,14 @@ impl Editor {
                 };
 
                 let Ok(()) = this.update(cx, |this, cx| {
+                    if this.kind(cx).optional_test() {
+                        if this.validating || this.saving {
+                            return;
+                        }
+                        if this.tab != tab && this.challenge.is_some() {
+                            this.invalidate();
+                        }
+                    }
                     this.tab = tab;
                     cx.notify();
                 }) else {
@@ -678,11 +933,21 @@ impl Editor {
                 "rss-editor-provider",
                 label,
                 options,
-                |this, value| {
+                |this, value, window, cx| {
                     if this.provider_id != value {
+                        this.reset_auth(window, cx);
+                        this.directory.recursive = false;
+                        this.clear_source_credentials(window, cx);
+                        this.preview.selection = None;
+                        if !cfg!(target_os = "macos")
+                            || !preview::ordinary_http(&this.url.read(cx).value())
+                        {
+                            this.url
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                        }
                         this.provider_id = value;
-                        this.validated = None;
-                        this.error = None;
+                        this.include_existing = false;
+                        this.invalidate();
                     }
                 },
                 cx,
@@ -693,7 +958,8 @@ impl Editor {
     }
 
     fn render_basic(&self, cx: &mut Context<Self>) -> Div {
-        let provider_field = self.render_provider_field(cx);
+        let kind = self.kind(cx);
+        let mut body = self.source_fields(kind, cx);
         let theme = active_theme(cx);
         let tokens = theme.tokens().clone();
         let tertiary = theme.extended().colors.text_tertiary;
@@ -726,61 +992,12 @@ impl Editor {
             .map(|minutes| (minutes.to_string(), self.interval_label(minutes, cx)))
             .collect();
 
-        // 订阅链接 + 行内「验证」：验证是新建流程的第一步，和链接放在同一行，
-        // 不再挤在底栏左端。
-        let can_validate =
-            !self.validating && !self.saving && !Self::value(&self.url, cx).is_empty();
-        let url_hint = if self.existing.is_none() {
-            Some(self.t(
-                if self.validating {
-                    "rssWizardValidating"
-                } else {
-                    "rssEditorAuthHint"
-                },
-                cx,
-            ))
-        } else {
-            None
-        };
-        let builtin = self.provider_id == BUILTIN_PROVIDER_ID;
-        let url_field = form_field(
-            self.t(
-                if builtin {
-                    "rssUrlLabel"
-                } else {
-                    "rssProviderUrlLabel"
-                },
-                cx,
-            ),
-            input_with_action(
-                Input::new(&self.url).control(cx).w_full(),
-                Button::new("rss-editor-validate")
-                    .outline()
-                    .label(self.t("rssWizardValidate", cx))
-                    .control(cx)
-                    .busy(self.validating)
-                    .disabled(!can_validate)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.validate(cx))),
-                cx,
-            ),
-            url_hint,
-            cx,
-        );
-
-        let mut body = form(cx);
-        if let Some(provider_field) = provider_field {
-            body = body.child(provider_field);
-        }
-        body = body.child(url_field);
-        if !builtin {
-            body = body.child(form_field(
-                self.t("rssProviderConfigLabel", cx),
-                Input::new(&self.provider_config).control(cx).w_full(),
-                Some(self.t("rssProviderConfigHint", cx)),
-                cx,
-            ));
-        }
-        if let Some(feed) = self.validated.as_ref().filter(|_| self.existing.is_none()) {
+        if let Some(feed) = self
+            .preview
+            .validated
+            .as_ref()
+            .filter(|feed| feed.filter.is_none())
+        {
             body = body.child(
                 card(cx)
                     .flex()
@@ -813,13 +1030,14 @@ impl Editor {
                                     .text_color(tertiary)
                                     .child(SharedString::from(
                                         self.t("rssWizardFeedSummary", cx)
-                                            .replace("{n}", &feed.item_count.to_string()),
+                                            .replace("{n}", &feed.items.len().to_string()),
                                     )),
                             ),
                     ),
             );
+            body = body.child(self.preview_entries(feed, cx));
         }
-        if self.existing.is_none() && self.validated.is_none() {
+        if !self.eligible(cx) {
             return body;
         }
 
@@ -829,7 +1047,7 @@ impl Editor {
                 "rss-editor-interval",
                 self.interval_label(self.interval, cx),
                 intervals,
-                |this, value| {
+                |this, value, _, _| {
                     if let Ok(value) = value.parse() {
                         this.interval = value;
                     }
@@ -845,28 +1063,10 @@ impl Editor {
                 "rss-editor-queue",
                 queue_label,
                 choices,
-                |this, value| this.queue_id = value,
+                |this, value, _, _| this.queue_id = value,
                 cx,
             ),
             None,
-            cx,
-        );
-        let save_dir_field = form_field(
-            self.t("rssSaveDirLabel", cx),
-            input_with_action(
-                Input::new(&self.save_dir).control(cx).w_full(),
-                Button::new("rss-editor-pick-dir")
-                    .outline()
-                    .icon(FluxIcon::FolderOpen)
-                    .label(self.t("browse", cx))
-                    .control(cx)
-                    .disabled(self.picking_dir)
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.pick_dir(window, cx)),
-                    ),
-                cx,
-            ),
-            Some(self.t("rssSaveDirHint", cx)),
             cx,
         );
         let options = option_group(
@@ -900,20 +1100,20 @@ impl Editor {
         );
 
         body.child(self.field("rssNameLabel", &self.name, cx))
-            .child(form_row(
-                [
-                    interval_field.into_any_element(),
-                    queue_field.into_any_element(),
-                ],
-                cx,
-            ))
-            .child(save_dir_field)
-            .child(
-                v_flex()
-                    .gap(tokens.spacing.xs + tokens.spacing.xxs)
-                    .child(options)
-                    .child(self.hint("rssWizardSeedNote", cx)),
-            )
+            .child(self.scope_field(kind, cx))
+            .child(if kind == Kind::Folder && self.directory.watch {
+                queue_field
+            } else {
+                form_row(
+                    [
+                        interval_field.into_any_element(),
+                        queue_field.into_any_element(),
+                    ],
+                    cx,
+                )
+            })
+            .when(!kind.local(), |body| body.child(self.output_field(cx)))
+            .child(options)
     }
 
     fn interval_label(&self, minutes: i32, cx: &App) -> SharedString {
@@ -959,11 +1159,36 @@ impl Editor {
                 ],
                 cx,
             ))
+            .child(self.filter_preview(cx))
     }
 
     fn render_advanced(&self, cx: &mut Context<Self>) -> Div {
+        if self.kind(cx).directory() {
+            return form(cx)
+                .child(self.field("rssMaxPerFetchLabel", &self.max_per_fetch, cx))
+                .child(option_group(
+                    [self.toggle(
+                        "rss-editor-notify",
+                        "rssNotifyLabel",
+                        "rssNotifyDesc",
+                        self.notify_on_download,
+                        |this, v| this.notify_on_download = v,
+                        cx,
+                    )],
+                    cx,
+                ))
+                .child(self.hint("rssSourceLocalOnly", cx));
+        }
         form(cx)
-            .child(self.field("rssCookiesLabel", &self.cookies, cx))
+            .child(form_field(
+                self.t("rssCookiesLabel", cx),
+                Input::new(&self.cookies)
+                    .control(cx)
+                    .w_full()
+                    .disabled(self.preview.cross_origin(&self.url.read(cx).value())),
+                None,
+                cx,
+            ))
             .child(self.field("rssUserAgentLabel", &self.user_agent, cx))
             .child(form_row(
                 [
@@ -1008,7 +1233,9 @@ impl Render for Editor {
         };
         let can_save = !self.saving
             && !self.validating
-            && (self.existing.is_some() || self.validated.is_some());
+            && !self.directory.loading
+            && !self.directory.confirming_revoke
+            && self.eligible(cx);
         // 底栏只放「取消 / 订阅」，右对齐；「验证」已移到订阅链接行内。
         let footer = h_flex()
             .w_full()
@@ -1022,7 +1249,11 @@ impl Render for Editor {
                     .label(self.t("cancel", cx))
                     .control(cx)
                     .disabled(self.saving)
-                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        if this.cancel(cx) {
+                            window.close_dialog(cx);
+                        }
+                    })),
             )
             .child(
                 Button::new("rss-editor-save")
@@ -1061,16 +1292,33 @@ impl Render for Editor {
     }
 }
 
-fn same_request(a: &RssValidateRequest, b: &RssValidateRequest) -> bool {
-    a.provider_id == b.provider_id
-        && a.provider_config == b.provider_config
-        && a.url == b.url
-        && a.cookies == b.cookies
-        && a.user_agent == b.user_agent
-        && a.proxy_url == b.proxy_url
+pub(super) fn remote_error_key(code: &str) -> &'static str {
+    match code {
+        "remoteExpired" => "remoteErrorExpired",
+        "remoteChallengeExpired" => "remoteErrorChallengeExpired",
+        "sftpHostKeyRequired" => "remoteErrorHostKeyRequired",
+        "sftpHostKeyChanged" => "remoteErrorHostKeyChanged",
+        "remoteAuth" => "remoteErrorAuth",
+        "remoteConnection" => "remoteErrorConnection",
+        "remoteTls" => "remoteErrorTls",
+        "remoteChanged" => "remoteErrorChanged",
+        "remoteUnsafe" => "remoteErrorUnsafe",
+        "remoteLimit" => "remoteErrorLimit",
+        "remoteTimeout" => "remoteErrorTimeout",
+        "remoteRestartRequired" => "remoteErrorRestartRequired",
+        "remoteCancelled" => "remoteErrorCancelled",
+        _ => "remoteErrorUnknown",
+    }
 }
 
 pub(super) fn rpc_error(translator: &Translator, error: &RpcErrorData) -> String {
+    if let Some(code) = error
+        .field
+        .as_deref()
+        .and_then(|field| field.strip_prefix("subscription."))
+    {
+        return translator.text(remote_error_key(code)).to_owned();
+    }
     // agent 端口不透传服务端 message：按错误码给本地化文案，字段错误附带字段名。
     let key = match (error.reason, error.code) {
         (Some(ErrorReason::SyncInvalidHeaders), _) => "errReasonSyncInvalidHeaders",

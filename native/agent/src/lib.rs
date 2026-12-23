@@ -47,6 +47,7 @@ pub mod plugin_revocation;
 pub mod power;
 pub mod private_plugin;
 pub mod remote;
+mod rss_category;
 pub mod runtime;
 pub mod server_mode;
 pub mod shell;

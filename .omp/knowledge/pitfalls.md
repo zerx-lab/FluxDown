@@ -10,6 +10,11 @@
 
 ## 引擎：下载与分段
 
+- **禁用订阅仍抓取**：`native/engine/src/download_manager.rs::create_rss_source` 不能无条件 `refresh_now`，否则禁用保存会直接连接远程目录；`rss/mod.rs` 手动刷新时也要用 `enabled` 限制自动派发。SFTP 换账号的首次指纹确认绑定原来源和旧引用，`subscription_local/remote/trust.rs` 认证前与保存时都要核对，不能只比较新草稿 ID。
+- **展示上限不等于去重窗口**：`native/engine/src/db.rs::prune_rss_items` 必须保留首轮跳过的标识，否则大订阅第二轮会把历史条目当作新增。回归 `skipped_history_survives_oversized_polls`。
+
+- **目录探测由下载进程执行**：agent 与 daemon 的目录权限可能不同。`native/daemon/src/directory_check.rs` 用一次性句柄核对确认前后目录身份；内置诊断的结构化 `Report` / `Finding` 是后续解读的扩展边界，不自带第三方服务。
+
 另见 AGENTS.md §4：anyhow 错误一律 `{e:#}`、pg 字节列必须 `BIGINT`、一个 data_dir 只有一个引擎写入者、RSS 无人值守链路、宿主下载走统一出口。
 - **RSS 恢复补检按站点排队（#1439）**：启动可读到偏旧的上次检查时间，唤醒也可能发现多条同时到期。共用站点名额并按最早到期补检，抓取结束后至少等 1 秒再派发同站请求。等待中的订阅在派发时读取当前配置 → `native/engine/src/rss/mod.rs::RssManager::tick`。
 - **逐任务「重命名」必须撤销全局覆盖授权**：只写 `exists_decision=rename` 不够，恢复路径还得生成 `OverwritePolicy::Never`，否则序幕和最终占名仍可能覆盖原文件 → `native/engine/src/download_manager.rs`。
@@ -78,6 +83,7 @@
 - **Windows 回环端口拒绝可能晚于 Auto 换路的错峰计时**：本机实测关闭的端口约 2 秒后才给 `ConnectionRefused`，1 秒错峰先放出备选，此时胜出标签为 `proxy:sampled:system`、尚未报错的直连仍是备选；「拒绝后立即接管」的回归在 Windows 上跳过，错峰接管由 `silent_direct_yields_to_proxy_after_stagger_and_stays_alternate` 覆盖 → `native/engine/src/auto_probe.rs::refused_direct_is_taken_over_by_proxy_without_waiting`。
 - **Auto 代理竞速测试须在计时前完成生产起飞准备**：`nextest` 每个用例独立进程；夹具用生产路径构建直连客户端并读取路由先验，避免把首次读取系统根证书、同步探测系统代理的耗时计入错峰断言 → `native/engine/src/auto_probe.rs::tests::race_params`。
 - **SQLite 测试 URL 不得把 Windows 盘符放在 `sqlite://` 的主机位**：`sqlite://C:\...` 经 SQLx Any 的 URL 解析会把 `C` 当主机、丢掉盘符冒号，打开错误的相对路径（SQLite 14）；文件型测试库一律用 `db::sqlite_url` 生成 URL → 各下载器测试的文件库夹具。
+- **规范化路径不能直接拼成 SQLite URL**：Windows `\\?\` 中的问号会被 SQLx Any 当作查询起点。`db::sqlite_url` 对完整文件名做百分号编码并保留反斜杠，空格用 `%20`，SQLite 不会把 `+` 解码为空格。
 - **Windows 上测试删目录前，先关掉所有持有文件的对象**：只 `drop` 不够——BT 会话要 `shutdown`、SQLx 池要 `close`，在途 runtime 与常驻连接都可能还占着文件（`Os { code: 32 }`）；不需要跨重启持久化的测试直接用内存库 → `bt_downloader.rs` 的选择夹具、`tests/engine/bt_guard/e2e.rs::a_failed_startup_load_is_retried_when_the_next_bt_session_starts`、`tests/engine/hls_live_recording.rs::setup`。
 - **BT 文件选择期间暂停会与句柄摘除竞争**：取消选择询问会删掉会话句柄；管理器已取消 worker 后再调用 `session.pause`，句柄可能恰好消失并报错。此时仍须写入暂停态、保留匹配 `TaskDone` 的收尾屏障，否则数据库停在准备态 5 且永远没有暂停帧。测试须核对暂停前后落库状态与目标帧 → `native/engine/src/download_manager.rs::{pause_task_inner,pause_during_unanswered_bt_file_selection_finishes_task}`。
 - **删除任务时 `InvalidFilename` 与 `NotFound` 一样算路径不存在**：失败任务的保存路径含 Windows 非法字符（#1191，`os error 123`）或组件超长时，`remove_file` 返回 `InvalidFilename`（Windows `ERROR_INVALID_NAME` / `ERROR_FILENAME_EXCED_RANGE`，Unix `ENAMETOOLONG`）而不是 `NotFound`。只忽略 `NotFound` 会把「文件不可能存在」当成清理失败，任务记录永久留下，只删记录也同样失败。权限、占用、目录冲突仍须保留任务 → `native/engine/src/download_manager.rs::path_is_absent`（`delete_task` / `keep_first_cleanup_error` / `delete_task_artifact_files`）、回归 `delete_failed_task_with_impossible_name_removes_record`。
@@ -85,10 +91,16 @@
 
 ## BT / eD2K
 
+- **磁力恢复不能丢失已知私种身份**：本项目 librqbit 的私种做种端忽略 `ut_metadata` 请求。没有元数据时不能保证裸磁力可用；一旦取得种子，恢复必须核对原磁力并复用已验证元数据，不能当作未知磁力再次追加 tracker。见 `native/engine/tests/engine/bt_ops/rule_restart.rs`。
+
 另见 AGENTS.md §4：BT 判定只认 `magnet:` 与 `torrent-file://`、「复制链接」读 `origin_url`、`dht.json` 撞端口排除区间。
+
+- **诊断里的节点数不是种子完整性证据**：`native/engine/src/ed2k/mod.rs` 也上报 `connected_peers`，仅凭该值不能认定是 BT；`native/agent/src/gateway/download_diagnostics/facts.rs::runtime` 的 `nearTaskLimit` 比较的是普通单任务接收上限，不是 BT 配置。显示速率向下取整，不能用零速率替代 `noProgress`。
 
 - **BT 内部摘挂不能清手动 HTTP 源登记**：文件选择窗改保存目录时，同一 worker 直接重进下载，不再经 manager 从 DB 登记；`SharedBtSession::delete_task` 只摘句柄，永久删除任务才清登记。应用已保存来源与发布句柄须与用户添加互斥，否则容量拒绝会被当成已应用 → `bt_downloader.rs::{store_handle,save_web_seed}`。
 - **BT 磁盘续种不经过普通下载登记**：新会话从本地已完成数据恢复时，`DownloadManager::spawn_reseed_from_disk` 必须在挂载前复用 `register_bt_web_seeds`；否则详情会将未加载的已保存来源误报为拒绝。已有来源的重复添加也必须补回会话登记。
+- **重建 BT 会话先取在途续种 ID 再取消**：`DownloadManager::invalidate_bt_session` 取消旧会话会唤醒校验任务并释放 `ReseedGuard`，先取消再取快照可能漏掉唯一的续种任务。
+- **Windows 测试保留原始父目录分量**：`subscription_folder/tests.rs` 中 `canonicalize` 返回的 verbatim 路径用 `PathBuf::join` 会折叠 `..`，应在 `OsString` 上追加原始分量再交给授权校验。
 
 - **随机默认监听端口只能在配置缺失时生成，并原子保存 BT 两个边界**：每次启动重随机会破坏手动 NAT / 防火墙规则；无差别迁移旧值会覆盖用户自选范围与 eD2K 的显式 `0`。只缺一个 BT 边界时沿用另一个，不能拼接随机值 → `native/engine/src/db.rs::init_default_config`、回归 `default_listen_ports_*`（#872）。
 

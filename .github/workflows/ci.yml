@@ -72,6 +72,7 @@ jobs:
               - 'assets/icon-packs/**'
               - 'assets/flags/**'
               - 'crates/icon_pack/tests/fixtures/**'
+              - 'native/protocol/tests/fixtures/download_guidance.json'
               - 'native/protocol/tests/fixtures/plugin_view_apply.json'
               - 'native/protocol/src/plugin_view_tones.json'
               - 'crates/extensions/tests/fixtures/consent_cases.json'

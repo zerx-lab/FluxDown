@@ -130,12 +130,46 @@ pub(crate) async fn run(
 
 /// 按来源优先级取种子字节；缓存文件的 info-hash 必须与任务一致。
 fn load_metadata(sources: &MetadataSources) -> Option<Bytes> {
-    if let Some(bytes) = sources.live.as_ref().or(sources.stored.as_ref())
-        && !bytes.is_empty()
-    {
+    if let Some(bytes) = sources.live.as_ref().filter(|b| !b.is_empty()) {
         return Some(bytes.clone());
     }
-    let (path, expected_hash) = sources.cached.as_ref()?;
+    let Some((path, expected_hash)) = sources.cached.as_ref() else {
+        return sources.stored.clone();
+    };
+    let Some(stored) = sources.stored.as_ref().filter(|b| !b.is_empty()) else {
+        return cached_metadata(path, expected_hash);
+    };
+    // A persisted BEP 9 snapshot may predate layer exchange. Only prefer
+    // authenticated additional layers for the exact same info dictionary.
+    if let Ok(snapshot) = librqbit::torrent_from_bytes(stored)
+        && snapshot.info_hash_v2.is_some()
+        && let Ok(known) = snapshot.validate_with_known_piece_layers()
+        && !known.has_all_piece_layers()
+        && let Some(bytes) = cached_metadata(path, expected_hash)
+        && matching_layer_update(&snapshot, &bytes, |i| known.piece_layer(i).is_none())
+    {
+        return Some(bytes);
+    }
+    Some(stored.clone())
+}
+
+/// 校验只要求不丢失已知层；导出则不允许缺少任何一层。两者都必须
+/// 核对原始 info 字节，不能仅信任缓存文件名或截断的 v2 hash。
+pub(crate) fn matching_layer_update(
+    snapshot: &librqbit::TorrentMetaV1<librqbit::ByteBuf<'_>>,
+    bytes: &[u8],
+    allow_missing: impl Fn(usize) -> bool,
+) -> bool {
+    let Ok(candidate) = librqbit::torrent_from_bytes(bytes) else {
+        return false;
+    };
+    candidate.info.raw_bytes.as_ref() == snapshot.info.raw_bytes.as_ref()
+        && candidate
+            .validate_with_known_piece_layers()
+            .is_ok_and(|updated| updated.missing_piece_layers().all(allow_missing))
+}
+
+fn cached_metadata(path: &std::path::Path, expected_hash: &str) -> Option<Bytes> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,

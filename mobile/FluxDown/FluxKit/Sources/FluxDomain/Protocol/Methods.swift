@@ -89,6 +89,10 @@ public enum HostMethod {
     public static let daemonGroupPause = "daemon.group.pause"
     public static let daemonGroupResume = "daemon.group.resume"
     public static let daemonGroupDelete = "daemon.group.delete"
+    public static let daemonDropFolderStatus = "daemon.dropFolder.status"
+    public static let daemonDropFolderConfigure = "daemon.dropFolder.configure"
+    public static let daemonDropFolderRescan = "daemon.dropFolder.rescan"
+    public static let daemonDropFolderRetry = "daemon.dropFolder.retry"
     public static let daemonConfigGet = "daemon.config.get"
     public static let daemonConfigPatch = "daemon.config.patch"
     public static let daemonConfigProxyTest = "daemon.config.proxyTest"
@@ -115,6 +119,7 @@ public enum HostMethod {
     public static let daemonRssGetImage = "daemon.rss.getImage"
     public static let daemonRssCreateSource = "daemon.rss.createSource"
     public static let daemonRssUpdateSource = "daemon.rss.updateSource"
+    public static let daemonRssDisableSource = "daemon.rss.disableSource"
     public static let daemonRssDeleteSource = "daemon.rss.deleteSource"
     public static let daemonRssRefreshSource = "daemon.rss.refreshSource"
     public static let daemonRssItemAction = "daemon.rss.itemAction"
@@ -202,6 +207,7 @@ public enum HostMethod {
     /// Doctor 动态探测：在 daemon 进程内真实写入各下载目录 / 数据目录并运行外部组件，
     /// 验证下载链路实际拥有的权限（agent 只读配置判断不出 TCC、只读挂载、隔离属性等）。
     public static let daemonDiagnosticsProbe = "daemon.diagnostics.probe"
+    public static let daemonDiagnosticsDirectory = "daemon.diagnostics.directory"
     /// Doctor 修复：补上托管组件（daemon 数据目录内）缺失的执行权限并重新探测，返回 `ComponentProbeDto`。
     public static let daemonDiagnosticsFixComponent = "daemon.diagnostics.fixComponent"
     public static let daemonMigrationLinkExport = "daemon.migration.linkExport"
@@ -337,6 +343,10 @@ public enum HostMethod {
     public static let agentPlatformInstallBrowserExtension = "agent.platform.installBrowserExtension"
     /// 由 agent 在本机播放一次提示音偏好值；仅桌面，移动端不使用。
     public static let agentSoundPreview = "agent.sound.preview"
+    public static let agentSubscriptionFolders = "agent.subscription.folders"
+    public static let agentSubscriptionAuthorize = "agent.subscription.authorize"
+    public static let agentSubscriptionRevoke = "agent.subscription.revoke"
+    public static let agentSubscriptionCredential = "agent.subscription.credential"
     public static let agentCaptureSubmit = "agent.capture.submit"
     /// 从本机 `.torrent` 文件建任务：agent 读文件、上传 daemon blob 后调用 `daemon.task.create`。
     public static let agentCaptureSubmitTorrentFile = "agent.capture.submitTorrentFile"
@@ -348,6 +358,10 @@ public enum HostMethod {
     public static let agentCaptureCreateGroup = "agent.capture.createGroup"
     /// 从本机插件包安装：agent 读文件、上传 daemon blob 后调用 `daemon.plugin.install`。
     public static let agentPluginInstallFile = "agent.plugin.installFile"
+    public static let agentDownloadDiagnosticsSnapshot = "agent.downloadDiagnostics.snapshot"
+    public static let agentDownloadDiagnosticsPlan = "agent.downloadDiagnostics.plan"
+    public static let agentDownloadDiagnosticsRun = "agent.downloadDiagnostics.run"
+    public static let agentDownloadDiagnosticsCancel = "agent.downloadDiagnostics.cancel"
     public static let agentDiagnosticsRun = "agent.diagnostics.run"
     public static let agentDiagnosticsRepair = "agent.diagnostics.repair"
     public static let agentDiagnosticsLogPaths = "agent.diagnostics.logPaths"
@@ -403,6 +417,7 @@ public enum HostCapability {
     public static let daemonSelections = "daemon.selections"
     public static let daemonFiles = "daemon.files"
     public static let daemonCreateFromTorrent = "daemon.createFromTorrent"
+    public static let agentDownloadDiagnostics = "agent.downloadDiagnostics"
     public static let agentGateway = "agent.gateway"
     public static let agentAuth = "agent.auth"
     public static let agentSync = "agent.sync"

@@ -15,6 +15,7 @@ workspace = true
 async-trait = "0.1.89"
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.22"
+cap-std = "4.0.3"
 fluxdown_engine = { version = "0.1.0", path = "../engine", default-features = false }
 fluxdown_engine_protocol = { version = "0.1.0", path = "../engine-protocol", default-features = false }
 fluxdown_protocol = { path = "../protocol" }
@@ -50,3 +51,7 @@ windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
 
 [target."cfg(windows)".build-dependencies]
 winresource.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+notify = "9.0.0"
+rustix = { version = "1.1.6", features = ["fs"] }

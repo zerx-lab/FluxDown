@@ -488,7 +488,7 @@ impl DaemonClient {
     ) -> Result<R, RpcErrorData> {
         self.call_detailed(method, params)
             .await
-            .map_err(|error| error.data.unwrap_or_else(internal_error))
+            .map_err(application_error)
     }
 
     /// 同 [`Self::call`]，但失败时保留 daemon 返回的完整 JSON-RPC 错误对象（含 `message`）。
@@ -1832,6 +1832,16 @@ async fn await_page(socket: &mut Socket, link: &mut Link, id: i64) -> Result<Tab
     }
 }
 
+fn application_error(error: RpcErrorObject) -> RpcErrorData {
+    error.data.unwrap_or_else(|| {
+        if error.code == METHOD_NOT_FOUND_CODE {
+            RpcErrorData::new(ApplicationErrorCode::Unsupported, false)
+        } else {
+            internal_error()
+        }
+    })
+}
+
 async fn call_on_socket(
     socket: &mut Socket,
     id: i64,
@@ -1876,13 +1886,7 @@ async fn call_on_socket(
             RpcResponse::Failure(failure) if failure.id == Some(RequestId::Integer(id)) => {
                 // method-not-found 不带应用错误详情：归一为 `Unsupported`，调用方据此识别
                 // 「对端不认识这个方法」。
-                let data = failure.error.data.unwrap_or_else(|| {
-                    if failure.error.code == METHOD_NOT_FOUND_CODE {
-                        RpcErrorData::new(ApplicationErrorCode::Unsupported, false)
-                    } else {
-                        internal_error()
-                    }
-                });
+                let data = application_error(failure.error);
                 return Err(ConnectError::Fatal(data));
             }
             _ => {}
@@ -2067,6 +2071,144 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
         };
         (client, receiver, super::SettleOnExit { settled, ready })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rss_categories_publish_latest_clear_and_recover_after_failure_or_reconnect() {
+        use fluxdown_protocol::{
+            AgentEvent, AgentPreferencesDto, AgentSnapshot, CUSTOM_CATEGORIES_PREF_KEY,
+        };
+
+        let (client, mut commands, settle) = pending_client();
+        client
+            .connected
+            .store(true, std::sync::atomic::Ordering::Release);
+        settle.settle();
+        let events = crate::event_hub::AgentEventHub::new(AgentSnapshot {
+            daemon_connected: true,
+            ..AgentSnapshot::default()
+        });
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let publisher = crate::rss_category::run(events.clone(), Arc::new(client), cancel.clone());
+        tokio::pin!(publisher);
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let initial = commands.try_recv().expect("connected startup");
+        assert_eq!(initial.method, method::DAEMON_RSS_CATEGORY_ROUTE);
+        assert_eq!(initial.params, Some(json!({"rules": []})));
+
+        for (revision, dir) in [(1, "/old"), (2, "/new")] {
+            events.publish(AgentEvent::PreferencesChanged(AgentPreferencesDto {
+                revision,
+                values: [(
+                    CUSTOM_CATEGORIES_PREF_KEY.to_owned(),
+                    json!([{"id":"video","name":"Video","extensions":["mp4"],"saveDir":dir}]),
+                )]
+                .into(),
+            }));
+        }
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(commands.try_recv().is_err(), "one RPC at a time");
+        initial.ack.send(Ok(json!(true))).unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let updated = commands.try_recv().expect("latest category");
+        let params = updated.params.unwrap();
+        assert_eq!(params["rules"][0]["saveDir"], "/new");
+        updated.ack.send(Ok(json!(true))).unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(
+            commands.try_recv().is_err(),
+            "do not replay old preferences"
+        );
+
+        events.publish(AgentEvent::PreferencesChanged(AgentPreferencesDto {
+            revision: 3,
+            values: Default::default(),
+        }));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let clear = commands.try_recv().expect("explicit clear");
+        assert_eq!(clear.params, Some(json!({"rules": []})));
+        clear.ack.send(Ok(json!(false))).unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let retry = commands.try_recv().expect("retry without another event");
+        assert_eq!(retry.params, clear.params);
+        retry.ack.send(Ok(json!(true))).unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        events.publish(AgentEvent::DaemonConnectionChanged(false));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(commands.try_recv().is_err());
+        events.publish(AgentEvent::DaemonConnectionChanged(true));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let reconnect = commands.try_recv().expect("unchanged on reconnect");
+        assert_eq!(reconnect.params, clear.params);
+        reconnect.ack.send(Ok(json!(true))).unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+
+        // Overrun the broadcast ring with unrelated notices: a reconnect could
+        // have been lost, so even the unchanged empty route must be republished.
+        for _ in 0..=8192 {
+            events.publish(AgentEvent::CaptureTasksStarted(Vec::new()));
+        }
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let lagged = commands.try_recv().expect("resync after lag");
+        assert_eq!(lagged.params, clear.params);
+        lagged
+            .ack
+            .send(Err(super::DaemonCallFailure::Rejected(RpcErrorObject {
+                code: METHOD_NOT_FOUND_CODE,
+                message: "method not found".into(),
+                data: None,
+            })))
+            .unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(commands.try_recv().is_err(), "no retry on a legacy daemon");
+        events.publish(AgentEvent::PreferencesChanged(AgentPreferencesDto {
+            revision: 4,
+            values: [(
+                CUSTOM_CATEGORIES_PREF_KEY.to_owned(),
+                json!([{"id":"zip","name":"Zip","extensions":["zip"],"saveDir":"/zip"}]),
+            )]
+            .into(),
+        }));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(
+            commands.try_recv().is_err(),
+            "preferences cannot add support"
+        );
+        events.publish(AgentEvent::DaemonConnectionChanged(true));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let upgraded = commands.try_recv().expect("probe the next connection");
+        assert_eq!(upgraded.params.unwrap()["rules"][0]["saveDir"], "/zip");
+        upgraded.ack.send(Ok(json!(true))).unwrap();
+        cancel.cancel();
+        publisher.await;
+    }
+
+    #[tokio::test]
+    async fn drop_folder_legacy_daemon_reports_unsupported_to_gateway() {
+        let (client, mut commands, settle) = pending_client();
+        client
+            .connected
+            .store(true, std::sync::atomic::Ordering::Release);
+        settle.settle();
+        let call = client.call::<(), Value>(method::DAEMON_DROP_FOLDER_STATUS, None);
+        tokio::pin!(call);
+        assert!(futures_util::poll!(&mut call).is_pending());
+        let cmd = commands.try_recv().unwrap();
+        cmd.ack
+            .send(Err(super::DaemonCallFailure::Rejected(RpcErrorObject {
+                code: METHOD_NOT_FOUND_CODE,
+                message: "method not found".into(),
+                data: None,
+            })))
+            .unwrap();
+        assert_eq!(
+            call.await.unwrap_err().code,
+            ApplicationErrorCode::Unsupported
+        );
     }
 
     #[tokio::test]

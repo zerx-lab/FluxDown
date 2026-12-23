@@ -28,29 +28,15 @@ pub async fn load(egress: &Egress, url: &str) -> anyhow::Result<Vec<u8>> {
 
 async fn fetch(egress: &Egress, mut url: Url) -> anyhow::Result<Vec<u8>> {
     for _ in 0..5 {
-        let port = url
-            .port_or_known_default()
-            .ok_or_else(|| anyhow::anyhow!("missing image port"))?;
         anyhow::ensure!(
             matches!(url.scheme(), "http" | "https")
                 && url.username().is_empty()
                 && url.password().is_none(),
             "invalid image URL"
         );
-        let host = url
-            .host()
-            .ok_or_else(|| anyhow::anyhow!("missing image host"))?;
-        ensure_public_literal(&host)?;
+        ensure_public_host(&url)?;
         ensure_direct_route(egress, &url).await?;
-        let mut builder = client_builder(&ProxyConfig::default(), "")?
-            .no_proxy()
-            .redirect(Policy::none())
-            .referer(false);
-        if let Host::Domain(host) = host {
-            // Use only vetted addresses and let the connector race IPv4/IPv6 as usual.
-            let resolved: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
-            builder = builder.resolve_to_addrs(host, &vet_resolved(resolved)?);
-        }
+        let builder = pin_public_host(&url, client_builder(&ProxyConfig::default(), "")?).await?;
         let mut response = builder.build()?.get(url.clone()).send().await?;
         if response.status().is_redirection() {
             let location = response
@@ -121,14 +107,36 @@ fn is_fake_ip(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(ip) if matches!(ip.octets(), [198, 18 | 19, ..]))
 }
 
-fn ensure_public_literal(host: &Host<&str>) -> anyhow::Result<()> {
-    let public = match host {
-        Host::Domain(_) => true, // Checked after resolution and pinned before connecting.
-        Host::Ipv4(ip) => public_ip(IpAddr::V4(*ip)),
-        Host::Ipv6(ip) => public_ip(IpAddr::V6(*ip)),
+/// Call before routing; a forbidden literal is not a proxy error.
+pub(super) fn ensure_public_host(url: &Url) -> anyhow::Result<()> {
+    let public = match url.host() {
+        Some(Host::Domain(_)) => true, // Checked after resolution and pinned before connecting.
+        Some(Host::Ipv4(ip)) => public_ip(IpAddr::V4(ip)),
+        Some(Host::Ipv6(ip)) => public_ip(IpAddr::V6(ip)),
+        None => false,
     };
-    anyhow::ensure!(public, "image destination is not permitted");
+    anyhow::ensure!(public, "preview destination is not permitted");
     Ok(())
+}
+
+/// Only for a confirmed direct route. Never let the connector re-resolve a vetted name.
+pub(super) async fn pin_public_host(
+    url: &Url,
+    builder: reqwest::ClientBuilder,
+) -> anyhow::Result<reqwest::ClientBuilder> {
+    let mut builder = builder
+        .no_proxy()
+        .redirect(Policy::none())
+        .referer(false)
+        .cookie_store(false);
+    if let Some(Host::Domain(host)) = url.host() {
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| anyhow::anyhow!("missing preview port"))?;
+        let resolved = tokio::net::lookup_host((host, port)).await?.collect();
+        builder = builder.resolve_to_addrs(host, &vet_resolved(resolved)?);
+    }
+    Ok(builder)
 }
 
 fn public_ip(ip: IpAddr) -> bool {

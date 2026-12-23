@@ -33,6 +33,18 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("subscription-folder")) {
+        let args = std::env::args_os()
+            .skip(2)
+            .map(|arg| arg.into_string().map_err(|_| "expected UTF-8 paths"))
+            .collect::<Result<Vec<_>, _>>()?;
+        println!(
+            "{}",
+            fluxdown_daemon::runtime::subscription_folder_command(&args).await?
+        );
+        return Ok(());
+    }
     let cancel = CancellationToken::new();
     let signal_cancel = cancel.clone();
     tokio::spawn(async move {

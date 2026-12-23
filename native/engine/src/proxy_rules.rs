@@ -7,7 +7,7 @@
 //! 元素跳过但保留数组下标，字段缺失或类型错误回退默认值。
 //!
 //! 作用范围：只有跟随全局（`tasks.proxy_url == ""`）的任务、未自带代理的 RSS
-//! 订阅、插件请求与宿主自身下载才看规则；scheme 只认 http/https/ftp/ftps，
+//! 订阅、插件请求与宿主自身下载才看规则；scheme 只认 http/https/ftp/ftps/sftp，
 //! 环回地址永不匹配（保持「环回恒直连」不变式）。
 
 use std::collections::HashSet;
@@ -38,7 +38,7 @@ pub const MAX_PROXY_URL_CHARS: usize = 2048;
 /// 单条正则的编译体积上限（1 MiB）。
 pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
 /// 参与规则匹配的 URL scheme；其余（magnet / ed2k / `torrent-file://` …）永不匹配。
-pub const ROUTABLE_SCHEMES: [&str; 4] = ["http", "https", "ftp", "ftps"];
+pub const ROUTABLE_SCHEMES: [&str; 5] = ["http", "https", "ftp", "ftps", "sftp"];
 /// 自定义代理允许的 scheme（与 [`crate::proxy_config::ProxyType::parse_str`] 的识别集一致）。
 const PROXY_SCHEMES: [&str; 6] = ["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
 /// 正则错误文本截断长度（字符）。
@@ -912,6 +912,7 @@ mod tests {
         assert_eq!(hit(&rules, "https://xn--bcher-kva.de/"), Some(0));
         assert_eq!(hit(&rules, "https://bücher.de/"), Some(0));
         assert_eq!(hit(&rules, "ftp://10.1.2.3/f"), Some(0));
+        assert_eq!(hit(&rules, "sftp://10.1.2.3/f"), Some(0));
         assert_eq!(hit(&rules, "http://[2001:db8::1]:8080/"), Some(0));
         assert_eq!(hit(&rules, "https://evilgithub.com/"), None);
         assert_eq!(hit(&rules, "https://10.1.2.30/"), None);

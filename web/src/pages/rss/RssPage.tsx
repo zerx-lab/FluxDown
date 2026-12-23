@@ -6,7 +6,8 @@ import { ChevronLeft, Plus, Rss } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useT } from '../../i18n'
-import { useAgent, useConnection, useDaemon } from '../../lib/rpc'
+import { useAgent, useConnection, useDaemon, useRpcSelector } from '../../lib/rpc'
+import { CAPABILITY_AGENT_SUBSCRIPTION_TOOLS } from '../../lib/rpc/protocol'
 import type { PluginDto, QueueDto, RssSourceDto } from '../../lib/rpc'
 import { TitleBarSlot } from '../../shell'
 import { useColumnWidth } from '../../lib/useColumnWidth'
@@ -33,6 +34,8 @@ export function RssPage() {
   const daemonConnected = useAgent((snapshot) => snapshot.daemonConnected, false)
   const { phase } = useConnection()
   const stale = !daemonConnected || phase !== 'ready'
+  const hello = useRpcSelector((state) => state.hello)
+  const healthHost = !stale && hello?.capabilities?.includes(CAPABILITY_AGENT_SUBSCRIPTION_TOOLS) ? hello : null
   const now = useNowSeconds()
   const { width, handleProps } = useColumnWidth(COLUMN_STORAGE_KEY)
 
@@ -81,9 +84,10 @@ export function RssPage() {
   const active = selected ?? sources[0]
   const showDetail = mobile ? detailOpen && selected !== undefined : true
 
+  // Do not retain grants, previews or pending credentials across sessions.
   useEffect(() => {
-    if (mobile && detailOpen && selected === undefined) setDetailOpen(false)
-  }, [mobile, detailOpen, selected])
+    if (stale) setEditor(null)
+  }, [stale])
 
   const openEditor = (source: RssSourceDto | null) => setEditor((prev) => ({ key: (prev?.key ?? 0) + 1, source }))
   const select = (sourceId: string) => {
@@ -118,8 +122,9 @@ export function RssPage() {
   if (active) {
     pane = (
       <ItemPane
-        key={active.sourceId}
+        key={JSON.stringify([hello?.instanceId, active.sourceId, active.updatedAt])}
         source={active}
+        healthHost={healthHost}
         stale={stale}
         now={now}
         mobile={mobile}
@@ -168,13 +173,18 @@ export function RssPage() {
           <div className="h-full min-h-0 min-w-0 flex-1">{pane}</div>
         </>
       )}
-      {editor ? (
+      {editor && !stale ? (
         <SourceEditor
           key={editor.key}
           open
           source={editor.source}
           queues={queues}
           plugins={plugins}
+          onSaved={(id) => {
+            handleClearSourceFilter()
+            setQuery('')
+            select(id)
+          }}
           onOpenChange={(open) => {
             if (!open) setEditor(null)
           }}

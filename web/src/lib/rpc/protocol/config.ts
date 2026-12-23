@@ -39,6 +39,8 @@ export interface DaemonRuntimeStatsDto {
   saveDir: string;
   /** 「等待自动重试」的任务数（自动重试 / 备用链路 / 插件重试已排程、尚未重新派发）；旧 daemon 不返回。 */
   retryPendingTasks?: number;
+  /** Effective daemon download throttle generation; absent on older hosts. */
+  downloadPolicyEpoch?: number;
   /** Local verification/finalization jobs; missing or null is unknown, not safe zero. */
   localWorkCount?: number | null;
 }
@@ -344,6 +346,7 @@ export const DAEMON_CONFIG_FIELDS: readonly DaemonConfigField[] = [
   int('bt_guard_ipv6_prefix', '64', 48, 128),
   text('bt_guard_filter_urls'),
   text('bt_guard_client_rules'),
+  text('bt_file_rule_policy'),
   bool('bt_guard_cloud_enabled', 'true'),
   // 设备本地：不进云同步
   bool('bt_guard_report_enabled', 'false'),

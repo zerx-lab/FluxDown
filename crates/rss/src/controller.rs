@@ -15,7 +15,6 @@ use std::{
 pub(crate) struct ItemLoad {
     pub(crate) source_id: String,
     pub(crate) revision: u64,
-    pub(crate) future: PortFuture<serde_json::Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -32,13 +31,41 @@ impl SourceDrop {
     }
 }
 
+struct TaskState {
+    status: i32,
+    missing: bool,
+    #[cfg(target_os = "macos")]
+    created: String,
+}
+
+impl From<&fluxdown_protocol::TaskDto> for TaskState {
+    fn from(task: &fluxdown_protocol::TaskDto) -> Self {
+        Self {
+            status: task.status,
+            missing: task.file_missing,
+            #[cfg(target_os = "macos")]
+            created: task.created_at.clone(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+pub(crate) struct FailedItem {
+    epoch: u64,
+    source: String,
+    guid: String,
+    pub(crate) task: String,
+    pub(crate) created: String,
+}
+
 pub struct RssController {
     pub(crate) port: Arc<dyn RssPort>,
     pub(crate) sources: Vec<RssSourceDto>,
     pub(crate) queues: Vec<QueueDto>,
     /// 已安装插件快照：新建/编辑订阅时据此生成来源（provider）选项。
     pub(crate) plugins: Vec<PluginDto>,
-    pub(crate) tasks: HashMap<String, (i32, bool)>,
+    tasks: HashMap<String, TaskState>,
     /// 任务表仍在分页载入：`tasks` 只是占位，条目关联任务「不在表里」不代表已被删除。
     pub(crate) tasks_loading: bool,
     pub(crate) selected_source: Option<String>,
@@ -50,6 +77,8 @@ pub struct RssController {
     pub(crate) loading: bool,
     pub(crate) refresh_busy: bool,
     pub(crate) read_busy: bool,
+    pub(crate) disabling: Option<String>,
+    disable_epoch: u64,
     pub(crate) delete_busy: bool,
     pub(crate) reorder_busy: bool,
     pub(crate) stale: bool,
@@ -75,6 +104,8 @@ impl RssController {
             loading: false,
             refresh_busy: false,
             read_busy: false,
+            disabling: None,
+            disable_epoch: 0,
             delete_busy: false,
             reorder_busy: false,
             stale: true,
@@ -89,11 +120,14 @@ impl RssController {
     }
 
     fn absorb_snapshot(&mut self, snapshot: &DaemonSnapshot) {
+        self.disabling = None;
+        #[cfg(target_os = "macos")]
+        self.reset_actions();
         self.tasks_loading = snapshot.task_total.is_some();
         self.tasks = snapshot
             .tasks
             .iter()
-            .map(|task| (task.task_id.clone(), (task.status, task.file_missing)))
+            .map(|task| (task.task_id.clone(), TaskState::from(task)))
             .collect();
         self.queues.clone_from(&snapshot.queues);
         self.plugins.clone_from(&snapshot.plugins);
@@ -102,6 +136,20 @@ impl RssController {
     }
 
     fn absorb_sources(&mut self, sources: &[RssSourceDto]) {
+        // An edited source can reuse the ID without retaining the old feed's items.
+        #[cfg(target_os = "macos")]
+        if let Some(id) = &self.selected_source
+            && let Some(old) = self.sources.iter().find(|s| &s.source_id == id)
+            && let Some(new) = sources.iter().find(|s| &s.source_id == id)
+            && (old.provider_id != new.provider_id
+                || old.provider_config != new.provider_config
+                || old.url != new.url)
+        {
+            self.items.clear();
+            self.selected.clear();
+            self.reset_actions();
+            self.invalidate_items();
+        }
         self.sources.clear();
         self.sources.extend_from_slice(sources);
         self.sources.sort_unstable_by(|left, right| {
@@ -148,10 +196,10 @@ impl RssController {
                 true
             }
             AgentEvent::DaemonConnectionChanged(connected) => {
-                self.stale = !connected;
-                if !connected {
-                    self.reset_actions();
-                    self.invalidate_items();
+                if *connected {
+                    self.stale = false;
+                } else {
+                    self.mark_stale();
                 }
                 true
             }
@@ -167,8 +215,12 @@ impl RssController {
                 let selected = self.selected_source.as_deref() == Some(source_id);
                 if selected {
                     self.invalidate_items();
-                    self.items.clone_from(items);
-                    self.retain_existing_selection();
+                    // A full event only covers page one. Keep the current selection and
+                    // complete list until the view has reloaded all pages.
+                    if !self.needs_item_reload(items) {
+                        self.items.clone_from(items);
+                        self.retain_existing_selection();
+                    }
                 }
                 selected
             }
@@ -198,15 +250,11 @@ impl RssController {
                 }
                 selected
             }
-            AgentEvent::Daemon(DaemonEvent::TaskChanged(task)) => {
-                let value = (task.status, task.file_missing);
-                self.tasks.insert(task.task_id.clone(), value) != Some(value)
-            }
+            AgentEvent::Daemon(DaemonEvent::TaskChanged(task)) => self.update_task(task),
             AgentEvent::Daemon(DaemonEvent::TasksChanged(tasks)) => {
                 let mut changed = false;
                 for task in tasks {
-                    let value = (task.status, task.file_missing);
-                    changed |= self.tasks.insert(task.task_id.clone(), value) != Some(value);
+                    changed |= self.update_task(task);
                 }
                 changed
             }
@@ -229,7 +277,7 @@ impl RssController {
             AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TasksSnapshot { tasks })) => {
                 self.tasks = tasks
                     .iter()
-                    .map(|task| (task.task_id.clone(), (task.status, task.file_missing)))
+                    .map(|task| (task.task_id.clone(), TaskState::from(task)))
                     .collect();
                 true
             }
@@ -242,8 +290,8 @@ impl RssController {
                 if *status == 4 && error_message == "deleted" {
                     self.tasks.remove(task_id).is_some()
                 } else if let Some(task) = self.tasks.get_mut(task_id) {
-                    let changed = task.0 != *status;
-                    task.0 = *status;
+                    let changed = task.status != *status;
+                    task.status = *status;
                     changed
                 } else {
                     false
@@ -255,9 +303,9 @@ impl RssController {
                 let mut changed = false;
                 for update in updates {
                     if let Some(task) = self.tasks.get_mut(&update.task_id)
-                        && task.1 != update.missing
+                        && task.missing != update.missing
                     {
-                        task.1 = update.missing;
+                        task.missing = update.missing;
                         changed = true;
                     }
                 }
@@ -273,6 +321,7 @@ impl RssController {
 
     pub fn mark_stale(&mut self) {
         self.stale = true;
+        self.disabling = None;
         self.reset_actions();
         self.invalidate_items();
     }
@@ -282,6 +331,40 @@ impl RssController {
     }
     pub fn is_stale(&self) -> bool {
         self.stale
+    }
+
+    pub(crate) fn begin_disable(
+        &mut self,
+        source_id: &str,
+        updated_at: i64,
+    ) -> Option<(u64, PortFuture<serde_json::Value>)> {
+        if self.stale || self.delete_busy || self.disabling.is_some() {
+            return None;
+        }
+        if !self.sources.iter().any(|source| {
+            source.source_id == source_id && source.enabled && source.updated_at == updated_at
+        }) {
+            return None;
+        }
+        self.disabling = Some(source_id.to_owned());
+        self.disable_epoch = self.disable_epoch.wrapping_add(1);
+        let future = self.port.call(
+            method::DAEMON_RSS_DISABLE_SOURCE,
+            serde_json::json!({"sourceId": source_id}),
+        );
+        Some((self.disable_epoch, future))
+    }
+
+    pub(crate) fn finish_disable(&mut self, epoch: u64, updated_at: i64) -> bool {
+        if self.disable_epoch != epoch {
+            return false;
+        }
+        let Some(id) = self.disabling.take() else {
+            return false;
+        };
+        self.sources.iter().any(|source| {
+            source.source_id == id && source.enabled && source.updated_at == updated_at
+        })
     }
 
     pub fn delete(&self, source_id: String) -> PortFuture<serde_json::Value> {
@@ -343,18 +426,13 @@ impl RssController {
         self.reorder_busy = false;
     }
 
-    pub(crate) fn item_action(
-        &self,
-        source_id: &str,
-        guid: &str,
-        action: &'static str,
-    ) -> PortFuture<serde_json::Value> {
+    pub(crate) fn read_all(&self, source_id: &str) -> PortFuture<serde_json::Value> {
         if self.stale {
             return unavailable();
         }
         self.port.call(
             method::DAEMON_RSS_ITEM_ACTION,
-            serde_json::json!({"sourceId": source_id, "guid": guid, "action": action}),
+            serde_json::json!({"sourceId": source_id, "action": "readAll"}),
         )
     }
 
@@ -372,6 +450,10 @@ impl RssController {
         true
     }
 
+    pub(crate) fn needs_item_reload(&self, event: &[RssItemDto]) -> bool {
+        event.len() >= crate::items::PAGE_SIZE || self.items.len() > crate::items::PAGE_SIZE
+    }
+
     pub(crate) fn load_items(&mut self) -> Option<ItemLoad> {
         if self.stale {
             return None;
@@ -380,10 +462,6 @@ impl RssController {
         self.invalidate_items();
         self.loading = true;
         Some(ItemLoad {
-            future: self.port.call(
-                method::DAEMON_RSS_GET_ITEMS,
-                serde_json::json!({"sourceId": source_id}),
-            ),
             source_id,
             revision: self.revision,
         })
@@ -393,7 +471,7 @@ impl RssController {
         &mut self,
         source_id: &str,
         revision: u64,
-        result: Result<serde_json::Value, fluxdown_protocol::RpcErrorData>,
+        result: Result<Vec<RssItemDto>, fluxdown_protocol::RpcErrorData>,
     ) -> bool {
         if self.stale
             || self.selected_source.as_deref() != Some(source_id)
@@ -402,14 +480,7 @@ impl RssController {
             return false;
         }
         self.loading = false;
-        match result.and_then(|value| {
-            serde_json::from_value::<Vec<RssItemDto>>(value).map_err(|_| {
-                fluxdown_protocol::RpcErrorData::new(
-                    fluxdown_protocol::ApplicationErrorCode::Unavailable,
-                    true,
-                )
-            })
-        }) {
+        match result {
             Ok(items) => {
                 self.items = items;
                 self.retain_existing_selection();
@@ -420,8 +491,10 @@ impl RssController {
     }
 
     fn retain_existing_selection(&mut self) {
-        self.selected
-            .retain(|guid| self.items.iter().any(|item| &item.guid == guid));
+        if !self.selected.is_empty() {
+            let known: HashSet<_> = self.items.iter().map(|item| item.guid.as_str()).collect();
+            self.selected.retain(|guid| known.contains(guid.as_str()));
+        }
     }
 
     pub(crate) fn visible_indices(&self, query: &str, oldest_first: bool) -> Vec<usize> {
@@ -499,16 +572,119 @@ impl RssController {
                     .contains(&format!("{}\0{}", item.source_id, item.guid)))
     }
 
+    fn update_task(&mut self, task: &fluxdown_protocol::TaskDto) -> bool {
+        if let Some(state) = self.tasks.get_mut(&task.task_id) {
+            #[cfg(target_os = "macos")]
+            if state.created != task.created_at {
+                *state = TaskState::from(task);
+                return true;
+            }
+            let changed = (state.status, state.missing) != (task.status, task.file_missing);
+            state.status = task.status;
+            state.missing = task.file_missing;
+            changed
+        } else {
+            self.tasks
+                .insert(task.task_id.clone(), TaskState::from(task));
+            true
+        }
+    }
+
     pub(crate) fn task_status(&self, item: &RssItemDto) -> Option<(i32, bool)> {
         (item.status == 1 && !item.task_id.is_empty())
-            .then(|| self.tasks.get(&item.task_id).copied())
+            .then(|| self.tasks.get(&item.task_id))
             .flatten()
+            .map(|task| (task.status, task.missing))
     }
-    pub(crate) fn begin_action(&mut self, source_id: &str, guid: &str) -> bool {
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn creation_failure_key(&self, item: &RssItemDto) -> Option<&'static str> {
+        if item.status == 1 {
+            return None;
+        }
+        let source = self
+            .sources
+            .iter()
+            .find(|s| s.source_id == item.source_id)?;
+        Some(
+            if crate::provider::directory_provider(&source.provider_id) {
+                "rssDirectoryTaskFailed"
+            } else {
+                "rssReasonTorrentFetchFailed"
+            },
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn selected_attempt(&self) -> Option<(u64, i64, i64, i32)> {
+        let id = self.selected_source.as_ref()?;
+        let source = self.sources.iter().find(|source| &source.source_id == id)?;
+        Some((
+            self.revision,
+            source.last_fetch_at,
+            source.last_success_at,
+            source.fail_count,
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn failed_item(&self, item: &RssItemDto) -> Option<FailedItem> {
+        if self.stale
+            || self.loading
+            || self.tasks_loading
+            || item.status != 1
+            || self.selected_source.as_deref() != Some(&item.source_id)
+            || item.task_id.is_empty()
+        {
+            return None;
+        }
+        let task = self.tasks.get(&item.task_id)?;
+        (task.status == 4 && !task.created.is_empty()).then(|| FailedItem {
+            epoch: self.action_epoch,
+            source: item.source_id.clone(),
+            guid: item.guid.clone(),
+            task: item.task_id.clone(),
+            created: task.created.clone(),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn still_failed(&self, target: &FailedItem) -> bool {
+        !self.stale
+            && !self.tasks_loading
+            && self.action_epoch == target.epoch
+            && self.selected_source.as_deref() == Some(&target.source)
+            && self
+                .tasks
+                .get(&target.task)
+                .is_some_and(|task| task.status == 4 && task.created == target.created)
+            && self.items.iter().any(|item| {
+                item.source_id == target.source
+                    && item.guid == target.guid
+                    && item.status == 1
+                    && item.task_id == target.task
+            })
+    }
+    fn begin_action(&mut self, source_id: &str, guid: &str) -> bool {
         !self.stale
             && self.selected_source.as_deref() == Some(source_id)
             && self.items.iter().any(|item| item.guid == guid)
             && self.busy.insert(format!("{source_id}\0{guid}"))
+    }
+
+    pub(crate) fn begin_actions(&mut self, source_id: &str, guids: &mut Vec<String>) {
+        if guids.len() <= 1 {
+            guids.retain(|guid| self.begin_action(source_id, guid));
+            return;
+        }
+        if self.stale || self.selected_source.as_deref() != Some(source_id) {
+            guids.clear();
+            return;
+        }
+        let known: HashSet<_> = self.items.iter().map(|item| item.guid.as_str()).collect();
+        guids.retain(|guid| {
+            known.contains(guid.as_str()) && self.busy.insert(format!("{source_id}\0{guid}"))
+        });
     }
 
     pub(crate) fn finish_action(
@@ -594,6 +770,54 @@ mod tests {
 
     fn source(id: &str) -> Result<RssSourceDto, serde_json::Error> {
         serde_json::from_value(json!({"sourceId": id, "url": format!("https://example.org/{id}")}))
+    }
+
+    #[test]
+    fn disabling_failed_sources_waits_for_daemon_and_rejects_stale_actions()
+    -> Result<(), serde_json::Error> {
+        struct DisablePort;
+        impl RssPort for DisablePort {
+            fn call(
+                &self,
+                method: &'static str,
+                params: serde_json::Value,
+            ) -> PortFuture<serde_json::Value> {
+                assert_eq!(method, fluxdown_protocol::method::DAEMON_RSS_DISABLE_SOURCE);
+                assert_eq!(params, json!({"sourceId": "a"}));
+                Box::pin(async { Ok(json!({"ok": false})) })
+            }
+
+            fn image(&self, id: String, guid: String, index: usize) -> PortFuture<Vec<u8>> {
+                Port.image(id, guid, index)
+            }
+        }
+
+        let mut controller = RssController::new(Arc::new(DisablePort));
+        let mut initial = snapshot()?;
+        let source = &mut initial.daemon.rss_sources[0];
+        source.provider_config = r#"{"password":"private"}"#.to_owned();
+        source.enabled = true;
+        source.updated_at = 15;
+        source.last_error = "remoteAuth".to_owned();
+        controller.replace_snapshot(&initial);
+        assert!(controller.begin_disable("missing", 15).is_none());
+        assert!(controller.begin_disable("a", 14).is_none());
+        let (epoch, _request) = controller.begin_disable("a", 15).unwrap();
+        assert!(controller.begin_disable("a", 15).is_none());
+        assert!(controller.sources[0].enabled);
+        assert!(controller.finish_disable(epoch, 15));
+        let (old, _retry) = controller.begin_disable("a", 15).unwrap();
+        controller.mark_stale();
+        assert!(controller.begin_disable("a", 15).is_none());
+        controller.replace_snapshot(&initial);
+        let (current, _after_reconnect) = controller.begin_disable("a", 15).unwrap();
+        assert!(!controller.finish_disable(old, 15));
+        assert!(controller.begin_disable("a", 15).is_none());
+        initial.daemon.rss_sources[0].enabled = false;
+        controller.absorb_sources(&initial.daemon.rss_sources);
+        assert!(!controller.finish_disable(current, 15));
+        assert!(controller.begin_disable("a", 15).is_none());
+        Ok(())
     }
 
     #[test]
@@ -695,6 +919,107 @@ mod tests {
             reason: String::new(),
             image_count: 0,
         }
+    }
+
+    struct ItemPort(fn(&str, serde_json::Value) -> serde_json::Value);
+
+    impl RssPort for ItemPort {
+        fn call(
+            &self,
+            method: &'static str,
+            params: serde_json::Value,
+        ) -> PortFuture<serde_json::Value> {
+            Box::pin(std::future::ready(Ok((self.0)(method, params))))
+        }
+
+        fn image(&self, id: String, guid: String, index: usize) -> PortFuture<Vec<u8>> {
+            Port.image(id, guid, index)
+        }
+    }
+
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        use std::task::{Context, Poll, Waker};
+
+        match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("item test port should resolve immediately"),
+        }
+    }
+
+    #[test]
+    fn full_event_keeps_last_page_and_selection_through_reload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let port = Arc::new(ItemPort(|method, params| {
+            assert_eq!(method, fluxdown_protocol::method::DAEMON_RSS_GET_ITEMS);
+            assert_eq!(params["sourceId"], "a");
+            let offset = params["offset"].as_u64().unwrap();
+            assert!(matches!(offset, 0 | 500));
+            let rows: Vec<_> = (offset..501)
+                .take(500)
+                .map(|i| item("a", &i.to_string(), "", 1, 0, ""))
+                .collect();
+            json!(rows)
+        }));
+        let mut controller = RssController::new(port.clone());
+        controller.replace_snapshot(&snapshot()?);
+        let load = controller.load_items().unwrap();
+        let rows = ready(crate::items::load(port.as_ref(), "a", || true));
+        assert!(controller.finish_load("a", load.revision, rows));
+        assert_eq!(controller.items.last().unwrap().guid, "500");
+        controller.selected.insert("500".into());
+        let page = controller.items[..500].to_vec();
+        controller.apply_event(&ServiceEvent::Agent(AgentEvent::Daemon(
+            DaemonEvent::Engine(WsServerMsg::RssItemsChanged {
+                source_id: "a".into(),
+                items: page,
+                added_count: Some(0),
+                notify_titles: vec![],
+            }),
+        )));
+        assert_eq!(controller.items.last().unwrap().guid, "500");
+        let next = controller.load_items().unwrap();
+        let rows = ready(crate::items::load(port.as_ref(), "a", || true));
+        assert!(controller.finish_load("a", next.revision, rows));
+        assert!(controller.selected.contains("500"));
+        let mut guids = vec!["500".into(), "missing".into(), "0".into(), "0".into()];
+        controller.begin_actions("a", &mut guids);
+        assert_eq!(guids, ["500", "0"]);
+        Ok(())
+    }
+
+    #[test]
+    fn old_host_repeating_first_page_stops_at_500() {
+        let port = ItemPort(|_, params| {
+            assert!(params["offset"].as_u64().unwrap() <= 500);
+            let rows: Vec<_> = (0..500)
+                .map(|i| item("a", &i.to_string(), "", 1, 0, ""))
+                .collect();
+            json!(rows)
+        });
+        let rows = ready(crate::items::load(&port, "a", || true)).unwrap();
+        assert_eq!(rows.len(), 500);
+        assert_eq!(rows.last().unwrap().guid, "499");
+    }
+
+    #[test]
+    fn download_batches_count_only_confirmed_items() {
+        let port = ItemPort(|method, params| {
+            assert_eq!(method, fluxdown_protocol::method::DAEMON_RSS_ITEM_ACTION);
+            assert!(params.get("guid").is_none());
+            assert_eq!(params["sourceId"], "a");
+            assert_eq!(params["action"], "download");
+            if params["guids"] == json!(["500"]) {
+                return json!({"ok": true});
+            }
+            let expected: Vec<_> = (0..500).map(|i| i.to_string()).collect();
+            assert_eq!(params["guids"], json!(expected));
+            json!({"ok": true, "done": 497, "failed": 3})
+        });
+        let guids: Vec<_> = (0..501).map(|i| i.to_string()).collect();
+        let accepted: Vec<_> = crate::items::batches(&guids, "download")
+            .map(|batch| ready(crate::items::act(&port, "a", "download", batch)))
+            .collect();
+        assert_eq!(accepted, [497, 0]);
     }
 
     #[test]
@@ -839,7 +1164,7 @@ mod tests {
         let load = controller
             .load_items()
             .ok_or("expected selected source load")?;
-        assert!(controller.finish_load(&load.source_id, load.revision, Ok(json!(entries))));
+        assert!(controller.finish_load(&load.source_id, load.revision, Ok(entries)));
         let guids = |indices: Vec<usize>| {
             indices
                 .into_iter()
@@ -888,7 +1213,7 @@ mod tests {
         assert!(!controller.finish_load(
             &from_a.source_id,
             from_a.revision,
-            Ok(json!([item("a", "old", "Old", 1, 0, "")]))
+            Ok(vec![item("a", "old", "Old", 1, 0, "")])
         ));
         let newer = item("b", "new", "New", 2, 0, "");
         controller.apply_event(&ServiceEvent::Agent(AgentEvent::Daemon(
@@ -899,7 +1224,7 @@ mod tests {
                 notify_titles: vec![],
             }),
         )));
-        assert!(!controller.finish_load(&from_b.source_id, from_b.revision, Ok(json!([]))));
+        assert!(!controller.finish_load(&from_b.source_id, from_b.revision, Ok(vec![])));
         assert_eq!(controller.items[0].guid, "new");
         assert!(controller.select_source("a"));
         controller.items = vec![item("a", "new", "Another", 3, 0, "")];
@@ -927,7 +1252,94 @@ mod tests {
             true,
         )));
         let recovered = controller.load_items().ok_or("expected reconnect load")?;
-        assert!(controller.finish_load(&recovered.source_id, recovered.revision, Ok(json!([]))));
+        assert!(controller.finish_load(&recovered.source_id, recovered.revision, Ok(vec![])));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn directory_creation_failure_is_not_a_torrent_or_task_error() -> Result<(), serde_json::Error>
+    {
+        let mut snapshot = snapshot()?;
+        snapshot.daemon.rss_sources[0].provider_id = crate::provider::DAV.into();
+        let mut controller = RssController::new(Arc::new(Port));
+        controller.replace_snapshot(&snapshot);
+        let mut row = item("a", "guid", "File", 1, 0, "");
+        row.reason = "torrent_fetch_failed".into();
+        assert_eq!(
+            controller.creation_failure_key(&row),
+            Some("rssDirectoryTaskFailed")
+        );
+        assert!(controller.failed_item(&row).is_none());
+        row.source_id = "b".into();
+        assert_eq!(
+            controller.creation_failure_key(&row),
+            Some("rssReasonTorrentFetchFailed")
+        );
+        row.status = 1;
+        assert!(controller.creation_failure_key(&row).is_none());
+        assert!(controller.failed_item(&row).is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn source_identity_not_polling_controls_diagnosis_lifetime() -> Result<(), serde_json::Error> {
+        let mut snapshot = snapshot()?;
+        snapshot.daemon.tasks.push(task(4)?);
+        let mut controller = RssController::new(Arc::new(Port));
+        controller.replace_snapshot(&snapshot);
+        controller
+            .items
+            .push(item("a", "guid", "Linked", 1, 1, "task"));
+        let target = controller
+            .failed_item(&controller.items[0])
+            .expect("linked");
+        let sources = &mut snapshot.daemon.rss_sources;
+        let requested = controller.selected_attempt();
+        sources[0].last_success_at = 42;
+        controller.absorb_sources(sources);
+        assert_ne!(controller.selected_attempt(), requested);
+        assert!(controller.still_failed(&target));
+        sources[0].url = "https://example.org/replacement".into();
+        controller.absorb_sources(sources);
+        assert!(!controller.still_failed(&target));
+        assert!(controller.items.is_empty());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn diagnosis_cannot_follow_a_replaced_task_or_item() -> Result<(), serde_json::Error> {
+        let mut snapshot = snapshot()?;
+        snapshot.daemon.tasks.push(task(4)?);
+        let mut controller = RssController::new(Arc::new(Port));
+        controller.replace_snapshot(&snapshot);
+        let mut row = item("a", "guid", "Linked", 1, 0, "task");
+        assert!(controller.failed_item(&row).is_none());
+        row.status = 1;
+        let target = controller.failed_item(&row).expect("failed task");
+        controller.items.push(row);
+        assert!(controller.still_failed(&target));
+        controller.items[0].guid = "replacement".into();
+        assert!(!controller.still_failed(&target));
+        controller.items[0].guid = "guid".into();
+        controller.apply_event(&progress(3, ""));
+        assert!(!controller.still_failed(&target));
+        let mut replacement = task(4)?;
+        replacement.created_at = "2".into();
+        controller.apply_event(&ServiceEvent::Agent(AgentEvent::Daemon(
+            DaemonEvent::TaskChanged(replacement),
+        )));
+        assert!(!controller.still_failed(&target));
+        let current = controller
+            .failed_item(&controller.items[0])
+            .expect("replacement");
+        controller.mark_stale();
+        assert!(!controller.still_failed(&current));
+        controller.replace_snapshot(&snapshot);
+        controller.apply_event(&progress(4, "deleted"));
+        assert!(controller.failed_item(&controller.items[0]).is_none());
         Ok(())
     }
 

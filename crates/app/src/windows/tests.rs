@@ -40,6 +40,7 @@ fn app_with_registry(main: bool) -> TestApp {
         cx.set_global(WindowRegistry {
             open: HashMap::new(),
             opening: HashSet::new(),
+            pending_settings: None,
             ids: HashMap::new(),
             confirming: HashSet::new(),
             bounds: Rc::new(RefCell::new(BoundsMemory::default())),
@@ -57,6 +58,28 @@ fn app_with_registry(main: bool) -> TestApp {
 
 fn app() -> TestApp {
     app_with_registry(true)
+}
+
+#[test]
+fn cold_settings_reveal_waits_for_registration_and_uses_latest_target() {
+    let mut app = app();
+    let targets = Rc::new(RefCell::new(Vec::new()));
+    app.update(|cx| {
+        assert!(request(cx, WindowKey::Settings));
+        for target in ["download-a", "download-b"] {
+            let seen = targets.clone();
+            WindowRegistry::reveal_settings(cx, move |handle, cx| {
+                assert_eq!(
+                    WindowRegistry::handle(cx, &WindowKey::Settings),
+                    Some(handle)
+                );
+                seen.borrow_mut().push(target);
+            });
+        }
+        assert!(targets.borrow().is_empty());
+    });
+    app.run_until_parked();
+    assert_eq!(&*targets.borrow(), &["download-b"]);
 }
 
 #[test]

@@ -103,7 +103,8 @@ fun SettingsScreen() {
     var query by rememberSaveable { mutableStateOf("") }
 
     val isLocal = host is HostRef.Local
-    val ctx = remember(context, configuration, cfg, prefs, info, isLocal) {
+    val snapshot by remember { derivedStateOf { hostState.value.snapshotGeneration } }
+    val ctx = remember(context, configuration, cfg, prefs, info, isLocal, snapshot, readOnly) {
         val state = hostState.value
         SettingsSearchContext(context, state, SettingsForm(state.config, prefs = state.preferences.values), isLocal)
     }

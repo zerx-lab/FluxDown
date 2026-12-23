@@ -882,6 +882,7 @@ describe('error classification and keys', () => {
     expect(previewActionKey('moveToQueue')).toBe('assistantPreviewActionMoveToQueue')
     expect(previewActionKey('setSeedLimits')).toBe('assistantPreviewActionSetSeedLimits')
     expect(previewActionKey('bogus')).toBeNull()
+    expect(previewActionKey('measureRoutes')).toBeNull()
     expect(previewActionKey('toString')).toBeNull()
     expect(previewActionKey('')).toBeNull()
   })

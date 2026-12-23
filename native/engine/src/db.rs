@@ -297,6 +297,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     checksum TEXT NOT NULL DEFAULT '',
     ignore_tls_errors INTEGER NOT NULL DEFAULT 0,
     bt_selected_files TEXT NOT NULL DEFAULT '',
+    bt_rule_state TEXT NOT NULL DEFAULT '',
     bt_custom_name TEXT NOT NULL DEFAULT '',
     orig_etag TEXT NOT NULL DEFAULT '',
     orig_last_modified TEXT NOT NULL DEFAULT '',
@@ -425,6 +426,7 @@ CREATE TABLE IF NOT EXISTS rss_sources (
     id TEXT PRIMARY KEY,
     provider_id TEXT NOT NULL DEFAULT 'rss',
     provider_config TEXT NOT NULL DEFAULT '',
+    include_existing INTEGER NOT NULL DEFAULT 0,
     url TEXT NOT NULL,
     name TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
@@ -536,6 +538,58 @@ CREATE TABLE IF NOT EXISTS task_create_batches (
     created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_task_create_batches_created ON task_create_batches(created_at);
+CREATE TABLE IF NOT EXISTS drop_folder_settings (
+    singleton INTEGER PRIMARY KEY, identity TEXT NOT NULL, generation BIGINT NOT NULL,
+    enabled INTEGER NOT NULL, bt_enabled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscription_folders (
+    id TEXT PRIMARY KEY, path TEXT NOT NULL, save_dir TEXT NOT NULL,
+    identity TEXT NOT NULL, owner TEXT NOT NULL, expires BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS file_hash_index (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    completed_at TEXT NOT NULL, save_dir TEXT NOT NULL, file_name TEXT NOT NULL,
+    output_version TEXT NOT NULL, size_bytes BIGINT NOT NULL, digest TEXT NOT NULL DEFAULT '',
+    finishing INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_file_hash_digest ON file_hash_index(digest,task_id);
+CREATE INDEX IF NOT EXISTS idx_file_hash_dir ON file_hash_index(save_dir,digest);
+CREATE INDEX IF NOT EXISTS idx_file_hash_pending ON file_hash_index(task_id) WHERE digest='';
+CREATE TABLE IF NOT EXISTS subscription_scopes (source_id TEXT PRIMARY KEY, recursive_enabled INTEGER NOT NULL, generation BIGINT NOT NULL, baseline_pending INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS subscription_members (source_id TEXT NOT NULL, guid TEXT NOT NULL, nested INTEGER NOT NULL, PRIMARY KEY(source_id,guid));
+CREATE TABLE IF NOT EXISTS subscription_logins (id TEXT PRIMARY KEY, sealed TEXT NOT NULL, expires BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS subscription_trust_drafts (
+    lineage TEXT PRIMARY KEY, committed TEXT NOT NULL, expires BIGINT NOT NULL,
+    source_id TEXT NOT NULL, binding TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscription_host_keys (
+    credential_ref TEXT PRIMARY KEY REFERENCES subscription_logins(id) ON DELETE CASCADE,
+    generation TEXT NOT NULL, expected TEXT NOT NULL, fingerprint TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscription_bindings (source_id TEXT PRIMARY KEY, credential_ref TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS subscription_tasks (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    credential_ref TEXT NOT NULL,
+    original_url TEXT NOT NULL,
+    directory_url TEXT NOT NULL,
+    version_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drop_folder_receipts (
+    seq BIGINT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE, target TEXT NOT NULL,
+    item TEXT NOT NULL, created_at BIGINT NOT NULL, bt INTEGER NOT NULL,
+    source_label TEXT NOT NULL DEFAULT '', source_line BIGINT NOT NULL DEFAULT 0,
+    verified INTEGER NOT NULL DEFAULT 0, conflict INTEGER NOT NULL DEFAULT 0, UNIQUE(target, item)
+);
+CREATE INDEX IF NOT EXISTS idx_drop_folder_refused ON drop_folder_receipts(target, seq) WHERE conflict <> 0;
+CREATE INDEX IF NOT EXISTS idx_drop_folder_active ON tasks(id) WHERE status IN (0,1,2,5);
+CREATE TABLE IF NOT EXISTS previous_import_tasks (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, bt INTEGER NOT NULL,
+    receipt BIGINT NOT NULL REFERENCES drop_folder_receipts(seq)
+);
+CREATE TABLE IF NOT EXISTS drop_folder_keys (
+    target TEXT NOT NULL, item TEXT NOT NULL, receipt BIGINT NOT NULL,
+    PRIMARY KEY(target, item)
+);
 -- BT 防吸血（bt_guard）：过滤条目 / strike / 账本 / 事件环（语义见 bt_guard 模块）。
 -- 新表一律 CREATE IF NOT EXISTS：旧库升级即建，无需列迁移。
 CREATE TABLE IF NOT EXISTS bt_guard_entries (
@@ -615,6 +669,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     checksum TEXT NOT NULL DEFAULT '',
     ignore_tls_errors INTEGER NOT NULL DEFAULT 0,
     bt_selected_files TEXT NOT NULL DEFAULT '',
+    bt_rule_state TEXT NOT NULL DEFAULT '',
     bt_custom_name TEXT NOT NULL DEFAULT '',
     orig_etag TEXT NOT NULL DEFAULT '',
     orig_last_modified TEXT NOT NULL DEFAULT '',
@@ -743,6 +798,7 @@ CREATE TABLE IF NOT EXISTS rss_sources (
     id TEXT PRIMARY KEY,
     provider_id TEXT NOT NULL DEFAULT 'rss',
     provider_config TEXT NOT NULL DEFAULT '',
+    include_existing INTEGER NOT NULL DEFAULT 0,
     url TEXT NOT NULL,
     name TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
@@ -853,6 +909,58 @@ CREATE TABLE IF NOT EXISTS task_create_batches (
     created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_task_create_batches_created ON task_create_batches(created_at);
+CREATE TABLE IF NOT EXISTS drop_folder_settings (
+    singleton INTEGER PRIMARY KEY, identity TEXT NOT NULL, generation BIGINT NOT NULL,
+    enabled INTEGER NOT NULL, bt_enabled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscription_folders (
+    id TEXT PRIMARY KEY, path TEXT NOT NULL, save_dir TEXT NOT NULL,
+    identity TEXT NOT NULL, owner TEXT NOT NULL, expires BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS file_hash_index (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    completed_at TEXT NOT NULL, save_dir TEXT NOT NULL, file_name TEXT NOT NULL,
+    output_version TEXT NOT NULL, size_bytes BIGINT NOT NULL, digest TEXT NOT NULL DEFAULT '',
+    finishing INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_file_hash_digest ON file_hash_index(digest,task_id);
+CREATE INDEX IF NOT EXISTS idx_file_hash_dir ON file_hash_index(save_dir,digest);
+CREATE INDEX IF NOT EXISTS idx_file_hash_pending ON file_hash_index(task_id) WHERE digest='';
+CREATE TABLE IF NOT EXISTS subscription_scopes (source_id TEXT PRIMARY KEY, recursive_enabled INTEGER NOT NULL, generation BIGINT NOT NULL, baseline_pending INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS subscription_members (source_id TEXT NOT NULL, guid TEXT NOT NULL, nested INTEGER NOT NULL, PRIMARY KEY(source_id,guid));
+CREATE TABLE IF NOT EXISTS subscription_logins (id TEXT PRIMARY KEY, sealed TEXT NOT NULL, expires BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS subscription_trust_drafts (
+    lineage TEXT PRIMARY KEY, committed TEXT NOT NULL, expires BIGINT NOT NULL,
+    source_id TEXT NOT NULL, binding TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscription_host_keys (
+    credential_ref TEXT PRIMARY KEY REFERENCES subscription_logins(id) ON DELETE CASCADE,
+    generation TEXT NOT NULL, expected TEXT NOT NULL, fingerprint TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscription_bindings (source_id TEXT PRIMARY KEY, credential_ref TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS subscription_tasks (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    credential_ref TEXT NOT NULL,
+    original_url TEXT NOT NULL,
+    directory_url TEXT NOT NULL,
+    version_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drop_folder_receipts (
+    seq BIGINT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE, target TEXT NOT NULL,
+    item TEXT NOT NULL, created_at BIGINT NOT NULL, bt INTEGER NOT NULL,
+    source_label TEXT NOT NULL DEFAULT '', source_line BIGINT NOT NULL DEFAULT 0,
+    verified INTEGER NOT NULL DEFAULT 0, conflict INTEGER NOT NULL DEFAULT 0, UNIQUE(target, item)
+);
+CREATE INDEX IF NOT EXISTS idx_drop_folder_refused ON drop_folder_receipts(target, seq) WHERE conflict <> 0;
+CREATE INDEX IF NOT EXISTS idx_drop_folder_active ON tasks(id) WHERE status IN (0,1,2,5);
+CREATE TABLE IF NOT EXISTS previous_import_tasks (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, bt INTEGER NOT NULL,
+    receipt BIGINT NOT NULL REFERENCES drop_folder_receipts(seq)
+);
+CREATE TABLE IF NOT EXISTS drop_folder_keys (
+    target TEXT NOT NULL, item TEXT NOT NULL, receipt BIGINT NOT NULL,
+    PRIMARY KEY(target, item)
+);
 -- BT 防吸血（语义见 SQLITE_SCHEMA；字节列 BYTEA）。
 CREATE TABLE IF NOT EXISTS bt_guard_entries (
     id BIGINT PRIMARY KEY,
@@ -983,10 +1091,17 @@ impl Drop for EngineWriteGuard {
 }
 
 pub(crate) fn sqlite_url(path: &Path) -> String {
-    format!(
-        "sqlite:{}?mode=rwc",
-        path.to_string_lossy().replace('\\', "/")
-    )
+    // SQLx Any parses a URL before SQLite decodes the filename. Keep even the
+    // Windows verbatim prefix (\\?\) out of the authority and query components.
+    let path = path.to_string_lossy();
+    let mut url = String::with_capacity(path.len() + 24);
+    url.push_str("sqlite:");
+    for part in url::form_urlencoded::byte_serialize(path.as_bytes()) {
+        // SQLite percent-decodes filenames, but does not decode form-style '+'.
+        url.push_str(if part == "+" { "%20" } else { part });
+    }
+    url.push_str("?mode=rwc");
+    url
 }
 
 fn acquire_engine_file_lease(data_dir: &Path) -> Result<EngineWriteGuard, DbError> {
@@ -1021,6 +1136,8 @@ pub struct Db {
     backend: Backend,
     /// CDN 上传租约已知为空的内存缓存，空闲 peek 据此免读数据库。
     cdn_lease_known_empty: Arc<AtomicBool>,
+    pub(crate) subscriptions: Arc<crate::subscription_local::Store>,
+    pub(crate) file_hash_ready: Arc<tokio::sync::Notify>,
     activity_lock: Arc<tokio::sync::Mutex<()>>,
     // Serializes a verified link with download finalizers that replace existing files.
     reuse_publication: Arc<tokio::sync::Mutex<()>>,
@@ -1222,6 +1339,8 @@ pub struct NewTaskRow<'a> {
     pub unattended: bool,
     /// `bt_selected_files` 列的编码值（`""` / `"all"` / `"0,2,5"`）。
     pub bt_selected_files: &'a str,
+    /// Empty for legacy tasks, otherwise the immutable policy and its decision.
+    pub bt_rule_state: &'a str,
     /// 分类目录路由列值（`CategoryRoute` JSON；空串 = 不路由）。
     pub category_route: &'a str,
     /// 浏览器捕获的非 GET 请求方法（`POST` 等）；空串 = GET。请求体不落库。
@@ -1384,6 +1503,8 @@ async fn prune_task_activity(
         .await?;
     Ok(())
 }
+
+type ReuseBinding<'a> = (&'a (String, u64), &'a str);
 
 /// 插件审计保留策略：90 天与最近 2 万条两条约束同时生效。
 #[cfg(feature = "plugins")]
@@ -1763,6 +1884,8 @@ impl Db {
             #[cfg(feature = "plugins")]
             completion_hook_outputs: Default::default(),
             cdn_lease_known_empty: Arc::new(AtomicBool::new(false)),
+            subscriptions: Arc::default(),
+            file_hash_ready: Arc::default(),
             speed_history_live: Arc::default(),
         })
     }
@@ -1867,6 +1990,12 @@ impl Db {
         // 订阅 provider 扩展：旧 RSS 源默认归入内置 `rss` provider。
         self.add_column_if_missing("rss_sources", "provider_id", "TEXT NOT NULL DEFAULT 'rss'")
             .await?;
+        self.add_column_if_missing(
+            "rss_sources",
+            "include_existing",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        .await?;
         self.add_column_if_missing("rss_sources", "provider_config", "TEXT NOT NULL DEFAULT ''")
             .await?;
         self.add_column_if_missing("rss_sources", "updated_at", "BIGINT NOT NULL DEFAULT 0")
@@ -1896,6 +2025,20 @@ impl Db {
             .await?;
         self.add_column_if_missing("tasks", "bt_selected_files", "TEXT NOT NULL DEFAULT ''")
             .await?;
+        self.add_column_if_missing("tasks", "bt_rule_state", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing(
+            "drop_folder_receipts",
+            "source_label",
+            "TEXT NOT NULL DEFAULT ''",
+        )
+        .await?;
+        self.add_column_if_missing(
+            "drop_folder_receipts",
+            "source_line",
+            "BIGINT NOT NULL DEFAULT 0",
+        )
+        .await?;
         self.add_column_if_missing("tasks", "bt_custom_name", "TEXT NOT NULL DEFAULT ''")
             .await?;
         self.add_column_if_missing("tasks", "orig_etag", "TEXT NOT NULL DEFAULT ''")
@@ -2324,6 +2467,16 @@ impl Db {
         rows: &[NewTaskRow<'_>],
         batch: Option<CreateBatchRecord<'_>>,
     ) -> Result<Vec<TaskInfo>, DbError> {
+        self.insert_with_drop_receipt(rows, batch, None, None).await
+    }
+
+    pub(crate) async fn insert_with_drop_receipt(
+        &self,
+        rows: &[NewTaskRow<'_>],
+        batch: Option<CreateBatchRecord<'_>>,
+        receipt: Option<crate::download_manager::import_receipt::Receipt<'_>>,
+        subscription: Option<crate::download_manager::subscription_import::SubscriptionReceipt<'_>>,
+    ) -> Result<Vec<TaskInfo>, DbError> {
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -2392,9 +2545,9 @@ impl Db {
                  created_at, proxy_url, queue_id, checksum, ignore_tls_errors, queue_order, cookies, referrer, \
                  extra_headers, origin_url, audio_url, resolver_plugin_id, group_id, resolver_item, unattended, \
                  bt_selected_files, resolver_choice_pending, category_route, request_method, \
-                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, hls_hint, manifest_singleton) \
+                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, hls_hint, manifest_singleton, bt_rule_state) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, \
-                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33)",
+                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)",
             )
             .bind(row.id)
             .bind(row.url)
@@ -2429,6 +2582,7 @@ impl Db {
             .bind(edit_properties)
             .bind(i32::from(row.hls_hint))
             .bind(i32::from(row.manifest_singleton))
+            .bind(row.bt_rule_state)
             .execute(&mut *tx)
             .await?;
             if let Some(profile) = row.inline_credentials {
@@ -2470,6 +2624,14 @@ impl Db {
             tasks.push(loaded.remove(row.id).ok_or(sqlx::Error::RowNotFound)?);
         }
 
+        if let Some(receipt) = receipt {
+            receipt
+                .store(&mut tx, now_secs as i64, subscription.is_some())
+                .await?;
+        }
+        if let Some(subscription) = subscription {
+            subscription.store(&mut tx).await?;
+        }
         if let Some(batch) = batch {
             sqlx::query(
                 "INSERT INTO task_create_batches (batch_id, results, created_at) VALUES ($1, $2, $3)",
@@ -2802,7 +2964,8 @@ impl Db {
         // Store attribution with the terminal status, never as a live hint
         // that could outlast the failure revision. Zero means unattributed.
         let failure_audio = failed_audio.map_or(0_i32, |audio| if audio { 1 } else { -1 });
-        sqlx::query(
+        let completed_at = chrono_now();
+        let query = sqlx::query(
             "UPDATE tasks SET status = $1, error_message = $2,
                  offline_failure_revision = CASE
                      WHEN unattended <> 0 AND $1 = 4 AND (status <> 4 OR error_message <> $2
@@ -2823,11 +2986,36 @@ impl Db {
         )
         .bind(status)
         .bind(error_message)
-        .bind(chrono_now())
+        .bind(&completed_at)
         .bind(id)
-        .bind(failure_audio)
-        .execute(&self.pool)
-        .await?;
+        .bind(failure_audio);
+        if status == 3 {
+            let (stamp, size) = self
+                .file_output(id)
+                .await?
+                .map(|(_, _, v)| v)
+                .unwrap_or_default();
+            let size =
+                i64::try_from(size).map_err(|_| DbError::InvalidConfig("file too large".into()))?;
+            let mut tx = self.pool.begin().await?;
+            query.execute(&mut *tx).await?;
+            // Do not expose an unfinished output to readers before the actor has
+            // dispatched source marking, archive moves and completion writers.
+            sqlx::query(
+                "INSERT INTO file_hash_index(task_id,completed_at,save_dir,file_name,output_version,size_bytes,finishing)
+                 SELECT id,completed_at,save_dir,file_name,$3,$4,1 FROM tasks
+                 WHERE id=$1 AND completed_at=$2 AND is_directory=0 AND file_missing=0
+                 ON CONFLICT(task_id) DO UPDATE SET completed_at=excluded.completed_at,
+                   save_dir=excluded.save_dir,file_name=excluded.file_name,finishing=1,
+                   output_version=excluded.output_version,size_bytes=excluded.size_bytes,
+                   digest=CASE WHEN file_hash_index.completed_at='' AND file_hash_index.output_version=excluded.output_version
+                               THEN file_hash_index.digest ELSE '' END
+                 WHERE file_hash_index.completed_at<>excluded.completed_at")
+                .bind(id).bind(&completed_at).bind(stamp).bind(size).execute(&mut *tx).await?;
+            tx.commit().await?;
+        } else {
+            query.execute(&self.pool).await?;
+        }
         Ok(())
     }
 
@@ -2942,7 +3130,9 @@ impl Db {
         completed_at: &str,
         location: (&str, &str),
         file_hash: &str,
+        version: Option<&(String, u64)>,
     ) -> Result<bool, DbError> {
+        let mut tx = self.begin_write().await?;
         let result = sqlx::query(
             "UPDATE tasks SET file_hash = $1
              WHERE id = $2 AND status = 3 AND completed_at = $3 AND file_missing = 0
@@ -2955,9 +3145,27 @@ impl Db {
         .bind(completed_at)
         .bind(location.0)
         .bind(location.1)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(result.rows_affected() > 0)
+        let changed = result.rows_affected() > 0;
+        let pending = if changed && let Some(version) = version {
+            self.register_file_hash(
+                &mut tx,
+                id,
+                completed_at,
+                location,
+                version,
+                Some(file_hash),
+            )
+            .await?
+        } else {
+            false
+        };
+        tx.commit().await?;
+        if pending {
+            self.file_hash_ready.notify_one();
+        }
+        Ok(changed)
     }
 
     /// 更新任务的「文件已丢失」标志（文件跟踪）。仅当任务仍处于 completed
@@ -3787,7 +3995,7 @@ impl Db {
     /// 若写锁被占或读快照已过期会立即返回 SQLITE_BUSY（不走 busy_timeout）；
     /// `BEGIN IMMEDIATE` 在开始时就拿写锁，冲突时按 busy_timeout 等待。
     /// PostgreSQL 的 READ COMMITTED 无此问题，沿用普通事务。
-    async fn begin_write(&self) -> Result<sqlx::Transaction<'static, Any>, sqlx::Error> {
+    pub(crate) async fn begin_write(&self) -> Result<sqlx::Transaction<'static, Any>, sqlx::Error> {
         match self.backend {
             Backend::Sqlite => self.pool.begin_with("BEGIN IMMEDIATE").await,
             Backend::Postgres => self.pool.begin().await,
@@ -3981,6 +4189,12 @@ impl Db {
     ) -> Result<Vec<String>, DbError> {
         // RAII 事务：任何 `?` 提前返回时 Drop 自动 ROLLBACK，不会泄漏事务。
         let mut tx = self.pool.begin().await?;
+        // 1 = system-removed duplicate, 2 = live rule refusal. User deletion keeps only the key.
+        sqlx::query("UPDATE drop_folder_receipts SET conflict=$1 WHERE task_id=$2 AND bt=1")
+            .bind(i32::from(reason == "duplicate_torrent"))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
             .bind(id)
             .execute(&mut *tx)
@@ -4025,6 +4239,7 @@ impl Db {
         if let Some(properties) = properties.flatten() {
             crate::task_edit::delete_inline_credential(&mut tx, &properties).await?;
         }
+        crate::subscription_local::collect_logins(&mut tx).await?;
         let receipt = self.remux_scratch_for_tasks(&mut tx, &[id]).await?;
         tx.commit().await?;
         self.reclaim_remux_scratch(receipt).await;
@@ -4098,12 +4313,21 @@ impl Db {
             for id in chunk {
                 query = query.bind(id.as_str());
             }
+            let clear = format!(
+                "UPDATE drop_folder_receipts SET conflict=0 WHERE conflict=2 AND task_id IN ({placeholders})"
+            );
+            let mut refusals = sqlx::query(AssertSqlSafe(clear));
+            for id in chunk {
+                refusals = refusals.bind(id.as_str());
+            }
+            refusals.execute(&mut *tx).await?;
             let properties: Vec<Option<String>> = query.fetch_all(&mut *tx).await?;
             for properties in properties.into_iter().flatten() {
                 crate::task_edit::delete_inline_credential(&mut tx, &properties).await?;
             }
             receipts.extend(self.remux_scratch_for_tasks(&mut tx, chunk).await?);
         }
+        crate::subscription_local::collect_logins(&mut tx).await?;
         tx.commit().await?;
         self.reclaim_remux_scratch(receipts).await;
         let mut affected_sources: Vec<_> = affected_sources.into_iter().collect();
@@ -4526,11 +4750,21 @@ impl Db {
             // Confirmed: download all files.
             return Ok(Some(Vec::new()));
         }
-        let indices = value
+        Self::decode_bt_indices(&value).map(Some)
+    }
+
+    pub(crate) fn decode_bt_indices(value: &str) -> Result<Vec<i32>, DbError> {
+        let mut seen = std::collections::HashSet::new();
+        value
             .split(',')
-            .filter_map(|s| s.trim().parse::<i32>().ok())
-            .collect();
-        Ok(Some(indices))
+            .map(|s| {
+                s.trim()
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|&index| index >= 0 && seen.insert(index))
+                    .ok_or_else(|| DbError::InvalidConfig("invalid persisted BT selection".into()))
+            })
+            .collect()
     }
 
     /// 持久化音频轨 URL（离散音视频轨对下载）。空串 = 普通单 URL 任务。
@@ -5397,8 +5631,9 @@ impl Db {
 
     pub(crate) async fn can_search_reuse(&self, id: &str) -> Result<bool, DbError> {
         Ok(sqlx::query_scalar::<_, i32>(
-            "SELECT 1 FROM tasks WHERE id = $1 AND exists_decision = ''
-               AND group_id = '' AND resolver_item = '' AND manifest_singleton = 0",
+            "SELECT 1 FROM tasks WHERE id = $1 AND exists_decision = '' AND rss_source_id = ''
+               AND group_id = '' AND resolver_item = '' AND manifest_singleton = 0
+               AND NOT EXISTS (SELECT 1 FROM drop_folder_receipts WHERE task_id = $1)",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -5479,10 +5714,11 @@ impl Db {
         id: &str,
         destination: (&str, &str),
         size: i64,
-        file_hash: &str,
+        (file_hash, binding): (&str, Option<ReuseBinding<'_>>),
         expected_decision: crate::file_exists::ExistsDecision,
         cancel: &CancellationToken,
     ) -> Result<bool, DbError> {
+        let completed_at = chrono_now();
         let (save_dir, name) = destination;
         if cancel.is_cancelled() {
             return Ok(false);
@@ -5499,7 +5735,8 @@ impl Db {
                     name_inferred = 0, file_missing = 0, is_directory = 0, error_message = ''
              WHERE id = $7 AND exists_decision = $8
                AND (status IN (0, 1, 5) OR (status = 2 AND save_dir = $1 AND file_name = $2))
-               AND (rss_source_id = '' OR save_dir = $1)
+               AND (save_dir = $1 OR (rss_source_id = '' AND NOT EXISTS
+                    (SELECT 1 FROM drop_folder_receipts WHERE task_id = $7)))
                AND (($8 = '' AND group_id = '' AND resolver_item = '' AND manifest_singleton = 0)
                     OR (save_dir = $1 AND file_name = $2))",
         )
@@ -5507,7 +5744,7 @@ impl Db {
         .bind(name)
         .bind(size)
         .bind(file_hash)
-        .bind(chrono_now())
+        .bind(&completed_at)
         .bind(crate::file_exists::ExistsDecision::Reuse.as_db())
         .bind(id)
         .bind(expected_decision.as_db())
@@ -5519,7 +5756,27 @@ impl Db {
             tx.rollback().await?;
             return Ok(false);
         }
+        let pending = if let Some((version, digest)) = binding {
+            self.register_file_hash(
+                &mut tx,
+                id,
+                &completed_at,
+                destination,
+                version,
+                Some(digest),
+            )
+            .await?
+        } else {
+            false
+        };
+        if cancel.is_cancelled() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         tx.commit().await?;
+        if pending {
+            self.file_hash_ready.notify_one();
+        }
         Ok(true)
     }
 
@@ -7248,13 +7505,24 @@ impl Db {
     /// # }
     /// ```
     pub async fn insert_rss_source(&self, source: &RssSourceInfo) -> Result<(), DbError> {
-        sqlx::query(
+        self.insert_rss_sources(std::slice::from_ref(source)).await
+    }
+
+    pub(crate) async fn insert_rss_sources(
+        &self,
+        sources: &[RssSourceInfo],
+    ) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        for source in sources {
+            crate::subscription_local::activate(&mut tx, source).await?;
+            crate::subscription_scope::configure(&mut tx, source).await?;
+            sqlx::query(
             "INSERT INTO rss_sources (id, provider_id, provider_config, url, name, enabled, auto_download, start_paused, queue_id, save_dir, \
               interval_minutes, include_pattern, exclude_pattern, use_regex, smart_episode, size_min_bytes, \
              size_max_bytes, send_referer, notify_on_download, max_per_fetch, cookies, user_agent, proxy_url, \
-             last_fetch_at, last_success_at, last_error, fail_count, seeded, position, updated_at) \
+             last_fetch_at, last_success_at, last_error, fail_count, seeded, position, updated_at, include_existing) \
               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, \
-              $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)",
+              $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)",
         )
         .bind(&source.source_id)
         .bind(&source.provider_id)
@@ -7286,8 +7554,11 @@ impl Db {
         .bind(i32::from(source.seeded))
         .bind(source.position)
         .bind(source.updated_at)
-        .execute(&self.pool)
+        .bind(i32::from(source.include_existing))
+        .execute(&mut *tx)
         .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -7299,12 +7570,15 @@ impl Db {
         source: &RssSourceInfo,
         synced_position: Option<i32>,
     ) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        crate::subscription_local::activate(&mut tx, source).await?;
+        crate::subscription_scope::configure(&mut tx, source).await?;
         sqlx::query(
             "UPDATE rss_sources SET provider_id = $1, provider_config = $2, url = $3, name = $4, enabled = $5, auto_download = $6, start_paused = $7, \
              queue_id = $8, save_dir = $9, interval_minutes = $10, include_pattern = $11, exclude_pattern = $12, \
              use_regex = $13, smart_episode = $14, size_min_bytes = $15, size_max_bytes = $16, send_referer = $17, \
              notify_on_download = $18, max_per_fetch = $19, cookies = $20, user_agent = $21, proxy_url = $22, \
-             updated_at = $23, position = COALESCE($24, position) \
+             updated_at = $23, position = COALESCE($24, position), include_existing = $26 \
              WHERE id = $25",
         )
         .bind(&source.provider_id)
@@ -7332,8 +7606,10 @@ impl Db {
         .bind(source.updated_at)
         .bind(synced_position)
         .bind(&source.source_id)
-        .execute(&self.pool)
+        .bind(i32::from(source.include_existing))
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -7381,6 +7657,19 @@ impl Db {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM subscription_members WHERE source_id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM subscription_scopes WHERE source_id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM subscription_bindings WHERE source_id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        crate::subscription_local::collect_logins(&mut tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -7393,7 +7682,7 @@ impl Db {
              s.interval_minutes, s.include_pattern, s.exclude_pattern, s.use_regex, s.smart_episode, \
              s.size_min_bytes, s.size_max_bytes, s.send_referer, s.notify_on_download, s.max_per_fetch, \
              s.cookies, s.user_agent, s.proxy_url, s.last_fetch_at, s.last_success_at, s.last_error, \
-             s.fail_count, s.seeded, s.position, s.updated_at, \
+             s.fail_count, s.seeded, s.position, s.updated_at, s.include_existing, \
              CAST((SELECT COUNT(*) FROM rss_items i WHERE i.source_id = s.id AND i.status = 0) AS BIGINT) AS unread \
              FROM rss_sources s ORDER BY s.position ASC, s.id ASC",
         )
@@ -7407,6 +7696,7 @@ impl Db {
                     .try_get("provider_id")
                     .unwrap_or_else(|_| "rss".to_string()),
                 provider_config: row.try_get("provider_config").unwrap_or_default(),
+                include_existing: row.try_get::<i32, _>("include_existing")? != 0,
                 url: row.try_get("url")?,
                 name: row.try_get("name")?,
                 enabled: row.try_get::<i32, _>("enabled").unwrap_or(1) != 0,
@@ -7479,6 +7769,8 @@ impl Db {
             "SELECT source_id, guid, title, link, enclosure_url, enclosure_type, enclosure_length, pub_date, fetched_at, \
              status, task_id, episode_key, resolver_item, reason, image_urls FROM rss_items \
              WHERE source_id = $1 AND status = 0 AND retry_after <= $3 \
+             AND (NOT EXISTS (SELECT 1 FROM subscription_scopes s WHERE s.source_id = rss_items.source_id) \
+               OR EXISTS (SELECT 1 FROM subscription_members m WHERE m.source_id = rss_items.source_id AND m.guid = rss_items.guid)) \
              ORDER BY CASE WHEN reason = '' THEN 0 ELSE 1 END ASC, pub_date ASC, fetched_at ASC, guid ASC LIMIT $2",
         )
         .bind(source_id)
@@ -7498,13 +7790,23 @@ impl Db {
         source_id: &str,
         limit: i32,
     ) -> Result<Vec<RssItemInfo>, DbError> {
+        self.load_rss_page(source_id, limit, 0).await
+    }
+
+    pub async fn load_rss_page(
+        &self,
+        source_id: &str,
+        limit: i32,
+        offset: u32,
+    ) -> Result<Vec<RssItemInfo>, DbError> {
         let rows = sqlx::query(
             "SELECT source_id, guid, title, link, enclosure_url, enclosure_type, enclosure_length, pub_date, fetched_at, \
              status, task_id, episode_key, resolver_item, reason, image_urls FROM rss_items WHERE source_id = $1 \
-             ORDER BY pub_date DESC, fetched_at DESC, guid ASC LIMIT $2",
+             ORDER BY pub_date DESC, fetched_at DESC, guid ASC LIMIT $2 OFFSET $3",
         )
         .bind(source_id)
         .bind(limit.max(1))
+        .bind(i64::from(offset))
         .fetch_all(&self.pool)
         .await?;
         rows.iter()
@@ -7563,7 +7865,15 @@ impl Db {
     /// 批量落库新条目（已存在的 guid 原样保留——同 guid 内容变化不重下，
     /// guid 即身份，§2.2）。返回实际插入的行数。
     pub async fn insert_rss_items(&self, items: &[RssItemInfo]) -> Result<u64, DbError> {
-        if items.is_empty() {
+        self.insert_scoped_rss_items(items, None).await
+    }
+
+    pub(crate) async fn insert_scoped_rss_items(
+        &self,
+        items: &[RssItemInfo],
+        snapshot: Option<(&RssSourceInfo, &[crate::rss::parser::ParsedItem])>,
+    ) -> Result<u64, DbError> {
+        if items.is_empty() && snapshot.is_none() {
             return Ok(0);
         }
         let mut tx = self.pool.begin().await?;
@@ -7593,6 +7903,9 @@ impl Db {
             .execute(&mut *tx)
             .await?;
             inserted += r.rows_affected();
+        }
+        if let Some((source, parsed)) = snapshot {
+            crate::subscription_scope::publish(&mut tx, source, parsed).await?;
         }
         tx.commit().await?;
         Ok(inserted)
@@ -7745,7 +8058,7 @@ impl Db {
         let failures = previous.unwrap_or(0).saturating_add(1);
         sqlx::query(
             "UPDATE rss_items SET status = $1, reason = $2, fetch_failures = $3, retry_after = $4 \
-             WHERE source_id = $5 AND guid = $6",
+             WHERE source_id = $5 AND guid = $6 AND status = $1",
         )
         .bind(RssItemStatus::New.as_i32())
         .bind(reason)
@@ -7783,16 +8096,17 @@ impl Db {
         Ok(r.rows_affected())
     }
 
-    /// 条目保留策略：每源只留最近 `keep` 条，超量的**非已下载**条目按发布/
-    /// 抓取时间淘汰最旧的（已下载条目是任务溯源的锚，永不淘汰）。
+    /// 清理每源最近 `keep` 条以外的历史，保留待处理、已下载和首轮跳过的条目。
+    /// 首轮基线丢失会让未变化的旧条目在下次抓取时被当作新增。
     pub async fn prune_rss_items(&self, source_id: &str, keep: i32) -> Result<u64, DbError> {
         let r = sqlx::query(
-            "DELETE FROM rss_items WHERE source_id = $1 AND status <> 1 AND guid NOT IN ( \
+            "DELETE FROM rss_items WHERE source_id = $1 AND status NOT IN (0,1,$3) AND guid NOT IN ( \
              SELECT guid FROM rss_items WHERE source_id = $1 \
              ORDER BY pub_date DESC, fetched_at DESC, guid ASC LIMIT $2)",
         )
         .bind(source_id)
         .bind(keep.max(1))
+        .bind(RssItemStatus::SeedSkipped.as_i32())
         .execute(&self.pool)
         .await?;
         Ok(r.rows_affected())
@@ -8248,6 +8562,9 @@ impl Db {
     /// `auto_proxy::route`；空 = 非 Auto 模式）。任务启动时由 manager
     /// 重写基线，运行中主导链路变化由 coordinator 多路径调度更新。
     pub async fn set_task_auto_route(&self, task_id: &str, route: &str) -> Result<(), DbError> {
+        // All route publishers, including live multipath changes, pass this boundary.
+        // A failed persistence attempt does not undo the transport switch.
+        self.speed_history_live().route_changed(task_id).await;
         sqlx::query("UPDATE tasks SET auto_route = $1 WHERE id = $2")
             .bind(route)
             .bind(task_id)
@@ -9582,7 +9899,7 @@ mod tests {
                         id,
                         (save_dir, file_name),
                         42,
-                        &digest,
+                        (&digest, None),
                         crate::file_exists::ExistsDecision::None,
                         &cancel,
                     )
@@ -9595,7 +9912,7 @@ mod tests {
                     id,
                     ("/archive/series", "episode.m4a"),
                     42,
-                    &digest,
+                    (&digest, None),
                     crate::file_exists::ExistsDecision::None,
                     &cancel,
                 )
@@ -10741,6 +11058,7 @@ mod tests {
                 "stale-generation",
                 (&done.save_dir, &done.file_name),
                 "sha1=bb",
+                None,
             )
             .await
             .expect("commit stale"),
@@ -10752,6 +11070,7 @@ mod tests {
                 &done.completed_at,
                 (&done.save_dir, &done.file_name),
                 "sha1=bb",
+                None,
             )
             .await
             .expect("commit"),
@@ -10764,6 +11083,7 @@ mod tests {
                 &done.completed_at,
                 (&done.save_dir, &done.file_name),
                 "sha1=cc",
+                None,
             )
             .await
             .unwrap(),
@@ -10778,6 +11098,7 @@ mod tests {
                 &done.completed_at,
                 (&done.save_dir, &done.file_name),
                 "sha1=bb",
+                None,
             )
             .await
             .expect("commit after restart"),
@@ -11135,6 +11456,23 @@ mod tests {
     // sqlx 双后端专项
     // -----------------------------------------------------------------------
 
+    #[test]
+    fn sqlite_url_preserves_verbatim_and_reserved_filename_bytes() -> anyhow::Result<()> {
+        use sqlx::ConnectOptions;
+
+        for raw in [
+            r"\\?\C:\Users\测试 用户\data\flux_down.db",
+            r"\\?\UNC\server\share\file%20+name.db",
+            r"C:\Users\user\data\flux_down.db",
+            "/tmp/data ?#%20+/flux_down.db",
+        ] {
+            let url = url::Url::parse(&sqlite_url(Path::new(raw)))?;
+            let options = sqlx::sqlite::SqliteConnectOptions::from_url(&url)?;
+            assert_eq!(options.get_filename().as_os_str(), raw);
+        }
+        Ok(())
+    }
+
     /// `sqlite::memory:` 路径（服务器测试常用）——须建库成功且读写一致。
     #[tokio::test]
     async fn connect_in_memory_sqlite_works() {
@@ -11295,7 +11633,7 @@ mod tests {
                 &id,
                 ("/tmp", "big.bin"),
                 5,
-                &format!("sha256={}", "0".repeat(64)),
+                (&format!("sha256={}", "0".repeat(64)), None),
                 crate::file_exists::ExistsDecision::None,
                 &CancellationToken::new(),
             )

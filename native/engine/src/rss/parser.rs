@@ -34,6 +34,8 @@ pub struct ParsedFeed {
 /// 一个 feed 条目的引擎投影。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedItem {
+    /// True for entries discovered below a subscribed directory's root.
+    pub nested: bool,
     /// 去重主键，见 [`parse_feed`] 的回退链说明。
     pub guid: String,
     /// 条目标题（空 = feed 未提供）。
@@ -216,6 +218,7 @@ fn map_entry(
     };
 
     ParsedItem {
+        nested: false,
         guid,
         title,
         link,

@@ -2,16 +2,20 @@
 // 「选择可见」+ 批量条 / 虚拟列表 / 空状态。桌面批量按钮在「选择可见」行内；
 // 移动端批量条吸在内容区底部（内容区之下就是底部标签栏，天然避开）。
 
-import { ArrowUpDown, Check, CircleAlert, RotateCw, Rss, Search, Settings, Trash2 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { ArrowUpDown, Check, CircleAlert, Power, RotateCw, Rss, Search, Settings, Trash2 } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useT } from '../../i18n'
 import { cn } from '../../lib/cn'
-import { RSS_ITEM_STATUS, rpc } from '../../lib/rpc'
-import type { RssItemDto, RssSourceDto } from '../../lib/rpc'
-import { Button, Checkbox, EmptyState, Icon, Input, Tooltip, confirmDialog } from '../../ui'
+import { RSS_ITEM_STATUS, rpc, rpcStore, useRpcSelector } from '../../lib/rpc'
+import type { RssItemDto, RssSourceDto, ServiceHello } from '../../lib/rpc'
+import { Button, Checkbox, Dialog, DialogFooter, EmptyState, Icon, Input, Tooltip, confirmDialog } from '../../ui'
+import { TaskDiagnosticSurface } from '../../shell/DiagnosticSurface'
+import { canDiagnose, canDisableSource, failedTaskCreatedAt, matchesDiagnosis, type DiagnosisTarget } from './health'
 import { sourceDisplayName } from './filter'
-import { sourceStatusLine, visibleIndices } from './format'
+import { PathText } from '../../ui/PathText'
+import { BUILTIN_PROVIDER_ID, FOLDER_PROVIDER_ID, isDirectoryProvider, isRemoteProvider, normalizeProviderId, remoteLabel } from './provider'
+import { sourceError, sourceHealthLine, sourceStatusLine, visibleIndices } from './format'
 import { ItemList } from './ItemList'
 import { ItemImagesDialog } from './ItemImagesDialog'
 import { useRssItems } from './useRssItems'
@@ -52,6 +56,7 @@ function BatchActions({
 
 export function ItemPane({
   source,
+  healthHost,
   stale,
   now,
   mobile,
@@ -63,6 +68,7 @@ export function ItemPane({
   onRefreshingChange,
 }: {
   source: RssSourceDto
+  healthHost: ServiceHello | null
   stale: boolean
   now: number
   mobile: boolean
@@ -74,10 +80,35 @@ export function ItemPane({
   onRefreshingChange: (refreshing: boolean) => void
 }) {
   const t = useT()
-  const state: RssItemsState = useRssItems(source.sourceId, stale)
+  const state: RssItemsState = useRssItems(source, stale, !!healthHost)
   const { items, selected, busy, refreshBusy, readBusy } = state
   const [deleteBusy, setDeleteBusy] = useState(false)
+  const instanceId = useRpcSelector((snapshot) => snapshot.hello?.instanceId)
+  const [disableState, setDisableState] = useState<'idle' | 'busy' | 'failed'>('idle')
+  const disableBusy = disableState === 'busy'
+  const pendingDisable = useRef<symbol | null>(null)
+  useEffect(() => {
+    if (stale || !source.enabled) setDisableState('idle')
+    return () => { pendingDisable.current = null }
+  }, [stale, source.enabled])
   const [imageItem, setImageItem] = useState<RssItemDto | null>(null)
+  const [target, setTarget] = useState<DiagnosisTarget>()
+  const createdAt = useRpcSelector((snapshot) => target && failedTaskCreatedAt(snapshot, target))
+  const ownsTask = useCallback(() => !!target && failedTaskCreatedAt(rpcStore.peek(), target) === target.createdAt, [target])
+  const eligible = !stale && !state.loading && !state.loadError && canDiagnose(healthHost)
+  const diagnosing = eligible && target && target.createdAt === createdAt && target.instanceId === healthHost?.instanceId &&
+    matchesDiagnosis(target, source.sourceId, items.find((item) => item.guid === target.guid))
+
+  useEffect(() => {
+    if (target && !diagnosing) setTarget(undefined)
+  }, [target, diagnosing])
+
+  const diagnose = (item: RssItemDto) => {
+    if (!eligible || !healthHost || !item.taskId || item.sourceId !== source.sourceId || item.status !== RSS_ITEM_STATUS.downloaded) return
+    const scope = { instanceId: healthHost.instanceId, sourceId: source.sourceId, revision: state.revision, guid: item.guid, taskId: item.taskId }
+    const createdAt = failedTaskCreatedAt(rpcStore.peek(), scope)
+    if (createdAt) setTarget({ ...scope, createdAt })
+  }
 
   useEffect(() => {
     if (stale) setImageItem(null)
@@ -101,11 +132,32 @@ export function ItemPane({
   const ignoreDisabled = stale || ignoreGuids.every((guid) => busy.has(guid))
   const downloadDisabled = stale || selectedGuids.every((guid) => busy.has(guid))
   const unhealthy = source.lastError !== ''
+  const providerId = normalizeProviderId(source.providerId)
+  const directory = isDirectoryProvider(providerId)
+  const providerLabel = providerId === FOLDER_PROVIDER_ID ? 'rssFolderAuthorized' : isRemoteProvider(providerId)
+    ? remoteLabel(providerId, source.url) : providerId === BUILTIN_PROVIDER_ID ? 'rssSourceFeed' : 'rssSourcePlugin'
   const name = sourceDisplayName(source)
-  const error = stale ? t('localServiceDisconnected') : state.actionError
+  const error = stale ? t('localServiceDisconnected')
+    : disableState === 'failed' && source.enabled ? t('localServiceActionFailed') : state.actionError
+
+  const disable = async () => {
+    if (stale || deleteBusy || pendingDisable.current || !canDisableSource(rpcStore.peek(), instanceId, source)) return
+    const request = Symbol()
+    pendingDisable.current = request
+    setDisableState('busy')
+    let ok: boolean
+    try {
+      ok = (await rpc.daemon.rss.disableSource({ sourceId: source.sourceId })).ok
+    } catch {
+      ok = false
+    }
+    if (pendingDisable.current !== request) return
+    pendingDisable.current = null
+    setDisableState(!ok && canDisableSource(rpcStore.peek(), instanceId, source) ? 'failed' : 'idle')
+  }
 
   const confirmDelete = async () => {
-    if (stale || deleteBusy) return
+    if (stale || deleteBusy || pendingDisable.current) return
     const title = t('rssDeleteSource')
     const ok = await confirmDialog({ title, description: t('rssDeleteConfirmDesc', { name }), okLabel: title, intent: 'destructive' })
     if (!ok) return
@@ -142,13 +194,13 @@ export function ItemPane({
           className="flex-1 [&_svg]:text-destructive"
           icon={CircleAlert}
           title={t('rssEmptyError')}
-          description={t('rssEmptyErrorHint')}
+          description={unhealthy && isRemoteProvider(providerId) ? sourceError(t, source) : t(directory ? 'rssDirectoryFailed' : 'rssEmptyErrorHint')}
           action={
             <div className="flex flex-wrap justify-center gap-2 pt-1">
-              <Button variant="outline" disabled={stale} onClick={() => void (state.loadError ? state.reload() : state.refresh())}>
+              <Button variant="outline" disabled={stale || refreshBusy} onClick={() => void (state.loadError ? state.reload() : state.refresh())}>
                 {t('rssEmptyRetry')}
               </Button>
-              <Button variant="outline" disabled={stale} onClick={() => onEdit(source)}>
+              <Button variant="outline" disabled={stale || disableBusy} onClick={() => onEdit(source)}>
                 {t('rssCheckConfig')}
               </Button>
             </div>
@@ -164,6 +216,9 @@ export function ItemPane({
     body = (
       <ItemList
         rows={rows}
+        sourceId={source.sourceId}
+        directory={directory}
+        onDiagnose={eligible ? diagnose : undefined}
         selected={selected}
         busy={busy}
         taskStates={state.taskStates}
@@ -205,25 +260,53 @@ export function ItemPane({
               iconOnly
               aria-label={t('rssManageTitle')}
               className="text-muted-foreground hover:text-foreground"
-              disabled={stale}
+              disabled={stale || disableBusy}
               onClick={() => onEdit(source)}
             >
               <Icon icon={Settings} size="md" />
             </Button>
           </Tooltip>
+          {source.enabled && (
+            <Tooltip content={t('rssDisableSource')}>
+              <Button
+                variant="ghost"
+                iconOnly
+                aria-label={t('rssDisableSource')}
+                aria-busy={disableBusy}
+                disabled={stale || deleteBusy || disableBusy}
+                onClick={() => void disable()}
+              >
+                <Icon icon={Power} size="md" />
+              </Button>
+            </Tooltip>
+          )}
           <Tooltip content={t('rssDeleteSource')}>
             <Button
               variant="ghost"
               iconOnly
               aria-label={t('rssDeleteSource')}
               className="text-destructive"
-              disabled={stale || deleteBusy}
+              disabled={stale || deleteBusy || disableBusy}
               onClick={() => void confirmDelete()}
             >
               <Icon icon={Trash2} size="md" />
             </Button>
           </Tooltip>
         </div>
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+          <span>{t(providerLabel)}</span>
+          {directory && <>
+            <span>{t('rssSourceLocalOnly')}</span>
+            {source.saveDir && <PathText className="max-w-full flex-1" path={source.saveDir} />}
+          </>}
+          <span>{t('rssScopeHint')}</span>
+        </div>
+        {unhealthy && (
+          <div role="alert" className="max-h-20 overflow-y-auto text-xs wrap-anywhere text-destructive">
+            {healthHost && <div className="tabular">{sourceHealthLine(t, source)}</div>}
+            {sourceError(t, source, !!healthHost)}
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-1">
           <Button variant="ghost" icon={ArrowUpDown} onClick={onToggleSort}>
             {t(oldestFirst ? 'rssSortOldest' : 'rssSortNewest')}
@@ -231,8 +314,8 @@ export function ItemPane({
           <Button variant="ghost" icon={Check} disabled={stale || readBusy} onClick={() => void state.readAll()}>
             {t('rssMarkAllRead')}
           </Button>
-          <Button variant="ghost" icon={RotateCw} disabled={stale || refreshBusy} onClick={() => void state.refresh()}>
-            {t(refreshBusy ? 'rssRefreshing' : 'rssRefreshNow')}
+          <Button variant="ghost" icon={RotateCw} disabled={stale || refreshBusy} onClick={() => void (state.loadError ? state.reload() : state.refresh())}>
+            {t(refreshBusy ? 'rssRefreshing' : unhealthy || state.loadError ? 'rssEmptyRetry' : 'rssRefreshNow')}
           </Button>
           <span className="min-w-2 flex-1" />
           <div className="relative w-[200px] mobile:order-last mobile:w-full">
@@ -264,6 +347,13 @@ export function ItemPane({
       ) : null}
 
       {body}
+
+      {target && diagnosing ? (
+        <Dialog open size="xl" title={t('downloadDiagTitle')} onOpenChange={() => setTarget(undefined)}
+          footer={<DialogFooter><Button onClick={() => setTarget(undefined)}>{t('back')}</Button></DialogFooter>}>
+          <TaskDiagnosticSurface taskId={target.taskId} taskOwner={ownsTask} />
+        </Dialog>
+      ) : null}
 
       {imageItem && !stale ? (
         <ItemImagesDialog key={imageItem.guid} item={imageItem} onClose={() => setImageItem(null)} />

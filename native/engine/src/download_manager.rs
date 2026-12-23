@@ -49,14 +49,20 @@ use crate::transfer_activity::TaskRuntime;
 mod boost;
 #[cfg(all(feature = "bt", feature = "plugins"))]
 mod bt_archive;
+mod bt_rules;
+#[cfg(feature = "bt")]
+mod bt_share;
 #[cfg(feature = "bt")]
 mod bt_storage_ops;
 pub(crate) mod content_reuse;
+pub mod drop_folder;
 mod group_dirs;
+pub(crate) mod import_receipt;
 mod rename;
 #[cfg(feature = "plugins")]
 mod resolve_route;
 mod retention_grace;
+pub(crate) mod subscription_import;
 mod task_properties;
 pub use boost::BoostError;
 #[cfg(feature = "bt")]
@@ -796,6 +802,9 @@ fn auto_failover_target(
 
 /// Determine if a URL uses the FTP protocol (case-insensitive).
 pub(crate) fn is_ftp_url(url: &str) -> bool {
+    if crate::subscription_local::remote_url(url) {
+        return true;
+    }
     url.get(..6)
         .map(|prefix| prefix.eq_ignore_ascii_case("ftp://"))
         .unwrap_or(false)
@@ -3257,6 +3266,9 @@ async fn finalize_start_file_name(
 pub enum TaskDonePhase {
     /// spawned task 已结束（成功/失败/取消）：释放槽位并走完成收尾。
     Finished,
+    /// Only the actor can decide whether this worker still owns the task.
+    #[cfg(feature = "bt")]
+    BtFailed(Box<downloader::DownloadError>),
     /// 启动序幕要询问「文件已存在」：任务让出并发槽挂起（DB 状态保持 0），
     /// spawned task 仍在等待答复。宿主只需转交 [`DownloadManager::on_task_done`]。
     AwaitingDecision,
@@ -3265,6 +3277,9 @@ pub enum TaskDonePhase {
     DecisionReady(crate::selection::FileExistsChoice),
     /// Verified bytes found off-actor; serialize association with file operations.
     ReuseCandidate(Box<content_reuse::ReuseCandidate>),
+    /// A metadata-only worker needs the actor to commit an explicit decision.
+    #[cfg(feature = "bt")]
+    BtRuleDecision(Box<bt_rules::Decision>),
     /// Off-actor BT archive recognition or storage move has produced a result.
     #[cfg(all(feature = "bt", feature = "plugins"))]
     BtArchiveWorkReady,
@@ -3276,11 +3291,21 @@ pub struct TaskDone {
     /// Generation counter — must match `active_tokens` entry to allow cleanup.
     /// Prevents a stale TaskDone from an old spawn removing a newer token.
     pub generation: u64,
-    /// 通知阶段；宿主只有 `Finished` 才算任务结束。
+    /// 通知阶段；宿主通过 `is_terminal` 判断任务是否结束。
     pub phase: TaskDonePhase,
 }
 
 impl TaskDone {
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        match self.phase {
+            TaskDonePhase::Finished => true,
+            #[cfg(feature = "bt")]
+            TaskDonePhase::BtFailed(_) => true,
+            _ => false,
+        }
+    }
+
     /// spawned task 结束通知。
     pub fn finished(task_id: String, generation: u64) -> Self {
         Self {
@@ -3318,6 +3343,22 @@ struct HttpFamilyRun {
     resolver_patch: Option<(String, crate::intercept::RequestPatch)>,
     /// 系统 PAC 路由（见 [`crate::pac_route`]）；每次运行起跑前按链接修正出口。
     pac_routing: crate::pac_route::PacRouting,
+}
+
+// The actor can be joining this worker while the bounded lane is full of
+// unacknowledged BT decisions. Never make its join depend on draining that lane.
+fn finish_worker(tx: mpsc::Sender<TaskDone>, done: TaskDone) {
+    match tx.try_send(done) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            tracing::debug!("download completion receiver closed")
+        }
+        Err(mpsc::error::TrySendError::Full(done)) => {
+            tokio::spawn(async move {
+                send_task_done(&tx, done).await;
+            });
+        }
+    }
 }
 
 async fn send_task_done(done_tx: &mpsc::Sender<TaskDone>, done: TaskDone) -> bool {
@@ -3545,7 +3586,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                 persist_task_failure(&task_id, error.to_string(), &panic_db, &panic_progress_tx)
                     .await;
                 finish_worker_reservation(checksum_prelude.as_ref()).await;
-                send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+                finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
                 return;
             }
         }
@@ -3566,7 +3607,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
     {
         persist_task_failure(&task_id, message, &panic_db, &panic_progress_tx).await;
         finish_worker_reservation(checksum_prelude.as_ref()).await;
-        send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+        finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
         return;
     }
     if html_only {
@@ -3576,7 +3617,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
         {
             let message = "saving a web page requires an HTTP(S) URL and an HTML file name";
             persist_task_failure(&task_id, message.into(), &panic_db, &panic_progress_tx).await;
-            send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+            finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
             return;
         }
         // Fetch a fresh, full response. Old sizes and ranges do not describe this page.
@@ -3666,7 +3707,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             )
             .await;
             finish_worker_reservation(checksum_prelude.as_ref()).await;
-            send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+            finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
             return;
         }
     };
@@ -3715,7 +3756,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                         false,
                     )
                     .await;
-                    send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+                    finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
                     return;
                 }
                 Ok(None) => {}
@@ -3728,7 +3769,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                         &panic_progress_tx,
                     )
                     .await;
-                    send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+                    finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
                     return;
                 }
             }
@@ -3760,17 +3801,17 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             // 挂起期间不占着单 GET 探测保留的响应连接；答复后任务重新启动、重新探测。
             params.preprobed = None;
             // 让出并发槽后在同一 task 内等待答复；暂停/删除经取消令牌打断等待。
-            if !send_task_done(
-                &done_tx,
-                TaskDone {
-                    task_id: task_id.clone(),
-                    generation: spawn_gen,
-                    phase: TaskDonePhase::AwaitingDecision,
-                },
-            )
-            .await
-            {
-                return;
+            let pending = TaskDone {
+                task_id: task_id.clone(),
+                generation: spawn_gen,
+                phase: TaskDonePhase::AwaitingDecision,
+            };
+            tokio::select! {
+                _ = params.cancel_token.cancelled() => {
+                    finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
+                    return;
+                }
+                sent = send_task_done(&done_tx, pending) => if !sent { return; },
             }
             let answer = tokio::select! {
                 _ = params.cancel_token.cancelled() => None,
@@ -3790,15 +3831,14 @@ async fn run_http_family_task(run: HttpFamilyRun) {
                 }
                 _ => TaskDonePhase::Finished,
             };
-            send_task_done(
-                &done_tx,
+            finish_worker(
+                done_tx,
                 TaskDone {
                     task_id,
                     generation: spawn_gen,
                     phase,
                 },
-            )
-            .await;
+            );
             return;
         }
         StartPrelude::Proceed(new_reservation) => {
@@ -3900,7 +3940,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
             finish_worker_reservation(checksum_prelude.as_ref()).await;
         }
     }
-    send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+    finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
 }
 
 /// Per-task state tracked by the progress reporter for fixed-window speed
@@ -3911,6 +3951,7 @@ async fn run_http_family_task(run: HttpFamilyRun) {
 /// byte delta, which naturally aggregates multi-segment updates and
 /// eliminates noise from interleaved worker reports.
 struct TaskSpeedState {
+    diagnostics: crate::diagnostic_windows::DiagnosticWindows,
     /// EMA-smoothed speed in bytes/sec.
     ema_speed: f64,
     /// Speed counter at the start of the current sampling window (see
@@ -4150,6 +4191,8 @@ pub struct NewTaskSpec {
     /// 「免打扰跳过二次选择」设置（config `silent_skip_selection`）决定。
     /// 手动新建下载保持 false，用户仍然自己挑文件/画质。
     pub unattended_selection: bool,
+    /// Trusted folder import. Requires an enabled rule and unattended BT input.
+    pub bt_rule_import: bool,
     /// 自定义 HTTP method（None = GET）。
     pub method: Option<String>,
     /// 捕获的请求体（POST 接管）。
@@ -4201,6 +4244,8 @@ pub enum CreateRejection {
     InvalidChecksum(String),
     /// 请求头无法序列化落库。
     InvalidHeaders(String),
+    /// The requested rule policy is disabled or inconsistent with this task.
+    InvalidBtRule,
 }
 
 impl std::fmt::Display for CreateRejection {
@@ -4211,6 +4256,7 @@ impl std::fmt::Display for CreateRejection {
             Self::InvalidThunderLink(reason) => write!(formatter, "invalid thunder link: {reason}"),
             Self::InvalidChecksum(reason) => write!(formatter, "invalid checksum: {reason}"),
             Self::InvalidHeaders(reason) => write!(formatter, "invalid request headers: {reason}"),
+            Self::InvalidBtRule => formatter.write_str("invalid BT file selection policy"),
         }
     }
 }
@@ -4304,6 +4350,7 @@ struct PreparedTask {
     group_id: String,
     resolver_item: String,
     unattended_selection: bool,
+    bt_rule_state: String,
     resolver_plugin_id: String,
     /// 多插件同时匹配且站点无确认过的默认插件（见 `plugin::routing`）。
     resolver_choice_pending: bool,
@@ -4377,7 +4424,11 @@ impl PreparedTask {
             resolver_item: &self.resolver_item,
             unattended: self.unattended_selection,
             // 无人值守的 BT 任务按「全部文件」落库（三态语义见 `save_bt_selected_files`）。
-            bt_selected_files: if self.unattended_selection && self.is_bt {
+            bt_rule_state: &self.bt_rule_state,
+            bt_selected_files: if self.unattended_selection
+                && self.is_bt
+                && self.bt_rule_state.is_empty()
+            {
                 "all"
             } else {
                 ""
@@ -4403,6 +4454,8 @@ enum PrepareOutcome {
 
 /// 一次创建调用内共享的只读/累积上下文：去重候选与站点凭据库各只读一次。
 struct CreateBatchContext {
+    folder_import: bool,
+    bt_rule: Result<crate::bt_file_rule::Policy, String>,
     /// 归一化 URL → 活跃任务 ID；`None` = 去重关闭（或本批无可比较 URL）。
     /// 新接受的任务即时并入，批内重复链接因此解析为首项的 ID。
     dedup: Option<HashMap<String, String>>,
@@ -5408,6 +5461,9 @@ pub struct DownloadManager {
     /// Wrapped in `Arc` so spawned download tasks can cache handles.
     #[cfg(feature = "bt")]
     bt_session: Option<Arc<SharedBtSession>>,
+    // A cached handle is published before the worker finishes applying its initial choice.
+    #[cfg(feature = "bt")]
+    bt_selection_ready: HashMap<String, (u64, Arc<AtomicBool>)>,
     /// 当前 BT 会话的出口标签（`bt:*`，见 [`crate::auto_proxy::route`]）与脱敏端点：
     /// 代理在建会话时定死，BT 任务起跑 / 恢复 / 续种时按它落「链路」标签。
     #[cfg(feature = "bt")]
@@ -5465,7 +5521,7 @@ pub struct DownloadManager {
     /// Per-queue speed limiters (queue_id → SpeedLimiter).
     /// Created on demand for queues that have speed_limit_kbps > 0.
     queue_limiters: HashMap<String, SpeedLimiter>,
-    task_limiters: HashMap<String, SpeedLimiter>,
+    task_limiters: HashMap<Arc<str>, SpeedLimiter>,
     scheduled_tasks: HashMap<String, i64>,
     edit_jobs: crate::task_jobs::TaskJobs,
     /// 定时调度的边沿触发账本：(queue_id, 是否启动边沿) → 最近处理日期。
@@ -5563,6 +5619,7 @@ pub struct DownloadManager {
     bt_archive_results: Arc<tokio::sync::Mutex<HashMap<String, bt_archive::WorkResult>>>,
     /// 在途文件哈希作业（按需与下载完成后自动；删除任务 / 关停时取消）。
     file_hash_jobs: crate::task_jobs::TaskJobs,
+    file_index_worker: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
     /// 下载完成后自动计算哈希所用算法（config `hash_after_download` /
     /// `hash_algorithm`）；`None` = 关闭。
     hash_after_download: Option<crate::file_hash::HashAlgorithm>,
@@ -5615,6 +5672,9 @@ pub struct DownloadManager {
     /// RSS 订阅子系统（轮询调度 + 条目状态机）。任务创建仍收敛在
     /// [`DownloadManager::create_task`]，`RssManager` 只产出建任务指令。
     pub rss: crate::rss::RssManager,
+    /// None while a supervising agent is preparing the first local preference snapshot.
+    pub rss_categories: Option<crate::category_route::CategoryRoute>,
+    probing_feeds: HashSet<String>,
     /// 任务事件 Webhook 推送（免费自托管）。`emit` 同步返回、网络 IO 自 spawn，
     /// 因此可以直接在生命周期点位上调用，不影响 actor。
     webhook: Arc<crate::webhook::WebhookDispatcher>,
@@ -5733,6 +5793,7 @@ impl DownloadManager {
         // RSS 子系统与 manager 共享同一个 DB 池与事件出口（两者都只是句柄
         // 克隆，不额外开连接）。
         let (rss_db, rss_sink) = (db.clone(), sink.clone());
+        db.subscriptions.initialize(&data_dir);
         let webhook = Arc::new(crate::webhook::WebhookDispatcher::new(&proxy_config));
         // 防吸血宿主：持有 guard、策略对象与事件泵（空闲时不占任何唤醒源）。
         #[cfg(feature = "bt")]
@@ -5772,6 +5833,8 @@ impl DownloadManager {
             throttle_upload_limit_bps: None,
             #[cfg(feature = "bt")]
             bt_session: None,
+            #[cfg(feature = "bt")]
+            bt_selection_ready: HashMap::new(),
             #[cfg(feature = "bt")]
             bt_session_route: (crate::auto_proxy::route::BT_DIRECT, "direct".to_owned()),
             #[cfg(feature = "bt")]
@@ -5830,6 +5893,8 @@ impl DownloadManager {
             sink,
             selector,
             rss: crate::rss::RssManager::new(rss_db, rss_sink),
+            rss_categories: Some(crate::category_route::CategoryRoute::default()),
+            probing_feeds: HashSet::new(),
             webhook,
             occupied_queues: HashSet::new(),
             restoring_on_start: false,
@@ -5848,6 +5913,7 @@ impl DownloadManager {
             #[cfg(all(feature = "bt", feature = "plugins"))]
             bt_archive_results: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             file_hash_jobs: crate::task_jobs::TaskJobs::default(),
+            file_index_worker: None,
             task_limiters: HashMap::new(),
             scheduled_tasks: HashMap::new(),
             edit_jobs: crate::task_jobs::TaskJobs::default(),
@@ -6555,7 +6621,7 @@ impl DownloadManager {
                 .get(&task_id)
                 .is_some_and(|e| e.generation == out.generation)
             {
-                self.active_tasks.remove(&task_id);
+                self.take_active_task(&task_id);
                 self.drain_queue().await;
             }
             return;
@@ -6578,7 +6644,7 @@ impl DownloadManager {
             Ok(Some(t)) => t,
             _ => {
                 self.pending_resolve.remove(&task_id);
-                self.active_tasks.remove(&task_id);
+                self.take_active_task(&task_id);
                 self.drain_queue().await;
                 return;
             }
@@ -6606,7 +6672,7 @@ impl DownloadManager {
                 let has_manifest = applied.as_ref().is_some_and(|r| r.manifest.is_some());
                 if task.html_only && has_manifest {
                     self.clear_pending_resolve(&task_id);
-                    self.active_tasks.remove(&task_id);
+                    self.take_active_task(&task_id);
                     persist_task_failure(
                         &task_id,
                         downloader::HTML_RESPONSE_CHANGED_MESSAGE.into(),
@@ -6620,7 +6686,7 @@ impl DownloadManager {
                 // A resolver may expand an ordinary download into a manifest.
                 if has_manifest {
                     self.pending_resolve.remove(&task_id);
-                    self.active_tasks.remove(&task_id);
+                    self.take_active_task(&task_id);
                     if let Some(res) = applied {
                         self.apply_manifest_fission(task, out.identity, res).await;
                     }
@@ -6668,7 +6734,7 @@ impl DownloadManager {
                                 if queued.resolver_item.is_empty() {
                                     queued.resolved = true;
                                 } else {
-                                    self.active_tasks.remove(&task_id);
+                                    self.take_active_task(&task_id);
                                 }
                             } else {
                                 if let Some(res) = applied {
@@ -6682,7 +6748,7 @@ impl DownloadManager {
                     }
                     ResolveKind::Resume => {
                         self.pending_resolve.remove(&task_id);
-                        self.active_tasks.remove(&task_id);
+                        self.take_active_task(&task_id);
                         // Some(res) 改写；None → 空 ResolveResult 表示放行（用原 url）。
                         // 经 resume_applied 字段传给 do_resume_task（避免改其签名/所有调用点）；
                         // do_resume_task 体首无条件取走该条目（含 DB 绑定已被卸载清空的分支）。
@@ -6734,7 +6800,7 @@ impl DownloadManager {
                     seeding_time_secs: task.seeding_time_secs,
                 });
                 self.pending_resolve.remove(&task_id);
-                self.active_tasks.remove(&task_id);
+                self.take_active_task(&task_id);
                 self.drain_queue().await;
             }
         }
@@ -7877,6 +7943,19 @@ impl DownloadManager {
     /// Update global speed limit (bytes/sec).  Takes effect immediately on
     /// all active and future HTTP/FTP/BT downloads.  0 = unlimited.
     pub fn set_speed_limit(&mut self, bps: u64) {
+        if self.base_speed_limit_bps != bps {
+            self.db
+                .speed_history_live()
+                .limiter_policy_changed(|id, bound| {
+                    self.active_tasks.get(id).is_none_or(|task| {
+                        task.is_bt
+                            || self
+                                .queues
+                                .get(bound.unwrap_or(&task.queue_id))
+                                .is_none_or(|q| q.speed_limit_kbps <= 0)
+                    })
+                });
+        }
         self.base_speed_limit_bps = bps;
         self.apply_effective_speed_limits();
     }
@@ -7892,10 +7971,21 @@ impl DownloadManager {
     /// 设置或清除纯内存临时限速上限（如游戏模式），不写入持久化配置。
     ///
     /// 传入 `None` 或 `Some(0)` 表示该方向不施加临时上限；热生效到所有在跑任务与 BT 会话。
-    pub fn set_throttle_override(&mut self, download_bps: Option<u64>, upload_bps: Option<u64>) {
-        self.throttle_download_limit_bps = download_bps.filter(|&v| v > 0);
+    /// Returns whether the download override changed, including for independently capped queues.
+    pub fn set_throttle_override(
+        &mut self,
+        download_bps: Option<u64>,
+        upload_bps: Option<u64>,
+    ) -> bool {
+        let download_bps = download_bps.filter(|&v| v > 0);
+        let changed = self.throttle_download_limit_bps != download_bps;
+        if changed {
+            self.db.speed_history_live().policy_changed(|_| true);
+        }
+        self.throttle_download_limit_bps = download_bps;
         self.throttle_upload_limit_bps = upload_bps.filter(|&v| v > 0);
         self.apply_effective_speed_limits();
+        changed
     }
 
     fn invalidate_system_client(&self) {
@@ -9188,6 +9278,11 @@ impl DownloadManager {
         self.db
             .set_task_bt_limits(task_id, download_limit_bps, upload_limit_bps)
             .await?;
+        if download_limit_bps.is_some_and(|bps| bps.max(0) != task.bt_download_limit_bps.max(0)) {
+            self.db
+                .speed_history_live()
+                .policy_changed(|id| id == task_id);
+        }
         #[cfg(feature = "bt")]
         if let Some(task) = self.db.load_task_by_id(task_id).await? {
             self.apply_task_bt_limits(&task).await;
@@ -9350,11 +9445,10 @@ impl DownloadManager {
             return;
         };
 
-        // 1. 宣布关停：在途的重新挂载（启动续种 / 恢复做种的本地数据校验）
-        //    不再向旧会话登记。先读在途挂载、再读做种表——挂载任务完成做种
-        //    登记后才注销在途登记，按此顺序读取不会漏掉任何任务。
-        bt.closing_token().cancel();
+        // 1. 先快照在途挂载：取消会唤醒校验任务并立即释放 ReseedGuard。
+        //    已正常完成的挂载在释放守卫前登记做种，由下方做种表补齐。
         let mut seeders = bt.reseeding_task_ids();
+        bt.closing_token().cancel();
         for id in bt.seeding_manager().all_task_ids().await {
             if !seeders.contains(&id) {
                 seeders.push(id);
@@ -9402,7 +9496,7 @@ impl DownloadManager {
                 bt_task_ids.len()
             );
             for tid in &bt_task_ids {
-                let Some(entry) = self.active_tasks.remove(tid) else {
+                let Some(entry) = self.take_active_task(tid) else {
                     continue;
                 };
                 entry.token.cancel();
@@ -10017,7 +10111,7 @@ impl DownloadManager {
             return;
         }
         self.awaiting_decision.remove(task_id);
-        self.active_tasks.remove(task_id);
+        self.take_active_task(task_id);
         match crate::file_exists::ExistsDecision::from_choice(choice) {
             None => {
                 if let Err(error) = self.db.update_task_status(task_id, 2, "").await {
@@ -10082,9 +10176,29 @@ impl DownloadManager {
                 self.maybe_release_bt_session().await;
                 return;
             }
-            TaskDonePhase::Finished => {
-                if self.awaiting_decision.get(task_id) == Some(&generation) {
-                    self.awaiting_decision.remove(task_id);
+            TaskDonePhase::Finished => {}
+            #[cfg(feature = "bt")]
+            TaskDonePhase::BtFailed(error) => {
+                if self.active_tasks.get(task_id).is_some_and(|entry| {
+                    entry.generation == generation && !entry.token.is_cancelled()
+                }) {
+                    if let downloader::DownloadError::Other(message) = error.as_ref()
+                        && message.starts_with(bt_downloader::DUPLICATE_TORRENT_MSG_PREFIX)
+                    {
+                        // Commit discovery's duplicate sentinel only after the generation
+                        // check. The normal completion path removes the placeholder.
+                        if let Err(err) = self.db.update_task_status(task_id, 4, message).await {
+                            handle_bt_worker_error(
+                                task_id,
+                                &err.into(),
+                                &self.db,
+                                &self.progress_tx,
+                            )
+                            .await;
+                        }
+                    } else {
+                        handle_bt_worker_error(task_id, error, &self.db, &self.progress_tx).await;
+                    }
                 }
             }
             TaskDonePhase::AwaitingDecision => {
@@ -10093,6 +10207,11 @@ impl DownloadManager {
             }
             TaskDonePhase::DecisionReady(choice) => {
                 self.on_decision_ready(task_id, generation, *choice).await;
+                return;
+            }
+            #[cfg(feature = "bt")]
+            TaskDonePhase::BtRuleDecision(decision) => {
+                self.commit_bt_rule(task_id, generation, decision).await;
                 return;
             }
             TaskDonePhase::ReuseCandidate(candidate) => {
@@ -10104,6 +10223,18 @@ impl DownloadManager {
             }
         }
 
+        #[cfg(feature = "bt")]
+        if self
+            .bt_selection_ready
+            .get(task_id)
+            .is_some_and(|(owner, _)| *owner == generation)
+        {
+            self.bt_selection_ready.remove(task_id);
+        }
+        if self.awaiting_decision.get(task_id) == Some(&generation) {
+            self.awaiting_decision.remove(task_id);
+        }
+
         let generation_matched = self
             .active_tasks
             .get(task_id)
@@ -10111,8 +10242,7 @@ impl DownloadManager {
             .unwrap_or(false);
 
         if generation_matched {
-            self.active_tasks.remove(task_id);
-            self.task_limiters.remove(task_id);
+            self.take_active_task(task_id);
 
             // Boost 模式：优先任务完成后自动恢复其他任务。
             // 仅在 generation 匹配时触发，防止旧 spawn 发来的 stale TaskDone
@@ -10451,6 +10581,7 @@ impl DownloadManager {
                                 &task.completed_at,
                                 (&task.save_dir, &task.file_name),
                                 "",
+                                None,
                             )
                             .await
                         {
@@ -10565,12 +10696,17 @@ impl DownloadManager {
             #[cfg(not(all(feature = "bt", feature = "plugins")))]
             let archive_pending = false;
             if task.status == 3
-                && task.file_hash.is_empty()
                 && !archive_pending
-                && let Some(algorithm) = self.hash_after_download
+                && !task.is_directory
+                && !task.duplicate_download
             {
-                self.spawn_auto_file_hash(task_id, algorithm, source_mark)
-                    .await;
+                self.finish_file_hashes(
+                    task_id,
+                    task.completed_at.clone(),
+                    task.file_hash.is_empty(),
+                    source_mark,
+                )
+                .await;
             }
 
             // Webhook 语义生命周期事件——与插件通知平面同点位。`task.failed`
@@ -11103,22 +11239,31 @@ impl DownloadManager {
         if !enabled || candidates.is_empty() {
             return Vec::new();
         }
-        if let Err(e) = self.ensure_bt_session().await {
-            log_info!("[manager] auto reseed: BT session init failed: {}", e);
-            return self.mark_pending_reseed(&ids).await;
-        }
-        let Some(bt) = self.bt_session.clone() else {
-            return self.mark_pending_reseed(&ids).await;
-        };
         let stopped = crate::bt_seeding::SeedingStopReason::UserStopped;
         let mut unmarked = Vec::new();
-        for t in candidates {
-            let id = t.task_id.clone();
-            let mut task = t;
+        let mut unavailable = false;
+        for mut task in candidates {
+            let id = task.task_id.clone();
+            let Some(admission) = self.reseed_admission(&id).await else {
+                // Retain the future receipt across subsequent cleanup and restarts.
+                unmarked.extend(self.mark_pending_reseed(std::slice::from_ref(&id)).await);
+                continue;
+            };
+            if !unavailable
+                && self.bt_session.is_none()
+                && let Err(error) = self.ensure_bt_session().await
+            {
+                log_info!("[manager] auto reseed: BT session init failed: {error}");
+                unavailable = true;
+            }
+            let Some(bt) = self.bt_session.clone() else {
+                unmarked.extend(self.mark_pending_reseed(std::slice::from_ref(&id)).await);
+                continue;
+            };
             task.seeding_status = stopped.as_i32();
             task.seeding_message = stopped.message().to_string();
             if matches!(
-                self.spawn_reseed_from_disk(bt.clone(), &task).await,
+                self.spawn_admitted_reseed(bt, &task, admission).await,
                 ReseedStart::Unmarked
             ) {
                 unmarked.push(id);
@@ -11169,6 +11314,14 @@ impl DownloadManager {
         // 标记行本就注定删除，这里补删（仅首次执行）。
         if is_first_run {
             self.startup_reset_done = true;
+            if let Err(error) = self.db.recover_file_outputs().await {
+                crate::logger::report_warning("file-hash", "recover unfinished outputs", &error);
+            }
+            let cancel = CancellationToken::new();
+            let worker = self
+                .db
+                .start_file_hashes(self.file_hash_gate.clone(), cancel.clone());
+            self.file_index_worker = Some((cancel, worker));
             self.scheduled_tasks = tasks
                 .iter()
                 .filter(|t| t.status != 3 && t.properties.scheduled_at > 0)
@@ -11848,13 +12001,14 @@ impl DownloadManager {
 
     /// Return the task ID and whether this request created it.
     pub async fn create_task_with_receipt(&mut self, spec: NewTaskSpec) -> Option<(String, bool)> {
-        self.create_single_task(spec, false).await
+        self.create_single_task(spec, false, None).await
     }
 
     async fn create_single_task(
         &mut self,
         spec: NewTaskSpec,
         manifest_singleton: bool,
+        feed: Option<&crate::rss::RssDownloadPlan>,
     ) -> Option<(String, bool)> {
         match self
             .create_tasks_inner(
@@ -11862,6 +12016,7 @@ impl DownloadManager {
                 vec![spec],
                 CreationAnnounce::Single,
                 manifest_singleton,
+                feed,
             )
             .await
         {
@@ -12187,6 +12342,13 @@ impl DownloadManager {
             .await
             .map_err(db_error)?
             .ok_or_else(|| format!("completed task missing: {task_id}"))?;
+        self.finish_file_hashes(
+            task_id,
+            done.completed_at.clone(),
+            done.file_hash.is_empty(),
+            None,
+        )
+        .await;
         self.sink
             .emit(EngineEvent::TaskChanged(Box::new(done.clone())));
         let completed =
@@ -12394,7 +12556,7 @@ impl DownloadManager {
         if specs.is_empty() {
             return Ok(Vec::new());
         }
-        self.create_tasks_inner(Some(batch_id), specs, CreationAnnounce::Batch, false)
+        self.create_tasks_inner(Some(batch_id), specs, CreationAnnounce::Batch, false, None)
             .await
     }
 
@@ -12405,6 +12567,7 @@ impl DownloadManager {
         specs: Vec<NewTaskSpec>,
         announce: CreationAnnounce,
         manifest_singleton: bool,
+        feed: Option<&crate::rss::RssDownloadPlan>,
     ) -> Result<Vec<BatchItemOutcome>, DbError> {
         if let Some(batch_id) = batch_id
             && let Some(stored) = self.db.load_create_batch_results(batch_id).await?
@@ -12456,7 +12619,22 @@ impl DownloadManager {
             let record = batch_id
                 .zip(results.as_deref())
                 .map(|(batch_id, results)| CreateBatchRecord { batch_id, results });
-            self.db.insert_new_tasks(&rows, record).await?
+            let receipt = if let (Some(plan), Some(task)) = (feed, prepared.first()) {
+                let source = self
+                    .rss
+                    .source(&plan.source_id)
+                    .ok_or_else(|| DbError::InvalidConfig("subscription removed".into()))?;
+                Some(subscription_import::SubscriptionReceipt::feed(
+                    &task.task_id,
+                    source,
+                    plan,
+                ))
+            } else {
+                None
+            };
+            self.db
+                .insert_with_drop_receipt(&rows, record, None, receipt)
+                .await?
         };
 
         // (c) 发布。
@@ -12487,7 +12665,22 @@ impl DownloadManager {
         } else {
             None
         };
+        let bt_rule = if specs.iter().any(|s| {
+            s.bt_rule_import
+                || (self.selector.supports_bt_file_rules()
+                    && !s.unattended_selection
+                    && s.selected_file_indices.is_empty()
+                    && (!s.torrent_file_bytes.is_empty()
+                        || is_magnet(&s.url)
+                        || crate::thunder::is_thunder_url(&s.url)))
+        }) {
+            bt_rules::current_policy(&self.db).await?
+        } else {
+            Ok(crate::bt_file_rule::Policy::default())
+        };
         Ok(CreateBatchContext {
+            folder_import: false,
+            bt_rule,
             dedup,
             site_auth: SiteAuthSession::default(),
         })
@@ -12524,6 +12717,7 @@ impl DownloadManager {
             mut extra_headers,
             selected_file_indices,
             unattended_selection,
+            bt_rule_import,
             method,
             body,
             audio_url,
@@ -12554,6 +12748,9 @@ impl DownloadManager {
         } else {
             None
         };
+        if crate::subscription_local::remote_url(&url) && !context.folder_import {
+            return PrepareOutcome::Rejected(CreateRejection::UnsupportedProtocol);
+        }
         // BT 禁用门禁：BT 被用户显式禁用时，拒绝创建 magnet 链接或种子文件任务。
         // 调用方（daemon）可用 `rejects_new_bt_task` 预检；这里是兜底，
         // 保证绕过预检的调用方也不会落库。
@@ -12572,6 +12769,36 @@ impl DownloadManager {
                 UNSUPPORTED_PROTOCOL_MESSAGE
             );
             return PrepareOutcome::Rejected(CreateRejection::UnsupportedProtocol);
+        }
+        let is_bt = is_magnet(&url) || !torrent_file_bytes.is_empty();
+        let source = if bt_rule_import {
+            if !is_bt
+                || !unattended_selection
+                || thunder_origin_url.is_some()
+                || !selected_file_indices.is_empty()
+            {
+                return PrepareOutcome::Rejected(CreateRejection::InvalidBtRule);
+            }
+            Some(bt_rules::Source::FolderImport)
+        } else if is_bt
+            && !unattended_selection
+            && selected_file_indices.is_empty()
+            && self.selector.supports_bt_file_rules()
+        {
+            Some(bt_rules::Source::Interactive)
+        } else {
+            None
+        };
+        let policy = if let Some(source) = source {
+            let Ok(config) = &context.bt_rule else {
+                return PrepareOutcome::Rejected(CreateRejection::InvalidBtRule);
+            };
+            bt_rules::select_policy(config, source)
+        } else {
+            None
+        };
+        if bt_rule_import && policy.is_none() {
+            return PrepareOutcome::Rejected(CreateRejection::InvalidBtRule);
         }
         // URL 去重（config `dedup_same_url`，默认关闭）：种子上传没有真实 URL 可比较。
         if !fresh_download
@@ -12602,15 +12829,17 @@ impl DownloadManager {
         // （覆盖捕获到的同名头）并按需保存到站点凭据库；未显式提供且头中
         // 无 Authorization → 自动套用该站点已保存的凭据。注入发生在请求
         // 上下文持久化之前，resume / probe 全链路自动携带。
-        self.apply_site_auth(
-            &mut context.site_auth,
-            &url,
-            &mut extra_headers,
-            &http_user,
-            &http_password,
-            save_site_auth,
-        )
-        .await;
+        if !context.folder_import {
+            self.apply_site_auth(
+                &mut context.site_auth,
+                &url,
+                &mut extra_headers,
+                &http_user,
+                &http_password,
+                save_site_auth,
+            )
+            .await;
+        }
         // 单任务 UA 也属于请求身份。将显式覆盖值并入已持久化请求头，使暂停、
         // 进程重启后的 resume 与首次请求一致；调用方已捕获的 User-Agent 优先。
         if !user_agent.is_empty()
@@ -12648,7 +12877,9 @@ impl DownloadManager {
         // aria2 `out` / REST / 新建对话框 `out=` 允许 `子目录/文件名`（相对 save_dir）。
         // 下载器只把 file_name 当单个组件清洗（防穿越），子目录必须在落库前并入
         // save_dir，否则会被压平成 `子目录_文件名`（#716）。BT 的名字另有语义，不拆。
-        let is_bt = is_magnet(&url) || !torrent_file_bytes.is_empty();
+        let Ok(bt_rule_state) = bt_rules::new_state(policy, bt_rule_import) else {
+            return PrepareOutcome::Rejected(CreateRejection::InvalidBtRule);
+        };
         let (save_dir, file_name, has_subdir) = if is_bt {
             (save_dir, file_name, false)
         } else {
@@ -12693,9 +12924,12 @@ impl DownloadManager {
                 }
             }
         };
-        let (resolver_plugin_id, choice_pending, resolver_fail_closed) = self
-            .plugin_bind_resolver(&url, &explicit_resolver, &group_id, &resolver_item)
-            .await;
+        let (resolver_plugin_id, choice_pending, resolver_fail_closed) = if context.folder_import {
+            (String::new(), false, false)
+        } else {
+            self.plugin_bind_resolver(&url, &explicit_resolver, &group_id, &resolver_item)
+                .await
+        };
         // 二段解析任务（resolver_item 非空）不进入多插件选择：组成员由预览同款规则 / 显式
         // 绑定定案，RSS 条目沿用 `route_resolver` 的首选。
         let resolver_choice_pending = choice_pending && resolver_item.is_empty();
@@ -12805,6 +13039,7 @@ impl DownloadManager {
             group_id,
             resolver_item,
             unattended_selection,
+            bt_rule_state,
             resolver_plugin_id,
             resolver_choice_pending,
             resolver_fail_closed,
@@ -13779,6 +14014,20 @@ impl DownloadManager {
     ) -> Arc<dyn crate::intercept::TaskInterceptor> {
         #[cfg(feature = "plugins")]
         if let Some(pm) = &self.plugin_manager {
+            if !task_id.is_empty() {
+                match self.db.is_folder_import(task_id).await {
+                    Ok(false) => {}
+                    Ok(true) => return crate::intercept::noop(),
+                    Err(error) => {
+                        crate::logger::report_error(
+                            "download-manager",
+                            "check import origin",
+                            &error,
+                        );
+                        return crate::intercept::noop();
+                    }
+                }
+            }
             return pm.task_interceptor(task_id, source_url, current_url).await;
         }
         #[cfg(not(feature = "plugins"))]
@@ -14118,6 +14367,12 @@ impl DownloadManager {
             // BT 不走 HTTP 出口决策：解析留下的出口一并作废。
             #[cfg(feature = "plugins")]
             self.resolved_egress.remove(&task_id);
+            #[cfg(feature = "bt")]
+            let Some(mut admission) = self.bt_admission(&task_id).await else {
+                self.active_tasks.remove(&task_id);
+                self.task_limiters.remove(task_id.as_str());
+                return;
+            };
             // Lazily initialise the shared BT session.
             if let Err(e) = self.ensure_bt_session().await {
                 let message = e.to_string();
@@ -14154,7 +14409,7 @@ impl DownloadManager {
                     // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
                     tracing::debug!("download-manager notification receiver closed");
                 }
-                self.active_tasks.remove(&task_id);
+                self.take_active_task(&task_id);
                 return;
             }
             #[cfg(feature = "bt")]
@@ -14171,7 +14426,7 @@ impl DownloadManager {
                     crate::log_error!(
                         "[manager] BUG: bt_session is None after ensure_bt_session succeeded"
                     );
-                    self.active_tasks.remove(&task_id);
+                    self.take_active_task(&task_id);
                     return;
                 };
 
@@ -14229,29 +14484,13 @@ impl DownloadManager {
                         &self.progress_tx,
                     )
                     .await;
-                    self.active_tasks.remove(&task_id);
+                    self.take_active_task(&task_id);
                     return;
                 }
 
-                // 首启也要尊重**已持久化**的文件选择，而不是无脑弹框：无人值守
-                // 入口（RSS）在 `create_task` 里已经把「全部文件」写进 DB，读到
-                // `Some([])` 就该直接跳过对话框。此前这里硬编码 `false`，与
-                // `do_resume_task` 的三态读取行为分叉，导致 RSS 每建一个 BT 任务
-                // 都弹一次选择框（且用户点「取消」后条目仍被标记「已下载」）。
-                let (bt_pre_selected, bt_skip_selection) = match self
-                    .db
-                    .load_bt_selected_files(&task_id)
-                    .await
-                    .unwrap_or(None)
-                {
-                    None => (Vec::new(), false),
-                    Some(indices) if indices.is_empty() => (Vec::new(), true),
-                    Some(indices) => (indices, false),
-                };
-
                 let bt_params = BtDownloadParams {
                     task_id: task_id.clone(),
-                    torrent_source,
+                    torrent_source: admission.source(torrent_source),
                     save_dir,
                     db: self.db.clone(),
                     progress_tx: self.progress_tx.clone(),
@@ -14260,12 +14499,12 @@ impl DownloadManager {
                     bt_runtime: bt_ref.runtime_handle(),
                     shared_bt: bt_ref.clone(),
                     existing_handle: None,
-                    pre_selected_indices: if bt_pre_selected.is_empty() {
+                    pre_selected_indices: if admission.indices.is_empty() {
                         selected_file_indices
                     } else {
-                        bt_pre_selected
+                        std::mem::take(&mut admission.indices)
                     },
-                    skip_file_selection: bt_skip_selection,
+                    skip_file_selection: admission.all,
                     custom_name,
                     selector: self.selector.clone(),
                     sink: self.sink.clone(),
@@ -14277,12 +14516,16 @@ impl DownloadManager {
                     },
                 };
 
+                let ready = Arc::new(AtomicBool::new(false));
+                self.bt_selection_ready
+                    .insert(bt_params.task_id.clone(), (spawn_gen, ready.clone()));
                 tokio::spawn(
                     async move {
-                        let result =
-                            std::panic::AssertUnwindSafe(bt_downloader::run_bt_download(bt_params))
-                                .catch_unwind()
-                                .await;
+                        let result = std::panic::AssertUnwindSafe(bt_rules::run(
+                            bt_params, admission, &done_tx, spawn_gen, ready,
+                        ))
+                        .catch_unwind()
+                        .await;
 
                         match result {
                             Ok(Ok(())) => {}
@@ -14290,13 +14533,15 @@ impl DownloadManager {
                                 tracing::debug!("BT download worker cancelled");
                             }
                             Ok(Err(error)) => {
-                                handle_bt_worker_error(
-                                    &panic_task_id,
-                                    &error,
-                                    &panic_db,
-                                    &panic_progress_tx,
-                                )
-                                .await;
+                                finish_worker(
+                                    done_tx,
+                                    TaskDone {
+                                        task_id: panic_task_id,
+                                        generation: spawn_gen,
+                                        phase: TaskDonePhase::BtFailed(Box::new(error)),
+                                    },
+                                );
+                                return;
                             }
                             Err(panic_info) => {
                                 let msg = panic_message(&panic_info);
@@ -14310,18 +14555,7 @@ impl DownloadManager {
                             }
                         }
 
-                        if done_tx
-                            .send(TaskDone {
-                                task_id: panic_task_id,
-                                generation: spawn_gen,
-                                phase: TaskDonePhase::Finished,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
-                            tracing::debug!("download-manager notification receiver closed");
-                        }
+                        finish_worker(done_tx, TaskDone::finished(panic_task_id, spawn_gen));
                     }
                     .instrument(task_span),
                 )
@@ -14329,7 +14563,7 @@ impl DownloadManager {
             // 无 BT 后端：`ensure_bt_session` 恒返回错误并已在上面处理完毕。
             #[cfg(not(feature = "bt"))]
             {
-                self.active_tasks.remove(&task_id);
+                self.take_active_task(&task_id);
                 return;
             }
         } else {
@@ -14357,7 +14591,7 @@ impl DownloadManager {
                 Err(error) => {
                     persist_task_failure(&task_id, error.to_string(), &self.db, &self.progress_tx)
                         .await;
-                    send_task_done(&done_tx, TaskDone::finished(task_id, spawn_gen)).await;
+                    finish_worker(done_tx, TaskDone::finished(task_id, spawn_gen));
                     return;
                 }
             };
@@ -14597,7 +14831,6 @@ impl DownloadManager {
         let Some(pending) = self.pending_pauses.remove(task_id) else {
             return false;
         };
-        self.task_limiters.remove(task_id);
 
         if self
             .active_tasks
@@ -14730,6 +14963,7 @@ impl DownloadManager {
             return;
         }
         self.clear_pending_resolve(task_id);
+        let retry_reserved = self.retry_scheduled.contains_key(task_id);
         self.retry_unschedule(task_id);
         // A repeated pause while the previous generation is still flushing is
         // idempotent. Preserve an explicit notification request, but do not
@@ -14788,7 +15022,7 @@ impl DownloadManager {
             return;
         }
 
-        if let Some(entry) = self.active_tasks.remove(task_id) {
+        if let Some(entry) = self.take_active_task(task_id) {
             let generation = entry.generation;
             let has_spawned_downloader = entry.handle.is_some();
             entry.token.cancel();
@@ -14870,7 +15104,7 @@ impl DownloadManager {
 
         // 失败任务（可能正等待自动重试）：落 paused 才能让已排程的重试在到点时
         // 被 `is_task_in_error` 拦下（定时器本身不可取消），并结束本轮自动恢复周期。
-        if self.pause_failed_task(task_id).await {
+        if self.pause_failed_task(task_id, retry_reserved).await {
             if notify {
                 self.emit_paused_webhook(task_id).await;
             }
@@ -14979,13 +15213,32 @@ impl DownloadManager {
         }
     }
 
+    // A paused import reserves capacity. An exhausted failure no longer owns
+    // a slot; only resume (with admission), not pause, can reacquire one.
+    async fn can_pause_failure(&self, id: &str) -> bool {
+        if self.retry_scheduled.contains_key(id) || self.active_tasks.contains_key(id) {
+            return true;
+        }
+        match sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM drop_folder_receipts WHERE task_id=$1 AND bt=1 AND conflict=0 UNION ALL SELECT 1 FROM previous_import_tasks WHERE task_id=$1 AND bt=1",
+        ).bind(id).fetch_optional(self.db.pool()).await {
+            Ok(row) => row.is_none(),
+            Err(error) => {
+                crate::logger::report_error("download-manager", "check failed import reservation", &error);
+                false
+            }
+        }
+    }
+
     /// 把失败任务（status 4）落为暂停并发进度帧；非失败任务返回 `false` 不做任何事。
     ///
     /// 自动重试的 sleep 定时器不可取消，到点时由 `is_task_in_error` 判定是否仍需重启，
     /// 所以撤销重试 = 让任务离开失败态。同时结束本轮备用链路排程。
-    async fn pause_failed_task(&mut self, task_id: &str) -> bool {
+    async fn pause_failed_task(&mut self, task_id: &str, retry_reserved: bool) -> bool {
         match self.db.load_task_by_id(task_id).await {
-            Ok(Some(task)) if task.status == 4 => {}
+            Ok(Some(task))
+                if task.status == 4
+                    && (retry_reserved || self.can_pause_failure(task_id).await) => {}
             Ok(_) => return false,
             Err(error) => {
                 crate::logger::report_error("download-manager", "load task state", &error);
@@ -15512,7 +15765,7 @@ impl DownloadManager {
                 "[manager] resume_task {}: stale active_tasks entry (failed in DB) — force-removing",
                 task_id
             );
-            self.active_tasks.remove(task_id);
+            self.take_active_task(task_id);
             // Do NOT drain_queue here — we are about to occupy the freed slot.
         }
 
@@ -15711,6 +15964,20 @@ impl DownloadManager {
         #[cfg(feature = "bt")]
         if is_bt_url(&task.url) && self.bt_move_pending(task_id).await {
             return;
+        }
+        if is_bt_url(&task.url) {
+            match self.may_resume_drop(task_id).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    crate::logger::report_error(
+                        "download-manager",
+                        "check folder capacity",
+                        &error,
+                    );
+                    return;
+                }
+            }
         }
         if !task.checksum.is_empty() {
             // An interrupted discard can make the in-memory checksum claim
@@ -15992,6 +16259,12 @@ impl DownloadManager {
             // BT 不走 HTTP 出口决策：解析留下的出口一并作废。
             #[cfg(feature = "plugins")]
             self.resolved_egress.remove(task_id);
+            #[cfg(feature = "bt")]
+            let Some(mut admission) = self.bt_admission(task_id).await else {
+                self.active_tasks.remove(task_id);
+                self.task_limiters.remove(task_id);
+                return;
+            };
             // Lazily initialise the shared BT session.
             if let Err(e) = self.ensure_bt_session().await {
                 let message = e.to_string();
@@ -16028,7 +16301,7 @@ impl DownloadManager {
                     // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
                     tracing::debug!("download-manager notification receiver closed");
                 }
-                self.active_tasks.remove(task_id);
+                self.take_active_task(task_id);
                 return;
             }
             #[cfg(feature = "bt")]
@@ -16040,18 +16313,22 @@ impl DownloadManager {
                     crate::log_error!(
                         "[manager] BUG: bt_session is None after ensure_bt_session succeeded"
                     );
-                    self.active_tasks.remove(task_id);
+                    self.take_active_task(task_id);
                     return;
                 };
 
                 // Try to resume from a cached handle (pause→resume within the
                 // same app session).  If the handle is found, unpause it and
                 // pass it to the download loop so it skips add_torrent entirely.
-                let mut existing = match bt_ref.resume_task(task_id).await {
-                    Ok(h) => h,
-                    Err(e) => {
-                        crate::log_warn!("[manager] BT resume_task error (will re-add): {}", e);
-                        None
+                let mut existing = if admission.needs_decision() {
+                    None
+                } else {
+                    match bt_ref.resume_task(task_id).await {
+                        Ok(h) => h,
+                        Err(e) => {
+                            crate::log_warn!("[manager] BT resume_task error (will re-add): {}", e);
+                            None
+                        }
                     }
                 };
 
@@ -16095,7 +16372,7 @@ impl DownloadManager {
                                 "discard stale BT handle",
                                 &error,
                             );
-                            self.active_tasks.remove(task_id);
+                            self.take_active_task(task_id);
                             return;
                         }
                         existing = None;
@@ -16124,49 +16401,12 @@ impl DownloadManager {
                                 &error,
                             );
                         }
-                        self.active_tasks.remove(task_id);
+                        self.take_active_task(task_id);
                         return;
                     }
                     TorrentSource::TorrentFileBytes(bytes)
                 } else {
                     TorrentSource::Magnet(task.url.clone())
-                };
-
-                // Load the persisted file selection from DB so that resumes
-                // (including across app restarts where the in-memory handle is
-                // gone) skip the file-selection dialog entirely.
-                //
-                // load_bt_selected_files returns:
-                //   None        — user never confirmed a selection → show dialog
-                //   Some([])    — user confirmed "all files" → skip dialog, no update_only_files
-                //   Some([…])   — user confirmed a subset → skip dialog, apply update_only_files
-                //
-                // When existing_handle is Some (same-session resume), librqbit
-                // already has the correct state; had_existing_handle=true in
-                // bt_download_inner skips Phase 3.5 regardless of what we pass here.
-                let (pre_selected_indices, skip_file_selection) = if existing.is_none() {
-                    match self
-                        .db
-                        .load_bt_selected_files(task_id)
-                        .await
-                        .unwrap_or(None)
-                    {
-                        None => {
-                            // Never confirmed — let Phase 3.5 show the dialog.
-                            (Vec::new(), false)
-                        }
-                        Some(indices) if indices.is_empty() => {
-                            // Confirmed "all files" — skip dialog, librqbit default is all.
-                            (Vec::new(), true)
-                        }
-                        Some(indices) => {
-                            // Confirmed subset — skip dialog, apply update_only_files.
-                            (indices, false)
-                        }
-                    }
-                } else {
-                    // Existing handle: had_existing_handle handles everything.
-                    (Vec::new(), false)
                 };
 
                 // Load user-specified custom name from DB for BT rename on completion.
@@ -16189,7 +16429,7 @@ impl DownloadManager {
                     .upload_limit_bps;
                 let bt_params = BtDownloadParams {
                     task_id: tid.clone(),
-                    torrent_source,
+                    torrent_source: admission.source(torrent_source),
                     save_dir: task.save_dir,
                     db: self.db.clone(),
                     progress_tx: self.progress_tx.clone(),
@@ -16198,20 +16438,24 @@ impl DownloadManager {
                     bt_runtime: bt_ref.runtime_handle(),
                     shared_bt: bt_ref.clone(),
                     existing_handle: existing,
-                    pre_selected_indices,
-                    skip_file_selection,
+                    pre_selected_indices: std::mem::take(&mut admission.indices),
+                    skip_file_selection: admission.all,
                     custom_name,
                     selector: self.selector.clone(),
                     sink: self.sink.clone(),
                     upload_limit_bps,
                 };
 
+                let ready = Arc::new(AtomicBool::new(false));
+                self.bt_selection_ready
+                    .insert(bt_params.task_id.clone(), (spawn_gen, ready.clone()));
                 tokio::spawn(
                     async move {
-                        let result =
-                            std::panic::AssertUnwindSafe(bt_downloader::run_bt_download(bt_params))
-                                .catch_unwind()
-                                .await;
+                        let result = std::panic::AssertUnwindSafe(bt_rules::run(
+                            bt_params, admission, &done_tx, spawn_gen, ready,
+                        ))
+                        .catch_unwind()
+                        .await;
 
                         match result {
                             Ok(Ok(())) => {}
@@ -16219,13 +16463,15 @@ impl DownloadManager {
                                 tracing::debug!("BT download worker cancelled");
                             }
                             Ok(Err(error)) => {
-                                handle_bt_worker_error(
-                                    &panic_task_id,
-                                    &error,
-                                    &panic_db,
-                                    &panic_progress_tx,
-                                )
-                                .await;
+                                finish_worker(
+                                    done_tx,
+                                    TaskDone {
+                                        task_id: panic_task_id,
+                                        generation: spawn_gen,
+                                        phase: TaskDonePhase::BtFailed(Box::new(error)),
+                                    },
+                                );
+                                return;
                             }
                             Err(panic_info) => {
                                 let msg = panic_message(&panic_info);
@@ -16239,18 +16485,7 @@ impl DownloadManager {
                             }
                         }
 
-                        if done_tx
-                            .send(TaskDone {
-                                task_id: panic_task_id,
-                                generation: spawn_gen,
-                                phase: TaskDonePhase::Finished,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            // 接收方随 actor/预览生命周期退出，不再需要此一次性通知。
-                            tracing::debug!("download-manager notification receiver closed");
-                        }
+                        finish_worker(done_tx, TaskDone::finished(panic_task_id, spawn_gen));
                     }
                     .instrument(task_span),
                 )
@@ -16258,7 +16493,7 @@ impl DownloadManager {
             // 无 BT 后端：`ensure_bt_session` 恒返回错误并已在上面处理完毕。
             #[cfg(not(feature = "bt"))]
             {
-                self.active_tasks.remove(task_id);
+                self.take_active_task(task_id);
                 return;
             }
         } else {
@@ -16286,7 +16521,7 @@ impl DownloadManager {
                     Err(error) => {
                         persist_task_failure(&tid, error.to_string(), &self.db, &self.progress_tx)
                             .await;
-                        send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                        finish_worker(done_tx, TaskDone::finished(tid, spawn_gen));
                         return;
                     }
                 }
@@ -16323,7 +16558,7 @@ impl DownloadManager {
                 Err(error) => {
                     persist_task_failure(&tid, error.to_string(), &self.db, &self.progress_tx)
                         .await;
-                    send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                    finish_worker(done_tx, TaskDone::finished(tid, spawn_gen));
                     return;
                 }
             };
@@ -16355,7 +16590,7 @@ impl DownloadManager {
                 if let Err(error) = finish_checksum_claim(claim, false).await {
                     persist_task_failure(&tid, error.to_string(), &self.db, &self.progress_tx)
                         .await;
-                    send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                    finish_worker(done_tx, TaskDone::finished(tid, spawn_gen));
                     return;
                 }
                 if let Some(path) = checksum_temp_path(&task)
@@ -16401,7 +16636,7 @@ impl DownloadManager {
                                 &self.progress_tx,
                             )
                             .await;
-                            send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                            finish_worker(done_tx, TaskDone::finished(tid, spawn_gen));
                             return;
                         }
                     }
@@ -16410,7 +16645,7 @@ impl DownloadManager {
                 else {
                     let message = format!("download partial is reserved: {}", task.file_name);
                     persist_task_failure(&tid, message, &self.db, &self.progress_tx).await;
-                    send_task_done(&done_tx, TaskDone::finished(tid, spawn_gen)).await;
+                    finish_worker(done_tx, TaskDone::finished(tid, spawn_gen));
                     return;
                 };
                 resume_reservation = Some(reservation);
@@ -16668,7 +16903,7 @@ impl DownloadManager {
             return;
         }
 
-        if let Some(entry) = self.active_tasks.remove(task_id) {
+        if let Some(entry) = self.take_active_task(task_id) {
             entry.token.cancel();
             // For BT tasks, explicitly pause the torrent in the session so
             // that fast-resume data is preserved and the user can resume later.
@@ -16926,7 +17161,7 @@ impl DownloadManager {
                     "load task before deletion",
                     &error,
                 );
-                self.active_tasks.remove(task_id);
+                self.take_active_task(task_id);
                 self.drain_queue().await;
                 return Err(DeleteTaskError::Record(error.into()));
             }
@@ -16970,7 +17205,7 @@ impl DownloadManager {
         } else {
             None
         };
-        self.active_tasks.remove(task_id);
+        self.take_active_task(task_id);
         if let Some(t) = task {
             // 清理或重新绑定前保留的旧名字不能用于删除临时文件或释放预订。
             let cleanup_named_temps = t.file_clear_state == FileClearState::None;
@@ -17410,7 +17645,6 @@ impl DownloadManager {
                     match self.db.load_task_by_id(task_id).await {
                         Ok(Some(task)) if matches!(task.status, 0 | 1 | 5) => {
                             Box::pin(self.pause_task_inner(task_id, false, false, false)).await;
-                            self.task_limiters.remove(task_id);
                         }
                         Ok(_) => {}
                         Err(error) => crate::logger::report_error(
@@ -17463,7 +17697,7 @@ impl DownloadManager {
                 failed += 1;
                 continue;
             }
-            self.active_tasks.remove(task_id.as_str());
+            self.take_active_task(task_id.as_str());
             self.auto_retry_counts.remove(task_id.as_str());
             let files = plans.remove(task_id.as_str());
             let job = DeleteCleanup {
@@ -18007,6 +18241,11 @@ impl DownloadManager {
         }
         let stopped_status = task.seeding_status;
         let stopped_message = task.seeding_message.as_str();
+        let Some(admission) = self.reseed_admission(task_id).await else {
+            self.emit_progress_from_db(task_id, 3, stopped_status, stopped_message, 0)
+                .await;
+            return true;
+        };
         if [
             SeedingStopReason::RatioReached,
             SeedingStopReason::TimeReached,
@@ -18046,7 +18285,7 @@ impl DownloadManager {
         let Some(handle) = bt.cached_handle(task_id).await else {
             // 重启后句柄丢失：从磁盘已有数据重新挂载（初检可能耗时数分钟，
             // 不能阻塞 actor），期间以排队做种态提示校验中。
-            self.spawn_reseed_from_disk(bt, task).await;
+            self.spawn_admitted_reseed(bt, task, admission).await;
             return true;
         };
         let seed_time_base = self.db.get_task_seeding_time(task_id).await.unwrap_or(0);
@@ -18362,6 +18601,13 @@ impl DownloadManager {
             .map_err(BtTaskOpError::StateConflict)
     }
 
+    #[cfg(feature = "bt")]
+    fn bt_selection_starting(&self, task_id: &str) -> bool {
+        self.bt_selection_ready
+            .get(task_id)
+            .is_some_and(|(_, ready)| !ready.load(Ordering::Acquire))
+    }
+
     /// BT 任务的文件表（「文件」页）：每个非 padding 文件的路径、大小、已校验字节与优先级。
     ///
     /// 任务在会话里时取句柄实况；不在会话里（未启动 / 重启后尚未恢复 / 已完成未做种）时由
@@ -18389,7 +18635,7 @@ impl DownloadManager {
         let completed = task.status == 3;
         // 文件选择确认之前（选择对话框还开着）不能改：确认会整体覆盖选择。
         let selection = self.db.load_bt_selected_files(task_id).await?;
-        let editable = !completed && selection.is_some();
+        let editable = !completed && selection.is_some() && !self.bt_selection_starting(task_id);
         if let Some(bt) = &self.bt_session
             && let Some(live) = bt.live_task_files(task_id).await
         {
@@ -18547,6 +18793,11 @@ impl DownloadManager {
                 "the download has already completed".to_owned(),
             ));
         }
+        if self.bt_selection_starting(task_id) {
+            return Err(BtTaskOpError::StateConflict(
+                "the initial file selection is still being applied".to_owned(),
+            ));
+        }
         let Some(selection) = self.db.load_bt_selected_files(task_id).await? else {
             return Err(BtTaskOpError::StateConflict(
                 "the files to download have not been chosen yet".to_owned(),
@@ -18639,60 +18890,27 @@ impl DownloadManager {
     /// 优先用库里持久化的种子字节；纯磁力任务只有磁力链接，不返回种子字节。
     ///
     /// # Errors
-    /// 任务不存在、不是 BT 任务或读库失败。
+    /// 任务不存在、不是 BT 任务、导出的 v2 种子元数据不完整或读库失败。
     #[cfg(feature = "bt")]
-    pub async fn torrent_share(
+    pub fn torrent_share(
         &self,
         task_id: &str,
         include_torrent: bool,
-    ) -> Result<
-        (crate::bt_local_seed::TorrentShare, Option<Vec<u8>>),
-        crate::bt_local_seed::LocalSeedError,
-    > {
-        use crate::bt_local_seed::{LocalSeedError, TorrentShare, torrent_share};
-        let db_error = |error: crate::db::DbError| LocalSeedError::Operation(format!("{error:#}"));
-        let task = self
-            .db
-            .load_task_by_id(task_id)
-            .await
-            .map_err(db_error)?
-            .ok_or_else(|| LocalSeedError::InvalidArgument("task not found".to_owned()))?;
-        let extras = crate::bt_downloader::extra_trackers_for(&self.bt_config);
-        let bytes = self
-            .db
-            .load_torrent_file_bytes(task_id)
-            .await
-            .map_err(db_error)?
-            .filter(|bytes| !bytes.is_empty());
-        if let Some(bytes) = bytes {
-            let share = torrent_share(&bytes, &extras)?;
-            return Ok((share, include_torrent.then_some(bytes)));
-        }
-        if is_magnet(&task.url) {
-            let info_hash = TorrentSource::Magnet(task.url.clone())
-                .info_hash_hex()
-                .ok_or_else(|| LocalSeedError::InvalidArgument("invalid magnet link".to_owned()))?;
-            let info_hash_v2 =
-                librqbit::Magnet::parse(&crate::bt_downloader::normalize_magnet(&task.url))
-                    .ok()
-                    .and_then(|magnet| magnet.as_id32())
-                    .map(|hash| hash.as_string())
-                    .unwrap_or_default();
-            let name = crate::bt_downloader::magnet_display_name(&task.url).unwrap_or_default();
-            let magnet = crate::bt_downloader::magnet_with_trackers(&task.url, &extras);
-            return Ok((
-                TorrentShare {
-                    info_hash,
-                    info_hash_v2,
-                    name,
-                    magnet,
-                },
-                None,
-            ));
-        }
-        Err(LocalSeedError::InvalidArgument(
-            "not a BitTorrent task".to_owned(),
-        ))
+    ) -> impl Future<
+        Output = Result<
+            (crate::bt_local_seed::TorrentShare, Option<Vec<u8>>),
+            crate::bt_local_seed::LocalSeedError,
+        >,
+    > + Send
+    + use<> {
+        bt_share::prepare(
+            self.db.clone(),
+            task_id.to_owned(),
+            include_torrent,
+            bt_downloader::extra_trackers_for(&self.bt_config),
+            self.bt_session.clone(),
+            self.app_data_dir.clone(),
+        )
     }
 
     /// 把磁盘上已有的内容登记为「已完成 + 做种」的 BT 任务并立即开始做种（本机做种）。
@@ -18801,6 +19019,10 @@ impl DownloadManager {
             .await
             .map_err(db_error)?
             .ok_or_else(|| LocalSeedError::Operation("local seed task vanished".to_owned()))?;
+        if !task.is_directory {
+            self.finish_file_hashes(&task_id, task.completed_at.clone(), false, None)
+                .await;
+        }
         self.sink
             .emit(EngineEvent::TaskChanged(Box::new(task.clone())));
         if options.skip_check {
@@ -18834,6 +19056,19 @@ impl DownloadManager {
         bt: Arc<SharedBtSession>,
         task: &TaskInfo,
     ) -> ReseedStart {
+        let Some(admission) = self.reseed_admission(&task.task_id).await else {
+            return ReseedStart::Unmarked;
+        };
+        self.spawn_admitted_reseed(bt, task, admission).await
+    }
+
+    #[cfg(feature = "bt")]
+    async fn spawn_admitted_reseed(
+        &self,
+        bt: Arc<SharedBtSession>,
+        task: &TaskInfo,
+        mut admission: bt_rules::Admission,
+    ) -> ReseedStart {
         let stopped_status = task.seeding_status;
         let stopped_message = task.seeding_message.clone();
         let task_id = task.task_id.clone();
@@ -18863,19 +19098,14 @@ impl DownloadManager {
             TorrentSource::TorrentFileBytes(bytes)
         };
         // 文件选择：completed 任务必然确认过；子集烘焙进 add options。
-        let only_files = match self
-            .db
-            .load_bt_selected_files(&task_id)
-            .await
-            .unwrap_or(None)
-        {
-            Some(list) if !list.is_empty() => Some(
-                list.into_iter()
-                    .map(|i| i.max(0) as usize)
-                    .collect::<Vec<usize>>(),
-            ),
-            _ => None,
-        };
+        let source = admission.source(source);
+        let only_files = (!admission.indices.is_empty()).then(|| {
+            admission
+                .indices
+                .into_iter()
+                .map(|i| i as usize)
+                .collect::<Vec<_>>()
+        });
         // parts 边车（完成时写下）：优先用它做种——选中文件按记录的最终
         // 路径打开、未选文件路由到边车 blob，不在 save_dir 重建任何占位
         // 文件，扁平化/重命名布局也能通过校验。缺失/损坏时回退到种子原路径（下面的 output_folder 推断仅在回退路径生效）。
@@ -19108,7 +19338,7 @@ impl DownloadManager {
                 "[manager] resume_task {}: stale active_tasks entry (failed in DB) — force-removing",
                 task_id
             );
-            self.active_tasks.remove(task_id);
+            self.take_active_task(task_id);
         }
 
         if self.pending_queue.iter().any(|q| q.task_id == task_id) {
@@ -19303,7 +19533,9 @@ impl DownloadManager {
                 continue;
             }
             match self.db.load_task_by_id(id).await {
-                Ok(Some(task)) if task.status == 4 => failed.push(task.task_id),
+                Ok(Some(task)) if task.status == 4 && self.can_pause_failure(id).await => {
+                    failed.push(task.task_id)
+                }
                 Ok(_) => {}
                 Err(error) => {
                     crate::logger::report_error("download-manager", "load task state", &error);
@@ -19383,8 +19615,16 @@ impl DownloadManager {
         #[cfg(feature = "bt")]
         self.integrity_checks.cancel_all();
         self.file_hash_jobs.cancel_all();
+        if let Some((cancel, worker)) = self.file_index_worker.take() {
+            cancel.cancel();
+            if let Err(e) = worker.await {
+                tracing::warn!(%e, "file index worker stopped unexpectedly");
+            }
+        }
         let mut handles = Vec::new();
-        for (_task_id, entry) in self.active_tasks.drain() {
+        self.task_limiters.clear();
+        for (task_id, entry) in self.active_tasks.drain() {
+            self.db.speed_history_live().unbind_limiter(&task_id);
             entry.token.cancel();
             if let Some(handle) = entry.handle {
                 handles.push(handle);
@@ -19423,13 +19663,17 @@ impl DownloadManager {
 impl Drop for DownloadManager {
     fn drop(&mut self) {
         // Cancel all active downloads (non-blocking, just sets atomic flags).
-        for (_tid, entry) in self.active_tasks.drain() {
+        for (task_id, entry) in self.active_tasks.drain() {
+            self.db.speed_history_live().unbind_limiter(&task_id);
             entry.token.cancel();
         }
         self.pending_queue.clear();
         #[cfg(feature = "bt")]
         self.integrity_checks.cancel_all();
         self.file_hash_jobs.cancel_all();
+        if let Some((cancel, _worker)) = self.file_index_worker.take() {
+            cancel.cancel();
+        }
 
         // Shut down the BT session on a dedicated thread to avoid deadlock.
         // `SharedBtSession::shutdown()` calls `runtime.block_on()`, which
@@ -19564,6 +19808,15 @@ impl DownloadManager {
         }
         // Sync in-memory cache.
         if let Some(q) = self.queues.get_mut(&queue_id) {
+            if q.speed_limit_kbps.max(0) != speed_limit_kbps.max(0) {
+                self.db
+                    .speed_history_live()
+                    .limiter_policy_changed(|id, bound| {
+                        bound.or_else(|| {
+                            self.active_tasks.get(id).map(|task| task.queue_id.as_str())
+                        }) == Some(queue_id.as_str())
+                    });
+            }
             q.name = name;
             q.speed_limit_kbps = speed_limit_kbps;
             q.upload_limit_kbps = upload_limit_kbps;
@@ -19600,6 +19853,10 @@ impl DownloadManager {
             }
         };
         // DB 已把任务迁到主队列；调度缓存和事件流必须在同一操作内跟进。
+        self.db
+            .speed_history_live()
+            .contexts_changed(moved_ids.iter().map(String::as_str))
+            .await;
         for entry in self.active_tasks.values_mut() {
             if entry.queue_id == queue_id {
                 entry.queue_id = MAIN_QUEUE_ID.to_owned();
@@ -19836,7 +20093,9 @@ impl DownloadManager {
             category_route,
             ..Default::default()
         };
-        self.create_single_task(task, true).await.map(|(id, _)| id)
+        self.create_single_task(task, true, None)
+            .await
+            .map(|(id, _)| id)
     }
 
     /// 暂停组内成员（批量路径：排队成员批量摘除落库、活跃成员逐个取消，
@@ -20378,6 +20637,20 @@ impl DownloadManager {
             Ok(None) => return Err("not-found".to_string()),
             Err(e) => return Err(format!("db: {e}")),
         };
+        if crate::subscription_local::remote_url(&t.url)
+            || crate::subscription_local::remote_url(new_url)
+            || (is_ftp_url(&t.url)
+                && sqlx::query_scalar::<_, String>(
+                    "SELECT task_id FROM subscription_tasks WHERE task_id=$1",
+                )
+                .bind(task_id)
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(|e| format!("db: {e}"))?
+                .is_some())
+        {
+            return Err("credential-origin-mismatch".into());
+        }
         // status 1/5 而不在 active_tasks 属异常残留，与 rename_task 同款守卫。
         if t.status == 1 || t.status == 5 {
             return Err("task-active".to_string());
@@ -20832,6 +21105,10 @@ impl DownloadManager {
             log_info!("[manager] move_task_to_queue error: {}", e);
             return;
         }
+        self.db
+            .speed_history_live()
+            .contexts_changed(std::iter::once(task_id.as_str()))
+            .await;
         // If the task is currently active, update its tracked queue.
         // Note: the existing speed limiter runs to completion; the new
         // queue limiter takes effect on next resume.
@@ -21052,6 +21329,9 @@ impl DownloadManager {
     /// 与 [`Self::tick_queue_schedules`] 同款——宿主只提供节拍，判定与派发
     /// 全在引擎内；抓取本身不在 actor 上跑，本方法立即返回。
     pub fn tick_rss_sources(&mut self) {
+        if self.rss_categories.is_none() {
+            return;
+        }
         self.rss.tick(
             crate::rss::unix_now(),
             &self.proxy_config,
@@ -21072,10 +21352,18 @@ impl DownloadManager {
         source: crate::rss::model::RssSourceInfo,
         synced_position: Option<i32>,
     ) -> Option<String> {
+        let enabled = source.enabled;
         let id = self.rss.create_source(source, synced_position).await?;
-        let (proxy, ua) = (self.proxy_config.clone(), self.global_user_agent.clone());
-        self.rss.refresh_now(&id, &proxy, &ua);
+        if enabled {
+            self.schedule_rss_refresh(&id);
+        }
         Some(id)
+    }
+
+    /// Schedule a source change without bypassing the agent's category bootstrap.
+    pub fn schedule_rss_refresh(&mut self, source_id: &str) {
+        self.rss.queue_automatic_refresh(source_id);
+        self.tick_rss_sources();
     }
 
     /// 请求抓取一个订阅（「立即刷新」）。已在抓取中或排队时视为成功（幂等，
@@ -21118,8 +21406,10 @@ impl DownloadManager {
     /// 返回一个可在 actor 之外 `await` 的 future——调用方拿到它后立刻
     /// [`tokio::spawn`] 并等 oneshot，actor 本身不会被网络 IO 阻塞
     /// （与 `spawn_resolve_preview` 的先例同款）。
+    #[allow(clippy::too_many_arguments)]
     pub fn rss_validate_future(
         &self,
+        discovery: crate::rss::Discovery,
         provider_id: String,
         provider_config: String,
         url: String,
@@ -21130,6 +21420,7 @@ impl DownloadManager {
         let (proxy, ua) = (self.proxy_config.clone(), self.global_user_agent.clone());
         self.rss.validate_future(
             String::new(),
+            discovery,
             provider_id,
             provider_config,
             url,
@@ -21400,6 +21691,34 @@ impl DownloadManager {
                 },
                 () = token.cancelled() => return outcome,
             };
+            // An explicit comparison always reads the bytes. Otherwise a queued
+            // request may already have been fulfilled while waiting for the gate.
+            if outcome.expected_hash.is_none()
+                && matches!(
+                    algorithm,
+                    crate::file_hash::HashAlgorithm::Sha256
+                        | crate::file_hash::HashAlgorithm::Sha512
+                )
+            {
+                let target = path.clone();
+                let snapshot = tokio::task::spawn_blocking(move || {
+                    let file = crate::file_hash::VerifiedFile::capture(&target)?;
+                    Ok::<_, FileHashError>((file.output_version()?, file))
+                })
+                .await;
+                if let Ok(Ok((version, file))) = snapshot
+                    && let Ok(Some(digest)) = db.indexed_digest(&outcome.task_id, &version).await
+                    && digest
+                        .split_once('=')
+                        .is_some_and(|(name, _)| name == algorithm.as_str())
+                {
+                    outcome.result = outcome
+                        .persist(&db, path, &digest, file)
+                        .await
+                        .map(|()| digest);
+                    return outcome;
+                }
+            }
             log_info!(
                 "[manager] file hash started: task={} algorithm={}",
                 outcome.task_id,
@@ -21488,22 +21807,29 @@ impl DownloadManager {
 
     /// 下载完成后自动计算哈希：登记作业后排队等闸门，结果经 `file_hash_tx` 回流宿主
     /// actor。已在手动计算的任务直接跳过；目录产物在读盘线程里判定为 `NotEligible`。
-    async fn spawn_auto_file_hash(
+    async fn finish_file_hashes(
         &self,
         task_id: &str,
-        algorithm: crate::file_hash::HashAlgorithm,
+        completed: String,
+        missing_hash: bool,
         source_mark: Option<tokio::task::JoinHandle<()>>,
     ) {
         use crate::file_hash::FileHashError;
 
-        let job = match self.file_hash_future(task_id, algorithm, None).await {
-            Ok(job) => job,
-            Err(FileHashError::NotEligible | FileHashError::Busy) => return,
-            Err(error) => {
-                log_warn!("[manager] auto file hash {}: {}", task_id, error);
-                return;
+        let job = if missing_hash && let Some(algorithm) = self.hash_after_download {
+            match self.file_hash_future(task_id, algorithm, None).await {
+                Ok(job) => Some(job),
+                Err(FileHashError::NotEligible | FileHashError::Busy) => None,
+                Err(error) => {
+                    log_warn!("[manager] auto file hash {}: {}", task_id, error);
+                    None
+                }
             }
+        } else {
+            None
         };
+        let db = self.db.clone();
+        let id = task_id.to_owned();
         let tx = self.file_hash_tx.clone();
         tokio::spawn(async move {
             if let Some(mark) = source_mark
@@ -21511,8 +21837,13 @@ impl DownloadManager {
             {
                 tracing::warn!(%error, "Could not finish download source marking before hashing");
             }
-            if tx.send(job.await).is_err() {
+            if let Some(job) = job
+                && tx.send(job.await).is_err()
+            {
                 tracing::debug!("auto file hash receiver closed before commit");
+            }
+            if let Err(error) = db.finish_file_output(&id, &completed).await {
+                crate::logger::report_warning("file-hash", "register completed output", &error);
             }
         });
     }
@@ -21527,8 +21858,32 @@ impl DownloadManager {
                 self.rss.emit_validated(*v);
                 return;
             }
-            crate::rss::RssEvent::TorrentReady(t) => {
-                self.on_rss_torrent_ready(*t).await;
+            crate::rss::RssEvent::TorrentReady(mut t) => {
+                let reply = t.reply.take();
+                let accepted = self.on_rss_torrent_ready(*t).await;
+                if let Some(reply) = reply
+                    && reply.send(usize::from(accepted)).is_err()
+                {
+                    tracing::debug!("RSS torrent caller disconnected");
+                }
+                return;
+            }
+            crate::rss::RssEvent::FolderReady {
+                batch,
+                reply,
+                permit,
+            } => {
+                let accepted = self.finish_folder_batch(*batch).await;
+                drop(permit);
+                if let Some(reply) = reply
+                    && reply.send(accepted).is_err()
+                {
+                    tracing::debug!("RSS folder caller disconnected");
+                }
+                return;
+            }
+            crate::rss::RssEvent::DigestReady(result) => {
+                Box::pin(self.finish_subscription_probe(*result)).await;
                 return;
             }
             crate::rss::RssEvent::Fetched(f) => *f,
@@ -21539,8 +21894,12 @@ impl DownloadManager {
         if plans.is_empty() {
             return;
         }
-        let notified = self.create_rss_tasks(plans).await;
-        if !notified.is_empty() {
+        let remote = self.rss.source(&source_id).is_some_and(|source| {
+            crate::subscription_local::is_local(&source.provider_id)
+                && source.provider_id != crate::subscription_local::FOLDER
+        });
+        let notified = self.create_rss_tasks(plans, false).await;
+        if remote || !notified.is_empty() {
             // 条目状态刚被改写为「已下载」，重播一次条目流让 UI 立即反映，
             // 并把合批通知标题挂在同一条事件上（宿主弹一条通知，不是 N 条）。
             self.rss.broadcast_items(&source_id, notified).await;
@@ -21555,7 +21914,10 @@ impl DownloadManager {
     ///
     /// 抓取失败时**不**退化成「把 .torrent 当普通文件下下来」——那正是要修的
     /// 老毛病；条目留在 `New` 并进入指数退避，到期后自动重试（临时网络抖动自愈）。
-    async fn on_rss_torrent_ready(&mut self, outcome: crate::rss::RssTorrentOutcome) {
+    async fn on_rss_torrent_ready(&mut self, outcome: crate::rss::RssTorrentOutcome) -> bool {
+        if !self.rss.torrent_current(&outcome).await {
+            return false;
+        }
         let plan = *outcome.plan;
         if !outcome.error.is_empty() {
             log_info!(
@@ -21568,7 +21930,7 @@ impl DownloadManager {
             self.rss
                 .record_torrent_failure(&plan.source_id, &plan.guid)
                 .await;
-            return;
+            return false;
         }
         let spec = NewTaskSpec {
             // BT 任务的 url 由 create_task 换成 `torrent-file://local` 哨兵，
@@ -21581,31 +21943,75 @@ impl DownloadManager {
             queue_id: plan.queue_id.clone(),
             start_paused: plan.start_paused,
             unattended_selection: true,
-            category_route: Self::rss_category_route(&plan.save_dir),
+            category_route: self.rss_category_route(&plan.save_dir),
             ..Default::default()
         };
         let notify = plan.notify;
         let title = plan.title.clone();
         let source_id = plan.source_id.clone();
         if self.finish_rss_task(&plan, spec).await.is_none() {
-            return;
+            return false;
         }
         self.rss
             .broadcast_items(&source_id, if notify { vec![title] } else { Vec::new() })
             .await;
         self.rss.broadcast_sources().await;
+        true
     }
 
     /// 手动下载一个 RSS 条目（「仍要下载」/「补下」，绕过规则与剧集去重）。
     /// 手动下载不受种子抓取退避限制，并清零该条目累积的失败计数。
     pub async fn download_rss_item(&mut self, source_id: &str, guid: &str) {
-        let Some(plan) = self.rss.manual_download(source_id, guid).await else {
-            return;
+        let _receipts = self.download_rss_items(source_id, &[guid.to_owned()]).await;
+    }
+
+    /// Callers must wait for deferred acknowledgements outside the actor.
+    pub async fn download_rss_items(
+        &mut self,
+        source_id: &str,
+        guids: &[String],
+    ) -> (usize, Vec<tokio::sync::oneshot::Receiver<usize>>) {
+        let mut pending = Vec::new();
+        let Some(source) = self.rss.source(source_id).cloned() else {
+            return (0, pending);
         };
-        self.rss.clear_item_backoff(source_id, guid).await;
-        self.create_rss_tasks(vec![*plan]).await;
-        self.rss.broadcast_items(source_id, Vec::new()).await;
-        self.rss.broadcast_sources().await;
+        let mut accepted = 0;
+        let mut folder = Vec::new();
+        for guid in guids {
+            if guid.starts_with("urn:fluxdown:history:") {
+                continue;
+            }
+            let Ok(Some(item)) = self.db.rss_item(source_id, guid).await else {
+                continue;
+            };
+            let plan = crate::rss::plan_for(&source, &item);
+            if source.provider_id == crate::subscription_local::FOLDER {
+                folder.push(plan);
+            } else if crate::subscription_local::is_local(&source.provider_id) {
+                accepted += usize::from(self.commit_subscription(&source, &plan, None).await);
+            } else if plan.is_torrent_file() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.rss.spawn_torrent_fetch(
+                    Box::new(plan),
+                    &self.proxy_config,
+                    &self.global_user_agent,
+                    Some((item.status, item.task_id, tx)),
+                );
+                pending.push(rx);
+            } else {
+                accepted += usize::from(self.create_feed_task(&plan).await);
+            }
+        }
+        if !folder.is_empty() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.rss.prepare_folder(source, folder, Some(tx));
+            pending.push(rx);
+        }
+        if accepted > 0 {
+            self.rss.broadcast_items(source_id, Vec::new()).await;
+            self.rss.broadcast_sources().await;
+        }
+        (accepted, pending)
     }
 
     /// 按建任务指令批量创建任务，返回需要进通知的条目标题。
@@ -21613,35 +22019,239 @@ impl DownloadManager {
     /// `.torrent` 条目在这里**不直接建任务**：先 off-actor 抓种子字节，等
     /// `TorrentReady` 回流再建，因此不计入本次返回的通知标题（通知随第二段
     /// 单独发出）。
-    async fn create_rss_tasks(&mut self, plans: Vec<crate::rss::RssDownloadPlan>) -> Vec<String> {
+    async fn create_rss_tasks(
+        &mut self,
+        plans: Vec<crate::rss::RssDownloadPlan>,
+        manual: bool,
+    ) -> Vec<String> {
         let mut notify_titles = Vec::new();
         let (proxy, ua) = (self.proxy_config.clone(), self.global_user_agent.clone());
+        if let Some(source) = plans
+            .first()
+            .and_then(|p| self.rss.source(&p.source_id))
+            .filter(|s| crate::subscription_local::is_local(&s.provider_id))
+            .cloned()
+        {
+            if source.provider_id == crate::subscription_local::FOLDER {
+                self.rss.prepare_folder(source, plans, None);
+            } else {
+                for plan in plans {
+                    if self.commit_subscription(&source, &plan, None).await && plan.notify {
+                        notify_titles.push(plan.title)
+                    }
+                }
+            }
+            return notify_titles;
+        }
+        if !manual
+            && plans
+                .first()
+                .is_some_and(|p| self.probing_feeds.contains(&p.source_id))
+        {
+            return notify_titles;
+        }
+        if !manual
+            && let Some(first) = plans.first()
+            && let Some(source) = self.rss.source(&first.source_id)
+            && source.provider_id == crate::rss::RSS_PROVIDER_ID
+            && self.public_probe_context().await
+            && self.batch_allows_association(&plans).await
+        {
+            let dir = self.resolve_rss_save_dir(&first.save_dir, &first.queue_id);
+            match self.db.has_public_hashes(&dir).await {
+                Ok(true) => {
+                    let agent = self
+                        .resolved_task_ua(&first.user_agent, &first.queue_id)
+                        .to_owned();
+                    self.probing_feeds.insert(source.source_id.clone());
+                    self.rss
+                        .probe_before_create(source.clone(), plans, dir, proxy, agent);
+                    return notify_titles;
+                }
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%error,"file digest index unavailable"),
+            }
+        }
         for plan in plans {
             if plan.is_torrent_file() {
-                self.rss.spawn_torrent_fetch(Box::new(plan), &proxy, &ua);
+                self.rss
+                    .spawn_torrent_fetch(Box::new(plan), &proxy, &ua, None);
                 continue;
             }
-            let spec = NewTaskSpec {
-                url: plan.url.clone(),
-                save_dir: self.resolve_rss_save_dir(&plan.save_dir, &plan.queue_id),
-                cookies: plan.cookies.clone(),
-                referrer: plan.referrer.clone(),
-                resolver_item: plan.resolver_item.clone(),
-                proxy_url: plan.proxy_url.clone(),
-                user_agent: plan.user_agent.clone(),
-                queue_id: plan.queue_id.clone(),
-                start_paused: plan.start_paused,
-                unattended_selection: true,
-                category_route: Self::rss_category_route(&plan.save_dir),
-                ..Default::default()
-            };
-            let notify = plan.notify;
-            let title = plan.title.clone();
-            if self.finish_rss_task(&plan, spec).await.is_some() && notify {
-                notify_titles.push(title);
+            if self.create_feed_task(&plan).await && plan.notify {
+                notify_titles.push(plan.title);
             }
         }
         notify_titles
+    }
+
+    async fn create_feed_task(&mut self, plan: &crate::rss::RssDownloadPlan) -> bool {
+        let spec = NewTaskSpec {
+            url: plan.url.clone(),
+            save_dir: self.resolve_rss_save_dir(&plan.save_dir, &plan.queue_id),
+            cookies: plan.cookies.clone(),
+            referrer: plan.referrer.clone(),
+            resolver_item: plan.resolver_item.clone(),
+            proxy_url: plan.proxy_url.clone(),
+            user_agent: plan.user_agent.clone(),
+            queue_id: plan.queue_id.clone(),
+            start_paused: plan.start_paused,
+            unattended_selection: true,
+            category_route: self.rss_category_route(&plan.save_dir),
+            ..Default::default()
+        };
+        self.finish_rss_task(plan, spec).await.is_some()
+    }
+
+    async fn public_probe_context(&self) -> bool {
+        self.site_request_headers.is_none()
+            && self.site_user_agent_rules.is_none()
+            && matches!(
+                self.protocol_proxies.route(DownloadProtocol::Http),
+                Ok(None)
+            )
+            && self
+                .db
+                .get_config(crate::site_auth::SITE_AUTH_CONFIG_KEY)
+                .await
+                .is_ok_and(|auth| {
+                    auth.as_deref()
+                        .is_none_or(|v| matches!(v.trim(), "" | "{}"))
+                })
+    }
+
+    async fn allows_association(&self, plan: &crate::rss::RssDownloadPlan) -> bool {
+        // HEAD only establishes content identity. A response filename can change the
+        // category at start or completion, so do not reuse a file from the base directory.
+        if plan.save_dir.is_empty()
+            && self.rss_categories.as_ref().is_none_or(|route| {
+                !route.other_dir.is_empty()
+                    || route.rules.iter().any(|rule| !rule.save_dir.is_empty())
+            })
+        {
+            return false;
+        }
+        #[cfg(feature = "plugins")]
+        if let Some(pm) = &self.plugin_manager
+            && pm.completion_writer_matches(&plan.url).await
+        {
+            return false;
+        }
+        let interceptor = self.task_interceptor("", &plan.url, &plan.url).await;
+        !(plan.save_dir.is_empty() && interceptor.has_archivers()
+            || crate::intercept::wants(
+                interceptor.as_ref(),
+                crate::intercept::InterceptStage::Finalize,
+            ))
+    }
+
+    async fn batch_allows_association(&self, plans: &[crate::rss::RssDownloadPlan]) -> bool {
+        for plan in plans {
+            if !self.allows_association(plan).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn finish_subscription_probe(&mut self, batch: crate::rss::RssDigestBatch) {
+        let (mut source, results, dir, agent, proxy) = batch;
+        let id = &source.source_id;
+        self.probing_feeds.remove(id);
+        let Some(current) = self.rss.source(id) else {
+            return;
+        };
+        // Polling again while HEAD is in flight must not invalidate this batch.
+        source.unread_count = current.unread_count;
+        source.last_fetch_at = current.last_fetch_at;
+        source.last_success_at = current.last_success_at;
+        source.last_error.clone_from(&current.last_error);
+        source.fail_count = current.fail_count;
+        source.position = current.position;
+        source.name.clone_from(&current.name);
+        if current != &source || !current.enabled || !current.auto_download {
+            return;
+        }
+        let now = &self.proxy_config;
+        let same_exit = proxy.mode == now.mode
+            && proxy.proxy_type == now.proxy_type
+            && proxy.host == now.host
+            && proxy.port == now.port
+            && proxy.username == now.username
+            && proxy.password == now.password
+            && proxy.no_proxy_list == now.no_proxy_list
+            && match (&proxy.rules, &now.rules) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+        let authorized = same_exit && self.public_probe_context().await;
+        let mut remaining = Vec::new();
+        for (plan, digest) in results {
+            if !plan.matches_source(current) {
+                continue;
+            }
+            match self.db.rss_item(id, &plan.guid).await {
+                Ok(Some(row))
+                    if row.status == crate::rss::model::RssItemStatus::New
+                        && row.download_url() == plan.url => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    tracing::warn!(%error,"could not recheck subscription item");
+                    continue;
+                }
+            }
+            if authorized
+                && let Some(digest) = digest
+                && self.resolve_rss_save_dir(&plan.save_dir, &plan.queue_id) == dir
+                && self.resolved_task_ua(&plan.user_agent, &plan.queue_id) == agent
+                && self.allows_association(&plan).await
+            {
+                let _guard = self.db.lock_reuse_publication().await;
+                match self.associate_existing_file(&plan, &digest, &dir).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(%error,"file hash lookup failed"),
+                }
+            }
+            remaining.push(plan);
+        }
+        let titles = Box::pin(self.create_rss_tasks(remaining, true)).await;
+        self.rss.broadcast_items(id, titles).await;
+        self.rss.broadcast_sources().await;
+    }
+
+    async fn associate_existing_file(
+        &self,
+        plan: &crate::rss::RssDownloadPlan,
+        digest: &str,
+        dir: &str,
+    ) -> Result<bool, DbError> {
+        let Some(task) = self.db.find_public_hash(digest, dir).await? else {
+            return Ok(false);
+        };
+        let Some(row) = self.db.load_task_by_id(&task).await? else {
+            return Ok(false);
+        };
+        let Some(path) = task_target_path(dir, &row.file_name) else {
+            return Ok(false);
+        };
+        if row.save_dir != dir || !self.safe_subscription_candidate(&path).await? {
+            return Ok(false);
+        }
+        self.db
+            .set_rss_item_status(
+                &plan.source_id,
+                &plan.guid,
+                crate::rss::model::RssItemStatus::Downloaded,
+                "",
+                &task,
+            )
+            .await?;
+        self.rss
+            .clear_item_backoff(&plan.source_id, &plan.guid)
+            .await;
+        Ok(true)
     }
 
     /// 建任务 + 打溯源指针 + 回写条目状态（两条建任务路径的共同收尾）。
@@ -21650,13 +22260,16 @@ impl DownloadManager {
         plan: &crate::rss::RssDownloadPlan,
         spec: NewTaskSpec,
     ) -> Option<String> {
-        let task_id = self.create_task(spec).await?;
-        if let Err(e) = self.db.set_task_rss_source(&task_id, &plan.source_id).await {
-            log_info!("[rss] set_task_rss_source error: {}", e);
+        let (task_id, created) = self.create_single_task(spec, false, Some(plan)).await?;
+        if created {
+            self.rss
+                .clear_item_backoff(&plan.source_id, &plan.guid)
+                .await;
+        } else {
+            self.rss
+                .mark_downloaded(&plan.source_id, &plan.guid, &task_id)
+                .await;
         }
-        self.rss
-            .mark_downloaded(&plan.source_id, &plan.guid, &task_id)
-            .await;
         // 补一次全量任务快照：`create_task` 只发单条 `TaskProgress`，而该事件
         // **不带 queue_id**——客户端「按进度新建任务」只能拿到一个 queue_id 为
         // 空的条目，于是新任务不属于任何队列、队列视图里根本看不见，得手动
@@ -21687,16 +22300,13 @@ impl DownloadManager {
         }
     }
 
-    /// RSS 任务的默认目录授权（#1345）：订阅未指定保存目录时任务跟随队列 / 全局默认目录，
-    /// 与其它跟随默认目录的建任务入口一样带一份空规则路由，归档插件（`contributes.archive`）
-    /// 与签名规则包才会参与定目录；订阅自带目录属于显式目录，不授权。
-    ///
-    /// 分类规则与分类目录快照存在宿主偏好里，引擎自发建任务拿不到：RSS 任务不按分类
-    /// 落点，插件的 `{category}` 结果也没有目录可解析（按既有规则不搬动）。
-    fn rss_category_route(source_dir: &str) -> Option<crate::category_route::CategoryRoute> {
-        source_dir
-            .is_empty()
-            .then(crate::category_route::CategoryRoute::default)
+    /// Explicit source directories never authorize classification or plugin archiving.
+    fn rss_category_route(&self, source_dir: &str) -> Option<crate::category_route::CategoryRoute> {
+        if source_dir.is_empty() {
+            self.rss_categories.clone()
+        } else {
+            None
+        }
     }
 
     /// 全局恢复：恢复所有「运行中队列」内的 paused 任务；停止队列内的任务
@@ -21856,6 +22466,7 @@ pub async fn progress_reporter(
         // Latch file_name: once we get a non-empty name, remember it.
         let state = states.entry(update.task_id.clone()).or_insert_with(|| {
             TaskSpeedState {
+                diagnostics: Default::default(),
                 ema_speed: 0.0,
                 sample_bytes: speed_counter,
                 sample_time: now,
@@ -22082,7 +22693,7 @@ pub async fn progress_reporter(
 
         let smoothed_speed = state.ema_speed as i64;
         // 任务速度曲线：下载态逐秒累计平滑速度（与界面显示同源），离开下载态落库。
-        crate::speed_history::observe(
+        let generation = crate::speed_history::observe(
             &db,
             &update.task_id,
             update.status == 1,
@@ -22090,6 +22701,20 @@ pub async fn progress_reporter(
             now,
         )
         .await;
+        if update.status == 1
+            && let Some(runtime) = &state.cached_runtime
+        {
+            state.diagnostics.observe_progress(
+                now,
+                runtime,
+                update.transfer_bytes,
+                update.downloaded_bytes,
+                generation,
+                update.download_baseline.is_some(),
+            );
+        } else {
+            state.diagnostics.reset();
+        }
         let resolved_name = state.file_name.clone();
 
         // For terminal states (completed / error / paused) always send immediately.
@@ -22200,7 +22825,25 @@ pub async fn progress_reporter(
                         }
                     }
                 }
-                sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+                if let Some(sample) = state.diagnostics.snapshot(now) {
+                    db.speed_history_live()
+                        .publish_window(&update.task_id, generation, |current, bound| {
+                            runtime.diagnostic_limiter_queue_id = bound.map(str::to_owned);
+                            if current {
+                                runtime.diagnostic_rates = Some(sample.rates_bps);
+                                runtime.diagnostic_received = sample.received;
+                                runtime.diagnostic_no_progress = sample.no_progress;
+                                runtime.diagnostic_write_stalled = sample.written_stalled;
+                                runtime.diagnostic_near_limit_bps = sample.max_near_limit_bps;
+                            }
+                            sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+                        })
+                        .await;
+                } else {
+                    runtime.diagnostic_limiter_queue_id =
+                        db.speed_history_live().limiter_queue_id(&update.task_id);
+                    sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+                }
             }
 
             // Send segment-level progress for IDM-style visualization.
@@ -23495,6 +24138,100 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn rss_reuses_an_ordinary_completion_without_changing_its_owner()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::rss::{
+            RssDownloadPlan,
+            model::{RssItemInfo, RssItemStatus, RssSourceInfo},
+        };
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().to_string_lossy().into_owned();
+        let db = Db::connect("sqlite::memory:").await?;
+        let mut mgr = sched_manager(&db, 1);
+        std::fs::write(dir.path().join("original.bin"), b"before hook")?;
+        insert_task_at_status(&db, "owner", &root, "original.bin", 3).await;
+        let completed = db.load_task_by_id("owner").await?.unwrap().completed_at;
+        std::fs::write(dir.path().join("original.bin"), b"abc")?;
+        db.finish_file_output("owner", &completed).await?;
+        let permit = mgr.file_hash_gate.clone().acquire_owned().await?;
+        assert!(
+            db.process_file_hash(permit, &CancellationToken::new())
+                .await?
+        );
+        let digest = "sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(
+            db.indexed_paths(digest).await?,
+            [dir.path().join("original.bin")]
+        );
+        for id in ["feed-a", "feed-b"] {
+            db.insert_rss_source(&RssSourceInfo {
+                source_id: id.into(),
+                url: format!("https://example.org/{id}"),
+                save_dir: root.clone(),
+                seeded: true,
+                send_referer: false,
+                ..Default::default()
+            })
+            .await?;
+            db.insert_rss_items(&[RssItemInfo {
+                source_id: id.into(),
+                guid: "entry".into(),
+                enclosure_url: "https://example.org/new".into(),
+                status: RssItemStatus::New,
+                ..Default::default()
+            }])
+            .await?;
+        }
+        mgr.rss.load().await;
+        for id in ["feed-a", "feed-b"] {
+            let source = mgr.rss.source(id).unwrap().clone();
+            let plan = RssDownloadPlan {
+                source_id: id.into(),
+                guid: "entry".into(),
+                url: "https://example.org/new".into(),
+                save_dir: root.clone(),
+                notify: source.notify_on_download,
+                queue_id: source.queue_id.clone(),
+                ..Default::default()
+            };
+            let agent = mgr.resolved_task_ua("", &source.queue_id).to_owned();
+            let mut stale = source.clone();
+            stale.cookies = "session=changed".into();
+            mgr.finish_subscription_probe((
+                stale,
+                vec![(plan.clone(), Some(digest.into()))],
+                root.clone(),
+                agent.clone(),
+                mgr.proxy_config.clone(),
+            ))
+            .await;
+            assert_eq!(
+                db.rss_item(id, "entry").await?.unwrap().status,
+                RssItemStatus::New
+            );
+            let mut source = source;
+            source.last_fetch_at += 60;
+            source.last_success_at += 60;
+            mgr.finish_subscription_probe((
+                source,
+                vec![(plan, Some(digest.into()))],
+                root.clone(),
+                agent,
+                mgr.proxy_config.clone(),
+            ))
+            .await;
+            let linked = db.rss_item(id, "entry").await?.unwrap();
+            assert_eq!(linked.status, RssItemStatus::Downloaded);
+            assert_eq!(linked.task_id, "owner");
+        }
+        let tasks = db.load_all_tasks().await?;
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].rss_source_id.is_empty());
+        assert!(tasks[0].file_hash.is_empty());
+        Ok(())
+    }
+
     /// 「下载完成后计算哈希」：完成的单文件任务算出哈希并经回流写回、发布任务行；
     /// 已有记录（校验和校验通过）的任务与目录产物不计算。
     #[tokio::test]
@@ -24372,18 +25109,18 @@ mod tests {
 
     /// 文件跟踪 e2e 测试用的记录型 sink：原样收集每个 `emit` 的事件，供测试
     /// 断言 `scan_missing_files` 触发的 `FileMissingChanged` 的内容与次数。
-    struct RecordingSink {
+    pub(super) struct RecordingSink {
         events: std::sync::Mutex<Vec<EngineEvent>>,
     }
 
     impl RecordingSink {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 events: std::sync::Mutex::new(Vec::new()),
             }
         }
 
-        fn events(&self) -> Vec<EngineEvent> {
+        pub(super) fn events(&self) -> Vec<EngineEvent> {
             self.events.lock().expect("sink mutex poisoned").clone()
         }
     }
@@ -24857,6 +25594,54 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn paused_remote_revision_does_not_consume_new_version() -> Result<(), crate::db::DbError>
+    {
+        use crate::rss::{
+            RssDownloadPlan,
+            model::{RssItemInfo, RssSourceInfo},
+        };
+        let db = Db::connect("sqlite::memory:").await?;
+        db.set_config("dedup_same_url", "true").await?;
+        let save_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let mut manager = retention_test_manager(db.clone(), &save_dir);
+        let source = RssSourceInfo {
+            source_id: "ftp".into(),
+            provider_id: crate::subscription_local::FTP.into(),
+            provider_config: "{}".into(),
+            url: "ftp://example.org/files/".into(),
+            save_dir: save_dir.clone(),
+            ..Default::default()
+        };
+        db.insert_rss_source(&source).await?;
+        let mut ids = std::collections::HashSet::new();
+        for guid in ["revision-one", "revision-two"] {
+            let plan = RssDownloadPlan {
+                source_id: source.source_id.clone(),
+                guid: guid.into(),
+                url: "ftp://example.org/files/report.txt".into(),
+                save_dir: save_dir.clone(),
+                start_paused: true,
+                ..Default::default()
+            };
+            db.insert_rss_items(&[RssItemInfo {
+                source_id: source.source_id.clone(),
+                guid: guid.into(),
+                enclosure_url: plan.url.clone(),
+                ..Default::default()
+            }])
+            .await?;
+            assert!(manager.commit_subscription(&source, &plan, None).await);
+            let id: String =
+                sqlx::query_scalar("SELECT task_id FROM subscription_tasks WHERE version_id=$1")
+                    .bind(guid)
+                    .fetch_one(db.pool())
+                    .await?;
+            assert!(ids.insert(id));
+        }
+        Ok(())
+    }
+
     fn retention_test_manager(db: Db, save_dir: &str) -> DownloadManager {
         DownloadManager::new(
             db,
@@ -25067,6 +25852,52 @@ mod tests {
             && error.kind() != std::io::ErrorKind::NotFound
         {
             crate::logger::report_warning("download-manager-test", "remove test directory", &error);
+        }
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn saturated_decision_lane_does_not_block_bt_worker_join() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        tx.try_send(TaskDone {
+            task_id: "decision".into(),
+            generation: 1,
+            phase: TaskDonePhase::BtRuleDecision(super::bt_rules::test_decision()),
+        })
+        .expect("decision");
+        super::finish_worker(tx.clone(), TaskDone::finished("first".into(), 1));
+        let worker = tokio::spawn(async move {
+            super::finish_worker(tx, super::TaskDone::finished("second".into(), 2));
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), worker)
+            .await
+            .expect("join")
+            .expect("worker");
+        assert_eq!(rx.recv().await.expect("decision").task_id, "decision");
+        assert_eq!(rx.recv().await.expect("first").task_id, "first");
+        assert_eq!(rx.recv().await.expect("terminal").task_id, "second");
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn future_reseed_receipt_survives_repeated_startup_cleanup() {
+        let db = Db::connect("sqlite::memory:").await.expect("db");
+        let save_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        insert_task_at_status(&db, "future", &save_dir, "seed.bin", 3).await;
+        sqlx::query("UPDATE tasks SET url='torrent-file://local',bt_rule_state='{\"formatVersion\":999}' WHERE id='future'")
+            .execute(db.pool()).await.expect("future receipt");
+        db.update_task_seeding_status("future", SEEDING_STATUS_ACTIVE, "")
+            .await
+            .expect("seeding");
+        db.set_config("bt_auto_reseed", "true")
+            .await
+            .expect("config");
+        for _ in 0..2 {
+            let mut manager = retention_test_manager(db.clone(), &save_dir);
+            manager.set_completed_record_retention_days(-1);
+            manager.load_and_send_all_tasks().await;
+            manager.purge_expired_completed_records(true).await;
+            assert!(db.load_task_by_id("future").await.expect("load").is_some());
         }
     }
 
@@ -26023,7 +26854,7 @@ mod tests {
     }
 
     #[cfg(feature = "bt")]
-    fn bt_test_config(port: u16) -> BtConfig {
+    pub(super) fn bt_test_config(port: u16) -> BtConfig {
         BtConfig {
             enabled: true,
             enable_dht: false,
@@ -26036,7 +26867,11 @@ mod tests {
     }
 
     #[cfg(feature = "bt")]
-    fn bt_test_manager(db: Db, work: &std::path::Path, config: BtConfig) -> DownloadManager {
+    pub(super) fn bt_test_manager(
+        db: Db,
+        work: &std::path::Path,
+        config: BtConfig,
+    ) -> DownloadManager {
         DownloadManager::new(
             db,
             DownloadManagerConfig {
@@ -26054,6 +26889,45 @@ mod tests {
             Arc::new(crate::NoopSelection),
         )
         .expect("construct manager")
+    }
+
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn live_bt_download_cap_invalidates_only_download_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.insert_task(
+            "bt",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "a",
+            ".",
+            1,
+            0,
+            "",
+            "",
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+        let manager = bt_test_manager(db.clone(), dir.path(), bt_test_config(0));
+        let observe =
+            || crate::speed_history::observe(&db, "bt", true, 12, std::time::Instant::now());
+        let initial = observe().await;
+        assert!(
+            manager
+                .set_task_bt_limits("bt", None, Some(100))
+                .await
+                .unwrap()
+        );
+        assert_eq!(initial, observe().await);
+        assert!(
+            manager
+                .set_task_bt_limits("bt", Some(200), None)
+                .await
+                .unwrap()
+        );
+        assert_ne!(initial, observe().await);
     }
 
     #[cfg(feature = "bt")]
@@ -27388,6 +28262,12 @@ mod tests {
         mgr.on_task_done(&TaskDone {
             task_id: "pause-race".to_string(),
             generation: 51,
+            #[cfg(feature = "bt")]
+            phase: TaskDonePhase::BtFailed(Box::new(downloader::DownloadError::Other(format!(
+                "{}owner",
+                bt_downloader::DUPLICATE_TORRENT_MSG_PREFIX
+            )))),
+            #[cfg(not(feature = "bt"))]
             phase: TaskDonePhase::Finished,
         })
         .await;
@@ -28733,7 +29613,7 @@ mod tests {
                 "duplicate",
                 (&alias_dir, "shared.bin"),
                 12,
-                &format!("sha256={}", "0".repeat(64)),
+                (&format!("sha256={}", "0".repeat(64)), None),
                 crate::file_exists::ExistsDecision::None,
                 &CancellationToken::new(),
             )
@@ -31026,7 +31906,7 @@ mod tests {
                     &owner,
                     (&alias.to_string_lossy(), &sidecar),
                     5,
-                    &format!("sha256={}", "0".repeat(64)),
+                    (&format!("sha256={}", "0".repeat(64)), None),
                     crate::file_exists::ExistsDecision::None,
                     &CancellationToken::new(),
                 )
@@ -33638,7 +34518,7 @@ mod tests {
                 id,
                 (save_dir, "existing.bin"),
                 16,
-                &format!("sha256={}", "0".repeat(64)),
+                (&format!("sha256={}", "0".repeat(64)), None),
                 crate::file_exists::ExistsDecision::None,
                 &CancellationToken::new(),
             )
@@ -34159,6 +35039,7 @@ mod tests {
                 segments: Vec::new(),
                 hls_fragments: Some((written, 4)),
                 source_bytes: None,
+                ..Default::default()
             };
             for update in [
                 ProgressUpdate {
@@ -34641,6 +35522,7 @@ mod tests {
                 segments: vec![segment],
                 source_bytes: None,
                 hls_fragments: None,
+                ..Default::default()
             }),
             ..Default::default()
         })

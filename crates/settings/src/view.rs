@@ -120,6 +120,8 @@ pub struct SettingsView {
     port_status_poll: Option<Task<()>>,
 }
 
+impl gpui::EventEmitter<crate::DownloadDiagnosticsAction> for SettingsView {}
+
 impl SettingsView {
     /// 创建设置页面，并订阅共享翻译状态与设置存储。
     ///
@@ -177,9 +179,59 @@ impl SettingsView {
         // 启用 / 移除，同样重新检测（保留旧结果直到新结果到达）。
         store.update(cx, |store, _| {
             store.reset_load("siteAuth");
+            store.reset_load(crate::store::drop_folder::LOAD);
             store.reset_load("integration");
             store.reset_load(crate::store::BROWSER_EXTENSION_LOAD);
         });
+        cx.on_release(|this: &mut Self, cx: &mut App| {
+            this.store
+                .update(cx, |store, cx| store.close_download_diagnostics(cx));
+        })
+        .detach();
+        cx.subscribe_in(
+            &store,
+            window,
+            |this, _, target: &SettingsTarget, window, cx| {
+                this.reveal(target, window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &store,
+            |_, _, action: &crate::DownloadDiagnosticsAction, cx| {
+                cx.emit(action.clone());
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &store,
+            window,
+            |this,
+             store,
+             request: &crate::store::download_diagnostics::ProxyRequest,
+             window,
+             cx| {
+                if this.selected == "doctor" && store.read(cx).proxy_current(request) {
+                    this.reveal(
+                        &SettingsTarget {
+                            page: "proxy",
+                            tab: "",
+                            row: None,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            },
+        )
+        .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            // SystemTime includes sleep even when a platform executor's timer does not.
+            if window.is_window_active() && this.selected == "doctor" {
+                cx.notify();
+            }
+        })
+        .detach();
         let placeholder = translator.read(cx).text("settingsSearchHint").to_owned();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
@@ -279,6 +331,63 @@ impl SettingsView {
         )
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn reveal_rss_diagnosis(
+        &mut self,
+        task_id: String,
+        created: String,
+        current: Entity<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !*current.read(cx) {
+            return;
+        }
+        let observer = cx.observe_in(&current, window, |this, valid, window, cx| {
+            if !*valid.read(cx)
+                && this.selected == "doctor"
+                && this
+                    .store
+                    .read(cx)
+                    .download_diag
+                    .rss
+                    .as_ref()
+                    .is_some_and(|origin| origin.current.entity_id() == valid.entity_id())
+            {
+                window.remove_window();
+            }
+        });
+        self.reveal_download_diagnostics(task_id, window, cx);
+        self.store.update(cx, |store, _| {
+            store.download_diag.rss = Some(crate::store::download_diagnostics::RssOrigin {
+                current,
+                created,
+                _observer: observer,
+            });
+        });
+    }
+
+    /// 仅接受当前下载主机的任务 ID，不接受云端任务投影。
+    pub fn reveal_download_diagnostics(
+        &mut self,
+        task_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reveal(
+            &SettingsTarget {
+                page: "doctor",
+                tab: "",
+                row: None,
+            },
+            window,
+            cx,
+        );
+        self.store.update(cx, |store, cx| {
+            store.open_download_diagnostics(Some(task_id), cx)
+        });
+    }
+
     /// 定位到设置项：切到目标分类与子 Tab；指向具体行时以行标题填入搜索框筛出该行，
     /// 指向分类 / Tab 时清空搜索。
     pub fn reveal(&mut self, target: &SettingsTarget, window: &mut Window, cx: &mut Context<Self>) {
@@ -343,6 +452,11 @@ impl SettingsView {
         if self.selected != key {
             self.store
                 .update(cx, |store, cx| store.clear_page_view_state(cx));
+            if key == "download" {
+                self.store.update(cx, |store, _| {
+                    store.reset_load(crate::store::drop_folder::LOAD)
+                });
+            }
         }
         self.selected = key;
         cx.notify();
@@ -426,6 +540,11 @@ impl SettingsView {
                 // 标签点击回调可能晚于设置窗口关闭。
 
                 let Ok(()) = view.update(cx, |this, cx| {
+                    if key == "download" && id == "general" {
+                        this.store.update(cx, |store, _| {
+                            store.reset_load(crate::store::drop_folder::LOAD);
+                        });
+                    }
                     this.tab_by_page.insert(key, id);
                     cx.notify();
                 }) else {
@@ -581,6 +700,16 @@ impl Render for SettingsView {
         let port_status_visible =
             active.is_some_and(|page| page.key == "bt" && self.active_tab_id(page) == "connection");
         self.sync_port_status_poll(port_status_visible, cx);
+        let doctor_visible = active.is_some_and(|page| page.key == "doctor");
+        if doctor_visible != self.store.read(cx).download_diag.visible {
+            self.store.update(cx, |store, cx| {
+                if doctor_visible {
+                    store.open_download_diagnostics(None, cx);
+                } else {
+                    store.close_download_diagnostics(cx);
+                }
+            });
+        }
 
         // 外壳不铺内容面（`content_paints_panes`）：侧栏 chrome、内容面各自着色一次。
         v_flex()

@@ -27,6 +27,7 @@ mod cloud_theme_dialog;
 mod cloud_theme_share;
 pub(crate) mod doctor;
 pub(crate) mod download;
+mod drop_folder;
 pub(crate) mod ed2k;
 mod ed2k_probe;
 mod font_family;

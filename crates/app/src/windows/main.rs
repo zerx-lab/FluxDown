@@ -122,6 +122,11 @@ fn open_with(
             watch_import_suspension(&client, &downloads, cx);
             let rss_port = Arc::new(AgentRssPort::new(client.clone()));
             let rss = cx.new(|cx| RssView::new(translator.clone(), rss_port, window, cx));
+            #[cfg(target_os = "macos")]
+            cx.subscribe(&rss, |_, event: &fluxdown_ui_rss::RssDiagnosis, cx| {
+                crate::windows::settings::reveal_rss_diagnosis(cx, event);
+            })
+            .detach();
             let assistant_port = Arc::new(AgentAssistantPort::new(client.clone()));
             let assistant = cx.new(|cx| {
                 AssistantView::new(
@@ -388,6 +393,9 @@ fn open_with(
                     })),
                     open_task_window: Some(Rc::new(|task_id, _, cx| {
                         crate::windows::task_detail::open(cx, task_id);
+                    })),
+                    open_download_diagnostics: Some(Rc::new(|task_id, _, cx| {
+                        crate::windows::settings::reveal_download_diagnostics(cx, task_id);
                     })),
                     open_group_window: Some(Rc::new(|group_id, _, cx| {
                         crate::windows::group_detail::open(cx, group_id);

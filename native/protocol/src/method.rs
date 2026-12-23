@@ -144,6 +144,11 @@ pub const DAEMON_GROUP_PAUSE: &str = "daemon.group.pause";
 pub const DAEMON_GROUP_RESUME: &str = "daemon.group.resume";
 pub const DAEMON_GROUP_DELETE: &str = "daemon.group.delete";
 
+pub const DAEMON_DROP_FOLDER_STATUS: &str = "daemon.dropFolder.status";
+pub const DAEMON_DROP_FOLDER_CONFIGURE: &str = "daemon.dropFolder.configure";
+pub const DAEMON_DROP_FOLDER_RESCAN: &str = "daemon.dropFolder.rescan";
+pub const DAEMON_DROP_FOLDER_RETRY: &str = "daemon.dropFolder.retry";
+
 pub const DAEMON_CONFIG_GET: &str = "daemon.config.get";
 pub const DAEMON_CONFIG_PATCH: &str = "daemon.config.patch";
 /// `ThrottleOverrideParams`：设置 / 清除纯内存临时限速上限（不写 `config` 表，断连自动清除）。
@@ -174,16 +179,25 @@ pub const DAEMON_NET_INTERFACES: &str = "daemon.net.interfaces";
 pub const DAEMON_NET_MEASURE_ROUTES: &str = "daemon.net.measureRoutes";
 
 pub const DAEMON_RSS_LIST_SOURCES: &str = "daemon.rss.listSources";
+/// Preview, import or export portable subscription settings without local authority.
+pub const DAEMON_RSS_TRANSFER: &str = "daemon.rss.transfer";
+/// Internal agent projection of device-local subscription category rules.
+pub const DAEMON_RSS_CATEGORY_ROUTE: &str = "daemon.rss.categoryRoute";
 pub const DAEMON_RSS_GET_ITEMS: &str = "daemon.rss.getItems";
 pub const DAEMON_RSS_GET_IMAGE: &str = "daemon.rss.getImage";
 pub const DAEMON_RSS_CREATE_SOURCE: &str = "daemon.rss.createSource";
 pub const DAEMON_RSS_UPDATE_SOURCE: &str = "daemon.rss.updateSource";
 /// `{ sourceIds: [...] }`：按完整 ID 列表原子替换侧栏顺序。
 pub const DAEMON_RSS_REORDER_SOURCES: &str = "daemon.rss.reorderSources";
+pub const DAEMON_RSS_DISABLE_SOURCE: &str = "daemon.rss.disableSource";
 pub const DAEMON_RSS_DELETE_SOURCE: &str = "daemon.rss.deleteSource";
 pub const DAEMON_RSS_REFRESH_SOURCE: &str = "daemon.rss.refreshSource";
 pub const DAEMON_RSS_ITEM_ACTION: &str = "daemon.rss.itemAction";
 pub const DAEMON_RSS_VALIDATE: &str = "daemon.rss.validate";
+pub const AGENT_SUBSCRIPTION_FOLDERS: &str = "agent.subscription.folders";
+pub const AGENT_SUBSCRIPTION_AUTHORIZE: &str = "agent.subscription.authorize";
+pub const AGENT_SUBSCRIPTION_REVOKE: &str = "agent.subscription.revoke";
+pub const AGENT_SUBSCRIPTION_CREDENTIAL: &str = "agent.subscription.credential";
 /// 剪贴板识别用的只读链接探测：daemon 以全局代理/UA 只发一次 HEAD（不发 GET），判定是否下载资源。
 pub const DAEMON_LINK_PROBE: &str = "daemon.link.probe";
 
@@ -309,6 +323,8 @@ pub const DAEMON_DIAGNOSTICS_PREPARE_LOG_EXPORT: &str = "daemon.diagnostics.prep
 /// Doctor 动态探测：在 daemon 进程内真实写入各下载目录 / 数据目录并运行外部组件，
 /// 验证下载链路实际拥有的权限（agent 只读配置判断不出 TCC、只读挂载、隔离属性等）。
 pub const DAEMON_DIAGNOSTICS_PROBE: &str = "daemon.diagnostics.probe";
+/// Local agent only: pin, consume or release a one-use directory check.
+pub const DAEMON_DIAGNOSTICS_DIRECTORY: &str = "daemon.diagnostics.directory";
 /// Doctor 修复：补上托管组件（daemon 数据目录内）缺失的执行权限并重新探测，返回 `ComponentProbeDto`。
 pub const DAEMON_DIAGNOSTICS_FIX_COMPONENT: &str = "daemon.diagnostics.fixComponent";
 pub const DAEMON_MIGRATION_LINK_EXPORT: &str = "daemon.migration.linkExport";
@@ -563,6 +579,10 @@ pub const AGENT_DIAGNOSTICS_RUN: &str = "agent.diagnostics.run";
 pub const AGENT_DIAGNOSTICS_REPAIR: &str = "agent.diagnostics.repair";
 pub const AGENT_DIAGNOSTICS_LOG_PATHS: &str = "agent.diagnostics.logPaths";
 pub const AGENT_DIAGNOSTICS_EXPORT_LOGS: &str = "agent.diagnostics.exportLogs";
+pub const AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT: &str = "agent.downloadDiagnostics.snapshot";
+pub const AGENT_DOWNLOAD_DIAGNOSTICS_PLAN: &str = "agent.downloadDiagnostics.plan";
+pub const AGENT_DOWNLOAD_DIAGNOSTICS_RUN: &str = "agent.downloadDiagnostics.run";
+pub const AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL: &str = "agent.downloadDiagnostics.cancel";
 /// 检查渠道最新版本：`{channel?}` → `UpdateStatusDto`（同时经 `UpdateChanged` 推送）。
 pub const AGENT_UPDATE_CHECK: &str = "agent.update.check";
 /// 后台下载并校验更新包（幂等）；不可一键更新时拒绝（`Unsupported`）。
@@ -596,6 +616,9 @@ pub const CAPABILITY_DAEMON_FILES: &str = "daemon.files";
 /// The host exposes `daemon.task.createFromTorrent`, directly or through the agent gateway.
 pub const CAPABILITY_DAEMON_CREATE_FROM_TORRENT: &str = "daemon.createFromTorrent";
 pub const CAPABILITY_AGENT_GATEWAY: &str = "agent.gateway";
+pub const CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS: &str = "agent.downloadDiagnostics";
+/// Subscription health and portable settings for an authorized server Web session.
+pub const CAPABILITY_AGENT_SUBSCRIPTION_TOOLS: &str = "agent.subscription.tools";
 pub const CAPABILITY_AGENT_AUTH: &str = "agent.auth";
 pub const CAPABILITY_AGENT_SYNC: &str = "agent.sync";
 pub const CAPABILITY_AGENT_REMOTE_TASKS: &str = "agent.remoteTasks";
@@ -695,6 +718,10 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_GROUP_PAUSE,
     DAEMON_GROUP_RESUME,
     DAEMON_GROUP_DELETE,
+    DAEMON_DROP_FOLDER_STATUS,
+    DAEMON_DROP_FOLDER_CONFIGURE,
+    DAEMON_DROP_FOLDER_RESCAN,
+    DAEMON_DROP_FOLDER_RETRY,
     DAEMON_CONFIG_GET,
     DAEMON_CONFIG_PATCH,
     DAEMON_THROTTLE_SET,
@@ -716,11 +743,14 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_FS_LIST,
     DAEMON_FS_DEFAULT_FILE_EXISTS,
     DAEMON_RSS_LIST_SOURCES,
+    DAEMON_RSS_TRANSFER,
+    DAEMON_RSS_CATEGORY_ROUTE,
     DAEMON_RSS_GET_ITEMS,
     DAEMON_RSS_GET_IMAGE,
     DAEMON_RSS_CREATE_SOURCE,
     DAEMON_RSS_UPDATE_SOURCE,
     DAEMON_RSS_REORDER_SOURCES,
+    DAEMON_RSS_DISABLE_SOURCE,
     DAEMON_RSS_DELETE_SOURCE,
     DAEMON_RSS_REFRESH_SOURCE,
     DAEMON_RSS_ITEM_ACTION,
@@ -794,6 +824,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_DIAGNOSTICS_DESCRIBE,
     DAEMON_DIAGNOSTICS_PREPARE_LOG_EXPORT,
     DAEMON_DIAGNOSTICS_PROBE,
+    DAEMON_DIAGNOSTICS_DIRECTORY,
     DAEMON_DIAGNOSTICS_FIX_COMPONENT,
     DAEMON_MIGRATION_LINK_EXPORT,
     DAEMON_MIGRATION_LINK_ACK,
@@ -933,6 +964,10 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_PLATFORM_BROWSER_EXTENSION_STATUS,
     AGENT_PLATFORM_INSTALL_BROWSER_EXTENSION,
     AGENT_SOUND_PREVIEW,
+    AGENT_SUBSCRIPTION_FOLDERS,
+    AGENT_SUBSCRIPTION_AUTHORIZE,
+    AGENT_SUBSCRIPTION_REVOKE,
+    AGENT_SUBSCRIPTION_CREDENTIAL,
     AGENT_CAPTURE_SUBMIT,
     AGENT_CAPTURE_SUBMIT_TORRENT_FILE,
     AGENT_CAPTURE_LIST,
@@ -944,6 +979,10 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_DIAGNOSTICS_REPAIR,
     AGENT_DIAGNOSTICS_LOG_PATHS,
     AGENT_DIAGNOSTICS_EXPORT_LOGS,
+    AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT,
+    AGENT_DOWNLOAD_DIAGNOSTICS_PLAN,
+    AGENT_DOWNLOAD_DIAGNOSTICS_RUN,
+    AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL,
     AGENT_UPDATE_CHECK,
     AGENT_UPDATE_DOWNLOAD,
     AGENT_UPDATE_INSTALL,
@@ -957,6 +996,10 @@ pub const ALL_METHODS: &[&str] = &[
 /// 会等待网络、下载或外部 IO 的 daemon 方法。daemon 对这些方法按请求并发处理，
 /// agent 网关也把它们放到独立于普通 daemon 命令的通道，避免长耗时调用堵住暂停/恢复/设置写入。
 pub const SLOW_DAEMON_METHODS: &[&str] = &[
+    DAEMON_DROP_FOLDER_STATUS,
+    DAEMON_DROP_FOLDER_CONFIGURE,
+    DAEMON_DROP_FOLDER_RESCAN,
+    DAEMON_DROP_FOLDER_RETRY,
     DAEMON_RSS_GET_IMAGE,
     DAEMON_COMPONENT_LIST_VERSIONS,
     DAEMON_COMPONENT_INSTALL,
@@ -974,6 +1017,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_PLUGIN_PAGE_INVOKE,
     DAEMON_GROUP_RESOLVE_PREVIEW,
     DAEMON_RSS_VALIDATE,
+    AGENT_SUBSCRIPTION_CREDENTIAL,
     DAEMON_LINK_PROBE,
     DAEMON_CONFIG_PROXY_TEST,
     DAEMON_CONFIG_PROXY_ROUTE,
@@ -989,6 +1033,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_FS_LIST,
     DAEMON_FS_DEFAULT_FILE_EXISTS,
     DAEMON_DIAGNOSTICS_PROBE,
+    DAEMON_DIAGNOSTICS_DIRECTORY,
     DAEMON_DIAGNOSTICS_FIX_COMPONENT,
     DAEMON_TASK_VERIFY,
     DAEMON_TASK_HASH,
@@ -1017,6 +1062,7 @@ pub const CANCELLABLE_DAEMON_METHODS: &[&str] = &[
     DAEMON_LINK_PROBE,
     DAEMON_CONFIG_PROXY_TEST,
     DAEMON_DIAGNOSTICS_PROBE,
+    DAEMON_DIAGNOSTICS_DIRECTORY,
 ];
 
 /// 是否属于 [`CANCELLABLE_DAEMON_METHODS`]。

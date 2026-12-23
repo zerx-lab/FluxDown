@@ -14,7 +14,13 @@ pub mod cloud_theme;
 pub mod coalesce;
 pub mod daemon;
 pub mod daemon_config;
+pub mod drop_folder;
+pub use drop_folder::{
+    DropFolderConfigure, DropFolderQuery, DropFolderRejection, DropFolderResult, DropFolderRetry,
+    DropFolderStatus,
+};
 mod digest;
+pub mod download_diagnostics;
 pub mod error;
 pub mod event;
 #[path = "../../file_name.rs"]
@@ -173,11 +179,11 @@ pub use daemon::{
     QueueOrderEntryDto, QueuePositionDto, QueueScheduleRequest, RenameTaskRequest,
     ReorderQueueRequest, RequestBody, ResolvePreviewRequest, ResolvePreviewResponse,
     ResolveSourceResponse, ResolveSourceUnsupported, ResolveVariantOptionDto, ResultMessage,
-    RssItemActionRequest, RssItemDto, RssSourceDto, RssValidateRequest, RssValidateResponse,
-    SELECTION_NO_DEADLINE, SeedLocalResultDto, SegmentDetailDto, SelectionKind, SelectionOutcome,
-    SelectionRequestDto, SelectionResolutionDto, SetPluginEnabledRequest,
-    SetTaskPiecePickingParams, SetTaskProxyParams, SetTaskSegmentsParams, SettingFieldDto,
-    SettingOptionDto, SetupRequest, SetupStatusResponse, SiteAuthCredentialDto,
+    RssFeedCandidate, RssItemActionRequest, RssItemDto, RssSourceDto, RssValidateRequest,
+    RssValidateResponse, SELECTION_NO_DEADLINE, SeedLocalResultDto, SegmentDetailDto,
+    SelectionKind, SelectionOutcome, SelectionRequestDto, SelectionResolutionDto,
+    SetPluginEnabledRequest, SetTaskPiecePickingParams, SetTaskProxyParams, SetTaskSegmentsParams,
+    SettingFieldDto, SettingOptionDto, SetupRequest, SetupStatusResponse, SiteAuthCredentialDto,
     SiteAuthDeleteParams, SiteAuthEntryDto, SiteAuthGetParams, SiteAuthMatchParams,
     SiteAuthSaveRequest, StatsResponse, StorageProbeDto, StorageProbeFailure, StorageProbeRole,
     StorageProbeTarget, SystemProxyDto, TaskCreatePreflightParams, TaskCreatePreflightResult,

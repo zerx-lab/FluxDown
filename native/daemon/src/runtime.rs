@@ -312,6 +312,18 @@ pub async fn run_with(
     .with_demo_url(process_config.demo_url.clone());
     #[cfg(feature = "bt")]
     let service = service.with_bt_guard(service_bt_guard);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let service = {
+        let mut service = service;
+        if ready.is_none() && process_config.demo_url.is_none() {
+            service.drop_folder = Some(crate::drop_folder::Controller::new(
+                actor.clone(),
+                data_dir.clone(),
+                cancel.clone(),
+            ));
+        }
+        service
+    };
     let service = Arc::new(service);
     service
         .initialize_dynamic_projection()
@@ -347,9 +359,13 @@ pub async fn run_with(
         tracing::debug!("daemon embedder dropped the ready receiver before startup completed");
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(controller) = &service.drop_folder {
+        controller.start().await;
+    }
     let sweep_task = spawn_blob_sweeper(blobs.clone(), cancel.clone());
     let mut lease_task = spawn_lease_monitor(lease_guard, cancel.clone());
-    let serve_fut = serve(listener, service, token, cancel.clone());
+    let serve_fut = serve(listener, service.clone(), token, cancel.clone());
     tokio::pin!(serve_fut);
     // actor 任务一旦意外结束，daemon 只剩只读快照可用（写操作全部 Unavailable）；
     // 此时主动退出，交给上层 supervisor 重拉进程。
@@ -403,6 +419,12 @@ pub async fn run_with(
             };
             if let Some(error) = error {
                 lease_lost = true;
+                actor_task.abort();
+                if let Some(progress_task) = &progress_task {
+                    progress_task.abort();
+                }
+                startup_maintenance_task.abort();
+                sweep_task.abort();
                 cancel.cancel();
                 if let Err(serve_error) = serve_fut.await {
                     tracing::error!(%serve_error, "daemon control plane shutdown failed after lease loss");
@@ -413,14 +435,12 @@ pub async fn run_with(
             }
         }
     };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(controller) = &service.drop_folder {
+        controller.stop().await;
+    }
     if lease_lost {
         // 租约已丢失，不再执行会写库的常规收尾；仍回收任务，区分主动取消和 panic。
-        actor_task.abort();
-        if let Some(progress_task) = &progress_task {
-            progress_task.abort();
-        }
-        startup_maintenance_task.abort();
-        sweep_task.abort();
         if !actor_finished {
             match actor_task.await {
                 Ok(()) => {}
@@ -631,6 +651,23 @@ impl DaemonProcessLease {
         }
     }
 }
+#[cfg(target_os = "linux")]
+pub async fn subscription_folder_command(
+    args: &[String],
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let config = DaemonConfig::from_env()?;
+    if config.demo_url.is_some() {
+        return Err("subscription administration is unavailable in demo mode".into());
+    }
+    let data = fluxdown_engine::data_dir::resolve_data_dir(config.data_dir_override.as_deref())?;
+    let _lease =
+        DaemonProcessLease::acquire(&data)?.ok_or("stop fluxdownd before changing grants")?;
+    let (db, _guard) = open_database(&config, &data).await?;
+    let result = db.administer_subscription_folders(&data, args).await;
+    db.close().await;
+    Ok(result?)
+}
+
 async fn open_database(
     config: &DaemonConfig,
     data_dir: &std::path::Path,
