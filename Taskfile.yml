@@ -15,6 +15,12 @@ tasks:
     cmds:
       - bun scripts/check-ci-paths.ts
 
+  check:engine-layers:
+    desc: "检查引擎模块分层，存量反向依赖只减不增"
+    cmds:
+      - bun test scripts/check-engine-layers.test.ts
+      - bun scripts/check-engine-layers.ts
+
   sync:cnb:
     desc: "手动把 GitHub Release 同步到 CNB；默认最新正式版，指定版本用 -- vX.Y.Z[-rc.N]。令牌取 CNB_TOKEN 或 ~/.config/cnb/token"
     cmds:
