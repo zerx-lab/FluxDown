@@ -32,6 +32,7 @@ export default {
     updatedAt: (rel: string) => `Synced ${rel}`,
     cacheHint: "Cached for fast loading",
     viewGithub: "GitHub",
+    viewRoom: "See it as a 3D room",
   },
   kpi: {
     commitsLabel: "Commits (30d)",

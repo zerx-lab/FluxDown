@@ -1,0 +1,153 @@
+---
+/**
+ * 首页「开发者的房间」分区:通栏暗色画面,紧接工作看板横幅。
+ * 只有一张截图与深度图做视差(见 components/room/parallax.ts),3D 引擎与素材只在 /room 加载。
+ */
+import { ArrowRight } from "lucide-react";
+import depth from "@/components/room/poster-depth.webp";
+import poster from "@/components/room/poster.webp";
+import { room } from "@/i18n/messages/room";
+import { href } from "@/i18n/routing";
+import type { Lang } from "@/i18n/config";
+
+interface Props {
+  lang: Lang;
+}
+const { lang } = Astro.props;
+const t = room[lang];
+const titleHtml = t.title.replace(/<em>(.*?)<\/em>/g, '<span class="serif">$1</span>');
+---
+
+<section class="room-teaser" data-room-teaser data-depth={depth.src} data-moods={JSON.stringify(t.mood)}>
+  <img src={poster.src} alt="" width={poster.width} height={poster.height} loading="lazy" decoding="async" />
+  <canvas aria-hidden="true"></canvas>
+  <a href={href("/room", lang)} class="room-teaser-link" aria-label={t.enter}></a>
+  <div class="room-teaser-copy">
+    <p class="room-teaser-live" data-room-live hidden></p>
+    <h2 set:html={titleHtml} />
+    <p>{t.lede}</p>
+    <span class="room-teaser-cta">{t.enter}<ArrowRight size={17} strokeWidth={1.9} aria-hidden /></span>
+  </div>
+</section>
+
+<script>
+  import { mountParallax } from "@/components/room/parallax";
+  import { withBase } from "@/lib/base";
+  import { roomAt, type RoomPayload } from "@/lib/room";
+
+  const host = document.querySelector<HTMLElement>("[data-room-teaser]");
+  const canvas = host?.querySelector("canvas");
+  const image = host?.querySelector("img");
+  const live = host?.querySelector<HTMLElement>("[data-room-live]");
+  if (host && canvas && image && live) {
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry.isIntersecting) return;
+        observer.disconnect();
+        mountParallax(host, canvas, image.src, host.dataset.depth ?? "").catch((error: unknown) => console.error("[room] parallax", error));
+        fetch(withBase("/api/room"))
+          .then(async (response) => {
+            if (!response.ok) return;
+            const payload: RoomPayload = await response.json();
+            const moods: Record<string, string> = JSON.parse(host.dataset.moods ?? "{}");
+            live.textContent = moods[roomAt(payload, Date.now(), true).mood] ?? "";
+            live.hidden = live.textContent === "";
+          })
+          .catch((error: unknown) => console.error("[room] status", error));
+      },
+      { rootMargin: "300px" },
+    );
+    observer.observe(host);
+  }
+</script>
+
+<style>
+  /* 固定暗色:画面是夜里的屋子,不随站点主题变化 */
+  .room-teaser {
+    position: relative;
+    display: grid;
+    align-items: end;
+    min-block-size: min(92svh, 1000px);
+    overflow: hidden;
+    background: #070611;
+    color: oklch(0.96 0.005 260);
+  }
+  .room-teaser :is(img, canvas) {
+    position: absolute;
+    inset: 0;
+    inline-size: 100%;
+    block-size: 100%;
+    object-fit: cover;
+  }
+  .room-teaser canvas {
+    opacity: 0;
+    transition: opacity 600ms;
+  }
+  .room-teaser canvas[data-ready] {
+    opacity: 1;
+  }
+  .room-teaser::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(to top, #070611 2%, oklch(0.13 0.045 285 / 0.74) 24%, transparent 56%);
+    pointer-events: none;
+  }
+  .room-teaser-link {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+  }
+  .room-teaser-link:focus-visible {
+    outline-offset: -4px;
+  }
+  .room-teaser-copy {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    justify-items: start;
+    gap: 14px;
+    inline-size: min(100%, var(--frame));
+    margin-inline: auto;
+    padding: 0 clamp(16px, 4vw, 56px) clamp(32px, 5vw, 64px);
+  }
+  .room-teaser-copy h2 {
+    max-inline-size: 18ch;
+    font-size: clamp(36px, 5.4vw, 76px);
+    font-weight: 600;
+    letter-spacing: -0.035em;
+    line-height: 1.04;
+    text-wrap: balance;
+  }
+  .room-teaser-copy > p:not(.room-teaser-live) {
+    max-inline-size: 56ch;
+    font-size: 16px;
+    line-height: 1.6;
+    color: oklch(0.8 0.01 260);
+  }
+  .room-teaser-live {
+    font-weight: 550;
+    color: oklch(0.84 0.13 75);
+  }
+  .room-teaser-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    margin-block-start: 10px;
+    padding: 13px 20px;
+    border-radius: 11px;
+    background: oklch(0.96 0.005 260);
+    color: #0a0b0e;
+    font-weight: 580;
+    transition: background-color 160ms;
+  }
+  .room-teaser:hover .room-teaser-cta {
+    background: #fff;
+  }
+  .room-teaser-cta :global(svg) {
+    transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .room-teaser:hover .room-teaser-cta :global(svg) {
+    transform: translateX(4px);
+  }
+</style>

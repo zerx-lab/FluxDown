@@ -33,6 +33,7 @@ export const activity = defineMessages("activity", {
       updatedAt: (rel: string) => `Synced ${rel}`,
       cacheHint: "Cached for fast loading",
       viewGithub: "GitHub",
+      viewRoom: "See it as a 3D room",
     },
     kpi: {
       commitsLabel: "Commits (30d)",
@@ -134,6 +135,7 @@ export const activity = defineMessages("activity", {
       updatedAt: (rel: string) => `${rel}更新`,
       cacheHint: "已启用缓存加速",
       viewGithub: "查看仓库",
+      viewRoom: "去 3D 房间看",
     },
     kpi: {
       commitsLabel: "近 30 天提交",

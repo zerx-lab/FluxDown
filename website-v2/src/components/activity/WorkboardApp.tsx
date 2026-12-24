@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { activity } from "@/i18n/messages/activity";
 import type { Lang } from "@/i18n/config";
+import { href } from "@/i18n/routing";
 import { withBase } from "@/lib/base";
 import {
   formatCompactNumber,
@@ -834,6 +835,10 @@ export default function WorkboardApp({ lang }: Props) {
         >
           <span>{t.metaBar.viewGithub}</span>
           <ArrowUpRight size={12} aria-hidden />
+        </a>
+        <span aria-hidden="true">·</span>
+        <a href={href("/room", lang)} className="wb-foot-link">
+          <span>{t.metaBar.viewRoom}</span>
         </a>
       </footer>
     </div>

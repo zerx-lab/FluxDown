@@ -91,6 +91,7 @@ node dist/server/entry.mjs
 | `src/pages/docs/` | 文档（`/docs/<lang>/…`，内容在 `src/content/docs/<lang>`） |
 | `src/pages/api/` | 后端接口（release / download / plugins / pay …，桌面客户端依赖其中部分，契约不随 UI 变动） |
 | `src/components/home/` | 首页分区；`AppReplica.astro` + `app-demo.ts` 是 GPUI 客户端的 DOM 复刻与脚本化演示，`segment-sim.ts` 是动态分段模拟；`flux-field.ts`（首屏数据流粒子，几何与线稿共用 `hero-geometry.ts`）与 `neural-sphere.ts`（收尾 CTA 神经点云球）是两个粒子场景 |
+| `src/components/room/` | 「开发者的房间」（`/room` 与首页分区）：主仓 GitHub 数据的实时 3D 空间。`lib/room.ts::roomAt` 把 `/api/room` 快照变成任意时刻的一帧（实时与 30 天回放同一路径）；`engine/world.ts` 是不碰 DOM 事件的场景，`engine/stage.ts` 管镜头、输入与渲染循环；three.js 与素材（`assets/`，来源见其中 `CREDITS.md`）只在 `/room` 动态加载，首页分区用 `poster.webp` 加深度图做视差。画风是赛璐珞动画（分阶受光、深度墨线、手绘化贴图），人物、猫与屋子同一套着色。静态表面的光照是离线烘焙的，改家具位置要重新烘焙。`poster*.webp` 与 `public/room/og.png` 由场景离屏渲染得到，改外观后要重出 |
 
 ## 语言
 

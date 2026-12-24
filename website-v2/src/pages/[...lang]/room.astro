@@ -1,0 +1,84 @@
+---
+/** 「开发者的房间」:整屏的 3D 屋子,由公开仓库实时驱动(数据 /api/room,画面 components/room/engine)。 */
+import { readdirSync, statSync } from "node:fs";
+import Layout from "@/layouts/Layout.astro";
+import RoomApp from "@/components/room/RoomApp";
+import RoomStyles from "@/components/room/RoomStyles.astro";
+import poster from "@/components/room/poster.webp";
+import { room } from "@/i18n/messages/room";
+import { langStaticPaths, resolveLang, href } from "@/i18n/routing";
+import { SITE_ORIGIN, SITE_URL } from "@/lib/seo";
+
+export const getStaticPaths = langStaticPaths;
+const lang = resolveLang(Astro.params.lang);
+const t = room[lang];
+// 本页在构建期预渲染,直接量源文件;asset-source.ts 加载的正是这些
+const ASSETS = "src/components/room/assets";
+const assetBytes = readdirSync(ASSETS)
+  .filter((name) => /\.(glb|webp)$/.test(name))
+  .reduce((sum, name) => sum + statSync(`${ASSETS}/${name}`).size, 0);
+const titleHtml = t.title.replace(/<em>(.*?)<\/em>/g, '<span class="serif">$1</span>');
+const jsonLdNodes = [
+  {
+    "@type": "BreadcrumbList",
+    itemListElement: [
+      { "@type": "ListItem", position: 1, name: "FluxDown", item: `${SITE_ORIGIN}${href("/", lang)}` },
+      { "@type": "ListItem", position: 2, name: t.meta.title, item: `${SITE_ORIGIN}${href("/room", lang)}` },
+    ],
+  },
+];
+---
+
+<Layout lang={lang} title={t.meta.title} description={t.meta.description} ogImage={`${SITE_URL}/room/og.png`} jsonLdNodes={jsonLdNodes} chrome={false}>
+  <RoomStyles />
+  <RoomApp client:load lang={lang} poster={poster.src} assetBytes={assetBytes}>
+    <div class="room-intro">
+      <h1 set:html={titleHtml} />
+      <p>{t.lede}</p>
+    </div>
+  </RoomApp>
+</Layout>
+
+<style>
+  /* 灯亮之前的开场白;屋子出现后让位。落在 RoomStyles 里 `.room-ui` 网格的中间一行,加载条变高时跟着上移 */
+  .room-intro {
+    grid-row: 2;
+    grid-column: 1;
+    align-self: end;
+    margin: 0 clamp(14px, 2vw, 28px) max(24px, env(safe-area-inset-bottom));
+    transition:
+      opacity 700ms,
+      visibility 700ms;
+  }
+  .room-intro h1 {
+    max-inline-size: 16ch;
+    font-size: clamp(38px, 6.4cqi, 92px);
+    font-weight: 600;
+    letter-spacing: -0.035em;
+    line-height: 1.02;
+    text-wrap: balance;
+  }
+  .room-intro p {
+    max-inline-size: 52ch;
+    margin-block-start: 18px;
+    font-size: clamp(15px, 1.2vw, 18px);
+    line-height: 1.55;
+    color: oklch(0.8 0.01 260);
+  }
+  :global(.room[data-ready]) .room-intro {
+    opacity: 0;
+    visibility: hidden;
+  }
+  /* 清单成了底部抽屉时,上面剩下的地方放不下开场白 */
+  @media (max-width: 680px) {
+    :global(.room[data-panel]) .room-intro {
+      visibility: hidden;
+      transition: none;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .room-intro {
+      transition: none;
+    }
+  }
+</style>

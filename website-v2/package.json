@@ -31,11 +31,13 @@
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
     "tailwind-merge": "^3.4.0",
-    "tailwindcss": "^4.1.18"
+    "tailwindcss": "^4.1.18",
+    "three": "^0.188.0"
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.9",
     "@types/nodemailer": "^7.0.10",
+    "@types/three": "^0.188.0",
     "typescript": "^5.9.0"
   }
 }
