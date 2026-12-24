@@ -8,52 +8,31 @@
  */
 
 import type { APIRoute } from "astro";
-import { graphql } from "@octokit/graphql";
 import { GITHUB_TOKEN, GITHUB_REPO } from "astro:env/server";
 import { MAIN_REPO } from "@/lib/ecosystem";
+import { createSwr } from "@/lib/api-cache";
+import { fetchActiveRuns, fetchRecentCommits, gql, type RepoSlug } from "@/lib/github-repo";
 import {
   ACTIVITY_TIMEZONE,
   ACTIVITY_WINDOW_DAYS,
   aggregateCommits,
   computeRunDurationSec,
-  isBotAuthor,
   pickPrimaryAuthor,
   summarizeActionRuns,
   type ActionRunItem,
   type ActivityPayload,
   type CheckState,
-  type CommitEntry,
   type PullRequestItem,
 } from "@/lib/activity";
 
 export const prerender = false;
 
-const FRESH_TTL_MS = 10 * 60 * 1000; // 10 分钟新鲜期
-const STALE_TTL_MS = 60 * 60 * 1000; // 60 分钟内可先返旧值再后台刷新
 const REFRESH_COOLDOWN_MS = 60 * 1000;
-const MAX_COMMIT_PAGES = 10;
 const RECENT_COMMITS_LIMIT = 24;
 
-let cachedPayload: { data: ActivityPayload; savedAt: number } | null = null;
 let lastForceRefreshAt = 0;
-let inflight: Promise<ActivityPayload> | null = null;
 
 // ── GraphQL 响应类型 ──
-
-interface GqlCommitNode {
-  oid: string;
-  abbreviatedOid: string;
-  messageHeadline: string;
-  committedDate: string;
-  additions: number;
-  deletions: number;
-  changedFilesIfAvailable: number | null;
-  url: string;
-  author: {
-    name: string | null;
-    user: { login: string; avatarUrl: string } | null;
-  } | null;
-}
 
 interface GqlPrNode {
   number: number;
@@ -81,15 +60,7 @@ interface GqlWorkboardResponse {
     url: string;
     stargazerCount: number;
     openIssues: { totalCount: number };
-    defaultBranchRef: {
-      name: string;
-      target: {
-        history: {
-          pageInfo: { hasNextPage: boolean; endCursor: string | null };
-          nodes: GqlCommitNode[];
-        };
-      };
-    } | null;
+    defaultBranchRef: { name: string } | null;
     openPrs: {
       totalCount: number;
       nodes: GqlPrNode[];
@@ -100,38 +71,8 @@ interface GqlWorkboardResponse {
   } | null;
 }
 
-interface GqlMoreCommitsResponse {
-  repository: {
-    defaultBranchRef: {
-      target: {
-        history: {
-          pageInfo: { hasNextPage: boolean; endCursor: string | null };
-          nodes: GqlCommitNode[];
-        };
-      };
-    } | null;
-  } | null;
-}
-
-interface RestWorkflowRun {
-  id: number;
-  name: string | null;
-  display_title: string | null;
-  head_branch: string | null;
-  head_sha: string;
-  event: string;
-  status: string | null;
-  conclusion: string | null;
-  created_at: string;
-  updated_at: string;
-  run_started_at: string | null;
-  html_url: string;
-  run_number: number;
-  actor: { login: string; avatar_url: string } | null;
-}
-
 const QUERY_WORKBOARD = `
-  query Workboard($owner: String!, $name: String!, $since: GitTimestamp!) {
+  query Workboard($owner: String!, $name: String!) {
     repository(owner: $owner, name: $name) {
       nameWithOwner
       url
@@ -141,33 +82,6 @@ const QUERY_WORKBOARD = `
       }
       defaultBranchRef {
         name
-        target {
-          ... on Commit {
-            history(first: 100, since: $since) {
-              pageInfo {
-                hasNextPage
-                endCursor
-              }
-              nodes {
-                oid
-                abbreviatedOid
-                messageHeadline
-                committedDate
-                additions
-                deletions
-                changedFilesIfAvailable
-                url
-                author {
-                  name
-                  user {
-                    login
-                    avatarUrl
-                  }
-                }
-              }
-            }
-          }
-        }
       }
       openPrs: pullRequests(
         states: [OPEN]
@@ -243,48 +157,7 @@ const QUERY_WORKBOARD = `
   }
 `;
 
-const QUERY_MORE_COMMITS = `
-  query WorkboardMoreCommits(
-    $owner: String!
-    $name: String!
-    $since: GitTimestamp!
-    $after: String!
-  ) {
-    repository(owner: $owner, name: $name) {
-      defaultBranchRef {
-        target {
-          ... on Commit {
-            history(first: 100, since: $since, after: $after) {
-              pageInfo {
-                hasNextPage
-                endCursor
-              }
-              nodes {
-                oid
-                abbreviatedOid
-                messageHeadline
-                committedDate
-                additions
-                deletions
-                changedFilesIfAvailable
-                url
-                author {
-                  name
-                  user {
-                    login
-                    avatarUrl
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-`;
-
-function parseRepoSlug(): { owner: string; name: string } {
+function parseRepoSlug(): RepoSlug {
   const raw = (GITHUB_REPO && GITHUB_REPO !== "user/x_down" ? GITHUB_REPO : MAIN_REPO).trim();
   const [owner, name] = raw.split("/");
   if (!owner || !name) {
@@ -292,25 +165,6 @@ function parseRepoSlug(): { owner: string; name: string } {
     return { owner: fallbackOwner, name: fallbackName };
   }
   return { owner, name };
-}
-
-function mapCommitNode(node: GqlCommitNode): CommitEntry {
-  const authorLogin = node.author?.user?.login ?? null;
-  const authorName = node.author?.name?.trim() || authorLogin || "Unknown";
-  return {
-    oid: node.oid,
-    shortOid: node.abbreviatedOid,
-    headline: node.messageHeadline,
-    committedDate: node.committedDate,
-    additions: node.additions ?? 0,
-    deletions: node.deletions ?? 0,
-    changedFiles: node.changedFilesIfAvailable ?? 0,
-    url: node.url,
-    authorLogin,
-    authorName,
-    authorAvatarUrl: node.author?.user?.avatarUrl ?? null,
-    isBot: isBotAuthor(authorLogin, authorName),
-  };
 }
 
 function normalizeCheckState(raw: string | null | undefined): CheckState {
@@ -350,32 +204,11 @@ function mapPrNode(node: GqlPrNode, state: "OPEN" | "MERGED"): PullRequestItem {
 }
 
 async function fetchActiveActionRuns(
-  owner: string,
-  name: string,
+  repo: RepoSlug,
   nowMs: number,
 ): Promise<{ available: boolean; runs: ActionRunItem[] }> {
   try {
-    const res = await fetch(
-      `https://api.github.com/repos/${owner}/${name}/actions/runs?per_page=20`,
-      {
-        headers: {
-          Authorization: `Bearer ${GITHUB_TOKEN}`,
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-        },
-        signal: AbortSignal.timeout(10_000),
-      },
-    );
-    if (!res.ok) {
-      return { available: false, runs: [] };
-    }
-    const json = (await res.json()) as { workflow_runs?: RestWorkflowRun[] };
-    const runs: ActionRunItem[] = (json.workflow_runs ?? [])
-      .filter((r) => {
-        const s = r.status ?? "";
-        return s === "in_progress" || s === "queued" || s === "waiting" || s === "pending";
-      })
-      .map((r) => {
+    const runs: ActionRunItem[] = (await fetchActiveRuns(repo)).map((r) => {
         const status = r.status ?? "in_progress";
         return {
           id: r.id,
@@ -405,49 +238,18 @@ async function fetchActiveActionRuns(
 async function loadWorkboard(): Promise<ActivityPayload> {
   const now = new Date();
   const nowMs = now.getTime();
-  const since = new Date(nowMs - (ACTIVITY_WINDOW_DAYS + 1) * 86_400_000).toISOString();
-  const { owner, name } = parseRepoSlug();
+  const slug = parseRepoSlug();
 
-  const gql = graphql.defaults({
-    headers: {
-      authorization: `bearer ${GITHUB_TOKEN}`,
-    },
-  });
-
-  const [primary, actionsRes] = await Promise.all([
-    gql<GqlWorkboardResponse>(QUERY_WORKBOARD, { owner, name, since }),
-    fetchActiveActionRuns(owner, name, nowMs),
+  const [primary, actionsRes, allCommits] = await Promise.all([
+    gql<GqlWorkboardResponse>(QUERY_WORKBOARD, { ...slug }),
+    fetchActiveActionRuns(slug, nowMs),
+    fetchRecentCommits(slug, true, nowMs),
   ]);
 
   const repo = primary.repository;
   if (!repo) {
-    throw new Error(`Repository ${owner}/${name} not found`);
+    throw new Error(`Repository ${slug.owner}/${slug.name} not found`);
   }
-
-  const allCommitNodes: GqlCommitNode[] = [];
-  const firstHistory = repo.defaultBranchRef?.target?.history;
-  if (firstHistory) {
-    allCommitNodes.push(...firstHistory.nodes);
-    let hasNext = firstHistory.pageInfo.hasNextPage;
-    let cursor = firstHistory.pageInfo.endCursor;
-    let page = 1;
-    while (hasNext && cursor && page < MAX_COMMIT_PAGES) {
-      const next = await gql<GqlMoreCommitsResponse>(QUERY_MORE_COMMITS, {
-        owner,
-        name,
-        since,
-        after: cursor,
-      });
-      const hist = next.repository?.defaultBranchRef?.target?.history;
-      if (!hist || hist.nodes.length === 0) break;
-      allCommitNodes.push(...hist.nodes);
-      hasNext = hist.pageInfo.hasNextPage;
-      cursor = hist.pageInfo.endCursor;
-      page += 1;
-    }
-  }
-
-  const allCommits = allCommitNodes.map(mapCommitNode);
   const humanCommits = allCommits.filter((c) => !c.isBot);
   const botCommitCount = allCommits.length - humanCommits.length;
 
@@ -498,17 +300,8 @@ async function loadWorkboard(): Promise<ActivityPayload> {
   };
 }
 
-function triggerFetch(): Promise<ActivityPayload> {
-  inflight ??= loadWorkboard()
-    .then((data) => {
-      cachedPayload = { data, savedAt: Date.now() };
-      return data;
-    })
-    .finally(() => {
-      inflight = null;
-    });
-  return inflight;
-}
+/** 10 分钟内直接命中，60 分钟内先返旧值再后台刷新 */
+const readWorkboard = createSwr(loadWorkboard, { freshMs: 10 * 60 * 1000, staleMs: 60 * 60 * 1000 });
 
 function jsonResponse(data: ActivityPayload, cacheState: "HIT" | "STALE" | "MISS"): Response {
   return new Response(JSON.stringify(data), {
@@ -533,27 +326,11 @@ export const GET: APIRoute = async ({ url }) => {
   const wantsRefresh = url.searchParams.get("refresh") === "1";
   const allowBypass = wantsRefresh && nowMs - lastForceRefreshAt >= REFRESH_COOLDOWN_MS;
 
-  if (!allowBypass && cachedPayload) {
-    const age = nowMs - cachedPayload.savedAt;
-    if (age <= FRESH_TTL_MS) {
-      return jsonResponse(cachedPayload.data, "HIT");
-    }
-    if (age <= STALE_TTL_MS) {
-      // 立即返回旧缓存，后台静默更新
-      void triggerFetch().catch(() => {});
-      return jsonResponse(cachedPayload.data, "STALE");
-    }
-  }
-
   try {
-    const data = await triggerFetch();
+    const { data, state } = await readWorkboard(allowBypass);
     if (allowBypass) lastForceRefreshAt = Date.now();
-    return jsonResponse(data, "MISS");
+    return jsonResponse(data, state);
   } catch (err) {
-    // 远端临时失败时若有旧缓存则优雅降级返回
-    if (cachedPayload) {
-      return jsonResponse(cachedPayload.data, "STALE");
-    }
     const message = err instanceof Error ? err.message : "Failed to load GitHub activity";
     return new Response(JSON.stringify({ error: message }), {
       status: 502,
