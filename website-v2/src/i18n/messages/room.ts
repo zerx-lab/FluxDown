@@ -121,9 +121,13 @@ export const room = defineMessages("room", {
       pendant: "Ceiling lamp",
       strip: "Change the color",
       curtain: "Curtain",
-      plant: "Needs water",
       boombox: "Sound",
       window: "Go to the window",
+    },
+    plant: {
+      thirsty: "Needs water",
+      drinking: "Glug, glug",
+      full: "Much better",
     },
     card: {
       issue: (when: string, comments: number) => (comments === 0 ? `Opened ${when}` : `Opened ${when} · ${comments} comments`),
@@ -258,9 +262,13 @@ export const room = defineMessages("room", {
       pendant: "吊灯",
       strip: "换个颜色",
       curtain: "窗帘",
-      plant: "该浇水了",
       boombox: "声音",
       window: "去窗边",
+    },
+    plant: {
+      thirsty: "该浇水了",
+      drinking: "咕嘟咕嘟",
+      full: "喝饱了",
     },
     card: {
       issue: (when: string, comments: number) => (comments === 0 ? `${when}提出` : `${when}提出 · ${comments} 条评论`),

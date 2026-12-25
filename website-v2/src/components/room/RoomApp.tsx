@@ -16,6 +16,7 @@ import type { CatDoing } from "./engine/cat";
 import type { Arrangement, ThrowResult } from "./engine/papers";
 import type { SpotName } from "./engine/space";
 import type { Stage } from "./engine/stage";
+import type { PlantState } from "./engine/watering";
 import { commitText, holdKeyboard, inputText, isImeKey, pressKey } from "./typing";
 
 interface Props {
@@ -90,6 +91,7 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
   const [selected, setSelected] = useState<RoomTarget | null>(null);
   const [line, setLine] = useState("");
   const [cat, setCat] = useState<CatDoing>("idle");
+  const [plant, setPlant] = useState<PlantState>("thirsty");
   const [arrangement, setArrangement] = useState<Arrangement>("scatter");
   const [thrown, setThrown] = useState<ThrowResult | null>(null);
   /** 上次取到数据的时刻 */
@@ -223,6 +225,7 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
     setHover(null);
     setThrown(null);
     setArrangement("scatter");
+    setPlant("thirsty");
     setSound(false);
     setAttempt((n) => n + 1);
   };
@@ -253,6 +256,7 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
             onArrange: setArrangement,
             onSpot: (next) => handlers.current.arrive(next),
             onCat: setCat,
+            onPlant: setPlant,
             onDay: (day) => handlers.current.day(day),
             onAction: (action) => {
               if (action.do === "open") window.open(action.url.startsWith("/") ? href(action.url, lang) : action.url, "_blank", "noopener");
@@ -382,7 +386,8 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
   const calendar = useMemo(() => new Intl.DateTimeFormat(locale, { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit" }), [locale]);
   const at = cursor ?? now;
   const stale = cursor === null && checked - now > STALE_MS;
-  const about = selected && frame && data ? describe(selected, frame, data, lang, { line, cat }) : null;
+  const doing = { line, cat, plant };
+  const about = selected && frame && data ? describe(selected, frame, data, lang, doing) : null;
   const card = selected?.kind === "dev" ? null : about;
   // 回放到它出现之前,或者刚被关掉:东西已经不在屋里,手里也就没有了
   const gone = selected !== null && data !== null && about === null;
@@ -391,7 +396,7 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
   }, [gone]);
   // 卡片已经写明是什么,引线只留圆点标出是哪一个
   const carded = card !== null && selected !== null && pinned !== null && targetKey(selected) === targetKey(pinned);
-  const tag = pinned && frame && data && (thrown || !carded) ? describe(pinned, frame, data, lang, { line, cat }) : null;
+  const tag = pinned && frame && data && (thrown || !carded) ? describe(pinned, frame, data, lang, doing) : null;
   const loaded = Math.min(1, received / assetBytes);
   const percent = Math.floor(loaded * 100);
   const phase = !data ? "repo" : loaded < 1 ? "assets" : "shaders";

@@ -14,6 +14,7 @@ import type { Arrangement, ThrowResult } from "./papers";
 import { KEY_AT } from "./person";
 import { SPOTS, ROOM, type SpotName } from "./space";
 import type { OutsideAction } from "./terminal";
+import type { PlantState } from "./watering";
 import { World } from "./world";
 
 const CLICK_SLOP = 6;
@@ -39,6 +40,8 @@ const CAPS = new Map<string, number>([
 const WALK_TO: Partial<Record<RoomTarget["kind"], SpotName>> = { desk: "seat", window: "window", board: "board", pr: "shelf", person: "wall", release: "door", runs: "shelf" };
 /** 从清单点名时,东西不在眼前就先走到这儿;纸会自己到手上,不用走 */
 const SEEN_FROM: Partial<Record<RoomTarget["kind"], SpotName>> = { ...WALK_TO, bin: "floor", cups: "room" };
+/** 走到花盆边的路上先等这么久(秒),人快站定时水壶才伸过去 */
+const ARRIVE = 1.1;
 /** 标注文字与圆点的间隔(像素) */
 const PIN_GAP = { x: 10, y: 12 } as const;
 
@@ -63,6 +66,8 @@ export interface StageOptions {
   onSpot(spot: SpotName): void;
   /** 正指着猫时,它在做的事变了 */
   onCat(doing: CatDoing): void;
+  /** 植物渴着、正在喝、喝饱了 */
+  onPlant(state: PlantState): void;
   /** 在点阵屏上拖动:跳到第几天 */
   onDay(day: number): void;
   onAction(action: Exclude<OutsideAction, { do: "stand" }>): void;
@@ -184,6 +189,7 @@ export class Stage {
         {
           onThrow: options.onThrow,
           onArrange: options.onArrange,
+          onPlant: options.onPlant,
           onAction: (action) => {
             if (action.do === "open") options.onAction(action);
             else if (action.do === "stand") stage?.go("room");
@@ -577,7 +583,8 @@ export class Stage {
         world.toggleCurtain();
         break;
       case "plant":
-        world.setHover(target);
+        if (this.eye.spot !== "plant") this.go("plant");
+        world.water(this.eye.destination, this.eye.travelling ? ARRIVE : 0, this.still);
         break;
       case "cat":
         world.greetCat();

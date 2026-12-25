@@ -21,10 +21,12 @@ import { Sound } from "./sound";
 import { BASKET, BOARD, CHAIR, CLOCK, DESK, LAMP_BULB, MONITOR, PC, PENDANT, ROOM, WINDOW, isFree } from "./space";
 import { Terminal, type OutsideAction, type RoomAction } from "./terminal";
 import { WindowView } from "./window";
+import { Watering, type PlantState } from "./watering";
 
 export interface WorldEvents {
   onThrow(result: ThrowResult): void;
   onAction(action: OutsideAction): void;
+  onPlant(state: PlantState): void;
   /** 纸的摆法变了:按钮与终端命令都会改 */
   onArrange(arrangement: Arrangement): void;
 }
@@ -85,6 +87,7 @@ export class World {
   private readonly props: Props;
   private readonly interior: Interior;
   private readonly leafSway = new Swing(5.2, 1.3);
+  private readonly watering: Watering;
   private readonly solids: readonly (readonly [Fixed, Box3])[];
   private readonly curtains = [box(0, 0, 0, 0, 0, 0), box(0, 0, 0, 0, 0, 0)];
   /** 访客手动开关过的灯;他换状态时作废 */
@@ -122,7 +125,8 @@ export class World {
   ) {
     const { shared, scene } = this;
     this.post = new Post(renderer, quality.samples, 2.1);
-    this.interior = buildInterior(assets, shared, this.leafSway);
+    this.watering = new Watering(shared, events.onPlant);
+    this.interior = buildInterior(assets, shared, this.leafSway, this.watering);
     this.lighting = new Lighting(renderer, scene, shared, quality.shadow);
     this.view = new WindowView(assets.city, this.interior.curtains, assets.tiles.curtain, shared);
     this.dev = new Person(assets, shared, this.interior.chair);
@@ -145,7 +149,7 @@ export class World {
       this.screens.keystroke();
       this.sound.key();
     };
-    scene.add(this.interior.root, ...this.view.group, this.dev.root, this.cat.root, this.papers.mesh, this.boxes.group, this.board.mesh, this.props.group);
+    scene.add(this.interior.root, ...this.view.group, this.dev.root, this.cat.root, this.papers.mesh, this.boxes.group, this.board.mesh, this.props.group, this.watering.group);
     // 除台灯外的部件不会移动
     this.interior.root.matrixAutoUpdate = false;
 
@@ -278,6 +282,12 @@ export class World {
     // 举着手机时只抬头;站到他面前了也不挥手,免得挡住脸
     const free = this.dev.current === "coding" || this.dev.current === "building";
     if (free && from.distanceTo(this.dev.head) > 1.6) this.dev.play("wave");
+  }
+
+  /** 给植物浇水。`eye`:浇水时访客的眼睛;`wait`:还要几秒才走到跟前。 */
+  water(eye: Vector3, wait: number, still: boolean): void {
+    this.leafSway.nudge();
+    if (this.watering.start(eye, wait, still)) this.sound.pour(wait + 1.1, 2.4);
   }
 
   /** 跟猫打招呼:叫一声,或者翻个肚皮。 */
@@ -467,6 +477,7 @@ export class World {
     this.eye.copy(camera.position);
     this.reveal(still);
     this.leafSway.update(dt, still);
+    this.watering.update(dt, still);
     if (this.devLook) this.dev.notify(this.devLook, 0.4);
     this.dev.update(dt, still, this.seated);
     const headShown = this.eye.distanceTo(this.dev.head) > INSIDE_HEAD;
@@ -512,7 +523,7 @@ export class World {
     this.shadowClock += 1;
     renderer.shadowMap.autoUpdate = false;
     renderer.shadowMap.needsUpdate = this.shadowClock % this.quality.shadowEvery === 0;
-    lighting.capture([this.dev.root, this.cat.root, this.interior.chair, this.papers.mesh, ...props.hiddenFromProbe]);
+    lighting.capture([this.dev.root, this.cat.root, this.interior.chair, this.papers.mesh, this.watering.group, ...props.hiddenFromProbe]);
     this.post.render(this.scene, camera, this.time);
   }
 
@@ -529,6 +540,7 @@ export class World {
     this.boxes.dispose();
     this.board.dispose();
     this.props.dispose();
+    this.watering.dispose();
     this.screens.dispose();
     this.view.dispose();
     this.lighting.dispose();

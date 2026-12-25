@@ -1,5 +1,6 @@
 /** 把房间里的东西说成人话:引线标注、卡片与清单共用。 */
 import type { CatDoing } from "./engine/cat";
+import type { PlantState } from "./engine/watering";
 import { timeAgo, intlLocale } from "@/components/community/shared";
 import { room } from "@/i18n/messages/room";
 import type { Lang } from "@/i18n/config";
@@ -96,8 +97,8 @@ export function inventory(key: LegendKey, data: RoomPayload, frame: RoomFrame): 
   }
 }
 
-/** 返回 null = 目标已经不在这一帧里。`now` 是他正在说的话与猫正在做的事。 */
-export function describe(target: RoomTarget, frame: RoomFrame, data: RoomPayload, lang: Lang, now: { line: string; cat: CatDoing }): Description | null {
+/** 返回 null = 目标已经不在这一帧里。`now` 是他正在说的话、猫正在做的事与植物渴不渴。 */
+export function describe(target: RoomTarget, frame: RoomFrame, data: RoomPayload, lang: Lang, now: { line: string; cat: CatDoing; plant: PlantState }): Description | null {
   const t = room[lang];
   const { url } = data.repo;
   const format = (n: number) => new Intl.NumberFormat(intlLocale(lang)).format(n);
@@ -120,6 +121,8 @@ export function describe(target: RoomTarget, frame: RoomFrame, data: RoomPayload
       return { title: now.line || t.mood[frame.mood] };
     case "cat":
       return { title: t.cat[now.cat] };
+    case "plant":
+      return { title: t.plant[now.plant] };
     case "runs":
     case "board":
     case "cups":

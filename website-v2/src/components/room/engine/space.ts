@@ -27,6 +27,8 @@ export const LAMP_POOL = new Vector3(-1.09, 0.745, -1.66);
 export const LAMP_BULB = new Vector3(-1.25, 1.345, -1.76);
 export const LAMP_AIM = new Vector3(-1.09, 0.735, -1.66);
 export const PENDANT = new Vector3(0.15, 1.97, 0.55);
+/** 窗台上的花盆:中心、土面高度、土面半径 */
+export const POT = { x: -2.428, z: -1.147, soil: 0.885, r: 0.118 } as const;
 /** 灯带:桌面后缘 */
 export const STRIP = { x: -0.75, y: 0.761, z: -2.28, w: 1.5 } as const;
 /** 架子各层台面:[y, x 左, x 右, 层高] */
@@ -77,7 +79,7 @@ export function hash(n: number, salt = 0): number {
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
-export type SpotName = "room" | "him" | "seat" | "window" | "floor" | "shelf" | "board" | "wall" | "door" | "cat";
+export type SpotName = "room" | "him" | "seat" | "window" | "floor" | "shelf" | "board" | "wall" | "door" | "plant" | "cat";
 
 export interface Spot {
   at: Vector3;
@@ -106,5 +108,7 @@ export const SPOTS: Record<SpotName, Spot> = {
   board: spot([-0.5, 1.56, -0.62], [-0.73, 1.72, -2.28], 46),
   wall: spot([0.46, 1.42, -1.12], [0.46, 1.42, -2.28], 46, 0.55, 0.32, 1.6),
   door: spot([0.35, 1.44, -0.3], [0.5, 1.3, 2.3], 50, 0.9, 0.32, 2),
+  // 盆偏左,右边留给伸过来的水壶
+  plant: spot([-1.38, 1.4, -0.42], [-2.32, 1.02, -1.2], 44, 0.6, 0.35, 1.15),
   cat: spot([1.15, 0.72, 0.95], [0.4, 0.3, -0.2], 40, 0.6, 0.3, 1.2),
 };

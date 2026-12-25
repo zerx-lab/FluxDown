@@ -120,9 +120,13 @@ export default {
     pendant: "Ceiling lamp",
     strip: "Change the color",
     curtain: "Curtain",
-    plant: "Needs water",
     boombox: "Sound",
     window: "Go to the window",
+  },
+  plant: {
+    thirsty: "Needs water",
+    drinking: "Glug, glug",
+    full: "Much better",
   },
   card: {
     issue: (when: string, comments: number) => (comments === 0 ? `Opened ${when}` : `Opened ${when} · ${comments} comments`),

@@ -2,6 +2,7 @@
 import { BufferAttribute, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial, type BufferGeometry, type Object3D } from "three";
 import type { Assets, TileName } from "./assets";
 import { baked, lit, tiled, type Shared, type TileLook } from "./shading";
+import { POT } from "./space";
 
 const TILES: Partial<Record<string, TileLook>> = {
   wall: { scale: 0.55, tint: [0.75, 0.82, 0.95], roughness: [0.55, 1], relief: 0.8 },
@@ -46,7 +47,8 @@ function partOf(mesh: Object3D, root: Object3D): string {
   return node.name;
 }
 
-export function buildInterior(assets: Assets, shared: Shared, sway: { value: number }): Interior {
+/** `sway`:植物被拂动的幅度;`wet` 与 `thirst` 由浇水驱动(见 watering.ts) */
+export function buildInterior(assets: Assets, shared: Shared, sway: { value: number }, { wet, thirst }: Record<"wet" | "thirst", { value: number }>): Interior {
   const root = assets.room.scene;
   const found = new Map<string, Mesh>();
   const curtains: Mesh[] = [];
@@ -116,15 +118,31 @@ export function buildInterior(assets: Assets, shared: Shared, sway: { value: num
       lit(material, shared, { key: "bulb", fragmentPars: "uniform vec3 uPendant;", emissive: "totalEmissiveRadiance = uPendant * 5.0;" });
     } else if (leafy) {
       leaves.push(object);
+      const potted = part === "plant";
       lit(material, shared, {
-        key: "leaf",
+        key: part,
         shade: [0.5, 0.75, 0.9], rim: 0.2,
-        uniforms: { uBrush: sway },
-        vertexPars: "uniform float uBrush, uTime;",
+        uniforms: potted ? { uBrush: sway, uWet: wet, uThirst: thirst } : { uBrush: sway },
+        vertexPars: `uniform float uBrush, uTime${potted ? ", uThirst" : ""};`,
+        fragmentPars: potted ? "uniform float uWet;" : undefined,
+        // 水从中间往盆沿洇开;高度卡在土面上下,盆沿下面收窄的外壁不会跟着变深
+        color: potted
+          ? `if (vWorld.y > ${(POT.soil - 0.008).toFixed(3)} && vWorld.y < ${(POT.soil + 0.02).toFixed(3)}) {
+              float reach = distance(vWorld.xz, vec2(${POT.x.toFixed(3)}, ${POT.z.toFixed(3)})) / ${POT.r.toFixed(3)};
+              diffuseColor.rgb *= 1.0 - 0.62 * step(reach, 1.0) * smoothstep(reach - 0.25, reach + 0.05, uWet * 1.3 - 0.05);
+            }`
+          : undefined,
         // 叶子越高晃得越厉害
         vertexBody: `float lift = clamp((transformed.y - 0.86) * 2.2, 0.0, 1.0);
           // 平时微微晃;被碰时整株顺着一个方向弯,各片叶子略有先后
-          transformed.xz += lift * lift * (0.005 * vec2(sin(uTime * 1.1 + transformed.y * 9.0), cos(uTime * 0.9 + transformed.x * 11.0)) + uBrush * 0.032 * vec2(1.0, 0.45) * (0.85 + 0.15 * sin(transformed.y * 14.0)));`,
+          transformed.xz += lift * lift * (0.005 * vec2(sin(uTime * 1.1 + transformed.y * 9.0), cos(uTime * 0.9 + transformed.x * 11.0)) + uBrush * 0.032 * vec2(1.0, 0.45) * (0.85 + 0.15 * sin(transformed.y * 14.0)));${
+            potted
+              ? `
+          // 缺水时离主干越远垂得越低
+          vec2 arm = transformed.xz - vec2(${POT.x.toFixed(3)}, ${POT.z.toFixed(3)});
+          transformed.y -= uThirst * lift * min(dot(arm, arm) * 2.2, 0.06);`
+              : ""
+          }`,
       });
     } else {
       lit(material, shared, { key: `part:${roughness?.join() ?? ""}`, roughness });

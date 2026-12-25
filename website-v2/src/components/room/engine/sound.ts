@@ -93,6 +93,34 @@ export class Sound {
     this.burst(0.16 + strength * 0.1, "highpass", 3200, 0.1 * strength);
   }
 
+  /** 浇水:`delay` 秒后开始,细水声里夹着土里冒泡的咕嘟声。 */
+  pour(delay: number, seconds: number): void {
+    const { context, master, noise } = this;
+    if (!this.on || !context || !master || !noise) return;
+    const at = context.currentTime + delay;
+    const source = new AudioBufferSourceNode(context, { buffer: noise });
+    const filter = new BiquadFilterNode(context, { type: "bandpass", frequency: 2600, Q: 0.8 });
+    const envelope = new GainNode(context, { gain: 0 });
+    envelope.gain.setValueAtTime(0.0001, at);
+    envelope.gain.exponentialRampToValueAtTime(0.09, at + 0.25);
+    envelope.gain.setValueAtTime(0.09, at + seconds - 0.3);
+    envelope.gain.exponentialRampToValueAtTime(0.0001, at + seconds);
+    source.connect(filter).connect(envelope).connect(master);
+    source.start(at, 0, seconds);
+    for (let t = 0.2; t < seconds; t += 0.09 + Math.random() * 0.13) {
+      const pitch = 380 + Math.random() * 420;
+      const bubble = new OscillatorNode(context, { frequency: pitch });
+      bubble.frequency.setValueAtTime(pitch, at + t);
+      bubble.frequency.exponentialRampToValueAtTime(pitch * 1.7, at + t + 0.06);
+      const pop = new GainNode(context, { gain: 0 });
+      pop.gain.setValueAtTime(0.05, at + t);
+      pop.gain.exponentialRampToValueAtTime(0.0001, at + t + 0.07);
+      bubble.connect(pop).connect(master);
+      bubble.start(at + t);
+      bubble.stop(at + t + 0.08);
+    }
+  }
+
   /** 拉窗帘:一阵由轻到响再收住的布料声。 */
   curtain(): void {
     const { context, master, noise } = this;
