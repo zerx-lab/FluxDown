@@ -122,6 +122,11 @@ pub struct SyncCollectionData {
     /// 用户选择「以本机为准」重新加入同步的集合范围键 / 成员键:下一轮对账里本机字段胜出、标脏推送
     /// (云端独有的成员不删)。对账执行后移除。
     pub keep_local: BTreeSet<String>,
+    /// 关掉「同时同步凭据」后还没清完的集合范围键。仅本机的成员不接收云端更新,手里的值可能过时,
+    /// 要等一次整拉取得现值再去掉凭据。
+    pub purging: BTreeSet<String>,
+    /// 仅本机成员去掉凭据后的云端现值,等待推送。只清掉云端那份凭据,不影响本机,也不让成员恢复同步。
+    pub purges: BTreeMap<String, PersistedSyncEntry>,
 }
 
 /// 集合成员的运行期视图（不落盘）：范围页展示用。
@@ -438,6 +443,7 @@ impl AgentState {
             .iter()
             .filter(|(_, entry)| entry.dirty)
             .map(|(key, _)| key.clone())
+            .chain(self.sync_collections.purging.iter().cloned())
             .collect();
         self.sync.local_only_keys = fluxdown_protocol::SYNC_SETTING_SPECS
             .iter()

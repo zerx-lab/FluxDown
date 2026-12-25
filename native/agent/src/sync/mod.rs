@@ -923,6 +923,12 @@ impl SyncService {
                         {
                             entry.dirty = false;
                         }
+                        let purges = &mut state.sync_collections.purges;
+                        if purges.get(key).is_some_and(|purge| {
+                            purge.version == sent.version && purge.value == sent.value
+                        }) {
+                            purges.remove(key);
+                        }
                     }
                     if conflicts.is_empty() {
                         (BTreeMap::new(), Vec::new())
@@ -970,6 +976,16 @@ impl SyncService {
             state.sync_reset_from = None;
             idle = idle && state.sync_pulled && state.sync.last_error.is_none();
             state.sync_pulled = true;
+            // 整拉与推送都已完成:没有因冲突留待重推的集合就清完了凭据。
+            let crate::state::SyncCollectionData {
+                purging, purges, ..
+            } = &mut state.sync_collections;
+            purging.retain(|scope| {
+                purges.keys().any(|key| {
+                    fluxdown_protocol::sync_collections::collection_scope_of(key)
+                        == Some(scope.as_str())
+                })
+            });
             state.refresh_sync_projection();
             state.sync.last_error = None;
             state.sync.last_error_reason = None;
