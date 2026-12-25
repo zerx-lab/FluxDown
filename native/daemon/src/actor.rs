@@ -2184,6 +2184,8 @@ async fn execute_operation(
                     upload_limit_bps,
                 )
                 .await;
+            // 引擎只改库与会话、不推事件：补一次快照，否则客户端下次提交会带回旧值。
+            engine.manager.send_tasks_snapshot().await;
         }
         ActorOperation::CreateQueue {
             name,
@@ -6033,6 +6035,8 @@ mod tests {
             .await
             .expect("create bt limits test dir");
         let dir_text = dir.to_string_lossy().into_owned();
+        let events =
+            crate::event_hub::DaemonEventHub::new(fluxdown_protocol::DaemonSnapshot::default(), 32);
         let mut engine = fluxdown_engine::Engine::new(
             fluxdown_engine::EngineConfig {
                 max_concurrent: 1,
@@ -6046,13 +6050,11 @@ mod tests {
                 data_dir_override: Some(dir.clone()),
                 database_url: None,
             },
-            std::sync::Arc::new(fluxdown_engine::NoopSink),
+            std::sync::Arc::new(crate::event_hub::DaemonEngineEventSink(events.clone())),
             std::sync::Arc::new(fluxdown_engine::NoopSelection),
         )
         .await
         .expect("construct engine");
-        let events =
-            crate::event_hub::DaemonEventHub::new(fluxdown_protocol::DaemonSnapshot::default(), 32);
         let set = |task_id: &str, download: Option<i64>, upload: Option<i64>| {
             ActorOperation::SetTaskBtLimits {
                 task_id: task_id.to_owned(),
@@ -6101,6 +6103,27 @@ mod tests {
             .expect("load bt")
             .expect("bt exists");
         assert_eq!(limits(bt), (0, 64_000), "the upload limit is left alone");
+
+        // 做种限制整组提交：保存后不推送的话，客户端改下一项时会把旧值带回来。
+        execute_operation(
+            ActorOperation::SetTaskSeedLimits {
+                task_id: "bt".to_owned(),
+                ratio_limit_milli: 2_500,
+                post_ratio_limit_milli: -2,
+                seed_time_limit_minutes: -2,
+                inactive_time_limit_minutes: -2,
+                upload_limit_bps: 64_000,
+            },
+            &mut engine,
+            &events,
+        )
+        .await
+        .expect("save seeding limits");
+        let published = events.inspect(|snapshot| {
+            let task = snapshot.tasks.iter().find(|task| task.task_id == "bt");
+            task.map(|task| task.seed_ratio_limit_milli)
+        });
+        assert_eq!(published, Some(2_500));
 
         for id in ["missing", "http"] {
             assert!(matches!(
