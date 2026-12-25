@@ -186,7 +186,7 @@ public enum TaskErrorMessage {
     public static let postOnlyEndpoint = "This link only accepts POST requests (HTTP 405); start the download from the browser"
     /// 镜像 `native/engine/src/error.rs` 的 `POST_ONLY_RESUME_MESSAGE`。
     public static let postOnlyResume = "This task was started by a browser POST request and cannot be resumed; start it again from the browser"
-    /// 镜像 `native/engine/src/downloader.rs` 的 `BROWSER_ONLY_RESUME_MESSAGE`。
+    /// 镜像 `native/engine/src/error.rs` 的 `BROWSER_ONLY_RESUME_MESSAGE`。
     public static let browserOnlyResume = "This task was started from a browser-only link (blob:/data:) and cannot be resumed; start it again from the browser"
     /// 镜像 `native/engine/src/downloader.rs` 的 `BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE`。
     public static let browserHandoffSourceMissing = "The downloaded file was moved or deleted before archiving"

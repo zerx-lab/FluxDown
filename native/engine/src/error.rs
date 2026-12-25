@@ -175,6 +175,10 @@ pub enum DownloadError {
 /// 匹配本地化，改动须同步各端。
 pub const POST_ONLY_RESUME_MESSAGE: &str = "This task was started by a browser POST request and cannot be resumed; start it again from the browser";
 
+/// 由浏览器本地链接（`blob:` / `data:`）发起的代管任务无法由下载引擎恢复 / 重试时的错误文案。
+/// 客户端按全文匹配本地化（GPUI / Web / Android / iOS 镜像同一字符串），改动须同步各端。
+pub const BROWSER_ONLY_RESUME_MESSAGE: &str = "This task was started from a browser-only link (blob:/data:) and cannot be resumed; start it again from the browser";
+
 /// Walk the std::error::Error source chain and return a " → cause1 → cause2" suffix string.
 /// Returns an empty string when there is no source, so it can be appended directly to a message.
 pub(crate) fn format_error_chain(mut src: Option<&dyn StdError>) -> String {

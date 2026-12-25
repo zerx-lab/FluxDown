@@ -258,7 +258,7 @@ impl DownloadManager {
             self.fail_unresumable_browser_task(
                 task_id,
                 &task,
-                downloader::BROWSER_ONLY_RESUME_MESSAGE,
+                crate::error::BROWSER_ONLY_RESUME_MESSAGE,
             )
             .await;
             return;

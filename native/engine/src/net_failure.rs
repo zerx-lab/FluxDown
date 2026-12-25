@@ -384,10 +384,13 @@ pub(crate) fn without_urls(msg: &str) -> String {
 pub(crate) const COMPLETION_NOT_RECORDED_PREFIX: &str =
     "the finished download could not be recorded: ";
 
-/// 只能由用户恢复的失败：整文件 GET 回退中断后无法续传；成品已在盘上，只是没能记录完成。
+/// 只能由用户处理的失败：整文件 GET 回退中断后无法续传；成品已在盘上，只是没能记录完成；
+/// 请求只存在于发起它的浏览器里，引擎再试多少次都一样。
 pub(crate) fn requires_manual_resume(msg: &str) -> bool {
     msg.starts_with(crate::error::RANGE_RESTART_FAILED_PREFIX)
         || msg.starts_with(COMPLETION_NOT_RECORDED_PREFIX)
+        || msg == crate::error::POST_ONLY_RESUME_MESSAGE
+        || msg == crate::error::BROWSER_ONLY_RESUME_MESSAGE
 }
 
 /// 判断错误信息是否属于可自动重试的瞬时网络错误。

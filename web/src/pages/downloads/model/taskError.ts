@@ -4,7 +4,7 @@ export const POST_ONLY_ENDPOINT_MESSAGE = 'This link only accepts POST requests 
 /** 镜像 `native/engine/src/error.rs` 的 `POST_ONLY_RESUME_MESSAGE`；改动需两边同步。 */
 export const POST_ONLY_RESUME_MESSAGE = 'This task was started by a browser POST request and cannot be resumed; start it again from the browser'
 
-/** 镜像 `native/engine/src/downloader.rs` 的 `BROWSER_ONLY_RESUME_MESSAGE`；改动需两边同步。 */
+/** 镜像 `native/engine/src/error.rs` 的 `BROWSER_ONLY_RESUME_MESSAGE`；改动需两边同步。 */
 export const BROWSER_ONLY_RESUME_MESSAGE = 'This task was started from a browser-only link (blob:/data:) and cannot be resumed; start it again from the browser'
 
 /** 镜像 `native/engine/src/downloader.rs` 的 `BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE`；改动需两边同步。 */

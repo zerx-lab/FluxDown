@@ -128,8 +128,8 @@ impl DownloadManager {
         delivered
     }
 
-    /// 不自动重试的失败（插件解析失败、解析插件不可用、暂停时没保存成的录制）：状态 4 已写好，
-    /// 补发 `onError` 与 `task.failed`。其余失败由收尾流程通知，不走这里。
+    /// 不自动重试的失败（插件解析失败、解析插件不可用、暂停时没保存成的录制、不能恢复的浏览器
+    /// 任务）：状态 4 已写好，补发 `onError` 与 `task.failed`。其余失败由收尾流程通知，不走这里。
     pub(super) async fn announce_failure(&self, task_id: &str) {
         let task = match self.db.load_task_by_id(task_id).await {
             Ok(Some(task)) if task.status == 4 => task,

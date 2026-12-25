@@ -1710,6 +1710,44 @@ async fn lifecycle_trigger_points_emit_task_notice() {
     assert!(drained.task.is_none());
 }
 
+/// 浏览器独有的链接（blob:）继续时直接失败，不会自动重试：进度帧之后要有最终的任务行与失败通知。
+#[tokio::test]
+async fn resuming_a_browser_only_task_reports_a_final_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Db::connect("sqlite::memory:").await?;
+    let sink = Arc::new(RecordingSink::new());
+    let mut mgr = sched_manager_with_sink(&db, 1, sink.clone());
+    db.insert_task(
+        "blob",
+        "blob:https://example.com/1",
+        "a.bin",
+        "/tmp",
+        1,
+        0,
+        "",
+        "",
+        "",
+        0,
+    )
+    .await?;
+    db.update_task_status("blob", 2, "").await?;
+
+    mgr.resume_task("blob").await;
+
+    let reported: Vec<&str> = sink
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::TaskProgress { status: 4, .. } => Some("progress"),
+            EngineEvent::TaskChanged(task) if task.status == 4 => Some("row"),
+            EngineEvent::TaskNotice(notice) if notice.event == "task.failed" => Some("notice"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reported, ["progress", "row", "notice"]);
+    Ok(())
+}
+
 /// `task.started`（真实建任务即启动）与 `task.completed` / `task.failed`（`on_task_done`
 /// 终态点）都经同一个 helper 发出 `TaskNotice`。
 #[tokio::test]

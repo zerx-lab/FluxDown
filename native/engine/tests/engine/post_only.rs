@@ -1227,7 +1227,7 @@ async fn browser_hosted_blob_fail_refuses_resume() {
     assert_eq!(after.status, 4);
     assert_eq!(
         after.error_message,
-        fluxdown_engine::downloader::BROWSER_ONLY_RESUME_MESSAGE
+        fluxdown_engine::error::BROWSER_ONLY_RESUME_MESSAGE
     );
     assert!(h.requests().is_empty());
     h.cleanup().await;

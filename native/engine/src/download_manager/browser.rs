@@ -428,7 +428,8 @@ impl DownloadManager {
     }
 
     /// 浏览器代管/POST 任务无法由引擎恢复：以指定稳定消息落为失败并通知宿主
-    /// （进度不清，用户回浏览器重新发起即可）。
+    /// （进度不清，用户回浏览器重新发起即可）。不会自动重试，所以要补发任务行，只有进度帧时
+    /// 客户端会一直当它在等重试。
     pub(super) async fn fail_unresumable_browser_task(
         &mut self,
         task_id: &str,
@@ -454,6 +455,7 @@ impl DownloadManager {
             seeding_message: task.seeding_message.clone(),
             seeding_time_secs: task.seeding_time_secs,
         });
+        self.announce_failure(task_id).await;
     }
 
     /// Install fresh delivery URLs without trusting their bytes to match an old partial.
