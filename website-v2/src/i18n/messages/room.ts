@@ -1,6 +1,6 @@
 import { defineMessages } from "../define";
 
-/** 「开发者的房间」(/room 与首页分区)文案。 */
+/** 「开发者的房间」(/room)文案。 */
 export const room = defineMessages("room", {
   en: {
     meta: {
@@ -10,7 +10,6 @@ export const room = defineMessages("room", {
     },
     title: "I build FluxDown <em>in here</em>.",
     lede: "The paper on the floor is our open GitHub issues. When a new bug comes in, it rains. Read one, or throw it at me.",
-    enter: "Enter the room",
     home: "Back to FluxDown",
     stageAria: "3D view of the room. Drag or use the arrow keys to look around, plus and minus to lean in. Everything in the room is also listed in the index panel.",
     loading: {
@@ -148,7 +147,6 @@ export const room = defineMessages("room", {
     },
     title: "我在<em>这儿</em>写 FluxDown。",
     lede: "地上的纸都是 GitHub 上没关的 issue，来了新 bug 外面就下雨。纸可以捡起来看，也可以拿来砸我。",
-    enter: "进屋看看",
     home: "回到 FluxDown",
     stageAria: "房间的 3D 视图。拖动或用方向键环顾，加减号凑近或退后。屋里的全部内容在清单里也能找到。",
     loading: {

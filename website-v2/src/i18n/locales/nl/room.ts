@@ -9,7 +9,6 @@ export default {
   },
   title: "I build FluxDown <em>in here</em>.",
   lede: "The paper on the floor is our open GitHub issues. When a new bug comes in, it rains. Read one, or throw it at me.",
-  enter: "Enter the room",
   home: "Back to FluxDown",
   stageAria: "3D view of the room. Drag or use the arrow keys to look around, plus and minus to lean in. Everything in the room is also listed in the index panel.",
   loading: {

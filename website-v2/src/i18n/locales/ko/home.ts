@@ -42,16 +42,6 @@ export default {
     platforms: "데스크톱 플랫폼",
     ads: "광고, 트래커, 유료벽",
   },
-  workboardBanner: {
-    eyebrow: "Built in the Open · Live",
-    title: "See every commit behind FluxDown",
-    desc: "Track the author's daily commits, code volume, active builds, and upcoming improvements in real time.",
-    commitsLabel: "30d commits",
-    linesLabel: "lines added",
-    streakLabel: "day streak",
-    buildingNow: "Building now",
-    cta: "Open Workboard",
-  },
   engine: {
     eyebrow: "01 · 엔진",
     title: "자체적으로 <em>재균형</em>되는 세그먼트.",

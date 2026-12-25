@@ -167,6 +167,20 @@ const versions = [
   import { withBase } from "../../lib/base";
   import { heroPromoView, pickHeroPromo } from "../../lib/cloud-promo";
   import { isLang, DEFAULT_LANG } from "../../i18n/config";
+  import { formatCompactNumber } from "../../lib/activity";
+  import { loadActivity } from "../../lib/activity-client";
+
+  // 工作看板链接前的近 30 天提交数;拿不到就只显示链接文字
+  const commits = document.querySelector<HTMLElement>("[data-hero-workboard-count]");
+  if (commits) {
+    loadActivity().then(
+      (data) => {
+        commits.textContent = (commits.dataset.template ?? "").replace("{n}", formatCompactNumber(data.summary.last30d.commits));
+        commits.hidden = false;
+      },
+      (error: unknown) => console.warn("[hero] activity", error),
+    );
+  }
 
   // 促销胶囊:FluxCloud 目录有进行中的活动才把新功能角标换成促销;拉取失败 / 无活动保持原样
   const news = document.querySelector<HTMLElement>("[data-hero-news]");

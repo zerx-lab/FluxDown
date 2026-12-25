@@ -1,13 +1,12 @@
 ---
 /**
  * 首页(/ 与 /zh/)。各分区组件位于 src/components/home/,叙事顺序:
- * 首屏(GPUI 实时复刻)→ 一览 → 工作看板横幅 → 开发者的房间(3D)→ 引擎 → 协议 → 原生架构 → 浏览器捕获 → 全平台 → 扩展 → 隐私 → 友情推荐 → 下载。
+ * 首屏(GPUI 实时复刻)→ 一览 → 引擎 → 协议 → 原生架构 → 浏览器捕获 → 全平台 → 扩展 → 隐私 → 友情推荐 → 下载。
+ * 另有一只粒子猫跟着鼠标走,点它选择去工作看板或房间(Companion)。
  */
 import Layout from "@/layouts/Layout.astro";
 import Hero from "@/components/home/Hero.astro";
 import Stats from "@/components/home/Stats.astro";
-import WorkboardBanner from "@/components/home/WorkboardBanner.astro";
-import RoomTeaser from "@/components/home/RoomTeaser.astro";
 import Engine from "@/components/home/Engine.astro";
 import Protocols from "@/components/home/Protocols.astro";
 import Native from "@/components/home/Native.astro";
@@ -18,6 +17,7 @@ import Privacy from "@/components/home/Privacy.astro";
 import FinalCta from "@/components/home/FinalCta.astro";
 import PartnerPicks from "@/components/site/PartnerPicks.astro";
 import FilmModal from "@/components/home/FilmModal.astro";
+import Companion from "@/components/home/Companion.astro";
 import { langStaticPaths, resolveLang } from "@/i18n/routing";
 import { home } from "@/i18n/messages/home";
 
@@ -29,8 +29,6 @@ const t = home[lang];
 <Layout lang={lang} title={t.meta.title} description={t.meta.description}>
   <Hero lang={lang} />
   <Stats lang={lang} />
-  <WorkboardBanner lang={lang} />
-  <RoomTeaser lang={lang} />
   <Engine lang={lang} />
   <Protocols lang={lang} />
   <Native lang={lang} />
@@ -41,6 +39,7 @@ const t = home[lang];
   <PartnerPicks lang={lang} />
   <FinalCta lang={lang} />
   <FilmModal lang={lang} />
+  <Companion lang={lang} />
 </Layout>
 
 <script>

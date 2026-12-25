@@ -42,16 +42,6 @@ export default {
     platforms: "桌面平台",
     ads: "廣告、Tracker、付費牆",
   },
-  workboardBanner: {
-    eyebrow: "Built in the Open · Live",
-    title: "See every commit behind FluxDown",
-    desc: "Track the author's daily commits, code volume, active builds, and upcoming improvements in real time.",
-    commitsLabel: "30d commits",
-    linesLabel: "lines added",
-    streakLabel: "day streak",
-    buildingNow: "Building now",
-    cta: "Open Workboard",
-  },
   engine: {
     eyebrow: "01 · 下載引擎",
     title: "能夠自行<em>重新平衡</em>的區段。",
