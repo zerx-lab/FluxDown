@@ -13,6 +13,7 @@ mod driver;
 mod dto;
 mod error;
 mod flux_core;
+mod host_update;
 mod import;
 mod link;
 mod local;
@@ -39,6 +40,7 @@ pub use dto::{
 };
 pub use error::{ErrorCodeDto, FluxError, HostErrorDto, InvokeError, PluginDiagnosticDto};
 pub use flux_core::FluxCore;
+pub use host_update::HostUpdateLink;
 pub use import::{
     CREATE_CHUNK_SIZE, ImportBatchDto, ImportHandle, ImportItemDto, ImportProgressDto,
     ImportRetryDto, ImportSummaryDto, ImportUpdateDto, import_chunk_size,

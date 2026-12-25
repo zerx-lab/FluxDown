@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::driver::Timing;
 use crate::error::FluxError;
+use crate::host_update::{self, HostUpdateLink};
 use crate::local::{LocalHost, LocalHostConfig};
 use crate::remote::RemoteConnector;
 use crate::session::{HostSession, open_session};
@@ -153,6 +154,22 @@ impl FluxCore {
             )
             .await?;
             Ok(session)
+        })
+        .await
+    }
+
+    /// 打开一条只能更新主机的连接，不要求协议版本相等。[`Self::open_remote`] 以
+    /// `ProtocolIncompatible` 失败后，用它取得主机版本，并从这里更新较旧的主机。
+    pub async fn open_host_update(
+        &self,
+        endpoint: String,
+        access_key: String,
+    ) -> Result<Arc<HostUpdateLink>, FluxError> {
+        let handle = self.handle()?.clone();
+        let runtime = handle.clone();
+        on_runtime(&handle, async move {
+            let connector = RemoteConnector::new(&endpoint, &access_key)?;
+            host_update::open(&runtime, &connector).await
         })
         .await
     }

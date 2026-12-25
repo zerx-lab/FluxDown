@@ -4683,6 +4683,49 @@ async fn disconnected_daemon_edit_reports_not_dispatched_over_gateway_socket() {
     harness.finish().await;
 }
 
+/// 协议版本不同的手机应用只握手、不取快照，靠推送显示主机的更新进度（`native/mobile` 的
+/// `HostUpdateLink`）。若改成取快照后才下发事件，旧主机就无法从手机更新。
+#[tokio::test]
+async fn update_status_reaches_a_client_that_never_takes_a_snapshot() {
+    use fluxdown_protocol::{AgentEvent, ServiceEvent, UpdatePhase, UpdateStatusDto};
+
+    let harness = TestGateway::new_server_mode("update_only_client", true, false).await;
+    let mut socket = connect_rpc(harness.address().await, "test-official-bearer")
+        .await
+        .expect("official socket");
+    rpc_hello(&mut socket, 1).await;
+    let expected = UpdateStatusDto {
+        phase: UpdatePhase::Downloading,
+        downloaded_bytes: 7,
+        ..UpdateStatusDto::default()
+    };
+    harness
+        .service
+        .events
+        .publish(AgentEvent::UpdateChanged(expected.clone()));
+
+    let received = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) = socket.next().await
+            else {
+                panic!("the gateway closed an update-only client");
+            };
+            let notification: fluxdown_protocol::RpcNotification =
+                serde_json::from_str(&text).expect("event notification");
+            let frame: fluxdown_protocol::EventFrame =
+                serde_json::from_value(notification.params.expect("event parameters"))
+                    .expect("event frame");
+            if let ServiceEvent::Agent(AgentEvent::UpdateChanged(status)) = frame.event {
+                return status;
+            }
+        }
+    })
+    .await
+    .expect("the update status must be pushed");
+    assert_eq!(received, expected);
+    harness.finish().await;
+}
+
 #[tokio::test]
 async fn desktop_hello_advertises_task_file_actions_per_connection() {
     let harness = TestGateway::new("desktop_task_files_hello").await;

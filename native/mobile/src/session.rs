@@ -49,16 +49,27 @@ const CLIENT_NAME: &str = if cfg!(target_os = "ios") {
 
 /// `system.hello` 首帧：声明 `client.selections`，agent 据此把引擎选择请求推给本 UI。
 pub(crate) fn client_hello() -> Result<RpcRequest, FluxError> {
-    let hello = ClientHello {
-        client_name: CLIENT_NAME.to_owned(),
-        client_version: APP_VERSION.to_owned(),
-        min_protocol_version: MIN_PROTOCOL_VERSION,
-        max_protocol_version: PROTOCOL_VERSION,
-        requested_role: ServiceRole::Agent,
-        capabilities: vec![
+    hello_request(
+        MIN_PROTOCOL_VERSION,
+        vec![
             CAPABILITY_CLIENT_SELECTIONS.to_owned(),
             CAPABILITY_CLIENT_CAPTURE_BATCH_NOTICES.to_owned(),
         ],
+    )
+}
+
+/// 以给定的最低协议版本与能力声明构造 `system.hello` 首帧。
+pub(crate) fn hello_request(
+    min_protocol_version: u32,
+    capabilities: Vec<String>,
+) -> Result<RpcRequest, FluxError> {
+    let hello = ClientHello {
+        client_name: CLIENT_NAME.to_owned(),
+        client_version: APP_VERSION.to_owned(),
+        min_protocol_version,
+        max_protocol_version: PROTOCOL_VERSION,
+        requested_role: ServiceRole::Agent,
+        capabilities,
     };
     let params = serde_json::to_value(hello)
         .map_err(|error| FluxError::internal(format!("encode hello failed: {error}")))?;
