@@ -7,6 +7,7 @@ name: Manual Client Test Packages
 # 内部组「Internal」自动可用；IPA 只能经 TestFlight 安装，artifact 里的 IPA / dSYM 仅供排查。
 # android-native（原生 mobile/Android）复用 android-package.yml：与正式发布共用原生密钥，artifact 里直接装。
 # 原生签名不兼容旧 Flutter APK，不能覆盖安装；all 包含原生 Android 和 iOS。
+# mobile_project 选移动端工程：mobile = 现役，app = NSH 重写版（app/）。两者应用 id 与签名相同，可互相覆盖安装。
 on:
   workflow_dispatch:
     inputs:
@@ -34,6 +35,14 @@ on:
           - android-native
           - ios
           - extension
+      mobile_project:
+        description: 移动端工程（mobile = 现役原生版，app = NSH 重写版）
+        required: false
+        default: mobile
+        type: choice
+        options:
+          - mobile
+          - app
 
 permissions:
   contents: read
@@ -291,6 +300,7 @@ jobs:
     secrets: inherit
     with:
       ref: ${{ inputs.ref }}
+      project: ${{ inputs.mobile_project }}
       version: ${{ needs.version.outputs.clean_version }}
       whats_new: "测试包 ${{ inputs.ref }} · ${{ needs.version.outputs.version }}"
 
@@ -302,4 +312,5 @@ jobs:
     secrets: inherit
     with:
       ref: ${{ inputs.ref }}
+      project: ${{ inputs.mobile_project }}
       version: ${{ needs.version.outputs.version }}
