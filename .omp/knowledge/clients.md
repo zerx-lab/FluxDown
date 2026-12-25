@@ -214,6 +214,21 @@ Android 正式 APK 使用 `ANDROID_NATIVE_*` 原生签名，不能覆盖旧 Flut
 - 条目坐标：Windows 两端同用 `HKCU\…\Run` 值名 `FluxDown`（Flutter `"<FluxDown.exe>" --silentStart`、GPUI `"<fluxdown-agent.exe>" --autostart`，另见 `installer/windows/setup.iss`）；Linux Flutter `$XDG_CONFIG_HOME/autostart/FluxDown.desktop`（AppImage 指向 `$APPIMAGE`，不能用临时挂载路径），GPUI `fluxdown.desktop`；macOS Flutter 走 SMAppService 登录项（LaunchAtLogin，`--silentStart` 不会传入），GPUI 走 `~/Library/LaunchAgents/dev.zerx.fluxdown.desktop.plist`。
 
 
+## NSH 移动端（`app/`，TSX 界面 + Kotlin / Swift 外壳；重写中，未切换发布）
+
+设计以 `app/DESIGN.md` 为准，外壳与界面的接口以 `app/CONTRACT.md` 为准，改动哪一侧要同步谁见 `rule://mirror-app`。
+
+- **分工**：Rust 核心（`native/mobile`）管连接、游标、重同步与重连；外壳管系统能力（通知、前台服务、文件、唤起、更新、凭据）；TSX 管全部界面与界面规则。凭据只在外壳，不交给 TSX。事件流与统一调用见 `hosts-and-api.md`「`native/mobile`」。
+- **状态层** `app/src/store/`：`session`（当前主机会话）、`hosts`、`hostUpdate`（协议版本不同的主机）、`downloads`、`settings`、`prefs`。需要另一台主机或不受切换影响的会话时用 `session.openTarget`，用完关闭；批量导入处理完结果后要 `importAck`。
+- **壳层** `app/src/shell/`：路由、面板、Toast、确认框，以及登记表 `registry.ts`。加页面 = 在 `app/src/features/<域>/index.ts` 的 `register()` 里登记，标签页的 `create` 决定新建按钮在这一页新建什么（缺省是新建下载）；加设置页用 `registerSettingsPage`，设置首页与全局搜索只读登记表；任务动作由 `features/downloads/actions/` 登记，只属于完整版的由 `features/p2p/`、`features/plugins/` 登记，各处都从登记表取用。选文件夹用壳层的公共实现（`folderPicker.ts`、`FolderSheet.tsx`），不自己判断本机还是远端：Android 本机与其他主机都在应用内逐级浏览，前者没有「所有文件访问」时就地申请；只有 iPhone 用系统选择器。没保存的内容用 `useUnsaved` 登记，关闭本页用 `useClosePage`，离开和换主机前由壳层统一询问；请求为什么失败只用 `reasonOf` 说明，外壳给的 `message` 只进日志。
+- **组件层** `app/src/ui/`：唯一的样式来源，用法样例在 `ui/gallery/`。颜色、圆角、字号、阴影的令牌在 `app/nsh.json`。
+- **iOS 系统组件层** `app/src/ui/ios/`：标题栏、标签栏、菜单、面板用 NSH 的系统组件，开关、分段、滑杆、步进器、时刻选择由外壳 `app/ios/FluxDown/Controls/` 注册（CONTRACT §3.12）。哪端用哪份只在 `ui/` 的公共组件里选，页面只给数据，不从 `ui/ios/` 引入。双栏时每一栏是单独的系统导航栈，与标签页自己的栈同步 → `shell/ios/ColumnStack.tsx`。面板关闭会先被拦下（要先问、要等主机答复）时用 `SheetAsks` 提前说明，否则下滑时面板先滑走再弹回。
+- **两种版本**：入口 `App.tsx`（full）与 `App.store.tsx`（store）。P2P 界面只在 `features/p2p/`，插件与外部组件的动作和说明只在 `features/plugins/`，购买流程只在 `features/account/purchase/`，都只由 `App.tsx` 引入；`app/scripts/build-ui.ts --flavor store` 核对源文件、标识与用到的词条（键名与文字），混入就失败。iOS 外壳另有 `FULL_FLAVOR` 条件编译。插件与组件两端都没有管理界面，对应的选择请求不通知、不代答。
+- **内置浏览器**（仅 Android 完整版）：只为把网页里的文件和视频交给下载引擎，不做通用浏览器。设计 DESIGN §16，接口 CONTRACT §3.11。界面在 `features/browser/`（标签页与工具栏在根目录，`library/` 是书签、历史与设置，`media/` 是资源面板和下载交接），其他页面只经 `shell/browser.ts` 打开；外壳在 `app/.../browser/`，规则与单测在 `core/.../browser/`。注入网页的脚本由 `app/scripts/build-sniffer.ts` 从扩展的 `fluxDown/page/hooks.ts` 与规则打包，资源评分经 `app/src/shared/sniffing.ts` 引用扩展模块：改扩展这几处要连带跑 `app` 的浏览器测试。
+- **词条**：共享 `assets/i18n`（只写 en 与 zh，只有本应用用的键以 `app` 开头），改过后跑 `app/scripts/sync-i18n.ts` 生成界面词典与 `MessageKey` 类型。外壳的原生文案取自同一份产物：Android 只生成代码引用到的键，iOS 由 `shell-strings.ts` 按版本裁剪。
+- **外壳**：Android 在 `app/android`（`app` 按领域分目录，`core` 是不依赖 Android 的规则与单测，`bridge` 是 UniFFI 适配）；iOS 在 `app/ios`（`FluxDown` 按领域分文件，`ShellKit` 是不依赖核心与界面的规则与单测，`CoreBindings` 是生成物）。应用 id、签名、数据位置与旧应用相同，可以覆盖安装。
+- **测试**：界面测试从 `shell/__tests__/harness.ts` 打开，假主机在 `app/src/bridge/fake/`。
+
 ## 原生移动端（`mobile/Android`，Jetpack Compose · Flux Lumen）
 
 当前 Android 客户端，与 SwiftUI iOS 工程共享同一 Rust 核心。设计语言 Flux Lumen：**只用 Compose Foundation，禁止 `androidx.compose.material*` / Material Symbols / accompanist**。minSdk 26（Android 8.0；四个模块与 `:bridge` 的 cargo-ndk `--platform` 同值，后者取自 `minSdk`）。原生签名与发布入口见 `ops.md`。

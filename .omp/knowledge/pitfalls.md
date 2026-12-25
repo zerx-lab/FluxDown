@@ -401,6 +401,7 @@
 
 - **HLS 分片进度不是字节进度**：Android 列表、详情、前台通知有点播分片计数时用同一分片比例；字节 ETA 只留在详情「常规」的字节统计中，不与分片百分比同组显示。多任务通知只汇总同口径的进度，混合口径时用不确定态。直播、旧主机或尚未收到分片运行时状态时沿用字节口径 → `DownloadsDerive.kt::itemFor`、`TaskDetailModel.kt`、`TransferSummary.kt`。
 - **`repeatOnLifecycle` 的轮询块正常返回后不会在同一次 `STARTED` 内重启**：BT 监听状态遇到一次 RPC 超时不能退出轮询；保留旧快照，按原间隔重试，仅 `Unsupported` 停止，连接失效或换主机则清掉旧快照 → `mobile/Android/app/src/main/java/com/fluxdown/app/feature/settings/bt/BtPage.kt::BtPage`。
+- **Android 请用户授权固定文件夹，要先建好它再打开系统选择器**：初始位置指向不存在的目录时，选择器会停在「最近」等别处，用户只能自己逐级新建。核对选中的是不是它要按路径比，不能比文档 id：Android 8 把 `Documents` 下的目录写成 `home:…`，选对了也会被判错 → `DiagnosticsDomain::pickSharedLogs`、`SharedDiagnosticLogs::isLogTree`。
 - **Android 共享日志不能在内外目录间按修改时间选源**：时钟回拨后旧外部卷可盖过当前内部日志；每个组件以 Rust 写入端实际目录为准，文件通知仅用于触发刷新 → `SharedDiagnosticLogs::publishNative`、`FluxCore::android_log_directory`。
 - **前台服务停止必须用 `stopSelfResult(lastStartId)`，并在每次启动请求重新计时空闲宽限**：用 `stopSelf()` 会拆掉在途、尚未来得及 `startForeground` 的启动请求，系统以 `ForegroundServiceDidNotStartInTimeException` 杀整个进程；外部唤起建任务后也不能被旧计时停掉 → `mobile/Android/app/src/main/java/com/fluxdown/app/service/DownloadService.kt::stopIfIdle`。
 - **Android 逐任务通知与前台汇总不是同一生命周期**：逐任务通知可划掉，删除回调在当前服务实例内记录任务 ID，并撤下可能抢在回调前重发的通知；服务重建后不保留划除状态。AOSP 按包估算通知入队速率（默认 5 次/秒），每秒把汇总和多条卡片一起发仍会触发限速，且固定顺序会反复丢掉尾部更新。首次前台化立即发汇总；之后汇总至少间隔 1 秒，汇总和逐任务通知的相邻发布至少间隔 300 毫秒，当前轮无需等待新的进度事件即可发完。错峰期间发送前重新检查任务、划除和通道状态，空闲时取消未发更新。完成 / 失败 / 选择请求仍共享系统速率预算；未变化的通知只在已有刷新事件上每隔至少 5 秒对账一次，连续两次缺失才补发，不做空闲轮询 → `DownloadService.kt::refreshNotifications`、`showTaskNotifications`。
@@ -443,6 +444,51 @@
 - **位置索引式设置保存不能以乐观写入当作成功**：站点 UA 编辑器提交原列表版本，等 `daemon.config.patch` 确认才关闭；校验失败或版本冲突保留草稿 → `SiteUserAgentRulesRows.swift`、`SettingsLogic.swift::SiteUserAgentRule.replaceList`。
 - **build-core.sh 失败时旧的 xcframework / Swift 绑定原样留着，Xcode 报的是绑定陈旧（如 `Mapping.swift` 找不到新 DTO 字段 `urlPattern`），根因在 Rust 交叉编译**：先看 build-core.sh 的输出。`libc` 钉在 `native/engine/Cargo.toml`；CI `ios-core` 按两种 flavor 做 `aarch64-apple-ios` check，`cargo update` 抬版本会在合入前失败 → `native/engine/Cargo.toml`（libc 注释）、`.github/workflows/ci.yml::ios-core`。
 - **`.contextMenu(preview:)` 的预览不继承自定义环境对象**：预览在独立的宿主里渲染，行视图读 `@Environment(X.self)` 而预览闭包没重新注入就直接崩溃（#1390 长按任务闪退：`DownloadRowView` 新增 `AppearanceStore` 依赖时漏了预览）。行视图每新增一个环境依赖，两处预览都要补 `.environment(...)` → `Features/Downloads/DownloadsListScreen.swift`、`Features/Queues/GroupDetailScreen.swift`。
+- **模拟器的「文件」应用打不开任何应用的文件夹，「在“文件”中显示」只能在真机上验证**（iOS 27.2）：它按真机路径前缀 `/var/mobile/Containers/Data/Application/` 认应用文件夹，模拟器的路径对不上，用 `shareddocuments://` 跳转或手动点 `FluxDown` 都退回「我的 iPhone」，日志里是 `Cannot find source for location`。模拟器里看下载的文件：`open "$(xcrun simctl get_app_container booted com.fluxdown.app data)/Documents"` → `app/ios/ShellKit/Sources/ShellKit/DocumentTree.swift::filesAppURL`、`mobile/FluxDown/FluxDown/App/LocalPaths.swift::filesAppURL`。
+
+## NSH 移动端（`app/`）
+
+- **`computed` 是急切的**：创建即算，依赖每变一次就算一次，没有读者也算；在组件或 effect 里惰性创建的，会随 owner 重跑停在旧值。跨组件的派生放模块级，热数据按任务订阅 → `app/src/store/keyedSignal.ts`。
+- **事件处理函数整体是一次 batch**：里面改了 signal，靠 `effect` 更新的结果要到函数结束后才变。搜索框输完立刻回车会打开旧结果的第一项；处理函数里要用新结果就同步算一遍 → `app/src/features/search/SearchPage.tsx`。
+- **`nsh.json` 写了 `capabilities` 就只有列出的能力可用**：没有 `network` 时远程图片全部被拒，只在日志里提示一次。现在只放行 GET → `app/nsh.json`。
+- **自带滚动的列表**：`Page` 传 `scroll={false}`，列表用 `usePageScroll(rows, keyOf)` 并展开 `page.list`，否则嵌套滚动，标题也不收起。停下的位置按行的键记，不按像素：转屏后行高会变，按像素恢复会落到别的行 → `app/src/ui/pageScroll.ts`、`app/src/ui/gallery/history.tsx`。
+- **Android 10 及以下，页面上的 `keyboardFrame()` 始终是 0**：键盘只体现为 `safeArea().bottom` 变高，面板里照常报告。页面直接读它，靠下的输入框会被键盘挡住；改用 `keyboardHeight()` → `app/src/ui/env.ts`。
+- **没有 `Intl.PluralRules`、`Intl.Segmenter`、`structuredClone`**：从 `web/src` 转出的模块也不能用。
+- **两个 Rust 运行时在一个 iOS 进程里**：NSH 与核心各带一份静态库，升级 NSH 或 rustc 后跑 `app/ios/scripts/check-runtimes.sh` 查符号冲突。
+- **界面虚拟机超限会整个停掉**：由外壳释放它的会话、屏幕常亮等资源后再重载，停机期间的完成提示改走系统通知 → `NshSurface.kt`、`NshHost.swift`。
+- **「移动」到用户文件夹时，只有系统外部存储可以核对**：网盘给的是本地缓存文件，大小与同步都会通过，真正上传在关闭之后。其他来源一律保留原件；台账没落盘也不删 → Android `core/.../export/ExportSafety.kt`。
+- **自动重试期间引擎会先报失败**：进度帧里的失败只作待定，失败的 `TaskChanged` 才是最终结果，引擎在等重试时不得发它（`queues.rs` 移动队列）。起跑认领后必须立刻播一帧「准备中」（`launch.rs::claim_run`）：worker 要先联网探测才报进度，这期间线路事件会让客户端按手上的旧行重新发布，误报一次「下载失败」。旧主机没有这一帧，外壳仍要在任务离开失败时撤回 → `NotificationTracker.kt`、`NotificationRules.swift`。
+- **最终失败的任务行可能比失败的进度帧先到**：任务行直接发，进度帧排队并要先读库。任务行已经说失败时，迟到的帧不能再改回「等待重试」，否则界面一直等下去、没有重试入口。整表（`tasksSnapshot`）里等重试的任务也写着失败，要沿用原来的状态 → `app/src/store/verdict.ts`。引擎里不自动重试的失败都要经 `announce_failure` 补发任务行。
+- **读安装包证书要同时传两个标志**：Android 9、10 与早期 13 只在带 `GET_SIGNATURES` 时读证书，只传 `GET_SIGNING_CERTIFICATES` 会得到空集合。读不到与不一致是两种结果，都不安装，只有不一致才删包 → `InstallEnvironment.kt`、`PackageSigners.kt`。
+- **外部 Intent 带未知的 `Serializable` 会抛普通 `RuntimeException`**（API 32 及以下），任何应用都能借导出入口触发 → `IntentReader.kt`。
+- **系统分享面板的「存储图像」需要 `NSPhotoLibraryAddUsageDescription`**：缺了它，用户一点应用就被系统终止 → `app/ios/FluxDown.xcodeproj`。
+- **扫码支付不能指望同一台手机**：微信限制从相册识别支付码，要给「分享二维码」到另一台设备 → `qr.share`。
+- **WebView 放行过的证书不再回调 `onReceivedSslError`**：放行按整个数据分区生效，别的标签页会不声不响地打开，还显示安全锁。自己按分区和主机记下放行，`security` 据此计算，新标签页首次访问仍先说明 → `core/.../browser/SiteTrust.kt`。
+- **iOS 滚动视图初始 `contentOffset` 不能给 0**：标题栏透明时，0 会让开头约 100 点停在标题栏底下，每次进页都这样。本来就在顶部时不给这个值，由系统自己让开 → `app/src/ui/pageScroll.ts` 的 `start`。
+- **点开系统菜单时 iOS 会误报一块键盘高度**（长按菜单没有）：底部栏会离场，操作区会升高。页面与面板读 `typedKeyboard()` / `aboveKeyboard()`，不直接读 `keyboardFrame()` 或 `env(keyboard-inset-height)` → `app/src/ui/ios/menusKeyboard.ts`。
+- **系统大标题只在手指滚动时展开**：程序滚回顶部后仍是单行标题，要把大标题重新挂一次 → `app/src/ui/ios/largeTitle.ts::scrollToTop`。
+- **网页会自己滚动**（必应打开后就会）：浏览器工具栏只跟手指、滚轮和按键引起的滚动，不能只看 `onScrollChanged` → Android `browser/BrowserPage.kt`、`core/.../browser/BrowserView.kt`。
+- **手机里的 agent 不监听端口**：当前主机是远端时，按规则把下载发到「这部手机」一定送不到。目标是本机就直接在本机建任务 → `CaptureDeviceRules.kt`、`CapturePlan.swift`。
+- **iOS 续跑任务的进度长时间不动会被系统提前结束**：按分片计数的视频流，慢网加大分片时要把片内收到的字节折算进去，且只增不减 → `FragmentMeter.swift`。
+- **同一个 `batchId` 再发一次，引擎原样返回第一次的结果，不看这次的参数**（记录留 7 天）：建任务的请求没有答复时要用原编号再问，换编号就会建两份；改过目录等选项的，按任务的实际值说明改动有没有应用。编号在发请求之前就要存本机，外部确认窗一关界面就结束了 → `native/engine/src/download_manager/create.rs::create_tasks_inner`、`app/src/features/newtask/pending.ts`。
+- **用户关掉通知权限后，系统会拦下后台应用新发的 Toast**：结果提示要在窗口关闭之前发 → Android `capture/CaptureDomain.kt::finish`。
+- **`enableEdgeToEdge` 改不动 NSH 界面的系统栏图标**：NSH 载入时用系统 `WindowInsetsController` 接管了图标颜色，此后旧标志位被忽略，运行中切换深浅色会得到深底深字。Android 11 起要用同一个控制器再设一次；它还会在配置变化时用第一次传入的闭包重放，闭包要读现在的值 → `app/android/.../host/WindowAppearance.kt`。
+- **NSH 在 Android 上的 `glass` 不分深浅**，总是往白色混：深色时底色要垫到 90%，否则整条发灰、次要文字看不清 → `app/src/ui/nav.tsx`。
+- **双栏里不能按窗口宽度排版**：页边距、换行这类选择用 `@container` 查所在栏的宽度，页面最外层就是容器；`wide:` 只用来决定要不要双栏 → `app/src/ui/pageHost.ts::PAGE_MARGIN`。
+- **通知上点「暂停」时任务可能刚好完成**：暂停之后要再查一次状态，确实停住才发「已暂停」，否则会与「下载完成」同时出现 → `DownloadService.kt::pause`。
+- **iOS 更新应用会换沙盒路径**：agent 偏好里新增任何存本机目录的键，都要加进 `DIRECTORY_KEYS`，否则最近目录会指向不存在的旧路径 → `native/agent/src/embedded/ios_paths.rs`。界面自己存的草稿与批次记录不迁移，建任务时才换算 → `native/daemon/src/actor.rs::resolve_save_dir`。
+- **iOS 会给刚建的文件补文档编号**：「文件」应用里可见的文件在创建后 10～430 ms 内被系统写一次属性，只改状态变更时间，修改时间与内容不变（隐藏文件不受影响）。校验或查重刚好跨过这一刻，会把下完的任务判成「文件已改变」而失败。读内容用 `hash_verified_file`，改名与删除暂存文件用 `act_on_stage`，只有属性变了时按内容重新核对；不要直接比整份 `PersistentFileVersion` → `native/engine/src/file_hash.rs`。
+- **换链接会撤掉自动重试**：引擎换源时取消已排的重试、清空失败原因，只发整表。等重试时换链接的界面要自己接着发「继续」；整表里原因为空的任务不能再当作在等 → `app/src/features/task/editors.tsx::LinkEditor`、`app/src/store/verdict.ts::keepWaiting`。
+- **`nsh run` 显示的是演示数据**：它装的是 NSH 自带的开发宿主，里面没有 FluxDown 的外壳与 Rust 核心，界面接的是内存里的假外壳，终端会提示一次。看真实数据用 `task app:ios` / `app:android`，之后只改界面时用 `task app:ios:ui` → `app/src/bridge/index.ts::systemPort`、`Taskfile.yml`。
+- **界面测试的 `app.press` 等动画停下才返回，最多等 5 秒**：画面上有一直在动的东西时每一步都等满，3 秒的提示条早已消失，后面的 `until` 找不到它。样例主机的速度记录会让曲线一直滚动，所以只在演示时给出 → `app/src/bridge/fake/core.ts::recordSpeed`。
+- **iOS 系统分段控件是半透明的**：钉在滚动内容上面时，滚过的文字会从底下透出来，深色下与选项叠在一起。`Tabs` 在它下面垫了同形状的页面底色；别处要钉住它也得垫 → `app/src/ui/ios/controls.tsx::SystemSegmented` 的 `pinned`。
+- **行尾的装饰图标放进 `Row` 的 `control` 会变成点不动的死区**：`control` 在按钮之外，只放能点的控件；勾选、复制这类提示用 `accessory` → `app/src/ui/Row.tsx`。
+- **随数据变化的文字不能靠 `flex-wrap` 决定排版**：速度从 9.9 变成 10.5 就会换行，下面的内容跟着跳；大字号按 `isLargeText()` 固定分行 → `app/src/features/task/HeroCard.tsx::ProgressBlock`。
+- **`UIStepper` 默认上限 100**：属性逐个送达，数值先到、范围后到时会先被截断，放开范围也不恢复；要记住数值在设完范围后再赋一次 → `StepperControl.swift::setRange`。
+- **换壁纸会重建 Activity**：动态取色更换资源路径，`configChanges` 要含 `assetsPaths`（Android 16 起有效），否则页面与未保存内容丢失 → `app/android/app/src/main/AndroidManifest.xml`。
+- **`uiautomator dump` 在界面持续变化时会失败，却留下上一次的文件**：测试脚本要先删旧文件再抓，否则会按旧坐标点错地方。通知栏有进度条时更慢，按坐标点。
+- **面板里的 `Scroll` / `List` 要写 `keyboardShouldPersistTaps="handled"`**：默认是 `never`，下面的输入框还有焦点时点按只算收键盘，键盘已经收起也照样吞掉，一行怎么点都没反应。无头测试的 `press` 不模拟这一点，要在设备上从「新建下载」打开面板试 → `app/src/shell/FolderSheet.tsx`。
+- **Android 选保存目录不能用系统选择器（SAF）**：从 Android 11 起它不让选「Download」与各存储的根目录，已有「所有文件访问」也一样，用户只看到「无法使用此文件夹」；选到的目录换算成路径后，引擎写入仍要这项权限。改为用外壳的 `files.listDirectories` 逐级浏览，没有权限时就地申请 → `app/src/shell/FolderSheet.tsx`、`app/src/shell/folderLevel.ts`。
 
 ## FluxCloud（同级仓）
 

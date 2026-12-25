@@ -1,6 +1,6 @@
 # FluxDown — AI 工作契约（核心）
 
-多协议下载管理器（IDM 的免费替代），官网 <https://fluxdown.com>（旧域名 `fluxdown.zerx.dev` 长期保留）。**一套 Rust 引擎 `fluxdown_engine` + 多宿主 + 多客户端**：PC = GPUI（`fluxdown-desktop → fluxdown-agent → fluxdownd → fluxdown_engine`）；移动端 = `mobile/Android`（Compose + Flux Lumen，零 Material）与 `mobile/FluxDown`（SwiftUI + Liquid Glass），经 UniFFI（`native/mobile`）共享核心；NAS / 服务器 = `fluxdown-agent --server` + `fluxdownd`（React Web SPA 经 agent `/rpc`）。另有 CLI、WXT 浏览器扩展、Tampermonkey 用户脚本、JS 插件系统与 MCP / REST / aria2 API。旧 Flutter 工程、hub 与 `native/server` 已移除（维护边界见 `.omp/RULES.md`）。
+多协议下载管理器（IDM 的免费替代），官网 <https://fluxdown.com>（旧域名 `fluxdown.zerx.dev` 长期保留）。**一套 Rust 引擎 `fluxdown_engine` + 多宿主 + 多客户端**：PC = GPUI（`fluxdown-desktop → fluxdown-agent → fluxdownd → fluxdown_engine`）；移动端 = `mobile/Android`（Compose + Flux Lumen，零 Material）与 `mobile/FluxDown`（SwiftUI + Liquid Glass），经 UniFFI（`native/mobile`）共享核心，正以 NSH（TSX 界面 + Kotlin / Swift 外壳）重写于 `app/`，切换发布前旧工程仍是现役；NAS / 服务器 = `fluxdown-agent --server` + `fluxdownd`（React Web SPA 经 agent `/rpc`）。另有 CLI、WXT 浏览器扩展、Tampermonkey 用户脚本、JS 插件系统与 MCP / REST / aria2 API。旧 Flutter 工程、hub 与 `native/server` 已移除（维护边界见 `.omp/RULES.md`）。
 
 ---
 
@@ -81,7 +81,13 @@ cd web && bun run dev                 # Web SPA :5173（代理到 :17800 的 age
 cd website-v2 && bun run dev          # 官网 :4321
 cd fluxDown && npm run dev            # 扩展（Chrome）；dev:firefox / build / zip
 
-# ── 原生移动端 ──
+# ── NSH 移动端（app/；设计 app/DESIGN.md，桥接契约 app/CONTRACT.md）──
+task app:ios | app:ios:ui | app:android   # 装到模拟器并打开，真实核心与外壳；:ui 只换界面，几秒完成。直接 `nsh run` 没有外壳，显示的是演示数据
+bun app/scripts/sync-i18n.ts && cd app && nsh check && nsh test src/<目录>/__tests__/<名>.test.ts   # nsh 版本须与 app/scripts/fetch-sdk.ts 相同
+app/ios/scripts/build-core.sh [--flavor store|full] && app/ios/scripts/typecheck.sh && swift test --package-path app/ios/ShellKit
+cd app/android && ./gradlew :core:testDebugUnitTest :app:assembleDebug
+
+# ── 原生移动端（旧工程）──
 cd mobile/Android && ./gradlew :core:testDebugUnitTest :bridge:testDebugUnitTest :app:assembleDebug   # JAVA_HOME = Android Studio 自带 JBR
 mobile/FluxDown/scripts/build-core.sh [--release] [--flavor store|full]   # 改 Rust 后必须重跑；store = --no-default-features 剔除 BT/eD2K
 cd mobile/FluxDown/FluxKit && xcodebuild test -scheme FluxKit-Package -destination 'platform=iOS Simulator,name=iPhone 18 Pro'
@@ -152,7 +158,8 @@ cd mobile/FluxDown && xcodebuild build -project FluxDown.xcodeproj -scheme FluxD
 |规则|覆盖|
 |---|---|
 |`rule://mirror-wire-protocol`|帧判定 `judge_frame` / 合帧、队列增量、任务表分页载入、protocol DTO / 方法 / 事件 ↔ agent、GPUI、移动端、`web/src/lib/rpc`|
-|`rule://mirror-mobile-bridge`|UniFFI DTO / 通用分区 / 方法名 / 设置目录、reducer、内置分类基线 ↔ Android / iOS|
+|`rule://mirror-mobile-bridge`|UniFFI DTO / 通用分区 / 方法名 / 设置目录、reducer、内置分类基线 ↔ Android / iOS（旧工程）|
+|`rule://mirror-app`|NSH 移动端：外壳调用与事件契约、事件流 `WireItem`、两端外壳各自实现的规则、`app/src/shared` 直接引用的 `web/src` 纯模块|
 |`rule://mirror-downloads`|下载页纯模型（新建解析 / aria2c / 菜单事实 / 远程命令 / 做种 / 排序 / 任务组 / 剧集名称 / 来源构成 / 设备 / 重扫节流 / 历史与限速记忆 / 任务信息导出）↔ Web / 移动端；扩展 → Android App 外部唤起载荷（Intent extra / 协议参数）|
 |`rule://mirror-category-route`|分类目录路由、新建下载分类选择器、一键分类目录名推导（四端）|
 |`rule://mirror-engine-logic`|RSS 过滤、Content-Disposition / 字符集、Webhook 事件与端点、线程数风险档、代理直连名单归一化（engine ↔ agent）、站点代理规则与路由标签、站点 User-Agent 规则（engine ↔ 四端）、防吸血名字规则宽松解析（engine ↔ GPUI / Web / FluxCloud）|

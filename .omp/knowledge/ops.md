@@ -21,7 +21,7 @@
 - agent 收 `tracing`：有效 `RUST_LOG` 优先，否则第一方 target（含嵌入式引擎）按启动级别输出，其他 target 至多收 Warn。桌面监管器将 daemon stderr 追加到 `fluxdownd.stderr.log`（超 1MB 截断），将进程拉起、非零退出和崩溃循环记入 `agent.log`；`--server` 自身使用 stderr tracing。
 - 移动端本机主机在启动 daemon 前安装进程级订阅者。Android 将 daemon / engine 事件转发到引擎日志；引擎写入端尚未初始化或不启用独立写入端时，事件写入 `agent.log`。
 - Android 在应用专属外部 `files/logs/diagnostics/` 下写 `android/app-events.log`、`agent/agent.log` 和 `engine/fluxdown_*.log`。写入失败回退独立脱敏内部目录；发布器按组件合并文件通知，从 Rust 查询实际写入目录，不跨目录按时间排序。不迁移 DB、设置或历史日志。
-- Android 取证入口是共享 `Documents/FluxDown/Logs/`：首次通过系统目录选择器持久授权。运行中后台发布有界文本；Java 未捕获异常时最多等待后台发布 1 秒。写完暂存文件后才轮换，强制终止时可读取最近完整的 `*.txt` 或 `*.previous.txt`。启动时清理旧私有目录中符合宿主、agent 和引擎日志命名规则的未脱敏文件，不清理当前日志目录或更新旧 Download 副本。
+- Android 取证入口是共享 `Documents/FluxDown/Logs/`：首次通过系统目录选择器持久授权（`app/` 先建好目录，选择器直接停在它上面，用户只需确认）。运行中后台发布有界文本；Java 未捕获异常时最多等待后台发布 1 秒。写完暂存文件后才轮换，强制终止时可读取最近完整的 `*.txt` 或 `*.previous.txt`。启动时清理旧私有目录中符合宿主、agent 和引擎日志命名规则的未脱敏文件，不清理当前日志目录或更新旧 Download 副本。
 - Doctor、日志路径查询和 ZIP 导出读取实际 agent 日志目录（默认 `<agent 数据目录>/logs`），引擎路径来自 daemon。嵌入宿主的 Doctor 省略 `app_listener` / `local_server` / `disk_sleep`；网关允许同进程 App 在沙盒内导出 ZIP。
 
 **文本脱敏规则源**：`native/logfile/src/sanitize.rs`。引擎和 agent 用共享规则脱敏导出文本；Android 写盘还移除完整 HTTP(S)、FTP(S)、WebSocket（WS/WSS）、磁力和 eD2K 链接，避免保留链接携带的签名、文件名或哈希。下载启动日志不记录原始 URL。Android 宿主事件不记录异常消息。配置快照另用 `sanitize_json_export` 按结构清除秘密字段。

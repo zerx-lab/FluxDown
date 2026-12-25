@@ -1,0 +1,11 @@
+---
+description: NSH 移动端（app/）的桥接契约、事件流、两端外壳规则，以及它直接引用的 web/src 纯模块
+globs: '**/app/CONTRACT.md,**/app/src/bridge/**,**/app/src/shared/**,**/app/src/features/task/failure.ts,**/app/src/features/newtask/linksIn.ts,**/app/src/features/*/__tests__/*.json,**/app/android/app/src/main/java/**,**/app/android/core/src/main/java/**,**/app/android/bridge/src/main/java/**,**/app/ios/FluxDown/**,**/app/ios/ShellKit/Sources/**,**/native/mobile/src/wire.rs,**/native/mobile/src/session.rs,**/native/mobile/src/error.rs,**/web/src/lib/**,**/web/src/pages/downloads/model/**,**/web/src/pages/downloads/dialogs/**,**/web/src/pages/downloads/detail/**,**/web/src/pages/downloads/table/**,**/web/src/pages/rss/**,**/web/src/pages/webhooks/**,**/web/src/pages/settings/sections/account/**,**/fluxDown/background/resource-policy.ts,**/fluxDown/utils/resource-types.ts,**/fluxDown/utils/hls-playlist.ts,**/fluxDown/page/**'
+alwaysApply: false
+---
+
+# mirror-app（Cursor 薄适配）
+
+完整规则正文见 [`.omp/rules/mirror-app.md`](mdc:.omp/rules/mirror-app.md)。
+
+编辑命中本规则路径时：**必须先 Read 该文件并遵守全文**；本适配器不复制正文。omp TTSR 流式打断在 Cursor 侧不可用，硬拦截见 `.cursor/hooks`（`forbidden-commands` / git 红线）。
