@@ -384,6 +384,33 @@ async fn resume_waits_for_pause_flush_and_stale_done_cannot_pause_new_generation
     );
 }
 
+/// worker 还在收尾（如封装录制）时，「全部暂停」的整表不能先说已暂停。
+#[tokio::test]
+async fn bulk_pause_shows_a_task_as_paused_only_after_its_worker_stops() {
+    let (dir, db, _injector) = sqlite_fault_fixture("bulk_pause_flush").await;
+    insert_task_at_status(&db, "recording", &dir.to_string_lossy(), "live.ts", 1).await;
+    let sink = Arc::new(RecordingSink::new());
+    let mut manager = sched_manager_with_sink(&db, 1, sink.clone());
+    occupy_slot(&mut manager, "recording", 17, "", false);
+    let shown = || {
+        sink.events()
+            .into_iter()
+            .rev()
+            .find_map(|event| match event {
+                EngineEvent::TasksSnapshot(tasks) => tasks.first().map(|task| task.status),
+                _ => None,
+            })
+    };
+
+    manager.batch_pause_all(&["recording".to_owned()]).await;
+    assert!(manager.runs.is_stopping("recording"));
+    assert_eq!(shown(), Some(1));
+
+    assert!(manager.runs.retire_stopping("recording", 17).is_some());
+    manager.send_tasks_snapshot().await;
+    assert_eq!(shown(), Some(2));
+}
+
 #[tokio::test]
 async fn pause_database_failure_keeps_barrier_until_matching_done() {
     let (dir, db, injector) = sqlite_fault_fixture("pause_barrier_failure").await;

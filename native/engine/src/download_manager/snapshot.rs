@@ -545,7 +545,16 @@ impl DownloadManager {
         // 旧快照回退成「下载中」，见 `Db::lock_event_order`。
         let _order = self.db.lock_event_order().await;
         match self.db.load_all_tasks().await {
-            Ok(tasks) => self.sink.emit(EngineEvent::TasksSnapshot(tasks)),
+            Ok(mut tasks) => {
+                // 暂停先写进库，worker 可能还在写盘或封装录制。停下之后才算暂停，由
+                // `finish_pending_pause` 发最后一帧；提前说停了，手机会收掉让它继续运行的前台服务。
+                for task in &mut tasks {
+                    if task.status == 2 && self.runs.is_stopping(&task.task_id) {
+                        task.status = 1;
+                    }
+                }
+                self.sink.emit(EngineEvent::TasksSnapshot(tasks));
+            }
             Err(e) => log_info!("[manager] send_tasks_snapshot error: {}", e),
         }
     }
