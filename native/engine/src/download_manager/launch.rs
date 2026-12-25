@@ -141,9 +141,13 @@ impl DownloadManager {
 
     /// 起跑前把状态认领为「准备中」：worker 之后只在任务仍处于运行态时才写运行阶段
     /// （见 [`crate::db::Db::enter_run_phase`]），从暂停 / 失败恢复的任务必须先离开旧状态。
+    ///
+    /// 认领后立刻广播。worker 要先联网探测才报进度，这期间线路等事件会让客户端按手上的任务行
+    /// 重新发布；还停在「失败」的行会被当成最终结果，自动重试时误报一次下载失败。
     pub(super) async fn claim_run(&mut self, task_id: &str, queue_id: &str, is_bt: bool) -> bool {
         let Err(error) = self.db.update_task_status(task_id, 5, "").await else {
             self.forget_startup_resume(task_id).await;
+            self.emit_progress_from_db(task_id, 5, 0, "", 0).await;
             return true;
         };
         let message = format!("claim task for download: {error:#}");

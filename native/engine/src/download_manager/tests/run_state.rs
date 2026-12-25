@@ -14,6 +14,7 @@ use crate::db::Db;
 use crate::download_manager::run_registry::ActiveRun;
 use crate::download_manager::{DownloadManager, TaskDone, TaskDonePhase};
 use crate::downloader::outcome::WorkerOutcome;
+use crate::events::EngineEvent;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -43,6 +44,32 @@ async fn late_run_phase_write_cannot_revive_a_stopped_task() -> TestResult {
         assert_eq!(status_of(&db, &id).await?, 1);
     }
     assert!(!db.enter_run_phase("deleted", 1).await?);
+    Ok(())
+}
+
+/// 起跑认领后立刻播「准备中」，不等 worker 联网探测：客户端手上的旧「失败」要马上让位。
+#[tokio::test]
+async fn claiming_a_run_announces_that_the_old_failure_is_over() -> TestResult {
+    let db = Db::connect("sqlite::memory:").await?;
+    insert_task_at_status(&db, "retry", "/tmp", "file.bin", 4).await;
+    let sink = Arc::new(RecordingSink::new());
+    let mut manager = sched_manager_with_sink(&db, 1, sink.clone());
+
+    assert!(manager.claim_run("retry", "", false).await);
+    let announced: Vec<_> = sink
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            EngineEvent::TaskProgress {
+                task_id,
+                status,
+                error_message,
+                ..
+            } => Some((task_id, status, error_message)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(announced, [("retry".to_owned(), 5, String::new())]);
     Ok(())
 }
 
