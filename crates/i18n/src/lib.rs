@@ -534,6 +534,33 @@ mod tests {
         Ok(())
     }
 
+    /// 中英文用同一组占位符：少一个会丢信息，多一个会原样显示 `{x}`。
+    /// `donateDate` 是日期写法，两种语言本来就取不同的部分。
+    #[test]
+    fn baseline_locales_use_the_same_placeholders() -> Result<(), I18nError> {
+        let catalog = I18nCatalog::load_embedded()?;
+        let (english, chinese) = (catalog.table("en"), catalog.table("zh"));
+        assert!(
+            english.is_some() && chinese.is_some(),
+            "baseline locales must be bundled"
+        );
+        let (Some(english), Some(chinese)) = (english, chinese) else {
+            return Ok(());
+        };
+        let different: Vec<_> = english
+            .iter()
+            .filter(|(key, value)| {
+                key.as_str() != "donateDate"
+                    && chinese
+                        .get(key.as_str())
+                        .is_some_and(|other| placeholders(value) != placeholders(other))
+            })
+            .map(|(key, _)| key)
+            .collect();
+        assert!(different.is_empty(), "placeholders differ: {different:?}");
+        Ok(())
+    }
+
     /// 语言表懒解析，损坏的嵌入资源要到运行时才暴露；这里逐个解析，测试期即发现。
     #[test]
     fn every_embedded_locale_parses() {
