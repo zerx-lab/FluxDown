@@ -3057,6 +3057,14 @@ pub async fn run_coordinated_download(
         }
     }
 
+    log_info!(
+        "[coordinator] task {} disk: grow_on_write={} segments={} {}",
+        task_id,
+        !file_layout.preallocates(),
+        segments.len(),
+        sync_gate.stats()
+    );
+
     // 加速来源累计的最终增量（worker 已全部退出，在途租约已并入槽位回报）。
     flush_source_bytes(db, task_id, spawn_gen, source_peak, &mut source_flushed).await;
 

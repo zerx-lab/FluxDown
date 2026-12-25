@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 use tokio::fs::OpenOptions;
@@ -68,6 +69,53 @@ pub(super) fn buf_writer_capacity_for_segment(remaining_bytes: i64) -> usize {
 pub(super) struct FileSyncGate {
     inner: Arc<StdMutex<GateState>>,
     notify: Arc<Notify>,
+    stats: Arc<DiskStats>,
+}
+
+/// 一次协调器运行的落盘耗时。慢存储（SD 卡、U 盘）上速度起伏时，据此区分是写卡慢，
+/// 还是网络或反复重建请求造成的。
+#[derive(Default)]
+pub(super) struct DiskStats {
+    /// 全部 worker 等待写入页缓存的累计时间；内核限流脏页时会显著变大。
+    write_wait_us: AtomicU64,
+    longest_write_us: AtomicU64,
+    syncs: AtomicU64,
+    sync_us: AtomicU64,
+    longest_sync_us: AtomicU64,
+}
+
+fn elapsed_us(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+impl DiskStats {
+    pub(super) fn record_write(&self, started: Instant) {
+        let us = elapsed_us(started);
+        self.write_wait_us.fetch_add(us, Ordering::Relaxed);
+        self.longest_write_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    fn record_sync(&self, started: Instant) {
+        let us = elapsed_us(started);
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        self.sync_us.fetch_add(us, Ordering::Relaxed);
+        self.longest_sync_us.fetch_max(us, Ordering::Relaxed);
+    }
+}
+
+impl std::fmt::Display for DiskStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ms = |value: &AtomicU64| value.load(Ordering::Relaxed) / 1000;
+        write!(
+            f,
+            "write_wait={}ms longest_write={}ms fsyncs={} fsync_total={}ms longest_fsync={}ms",
+            ms(&self.write_wait_us),
+            ms(&self.longest_write_us),
+            self.syncs.load(Ordering::Relaxed),
+            ms(&self.sync_us),
+            ms(&self.longest_sync_us),
+        )
+    }
 }
 
 /// 抽干 worker 侧 durable 进度表，对照 coordinator 权威 `segments` 过滤后供批量落库。
@@ -278,7 +326,12 @@ impl FileSyncGate {
                 failure: None,
             })),
             notify: Arc::new(Notify::new()),
+            stats: Arc::default(),
         }
+    }
+
+    pub(super) fn stats(&self) -> &DiskStats {
+        &self.stats
     }
 
     /// 最近一次已完成 fdatasync 的起始时刻。
@@ -325,6 +378,7 @@ impl FileSyncGate {
                 crate::output::flush_data_blocking(&file)
             }))
             .unwrap_or_else(|_| Err(std::io::Error::other("background fdatasync panicked")));
+            gate.stats.record_sync(start);
             // 先释放复制句柄再通知：Windows 上它与写入句柄共享同一文件对象，最后一个
             // 句柄关闭时 NTFS 会把修改时间刷成当前时间。若晚于完成期 apply_server_mtime
             // 才关闭，会覆盖服务器文件时间；等待者被唤醒前释放即排除该时序。
@@ -397,6 +451,7 @@ impl FileSyncGate {
                 // 调用契约保证 snap_t 取于本方法之前，故 my_start >= snap_t。
                 let my_start = Instant::now();
                 let res = crate::output::flush_data(file).await;
+                self.stats.record_sync(my_start);
                 {
                     let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     st.syncing = false;

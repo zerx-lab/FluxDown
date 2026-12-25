@@ -1719,7 +1719,10 @@ pub(super) async fn do_segment(
                                 allowed = speed_limiter.consume(remaining) => allowed,
                             };
                             let end = offset + allowed as usize;
-                            if let Err(error) = file.write_all(&write_slice[offset..end]).await {
+                            let write_started = Instant::now();
+                            let written = file.write_all(&write_slice[offset..end]).await;
+                            sync_gate.stats().record_write(write_started);
+                            if let Err(error) = written {
                                 break 'body Err(error.into());
                             }
                             if let Some(progress) = &mut provisional {
