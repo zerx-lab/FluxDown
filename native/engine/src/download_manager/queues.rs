@@ -31,7 +31,8 @@ pub(super) type ScheduleEdge = (String, bool);
 ///   跨午夜窗口在凌晨补触发的「昨日启动边沿」记为昨天，不能占掉今天 23:00
 ///   的正常启动），保证每边沿每天至多处理一次——含手动启停后的不重复触发；
 /// - 返回值 `.1` = 应执行的动作 `(queue_id, 是否启动)`；同队列同天两个
-///   边沿都新近越过时只保留时间靠后的那个，平局（start == stop）取停止。
+///   边沿都已越过时只看时间靠后的那个，平局（start == stop）取停止。它今天
+///   已处理过就什么也不做：只改了较早的时刻，不能盖过较晚的那个。
 pub(super) fn due_schedule_actions<'a>(
     queues: impl Iterator<Item = &'a QueueInfo>,
     fired: &HashMap<ScheduleEdge, chrono::NaiveDate>,
@@ -45,8 +46,8 @@ pub(super) fn due_schedule_actions<'a>(
         if !q.schedule_enabled || (q.schedule_days & day_bit) == 0 {
             continue;
         }
-        // (边沿时刻, 是否启动边沿)；未配置/非法的边沿跳过。
-        let mut newest: Option<(u32, bool)> = None;
+        // (边沿时刻, 是否启动边沿, 今天是否已处理)；未配置/非法的边沿跳过。
+        let mut newest: Option<(u32, bool, bool)> = None;
         for (time, is_start) in [
             (parse_hhmm(&q.schedule_start), true),
             (parse_hhmm(&q.schedule_stop), false),
@@ -55,16 +56,17 @@ pub(super) fn due_schedule_actions<'a>(
             if now_min < minute {
                 continue; // 今天尚未到点
             }
-            if fired.get(&(q.queue_id.clone(), is_start)) == Some(&today) {
-                continue; // 今天已处理过该边沿
+            let edge = (q.queue_id.clone(), is_start);
+            let handled = fired.get(&edge) == Some(&today);
+            if !handled {
+                passed_edges.push((edge, today));
             }
-            passed_edges.push(((q.queue_id.clone(), is_start), today));
             // 平局取停止边沿：迭代顺序 start 在前，`>=` 让后者覆盖——宁停不启。
-            if newest.is_none_or(|(m, _)| minute >= m) {
-                newest = Some((minute, is_start));
+            if newest.is_none_or(|(m, _, _)| minute >= m) {
+                newest = Some((minute, is_start, handled));
             }
         }
-        if let Some((_, is_start)) = newest {
+        if let Some((_, is_start, false)) = newest {
             actions.push((q.queue_id.clone(), is_start));
         }
         // 跨午夜窗口（stop < start，如 23:00-07:00）：凌晨（now < stop）时昨日的
@@ -86,6 +88,17 @@ pub(super) fn due_schedule_actions<'a>(
         }
     }
     (passed_edges, actions)
+}
+
+/// 定时判定用的本地日期、星期位与当天分钟数。
+pub(super) fn schedule_now() -> (chrono::NaiveDate, i32, u32) {
+    use chrono::{Datelike, Timelike};
+    let now = chrono::Local::now();
+    (
+        now.date_naive(),
+        1 << now.weekday().num_days_from_monday(),
+        now.hour() * 60 + now.minute(),
+    )
 }
 
 impl DownloadManager {
@@ -825,6 +838,8 @@ impl DownloadManager {
             );
             return;
         }
+        // 已到点的先按旧计划处理完，否则下面会把它们当成新计划里不该补触发的时刻。
+        self.tick_queue_schedules().await;
         let days = if days & 0x7f == 0 { 0x7f } else { days & 0x7f };
         // 两个时刻都为空的「启用」没有任何可执行的动作——规范化为未启用，
         // 杜绝「已启用但永不触发」的僵尸状态（侧栏定时图标等 UI 均以
@@ -839,13 +854,31 @@ impl DownloadManager {
             return;
         }
         if let Some(q) = self.queue.settings.get_mut(&queue_id) {
+            let same_start = q.schedule_start == start;
+            let same_stop = q.schedule_stop == stop;
+            let only_days = q.schedule_enabled && enabled && same_start && same_stop;
             q.schedule_enabled = enabled;
             q.schedule_start = start;
             q.schedule_stop = stop;
             q.schedule_days = days;
+            // 改过的时刻当天仍可触发；没改的不重放，否则下午改一下启动时刻，早上的停止
+            // 会再执行一次，把用户手动启动的队列停掉。
+            self.schedule_fired.retain(|(id, is_start), _| {
+                *id != queue_id || if *is_start { same_start } else { same_stop }
+            });
+            // 只改了星期：勾上今天不补触发今天已经过去的时刻。
+            if only_days {
+                let (today, day_bit, now_min) = schedule_now();
+                let (passed, _) = due_schedule_actions(
+                    std::iter::once(&*q),
+                    &self.schedule_fired,
+                    today,
+                    day_bit,
+                    now_min,
+                );
+                self.schedule_fired.extend(passed);
+            }
         }
-        // 计划变更后清空该队列的边沿账本，让新时刻当天仍可触发。
-        self.schedule_fired.retain(|(qid, _), _| qid != &queue_id);
         log_info!("[manager] updated schedule for queue '{}'", queue_id);
         self.send_all_queues().await;
     }
@@ -868,11 +901,7 @@ impl DownloadManager {
     /// 启停后同一天不会重复触发；休眠/重启错过的边沿在当天恢复运行后补
     /// 触发一次。同天两个边沿都新近越过时只执行时间靠后的那个。
     pub async fn tick_queue_schedules(&mut self) {
-        use chrono::{Datelike, Timelike};
-        let now = chrono::Local::now();
-        let today = now.date_naive();
-        let day_bit = 1i32 << now.weekday().num_days_from_monday();
-        let now_min = now.hour() * 60 + now.minute();
+        let (today, day_bit, now_min) = schedule_now();
         let (passed_edges, actions) = due_schedule_actions(
             self.queue.settings.values(),
             &self.schedule_fired,

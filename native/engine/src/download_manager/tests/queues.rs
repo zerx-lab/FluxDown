@@ -1087,6 +1087,57 @@ async fn moving_pending_task_into_free_queue_starts_it() {
     cancel_all_active(&mgr);
 }
 
+/// 改计划只让改过的时刻当天重新触发：没改的时刻、以及刚勾上的今天里已经过去的时刻，
+/// 都不能把用户手动启动的队列停掉。
+#[tokio::test]
+async fn editing_a_schedule_replays_only_the_changed_time() -> Result<(), Box<dyn std::error::Error>>
+{
+    let later = || crate::model::LATER_QUEUE_ID.to_owned();
+    let (_, today, _) = crate::download_manager::queues::schedule_now();
+    let running = |mgr: &DownloadManager| mgr.queue.settings[&later()].is_running;
+    // 00:00 任何时候都已经过去；23:59 只有当天最后一分钟才算过去，那时启动与否都不影响断言。
+    for days in [0x7f, 0x7f & !today] {
+        let db = Db::connect("sqlite::memory:").await?;
+        db.seed_builtin_queues().await?;
+        let mut mgr = sched_manager(&db, 2);
+        mgr.load_queues().await;
+        mgr.set_queue_schedule(later(), true, String::new(), "00:00".into(), days)
+            .await;
+        mgr.tick_queue_schedules().await;
+        mgr.start_queue(later()).await;
+
+        mgr.set_queue_schedule(later(), true, String::new(), "00:00".into(), 0x7f)
+            .await;
+        mgr.tick_queue_schedules().await;
+        assert!(
+            running(&mgr),
+            "changing the weekdays replayed a passed stop"
+        );
+
+        mgr.set_queue_schedule(later(), true, "23:59".into(), "00:00".into(), 0x7f)
+            .await;
+        mgr.tick_queue_schedules().await;
+        assert!(
+            running(&mgr),
+            "changing the start time replayed a passed stop"
+        );
+    }
+
+    let db = Db::connect("sqlite::memory:").await?;
+    db.seed_builtin_queues().await?;
+    let mut mgr = sched_manager(&db, 2);
+    mgr.load_queues().await;
+    mgr.set_queue_schedule(later(), true, String::new(), "23:59".into(), 0x7f)
+        .await;
+    mgr.tick_queue_schedules().await;
+    mgr.start_queue(later()).await;
+    mgr.set_queue_schedule(later(), true, String::new(), "00:00".into(), 0x7f)
+        .await;
+    mgr.tick_queue_schedules().await;
+    assert!(!running(&mgr), "a changed time still takes effect today");
+    Ok(())
+}
+
 /// 主队列恒运行：停止与定时（含定时 tick）都不能让它停下或暂停其中的活跃任务；
 /// 其他队列照常可停。
 #[tokio::test]
@@ -1342,6 +1393,34 @@ fn schedule_edge_fires_once_per_day() {
     let tomorrow = today.succ_opt().unwrap();
     let (_, actions) = due_schedule_actions(queues.iter(), &fired, tomorrow, 1, 600);
     assert_eq!(actions.len(), 1, "a new day re-arms the edge");
+}
+
+/// 只改其中一个时刻，两个时刻今天都已过：较晚的那个处理过了，就不回头执行较早的。
+#[test]
+fn a_changed_earlier_time_does_not_override_the_handled_later_one() {
+    let today = chrono::NaiveDate::default();
+    for (start, stop, start_handled, now_min, action) in [
+        // 20:00 启动后正在下载，把停止改为 01:00：今晚继续下载。
+        ("20:00", "01:00", true, 21 * 60 + 30, None),
+        // 07:00 停止后，把启动改为 02:00：白天不启动。
+        ("02:00", "07:00", false, 10 * 60, None),
+        // 改过的时刻更晚，照常执行。
+        ("08:00", "07:00", false, 10 * 60, Some(true)),
+    ] {
+        let queues = [sched_queue("q", true, start, stop, 0x7f)];
+        let fired = HashMap::from([(("q".to_string(), start_handled), today)]);
+        let (passed, actions) = due_schedule_actions(queues.iter(), &fired, today, 1, now_min);
+        assert_eq!(
+            passed,
+            vec![(("q".to_string(), !start_handled), today)],
+            "{start}-{stop}"
+        );
+        assert_eq!(
+            actions.first().map(|(_, is_start)| *is_start),
+            action,
+            "{start}-{stop}"
+        );
+    }
 }
 
 #[test]
