@@ -639,19 +639,11 @@ pub(crate) async fn claim_rename_checked(
     dst: &Path,
     verified: &mut Option<crate::file_hash::VerifiedFile>,
 ) -> std::io::Result<()> {
-    let version = verified.take();
-    let (src, dst) = (src.to_path_buf(), dst.to_path_buf());
-    let (result, version) = tokio::task::spawn_blocking(move || {
-        let result = version
-            .as_ref()
-            .map_or(Ok(()), |version| version.recheck_stage(&src))
-            .and_then(|()| crate::exclusive_rename::rename_noreplace(&src, &dst));
-        (result, version)
+    let dst = dst.to_path_buf();
+    crate::file_hash::act_on_stage(src, verified, move |src| {
+        crate::exclusive_rename::rename_noreplace(src, &dst)
     })
     .await
-    .map_err(std::io::Error::other)?;
-    *verified = version;
-    result
 }
 
 /// Use an already-held publication guard when the caller also owns source

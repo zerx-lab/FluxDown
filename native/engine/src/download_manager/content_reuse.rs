@@ -100,10 +100,11 @@ impl ActorReuse {
         };
         let ReuseSearch { candidate, stage } =
             found.map_err(|error| DownloadError::Other(format!("staged SHA-256: {error}")))?;
+        // 校验和读过的与这次读到的不是同一版本：不复用。改名前还会按校验和核对一遍内容。
         if let (Some((_, checksum_version)), Some((_, version))) = (checksum, &stage)
             && !checksum_version.same_version(version)?
         {
-            return Err(DownloadError::Other(FileHashError::Stale.to_string()));
+            return Ok((None, None));
         }
         let reused = if let Some(mut candidate) = candidate {
             candidate.verified_checksum = checksum.map(|(spec, _)| spec.to_owned());

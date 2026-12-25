@@ -1883,9 +1883,8 @@ async fn run_download_inner(
                         .map(|m| m.is_dir())
                         .unwrap_or(false);
                     if !is_dir {
-                        if let Some(version) = &staged_version {
-                            version.recheck_stage(temp_path)?;
-                        }
+                        crate::file_hash::act_on_stage(temp_path, &mut staged_version, |_| Ok(()))
+                            .await?;
                         match publication.remove_unlinked_file(&dst).await {
                             Ok(()) => {
                                 log_info!(
