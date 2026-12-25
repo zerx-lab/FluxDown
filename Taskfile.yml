@@ -5,6 +5,18 @@ version: "3"
 dotenv: [".env"]
 
 tasks:
+  app:android:
+    desc: "把 NSH 移动端（真实核心与外壳）装到 Android 设备并打开，没连设备时自动启动虚拟机；指定设备或虚拟机加 DEVICE=<序列号或虚拟机名>，-- 后的参数传给 Gradle"
+    dir: app/android
+    env:
+      DEVICE: "{{.DEVICE}}"
+      ANDROID_HOME: '{{.ANDROID_HOME | default (printf "%s/Library/Android/sdk" .HOME)}}'
+      # 与 Android Studio 用同一个 JDK，两边共用 Gradle 守护进程；没装时用环境里的。
+      JAVA_HOME:
+        sh: 'jbr="/Applications/Android Studio.app/Contents/jbr/Contents/Home"; [ -d "$jbr" ] && echo "$jbr" || echo "$JAVA_HOME"'
+    cmds:
+      - bun scripts/run.ts {{.CLI_ARGS}}
+
   check:memory:
     desc: "检查项目决定、索引、规则适配与引用"
     cmds:
