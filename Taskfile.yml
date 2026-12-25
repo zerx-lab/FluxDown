@@ -5,6 +5,22 @@ version: "3"
 dotenv: [".env"]
 
 tasks:
+  app:ios:
+    desc: "把 NSH 移动端（真实核心与外壳）装到已启动的 iOS 模拟器并打开，参数 -- --flavor store|full --release"
+    cmds:
+      - app/ios/scripts/build-core.sh --run {{.CLI_ARGS}}
+
+  app:ios:ui:
+    desc: "只把界面换进模拟器里已装好的应用并重启，几秒完成，数据是真实的；改了 Rust 或 Swift 用 app:ios。开着多台时加 UDID=<编号>"
+    vars:
+      UDID: '{{.UDID | default "booted"}}'
+      APP:
+        sh: xcrun simctl get_app_container {{.UDID}} com.fluxdown.app app
+    cmds:
+      - bun app/scripts/build-ui.ts --flavor "$(cat app/ios/CoreBindings/Artifacts/flavor)" --out "{{.APP}}/nsh"
+      - xcrun simctl terminate {{.UDID}} com.fluxdown.app 2>/dev/null || true
+      - xcrun simctl launch {{.UDID}} com.fluxdown.app
+
   app:android:
     desc: "把 NSH 移动端（真实核心与外壳）装到 Android 设备并打开，没连设备时自动启动虚拟机；指定设备或虚拟机加 DEVICE=<序列号或虚拟机名>，-- 后的参数传给 Gradle"
     dir: app/android

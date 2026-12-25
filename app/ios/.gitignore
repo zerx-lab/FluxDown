@@ -1,0 +1,13 @@
+# Rust 核心与绑定（scripts/build-core.sh、build-bindings.sh 生成）
+CoreBindings/Artifacts/
+CoreBindings/Sources/
+
+# Xcode / SwiftPM
+xcuserdata/
+DerivedData/
+.build/
+.swiftpm/
+*.xcresult
+
+# 归档、IPA 与类型检查缓存
+build/
