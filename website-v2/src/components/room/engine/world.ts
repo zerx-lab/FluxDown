@@ -17,6 +17,7 @@ import { Boxes, PHOTOS, Props } from "./props";
 import { Swing } from "./swing";
 import { Screens } from "./screens";
 import { BLOBS, createShared } from "./shading";
+import { Boombox } from "./boombox";
 import { Sound } from "./sound";
 import { BASKET, BOARD, CHAIR, CLOCK, DESK, LAMP_BULB, MONITOR, PC, PENDANT, ROOM, WINDOW, isFree } from "./space";
 import { Terminal, type OutsideAction, type RoomAction } from "./terminal";
@@ -84,6 +85,7 @@ export class World {
   readonly terminal: Terminal;
   readonly screens: Screens;
   readonly sound = new Sound();
+  private readonly boombox = new Boombox();
   readonly lighting: Lighting;
   readonly post: Post;
   private readonly props: Props;
@@ -154,6 +156,7 @@ export class World {
       this.sound.key();
     };
     scene.add(this.interior.root, ...this.view.group, this.dev.root, this.cat.root, this.papers.mesh, this.boxes.group, this.board.mesh, this.props.group, this.watering.group);
+    scene.add(this.boombox.group);
     // 除台灯外的部件不会移动
     this.interior.root.matrixAutoUpdate = false;
 
@@ -505,6 +508,11 @@ export class World {
     this.cat.update(dt, camera.position, still, this.legs);
     if (!this.dev.phoneLight(this.lighting.screen)) this.lighting.aimScreen();
     this.lighting.update(dt, still);
+    const { music } = this.sound;
+    music.spectrum.update(dt, still);
+    // 灯带跟着鼓点亮一下
+    shared.uStrip.value.multiplyScalar(1 + music.spectrum.beat * 0.45);
+    this.boombox.update(dt, still, music, camera);
 
     this.obstacles = [
       { at: this.dev.head, r: 0.15, result: "hit" },
@@ -539,7 +547,7 @@ export class World {
     this.shadowClock += 1;
     renderer.shadowMap.autoUpdate = false;
     renderer.shadowMap.needsUpdate = this.shadowClock % this.quality.shadowEvery === 0;
-    lighting.capture([this.dev.root, this.cat.root, this.interior.chair, this.papers.mesh, this.watering.group, ...props.hiddenFromProbe]);
+    lighting.capture([this.dev.root, this.cat.root, this.interior.chair, this.papers.mesh, this.watering.group, this.boombox.group, ...props.hiddenFromProbe]);
     this.post.render(this.scene, camera, this.time);
   }
 
@@ -562,6 +570,7 @@ export class World {
     this.lighting.dispose();
     this.post.dispose();
     this.sound.dispose();
+    this.boombox.dispose();
     this.interior.root.traverse((object) => {
       if (object instanceof Mesh) object.geometry.dispose();
     });

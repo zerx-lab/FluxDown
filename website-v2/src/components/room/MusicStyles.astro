@@ -1,0 +1,630 @@
+---
+/** 音响选歌面板的样式(结构见 MusicDeck.tsx)。变量取自 RoomStyles 的 `.room`。 */
+---
+
+<style is:global>
+  @layer theme, base, components, utilities;
+
+  /* 注册成颜色才能渐变:换歌时整块面板慢慢换色 */
+  @property --tone {
+    syntax: "<color>";
+    inherits: true;
+    initial-value: #ff8f3d;
+  }
+
+  @layer components {
+    .room-music {
+      /* 收起时缩在音响上 */
+      --from-x: 0px;
+      --from-y: 0px;
+      inline-size: min(860px, 100vw - 24px);
+      max-inline-size: none;
+      block-size: min(580px, 100dvh - 24px);
+      max-block-size: none;
+      margin: auto;
+      padding: 0;
+      border: 0;
+      border-radius: 24px;
+      overflow: hidden;
+      overscroll-behavior: contain;
+      color: var(--ink);
+      background:
+        radial-gradient(80% 70% at 22% 24%, color-mix(in oklab, var(--tone) 30%, transparent), transparent 72%),
+        radial-gradient(60% 60% at 0% 100%, color-mix(in oklab, var(--tone) 14%, transparent), transparent 70%),
+        oklch(0.17 0.014 265);
+      box-shadow:
+        inset 0 0 0 1px var(--edge),
+        0 30px 90px oklch(0 0 0 / 0.6);
+      opacity: 0;
+      scale: 0.12;
+      translate: var(--from-x) var(--from-y);
+      transition-property: opacity, scale, translate, display, overlay, --tone;
+      transition-duration: 240ms, 240ms, 240ms, 240ms, 240ms, 900ms;
+      transition-timing-function: cubic-bezier(0.5, 0, 0.8, 0.4);
+      transition-behavior: allow-discrete;
+    }
+    .room-music[open] {
+      opacity: 1;
+      scale: 1;
+      translate: 0 0;
+      transition-duration: 200ms, 480ms, 480ms, 480ms, 480ms, 900ms;
+      transition-timing-function: cubic-bezier(0.2, 1.1, 0.3, 1);
+    }
+    @starting-style {
+      .room-music[open] {
+        opacity: 0;
+        scale: 0.12;
+        translate: var(--from-x) var(--from-y);
+      }
+    }
+    /* 比咖啡弹窗透:后面的屋子正跟着歌亮 */
+    .room-music::backdrop {
+      overflow: hidden;
+      overscroll-behavior: contain;
+      background: oklch(0.08 0.01 265 / 0.36);
+      opacity: 0;
+      transition-property: opacity, display, overlay;
+      transition-duration: 320ms;
+      transition-behavior: allow-discrete;
+    }
+    .room-music[open]::backdrop {
+      opacity: 1;
+    }
+    @starting-style {
+      .room-music[open]::backdrop {
+        opacity: 0;
+      }
+    }
+
+    .music {
+      position: relative;
+      display: grid;
+      grid-template: minmax(0, 1fr) / minmax(0, 1fr) minmax(0, 0.82fr);
+      block-size: 100%;
+    }
+    .music-close {
+      position: absolute;
+      inset-block-start: 12px;
+      inset-inline-end: 12px;
+    }
+
+    /* ── 左边:卡带、频谱与控制 ── */
+    .music-deck {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+      min-inline-size: 0;
+      min-block-size: 0;
+      padding: 24px 26px 20px;
+    }
+    .music-stage {
+      --bass: 0;
+      --beat: 0;
+      --played: 0;
+      position: relative;
+      flex: 1;
+      display: grid;
+      place-items: center;
+      inline-size: 100%;
+      min-block-size: 0;
+      perspective: 900px;
+    }
+    .music-stage canvas {
+      position: absolute;
+      inset: 0;
+      inline-size: 100%;
+      block-size: 100%;
+      mask: linear-gradient(transparent, black 40%);
+    }
+    .music-tape {
+      position: absolute;
+      /* 靠上放,下面露出一截频谱 */
+      inset: 0 0 auto;
+      inline-size: min(100% - 40px, 310px);
+      block-size: 72%;
+      margin-inline: auto;
+      overflow: visible;
+      stroke-linejoin: round;
+      filter: drop-shadow(0 14px 22px oklch(0 0 0 / 0.55)) drop-shadow(0 0 calc(4px + 22px * var(--bass)) color-mix(in oklab, var(--tone) 60%, transparent));
+      scale: calc(1 + 0.022 * var(--beat));
+      animation: music-insert 560ms cubic-bezier(0.2, 1.2, 0.35, 1);
+    }
+    .tape-shell {
+      fill: #2c313c;
+      stroke: #0b0c10;
+      stroke-width: 5;
+    }
+    .tape-neon {
+      fill: oklch(0.66 0.2 330);
+      opacity: 0.7;
+    }
+    .tape-lamp {
+      fill: oklch(0.8 0.14 68);
+      opacity: 0.85;
+    }
+    .tape-blank {
+      fill: color-mix(in oklab, var(--tone) 70%, #20242d);
+    }
+    .tape-paper {
+      fill: #f6f0e4;
+    }
+    .tape-side,
+    .tape-title {
+      fill: #2a1d14;
+      font-weight: 650;
+    }
+    .tape-side {
+      font-family: var(--font-mono);
+      font-size: 19px;
+    }
+    .tape-title {
+      font-size: 16px;
+    }
+    .tape-frame {
+      fill: none;
+      stroke: #0b0c10;
+      stroke-width: 3.5;
+    }
+    .tape-window {
+      fill: #12141a;
+      stroke: #0b0c10;
+      stroke-width: 3.5;
+    }
+    /* 磁带从左边卷到右边 */
+    .tape-pack {
+      fill: #4b3227;
+      stroke: #6b4a38;
+      stroke-width: 1.5;
+      transform-box: fill-box;
+      transform-origin: center;
+    }
+    .tape-pack-left {
+      scale: calc(1 - 0.52 * var(--played));
+    }
+    .tape-pack-right {
+      scale: calc(0.48 + 0.52 * var(--played));
+    }
+    .tape-reel {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: music-reel 3.2s linear infinite paused;
+    }
+    .room-music[data-turning] .tape-reel {
+      animation-play-state: running;
+    }
+    .tape-reel circle {
+      fill: #f6f0e4;
+      stroke: #0b0c10;
+      stroke-width: 3;
+    }
+    .tape-reel path {
+      fill: none;
+      stroke: #0b0c10;
+      stroke-width: 4;
+      stroke-linecap: round;
+    }
+    .tape-foot {
+      fill: #20242d;
+      stroke: #0b0c10;
+      stroke-width: 3.5;
+    }
+    .tape-hole {
+      fill: #0b0c10;
+    }
+    .tape-screw {
+      fill: #6d7585;
+      stroke: #0b0c10;
+      stroke-width: 2;
+    }
+
+    .music-now {
+      flex: none;
+      inline-size: 100%;
+      text-align: center;
+    }
+    .music-now > * {
+      display: block;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .music-now strong {
+      font-size: 19px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .music-now span {
+      color: var(--soft);
+    }
+    .music-now a {
+      margin-inline-start: 10px;
+      white-space: nowrap;
+      text-decoration: underline;
+      text-decoration-color: oklch(1 0 0 / 0.3);
+      text-underline-offset: 3px;
+    }
+    .music-now a:hover {
+      color: var(--ink);
+    }
+    .music-now a svg {
+      display: inline;
+      vertical-align: -1px;
+    }
+
+    .music-progress {
+      flex: none;
+      display: grid;
+      grid-template-columns: 5ch minmax(0, 1fr) 5ch;
+      align-items: center;
+      gap: 10px;
+      inline-size: 100%;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+      color: var(--soft);
+    }
+    .music-progress span:first-child {
+      text-align: end;
+    }
+    .room-music input[type="range"] {
+      --track: linear-gradient(to right, var(--tone) var(--fill), oklch(1 0 0 / 0.24) var(--fill)) center / 100% 5px no-repeat;
+      appearance: none;
+      inline-size: 100%;
+      block-size: 24px;
+      margin: 0;
+      border-radius: 6px;
+      background: var(--track);
+      cursor: pointer;
+    }
+    .room-music input[type="range"]::-webkit-slider-thumb {
+      appearance: none;
+      inline-size: 14px;
+      block-size: 14px;
+      border-radius: 50%;
+      background: var(--ink);
+      box-shadow: 0 1px 4px oklch(0 0 0 / 0.5);
+    }
+    .room-music input[type="range"]::-moz-range-thumb {
+      inline-size: 14px;
+      block-size: 14px;
+      border: 0;
+      border-radius: 50%;
+      background: var(--ink);
+      box-shadow: 0 1px 4px oklch(0 0 0 / 0.5);
+    }
+
+    .music-keys {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .music-keys .room-tool {
+      --tap: 40px;
+    }
+    .music-keys .room-tool[aria-pressed="true"] {
+      color: var(--tone);
+    }
+    .music-play {
+      position: relative;
+      display: grid;
+      place-items: center;
+      inline-size: 54px;
+      block-size: 54px;
+      border-radius: 50%;
+      color: var(--paper);
+      background: var(--tone);
+      transition: scale 140ms;
+    }
+    .music-play:hover {
+      scale: 1.05;
+    }
+    .music-play:active {
+      scale: 0.95;
+    }
+    /* 缓冲时外面转一圈;快的话来不及出现 */
+    .music-play[aria-busy]::after {
+      content: "";
+      position: absolute;
+      inset: -6px;
+      border: 2px solid transparent;
+      border-block-start-color: var(--tone);
+      border-radius: 50%;
+      animation:
+        music-reel 900ms linear infinite,
+        music-late 200ms 400ms both;
+    }
+    .music-volume {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      inline-size: min(190px, 100%);
+      color: var(--soft);
+    }
+    .music-volume svg {
+      flex: none;
+    }
+
+    /* ── 右边:歌单 ── */
+    .music-shelf {
+      display: flex;
+      flex-direction: column;
+      min-inline-size: 0;
+      min-block-size: 0;
+      background: oklch(0.1 0.012 265 / 0.5);
+      border-inline-start: 1px solid var(--edge);
+    }
+    .music-shelf h2 {
+      flex: none;
+      padding: 16px calc(var(--tap) + 20px) 0 18px;
+      font-size: 18px;
+      font-weight: 580;
+    }
+    .music-search {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 12px 14px 8px;
+      padding-inline: 12px;
+      border-radius: 10px;
+      color: var(--soft);
+      background: oklch(1 0 0 / 0.08);
+    }
+    .music-search:focus-within {
+      outline: 2px solid var(--accent-blue);
+    }
+    .music-search input {
+      flex: 1;
+      min-inline-size: 0;
+      block-size: var(--tap);
+      /* 小于 16px 会让 iOS 聚焦时放大页面 */
+      font-size: 16px;
+      color: var(--ink);
+      background: none;
+      border: 0;
+      outline: none;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .music-search input::placeholder {
+      color: oklch(0.7 0.01 260);
+    }
+    .music-list {
+      position: relative;
+      flex: 1;
+      min-block-size: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      padding-inline: 8px;
+      scrollbar-width: thin;
+      scrollbar-color: oklch(1 0 0 / 0.25) transparent;
+    }
+    .music-list button {
+      display: grid;
+      grid-template-columns: 44px minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 12px;
+      inline-size: 100%;
+      padding: 6px 10px 6px 6px;
+      border-radius: 11px;
+      text-align: start;
+      transition: background-color 140ms;
+    }
+    .music-list button:hover {
+      background: oklch(1 0 0 / 0.07);
+    }
+    .music-list button[aria-current] {
+      background: color-mix(in oklab, var(--tone) 22%, transparent);
+    }
+    .music-list :focus-visible {
+      outline-offset: -2px;
+    }
+    .music-cover {
+      position: relative;
+      display: grid;
+      place-items: center;
+      inline-size: 44px;
+      block-size: 44px;
+      border-radius: 8px;
+      overflow: hidden;
+      background: oklch(1 0 0 / 0.08);
+    }
+    .music-cover img {
+      grid-area: 1 / 1;
+      inline-size: 100%;
+      block-size: 100%;
+      object-fit: cover;
+    }
+    .music-cover .music-bars {
+      grid-area: 1 / 1;
+      position: relative;
+      inline-size: 100%;
+      block-size: 100%;
+      padding: 14px 12px;
+      background: oklch(0.1 0.01 265 / 0.62);
+    }
+    .music-name > * {
+      display: block;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .music-name strong {
+      font-weight: 550;
+    }
+    .music-name span,
+    .music-length {
+      font-size: 13px;
+      color: var(--soft);
+    }
+    .music-length {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    .music-list [data-broken] :is(.music-cover, .music-name strong) {
+      opacity: 0.45;
+    }
+    .music-note {
+      flex: none;
+      min-block-size: 40px;
+      padding: 9px 18px;
+      font-size: 13px;
+      color: var(--soft);
+      border-block-start: 1px solid var(--edge);
+    }
+    .music-note button {
+      color: var(--ink);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    /* ── 正在放:列表里与顶栏共用 ── */
+    .music-bars {
+      display: flex;
+      align-items: end;
+      justify-content: center;
+      gap: 2px;
+      inline-size: 16px;
+      block-size: 14px;
+    }
+    .music-bars b {
+      flex: 1;
+      max-inline-size: 3px;
+      block-size: 100%;
+      border-radius: 1px;
+      background: var(--tone);
+      transform-origin: 50% 100%;
+      scale: 1 0.35;
+    }
+    .music-bars b:nth-child(even) {
+      scale: 1 0.6;
+    }
+    .music-bars[data-moving] b {
+      animation: music-bounce 900ms ease-in-out infinite alternate;
+    }
+    .music-bars[data-moving] b:nth-child(2) {
+      animation-duration: 640ms;
+      animation-delay: -300ms;
+    }
+    .music-bars[data-moving] b:nth-child(3) {
+      animation-duration: 780ms;
+      animation-delay: -520ms;
+    }
+    .music-bars[data-moving] b:nth-child(4) {
+      animation-duration: 560ms;
+      animation-delay: -140ms;
+    }
+    .room-song span {
+      max-inline-size: 200px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    @keyframes music-insert {
+      from {
+        opacity: 0;
+        transform: translateY(-46%) rotateX(38deg) rotate(-7deg);
+      }
+      55% {
+        opacity: 1;
+      }
+    }
+    @keyframes music-reel {
+      to {
+        rotate: 1turn;
+      }
+    }
+    @keyframes music-late {
+      from {
+        opacity: 0;
+      }
+    }
+    @keyframes music-bounce {
+      from {
+        scale: 1 0.25;
+      }
+      to {
+        scale: 1 1;
+      }
+    }
+
+    /* 窄屏:上面一盘带子,下面歌单 */
+    @media (max-width: 600px) {
+      .music {
+        grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+      }
+      .room-music {
+        block-size: calc(100dvh - 24px);
+      }
+      .music-deck {
+        gap: 8px;
+        padding: 16px 18px 12px;
+      }
+      .music-stage {
+        flex: none;
+        block-size: clamp(110px, 24dvh, 220px);
+      }
+      .music-tape {
+        block-size: 86%;
+      }
+      /* 手机用机身的音量键 */
+      .music-volume {
+        display: none;
+      }
+      .music-shelf {
+        border-inline-start: 0;
+        border-block-start: 1px solid var(--edge);
+      }
+      .music-shelf h2 {
+        padding-block-start: 12px;
+      }
+      .music-search {
+        margin-block-start: 8px;
+      }
+    }
+    /* 横放的手机:卡带让出高度给按钮 */
+    @media (max-height: 480px) {
+      .music-deck {
+        gap: 6px;
+        padding-block: 12px 10px;
+      }
+      .music-tape {
+        block-size: 90%;
+      }
+      .music-volume {
+        display: none;
+      }
+    }
+
+    .room-music[data-still],
+    .room-music[data-still]::backdrop,
+    .room-music[data-still] * {
+      animation: none;
+      transition: none;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .room-music,
+      .room-music::backdrop {
+        transition: none;
+      }
+    }
+    @media (forced-colors: active) {
+      .room-music {
+        border: 1px solid CanvasText;
+      }
+      .room-music input[type="range"],
+      .music-bars b,
+      .music-play {
+        forced-color-adjust: none;
+      }
+      .music-list button[aria-current] {
+        outline: 2px solid Highlight;
+        outline-offset: -2px;
+      }
+    }
+  }
+</style>

@@ -9,6 +9,7 @@ import type { RoomFrame, RoomPayload, RoomTarget } from "@/lib/room";
 import { loadAssets, type AssetSource } from "./assets";
 import { Eye } from "./eye";
 import type { CatDoing } from "./cat";
+import type { Music } from "./music";
 import type { PageCopy } from "./paper-art";
 import type { Arrangement, ThrowResult } from "./papers";
 import { KEY_AT } from "./person";
@@ -341,6 +342,10 @@ export class Stage {
     this.world.screens.touch();
     this.invalidate();
     return used;
+  }
+
+  get music(): Music {
+    return this.world.sound.music;
   }
 
   setSound(on: boolean): void {

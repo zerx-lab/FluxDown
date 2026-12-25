@@ -1,5 +1,8 @@
-/** 声音全部现场合成,没有音频文件;默认静音,只在用户打开后才创建音频上下文。 */
+import { Music } from "./music";
+
+/** 屋里的声响现场合成,没有音频文件;歌由 `Music` 播放。默认静音,只在用户打开后才创建音频上下文。 */
 export class Sound {
+  readonly music = new Music();
   private context: AudioContext | null = null;
   private master: GainNode | null = null;
   private noise: AudioBuffer | null = null;
@@ -15,6 +18,8 @@ export class Sound {
   toggle(on: boolean): void {
     this.on = on;
     if (on && !this.context) this.open();
+    if (on) this.music.play();
+    else this.music.pause();
     if (!this.context || !this.master) return;
     if (on) void this.context.resume();
     this.master.gain.setTargetAtTime(on ? 0.5 : 0, this.context.currentTime, 0.15);
@@ -45,6 +50,7 @@ export class Sound {
     this.depth = new GainNode(context, { gain: 0 });
     beat.connect(this.depth).connect(this.purr.gain);
     beat.start();
+    this.music.open(context);
     this.context = context;
     this.master = master;
     this.noise = noise;
@@ -169,6 +175,7 @@ export class Sound {
   }
 
   dispose(): void {
+    this.music.dispose();
     void this.context?.close();
     this.context = null;
   }

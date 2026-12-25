@@ -97,8 +97,8 @@ export function inventory(key: LegendKey, data: RoomPayload, frame: RoomFrame): 
   }
 }
 
-/** 返回 null = 目标已经不在这一帧里。`now` 是他正在说的话、猫正在做的事与植物渴不渴。 */
-export function describe(target: RoomTarget, frame: RoomFrame, data: RoomPayload, lang: Lang, now: { line: string; cat: CatDoing; plant: PlantState }): Description | null {
+/** 返回 null = 目标已经不在这一帧里。`now` 是他正在说的话、猫正在做的事、植物渴不渴与正在放的歌。 */
+export function describe(target: RoomTarget, frame: RoomFrame, data: RoomPayload, lang: Lang, now: { line: string; cat: CatDoing; plant: PlantState; song: string | null }): Description | null {
   const t = room[lang];
   const { url } = data.repo;
   const format = (n: number) => new Intl.NumberFormat(intlLocale(lang)).format(n);
@@ -125,6 +125,8 @@ export function describe(target: RoomTarget, frame: RoomFrame, data: RoomPayload
       return { title: t.plant[now.plant] };
     case "cups":
       return { title: t.coffee.invite };
+    case "boombox":
+      return { title: now.song ?? t.music.title };
     case "runs":
     case "board":
     case "bin":

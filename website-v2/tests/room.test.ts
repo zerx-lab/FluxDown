@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createSwr } from "@/lib/api-cache";
 import { ROOM_WINDOW_DAYS, coffeeCups, issueKind, rainfall, roomAt, windowStart, type RoomPayload } from "@/lib/room";
+import { findTracks, inOrder, shuffle } from "@/lib/room-music";
 import { AnimationClip, Group, Object3D, Plane, Quaternion, Ray, Vector3 } from "three";
 import { Cat } from "@/components/room/engine/cat";
 import { CLEARANCE, Walker, isClear, plan, type Point } from "@/components/room/engine/path";
@@ -10,6 +11,7 @@ import { createShared } from "@/components/room/engine/shading";
 import { BASKET, CHAIR, HAUNTS, SPOTS, isFree } from "@/components/room/engine/space";
 import { commitText, inputText, pressKey, type TypingSink } from "@/components/room/typing";
 import { Swing } from "@/components/room/engine/swing";
+import { DEFAULT_TONE, pickTone } from "@/components/room/engine/tone";
 import { Terminal, type RoomAction } from "@/components/room/engine/terminal";
 
 const HOUR = 3_600_000;
@@ -35,6 +37,38 @@ function payload(partial: Partial<RoomPayload> = {}): RoomPayload {
 
 const run = (scheduled: boolean) => ({ id: 1, name: "CI", title: "", url: "", queued: false, scheduled });
 const pr = (updatedAt: number, closedAt: number | null = null) => ({ n: 1, title: "", author: null, draft: false, lines: 1, openedAt: NOON - 9 * DAY, updatedAt, closedAt });
+
+test("歌单重新洗牌:一首不少,刚播完的不会马上重播", () => {
+  // random 接近 1 时洗牌不改变顺序,刚播完的 1 会落在开头
+  expect(shuffle([1, 2, 3], 1, () => 0.999)).toEqual([2, 3, 1]);
+  expect(shuffle([1], 1)).toEqual([1]);
+});
+
+test("顺序播放:从正在放的下一首接着放,绕回来以它自己收尾", () => {
+  expect(inOrder([1, 2, 3, 4], 2)).toEqual([3, 4, 1, 2]);
+  expect(inOrder([1, 2, 3], 3)).toEqual([1, 2, 3]);
+});
+
+test("找歌:歌名与歌手都能搜,多个词都要命中", () => {
+  const track = (id: number, name: string, artist: string) => ({ id, name, artist, cover: "", seconds: 1 });
+  const tracks = [track(1, "Blue Sky", "Ann"), track(2, "月亮船", "王英姿"), track(3, "Blue", "Bob")];
+  const ids = (query: string) => findTracks(tracks, query).map(({ id }) => id);
+  expect(ids("  ")).toEqual([1, 2, 3]);
+  expect(ids("BLUE bob")).toEqual([3]);
+  expect(ids("英姿")).toEqual([2]);
+  expect(ids("nobody")).toEqual([]);
+});
+
+test("封面取色:鲜艳的小块胜过大片灰,黑白封面用默认色", () => {
+  const pixels = (...runs: [count: number, r: number, g: number, b: number][]) => runs.flatMap(([count, r, g, b]) => Array.from({ length: count }, () => [r, g, b, 255]).flat());
+  const [r, g, b] = pickTone(pixels([80, 60, 60, 64], [20, 20, 40, 220]));
+  expect(b).toBeGreaterThan(0.9);
+  expect(Math.max(r, g)).toBeLessThan(0.5);
+  const red = pickTone(pixels([10, 230, 10, 20]));
+  expect(red[0]).toBeGreaterThan(0.9);
+  expect(Math.max(red[1], red[2])).toBeLessThan(0.5);
+  expect(pickTone(pixels([50, 0, 0, 0], [50, 250, 250, 250]))).toEqual(DEFAULT_TONE);
+});
 
 describe("人物状态", () => {
   test("有 Actions 在跑就是在工作,定时任务不算", () => {
