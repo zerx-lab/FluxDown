@@ -4948,12 +4948,36 @@ async fn wait_until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
     panic!("timed out waiting for {what}");
 }
 
+/// 配对两端谁先确认。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfirmOrder {
+    HostFirst,
+    PhoneFirst,
+}
+
 /// 主机展示配对码 → 手机 `pairBegin` → 主机批准 → 手机 `pairFinish`。
 async fn pair_phone(
     host: &TestGateway,
     host_link: &Arc<crate::link::LinkService>,
     phone: &Phone,
     request_control: bool,
+) {
+    pair_phone_in_order(
+        host,
+        host_link,
+        phone,
+        request_control,
+        ConfirmOrder::HostFirst,
+    )
+    .await;
+}
+
+async fn pair_phone_in_order(
+    host: &TestGateway,
+    host_link: &Arc<crate::link::LinkService>,
+    phone: &Phone,
+    request_control: bool,
+    order: ConfirmOrder,
 ) {
     let code = host_link.pairing_code().await.expect("pairing code");
     let address = host.address().await.to_string();
@@ -4969,14 +4993,29 @@ async fn pair_phone(
     })
     .await;
     assert_eq!(request.requests_control, request_control);
+    if order == ConfirmOrder::HostFirst {
+        host_link
+            .approve(&request.session_id, true)
+            .expect("host approves");
+    }
     let finisher = {
         let link = phone.link.clone();
         let token = begin.token.clone();
         tokio::spawn(async move { link.pair_finish(&token, true).await })
     };
-    host_link
-        .approve(&request.session_id, true)
-        .expect("host approves");
+    if order == ConfirmOrder::PhoneFirst {
+        // 手机的确认请求已经在主机上等待决定：此时任何一端都不得出现已配对记录。
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!finisher.is_finished(), "pairFinish must wait for the host");
+        assert!(
+            host.service
+                .events
+                .inspect(|snapshot| snapshot.linked_devices.is_empty())
+        );
+        host_link
+            .approve(&request.session_id, true)
+            .expect("host approves");
+    }
     finisher
         .await
         .expect("pairFinish task")
@@ -5092,6 +5131,35 @@ async fn web_status(address: std::net::SocketAddr, bearer: Option<&str>) -> u16 
         .expect("web route response")
         .status()
         .as_u16()
+}
+
+/// 手机先确认、主机稍后才允许时，手机同样得到可用的控制凭据，且只有一条记录。
+#[tokio::test]
+async fn pairing_confirmed_on_the_phone_first_still_grants_control() {
+    let host = TestGateway::new_server_mode("pair_phone_first", true, false).await;
+    let host_link = start_host_link(&host).await;
+    let phone = Phone::start("phone").await;
+    let address = host.address().await;
+
+    pair_phone_in_order(&host, &host_link, &phone, true, ConfirmOrder::PhoneFirst).await;
+    let credential = phone
+        .link
+        .control_credential(&fingerprint_of(&host_link), None)
+        .await
+        .expect("controlCredential")
+        .token;
+    let mut device = connect_rpc(address, &credential)
+        .await
+        .expect("the device credential opens /rpc");
+    rpc_hello(&mut device, 1).await;
+    assert_eq!(
+        host.service
+            .events
+            .inspect(|snapshot| snapshot.linked_devices.len()),
+        1
+    );
+
+    host.finish().await;
 }
 
 #[tokio::test]

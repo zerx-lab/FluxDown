@@ -87,6 +87,11 @@ const CODE_TTL: Duration = Duration::from_secs(CODE_TTL_SECS);
 /// 用户表态的会话当「过期」删掉：用户点了批准，`handle_confirm` 却已经找不到会话，只能
 /// 得到文不对题的 `SessionExpired`。
 const SESSION_TTL: Duration = Duration::from_secs(180);
+/// 一场配对有了结论之后还记住多久。发起方可能没收到答复（断网、手机应用被挂起），这段时间内用
+/// 同一会话再问，得到的是同一结论，而不是「会话过期」。
+pub(crate) const SETTLED_TTL: Duration = Duration::from_secs(600);
+/// 最多记住多少个结论，超出时丢掉最早的，保证内存占用有界。
+const MAX_SETTLED: usize = 32;
 /// hello 之后等待发起方揭示临时公钥的时限。`begin_pairing` 在收到 hello 回复后立即
 /// 揭示；拖过这个时限的会话视为放弃并作废，避免决策窗口（锚在揭示时刻）的终点越过
 /// `SESSION_TTL`。
@@ -118,6 +123,16 @@ const MAX_FAILURE_BUCKETS: usize = 256;
 /// 让「拿不到来源地址」变成绕过节流的手段；桶表满员后的溢出来源也并入
 /// 这个桶（见 `MAX_FAILURE_BUCKETS`）。
 const UNKNOWN_SOURCE_KEY: &str = "unknown";
+/// 响应方对一场配对的结论，见 [`SETTLED_TTL`]。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Settled {
+    /// 本机用户批准。
+    Approved,
+    /// 本机用户拒绝。
+    Rejected,
+    /// 本机用户没有在时限内表态。
+    TimedOut,
+}
 /// hello 自报的单条回连地址的长度上限（字节）。
 const MAX_ADDRESS_LEN: usize = 256;
 /// 等待响应方本机用户核验 SAS 并做出批准/拒绝决策的超时时长。
@@ -463,6 +478,8 @@ pub struct PairingResponder {
     self_info: RwLock<SelfInfo>,
     codes: Mutex<Vec<CodeEntry>>,
     sessions: Mutex<HashMap<String, ConfirmEntry>>,
+    /// 已有结论的会话 → 得出结论的时刻与结论。
+    settled: Mutex<HashMap<String, (Instant, Settled)>>,
     /// 失败 hello（猜码）时间戳，按 [`failure_bucket_key`] 分桶——与配对码
     /// 解耦的节流器（防在线暴力猜码 DoS）。见 `MAX_FAILED_HELLOS`（单来源
     /// 阈值）与 `MAX_FAILED_HELLOS_GLOBAL`（全局兜底）。
@@ -480,6 +497,7 @@ impl PairingResponder {
             self_info: RwLock::new(self_info),
             codes: Mutex::new(Vec::new()),
             sessions: Mutex::new(HashMap::new()),
+            settled: Mutex::new(HashMap::new()),
             failures: Mutex::new(HashMap::new()),
             decision_notify: Arc::new(Notify::new()),
         }
@@ -826,6 +844,43 @@ impl PairingResponder {
         Ok(())
     }
 
+    /// 这个会话已有的结论；没有或已经过了保留期为 `None`。
+    pub(crate) fn settled(&self, session_id: &str) -> Option<Settled> {
+        let settled = self.settled.lock().ok()?;
+        let (at, outcome) = settled.get(session_id)?;
+        (at.elapsed() < SETTLED_TTL).then_some(*outcome)
+    }
+
+    /// 批准之后没能入册：结论不成立，再问得到「会话过期」。
+    pub(crate) fn forget_settled(&self, session_id: &str) {
+        if let Ok(mut settled) = self.settled.lock() {
+            settled.remove(session_id);
+        }
+    }
+
+    fn settle(&self, session_id: &str, outcome: Settled) {
+        let Ok(mut settled) = self.settled.lock() else {
+            return;
+        };
+        settled.retain(|_, (at, _)| at.elapsed() < SETTLED_TTL);
+        if settled.len() >= MAX_SETTLED
+            && let Some(oldest) = settled
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(id, _)| id.clone())
+        {
+            settled.remove(&oldest);
+        }
+        settled.insert(session_id.to_owned(), (Instant::now(), outcome));
+    }
+
+    /// 本机用户没有在时限内表态：记下结论并清理会话。
+    fn time_out(&self, session_id: &str) -> LinkError {
+        self.settle(session_id, Settled::TimedOut);
+        self.remove_session(session_id);
+        LinkError::PairingTimeout
+    }
+
     /// 从会话表中移除一条会话——超时/拒绝/confirm 完成后清理，避免残留占用。移除后唤醒所有
     /// 等待决策的 `handle_confirm`：它们会发现会话已不在并立即返回，不必睡到各自的截止时间。
     fn remove_session(&self, session_id: &str) {
@@ -900,8 +955,7 @@ impl PairingResponder {
                 // 进入下面的等待循环——立即清理会话并返回超时，而不是傻等一个不
                 // 可能再来的决策。
                 if deadline.checked_duration_since(Instant::now()).is_none() {
-                    self.remove_session(session_id);
-                    return Err(LinkError::PairingTimeout);
+                    return Err(self.time_out(session_id));
                 }
                 self.await_decision(session_id, deadline).await?
             }
@@ -909,7 +963,19 @@ impl PairingResponder {
 
         let entry = {
             let mut sessions = self.sessions.lock().map_err(|_| LinkError::Unavailable)?;
-            sessions.remove(session_id)
+            let entry = sessions.remove(session_id);
+            if entry.is_some() {
+                // 在同一把锁里记下结论：同一会话的另一次确认发现会话已移除时，总能查到它。
+                self.settle(
+                    session_id,
+                    if decision {
+                        Settled::Approved
+                    } else {
+                        Settled::Rejected
+                    },
+                );
+            }
+            entry
         };
         let Some(ConfirmEntry {
             initiator_id_pub,
@@ -982,12 +1048,10 @@ impl PairingResponder {
             }
 
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                self.remove_session(session_id);
-                return Err(LinkError::PairingTimeout);
+                return Err(self.time_out(session_id));
             };
             if tokio::time::timeout(remaining, notified).await.is_err() {
-                self.remove_session(session_id);
-                return Err(LinkError::PairingTimeout);
+                return Err(self.time_out(session_id));
             }
             // 被唤醒：可能是本会话的决策落地，也可能是共享 Notify 上其它会话
             // 触发的假唤醒——回到循环顶部重新加锁读取，确认后再决断。
@@ -1004,6 +1068,9 @@ impl PairingResponder {
         }
         if let Ok(mut sessions) = self.sessions.lock() {
             prune_sessions(&mut sessions);
+        }
+        if let Ok(mut settled) = self.settled.lock() {
+            settled.retain(|_, (at, _)| at.elapsed() < SETTLED_TTL);
         }
         if let Ok(mut failures) = self.failures.lock() {
             prune_failures(&mut failures);

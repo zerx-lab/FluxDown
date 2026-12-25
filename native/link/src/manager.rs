@@ -41,7 +41,7 @@ use super::error::{LinkError, LinkResult};
 use super::identity::LinkIdentity;
 use super::pairing::{
     HelloRequest, HelloResponse, PAIRING_PROTOCOL_VERSION, PairingInitiator, PairingResponder,
-    RevealRequest, RevealResponse, SelfInfo,
+    RevealRequest, RevealResponse, SETTLED_TTL, SelfInfo, Settled,
 };
 use super::storage::LinkStorage;
 use super::text::{
@@ -143,6 +143,16 @@ pub enum PairConfirmOutcome {
     TimedOut,
 }
 
+impl From<Settled> for PairConfirmOutcome {
+    fn from(settled: Settled) -> Self {
+        match settled {
+            Settled::Approved => Self::Paired,
+            Settled::Rejected => Self::Rejected,
+            Settled::TimedOut => Self::TimedOut,
+        }
+    }
+}
+
 impl PairConfirmOutcome {
     /// 是否真的完成了配对。
     #[must_use]
@@ -228,8 +238,20 @@ struct PendingInit {
     created: std::time::Instant,
     /// 一次 `accept=true` 的 confirm 正在等对端用户表态（最长约 70s）。
     confirming: bool,
+    /// 最近一次 `accept=true` 没有收到答复的时刻：对端可能已经批准并入册，要留着再问。
+    unanswered: Option<std::time::Instant>,
     /// 通知在途的 confirm 中止（用户在「等待对方确认」时取消 / 关闭面板）。
     cancel: Arc<tokio::sync::Notify>,
+}
+
+impl PendingInit {
+    /// 过期后不再可用。没收到答复的与响应方记住结论的时长（[`SETTLED_TTL`]）一致。
+    fn expired(&self) -> bool {
+        match self.unanswered {
+            Some(at) => at.elapsed() >= SETTLED_TTL,
+            None => self.created.elapsed() >= PENDING_INIT_TTL,
+        }
+    }
 }
 
 /// [`LinkManager`] 的宿主相关选项。
@@ -620,10 +642,17 @@ impl LinkManager {
         session_id: &str,
         confirm: bool,
     ) -> LinkResult<PairConfirmOutcome> {
+        // 发起方没收到答复时会用同一会话再问：给出同一结论，不重复入册，也不再广播。
+        if confirm && let Some(settled) = self.responder.settled(session_id) {
+            return Ok(settled.into());
+        }
         match self.responder.handle_confirm(session_id, confirm).await {
             Ok(Some(record)) => {
                 // 重新配对同一指纹：新记录覆盖旧记录，`revoked` 随之清除。
-                self.store.upsert(&record).await?;
+                if let Err(error) = self.store.upsert(&record).await {
+                    self.responder.forget_settled(session_id);
+                    return Err(error);
+                }
                 self.emit(LinkEngineEvent::Paired(record)).await;
                 self.refresh_presence().await;
                 Ok(PairConfirmOutcome::Paired)
@@ -639,6 +668,12 @@ impl LinkManager {
             }
             Err(LinkError::RejectedByPeer) => Ok(PairConfirmOutcome::Rejected),
             Err(LinkError::PairingTimeout) => Ok(PairConfirmOutcome::TimedOut),
+            // 同一会话的两次确认都在等：先醒的那次已经移除会话并记下结论。
+            Err(LinkError::SessionExpired) if confirm => self
+                .responder
+                .settled(session_id)
+                .map(PairConfirmOutcome::from)
+                .ok_or(LinkError::SessionExpired),
             Err(e) => Err(e),
         }
     }
@@ -1037,7 +1072,7 @@ impl LinkManager {
         };
         if let Ok(mut pending) = self.pending.lock() {
             // 剪枝：丢弃用户已放弃、超过会话时窗的待确认项，避免无界增长 + 及时释放临时密钥。
-            pending.retain(|_, p| p.created.elapsed() < PENDING_INIT_TTL);
+            pending.retain(|_, p| !p.expired());
             // 剪枝后仍达到硬上限（短时间内连续发起多次配对但都未确认）——
             // 拒绝新请求而非无界增长；正常使用不可能同时挂 32 个待确认配对。
             if pending.len() >= 32 {
@@ -1051,6 +1086,7 @@ impl LinkManager {
                     peer: address.clone(),
                     created: std::time::Instant::now(),
                     confirming: false,
+                    unanswered: None,
                     cancel: Arc::new(tokio::sync::Notify::new()),
                 },
             );
@@ -1130,6 +1166,9 @@ impl LinkManager {
     /// 待确认条目保留到 confirm 结束。`accept=true` 的调用在等对端用户表态（最长约 70s）期间，同一
     /// token 上的 `accept=false` 就是**中止**：立即通知对端放弃（对端弹窗随之关闭），在途调用以
     /// [`LinkError::SessionExpired`] 尽快返回，取消调用本身返回 `Ok(None)`。
+    ///
+    /// 没收到答复（[`LinkError::Io`]）不等于没有配对：对端可能已经批准并入册。待确认条目因此保留
+    /// [`SETTLED_TTL`]，网络恢复后用同一 token 再次 `accept=true`，得到对端的同一结论。
     pub async fn confirm_pairing(
         &self,
         token: &str,
@@ -1143,7 +1182,7 @@ impl LinkManager {
             // 本地也校验过期：双端各自维护一套过期逻辑，未来任一端常量独立调整就会行为不一致。
             // 本机用户迟迟不核验 SAS 时在这里直接短路，不必再发起一次注定失败、还要等待
             // 下方最多 70s 超时的网络往返。
-            if entry.created.elapsed() > PENDING_INIT_TTL {
+            if entry.expired() {
                 guard.remove(token);
                 return Err(LinkError::SessionExpired);
             }
@@ -1184,12 +1223,19 @@ impl LinkManager {
             outcome = confirm_response(request) => outcome,
             () = cancel.notified() => Err(LinkError::SessionExpired),
         };
-        // 无论结局如何，这个待确认项到此为止。
-        let pending = self
-            .pending
-            .lock()
-            .map_err(|_| LinkError::Unavailable)?
-            .remove(token);
+        let pending = {
+            let mut guard = self.pending.lock().map_err(|_| LinkError::Unavailable)?;
+            if matches!(outcome, Err(LinkError::Io(_))) {
+                if let Some(entry) = guard.get_mut(token) {
+                    entry.confirming = false;
+                    entry.unanswered = Some(std::time::Instant::now());
+                }
+                None
+            } else {
+                // 有了结论，这个待确认项到此为止。
+                guard.remove(token)
+            }
+        };
         let json = outcome?;
         let Some(pending) = pending else {
             return Err(LinkError::SessionExpired);
@@ -1872,7 +1918,7 @@ impl LinkManager {
     /// 剪枝其 `codes`/`sessions`。由 [`Self::spawn_gc`] 每 60s 调用一次。
     pub fn prune_expired(&self) {
         if let Ok(mut pending) = self.pending.lock() {
-            pending.retain(|_, p| p.created.elapsed() < PENDING_INIT_TTL);
+            pending.retain(|_, p| !p.expired());
         }
         if let Ok(mut seen) = self.seen_nonces.lock() {
             let now = now_unix();

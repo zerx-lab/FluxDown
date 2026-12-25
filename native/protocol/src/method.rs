@@ -401,6 +401,8 @@ pub const AGENT_LINK_PROBE: &str = "agent.link.probe";
 /// `LinkPairBeginParams` → `LinkPairBeginResponse`。
 pub const AGENT_LINK_PAIR_BEGIN: &str = "agent.link.pairBegin";
 /// `LinkPairFinishParams` → `LinkPairFinishResponse`。
+/// `accept=true` 以 `pairingPeerUnreachable` 失败表示没收到对端答复，不等于没有配对：10 分钟内可用
+/// 同一 token 再次调用，得到对端的同一结论。
 pub const AGENT_LINK_PAIR_FINISH: &str = "agent.link.pairFinish";
 /// `LinkApproveParams`：响应端确认 / 拒绝入站配对请求。
 pub const AGENT_LINK_APPROVE: &str = "agent.link.approve";
