@@ -1,0 +1,144 @@
+// 内置浏览器的设置：搜索引擎、拦截与清除，都只存在这部手机上。
+import type { JSX } from "nsh";
+import { batch, signal, untracked, View } from "nsh";
+import { Haptics } from "nsh/mobile";
+import { t } from "../../../i18n";
+import { confirm, reasonOf, toast } from "../../../shell";
+import { prefs } from "../../../store";
+import { Button, Card, Checkbox, Page, Section, Text } from "../../../ui";
+import { SettingItem } from "../../settings/app/focus";
+import { OptionList, PrefSwitch, Problem } from "../../settings/app/rows";
+import { ENGINE_IDS, type EngineId, ENGINES } from "../address";
+import { CLEAR_ON_EXIT, clearBrowsing, type ClearChoice } from "./clearing";
+import { SEARCH_ENGINE, searchEngine } from "./engine";
+import { loadVisits, visits } from "./history";
+
+/** 外壳读这两个键，缺省都是拦截（CONTRACT §3.11）。 */
+export const THIRD_PARTY_COOKIES = "mobile.browser_third_party_cookies";
+export const POPUPS = "mobile.browser_popups";
+/** 「清除浏览数据」没有对应的偏好。 */
+export const CLEAR_NOW = "browser_clear_now";
+
+export function BrowserSettingsPage(): JSX.Element {
+  return (
+    <Page title={t("appBrowserSettings")} variant="pushed">
+      <Engine />
+      <Section title={t("appAboutPrivacy")}>
+        <PrefSwitch name={THIRD_PARTY_COOKIES} initial={false} title={t("appBrowserThirdParty")} description={t("appBrowserThirdPartyDetail")} />
+        <PrefSwitch name={POPUPS} initial={false} title={t("appBrowserPopups")} description={t("appBrowserPopupsDetail")} />
+        <PrefSwitch name={CLEAR_ON_EXIT} initial={false} title={t("appBrowserClearOnExit")} description={t("appBrowserClearOnExitDetail")} />
+      </Section>
+      <ClearNow />
+    </Page>
+  );
+}
+
+function Engine(): JSX.Element {
+  const failed = signal(false);
+  const choose = async (id: EngineId) => {
+    failed.set(false);
+    if (!(await prefs.save(SEARCH_ENGINE, id))) failed.set(true);
+  };
+  return (
+    <SettingItem id={SEARCH_ENGINE}>
+      <OptionList
+        title={t("appBrowserEngine")}
+        description={t("appBrowserEngineDetail")}
+        options={ENGINE_IDS.map((id) => ({ id, label: t(ENGINES[id].label) }))}
+        selected={searchEngine()}
+        onSelect={(id) => void choose(id)}
+        error={failed() ? t("appSaveFailed") : null}
+        testID={SEARCH_ENGINE}
+      />
+    </SettingItem>
+  );
+}
+
+function ClearNow(): JSX.Element {
+  // 还没进过浏览器时历史没有读，读完才知道有几条。
+  void loadVisits();
+  // 登录状态丢了要重新登录，默认不选。
+  const choice = signal<ClearChoice>({ history: true, sites: false, cache: true });
+  const busy = signal(false);
+  const failure = signal<string | null>(null);
+  const none = () => !Object.values(choice()).includes(true);
+  const pick = (part: Partial<ClearChoice>) => choice.update((before) => ({ ...before, ...part }));
+
+  const clear = async () => {
+    const chosen = untracked(choice);
+    const answer = await confirm({
+      title: t("appBrowserClearAsk"),
+      message: [chosen.sites ? t("appBrowserDataSitesDetail") : "", t("appBrowserClearAskMessage")].filter(Boolean).join("\n"),
+      actions: [{ id: "clear", label: t("backdropImageClear"), destructive: true }],
+    });
+    if (answer === null) return;
+    batch(() => {
+      busy.set(true);
+      failure.set(null);
+    });
+    try {
+      await clearBrowsing(chosen);
+      Haptics.notification("success");
+      toast.show({ text: t("appBrowserCleared") });
+    } catch (error) {
+      Haptics.notification("error");
+      failure.set(reasonOf(error));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  return (
+    <SettingItem id={CLEAR_NOW}>
+      <Section title={t("appBrowserClearNow")} plain>
+        <Card>
+          <View class="py-1">
+            <Choice
+              label={t("appBrowserDataHistory")}
+              detail={t("appBrowserDataHistoryDetail", { n: visits().length })}
+              checked={choice().history}
+              onChange={(history) => pick({ history })}
+              testID="clear-history"
+            />
+            <Choice
+              label={t("appBrowserDataSites")}
+              detail={t("appBrowserDataSitesDetail")}
+              checked={choice().sites}
+              onChange={(sites) => pick({ sites })}
+              testID="clear-sites"
+            />
+            <Choice
+              label={t("appBrowserDataCache")}
+              detail={t("appBrowserDataCacheDetail")}
+              checked={choice().cache}
+              onChange={(cache) => pick({ cache })}
+              testID="clear-cache"
+            />
+          </View>
+        </Card>
+        <Button
+          variant="secondary"
+          block
+          label={t("appBrowserClearSelected")}
+          disabled={none()}
+          busy={busy()}
+          onPress={() => void clear()}
+          testID="clear-selected"
+        />
+        <Problem text={failure()} />
+      </Section>
+    </SettingItem>
+  );
+}
+
+/** 要清除的一项，说明写在下面、与文字对齐。 */
+function Choice(props: { label: string; detail: string; checked: boolean; onChange: (checked: boolean) => void; testID: string }): JSX.Element {
+  return (
+    <View class="px-4 pb-2">
+      <Checkbox label={props.label} checked={props.checked} onChange={props.onChange} testID={props.testID} />
+      <Text variant="meta" tone="muted" class="-mt-1 pl-9">
+        {props.detail}
+      </Text>
+    </View>
+  );
+}

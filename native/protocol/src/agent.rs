@@ -1080,6 +1080,8 @@ pub struct SyncCollectionPolicyParams {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SyncPendingDto {
+    /// 批量删除闸门的编号以 `:out`（本机删了，等确认后推到其他设备）或 `:in`（其他设备删了，
+    /// 等确认后在本机删除）结尾，客户端据此说明后果。
     pub id: String,
     pub kind: SyncPendingKind,
     /// 相关同步键（成员键或集合范围键）。

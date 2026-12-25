@@ -49,6 +49,7 @@ import type {
   CreateGroupResponse,
   ChangeEmailParams,
   ChangePasswordParams,
+  DeleteAccountParams,
   ChangeNicknameParams,
   ProfileAvatarSetParams,
   ChangeOriginIdParams,
@@ -200,6 +201,10 @@ const profile = (call: RpcCall) => ({
   /** 成功后其他设备会话失效，本设备保持登录并返回最新资料。 */
   changePassword: (params: ChangePasswordParams) =>
     call<CloudProfile>(METHOD.AGENT_PROFILE_CHANGE_PASSWORD, params),
+  /** 向当前绑定邮箱发送注销账号验证码。 */
+  sendDeleteCode: () => call<TtlResult>(METHOD.AGENT_PROFILE_SEND_DELETE_CODE),
+  /** 永久删除云端账号，成功后清除本机会话（不发 `sessionRevoked`）。 */
+  deleteAccount: (params: DeleteAccountParams) => call<OkResult>(METHOD.AGENT_PROFILE_DELETE_ACCOUNT, params),
 });
 
 const gateway = (call: RpcCall) => ({
