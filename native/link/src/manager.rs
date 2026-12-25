@@ -1630,13 +1630,42 @@ impl LinkManager {
         local: &PeerInfo,
     ) -> LinkResult<bool> {
         let record = self.active_record(fingerprint).await?;
-        let conn = self.transport.connect(&record).await?;
+        self.exchange_with(&record, local).await
+    }
+
+    /// 核对 `address` 上的设备持有与 `fingerprint` 配对时的密钥：只向这一个地址交换一次设备信息。
+    /// `/ping` 里的指纹是明文自报，任何设备都能报出来；没有配对密钥就封装不出能解开的响应。
+    ///
+    /// 不防把请求原样转给真设备的中间人：明文 HTTP 上它本来就读得到凭据，只有 HTTPS 能挡住。
+    pub async fn verify_address(
+        &self,
+        fingerprint: &str,
+        address: &str,
+        local: &PeerInfo,
+    ) -> LinkResult<()> {
+        let mut record = self.active_record(fingerprint).await?;
+        record.candidates = vec![PeerCandidate {
+            kind: TransportKind::Direct,
+            address: address.to_owned(),
+        }];
+        match self.exchange_with(&record, local).await {
+            Ok(_) => Ok(()),
+            // 响应解不开：对方没有配对密钥，不是那台设备。
+            Err(LinkError::Unauthorized) => Err(LinkError::IdentityMismatch(address.to_owned())),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 依次尝试 `record` 的候选地址并交换设备信息，见 [`Self::exchange_peer_info`]。
+    async fn exchange_with(&self, record: &PeerRecord, local: &PeerInfo) -> LinkResult<bool> {
+        let fingerprint = record.fingerprint.as_str();
+        let conn = self.transport.connect(record).await?;
         let mine = self
             .compose_local_info(local, PeerAddress::parse(&conn.base_url).ok().as_ref())
             .await;
         let reply = self
             .post_sealed(
-                &record,
+                record,
                 &conn,
                 LINK_INFO_PATH,
                 &encode_peer_info(&mine),

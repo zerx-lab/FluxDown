@@ -646,6 +646,12 @@ export interface LinkDeviceParams {
   fingerprint: string;
 }
 
+export interface LinkControlCredentialParams {
+  fingerprint: string;
+  /** 凭据将要发往的地址：先核对那里确实是这台设备，核对不过不签发。 */
+  address?: string;
+}
+
 export interface LinkRenameParams {
   fingerprint: string;
   /** 省略 / 空白 = 清除备注名。 */

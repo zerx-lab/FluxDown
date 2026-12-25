@@ -344,6 +344,8 @@ export interface LinkDeviceInfo {
   /** 本机备注名；`name` 已是生效名（备注名优先）。 */
   customName?: string;
   appVersion?: string;
+  /** 首选地址（`ip:port` 或完整 URL）：配对时连上的，或之后经已认证链路确认的。 */
+  address?: string;
   /** 对端登录云账号时自报的云设备 id（用于与云设备合并）。 */
   cloudDeviceId?: string;
   /** 该对端可控制本机（本机批准过其「请求控制」配对）。 */

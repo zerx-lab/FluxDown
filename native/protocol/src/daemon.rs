@@ -3844,6 +3844,10 @@ pub struct LinkDeviceInfo {
     /// 对端自报的客户端版本（经已认证链路获取）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_version: Option<String>,
+    /// 与该设备通信的首选地址（`ip:port` 或完整 `http(s)://` URL）：配对时连上的，或之后经
+    /// 已认证链路确认的。局域网里发现、还没验证的地址不会出现在这里。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     /// 对端已登录云账号时经已认证链路自报的云设备 id。客户端仅当本机云设备名册里存在同 id
     /// 设备时把两者合并为同一台设备展示；直连设备本身永不注册到云端、不占云端设备名额。
     #[serde(default, skip_serializing_if = "Option::is_none")]

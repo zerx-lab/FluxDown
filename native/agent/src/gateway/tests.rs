@@ -5106,7 +5106,7 @@ async fn lan_pairing_grants_a_device_session_that_ends_when_the_host_unpairs() {
     pair_phone(&host, &host_link, &phone, true).await;
     let credential = phone
         .link
-        .control_credential(&fingerprint_of(&host_link))
+        .control_credential(&fingerprint_of(&host_link), None)
         .await
         .expect("controlCredential")
         .token;
@@ -5162,7 +5162,7 @@ async fn repairing_without_control_cuts_the_old_device_session() {
     pair_phone(&host, &host_link, &phone, true).await;
     let credential = phone
         .link
-        .control_credential(&fingerprint_of(&host_link))
+        .control_credential(&fingerprint_of(&host_link), None)
         .await
         .expect("controlCredential")
         .token;
@@ -5181,7 +5181,7 @@ async fn repairing_without_control_cuts_the_old_device_session() {
     assert!(matches!(
         phone
             .link
-            .control_credential(&fingerprint_of(&host_link))
+            .control_credential(&fingerprint_of(&host_link), None)
             .await,
         Err(crate::link::LinkOpError::Link(
             fluxdown_link::LinkError::NotPaired
@@ -5202,7 +5202,7 @@ async fn plain_pairing_yields_no_usable_rpc_credential() {
     pair_phone(&host, &host_link, &phone, false).await;
     // 手机没有可签发的凭据；就算它用共享的链路密钥手工拼一个，主机也不认（未授权控制）。
     assert!(matches!(
-        phone.link.control_credential(&host_fp).await,
+        phone.link.control_credential(&host_fp, None).await,
         Err(crate::link::LinkOpError::Link(
             fluxdown_link::LinkError::NotPaired
         ))
@@ -5237,7 +5237,7 @@ async fn desktop_host_accepts_device_credentials_but_denies_platform_methods() {
     pair_phone(&host, &host_link, &phone, true).await;
     let credential = phone
         .link
-        .control_credential(&fingerprint_of(&host_link))
+        .control_credential(&fingerprint_of(&host_link), None)
         .await
         .expect("controlCredential")
         .token;

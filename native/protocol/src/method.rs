@@ -410,8 +410,8 @@ pub const AGENT_LINK_REMOVE: &str = "agent.link.remove";
 pub const AGENT_LINK_RENAME: &str = "agent.link.rename";
 /// 探测全部已配对设备在线状态 → `Vec<LinkDeviceInfo>`（同时推送 `LinkedDevicesChanged`）。
 pub const AGENT_LINK_REFRESH: &str = "agent.link.refresh";
-/// `LinkDeviceParams` → `LinkControlCredentialDto`：为「本机可控制」的已配对主机签发 `/rpc`
-/// 设备控制凭据（仅 `controllable && !revoked` 的记录）。
+/// `LinkControlCredentialParams` → `LinkControlCredentialDto`：为「本机可控制」的已配对主机签发
+/// `/rpc` 设备控制凭据（仅 `controllable && !revoked` 的记录）。
 pub const AGENT_LINK_CONTROL_CREDENTIAL: &str = "agent.link.controlCredential";
 /// `LinkDispatchParams` → `LinkDispatchResult`：下发下载到已配对设备。
 pub const AGENT_LINK_DISPATCH: &str = "agent.link.dispatch";

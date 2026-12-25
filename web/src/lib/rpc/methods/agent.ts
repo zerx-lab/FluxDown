@@ -99,6 +99,7 @@ import type {
   LinkAddressParams,
   LinkApproveParams,
   LinkControlCredentialDto,
+  LinkControlCredentialParams,
   LinkDeviceInfo,
   LinkDeviceParams,
   LinkDiscoveredPeer,
@@ -272,7 +273,7 @@ const link = {
   remove: (params: LinkDeviceParams) => call<OkResult>(METHOD.AGENT_LINK_REMOVE, params),
   rename: (params: LinkRenameParams) => call<LinkDeviceInfo>(METHOD.AGENT_LINK_RENAME, params),
   refresh: () => call<LinkDeviceInfo[]>(METHOD.AGENT_LINK_REFRESH),
-  controlCredential: (params: LinkDeviceParams) =>
+  controlCredential: (params: LinkControlCredentialParams) =>
     call<LinkControlCredentialDto>(METHOD.AGENT_LINK_CONTROL_CREDENTIAL, params),
   dispatch: (params: LinkDispatchParams) =>
     call<LinkDispatchResult>(METHOD.AGENT_LINK_DISPATCH, params),

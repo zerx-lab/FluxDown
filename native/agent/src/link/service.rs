@@ -36,13 +36,13 @@ use fluxdown_link::{
 use fluxdown_protocol::{
     AgentEvent, ApplicationErrorCode, CreateTaskRequest, DaemonCreateTaskParams, ErrorReason,
     EventFrame, LinkAddressParams, LinkApproveParams, LinkAuth, LinkCodeResponse,
-    LinkControlCredentialDto, LinkDeviceInfo, LinkDeviceParams, LinkDiscoveredPeer,
-    LinkDiscoveryParams, LinkDispatchParams, LinkDispatchResult, LinkPairBeginParams,
-    LinkPairBeginResponse, LinkPairConfirmOutcome, LinkPairConfirmRequest, LinkPairFinishParams,
-    LinkPairFinishResponse, LinkPairHelloRequest, LinkPairHelloResponse, LinkPairRevealRequest,
-    LinkPairRevealResponse, LinkPairingCodeDto, LinkPairingRequestDto, LinkPingInfo,
-    LinkRenameParams, LinkStopPairingParams, LinkTaskRequest, PathStyle, RpcErrorData,
-    ServiceEvent, method,
+    LinkControlCredentialDto, LinkControlCredentialParams, LinkDeviceInfo, LinkDeviceParams,
+    LinkDiscoveredPeer, LinkDiscoveryParams, LinkDispatchParams, LinkDispatchResult,
+    LinkPairBeginParams, LinkPairBeginResponse, LinkPairConfirmOutcome, LinkPairConfirmRequest,
+    LinkPairFinishParams, LinkPairFinishResponse, LinkPairHelloRequest, LinkPairHelloResponse,
+    LinkPairRevealRequest, LinkPairRevealResponse, LinkPairingCodeDto, LinkPairingRequestDto,
+    LinkPingInfo, LinkRenameParams, LinkStopPairingParams, LinkTaskRequest, PathStyle,
+    RpcErrorData, ServiceEvent, method,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -980,11 +980,19 @@ impl LinkService {
     }
 
     /// `agent.link.controlCredential`：为「本机可控制」的已配对主机签发 `/rpc` 设备控制凭据。
+    /// 给出 `address` 时，那里的设备先要证明自己持有配对密钥。
     pub async fn control_credential(
         &self,
         fingerprint: &str,
+        address: Option<&str>,
     ) -> Result<LinkControlCredentialDto, LinkOpError> {
-        let token = self.manager()?.control_credential(fingerprint).await?;
+        let manager = self.manager()?;
+        let token = manager.control_credential(fingerprint).await?;
+        if let Some(address) = address {
+            manager
+                .verify_address(fingerprint, address, &self.local_peer_info())
+                .await?;
+        }
         Ok(LinkControlCredentialDto { token })
     }
 
@@ -1551,10 +1559,16 @@ impl LinkService {
             }
             method::AGENT_LINK_REFRESH => rpc_value(self.refresh().await, ErrorContext::Local),
             method::AGENT_LINK_CONTROL_CREDENTIAL => {
-                let params: LinkDeviceParams = parse(params)?;
+                let params: LinkControlCredentialParams = parse(params)?;
+                // 用户选定的地址不对，与「设备离线」分开提示。
+                let context = match params.address {
+                    Some(_) => ErrorContext::Pairing,
+                    None => ErrorContext::Peer,
+                };
                 rpc_value(
-                    self.control_credential(&params.fingerprint).await,
-                    ErrorContext::Peer,
+                    self.control_credential(&params.fingerprint, params.address.as_deref())
+                        .await,
+                    context,
                 )
             }
             method::AGENT_LINK_DISPATCH => {
