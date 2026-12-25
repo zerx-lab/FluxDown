@@ -81,6 +81,8 @@ pub struct HostSession {
     routes: watch::Receiver<Option<CategoryRouteDto>>,
     /// TSX 界面事件流的汇聚点，由驱动写入。
     wire: Arc<WireHub>,
+    /// 见 [`Self::retry_now`]。
+    retry: watch::Sender<()>,
 }
 
 /// 启动驱动并等待首次同步：连接 / 握手 / 鉴权 / 快照任一失败都作为错误返回，
@@ -96,6 +98,7 @@ pub(crate) async fn open_session(
     let (first_tx, first_rx) = oneshot::channel();
     let (routes_tx, routes_rx) = watch::channel(None);
     let wire = Arc::new(WireHub::default());
+    let (retry_tx, retry_rx) = watch::channel(());
     let driver = Driver {
         connector,
         hello: client_hello()?,
@@ -106,6 +109,7 @@ pub(crate) async fn open_session(
         timing,
         routes: routes_tx,
         wire: Arc::clone(&wire),
+        retry: retry_rx,
     };
     let task = runtime.spawn(driver.run());
     match first_rx.await {
@@ -117,6 +121,7 @@ pub(crate) async fn open_session(
                 runtime: runtime.clone(),
                 routes: routes_rx,
                 wire,
+                retry: retry_tx,
             }),
             task,
         )),
@@ -726,6 +731,12 @@ impl HostSession {
     /// （停止它用 `FluxCore::shutdown_local`）。
     pub fn disconnect(&self) {
         self.cancel.cancel();
+    }
+
+    /// 立即重连：放弃退避等待，或迟迟没有结果的连接尝试，并从最短间隔重新计时。
+    /// 已连接时调用，只影响下一次断线：第一次重连不等待。
+    pub fn retry_now(&self) {
+        self.retry.send_replace(());
     }
 
     /// 为一个 TSX 界面打开事件流，首批是当前快照。可以同时有多条，与 `next_signal` 互不影响；

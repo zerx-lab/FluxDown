@@ -247,19 +247,34 @@ pub(crate) fn mock_link(hello: ServiceHello) -> (MockLink, LinkHandle) {
     )
 }
 
+/// 一次连接尝试的脚本。
+enum Attempt {
+    Done(Result<MockLink, ConnectFailure>),
+    /// 一直没有结果，直到被放弃。
+    Hang,
+}
+
 /// 按顺序吐出预置的连接 / 失败。
 #[derive(Default)]
 pub(crate) struct ScriptedConnector {
-    queue: Mutex<VecDeque<Result<MockLink, ConnectFailure>>>,
+    queue: Mutex<VecDeque<Attempt>>,
     connects: AtomicUsize,
 }
 
 impl ScriptedConnector {
     pub(crate) fn push(&self, item: Result<MockLink, ConnectFailure>) {
+        self.script(Attempt::Done(item));
+    }
+
+    pub(crate) fn push_hang(&self) {
+        self.script(Attempt::Hang);
+    }
+
+    fn script(&self, attempt: Attempt) {
         self.queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push_back(item);
+            .push_back(attempt);
     }
 
     pub(crate) fn connects(&self) -> usize {
@@ -277,12 +292,13 @@ impl Connector for ScriptedConnector {
             .unwrap_or_else(PoisonError::into_inner)
             .pop_front();
         match next {
-            Some(Ok(link)) => Ok(Established {
+            Some(Attempt::Done(Ok(link))) => Ok(Established {
                 hello: link.hello,
                 caller: Arc::new(MockCaller(link.recorder)),
                 events: Box::new(MockEvents(link.events)),
             }),
-            Some(Err(failure)) => Err(failure),
+            Some(Attempt::Done(Err(failure))) => Err(failure),
+            Some(Attempt::Hang) => std::future::pending().await,
             None => Err(ConnectFailure::Retry("script exhausted".to_owned())),
         }
     }

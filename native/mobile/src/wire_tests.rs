@@ -342,6 +342,60 @@ fn nothing_is_encoded_while_no_interface_listens() {
     assert!(hub.encode_event(&deleted_frame(6, "a").event).is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn retry_now_ends_the_backoff_wait() -> TestResult {
+    let connector = Arc::new(ScriptedConnector::default());
+    let (first, first_link) = mock_link(agent_hello());
+    first_link.send_snapshot(5, &["a"]);
+    connector.push(Ok(first));
+    for _ in 0..6 {
+        connector.push(Err(ConnectFailure::Retry("network down".to_owned())));
+    }
+    let session = start(Arc::clone(&connector)).await?;
+    let stream = session.attach_wire();
+    batch(&stream).await?;
+    first_link.close(CloseInfo::Lost("reset".to_owned()));
+    batch(&stream).await?;
+    // 六次失败后，退避已到最长的 15 秒。
+    while connector.connects() < 7 {
+        sleep(Duration::from_millis(100)).await;
+    }
+
+    let (second, second_link) = mock_link(agent_hello());
+    second_link.send_snapshot(9, &["a", "b"]);
+    connector.push(Ok(second));
+    let asked = Instant::now();
+    session.retry_now();
+    assert_eq!(snapshot_task_ids(&batch(&stream).await?), ["a", "b"]);
+    assert_eq!(asked.elapsed(), Duration::ZERO);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_now_abandons_an_attempt_that_hangs() -> TestResult {
+    let connector = Arc::new(ScriptedConnector::default());
+    let (first, first_link) = mock_link(agent_hello());
+    first_link.send_snapshot(5, &["a"]);
+    connector.push(Ok(first));
+    connector.push_hang();
+    let (second, second_link) = mock_link(agent_hello());
+    second_link.send_snapshot(9, &["a", "b"]);
+    connector.push(Ok(second));
+    let session = start(Arc::clone(&connector)).await?;
+    let stream = session.attach_wire();
+    batch(&stream).await?;
+
+    first_link.close(CloseInfo::Lost("network changed".to_owned()));
+    batch(&stream).await?;
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(connector.connects(), 2, "the second attempt is hanging");
+    let asked = Instant::now();
+    session.retry_now();
+    assert_eq!(snapshot_task_ids(&batch(&stream).await?), ["a", "b"]);
+    assert_eq!(asked.elapsed(), Duration::ZERO);
+    Ok(())
+}
+
 /// 导入一条链接，返回编号。
 async fn import_one(session: &HostSession) -> TestResult<Value> {
     let params = json!({ "batches": [{ "common": {}, "items": [{ "url": "https://x/1" }] }] });

@@ -53,6 +53,8 @@
 - **事件流** `HostSession::attach_wire` → `WireStream::next_batch`（`native/mobile/src/wire.rs`）：把驱动已接受的状态按协议原样 JSON 分批交出，首批必为当前快照，事件批间隔至少 100 ms。每条流最多积压 4 MiB，超出就丢弃并改给一份当前快照，所以界面可以随时暂停拉取或重建。断线期间新接入的流先得到最后一份快照。它不会自己推动会话：外壳仍须一直拉取 `next_signal`，否则驱动停在背压上。批内元素 ↔ `app/src/bridge/types.ts` 的 `WireItem`。
 - **统一调用** `HostSession::invoke`：`daemon.*` / `agent.*` 同 `call`；另有 `session.redownloadTask`、`session.categorySaveDir`、`session.importStart`、`session.importCancel`，导入进度经事件流下发。`daemon.task.create` 与 `daemon.group.create` 可带私有字段 `_offeredSaveDir`，据此按分类路由，不会发给主机。
 
+`HostSession::retry_now` 结束正在进行的退避等待，供「立即重连」使用。
+
 ### `native/cli`（`fluxdown_cli`，二进制 `fluxdown`）
 aria2c 风格。命令：ping/info/add(get)/list(ls)/status(stat)/pause/resume/rm/pause-all/resume-all/queue/watch/**config**(set/unset/get/list/path)。
 - **A 模式**（默认）：typed HTTP client（复用 api `routes`+`types`），连运行中的 App/server。

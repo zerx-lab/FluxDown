@@ -26,6 +26,9 @@ use crate::link::{
 use crate::projection::{FrameOutcome, Projection};
 use crate::wire::WireHub;
 
+/// 一次连接尝试至少进行这么久，才会因为「立即重连」而放弃重来。
+const MIN_ATTEMPT: Duration = Duration::from_secs(1);
+
 /// 当前连接对命令可见的状态。
 pub(crate) enum LinkState {
     /// 尚未连上或正在重连：命令等待（宽限内排队）。
@@ -156,6 +159,8 @@ pub(crate) struct Driver {
     pub routes: watch::Sender<Option<CategoryRouteDto>>,
     /// 同一份状态的另一个出口：TSX 界面的事件流。
     pub wire: Arc<WireHub>,
+    /// 要求立即重连：放弃退避等待或迟迟没有结果的连接尝试。
+    pub retry: watch::Receiver<()>,
 }
 
 /// 驱动的可变运行状态。
@@ -266,15 +271,48 @@ impl Driver {
         &mut self,
         state: &mut State,
     ) -> Result<Result<Established, ConnectFailure>, Stop> {
-        let connector = Arc::clone(&self.connector);
-        let hello = self.hello.clone();
-        self.race(state, async move { connector.connect(hello).await })
-            .await
+        loop {
+            let connector = Arc::clone(&self.connector);
+            let hello = self.hello.clone();
+            let mut retry = self.retry.clone();
+            // 换了网络之后，旧网络上的尝试要等到超时才失败，所以允许放弃重来；
+            // 但刚开始的不放弃，免得接连的请求让它永远连不完。
+            let abandoned = async move {
+                sleep(MIN_ATTEMPT).await;
+                retry_requested(&mut retry).await;
+            };
+            let attempt = self
+                .race(state, async move {
+                    tokio::select! {
+                        result = connector.connect(hello) => Some(result),
+                        () = abandoned => None,
+                    }
+                })
+                .await?;
+            self.retry.mark_unchanged();
+            if let Some(result) = attempt {
+                return Ok(result);
+            }
+            state.backoff.reset();
+        }
     }
 
     async fn backoff_sleep(&mut self, state: &mut State) -> Result<(), Stop> {
         let delay = state.backoff.next_delay(jitter());
-        self.race(state, sleep(delay)).await
+        let mut retry = self.retry.clone();
+        let requested = self
+            .race(state, async move {
+                tokio::select! {
+                    () = retry_requested(&mut retry) => true,
+                    () = sleep(delay) => false,
+                }
+            })
+            .await?;
+        if requested {
+            self.retry.mark_unchanged();
+            state.backoff.reset();
+        }
+        Ok(())
     }
 
     /// 等待 `future`，期间离线宽限到期则先发 `Stale`；会话关闭立即返回。
@@ -697,6 +735,13 @@ impl Driver {
             .await
             .map_err(|stop| LiveEnd::End(SessionEnd::Stop(stop)))?;
         Ok(backlog)
+    }
+}
+
+/// 等到有人要求立即重连；会话句柄已释放时不会再有。
+async fn retry_requested(retry: &mut watch::Receiver<()>) {
+    if retry.changed().await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
