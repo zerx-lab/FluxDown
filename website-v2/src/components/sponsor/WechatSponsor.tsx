@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { CircleCheck, Heart, LoaderCircle, RefreshCw } from "lucide-react";
 import type { Lang } from "@/i18n/config";
 import { sponsor } from "@/i18n/messages/sponsor";
 import Dialog from "@/components/pay/Dialog";
+import { useWechatPay } from "@/components/pay/useWechatPay";
 import { QrTile, WechatBadge } from "@/components/pay/WechatQr";
 import { SPONSOR_WALL_URL } from "./wall";
 import { withBase } from "@/lib/base";
@@ -14,15 +15,6 @@ import { withBase } from "@/lib/base";
  */
 
 const PRESET_AMOUNTS = [5, 15, 30, 66, 128];
-const POLL_INTERVAL = 2500;
-const POLL_TIMEOUT = 5 * 60 * 1000;
-
-type PayState =
-  | { phase: "idle" }
-  | { phase: "creating" }
-  | { phase: "pending"; codeUrl: string; outTradeNo: string }
-  | { phase: "paid" }
-  | { phase: "error"; message: string };
 
 export default function WechatSponsor({ lang }: { lang: Lang }) {
   const t = sponsor[lang];
@@ -31,16 +23,16 @@ export default function WechatSponsor({ lang }: { lang: Lang }) {
   const [name, setName] = useState("");
   const [message, setMessage] = useState("");
   const [wallQueued, setWallQueued] = useState(false);
-  const [pay, setPay] = useState<PayState>({ phase: "idle" });
-
-  // Latest name/message for the long-lived poll closure without re-arming timers.
-  const wallInfo = useRef({ name: "", message: "" });
-  useEffect(() => {
-    wallInfo.current = { name, message };
-  }, [name, message]);
-
-  const pollTimer = useRef<number | null>(null);
-  const pollDeadline = useRef(0);
+  const { pay, start, reset } = useWechatPay(lang, (outTradeNo) => {
+    // Anonymous sponsors are recorded too (server falls back to a default name).
+    // Fire-and-forget: the thank-you screen never waits on GitHub.
+    setWallQueued(true);
+    void fetch(withBase("/api/sponsor/wall"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ outTradeNo, name: name.trim(), message: message.trim() }),
+    }).catch(() => {});
+  });
 
   // Custom amount overrides the preset when it is a positive number.
   const customNum = parseFloat(custom);
@@ -48,89 +40,11 @@ export default function WechatSponsor({ lang }: { lang: Lang }) {
   const amountValid = Number.isFinite(amountYuan) && amountYuan >= 1;
   const customTooSmall = custom.trim() !== "" && Number.isFinite(customNum) && customNum > 0 && customNum < 1;
 
-  const stopPolling = useCallback(() => {
-    if (pollTimer.current != null) window.clearTimeout(pollTimer.current);
-    pollTimer.current = null;
-  }, []);
-
-  useEffect(() => stopPolling, [stopPolling]);
-
-  const poll = useCallback(
-    (outTradeNo: string) => {
-      const tick = async () => {
-        if (Date.now() > pollDeadline.current) {
-          stopPolling();
-          setPay({ phase: "error", message: t.pay.timeout });
-          return;
-        }
-        try {
-          const res = await fetch(withBase(`/api/pay/status?outTradeNo=${encodeURIComponent(outTradeNo)}`));
-          if (res.ok) {
-            const data = (await res.json()) as { paid?: boolean };
-            if (data.paid) {
-              stopPolling();
-              // Anonymous sponsors are recorded too (server falls back to a default name).
-              // Fire-and-forget: the thank-you screen never waits on GitHub.
-              setWallQueued(true);
-              void fetch(withBase("/api/sponsor/wall"), {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  outTradeNo,
-                  name: wallInfo.current.name.trim(),
-                  message: wallInfo.current.message.trim(),
-                }),
-              }).catch(() => {});
-              setPay({ phase: "paid" });
-              return;
-            }
-          }
-        } catch {
-          // transient: keep polling
-        }
-        pollTimer.current = window.setTimeout(tick, POLL_INTERVAL);
-      };
-      pollTimer.current = window.setTimeout(tick, POLL_INTERVAL);
-    },
-    [stopPolling, t],
-  );
-
   async function startPayment() {
     if (!amountValid) return;
-    stopPolling();
     setWallQueued(false);
-    setPay({ phase: "creating" });
-    try {
-      const res = await fetch(withBase("/api/pay/create"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ amountCents: Math.round(amountYuan * 100), subject: "Support FluxDown" }),
-      });
-      if (!res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { error?: string };
-        setPay({
-          phase: "error",
-          message: res.status === 503 ? t.pay.unavailable : data.error || t.pay.failed,
-        });
-        return;
-      }
-      const data = (await res.json()) as { codeUrl?: string; outTradeNo?: string };
-      if (!data.codeUrl || !data.outTradeNo) {
-        setPay({ phase: "error", message: t.pay.failed });
-        return;
-      }
-      pollDeadline.current = Date.now() + POLL_TIMEOUT;
-      setPay({ phase: "pending", codeUrl: data.codeUrl, outTradeNo: data.outTradeNo });
-      poll(data.outTradeNo);
-    } catch {
-      setPay({ phase: "error", message: t.pay.failed });
-    }
+    await start(amountYuan);
   }
-
-  const closeDialog = () => {
-    stopPolling();
-    setPay({ phase: "idle" });
-  };
 
   return (
     <>
@@ -252,7 +166,7 @@ export default function WechatSponsor({ lang }: { lang: Lang }) {
 
       <Dialog
         open={pay.phase === "pending" || pay.phase === "paid" || pay.phase === "error"}
-        onClose={closeDialog}
+        onClose={reset}
         title={t.pay.dialogTitle}
         closeLabel={t.pay.close}
       >
