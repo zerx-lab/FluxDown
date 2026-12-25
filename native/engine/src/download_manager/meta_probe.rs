@@ -265,13 +265,7 @@ impl DownloadManager {
                 .then_some(egress)
                 .and_then(Result::ok)
             else {
-                return crate::meta_prober::LinkProbe {
-                    verdict: crate::meta_prober::LinkVerdict::Unknown,
-                    final_url: url,
-                    file_name: String::new(),
-                    mime: String::new(),
-                    total_bytes: 0,
-                };
+                return crate::meta_prober::LinkProbe::unknown(&url);
             };
             let mut spec = crate::request_spec::RequestSpec::empty_get();
             spec.egress = egress.router;

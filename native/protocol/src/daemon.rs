@@ -3753,6 +3753,10 @@ pub struct LinkProbeResult {
     pub mime: String,
     /// 0 = 未知。
     pub total_bytes: i64,
+    /// 网站对 HEAD 的最终状态码；0 = 没有收到响应，旧版主机没有这个字段。
+    /// 只作提示：有的网站不支持 HEAD，按 GET 签名的链接也会答 403。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
 }
 
 /// 发起配对请求体（`POST /api/v1/link/pair/begin`）。

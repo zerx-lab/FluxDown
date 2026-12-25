@@ -334,16 +334,20 @@ pub struct LinkProbe {
     pub mime: String,
     /// 0 = 未知。
     pub total_bytes: i64,
+    /// 最终响应的状态码；0 = 没有收到响应。
+    pub http_status: u16,
 }
 
 impl LinkProbe {
-    fn unknown(url: &str) -> Self {
+    /// 没有收到响应，或没有发出请求。
+    pub(crate) fn unknown(url: &str) -> Self {
         Self {
             verdict: LinkVerdict::Unknown,
             final_url: url.to_string(),
             file_name: String::new(),
             mime: String::new(),
             total_bytes: 0,
+            http_status: 0,
         }
     }
 }
@@ -375,6 +379,7 @@ fn classify_probe_response(
     final_url: &str,
 ) -> LinkProbe {
     let mut probe = LinkProbe::unknown(final_url);
+    probe.http_status = status.as_u16();
     if !status.is_success() {
         return probe;
     }
@@ -505,6 +510,7 @@ mod link_probe_tests {
         for (name, status, h, want) in cases {
             let got = classify_probe_response(status, &h, "https://x.test/d", "https://x.test/d");
             assert_eq!(got.verdict, want, "case: {name}");
+            assert_eq!(got.http_status, status.as_u16(), "case: {name}");
         }
     }
 

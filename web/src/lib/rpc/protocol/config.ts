@@ -102,6 +102,8 @@ export interface LinkProbeResult {
   mime: string;
   /** 0 = 未知。 */
   totalBytes: number;
+  /** 网站对 HEAD 的最终状态码；0 = 没有收到响应，旧版主机没有这个字段。只作提示：有的网站不支持 HEAD，按 GET 签名的链接也会答 403。 */
+  httpStatus?: number;
 }
 
 /** 按域连接上限摘要。 */

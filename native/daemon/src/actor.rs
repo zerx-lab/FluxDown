@@ -3374,6 +3374,7 @@ fn link_probe_to_dto(
         file_name: probe.file_name,
         mime: probe.mime,
         total_bytes: probe.total_bytes,
+        http_status: Some(probe.http_status),
     }
 }
 
