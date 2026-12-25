@@ -108,10 +108,13 @@ export interface DownloadTaskView {
   dto: TaskDto | undefined
 }
 
-/** URL host（不含端口 / 凭据）；非 URL 返回空串。 */
+/** 指向站点的协议。`torrent-file`、`ed2k`、`thunder` 的 `://` 之后是文件名、校验值或编码内容，不是主机。 */
+const SITE_SCHEME = /^(?:https?|ftps?|sftp)$/i
+
+/** URL host（不含端口 / 凭据）；不指向站点的链接返回空串。 */
 export function urlHost(url: string): string {
   const split = url.indexOf('://')
-  if (split < 0) return ''
+  if (split < 0 || !SITE_SCHEME.test(url.slice(0, split))) return ''
   const rest = url.slice(split + 3)
   const authority = rest.split(/[/?#]/, 1)[0] ?? ''
   const at = authority.lastIndexOf('@')
