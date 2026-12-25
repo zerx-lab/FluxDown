@@ -40,6 +40,35 @@ fn completed() -> WorkerOutcome {
     WorkerOutcome::completed(ID.to_owned(), 5, String::new())
 }
 
+/// 服务器没报大小：完成时发出的任务行已经是最终大小，不依赖进度上报器随后处理完成帧。
+#[tokio::test]
+async fn a_completed_row_carries_the_size_learned_while_downloading() -> TestResult {
+    let db = Db::connect("sqlite::memory:").await?;
+    insert_task_at_status(&db, ID, "/tmp", "a.bin", 1).await;
+    let sink = std::sync::Arc::new(super::RecordingSink::new());
+    let mut manager = super::sched_manager_with_sink(&db, 1, sink.clone());
+    occupy_slot(&mut manager, ID, GENERATION, "", false);
+    assert_eq!(
+        db.load_task_by_id(ID).await?.ok_or("task row")?.total_bytes,
+        0
+    );
+
+    finish(&mut manager, completed()).await;
+
+    let rows: Vec<_> = sink
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            crate::events::EngineEvent::TaskChanged(task) if task.status == 3 => {
+                Some((task.downloaded_bytes, task.total_bytes))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows, [(5, 5)]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_running_task_takes_the_state_of_its_outcome() -> TestResult {
     for (outcome, expected) in [

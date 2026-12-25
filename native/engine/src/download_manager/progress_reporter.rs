@@ -608,60 +608,6 @@ pub async fn progress_reporter(
             }
         }
 
-        // When a task completes, persist final downloaded_bytes *and*
-        // total_bytes to DB so that subsequent app restarts load correct
-        // 100% progress.  For unknown-size downloads the total_bytes was 0
-        // during transfer but gets resolved to the actual file size upon
-        // completion — we must persist that final value too.
-        // Completion writes are awaited (not fire-and-forget) to guarantee
-        // the final values are persisted before we clean up state.
-        if update.status == 3 {
-            if update.downloaded_bytes > 0 {
-                // F009：同样走单调写入。完成写入是该任务进度的最终权威值
-                // （= 文件总大小），用 MAX 语义后，任何在其之后才落库的陈旧
-                // status=1 后台写入（携带更小的中途值）都会被钳制为 no-op，
-                // 不会把已显示的 100% 覆盖回中途进度。
-                if let Err(error) = db
-                    .update_task_progress_monotonic(&update.task_id, update.downloaded_bytes)
-                    .await
-                {
-                    let span = tracing::error_span!(
-                        "progress_persistence",
-                        task_id = %update.task_id
-                    );
-                    let _guard = span.enter();
-                    crate::logger::report_error(
-                        "download-manager",
-                        "persist completed progress",
-                        &error,
-                    );
-                }
-            }
-            // Use total_bytes when available; fall back to downloaded_bytes
-            // for unknown-size downloads where total_bytes may still be 0.
-            let final_total = if update.total_bytes > 0 {
-                update.total_bytes
-            } else {
-                update.downloaded_bytes
-            };
-            if final_total > 0
-                && let Err(error) = db
-                    .update_task_total_bytes(&update.task_id, final_total)
-                    .await
-            {
-                let span = tracing::error_span!(
-                    "progress_persistence",
-                    task_id = %update.task_id
-                );
-                let _guard = span.enter();
-                crate::logger::report_error(
-                    "download-manager",
-                    "persist completed total bytes",
-                    &error,
-                );
-            }
-        }
-
         // Clean up tasks that are no longer actively downloading.
         // Status 2 (paused): speed state is stale; a fresh one will be
         //   created via `or_insert_with` when the task resumes.

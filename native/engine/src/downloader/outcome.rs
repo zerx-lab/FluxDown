@@ -142,24 +142,40 @@ impl WorkerOutcome {
         db: &'a Db,
         task_id: &'a str,
     ) -> impl Future<Output = Result<(), DbError>> + Send + use<'a> {
+        enum Terminal<'a> {
+            Completed { received: i64, total: i64 },
+            Failed(&'a str, Option<bool>),
+        }
         let terminal = match self {
-            Self::Completed(_) => Some((3, "", None)),
-            Self::Failed(failure) => Some((4, failure.message.as_str(), failure.failed_audio)),
+            Self::Completed(done) => {
+                let received = done.frame.downloaded_bytes;
+                // 大小始终未知时，收到多少就是多大。
+                let total = match done.frame.total_bytes {
+                    known if known > 0 => known,
+                    _ => received,
+                };
+                Some(Terminal::Completed { received, total })
+            }
+            Self::Failed(failure) => Some(Terminal::Failed(
+                failure.message.as_str(),
+                failure.failed_audio,
+            )),
             Self::Committed(_) | Self::Cancelled => None,
             #[cfg(feature = "bt")]
             Self::SelectionCancelled | Self::Duplicate { .. } => None,
         };
         async move {
             match terminal {
-                Some((_, message, Some(audio))) => {
+                Some(Terminal::Completed { received, total }) => {
+                    db.complete_task(task_id, received, total).await?;
+                    crate::landed_output::forget(db, task_id).await;
+                    Ok(())
+                }
+                Some(Terminal::Failed(message, Some(audio))) => {
                     db.record_dash_failure(task_id, message, audio).await
                 }
-                Some((status, message, None)) => {
-                    db.update_task_status(task_id, status, message).await?;
-                    if status == 3 {
-                        crate::landed_output::forget(db, task_id).await;
-                    }
-                    Ok(())
+                Some(Terminal::Failed(message, None)) => {
+                    db.update_task_status(task_id, 4, message).await
                 }
                 None => Ok(()),
             }

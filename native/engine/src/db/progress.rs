@@ -155,8 +155,8 @@ impl Db {
     /// 永不回退。
     ///
     /// **动机（F009）**：`progress_reporter` 中 status=1 的进度写入是
-    /// fire-and-forget（spawn 后不 await），与 status=3 完成时 awaited 的最终
-    /// 写入并发竞争，落库先后顺序不确定。一个先发起、携带中途较小
+    /// fire-and-forget（spawn 后不 await），与 [`complete_task`](Self::complete_task)
+    /// 的最终写入并发竞争，落库先后顺序不确定。一个先发起、携带中途较小
     /// `downloaded_bytes` 的后台写入可能在完成写入之后才落库，把 DB 里的
     /// 100% 覆盖回中途值，导致重启后进度倒退。单调写入消除了这一顺序依赖。
     ///
@@ -205,6 +205,34 @@ impl Db {
         self.write_task_status(id, status, error_message, None, false)
             .await
             .map(drop)
+    }
+
+    /// 完成：状态 3 与最终大小一起提交，之后读到的任务行即为最终值。传输期间大小可能未知
+    /// （服务器不报），完成通知与任务行事件都取自这一行。
+    ///
+    /// `downloaded_bytes` 只增不减，见
+    /// [`update_task_progress_monotonic`](Self::update_task_progress_monotonic)；`total_bytes`
+    /// 不为正时保留原值。其余列的规则同 [`update_task_status`](Self::update_task_status)。
+    pub(crate) async fn complete_task(
+        &self,
+        id: &str,
+        downloaded_bytes: i64,
+        total_bytes: i64,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE tasks SET status = 3, error_message = '', offline_failure_audio = 0,
+                 downloaded_bytes = CASE WHEN downloaded_bytes < $1 THEN $1 ELSE downloaded_bytes END,
+                 total_bytes = CASE WHEN $2 > 0 THEN $2 ELSE total_bytes END,
+                 completed_at = CASE WHEN completed_at = '' THEN $3 ELSE completed_at END
+             WHERE id = $4",
+        )
+        .bind(downloaded_bytes)
+        .bind(total_bytes)
+        .bind(chrono_now())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// worker 进入运行阶段（准备中 5 / 下载中 1）。任务已不在运行态（被暂停、删除或已终态）时
