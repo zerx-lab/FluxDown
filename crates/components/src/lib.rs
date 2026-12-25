@@ -10,6 +10,7 @@ mod icons;
 mod kit;
 mod motion;
 mod qr;
+mod rng;
 mod sidebar;
 pub mod size_units;
 pub mod toast;
@@ -30,6 +31,7 @@ pub use kit::{
 };
 pub use motion::{SlidingHighlight, StateLayer, color_transition};
 pub use qr::{MAX_QR_TEXT_LENGTH, QrPalette, qr_image};
+pub use rng::Rng;
 pub use sidebar::{SidebarChange, SidebarPanel, SidebarState, sidebar_toggle_button};
 pub use tooltip::{tooltip_view, truncated_text};
 

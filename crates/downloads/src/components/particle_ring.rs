@@ -25,6 +25,7 @@ use std::{
     time::Instant,
 };
 
+use fluxdown_ui_components::Rng;
 use gpui::{
     Bounds, BoxShadow, Context, Corners, Hsla, InteractiveElement as _, IntoElement,
     MouseMoveEvent, ParentElement as _, Pixels, Point, Render, Rgba,
@@ -184,28 +185,6 @@ impl Render for ParticleRing {
                 )
                 .size_full(),
             )
-    }
-}
-
-/// SplitMix64：确定性伪随机，同一种子得到同一散布（删除灰飞的尘埃散布也用它）。
-pub(crate) struct Rng(pub(crate) u64);
-
-impl Rng {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    /// [0, 1) 均匀分布。
-    pub(crate) fn unit(&mut self) -> f32 {
-        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
-    }
-
-    pub(crate) fn range(&mut self, low: f32, high: f32) -> f32 {
-        low + (high - low) * self.unit()
     }
 }
 
@@ -431,7 +410,7 @@ impl RingSim {
             particles: Vec::with_capacity(PARTICLE_COUNT),
             sparks: Vec::with_capacity(SPARK_CAPACITY),
             centerline: Centerline::new(),
-            rng: Rng(0),
+            rng: Rng::new(0),
             shown: 0.,
             clock: 0.,
             last_frame: None,
@@ -445,7 +424,7 @@ impl RingSim {
 
     fn apply(&mut self, input: RingInput, reduce_motion: bool) {
         if self.input.as_ref().is_none_or(|old| old.seed != input.seed) {
-            self.rng = Rng(input.seed);
+            self.rng = Rng::new(input.seed);
             self.scatter(!reduce_motion);
             self.centerline.reset();
             self.sparks.clear();
