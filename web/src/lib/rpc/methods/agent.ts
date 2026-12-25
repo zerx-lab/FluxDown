@@ -1,7 +1,7 @@
 // agent.* 方法：每个包装器接收与 wire 完全一致的 params 对象，返回 wire 结果。
 // 仅限 Web 可用的方法（不含读写宿主机路径的 platform.* / installFile / exportLogs 等）。
 
-import { call } from '../client';
+import type { RpcCall } from '../call';
 import { METHOD } from '../protocol';
 import type {
   AssistantAskParams,
@@ -151,12 +151,12 @@ const DIAGNOSTICS_TIMEOUT_MS = 60_000;
 /** 覆盖 / 恢复要逐项读写本机配置与云端，留出比默认更长的时间。 */
 const SYNC_BULK_TIMEOUT_MS = 60_000;
 
-const session = {
+const session = (call: RpcCall) => ({
   /** 当前会话；未登录为 null。 */
   get: () => call<AgentSessionDto | null>(METHOD.AGENT_SESSION_GET),
-};
+});
 
-const auth = {
+const auth = (call: RpcCall) => ({
   /** 发码并建 pending 用户；结果一般为 `deviceVerificationRequired`（`ttlSeconds` 为验证码有效期）。 */
   register: (params: RegisterParams) => call<AgentLoginResult>(METHOD.AGENT_AUTH_REGISTER, params),
   registerVerify: (params: RegisterVerifyParams) =>
@@ -175,9 +175,9 @@ const auth = {
     call<TtlResult>(METHOD.AGENT_AUTH_SEND_PASSWORD_RESET_CODE, params),
   /** 重置成功后该账号全部设备会话失效，需用新密码重新登录。 */
   resetPassword: (params: ResetPasswordParams) => call<OkResult>(METHOD.AGENT_AUTH_RESET_PASSWORD, params),
-};
+});
 
-const profile = {
+const profile = (call: RpcCall) => ({
   sendEmailCode: () => call<TtlResult>(METHOD.AGENT_PROFILE_SEND_EMAIL_CODE),
   sendNewEmailCode: (params: SendNewEmailCodeParams) =>
     call<TtlResult>(METHOD.AGENT_PROFILE_SEND_NEW_EMAIL_CODE, params),
@@ -200,17 +200,17 @@ const profile = {
   /** 成功后其他设备会话失效，本设备保持登录并返回最新资料。 */
   changePassword: (params: ChangePasswordParams) =>
     call<CloudProfile>(METHOD.AGENT_PROFILE_CHANGE_PASSWORD, params),
-};
+});
 
-const gateway = {
+const gateway = (call: RpcCall) => ({
   get: () => call<GatewayStatusDto>(METHOD.AGENT_GATEWAY_GET),
   patch: (params: GatewayPatchParams) =>
     call<GatewayStatusDto>(METHOD.AGENT_GATEWAY_PATCH, params),
   /** 展示/复制用户 token；未配置为空串。 */
   revealToken: () => call<GatewayRevealTokenResult>(METHOD.AGENT_GATEWAY_REVEAL_TOKEN),
-};
+});
 
-const device = {
+const device = (call: RpcCall) => ({
   /** FluxCloud 原样响应 `{ devices }`，同时会刷新快照中的 cloudDevices。 */
   list: () => call<{ devices: CloudDevice[] }>(METHOD.AGENT_DEVICE_LIST),
   rename: (params: DeviceRenameParams) => call<CloudDevice>(METHOD.AGENT_DEVICE_RENAME, params),
@@ -218,14 +218,14 @@ const device = {
   delete: (params: DeviceIdParams) => call<JsonValue>(METHOD.AGENT_DEVICE_DELETE, params),
   /** 让同账号另一台在线设备下线释放在线名额（不删除设备）；不能对本机调用。 */
   disconnect: (params: DeviceIdParams) => call<OkResult>(METHOD.AGENT_DEVICE_DISCONNECT, params),
-};
+});
 
-const preferences = {
+const preferences = (call: RpcCall) => ({
   patch: (params: PreferencesPatchParams) =>
     call<PreferencesPatchResult>(METHOD.AGENT_PREFERENCES_PATCH, params),
-};
+});
 
-const sync = {
+const sync = (call: RpcCall) => ({
   get: () => call<SyncStatusDto>(METHOD.AGENT_SYNC_GET),
   enable: () => call<OkResult>(METHOD.AGENT_SYNC_ENABLE),
   disable: () => call<OkResult>(METHOD.AGENT_SYNC_DISABLE),
@@ -256,9 +256,9 @@ const sync = {
   /** 撤销一条变更记录（恢复变更前的本机值并推送）。 */
   revert: (params: SyncHistoryRevertParams) =>
     call<SyncStatusDto>(METHOD.AGENT_SYNC_REVERT, params),
-};
+});
 
-const link = {
+const link = (call: RpcCall) => ({
   /** 展示本机配对码并开始广播。 */
   pairingCode: () => call<LinkPairingCodeDto>(METHOD.AGENT_LINK_PAIRING_CODE),
   stopPairing: (params?: LinkStopPairingParams) => call<OkResult>(METHOD.AGENT_LINK_STOP_PAIRING, params),
@@ -277,9 +277,9 @@ const link = {
     call<LinkControlCredentialDto>(METHOD.AGENT_LINK_CONTROL_CREDENTIAL, params),
   dispatch: (params: LinkDispatchParams) =>
     call<LinkDispatchResult>(METHOD.AGENT_LINK_DISPATCH, params),
-};
+});
 
-const remote = {
+const remote = (call: RpcCall) => ({
   list: () => call<RemoteTaskDto[]>(METHOD.AGENT_REMOTE_LIST),
   reconnect: () => call<{ accepted: boolean }>(METHOD.AGENT_REMOTE_RECONNECT),
   dispatch: (params: RemoteDispatchParams) =>
@@ -287,21 +287,21 @@ const remote = {
   command: (params: RemoteCommandParams) => call<OkResult>(METHOD.AGENT_REMOTE_COMMAND, params),
   commandMany: (params: RemoteCommandManyParams) =>
     call<RemoteCommandManyResult>(METHOD.AGENT_REMOTE_COMMAND_MANY, params),
-};
+});
 
-const plan = {
+const plan = (call: RpcCall) => ({
   /** 公开套餐目录（含下架但仍展示的套餐）。 */
   list: () => call<CloudPlan[]>(METHOD.AGENT_PLAN_LIST),
-};
+});
 
-const order = {
+const order = (call: RpcCall) => ({
   create: (params: OrderCreateParams) => call<CloudOrder>(METHOD.AGENT_ORDER_CREATE, params),
   get: (params: OrderGetParams) => call<CloudOrder>(METHOD.AGENT_ORDER_GET, params),
   /** 本人订单，创建时间倒序，最多 20 条。 */
   list: () => call<CloudOrder[]>(METHOD.AGENT_ORDER_LIST),
-};
+});
 
-const referral = {
+const referral = (call: RpcCall) => ({
   summary: () => call<CloudReferralSummary>(METHOD.AGENT_REFERRAL_SUMMARY),
   listCodes: (params?: PageParams) =>
     call<CloudReferralCodesResult>(METHOD.AGENT_REFERRAL_LIST_CODES, params),
@@ -314,25 +314,25 @@ const referral = {
     call<CloudReferralRecordsResult>(METHOD.AGENT_REFERRAL_LIST_RECORDS, params),
   validate: (params: ReferralValidateParams) =>
     call<CloudReferralValidateResult>(METHOD.AGENT_REFERRAL_VALIDATE, params),
-};
+});
 
-const pluginFavorite = {
+const pluginFavorite = (call: RpcCall) => ({
   list: () => call<PluginFavoritesDto>(METHOD.AGENT_PLUGIN_FAVORITE_LIST),
   set: (params: PluginFavoriteSetRequest) =>
     call<PluginFavoriteResultDto>(METHOD.AGENT_PLUGIN_FAVORITE_SET, params),
-};
+});
 
 /** 慢调用：agent 取票据 → 拉包 → 校验 → daemon 安装，与 `daemon.plugin.marketInstall` 同量级。 */
 const PRIVATE_INSTALL_TIMEOUT_MS = 120_000;
 
 /** FluxCloud 私有插件商店：目录（未登录 `signedIn=false`）与安装。 */
-const privatePlugin = {
+const privatePlugin = (call: RpcCall) => ({
   list: () => call<PrivatePluginListDto>(METHOD.AGENT_PRIVATE_PLUGIN_LIST),
   install: (params: PrivatePluginInstallRequest) =>
     call<InstalledPlugin>(METHOD.AGENT_PRIVATE_PLUGIN_INSTALL, params, { timeoutMs: PRIVATE_INSTALL_TIMEOUT_MS }),
-};
+});
 
-const capture = {
+const capture = (call: RpcCall) => ({
   submit: (params: CaptureSubmitParams) =>
     call<CaptureSubmitResult>(METHOD.AGENT_CAPTURE_SUBMIT, params),
   /** 等待确认的外部捕获队列。 */
@@ -344,9 +344,9 @@ const capture = {
     call<ResolvePreviewResponse>(METHOD.AGENT_CAPTURE_PREVIEW, params, { timeoutMs: 90_000 }),
   createGroup: (params: CaptureCreateGroupParams) =>
     call<CreateGroupResponse>(METHOD.AGENT_CAPTURE_CREATE_GROUP, params),
-};
+});
 
-const diagnostics = {
+const diagnostics = (call: RpcCall) => ({
   run: () =>
     call<DiagnosticsReportDto>(METHOD.AGENT_DIAGNOSTICS_RUN, undefined, {
       timeoutMs: DIAGNOSTICS_TIMEOUT_MS,
@@ -357,22 +357,22 @@ const diagnostics = {
       timeoutMs: DIAGNOSTICS_TIMEOUT_MS,
     }),
   logPaths: () => call<LogPathsDto>(METHOD.AGENT_DIAGNOSTICS_LOG_PATHS),
-};
+});
 
-const update = {
+const update = (call: RpcCall) => ({
   check: (params?: UpdateCheckParams) => call<UpdateStatusDto>(METHOD.AGENT_UPDATE_CHECK, params),
   download: () => call<UpdateStatusDto>(METHOD.AGENT_UPDATE_DOWNLOAD),
   install: () => call<UpdateStatusDto>(METHOD.AGENT_UPDATE_INSTALL),
   cancel: () => call<UpdateStatusDto>(METHOD.AGENT_UPDATE_CANCEL),
-};
+});
 
-const power = {
+const power = (call: RpcCall) => ({
   /** One-shot completion or low-speed power action; lowSpeed requires download work and allows 30 seconds to cancel. */
   arm: (params: PowerArmParams) => call<PowerArmResult>(METHOD.AGENT_POWER_ARM, params),
   disarm: () => call<OkResult>(METHOD.AGENT_POWER_DISARM),
-};
+});
 
-const cloudNotify = {
+const cloudNotify = (call: RpcCall) => ({
   /** 读本机缓存；过期时 agent 后台刷新并经 `cloudNotifyChanged` 推送。 */
   get: () => call<CloudNotifyStateDto>(METHOD.AGENT_CLOUD_NOTIFY_GET),
   refresh: () => call<CloudNotifyStateDto>(METHOD.AGENT_CLOUD_NOTIFY_REFRESH),
@@ -398,10 +398,10 @@ const cloudNotify = {
     call<CloudNotifyEmailCodeResult>(METHOD.AGENT_CLOUD_NOTIFY_SEND_EMAIL_CODE, params),
   verifyEmail: (params: CloudNotifyEmailVerifyParams) =>
     call<OkResult>(METHOD.AGENT_CLOUD_NOTIFY_VERIFY_EMAIL, params),
-};
+});
 
 /** AI 助手（FluxCloud 代理的模型对话）：执行经 `assistantChanged` 推送，历史会话按需从云端读取。 */
-const assistant = {
+const assistant = (call: RpcCall) => ({
   /** 读本机缓存；配置过期时 agent 后台刷新并经 `assistantChanged` 推送。 */
   get: () => call<AssistantStateDto>(METHOD.AGENT_ASSISTANT_GET),
   /** 立即向 FluxCloud 拉取配置。 */
@@ -427,41 +427,41 @@ const assistant = {
   exportSession: (params: AssistantExportParams) => call<AssistantExportResult>(METHOD.AGENT_ASSISTANT_EXPORT_SESSION, params),
   /** 读取本人会话里的提问图片（`AssistantMessageDto.images` 的附件 ID → `data:` URL）。 */
   attachment: (params: AssistantAttachmentParams) => call<AssistantAttachmentResult>(METHOD.AGENT_ASSISTANT_ATTACHMENT, params),
-};
+});
 
 
 // 桌面集成：在 agent 所在主机上打开 / 定位任务产物。仅当本连接的 hello 带
 // `agent.openTaskFiles` 能力时可用（见 downloads/model/actions.ts）；否则 agent 返回 Unsupported。
 // `copyTaskFiles` 另需 `agent.copyTaskFiles` 能力。
-const platform = {
+const platform = (call: RpcCall) => ({
   openTask: (params: { taskId: string }) => call<OkResult>(METHOD.AGENT_PLATFORM_OPEN_TASK, params),
   revealTask: (params: { taskId: string }) =>
     call<OkResult>(METHOD.AGENT_PLATFORM_REVEAL_TASK, params),
   /** 产物整体写入主机剪贴板；任一产物不在磁盘上 → `notFound`，不写半份。 */
   copyTaskFiles: (params: { taskIds: string[] }) =>
     call<OkResult>(METHOD.AGENT_PLATFORM_COPY_TASK_FILES, params),
-};
+});
 
-export const agent = {
-  session,
-  auth,
-  profile,
-  gateway,
-  device,
-  preferences,
-  sync,
-  link,
-  remote,
-  plan,
-  order,
-  referral,
-  pluginFavorite,
-  privatePlugin,
-  capture,
-  diagnostics,
-  update,
-  power,
-  cloudNotify,
-  assistant,
-  platform,
-};
+export const createAgentMethods = (call: RpcCall) => ({
+  session: session(call),
+  auth: auth(call),
+  profile: profile(call),
+  gateway: gateway(call),
+  device: device(call),
+  preferences: preferences(call),
+  sync: sync(call),
+  link: link(call),
+  remote: remote(call),
+  plan: plan(call),
+  order: order(call),
+  referral: referral(call),
+  pluginFavorite: pluginFavorite(call),
+  privatePlugin: privatePlugin(call),
+  capture: capture(call),
+  diagnostics: diagnostics(call),
+  update: update(call),
+  power: power(call),
+  cloudNotify: cloudNotify(call),
+  assistant: assistant(call),
+  platform: platform(call),
+});

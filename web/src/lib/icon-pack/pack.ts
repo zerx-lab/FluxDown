@@ -1,7 +1,8 @@
 // 文件图标包（镜像 crates/icon_pack）：`fluxdown.icon-pack` v2（兼容 v1）容错解析、SVG 安全校验、包内匹配。
 // 两端共用用例 crates/icon_pack/tests/fixtures/cases.json（pack.test.ts）。
 
-import kindTable from '@icon-packs/kinds.json'
+// 相对路径而非 `@icon-packs` 别名：NSH 工程也直接导入本文件，没有该别名。
+import kindTable from '../../../../assets/icon-packs/kinds.json'
 
 export type FileKind = 'directory' | 'application' | 'diskImage' | 'mobile' | 'video' | 'audio' | 'document' | 'image' | 'archive' | 'other'
 

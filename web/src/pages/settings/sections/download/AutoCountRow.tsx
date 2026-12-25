@@ -10,8 +10,8 @@ import {
   setDaemonNumber,
   useDaemonNumber,
   useSettingsReadOnly,
-  daemonSyncKey,
 } from '../../kit'
+import { daemonSyncKey } from '../../../../lib/settingsCatalog'
 
 export function AutoCountRow({
   configKey,

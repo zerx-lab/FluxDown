@@ -2,7 +2,7 @@
 // 组内目录树展开、排序代理视图。与 Rust 逐条对齐，测试共用
 // `crates/downloads/tests/fixtures/group_tree_cases.json`（见 groupTree.test.ts）。
 
-import { fileKindOf } from '../../../lib/icon-pack'
+import { fileKindOf } from '../../../lib/icon-pack/pack'
 import { localKey, urlHost } from './task'
 import type { DownloadTaskView, TaskState } from './task'
 import { compareNatural } from './viewPrefs'

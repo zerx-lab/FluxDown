@@ -1,4 +1,4 @@
-import { useByteFormatter } from '../../../lib/fileSizeUnits'
+import { useByteFormatter } from '../../../lib/useFileSizeUnits'
 // 多文件清单选择 → 建任务组（`daemon.group.create`）。
 // 由新建下载在单条 http(s) 链接经 `daemon.group.resolvePreview` 命中插件清单后打开（嵌套对话框，
 // 取消回到表单，确认建组后由调用方关闭表单）。交互采用下钻导航：
@@ -15,7 +15,8 @@ import { toastRpcError } from '../../../lib/rpcToast'
 import type { MenuEntry } from '../../../ui'
 import { routeBaseDir, routeFollows } from '../../../lib/categoryRoute'
 import { cn } from '../../../lib/cn'
-import { exportTaskInfo, taskInfoHeader } from '../model/actions'
+import { exportTaskInfo } from '../model/actions'
+import { taskInfoHeader } from '../model/taskInfo'
 import { FsPickerDialog } from './FsPickerDialog'
 import {
   buildManifestBreadcrumb,

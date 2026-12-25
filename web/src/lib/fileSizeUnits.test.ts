@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { FILE_SIZE_UNITS_PREF, byteUnitFor, getFileSizeUnits, subscribeFileSizeUnits } from './fileSizeUnits'
+import { byteUnitFor, getFileSizeUnits } from './fileSizeUnits'
+import { FILE_SIZE_UNITS_PREF, subscribeFileSizeUnits } from './useFileSizeUnits'
 
 describe('file size unit suffixes', () => {
   test('legacy and IEC labels share binary unit indexes', () => {

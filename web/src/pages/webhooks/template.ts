@@ -1,7 +1,7 @@
 // 端点对话框的纯逻辑：占位符预览、URL 校验、签名密钥生成。
 // 语义与 `crates/settings/src/sections/webhook_dialog.rs`（及引擎 `render_template`）逐条对齐。
 
-import type { WebhookPresetDto } from '../../lib/rpc'
+import type { WebhookPresetDto } from '../../lib/rpc/protocol'
 
 export const PRESET_CUSTOM = 'custom'
 /** 默认订阅任务完成与失败事件。 */

@@ -8,18 +8,8 @@ import { useState } from 'react'
 import { useT } from '../i18n'
 import { rpc, useConnection } from '../lib/rpc'
 import { rpcErrorText } from '../lib/rpcErrorText'
-import {
-  bannerVisible,
-  canCancel,
-  canInstall,
-  ignoreVersion,
-  manualLine,
-  manualUrl,
-  statusLine,
-  updateLineText,
-  useIgnoredVersion,
-  useUpdateStatus,
-} from '../lib/update'
+import { ignoreVersion, useIgnoredVersion, useUpdateStatus } from '../lib/update'
+import { bannerVisible, canCancel, canInstall, manualLine, manualUrl, statusLine, updateLineText } from '../lib/updateView'
 import { Button, Icon, Spinner, toast } from '../ui'
 
 /** 有新版本时的移动端横幅；Ready / Downloading / 手动升级三种形态。 */

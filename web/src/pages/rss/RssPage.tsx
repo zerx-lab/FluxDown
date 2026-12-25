@@ -16,7 +16,8 @@ import { ItemPane } from './ItemPane'
 import { SourceColumn } from './SourceColumn'
 import { SourceEditor } from './SourceEditor'
 import { useNowSeconds } from './useNow'
-import { defaultSortDir, readRssViewPrefs, visibleSources, writeRssViewPrefs } from './sourceView'
+import { defaultSortDir, visibleSources } from './sourceView'
+import { readRssViewPrefs, writeRssViewPrefs } from './viewPrefsStorage'
 import type { SourceSortDir, SourceSortKey, SourceStatusFilter } from './sourceView'
 
 const EMPTY_SOURCES: readonly RssSourceDto[] = []

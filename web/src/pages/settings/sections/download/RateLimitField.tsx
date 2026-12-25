@@ -1,8 +1,10 @@
 // 速率限制控件：数字 + 单位下拉（KB/s / MB/s / GB/s），落库为字节/秒。
 
 import { useState } from 'react'
-import { byteUnit, useFileSizeUnits } from '../../../../lib/fileSizeUnits'
-import { DropdownField, NumberField, SettingsRow, daemonSyncKey, setDaemonNumber, useDaemonNumber } from '../../kit'
+import { byteUnit } from '../../../../lib/fileSizeUnits'
+import { useFileSizeUnits } from '../../../../lib/useFileSizeUnits'
+import { DropdownField, NumberField, SettingsRow, setDaemonNumber, useDaemonNumber } from '../../kit'
+import { daemonSyncKey } from '../../../../lib/settingsCatalog'
 import { RATE_UNITS, RATE_UNIT_FACTOR, RATE_UNIT_STEP, effectiveUnit, switchTarget, toBytes, toDisplay } from './rate'
 import type { RateUnit } from './rate'
 

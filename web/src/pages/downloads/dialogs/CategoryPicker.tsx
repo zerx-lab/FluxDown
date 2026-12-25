@@ -10,7 +10,7 @@ import type { CategoryPickMode } from '../../../lib/categoryRoute'
 import type { CustomCategoryDto } from '../../../lib/rpc'
 import { ActionMenu, Icon } from '../../../ui'
 import type { MenuEntry } from '../../../ui'
-import { categoryLabel } from '../state'
+import { categoryLabel } from '../model/categories'
 
 export function CategoryPicker({
   mode,

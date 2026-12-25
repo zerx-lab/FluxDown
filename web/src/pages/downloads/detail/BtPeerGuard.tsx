@@ -1,4 +1,4 @@
-import { useByteFormatter } from '../../../lib/fileSizeUnits'
+import { useByteFormatter } from '../../../lib/useFileSizeUnits'
 // BT 详情 › 连接：防吸血列单元、右键处置与证据对话框。
 
 import { useEffect, useState } from 'react'

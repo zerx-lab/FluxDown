@@ -1,7 +1,8 @@
 // 设置 › BT › 防吸血：总开关与状态、今日统计、检测规则、客户端规则、阈值、处置、豁免、云名单、过滤文件订阅、证据上报。
 
 import { useState } from 'react'
-import { byteUnit, useFileSizeUnits } from '../../../../../lib/fileSizeUnits'
+import { byteUnit } from '../../../../../lib/fileSizeUnits'
+import { useFileSizeUnits } from '../../../../../lib/useFileSizeUnits'
 import { useT } from '../../../../../i18n'
 import { cloudStatusKind, reportGate, reportSwitchDisabled } from '../../../../../lib/btGuard'
 import type { CloudStatusKind } from '../../../../../lib/btGuard'

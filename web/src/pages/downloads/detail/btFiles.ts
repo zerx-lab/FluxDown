@@ -2,8 +2,8 @@
 // 「至少保留一个文件」守卫、多选（单击 / 切换 / 连选）与路径展示拆分。
 // 镜像 crates/downloads/src/model/bt_files.rs（同名函数同语义）。
 
-import { BT_FILE_PRIORITY_HIGH, BT_FILE_PRIORITY_MAXIMUM, BT_FILE_PRIORITY_NORMAL, BT_FILE_PRIORITY_SKIP } from '../../../lib/rpc'
-import type { BtFilePriorityDto, BtTaskFileDto } from '../../../lib/rpc'
+import { BT_FILE_PRIORITY_HIGH, BT_FILE_PRIORITY_MAXIMUM, BT_FILE_PRIORITY_NORMAL, BT_FILE_PRIORITY_SKIP } from '../../../lib/rpc/protocol'
+import type { BtFilePriorityDto, BtTaskFileDto } from '../../../lib/rpc/protocol'
 
 /** 轮询间隔（与 BT 实况一致）。 */
 export const BT_FILES_POLL_MS = 2000
@@ -98,7 +98,8 @@ export function splitFilePath(path: string): { dir: string; name: string } {
 /** 中间省略时尾部固定保留的字符数（按字素簇，含扩展名）。 */
 export const NAME_TAIL_CHARS = 16
 
-const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+/** 首次使用时才创建：NSH 端也导入本文件，模块加载不能依赖 `Intl.Segmenter` 存在。 */
+let graphemes: Intl.Segmenter | undefined
 
 /** 强 RTL 文字（希伯来 / 阿拉伯 / 叙利亚 / 它拿 / 西非书面字母等 BMP 区段与 SMP 的 RTL 平面区段）。 */
 const STRONG_RTL = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFC\u{10800}-\u{10FFF}\u{1E800}-\u{1EFFF}]/u
@@ -112,7 +113,8 @@ const STRONG_RTL = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFC\u{10800}-\u{10FFF}\
 export function pathEllipsisParts(path: string): { head: string; tail: string } {
   if (STRONG_RTL.test(path)) return { head: path, tail: '' }
   const { name } = splitFilePath(path)
-  const clusters = Array.from(GRAPHEMES.segment(name), (part) => part.segment)
+  graphemes ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+  const clusters = Array.from(graphemes.segment(name), (part) => part.segment)
   const keep = Math.min(clusters.length, NAME_TAIL_CHARS)
   const tail = clusters.slice(clusters.length - keep).join('')
   return { head: path.slice(0, path.length - tail.length), tail }

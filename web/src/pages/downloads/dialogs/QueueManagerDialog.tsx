@@ -1,4 +1,5 @@
-import { byteUnit, useFileSizeUnits } from '../../../lib/fileSizeUnits'
+import { byteUnit } from '../../../lib/fileSizeUnits'
+import { useFileSizeUnits } from '../../../lib/useFileSizeUnits'
 // 队列管理：左列队列列表，右侧表单编辑（新建 / 更新 / 定时 / 启停 / 删除 / 待处理任务排序）。
 // 与 GPUI `pages/queue_manager.rs` 对齐；移动端（<=820px）为「列表 → 详情」两级导航。
 

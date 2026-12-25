@@ -11,8 +11,8 @@ import {
   MAX_BAN_MINUTES,
   MAX_REASON_CHARS,
   MAX_VALUE_CHARS,
-  upsertClientRule,
 } from '../../../../../lib/btGuardClientRules'
+import { upsertClientRule } from '../../../../../lib/btGuardClientRulesWriter'
 import type { ClientRule, ClientRuleAction, ClientRuleField, ClientRuleOp, ClientRuleWhen } from '../../../../../lib/btGuardClientRules'
 import { toastRpcError } from '../../../../../lib/rpcToast'
 import { ConfirmFooter, Dialog, FormField, Input, Select } from '../../../../../ui'

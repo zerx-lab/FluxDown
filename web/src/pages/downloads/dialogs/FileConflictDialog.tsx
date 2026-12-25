@@ -15,17 +15,13 @@ import { cn } from '../../../lib/cn'
 import { toastRpcError } from '../../../lib/rpcToast'
 import { Button, Card, Dialog, FieldHint, Icon, Tooltip } from '../../../ui'
 import { formatDateTime } from '../model/task'
-import {
-  bulkActions,
-  dismissFileConflicts,
-  earliestDeadline,
-  hasUndismissed,
-  useDismissedFileConflicts,
-  useFileConflicts,
-} from './fileConflict'
+import { bulkActions, earliestDeadline, hasUndismissed } from './fileConflict'
+import { dismissFileConflicts, useDismissedFileConflicts, useFileConflicts } from './useFileConflicts'
 import type { FileConflict, FileExistsKind } from './fileConflict'
-import { useFileSizeUnits, type FileSizeUnits } from '../../../lib/fileSizeUnits'
-import { formatBytes, useNow } from './utils'
+import type { FileSizeUnits } from '../../../lib/fileSizeUnits'
+import { useFileSizeUnits } from '../../../lib/useFileSizeUnits'
+import { formatBytes } from './utils'
+import { useNow } from './useNow'
 
 const ACTION_ICON: Record<FileExistsAction, LucideIcon> = { rename: Copy, overwrite: Replace, skip: SkipForward }
 

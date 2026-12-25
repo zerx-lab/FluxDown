@@ -4,7 +4,8 @@ import { useT } from '../../../i18n'
 import { cn } from '../../../lib/cn'
 import { ActionMenu, Icon, Tooltip } from '../../../ui'
 import type { MenuEntry } from '../../../ui'
-import { confirmDeleteWithFiles, copyTaskInfo, deleteViews, downloadViewsFiles, exportTaskInfo, pauseViews, resumeViews, taskInfoHeader, taskInfoRow } from '../model/actions'
+import { confirmDeleteWithFiles, copyTaskInfo, deleteViews, downloadViewsFiles, exportTaskInfo, pauseViews, resumeViews } from '../model/actions'
+import { taskInfoHeader, taskInfoRow } from '../model/taskInfo'
 import { useDownloads } from '../state'
 
 const BTN =

@@ -3,7 +3,7 @@
 
 import { emptyHints, joinContinuations, parseCommand, rustTrim, startsWithLink } from './aria2c'
 import type { ParsedInput, RequestHints } from './aria2c'
-import type { CaptureResolveParams, CategoryRouteDto, CreateTaskItem, CreateTaskRequest, DaemonPreflightCreateParams, DaemonPreflightCreateResult, PendingCaptureDto } from '../../../lib/rpc'
+import type { CaptureResolveParams, CategoryRouteDto, CreateTaskItem, CreateTaskRequest, DaemonPreflightCreateParams, DaemonPreflightCreateResult, PendingCaptureDto } from '../../../lib/rpc/protocol'
 import { MAX_TASK_SEGMENTS } from '../../../lib/threadsRisk'
 import { routeBaseDir } from '../../../lib/categoryRoute'
 import { LOCAL_TARGET } from './target'

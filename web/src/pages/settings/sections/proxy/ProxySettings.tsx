@@ -20,8 +20,8 @@ import {
   setDaemon,
   useDaemonBool,
   useDaemonValue,
-  daemonSyncKey,
 } from '../../kit'
+import { daemonSyncKey } from '../../../../lib/settingsCatalog'
 import { InfoLine } from './InfoLine'
 import { ProxyRulesGroup } from './ProxyRulesGroup'
 import { SiteAuthGroup } from './SiteAuthGroup'

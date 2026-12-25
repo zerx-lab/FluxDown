@@ -18,7 +18,7 @@ import { SyncPendingDialog } from './SyncPendingDialog'
 import { SyncScopeDialog } from './SyncScopeDialog'
 import { hostDeviceName, scopeSummary } from './syncScope'
 import { syncPhase } from './syncPhase'
-import { useSyncSubtitle } from './syncSubtitle'
+import { syncSubtitle } from './syncSubtitle'
 import { syncVersionNotices } from './syncVersion'
 
 function RowIcon({ icon }: { icon: LucideIcon }) {
@@ -47,7 +47,7 @@ export function CloudFeaturesCard({
   const t = useT()
   const active = loggedIn && sync.enabled
   const phase = syncPhase(sync)
-  const subtitle = useSyncSubtitle(loggedIn, sync)
+  const subtitle = syncSubtitle(t, loggedIn, sync)
   const online = onlineDeviceCount(devices)
   const maxOnline = maxOnlineDevices(entitlements)
   const pendingCount = sync.pendingCount ?? 0

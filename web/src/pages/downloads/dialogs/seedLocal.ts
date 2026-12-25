@@ -1,7 +1,7 @@
 import { byteUnit, type FileSizeUnits } from '../../../lib/fileSizeUnits'
 // 「本机做种」表单 → `daemon.task.seedLocal` 参数：去空白、拆分 tracker、必填校验。纯函数，便于单测。
 
-import type { DaemonSeedLocalParams, SeedTorrentVersion } from '../../../lib/rpc'
+import type { DaemonSeedLocalParams, SeedTorrentVersion } from '../../../lib/rpc/protocol'
 
 /** 生成种子的格式选项（顺序即下拉顺序）。 */
 export const SEED_TORRENT_VERSIONS: readonly SeedTorrentVersion[] = ['v1', 'v2', 'hybrid']

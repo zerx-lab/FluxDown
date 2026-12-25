@@ -28,9 +28,8 @@ import {
   usePrefRaw,
   setPref,
   useSettingsReadOnly,
-  daemonSyncKey,
-  prefSyncKey,
 } from '../../kit'
+import { daemonSyncKey, prefSyncKey } from '../../../../lib/settingsCatalog'
 import { CATEGORY_SAVE_DIR_HISTORY_PREF, SAVE_DIR_HISTORY_ENABLED_PREF, SAVE_DIR_HISTORY_PREF, readCategorySaveDirHistory, readSaveDirHistory } from '../../../../lib/saveDirHistory'
 import { RateLimitRow } from './RateLimitField'
 import { DirPickerDialog } from './DirPickerDialog'

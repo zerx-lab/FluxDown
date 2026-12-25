@@ -10,7 +10,7 @@ import type {
   Ed2kServerStatus,
   Ed2kStatusDto,
   Ed2kTaskPhase,
-} from '../../../lib/rpc'
+} from '../../../lib/rpc/protocol'
 import { MAX_PEER_ROWS } from './btStatus'
 
 /** 时间戳是否在未来（0 / 缺省 = 未知，视为否）。 */

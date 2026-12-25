@@ -10,8 +10,6 @@ import type { SelectOption } from '../../../ui'
 import { SettingsRow } from './layout'
 import { WIDTH_DROPDOWN, WIDTH_INPUT, WIDTH_INPUT_WIDE, WIDTH_NUMBER, camel, formatNumber, optionalText } from './util'
 import {
-  daemonSyncKey,
-  prefSyncKey,
   setDaemon,
   setDaemonBool,
   setDaemonNumber,
@@ -22,6 +20,7 @@ import {
   usePrefBoolean,
   usePrefString,
 } from './writeStore'
+import { daemonSyncKey, prefSyncKey } from '../../../lib/settingsCatalog'
 
 // ── 基础控件 ──
 

@@ -9,7 +9,7 @@ import { Check, Palette } from 'lucide-react'
 import { useT } from '../../../../i18n'
 import { LOCALE_PREF_KEY, useI18n } from '../../../../i18n'
 import { cn } from '../../../../lib/cn'
-import { setFileSizeUnits, useFileSizeUnits } from '../../../../lib/fileSizeUnits'
+import { setFileSizeUnits, useFileSizeUnits } from '../../../../lib/useFileSizeUnits'
 import { useTheme } from '../../../../theme'
 import {
   ACCENT_LABEL_KEYS,
@@ -31,7 +31,8 @@ import type { AccentScheme, BuiltinThemeId, ThemePreference } from '../../../../
 import { Icon } from '../../../../ui'
 import { FontFamilyRow } from './FontFamilyRow'
 import { IconPackRow } from './IconPackRow'
-import { DropdownField, PrefDropdownRow, SettingsPage, SettingsRow, SettingsSection, prefSyncKey, setPref, usePrefString, useSettingsReadOnly } from '../../kit'
+import { DropdownField, PrefDropdownRow, SettingsPage, SettingsRow, SettingsSection, setPref, usePrefString, useSettingsReadOnly } from '../../kit'
+import { prefSyncKey } from '../../../../lib/settingsCatalog'
 
 /** `UI_SCALE_PERCENTS`（crates/theme）。 */
 const UI_SCALE_PERCENTS = [80, 90, 100, 110, 120, 130, 150] as const

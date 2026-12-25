@@ -14,7 +14,7 @@ import type {
   SyncScopeDto,
   SyncScopeGroupDto,
   SyncScopeItemDto,
-} from '../../../../lib/rpc'
+} from '../../../../lib/rpc/protocol'
 import { PLUGINS_SCOPE, PLUGIN_SETTINGS_SCOPE, RSS_SOURCES_SCOPE, WEBHOOK_ENDPOINTS_SCOPE, collectionScopeOf, syncMemberKey } from '../../../../lib/syncMember'
 
 /** 组 id（`SyncGroup::id`）→ 组标题文案键；未知组（新 agent 新增）回退「其他设置」。 */
@@ -175,15 +175,20 @@ export function unavailableReasonKey(item: Pick<SyncScopeItemDto, 'state' | 'rea
 
 /** 状态徽标；已同步（无需提示）为 `null`。设置项的「仅本机」由开关本身表达，不再叠徽标。 */
 export function itemBadge(item: SyncScopeItemDto): SyncBadge | null {
+  if (item.state !== 'pending') return settledBadge(item)
+  return { tone: 'warning', labelKey: PENDING_REASON_KEYS[item.reason ?? ''] ?? 'syncPendingTitle' }
+}
+
+/** 待处理以外的状态徽标；待处理的为 `null`，移动端按自己能做的说明原因。 */
+export function settledBadge(item: SyncScopeItemDto): SyncBadge | null {
   switch (item.state) {
     case 'synced':
+    case 'pending':
       return null
     case 'dirty':
       return { tone: 'accent', labelKey: 'syncStateDirty' }
     case 'local':
       return item.kind === 'setting' ? null : { tone: 'neutral', labelKey: 'syncStateLocal' }
-    case 'pending':
-      return { tone: 'warning', labelKey: PENDING_REASON_KEYS[item.reason ?? ''] ?? 'syncPendingTitle' }
     case 'tooLarge':
       return { tone: 'warning', labelKey: 'syncStateTooLarge' }
     case 'unsupported':

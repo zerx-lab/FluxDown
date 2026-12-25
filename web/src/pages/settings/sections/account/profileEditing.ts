@@ -1,4 +1,4 @@
-import type { AgentSessionDto, OriginIdCheckResult } from '../../../../lib/rpc'
+import type { AgentSessionDto, OriginIdCheckResult } from '../../../../lib/rpc/protocol'
 
 export function canEditOriginId(session: AgentSessionDto): boolean {
   return session.entitlements.originIdEdit === true && !session.user.originIdChanged

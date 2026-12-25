@@ -9,8 +9,8 @@ import {
   setDaemonNumber,
   useDaemonNumber,
   useSettingsReadOnly,
-  daemonSyncKey,
 } from '../../kit'
+import { daemonSyncKey } from '../../../../lib/settingsCatalog'
 import { RETENTION_CUSTOM, retentionCustomTarget, retentionModeId } from './retention'
 
 const KEY = 'completed_record_retention_days'

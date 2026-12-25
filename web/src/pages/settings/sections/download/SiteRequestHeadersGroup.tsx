@@ -3,9 +3,12 @@ import { useT } from '../../../../i18n'
 import { useConfigValue } from '../../../../lib/rpc'
 import { rpcErrorText } from '../../../../lib/rpcErrorText'
 import {
-  SITE_REQUEST_HEADERS_KEY, parseSiteRequestHeaders, patchSiteRequestHeaders,
-  siteRequestHeadersDraft, siteRequestHeadersFields,
+  SITE_REQUEST_HEADERS_KEY,
+  parseSiteRequestHeaders,
+  siteRequestHeadersDraft,
+  siteRequestHeadersFields,
 } from '../../../../lib/siteRequestHeaders'
+import { patchSiteRequestHeaders } from '../../../../lib/siteRequestHeadersWriter'
 import type { SiteRequestHeadersRule } from '../../../../lib/siteRequestHeaders'
 import { Button, ConfirmFooter, Dialog, FieldError, FormField, Input, Textarea, confirmDialog, toast } from '../../../../ui'
 import { SettingsCustomRow, SettingsSection } from '../../kit'

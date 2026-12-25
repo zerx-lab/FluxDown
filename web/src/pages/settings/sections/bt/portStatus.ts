@@ -1,6 +1,6 @@
 // 端口映射状态行（GPUI `sections/bt.rs::port_mapping_segments` / `port_segment_text`）：纯数据 → 各段文字。
 
-import type { BtPortStatusDto } from '../../../../lib/rpc'
+import type { BtPortStatusDto } from '../../../../lib/rpc/protocol'
 
 /** `daemon.bt.portStatus` 轮询间隔（设置页「连接」可见时）。 */
 export const PORT_STATUS_POLL_MS = 5000

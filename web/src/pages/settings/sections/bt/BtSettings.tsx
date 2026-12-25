@@ -20,8 +20,8 @@ import {
   useDaemonBool,
   useDaemonNumber,
   useDaemonValue,
-  daemonSyncKey,
 } from '../../kit'
+import { daemonSyncKey } from '../../../../lib/settingsCatalog'
 import { ListEditorRow, SubscriptionStatusRow } from '../subscription'
 import { portMappingSegments, portSegmentText } from './portStatus'
 import { usePortStatus } from './usePortStatus'

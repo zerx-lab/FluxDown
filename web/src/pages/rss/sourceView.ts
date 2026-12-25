@@ -1,6 +1,6 @@
 // RSS 订阅列表的筛选、排序与本地偏好（对齐 GPUI `crates/rss/src/source_view.rs`）。
 
-import type { RssSourceDto } from '../../lib/rpc'
+import type { RssSourceDto } from '../../lib/rpc/protocol'
 import { sourceDisplayName } from './filter'
 
 export type SourceSortKey = 'manual' | 'name' | 'updatedAt' | 'lastFetchAt' | 'unreadCount'
@@ -13,7 +13,6 @@ export interface RssViewPrefs {
   itemsOldestFirst: boolean
 }
 
-export const RSS_VIEW_PREFS_STORAGE_KEY = 'fluxdown.web.rss.viewPrefs'
 
 export const SOURCE_SORT_OPTIONS: readonly { key: SourceSortKey; labelKey: string }[] = [
   { key: 'manual', labelKey: 'rssSourceSortManual' },
@@ -136,22 +135,4 @@ export function parseRssViewPrefs(raw: unknown): RssViewPrefs {
     dirRaw === 'asc' || dirRaw === 'desc' ? dirRaw : defaultSortDir(sourceSort)
   const itemsOldestFirst = typeof obj.itemsOldestFirst === 'boolean' ? obj.itemsOldestFirst : false
   return { sourceSort, sourceSortDir, itemsOldestFirst }
-}
-
-export function readRssViewPrefs(): RssViewPrefs {
-  try {
-    const raw = window.localStorage.getItem(RSS_VIEW_PREFS_STORAGE_KEY)
-    if (!raw) return DEFAULT_RSS_VIEW_PREFS
-    return parseRssViewPrefs(JSON.parse(raw))
-  } catch {
-    return DEFAULT_RSS_VIEW_PREFS
-  }
-}
-
-export function writeRssViewPrefs(prefs: RssViewPrefs): void {
-  try {
-    window.localStorage.setItem(RSS_VIEW_PREFS_STORAGE_KEY, JSON.stringify(prefs))
-  } catch {
-    // 无痕模式或存储配额满时忽略。
-  }
 }

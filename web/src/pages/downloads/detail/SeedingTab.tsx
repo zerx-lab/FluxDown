@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { byteUnit, useFileSizeUnits } from '../../../lib/fileSizeUnits'
+import { byteUnit } from '../../../lib/fileSizeUnits'
+import { useFileSizeUnits } from '../../../lib/useFileSizeUnits'
 import { useT } from '../../../i18n'
 import { rpc } from '../../../lib/rpc'
 import { Button, FormField, Input, Select, toast } from '../../../ui'

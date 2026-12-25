@@ -2,9 +2,9 @@
 // 本地任务来自 daemon 快照 + 引擎 taskProgress 的实时速度；远程任务来自 agent.remoteTasks。
 
 import { byteUnit, type FileSizeUnits } from '../../../lib/fileSizeUnits'
-import { fileKindOf } from '../../../lib/icon-pack'
-import type { FileKind } from '../../../lib/icon-pack'
-import type { RemoteTaskDto, TaskDto, TaskRuntimeDto } from '../../../lib/rpc'
+import { fileKindOf } from '../../../lib/icon-pack/pack'
+import type { FileKind } from '../../../lib/icon-pack/pack'
+import type { RemoteTaskDto, TaskDto, TaskRuntimeDto } from '../../../lib/rpc/protocol'
 
 export type TaskState = 'pending' | 'downloading' | 'paused' | 'completed' | 'failed'
 

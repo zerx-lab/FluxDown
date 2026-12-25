@@ -7,15 +7,8 @@ import { useT } from '../../../../i18n'
 import { cn } from '../../../../lib/cn'
 import { rpc } from '../../../../lib/rpc'
 import { rpcErrorText } from '../../../../lib/rpcErrorText'
-import {
-  displayEndpoint,
-  manualEndpoint,
-  moveRule,
-  parseProxyRules,
-  removeRule,
-  routeLines,
-  setRuleEnabled,
-} from '../../../../lib/proxyRules'
+import { displayEndpoint, manualEndpoint, parseProxyRules, routeLines } from '../../../../lib/proxyRules'
+import { moveRule, removeRule, setRuleEnabled } from '../../../../lib/proxyRulesWriter'
 import type { ProxyRule } from '../../../../lib/proxyRules'
 import type { ProxyRouteResponse } from '../../../../lib/rpc'
 import {

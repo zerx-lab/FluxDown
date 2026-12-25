@@ -1,7 +1,7 @@
 // 多设备协同的纯逻辑：其他设备、远程任务可见性与按目标设备计数（契约 §5）。
 
 import { effectivePathStyle } from '../../../lib/rpc/protocol/agent'
-import type { AgentSessionDto, CloudDevice, LinkDeviceInfo, PathStyle, RemoteTaskDto } from '../../../lib/rpc'
+import type { AgentSessionDto, CloudDevice, LinkDeviceInfo, PathStyle, RemoteTaskDto } from '../../../lib/rpc/protocol'
 
 /** 本机在 FluxCloud 的 deviceId：优先会话，其次设备列表里的 `isCurrent`。 */
 export function currentDeviceId(
