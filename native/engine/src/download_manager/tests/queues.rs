@@ -1087,6 +1087,56 @@ async fn moving_pending_task_into_free_queue_starts_it() {
     cancel_all_active(&mgr);
 }
 
+/// 移动后补发的任务事实带着它在目标队列里的新次序；正在下载的不补发，免得进度倒跳；
+/// 等自动重试的也不补发，免得「失败」被当成最终结果。
+#[tokio::test]
+async fn moving_a_waiting_task_publishes_its_new_order() -> Result<(), Box<dyn std::error::Error>> {
+    let later = crate::model::LATER_QUEUE_ID;
+    let db = Db::connect("sqlite::memory:").await?;
+    db.seed_builtin_queues().await?;
+    for (id, queue) in [
+        ("first", later),
+        ("moved", MAIN_QUEUE_ID),
+        ("running", MAIN_QUEUE_ID),
+        ("retrying", MAIN_QUEUE_ID),
+    ] {
+        insert_paused_task_in_queue(&db, id, queue).await;
+    }
+    db.reorder_queue_tasks(later, &["first".to_owned()]).await?;
+    let sink = Arc::new(RecordingSink::new());
+    let mut mgr = sched_manager_with_sink(&db, 2, sink.clone());
+    mgr.load_queues().await;
+    insert_placeholder_active(&mut mgr, "running", MAIN_QUEUE_ID);
+    db.update_task_status("retrying", 4, "HTTP 503").await?;
+    mgr.retry.schedule(
+        "retrying",
+        MAIN_QUEUE_ID.to_owned(),
+        std::time::Duration::from_secs(60),
+    );
+
+    for id in ["moved", "running", "retrying"] {
+        mgr.move_task_to_queue(id.to_owned(), later.to_owned())
+            .await?;
+    }
+    let published: Vec<(String, String, i32)> = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::TaskChanged(task) => Some((
+                task.task_id.clone(),
+                task.queue_id.clone(),
+                task.queue_order,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(published, [("moved".to_owned(), later.to_owned(), 2)]);
+    cancel_all_active(&mgr);
+    Ok(())
+}
+
 /// 改计划只让改过的时刻当天重新触发：没改的时刻、以及刚勾上的今天里已经过去的时刻，
 /// 都不能把用户手动启动的队列停掉。
 #[tokio::test]

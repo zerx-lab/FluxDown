@@ -674,8 +674,23 @@ impl DownloadManager {
         log_info!("[manager] moved task {} to queue '{}'", task_id, queue_id);
         // 定向广播归属变化：AllQueues 只带队列元数据，不带任务归属，
         // 客户端任务表若不更新会导致「移动到队列」看似无效。
-        self.sink
-            .emit(EngineEvent::TaskQueueChanged { task_id, queue_id });
+        self.sink.emit(EngineEvent::TaskQueueChanged {
+            task_id: task_id.clone(),
+            queue_id,
+        });
+        // 归属事件不带新次序，补发完整任务，客户端才会把它排在目标队列末尾。正在下载的
+        // 不补：库里的进度比实时的旧，进度条会倒跳，而次序只对等待中的任务有意义。
+        // 等自动重试的也不补：完整任务里的「失败」是最终结果，重试期间不能发。
+        if !self.runs.is_active(&task_id) && !self.retry.is_scheduled(&task_id) {
+            let _order = self.db.lock_event_order().await;
+            match self.db.load_task_by_id(&task_id).await {
+                Ok(Some(task)) => self.sink.emit(EngineEvent::TaskChanged(Box::new(task))),
+                Ok(None) => {}
+                Err(error) => {
+                    crate::logger::report_error("download-manager", "load moved task", &error);
+                }
+            }
+        }
         self.send_all_queues().await;
         // 目标队列若有空位，排队中的任务（含刚移入的）应立即起跑。
         self.drain_queue().await;
