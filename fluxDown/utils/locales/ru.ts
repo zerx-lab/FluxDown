@@ -180,6 +180,7 @@ const ru: Record<MessageKey, string> = {
   "notify.deliveryReport": "С ошибкой: {failed}, без подтверждения: {uncertain}. Перед повторной отправкой проверьте FluxDown или целевое устройство.",
   "notify.deliveryPending": "Ожидают подтверждения в FluxDown: {count}.",
   "notify.deliveryUncertain": "Передача загрузки не подтверждена",
+  "notify.deliveryUncertainKept": "FluxDown did not confirm this download, so the browser is continuing it. If the same task also appears in FluxDown, remove either one.",
   "notify.deliveryUncertainDetail": "Перед повторной попыткой проверьте FluxDown на выбранном устройстве. Браузер не перезапустил загрузку.",
   "notify.connectionFailed": "Не удалось подключиться к приложению FluxDown: {message}",
   "notify.androidUnsupported": "Эту загрузку нельзя передать приложению FluxDown для Android (пары аудио/видеодорожек, отправка форм и FTP-ссылки требуют канал ПК или удалённый сервер)",

@@ -169,6 +169,7 @@ const zhCN = {
   "notify.deliveryReport": "{failed} 项失败，{uncertain} 项未确认。请在重试前检查 FluxDown 或目标设备。",
   "notify.deliveryPending": "{count} 项下载正在 FluxDown 中等待确认。",
   "notify.deliveryUncertain": "下载投递未确认",
+  "notify.deliveryUncertainKept": "FluxDown 没有确认收到这次下载，浏览器会继续下载。如果 FluxDown 里也出现了同一任务，删除其中一个即可。",
   "notify.deliveryUncertainDetail": "重试前请先检查所选设备上的 FluxDown。浏览器未重新下载。",
   "notify.connectionFailed": "无法连接到 FluxDown 应用: {message}",
   "notify.androidUnsupported": "该下载无法交给 FluxDown Android 应用（音视频分轨、表单提交与 FTP 链接需要桌面或远程通道）",

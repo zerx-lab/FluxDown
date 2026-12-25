@@ -306,7 +306,7 @@ if (process.env[isolated] !== "1") {
     expect(retried).toEqual([]);
   });
 
-  test("a legacy-only lost GET capture stays cancelled without retry, fallback, or a success claim", async () => {
+  test("a lost capture reply keeps the held browser download without retry or a success claim", async () => {
     useWireDelivery = true;
     nativeDownloadReply = {
       success: false, message: "download outcome not confirmed", data: { deliveryStatus: "uncertain" },
@@ -326,12 +326,15 @@ if (process.env[isolated] !== "1") {
       const details = request("main_frame", href);
       onBeforeRequest.emit(details);
       headers(details, attachment);
+      const suggest = mock(() => {});
       for (const id of [item.id, item.id + 1000]) {
         searched = { ...item, id, startTime: new Date().toISOString() };
-        onDeterminingFilename.emit(searched, () => {});
+        onDeterminingFilename.emit(searched, suggest);
         await drain();
       }
-      expect(cancelled).toEqual([item.id, item.id + 1000]);
+      // The second item is a copy of the response the first one still holds.
+      expect(cancelled).toEqual([item.id + 1000]);
+      expect(suggest).toHaveBeenCalledTimes(1);
       expect(nativeFrames.filter((frame) => frame.action === "download")).toEqual([
         expect.objectContaining({ url: href }),
       ]);
@@ -340,7 +343,7 @@ if (process.env[isolated] !== "1") {
         [`${remoteUrl}/ping`, "GET"],
       ]);
       expect(local.data.stats).toMatchObject({ sent: 0, failed: 1 });
-      expect(notices).toEqual([expect.objectContaining({ message: t("notify.deliveryUncertainDetail") })]);
+      expect(notices).toEqual([expect.objectContaining({ message: t("notify.deliveryUncertainKept") })]);
     } finally {
       remoteFetch.mockRestore();
     }
@@ -354,6 +357,19 @@ if (process.env[isolated] !== "1") {
     expect(cancelled).toEqual([]);
     expect(sent).toEqual([]);
     expect(retried).toEqual([]);
+  });
+
+  test("a failed attempt at the same address does not hide the retry that downloads", async () => {
+    await currentPolicy();
+    await loadServiceWorkerScopes();
+    const failed = request("main_frame", file, `failed-${seq}`);
+    onBeforeRequest.emit(failed);
+    onCompleted.emit({ ...failed, statusCode: 503 });
+    const retry = request("main_frame", file);
+    onBeforeRequest.emit(retry);
+    headers(retry, attachment);
+    await decideDownload(download(file), "warm filename");
+    expect(sent).toMatchObject([{ url: file, origin: "intercept" }]);
   });
 
   test("a lost native batch chunk remains unknown after an earlier chunk succeeded", async () => {
@@ -456,9 +472,9 @@ if (process.env[isolated] !== "1") {
     ["incomplete receipt", { ...rejection, data: { ...rejectedHttpReceipt, rejected: 0 } }, false],
     ["legacy uncertainty", lostReply, false],
     ["unknown receipt", { ...rejection, data: { ...rejectedHttpReceipt, rejected: 0, unknown: 1 } }, false],
-  ] as const)("remote HTTP interception only falls back after a definite rejection (%s)", async (_case, reply, restore) => {
+  ] as const)("without reject fallback, only a definite remote rejection cancels the browser download (%s)", async (_case, reply, definite) => {
     useWireDelivery = true;
-    sync.data.settings = { ...sync.data.settings as object, fallbackOnReject: true, notifyRemoteTask: false };
+    sync.data.settings = { ...sync.data.settings as object, fallbackOnReject: false, notifyRemoteTask: false };
     const remoteUrl = "https://remote.test";
     const remoteToken = "test-token";
     local.data[REMOTE_SETTINGS_KEY] = {
@@ -480,13 +496,13 @@ if (process.env[isolated] !== "1") {
       onDeterminingFilename.emit(item, () => {});
       await drain();
 
-      expect(cancelled).toEqual([item.id]);
+      expect(cancelled).toEqual(definite ? [item.id] : []);
       expect(remoteFetch.mock.calls.map(([address, init]) => [address, init?.method])).toEqual([
         [`${remoteUrl}/download`, "POST"],
-        ...(!restore ? [[`${remoteUrl}/ping`, "GET"]] : []),
+        ...(!definite ? [[`${remoteUrl}/ping`, "GET"]] : []),
       ]);
       expect(nativeFrames).toEqual([]);
-      expect(retried.map((retry) => retry.url)).toEqual(restore ? [href] : []);
+      expect(retried).toEqual([]);
     } finally {
       remoteFetch.mockRestore();
     }
@@ -1127,13 +1143,44 @@ if (process.env[isolated] !== "1") {
         };
         syncTabPageUrl(allowed.tabId, allowedPage, "document");
         onBeforeRequest.emit(allowed);
-        expect(headers(allowed, attachment)).toEqual({ cancel: true });
+        expect(await headers(allowed, attachment)).toEqual({ cancel: true });
         await drain();
         expect(sent).toMatchObject([{ url: file, origin: "intercept", referrer: allowedPage }]);
         expect(cancelled).toEqual([]);
       } finally {
         clock.mockRestore();
       }
+    });
+
+    test.each([["accepts", false, { cancel: true }], ["refuses", true, {}]] as const)(
+      "Firefox blocking sends a double-clicked file once and gives both clicks the same answer when FluxDown %s it",
+      async (_label, refused, answer) => {
+        await currentPolicy();
+        await loadServiceWorkerScopes();
+        useWireDelivery = refused;
+        const response = [...attachment, { name: "Content-Length", value: "128" }];
+        const answers = ["first", "second"].map((id) => {
+          const details = request("main_frame", file, `${id}-${seq}`);
+          onBeforeRequest.emit(details);
+          return headers(details, response);
+        });
+        expect(await Promise.all(answers)).toEqual([answer, answer]);
+        expect(sent).toHaveLength(1);
+      },
+    );
+
+    test("Firefox blocking lets the held response continue once when FluxDown refuses it", async () => {
+      await currentPolicy();
+      await loadServiceWorkerScopes();
+      useWireDelivery = true;
+      const details = request("main_frame", file);
+      onBeforeRequest.emit(details);
+      expect(await headers(details, attachment)).toEqual({});
+      await decideDownload(download(file), "onCreated");
+
+      expect(sent).toHaveLength(1);
+      expect(cancelled).toEqual([]);
+      expect(retried).toEqual([]);
     });
   }
 

@@ -180,6 +180,7 @@ const en: Record<MessageKey, string> = {
   "notify.deliveryReport": "{failed} failed, {uncertain} unconfirmed. Check FluxDown or the target device before retrying.",
   "notify.deliveryPending": "{count} downloads are waiting for confirmation in FluxDown.",
   "notify.deliveryUncertain": "Download delivery unconfirmed",
+  "notify.deliveryUncertainKept": "FluxDown did not confirm this download, so the browser is continuing it. If the same task also appears in FluxDown, remove either one.",
   "notify.deliveryUncertainDetail": "Check FluxDown on the selected device before retrying. The browser did not restart the download.",
   "notify.connectionFailed": "Cannot connect to FluxDown app: {message}",
   "notify.androidUnsupported": "This download can't be handed to the FluxDown Android app (audio/video track pairs, form submissions and FTP links need the desktop or remote channel)",
