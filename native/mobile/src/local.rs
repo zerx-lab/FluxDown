@@ -21,7 +21,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{ErrorCodeDto, FluxError, HostErrorDto};
 use crate::link::{
-    Caller, CloseInfo, ConnectFailure, Connector, Established, EventSource, LinkEvent, call_result,
+    CallError, Caller, CloseInfo, ConnectFailure, Connector, Established, EventSource, LinkEvent,
+    call_result,
 };
 
 /// daemon 首次启动（含数据库迁移）到开始监听的上限。
@@ -279,7 +280,7 @@ struct LocalCaller(Arc<LocalConnection>);
 
 #[async_trait]
 impl Caller for LocalCaller {
-    async fn call(&self, method: &str, params: Option<Value>) -> Result<Value, FluxError> {
+    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, CallError> {
         // 连接会改写请求 id 并在应答中还原，这里的 id 只是占位。
         let request = RpcRequest::new(RequestId::Integer(0), method, params);
         call_result(method, self.0.call(request).await)

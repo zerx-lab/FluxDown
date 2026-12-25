@@ -24,6 +24,7 @@ use crate::link::{
     Caller, CloseInfo, ConnectFailure, Connector, Established, EventSource, LinkEvent,
 };
 use crate::projection::{FrameOutcome, Projection};
+use crate::wire::WireHub;
 
 /// 当前连接对命令可见的状态。
 pub(crate) enum LinkState {
@@ -153,6 +154,8 @@ pub(crate) struct Driver {
     pub timing: Timing,
     /// 主机当前偏好 `custom_categories` 构建的分类路由，供 `HostSession::create_task` 读取。
     pub routes: watch::Sender<Option<CategoryRouteDto>>,
+    /// 同一份状态的另一个出口：TSX 界面的事件流。
+    pub wire: Arc<WireHub>,
 }
 
 /// 驱动的可变运行状态。
@@ -175,6 +178,11 @@ impl Driver {
             stale_sent: false,
         };
         let stop = self.run_loop(&mut state).await;
+        // 先于 `signals`：下面的发送会等待慢消费者，不能连带拖住界面事件流。
+        if let Stop::Fatal(error) = &stop {
+            self.wire.fatal(error);
+        }
+        self.wire.end();
         match stop {
             Stop::Fatal(error) => {
                 if let Some(first) = self.first.take() {
@@ -284,6 +292,7 @@ impl Driver {
                 () = sleep_until(stale_at.unwrap_or_else(Instant::now)), if stale_at.is_some() => {
                     state.stale_sent = true;
                     state.stale_at = None;
+                    self.wire.stale();
                     self.emit(HostSignalDto::Stale).await?;
                 }
             }
@@ -332,6 +341,7 @@ impl Driver {
             )));
         }
         let info = HostInfoDto::from(&hello);
+        self.wire.connected(hello);
         self.link
             .send_replace(LinkState::Ready(Arc::clone(&caller)));
 
@@ -358,6 +368,7 @@ impl Driver {
                 continue;
             };
             self.publish_route(&projection);
+            self.wire.restarted(projection.tables_complete());
 
             let snapshot_signal = HostSignalDto::Snapshot {
                 snapshot: projection.snapshot_dto(),
@@ -374,6 +385,7 @@ impl Driver {
                 Ok(()) => self.live(&caller, &mut projection, events.as_mut()).await,
                 Err(end) => end,
             };
+            self.wire.park(projection.into_agent_snapshot());
             match live {
                 LiveEnd::End(end) => return end,
                 LiveEnd::Resync => {}
@@ -470,6 +482,10 @@ impl Driver {
                 () = self.cancel.cancelled() => {
                     return LiveEnd::End(SessionEnd::Stop(Stop::Cancelled));
                 }
+                () = self.wire.snapshot_wanted() => {
+                    self.wire.provide(projection.agent_snapshot());
+                    continue;
+                }
                 event = events.next() => event,
             };
             match event {
@@ -561,6 +577,8 @@ impl Driver {
         projection: &mut Projection,
         frame: EventFrame,
     ) -> Result<Option<TableSync>, LiveEnd> {
+        // 投影会消费这一帧，先取出文本；被接受之后才下发。
+        let text = self.wire.encode_event(&frame.event);
         match projection.accept(frame) {
             FrameOutcome::Skip => Ok(None),
             FrameOutcome::Resync(reason) => {
@@ -569,6 +587,9 @@ impl Driver {
             }
             FrameOutcome::Applied(signals) => {
                 self.publish_route(projection);
+                if let Some(text) = &text {
+                    self.wire.event(text);
+                }
                 for signal in signals {
                     self.emit(signal)
                         .await
@@ -622,6 +643,9 @@ impl Driver {
                         return Err(reconnect_end(false, "task table load timed out".to_owned()));
                     }
                     result = &mut call => break result,
+                    () = self.wire.snapshot_wanted() => {
+                        self.wire.provide(projection.agent_snapshot());
+                    }
                     event = events.next() => match event {
                         LinkEvent::Frame(frame) => {
                             if frame.epoch != sync.epoch() {
@@ -668,6 +692,7 @@ impl Driver {
             }
         }
         let (signal, backlog) = projection.finish_load(sync);
+        self.wire.restarted(projection.tables_complete());
         self.emit(signal)
             .await
             .map_err(|stop| LiveEnd::End(SessionEnd::Stop(stop)))?;

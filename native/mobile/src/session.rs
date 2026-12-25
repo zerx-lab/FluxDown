@@ -30,9 +30,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::driver::{Driver, LinkState, Timing};
 use crate::dto::{CreateTaskRequestDto, HostSignalDto, SelectionOutcomeDto};
-use crate::error::FluxError;
+use crate::error::{FluxError, InvokeError};
 use crate::import::{ImportBatchDto, ImportHandle};
-use crate::link::{Caller, Connector};
+use crate::link::{CallError, Caller, Connector};
+use crate::wire::{WireHub, WireStream};
 
 /// 向 UI 的信号队列容量。
 const SIGNAL_QUEUE: usize = 1024;
@@ -78,6 +79,8 @@ pub struct HostSession {
     runtime: Handle,
     /// 主机当前分类路由（驱动随快照 / 偏好事件更新），建任务时按它路由。
     routes: watch::Receiver<Option<CategoryRouteDto>>,
+    /// TSX 界面事件流的汇聚点，由驱动写入。
+    wire: Arc<WireHub>,
 }
 
 /// 启动驱动并等待首次同步：连接 / 握手 / 鉴权 / 快照任一失败都作为错误返回，
@@ -92,6 +95,7 @@ pub(crate) async fn open_session(
     let (link_tx, link_rx) = watch::channel(LinkState::Connecting);
     let (first_tx, first_rx) = oneshot::channel();
     let (routes_tx, routes_rx) = watch::channel(None);
+    let wire = Arc::new(WireHub::default());
     let driver = Driver {
         connector,
         hello: client_hello()?,
@@ -101,6 +105,7 @@ pub(crate) async fn open_session(
         first: Some(first_tx),
         timing,
         routes: routes_tx,
+        wire: Arc::clone(&wire),
     };
     let task = runtime.spawn(driver.run());
     match first_rx.await {
@@ -111,6 +116,7 @@ pub(crate) async fn open_session(
                 cancel,
                 runtime: runtime.clone(),
                 routes: routes_rx,
+                wire,
             }),
             task,
         )),
@@ -205,11 +211,70 @@ impl HostSession {
     async fn submit_create(
         caller: &dyn Caller,
         params: DaemonCreateTaskParams,
-    ) -> Result<String, FluxError> {
+    ) -> Result<String, CallError> {
         let value = caller
-            .call(DAEMON_TASK_CREATE, Some(encode(&params, "create task")?))
+            .request(DAEMON_TASK_CREATE, Some(encode(&params, "create task")?))
             .await?;
         Ok(decode::<CreatedTask>(value, "create task result")?.task_id)
+    }
+
+    /// 通用调用的参数：校验方法与 JSON，建任务与建任务组再加上分类路由。
+    fn prepare(&self, method: &str, params_json: Option<&str>) -> Result<Option<Value>, FluxError> {
+        let mut params = prepare_call(method, params_json)?;
+        if let Some(pointer) = routed_request_pointer(method)
+            && let Some(value) = params.as_mut()
+        {
+            route_create_params(value, pointer, self.routes.borrow().as_ref())?;
+        }
+        Ok(params)
+    }
+
+    /// Let the host use the original task when possible. Otherwise it replaces the task in the
+    /// same operation, so losing this connection cannot lose the task and its link.
+    async fn redownload(
+        caller: &dyn Caller,
+        task_id: String,
+        request: CreateTaskRequestDto,
+    ) -> Result<String, CallError> {
+        // Read recreation metadata before restartFile can delete the original.
+        let projection: RedownloadProjection = decode(
+            caller
+                .request(
+                    DAEMON_TASK_EDIT_INFO,
+                    Some(json!({ "taskId": task_id, "browserSourceOnly": true })),
+                )
+                .await?,
+            "redownload metadata",
+        )?;
+        let mut params = routed_create_params(request, None);
+        params.fresh_download = true;
+        // Mobile replays the current source. Older hosts only return the original-source hint.
+        params.hls_hint = projection
+            .current_hls_url
+            .as_deref()
+            .map_or(projection.hls_hint, |url| {
+                url == params.request.url.as_str()
+            });
+        if let Some(name_explicit) = projection.name_explicit {
+            params.name_is_hint = !name_explicit;
+        }
+        params.browser_source = projection.browser_source;
+        let result = caller
+            .request(
+                DAEMON_TASK_RESTART_FILE,
+                Some(json!({
+                    "taskId": task_id,
+                    "recreateIfPresent": true,
+                    "recreate": encode(&params, "create task")?,
+                })),
+            )
+            .await?;
+        match decode(result, "restart file result")? {
+            TaskRestartFileOutcome::RestartedInPlace => Ok(task_id),
+            TaskRestartFileOutcome::Recreated(replacement) => Ok(replacement),
+            // An older host has only deleted the original.
+            TaskRestartFileOutcome::Recreate => Self::submit_create(caller, params).await,
+        }
     }
 }
 
@@ -306,34 +371,88 @@ pub(crate) fn routed_request(
     (request, routed)
 }
 
-/// Apply group category routing only when the caller supplied the private authorization hint.
-/// The hint is removed for every group request, including custom-directory / no-route requests.
-fn route_group_create_params(
+/// 建任务与建任务组的参数里，含 `saveDir` 的对象的 JSON pointer；其余方法不参与分类路由。
+fn routed_request_pointer(method: &str) -> Option<&'static str> {
+    match method {
+        DAEMON_TASK_CREATE => Some("/request"),
+        fluxdown_protocol::method::DAEMON_GROUP_CREATE => Some(""),
+        _ => None,
+    }
+}
+
+/// Apply category routing only when the caller supplied the private authorization hint.
+/// The hint is removed from every request, including custom-directory / no-route requests.
+/// `request` is the JSON pointer of the object holding `saveDir`; an omitted directory means
+/// the default one, same as an empty string.
+fn route_create_params(
     params: &mut Value,
+    request: &str,
     route: Option<&CategoryRouteDto>,
 ) -> Result<(), FluxError> {
-    let Some(object) = params.as_object_mut() else {
+    let offered = params
+        .as_object_mut()
+        .and_then(|object| object.remove("_offeredSaveDir"));
+    let (Some(Value::String(offered)), Some(route)) = (offered, route) else {
         return Ok(());
     };
-    let offered = object
-        .remove("_offeredSaveDir")
-        .and_then(|value| value.as_str().map(str::to_owned));
-    let Some(offered) = offered else {
+    let Some(request) = params.pointer_mut(request).and_then(Value::as_object_mut) else {
         return Ok(());
     };
-    let Some(route) = route else { return Ok(()) };
-    let Some(save_dir) = object.get("saveDir").and_then(Value::as_str) else {
-        return Ok(());
-    };
-    if !route.follows(save_dir, &offered) {
+    let submitted = request
+        .get("saveDir")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !route.follows(submitted, &offered) {
         return Ok(());
     }
-    let routed_dir = route.base_dir(save_dir, &offered);
-    object.insert("saveDir".to_owned(), Value::String(routed_dir));
-    let route_value = serde_json::to_value(route)
+    let routed_dir = route.base_dir(submitted, &offered);
+    request.insert("saveDir".to_owned(), Value::String(routed_dir));
+    let route = serde_json::to_value(route)
         .map_err(|error| FluxError::internal(format!("encode category route failed: {error}")))?;
-    object.insert("categoryRoute".to_owned(), route_value);
+    if let Some(object) = params.as_object_mut() {
+        object.insert("categoryRoute".to_owned(), route);
+    }
     Ok(())
+}
+
+/// `session.redownloadTask` 的参数。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RedownloadParams {
+    task_id: String,
+    request: CreateTaskRequestDto,
+}
+
+/// `session.categorySaveDir` 的参数。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CategorySaveDirParams {
+    file_name: String,
+    url: String,
+}
+
+/// `session.importStart` 的参数。
+#[derive(serde::Deserialize)]
+struct ImportStartParams {
+    batches: Vec<ImportBatchDto>,
+}
+
+/// `session.importCancel` 与 `session.importAck` 的参数。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportIdParams {
+    import_id: String,
+}
+
+fn session_params<T: serde::de::DeserializeOwned>(
+    method: &str,
+    params_json: Option<&str>,
+) -> Result<T, InvokeError> {
+    serde_json::from_str(params_json.unwrap_or("null")).map_err(|error| {
+        InvokeError::not_sent(FluxError::invalid_argument(format!(
+            "params of {method} are not valid: {error}"
+        )))
+    })
 }
 
 /// 会话路由下命中的分类保存目录；无路由 / 无命中 / 命中分类未配置目录时为 `None`。
@@ -361,20 +480,74 @@ impl HostSession {
     /// 通用 RPC 通道：调用协议里任意 `daemon.*` / `agent.*` 方法。`params_json` 与返回值都是
     /// 协议 serde wire 的 JSON 文本（camelCase；结果为空时返回 `"null"`）。连接恢复期间的排队 /
     /// 超时语义与其它命令一致；方法前缀或参数 JSON 不合法返回 `InvalidArgument`。
+    ///
+    /// `daemon.task.create` 与 `daemon.group.create` 可在参数顶层带私有字段 `_offeredSaveDir`
+    /// （表单给出的初始目录）：据此按分类路由，字段本身不会发给主机。
     pub async fn call(
         &self,
         method: String,
         params_json: Option<String>,
     ) -> Result<String, FluxError> {
-        let mut params = prepare_call(&method, params_json.as_deref())?;
-        if method == fluxdown_protocol::method::DAEMON_GROUP_CREATE
-            && let Some(value) = params.as_mut()
-        {
-            route_group_create_params(value, self.routes.borrow().as_ref())?;
-        }
+        let params = self.prepare(&method, params_json.as_deref())?;
         let value = self.ready_caller().await?.call(&method, params).await?;
         serde_json::to_string(&value)
             .map_err(|error| FluxError::internal(format!("encode {method} result failed: {error}")))
+    }
+
+    /// TSX 界面的统一调用入口，参数与返回值都是 JSON 文本。
+    ///
+    /// - `daemon.*` / `agent.*`：同 [`Self::call`]。
+    /// - `session.redownloadTask` `{taskId, request}` → `{taskId}`：同 [`Self::redownload_task`]。
+    /// - `session.categorySaveDir` `{fileName, url}` → 目录或 `null`：同 [`Self::category_save_dir`]。
+    /// - `session.importStart` `{batches}` → `{importId}`：同 [`Self::start_import`]，进度与结果经
+    ///   全部 [`WireStream`] 下发；结果会补给之后接入的流，直到界面确认。编号不会重复。
+    /// - `session.importCancel` `{importId}` → `null`。
+    /// - `session.importAck` `{importId}` → `null`：结果已处理，不再补发。
+    ///
+    /// 其余方法返回 `InvalidArgument`。失败时 `data` 是主机给出的完整错误数据；请求确定没有
+    /// 发出时带 `dispatchNotDelivered`。
+    pub async fn invoke(
+        &self,
+        method: String,
+        params_json: Option<String>,
+    ) -> Result<String, InvokeError> {
+        let params = params_json.as_deref();
+        let value = match method.as_str() {
+            "session.redownloadTask" => {
+                let RedownloadParams { task_id, request } = session_params(&method, params)?;
+                let caller = self.ready_caller().await.map_err(InvokeError::not_sent)?;
+                let task_id = Self::redownload(caller.as_ref(), task_id, request).await?;
+                json!({ "taskId": task_id })
+            }
+            "session.categorySaveDir" => {
+                let CategorySaveDirParams { file_name, url } = session_params(&method, params)?;
+                json!(self.category_save_dir(file_name, url))
+            }
+            "session.importStart" => {
+                let ImportStartParams { batches } = session_params(&method, params)?;
+                let import = self.start_import(batches);
+                let id = self.wire.track_import(&self.runtime, import);
+                json!({ "importId": &*id })
+            }
+            "session.importCancel" => {
+                let ImportIdParams { import_id } = session_params(&method, params)?;
+                self.wire.cancel_import(&import_id);
+                Value::Null
+            }
+            "session.importAck" => {
+                let ImportIdParams { import_id } = session_params(&method, params)?;
+                self.wire.acknowledge_import(&import_id);
+                Value::Null
+            }
+            _ => {
+                let params = self
+                    .prepare(&method, params)
+                    .map_err(InvokeError::not_sent)?;
+                let caller = self.ready_caller().await.map_err(InvokeError::not_sent)?;
+                caller.request(&method, params).await?
+            }
+        };
+        Ok(value.to_string())
     }
 
     // daemon.task.*
@@ -382,56 +555,17 @@ impl HostSession {
     pub async fn create_task(&self, request: CreateTaskRequestDto) -> Result<String, FluxError> {
         let route = self.routes.borrow().clone();
         let params = routed_create_params(request, route.as_ref());
-        Self::submit_create(self.ready_caller().await?.as_ref(), params).await
+        Ok(Self::submit_create(self.ready_caller().await?.as_ref(), params).await?)
     }
 
-    /// Let the host use the original task when possible. Otherwise it replaces the task in the
-    /// same operation, so losing this connection cannot lose the task and its link.
+    /// 重新下载：主机能原地重来就沿用原任务，否则删除后按 `request` 重建；返回任务 id。
     pub async fn redownload_task(
         &self,
         task_id: String,
         request: CreateTaskRequestDto,
     ) -> Result<String, FluxError> {
-        // Read recreation metadata before restartFile can delete the original.
         let caller = self.ready_caller().await?;
-        let projection: RedownloadProjection = decode(
-            caller
-                .call(
-                    DAEMON_TASK_EDIT_INFO,
-                    Some(json!({ "taskId": task_id, "browserSourceOnly": true })),
-                )
-                .await?,
-            "redownload metadata",
-        )?;
-        let mut params = routed_create_params(request, None);
-        params.fresh_download = true;
-        // Mobile replays the current source. Older hosts only return the original-source hint.
-        params.hls_hint = projection
-            .current_hls_url
-            .as_deref()
-            .map_or(projection.hls_hint, |url| {
-                url == params.request.url.as_str()
-            });
-        if let Some(name_explicit) = projection.name_explicit {
-            params.name_is_hint = !name_explicit;
-        }
-        params.browser_source = projection.browser_source;
-        let result = caller
-            .call(
-                DAEMON_TASK_RESTART_FILE,
-                Some(json!({
-                    "taskId": task_id,
-                    "recreateIfPresent": true,
-                    "recreate": encode(&params, "create task")?,
-                })),
-            )
-            .await?;
-        match decode(result, "restart file result")? {
-            TaskRestartFileOutcome::RestartedInPlace => Ok(task_id),
-            TaskRestartFileOutcome::Recreated(replacement) => Ok(replacement),
-            // An older host has only deleted the original.
-            TaskRestartFileOutcome::Recreate => Self::submit_create(caller.as_ref(), params).await,
-        }
+        Ok(Self::redownload(caller.as_ref(), task_id, request).await?)
     }
 
     pub async fn pause(&self, task_id: String) -> Result<(), FluxError> {
@@ -594,6 +728,12 @@ impl HostSession {
         self.cancel.cancel();
     }
 
+    /// 为一个 TSX 界面打开事件流，首批是当前快照。可以同时有多条，与 `next_signal` 互不影响；
+    /// 但必须一直有人拉取 `next_signal`，否则驱动会停在背压上，这里也不再有新内容。
+    pub fn attach_wire(&self) -> Arc<WireStream> {
+        self.wire.attach(self.runtime.clone())
+    }
+
     /// 新建下载表单的分类目录预测：按已连接主机当前分类路由，返回 `file_name`（不含 `.` 时
     /// 回退 `url` 路径末段）命中的分类保存目录；无路由 / 无命中返回 `None`。与建任务时
     /// 的路由同一套匹配语义（agent `route_save_dir`）。
@@ -689,12 +829,46 @@ mod tests {
     }
 
     #[test]
+    fn task_routing_reads_the_nested_request_and_adds_the_route_beside_it() -> Result<(), FluxError>
+    {
+        let pointer = super::routed_request_pointer("daemon.task.create").unwrap_or_default();
+        let mut params = json!({
+            "request": { "url": "https://x/a.jpg", "saveDir": "/downloads" },
+            "_offeredSaveDir": "/downloads"
+        });
+        super::route_create_params(&mut params, pointer, Some(&route()))?;
+        assert_eq!(params["request"]["saveDir"], "/downloads");
+        assert_eq!(params["categoryRoute"]["rules"][0]["saveDir"], "/pictures");
+        assert!(params.get("_offeredSaveDir").is_none());
+
+        let mut chosen = json!({
+            "request": { "url": "https://x/a.jpg", "saveDir": "/custom" },
+            "_offeredSaveDir": "/downloads"
+        });
+        super::route_create_params(&mut chosen, pointer, Some(&route()))?;
+        assert_eq!(
+            chosen,
+            json!({ "request": { "url": "https://x/a.jpg", "saveDir": "/custom" } })
+        );
+
+        // 省略目录就是用默认目录，同样按分类存放。
+        let mut omitted = json!({
+            "request": { "url": "https://x/a.jpg" },
+            "_offeredSaveDir": "/downloads"
+        });
+        super::route_create_params(&mut omitted, pointer, Some(&route()))?;
+        assert_eq!(omitted["request"]["saveDir"], "/downloads");
+        assert_eq!(omitted["categoryRoute"]["rules"][0]["saveDir"], "/pictures");
+        Ok(())
+    }
+
+    #[test]
     fn group_routing_requires_offered_auto_directory_and_always_strips_hint() {
         let mut follows = json!({
             "saveDir": "/downloads",
             "_offeredSaveDir": "/downloads"
         });
-        super::route_group_create_params(&mut follows, Some(&route())).expect("route follows");
+        super::route_create_params(&mut follows, "", Some(&route())).expect("route follows");
         assert_eq!(follows["saveDir"], "/downloads");
         assert_eq!(follows["categoryRoute"]["rules"][0]["saveDir"], "/pictures");
         assert!(follows.get("_offeredSaveDir").is_none());
@@ -703,7 +877,7 @@ mod tests {
             "saveDir": "/custom",
             "_offeredSaveDir": "/downloads"
         });
-        super::route_group_create_params(&mut custom, Some(&route())).expect("custom bypass");
+        super::route_create_params(&mut custom, "", Some(&route())).expect("custom bypass");
         assert_eq!(custom["saveDir"], "/custom");
         assert!(custom.get("categoryRoute").is_none());
         assert!(custom.get("_offeredSaveDir").is_none());
@@ -712,7 +886,7 @@ mod tests {
             "saveDir": "/downloads",
             "_offeredSaveDir": "/downloads"
         });
-        super::route_group_create_params(&mut no_route, None).expect("no host route");
+        super::route_create_params(&mut no_route, "", None).expect("no host route");
         assert_eq!(no_route["saveDir"], "/downloads");
         assert!(no_route.get("categoryRoute").is_none());
         assert!(no_route.get("_offeredSaveDir").is_none());

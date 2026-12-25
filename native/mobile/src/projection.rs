@@ -78,6 +78,20 @@ impl Projection {
         })
     }
 
+    pub(crate) fn agent_snapshot(&self) -> &AgentSnapshot {
+        &self.snapshot
+    }
+
+    /// 任务表与排队位置表都已载全。
+    pub(crate) fn tables_complete(&self) -> bool {
+        let daemon = &self.snapshot.daemon;
+        daemon.task_total.is_none() && daemon.queue_total.is_none()
+    }
+
+    pub(crate) fn into_agent_snapshot(self) -> AgentSnapshot {
+        self.snapshot
+    }
+
     pub(crate) fn epoch(&self) -> &str {
         &self.epoch
     }
