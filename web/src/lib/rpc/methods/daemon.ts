@@ -188,9 +188,15 @@ const task = {
     call<DaemonCreateTasksResult>(METHOD.DAEMON_TASK_CREATE_MANY, params),
   pause: (params: TaskIdParams) => call<OkResult>(METHOD.DAEMON_TASK_PAUSE, params),
   resume: (params: TaskIdParams) => call<OkResult>(METHOD.DAEMON_TASK_RESUME, params),
-  /** `true` authorizes recreation; legacy hosts return `{ ok: true }` after restarting in place. */
-  restartFile: (params: TaskIdParams & { recreateIfPresent: true }) =>
-    call<boolean | OkResult>(METHOD.DAEMON_TASK_RESTART_FILE, params, { timeoutMs: SLOW_DISK_TIMEOUT_MS }),
+  /**
+   * The host restarts in place (`false`), or deletes the task and creates `recreate` in one
+   * operation (`{ taskId }`). Older hosts ignore `recreate`: `true` means they only deleted the
+   * original and the caller must create it; `{ ok: true }` means they restarted in place.
+   */
+  restartFile: (params: TaskIdParams & { recreateIfPresent: true; recreate: DaemonCreateTaskParams }) =>
+    call<boolean | OkResult | CreatedTask>(METHOD.DAEMON_TASK_RESTART_FILE, params, {
+      timeoutMs: SLOW_DISK_TIMEOUT_MS,
+    }),
   rename: (params: TaskRenameParams) => call<OkResult>(METHOD.DAEMON_TASK_RENAME, params),
   changeUrl: (params: TaskChangeUrlParams) =>
     call<OkResult>(METHOD.DAEMON_TASK_CHANGE_URL, params),

@@ -132,6 +132,7 @@ describe('Re-download', () => {
 
   for (const { receipt, success } of [
     { receipt: false, success: true },
+    { receipt: { taskId: 'new' }, success: true },
     { receipt: { ok: true }, success: true },
     { receipt: { ok: false }, success: false },
     { receipt: new Error('restart refused'), success: false },
@@ -158,9 +159,9 @@ describe('Re-download', () => {
       })
 
       expect(await redownloadViews([finished])).toBe(success)
-      expect(calls).toEqual([
+      expect(calls).toMatchObject([
         ['info', { taskId: dto.taskId }],
-        ['restart', { taskId: dto.taskId, recreateIfPresent: true }],
+        ['restart', { taskId: dto.taskId, recreateIfPresent: true, recreate: { request: { url: dto.originUrl } } }],
       ])
     })
   }
@@ -188,20 +189,21 @@ describe('Re-download', () => {
 
       const task = view({ ...finished, originUrl, dto: { ...dto, originUrl } })
       expect(await redownloadViews([task])).toBe(true)
+      const recreate = {
+        freshDownload: true,
+        browserSource,
+        ...(hlsHint === true && { hlsHint: true }),
+        ...(nameExplicit === false && { nameIsHint: true }),
+        request: {
+          url: originUrl || dto.url, fileName: dto.fileName, saveDir: dto.saveDir, queueId: dto.queueId,
+          checksum: dto.checksum, referrer: dto.referrer, proxyUrl: dto.proxyUrl,
+          ignoreTlsErrors: true, segments: 0, cookies: '', userAgent: '', startPaused: false,
+        },
+      }
       expect(calls).toEqual([
         ['info', { taskId: dto.taskId }],
-        ['restart', { taskId: dto.taskId, recreateIfPresent: true }],
-        ['create', {
-          freshDownload: true,
-          browserSource,
-          ...(hlsHint === true && { hlsHint: true }),
-          ...(nameExplicit === false && { nameIsHint: true }),
-          request: {
-            url: originUrl || dto.url, fileName: dto.fileName, saveDir: dto.saveDir, queueId: dto.queueId,
-            checksum: dto.checksum, referrer: dto.referrer, proxyUrl: dto.proxyUrl,
-            ignoreTlsErrors: true, segments: 0, cookies: '', userAgent: '', startPaused: false,
-          },
-        }],
+        ['restart', { taskId: dto.taskId, recreateIfPresent: true, recreate }],
+        ['create', recreate],
       ])
     })
   }

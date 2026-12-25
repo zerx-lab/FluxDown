@@ -335,10 +335,18 @@ pub struct DaemonCreateFromTorrentParams {
 }
 
 /// Outcome of `daemon.task.restartFile` with `recreateIfPresent` enabled.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+///
+/// Callers also send the full create parameters as `recreate`. The host then validates them,
+/// deletes the original and creates the replacement in one operation, so a rejected or
+/// interrupted request can no longer lose both the task and its link.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(try_from = "RestartFileReply")]
 pub enum TaskRestartFileOutcome {
     RestartedInPlace,
+    /// The original is gone and the host created this replacement.
+    Recreated(String),
+    /// The original is gone and the caller must create the replacement: the host predates
+    /// the `recreate` parameter.
     Recreate,
 }
 
@@ -346,7 +354,13 @@ pub enum TaskRestartFileOutcome {
 #[serde(untagged)]
 enum RestartFileReply {
     Recreate(bool),
-    Legacy { ok: bool },
+    Legacy {
+        ok: bool,
+    },
+    Recreated {
+        #[serde(rename = "taskId")]
+        task_id: String,
+    },
 }
 
 impl TryFrom<RestartFileReply> for TaskRestartFileOutcome {
@@ -359,6 +373,7 @@ impl TryFrom<RestartFileReply> for TaskRestartFileOutcome {
                 Ok(Self::RestartedInPlace)
             }
             RestartFileReply::Legacy { ok: false } => Err("restart not acknowledged"),
+            RestartFileReply::Recreated { task_id } => Ok(Self::Recreated(task_id)),
         }
     }
 }
@@ -366,10 +381,11 @@ impl TryFrom<RestartFileReply> for TaskRestartFileOutcome {
 #[cfg(test)]
 #[test]
 fn restart_file_receipts_only_allow_recreation_on_true() {
-    use TaskRestartFileOutcome::{Recreate, RestartedInPlace};
+    use TaskRestartFileOutcome::{Recreate, Recreated, RestartedInPlace};
 
     for (wire, outcome) in [
         ("true", Recreate),
+        (r#"{"taskId":"new"}"#, Recreated("new".to_owned())),
         ("false", RestartedInPlace),
         (r#"{"ok":true}"#, RestartedInPlace),
     ] {

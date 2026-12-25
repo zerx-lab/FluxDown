@@ -385,7 +385,8 @@ impl HostSession {
         Self::submit_create(self.ready_caller().await?.as_ref(), params).await
     }
 
-    /// Let the host use the original task when possible; only recreate on an explicit receipt.
+    /// Let the host use the original task when possible. Otherwise it replaces the task in the
+    /// same operation, so losing this connection cannot lose the task and its link.
     pub async fn redownload_task(
         &self,
         task_id: String,
@@ -402,18 +403,6 @@ impl HostSession {
                 .await?,
             "redownload metadata",
         )?;
-        let result = caller
-            .call(
-                DAEMON_TASK_RESTART_FILE,
-                Some(json!({ "taskId": task_id, "recreateIfPresent": true })),
-            )
-            .await?;
-        if decode::<TaskRestartFileOutcome>(result, "restart file result")?
-            == TaskRestartFileOutcome::RestartedInPlace
-        {
-            return Ok(task_id);
-        }
-
         let mut params = routed_create_params(request, None);
         params.fresh_download = true;
         // Mobile replays the current source. Older hosts only return the original-source hint.
@@ -427,7 +416,22 @@ impl HostSession {
             params.name_is_hint = !name_explicit;
         }
         params.browser_source = projection.browser_source;
-        Self::submit_create(caller.as_ref(), params).await
+        let result = caller
+            .call(
+                DAEMON_TASK_RESTART_FILE,
+                Some(json!({
+                    "taskId": task_id,
+                    "recreateIfPresent": true,
+                    "recreate": encode(&params, "create task")?,
+                })),
+            )
+            .await?;
+        match decode(result, "restart file result")? {
+            TaskRestartFileOutcome::RestartedInPlace => Ok(task_id),
+            TaskRestartFileOutcome::Recreated(replacement) => Ok(replacement),
+            // An older host has only deleted the original.
+            TaskRestartFileOutcome::Recreate => Self::submit_create(caller.as_ref(), params).await,
+        }
     }
 
     pub async fn pause(&self, task_id: String) -> Result<(), FluxError> {
@@ -866,6 +870,12 @@ mod tests {
             ),
             (json!(true), Some("replacement"), json!({}), None),
             (
+                json!({"taskId": "replacement"}),
+                Some("replacement"),
+                json!({"nameExplicit": false, "hlsHint": true}),
+                Some(true),
+            ),
+            (
                 json!(true),
                 Some("replacement"),
                 json!({"nameExplicit": false, "hlsHint": false, "currentHlsUrl": url}),
@@ -887,6 +897,7 @@ mod tests {
                 (projection["nameExplicit"].as_bool() == Some(false)).then_some(true);
             projection["browserSource"] = browser_source.clone();
             recorder.reply(DAEMON_TASK_EDIT_INFO, Ok(projection));
+            let deleted_only = reply == json!(true);
             recorder.reply(DAEMON_TASK_RESTART_FILE, Ok(reply));
             recorder.reply(DAEMON_TASK_CREATE, Ok(json!({ "taskId": "replacement" })));
             let mut original = request(url);
@@ -901,22 +912,24 @@ mod tests {
             }
             let calls = recorder.calls();
             assert_eq!(
-                calls[..2],
-                [
-                    (
-                        DAEMON_TASK_EDIT_INFO.to_owned(),
-                        json!({"taskId": "finished", "browserSourceOnly": true}),
-                    ),
-                    (
-                        DAEMON_TASK_RESTART_FILE.to_owned(),
-                        json!({"taskId": "finished", "recreateIfPresent": true}),
-                    ),
-                ],
+                calls[0],
+                (
+                    DAEMON_TASK_EDIT_INFO.to_owned(),
+                    json!({"taskId": "finished", "browserSourceOnly": true}),
+                ),
             );
-            let recreate = expected_id == Some("replacement");
-            if recreate {
+            let (method, restart) = &calls[1];
+            assert_eq!(method, DAEMON_TASK_RESTART_FILE);
+            assert_eq!(restart["taskId"], "finished");
+            assert_eq!(restart["recreateIfPresent"], true);
+            // An older host that only deleted the original gets the same parameters again.
+            if deleted_only {
                 let (method, params) = &calls[2];
                 assert_eq!(method, DAEMON_TASK_CREATE);
+                assert_eq!(params, &restart["recreate"]);
+            }
+            if expected_id == Some("replacement") {
+                let params = &restart["recreate"];
                 assert_eq!(params["freshDownload"], true);
                 assert_eq!(params["request"]["url"], url);
                 assert_eq!(params["hlsHint"].as_bool(), expected_hls_hint);
@@ -926,7 +939,7 @@ mod tests {
                 assert_eq!(params["nameIsHint"].as_bool(), expected_name_hint);
                 assert!(params["categoryRoute"].is_null());
             }
-            assert_eq!(calls.len(), if recreate { 3 } else { 2 });
+            assert_eq!(calls.len(), if deleted_only { 3 } else { 2 });
         }
     }
 

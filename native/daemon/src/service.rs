@@ -23,7 +23,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::actor::{
-    ActorCallError, ActorError, ActorOperation, ActorResult, DaemonActorHandle, SeedLocalOptions,
+    ActorCallError, ActorError, ActorOperation, ActorResult, DaemonActorHandle, NewTask,
+    RestartFallback, SeedLocalOptions,
 };
 use crate::blob_store::{BlobKind, BlobStore};
 use crate::config::demo_allows;
@@ -745,18 +746,25 @@ impl DaemonService {
             }
             method::DAEMON_TASK_RESTART_FILE => {
                 let params = parse_params::<RestartFileParams>(params)?;
+                let fallback = match params.recreate {
+                    Some(recreate) => {
+                        RestartFallback::Replace(Box::new(self.new_task(*recreate).await?))
+                    }
+                    None if params.recreate_if_present => RestartFallback::DeleteOnly,
+                    None => RestartFallback::Refuse,
+                };
                 let operation = ActorOperation::RestartMissingFile {
                     task_id: params.id,
-                    recreate_if_present: params.recreate_if_present,
+                    fallback,
                 };
-                if params.recreate_if_present {
-                    match self.actor.execute(operation).await {
-                        Ok(ActorResult::Boolean(recreate)) => Ok(json!(recreate)),
-                        Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
-                        Err(error) => Err(actor_error(error)),
+                match self.actor.execute(operation).await {
+                    Ok(ActorResult::Unit) => Ok(json!({ "ok": true })),
+                    Ok(ActorResult::Boolean(recreate)) => Ok(json!(recreate)),
+                    Ok(ActorResult::Created(task_id) | ActorResult::ExistingTask(task_id)) => {
+                        Ok(json!({ "taskId": task_id }))
                     }
-                } else {
-                    self.execute_unit(operation).await
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
                 }
             }
             method::DAEMON_TASK_PAUSE_ALL => self.execute_unit(ActorOperation::PauseAll).await,
@@ -2400,18 +2408,9 @@ impl DaemonService {
         };
         match self
             .actor
-            .execute(ActorOperation::CreateTask {
-                request: Box::new(request),
-                torrent_file_bytes: bytes,
-                fresh_download: false,
-                hls_hint: false,
-                hint_file_size: 0,
-                name_hint: String::new(),
-                name_is_hint: false,
-                browser_source: None,
-                unattended: false,
-                category_route: None,
-            })
+            .execute(ActorOperation::CreateTask(Box::new(NewTask::new(
+                request, bytes,
+            ))))
             .await
         {
             Ok(ActorResult::Created(task_id) | ActorResult::ExistingTask(task_id)) => {
@@ -2452,8 +2451,8 @@ impl DaemonService {
         })
     }
 
-    async fn create_task(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {
-        let params = parse_params::<DaemonCreateTaskParams>(params)?;
+    /// 校验新建参数并读出上传的种子内容。
+    async fn new_task(&self, params: DaemonCreateTaskParams) -> Result<NewTask, RpcErrorObject> {
         self.demo_guard(&params.request.url)?;
         if params.torrent_blob_id.is_some()
             || params.request.torrent_b64.is_some()
@@ -2481,24 +2480,27 @@ impl DaemonService {
             }
             None => Vec::new(),
         };
-        let result = self
-            .actor
-            .execute(ActorOperation::CreateTask {
-                request: Box::new(params.request),
-                torrent_file_bytes: bytes,
-                hint_file_size: params.hint_file_size.filter(|size| *size > 0).unwrap_or(0),
-                hls_hint: params.hls_hint,
-                name_hint: params.name_hint.unwrap_or_default(),
-                name_is_hint: params.name_is_hint,
-                browser_source: params.browser_source,
-                unattended: params.unattended,
-                fresh_download: params.fresh_download,
-                category_route: params.category_route,
-            })
-            .await;
-        match result {
+        Ok(NewTask {
+            request: params.request,
+            torrent_file_bytes: bytes,
+            hint_file_size: params.hint_file_size.filter(|size| *size > 0).unwrap_or(0),
+            hls_hint: params.hls_hint,
+            name_hint: params.name_hint.unwrap_or_default(),
+            name_is_hint: params.name_is_hint,
+            browser_source: params.browser_source,
+            unattended: params.unattended,
+            fresh_download: params.fresh_download,
+            category_route: params.category_route,
+        })
+    }
+
+    async fn create_task(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {
+        let params = parse_params::<DaemonCreateTaskParams>(params)?;
+        let torrent_blob_id = params.torrent_blob_id.clone();
+        let task = Box::new(self.new_task(params).await?);
+        match self.actor.execute(ActorOperation::CreateTask(task)).await {
             Ok(ActorResult::Created(task_id)) => {
-                if let Some(blob_id) = params.torrent_blob_id
+                if let Some(blob_id) = torrent_blob_id
                     && let Err(error) = self.blobs.consume(&blob_id, BlobKind::Torrent).await
                 {
                     // The task has committed; blob cleanup cannot revoke its receipt.
@@ -3352,6 +3354,8 @@ struct RestartFileParams {
     id: String,
     #[serde(default)]
     recreate_if_present: bool,
+    /// 不能原地重启时，主机在同一次操作里按它新建；缺省时只删除，由调用方接着新建。
+    recreate: Option<Box<DaemonCreateTaskParams>>,
 }
 
 #[derive(Deserialize)]
@@ -4399,16 +4403,13 @@ mod tests {
                 .expect("bounded actor request")
                 .expect("create command");
             let DaemonCommand::Execute {
-                operation:
-                    ActorOperation::CreateTask {
-                        torrent_file_bytes, ..
-                    },
+                operation: ActorOperation::CreateTask(task),
                 ack,
             } = command
             else {
                 panic!("expected a torrent create");
             };
-            assert_eq!(torrent_file_bytes.as_slice(), bytes);
+            assert_eq!(task.torrent_file_bytes.as_slice(), bytes);
             tokio::fs::remove_file(&blob_path)
                 .await
                 .expect("remove staged file");
@@ -4429,6 +4430,77 @@ mod tests {
             blobs.read(&blob_id, BlobKind::Torrent).await,
             Err(BlobError::NotFound)
         ));
+        tokio::fs::remove_dir_all(dir).await.expect("test cleanup");
+    }
+
+    #[tokio::test]
+    async fn restart_file_hands_the_replacement_to_the_actor() {
+        use crate::actor::{
+            ActorOperation, ActorResult, DaemonActorHandle, DaemonCommand, RestartFallback,
+        };
+        use fluxdown_protocol::method;
+
+        let dir = std::env::temp_dir().join(format!("fluxdown_restart_{}", uuid::Uuid::new_v4()));
+        let events = crate::event_hub::DaemonEventHub::new(Default::default(), 16);
+        let (actor, mut commands) = DaemonActorHandle::test_channel();
+        let service = DaemonService::new(
+            crate::service_hello("restart-test", Vec::new()),
+            events.clone(),
+            crate::selection::DaemonSelection::new(events),
+            std::sync::Arc::new(
+                crate::blob_store::BlobStore::open(dir.join("blobs"))
+                    .await
+                    .expect("open blobs"),
+            ),
+            actor,
+            fluxdown_engine::db::Db::connect("sqlite::memory:")
+                .await
+                .expect("open database"),
+            dir.clone(),
+            #[cfg(feature = "plugins")]
+            None,
+        );
+        let restart = service.call_inner(
+            "restart-test",
+            true,
+            method::DAEMON_TASK_RESTART_FILE,
+            Some(json!({
+                "taskId": "old",
+                "recreateIfPresent": true,
+                "recreate": {
+                    "request": {"url": "https://example.test/a.bin", "fileName": "a.bin"},
+                    "freshDownload": true,
+                    "nameIsHint": true,
+                },
+            })),
+        );
+        let commit = async {
+            let command = tokio::time::timeout(std::time::Duration::from_secs(3), commands.recv())
+                .await
+                .expect("bounded actor request")
+                .expect("restart command");
+            let DaemonCommand::Execute {
+                operation:
+                    ActorOperation::RestartMissingFile {
+                        task_id,
+                        fallback: RestartFallback::Replace(task),
+                    },
+                ack,
+            } = command
+            else {
+                panic!("expected a replacement");
+            };
+            assert_eq!(task_id, "old");
+            assert_eq!(task.request.url, "https://example.test/a.bin");
+            assert_eq!(task.request.file_name, "a.bin");
+            assert!(task.fresh_download && task.name_is_hint);
+            assert!(ack.send(Ok(ActorResult::Created("new".into()))).is_ok());
+        };
+        let (response, ()) = tokio::join!(restart, commit);
+        assert_eq!(
+            response.expect("replacement receipt"),
+            json!({"taskId": "new"})
+        );
         tokio::fs::remove_dir_all(dir).await.expect("test cleanup");
     }
 

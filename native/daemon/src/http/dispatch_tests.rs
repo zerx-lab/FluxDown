@@ -113,7 +113,7 @@ async fn ordinary_actor_wait_drains_events_without_reordering_commands() {
         let DaemonCommand::Execute { operation, ack: create_ack } = commands.recv().await.expect("create command") else {
             panic!("expected create operation");
         };
-        assert!(matches!(operation, ActorOperation::CreateTask { .. }));
+        assert!(matches!(operation, ActorOperation::CreateTask(_)));
         write_request(&mut socket, 3, method::DAEMON_TASK_PAUSE_ALL, Value::Null).await;
 
         // Publish > capacity while create remains pending. Each frame must reach the consumer

@@ -249,7 +249,7 @@ export function canRedownload(view: DownloadTaskView): boolean {
   )
 }
 
-/** Let the host restart in place or authorize recreating the task. */
+/** Let the host restart in place or replace the task. */
 export function redownloadViews(views: readonly DownloadTaskView[]): Promise<boolean> {
   return guardedAll(
     views.filter(canRedownload).map((view) => async () => {
@@ -257,9 +257,6 @@ export function redownloadViews(views: readonly DownloadTaskView[]): Promise<boo
       if (!dto) return
       // Read the metadata before restartFile can delete the original record.
       const metadata = await rpc.daemon.task.redownloadInfo({ taskId: dto.taskId })
-      const receipt = await rpc.daemon.task.restartFile({ taskId: dto.taskId, recreateIfPresent: true })
-      if (receipt === false || (typeof receipt === 'object' && receipt?.ok === true)) return
-      if (receipt !== true) throw new Error('Restart was not acknowledged')
       const request: CreateTaskRequest = {
         url: dto.originUrl === '' ? dto.url : dto.originUrl,
         fileName: dto.fileName,
@@ -274,13 +271,22 @@ export function redownloadViews(views: readonly DownloadTaskView[]): Promise<boo
         ignoreTlsErrors: dto.ignoreTlsErrors,
         startPaused: false,
       }
-      await rpc.daemon.task.create({
+      const recreate = {
         request,
         freshDownload: true,
         ...(metadata.hlsHint === true && { hlsHint: true }),
         ...(metadata.nameExplicit === false && { nameIsHint: true }),
         ...(metadata.browserSource && { browserSource: metadata.browserSource }),
-      })
+      }
+      const receipt = await rpc.daemon.task.restartFile({ taskId: dto.taskId, recreateIfPresent: true, recreate })
+      if (receipt === true) {
+        // An older host has only deleted the original.
+        await rpc.daemon.task.create(recreate)
+        return
+      }
+      if (receipt !== false && !('taskId' in receipt) && receipt.ok !== true) {
+        throw new Error('Restart was not acknowledged')
+      }
     }),
   )
 }
