@@ -3783,6 +3783,11 @@ pub(crate) async fn resolve_save_dir(
     requested: String,
 ) -> Result<String, ActorError> {
     if !requested.trim().is_empty() {
+        #[cfg(target_os = "ios")]
+        let requested = db
+            .current_documents_dir(requested)
+            .await
+            .map_err(|error| ActorError::Operation(format!("{error:#}")))?;
         return Ok(requested);
     }
     let configured = db

@@ -128,7 +128,7 @@ pub async fn start_embedded(
     // 嵌入式宿主没有对外监听端口：不论持久化状态如何都不是局域网可达。
     state.gateway.lan_active = false;
     #[cfg(any(target_os = "ios", all(test, unix)))]
-    if ios_paths::rebase_categories(&mut state.preferences, &engine_data_dir) {
+    if ios_paths::rebase_preferences(&mut state.preferences, &engine_data_dir) {
         store.save(&state).await?;
     }
     let new_device = state.device_id.is_empty();
