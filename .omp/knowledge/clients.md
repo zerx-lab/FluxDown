@@ -190,6 +190,17 @@ PC 与 Web SPA 都消费 agent 的 `AgentSnapshot.cloud_connection` / `CloudConn
 - 提交前判定与分轨（2026-12-05）：分段流媒体（URL 路径后缀 `.m3u8` / `.m3u` / `.mpd`，忽略 query / fragment / 大小写）在 GPUI 新建卡、下载页 `offline_link_supported`、agent `validate_create`、FluxCloud `source.rs` 与 worker `prepare` / 探测（Content-Type、重定向终点）各层拒绝，提示改用本机下载。http 来源建任务前先经 daemon `daemon.plugin.resolveSource`（`plugin/resolve_source.rs`：无人值守选插件、取默认画质变体、只读不建任务；旧 daemon 返回 Unsupported 时按原链接继续），插件给出的 `audioUrl` + 取源上下文随任务发云端；插件结果仍是清单 / 一次性链接 / 改写方法时报 `ErrorReason::OfflineSourceUnsupported`。外部捕获同样先解析（插件页面脚本经扩展交来的可能只是本机插件认得的任务地址，如账号直链 `https://pan.quark.cn/__accountdl/...`，原样发云端只会取回站点首页），只有带音频轨的捕获（浏览器给的最终分轨地址）与 POST / 带请求体的捕获不解析（`offline/mod.rs::create_captured`、`SourceContext::is_plain_get`）。分轨任务（`source.audioUrl`，视图 `trackPair`）只租给宣告 `trackPair` 的 worker；云端没有这种在线节点时，只要某个未暂停、`max_nodes > 0` 的池将运行的 worker 版本（策略指定，否则最新登记版本）已有节点宣告过 `trackPair` 就收单排队等扩容，否则建任务即拒、排队中的分轨任务超时终态失败（FluxCloud `tasks/lease.rs::track_pair_available`）。0 号视频、1 号音频，两文件共用 0 号文件的 `X-FluxCloud-Key`（`tasks/url.rs`），取回时 agent `fetch_track_pair` 建一个带 `audioUrl` 的本机任务合成一个文件，续签走 `daemon.task.changeUrl` 的 `audioUrl`。
 - 失败与重试可见性：worker 对全部尝试都无 HTTP 应答的来源报 `source_unreachable` + `net`（dns / refused / timeout / reset / tls / unreachable / connect），云端换区零退避重试、无区可换时第 2 次即终态；401/403 且无取源上下文改写为 `source_needs_context`。排队重试中的任务视图带 `attempts` / `retryAt` / 上次 `error`，GPUI 显示「等待重试（第 N 次失败）· 原因」。进度：云端领取时把 `bytes_done` 重置为已落定基线、写入取 `GREATEST`；GPUI 外推单调、封顶 `total-1`，轮询对第一页外的未结束任务逐个 `agent.offline.get`。
 
+### 首次安装引导（`crates/onboarding`，装配 `crates/app/src/onboarding.rs`）
+
+- **何时出现**：设备本地偏好 `desktop.onboarding`（`fluxdown_protocol::onboarding`，不进同步目录）。桌面模式的 agent 启动时没有这个键就写 `pending`（`native/agent/src/runtime.rs::initialize_device_identity`），所以新安装和从旧版首次升级上来的用户都显示一次（用户 2026-12-24 决定；原型里给老用户的「新功能卡片」暂不做）；headless 不写。走完或跳过写 `done`，中途退出下次重来，之后升级不再显示。
+- **不动老用户的设置**：已装扩展、已是默认程序、已设保存目录都预选为现状，不改选就不写；主题与主题色只在点选时写。
+- **盖在主窗口里**：`MainView` 在引导期间不渲染 shell，收尾时先布局 shell、粒子沿 `ShellView::region_bounds` 描边，再 `play_entrance` 入场。会操作主界面的全局命令（命令面板、助手、菜单转发、托盘已读判定）一律先查 `onboarding::is_active`；新增这类命令同样要查。
+- **何时生效**：主题、主题色、隐私开关点了就写；装扩展、设默认程序、改保存目录先记在 `model.rs::Choices`，离开该步才执行且同一选择只执行一次。浏览器与默认程序两步按 agent 探测结果决定有无，探测未返回时在离开主题色一步再读一次。
+- **统计要等用户表态**：`pending` 期间从未上报过的设备不发任何事件，走完引导后才按开关发送；早已上报过安装的升级用户继续按原开关（`analytics.rs::awaits_consent`）。
+- **垂幕背景**：`assets/drape/render-drape.py` 离线渲染的 16 张 2400×1500 图，运行时只叠化相邻两张；单张解码约 14 MB、画过的在显存里还有一份，所以只备光附近的几张（静止时 3 张，`drape.rs::lamps`）并逐张解码；新画面解码好之前一直显示旧的。结束时 `release` 全部归还（离屏实测：Rust 堆回到打开引导前的水平）。主题色换色相在解码线程做，拖动取色器时等颜色停下来再换。
+- **粒子**：每颗是带 `TransformationMatrix` 的单色 SVG 图元（`stage/dot.rs`）。圆角矩形会对齐到物理像素，慢速归位时肉眼可见地抖。
+- 减弱动态效果时各处直接落到终态；窗口不活动时背景停止呼吸。
+
 ## 历史数据与主题兼容
 
 旧 Flutter 客户端及 Rinf/hub 工程已退役，不再有 Dart 开发、构建或镜像同步要求。现有 GPUI / Web 消费的旧偏好、数据目录、主题 `FluxThemeJson` 与升级兼容仍保留；官网旧主题编辑器继续服务已有主题文件。共享 `assets/` 不属于退役范围。

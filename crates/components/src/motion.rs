@@ -36,6 +36,24 @@ pub fn color_transition(
     transition(id, target, policy, window, cx)
 }
 
+/// 弹性落位曲线：线性进度 0..=1 映射到位移进度，越过终点一次再落回 1。用于整块内容入场。
+///
+/// ```
+/// use fluxdown_ui_components::spring_settle;
+///
+/// assert_eq!(spring_settle(0.), 0.);
+/// assert!(spring_settle(0.45) > 1.);
+/// assert_eq!(spring_settle(1.), 1.);
+/// ```
+#[must_use]
+pub fn spring_settle(progress: f32) -> f32 {
+    if progress >= 1. {
+        1.
+    } else {
+        1. - (-7. * progress).exp() * (6.4 * progress).cos()
+    }
+}
+
 /// 随选中项滑动的高亮底块（绝对定位）：外框由调用方按选中项算出（相对定位容器），位置与
 /// 尺寸经弹簧（`spring_move`）过渡，再次切换会带着当前速度转向。首次出现直接落位。
 ///

@@ -291,6 +291,9 @@ fn forward_to_downloads<A: Action>(cx: &mut App) {
 /// 否则快捷键会抢走输入框焦点。刚切换路由时下载页尚未进入派发树，等它渲染一帧后再派发：
 /// 首个 next-frame 回调在该帧绘制前执行，第二个才能看到包含下载页的已渲染帧。
 fn dispatch_in_downloads(action: Box<dyn Action>, cx: &mut App) {
+    if crate::onboarding::is_active(cx) {
+        return;
+    }
     let Some(downloads) = Desktop::global(cx)
         .main_downloads
         .as_ref()

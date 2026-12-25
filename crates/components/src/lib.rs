@@ -29,7 +29,7 @@ pub use kit::{
     field_label, form, form_field, form_gap, form_row, input_with_action, option_group, option_row,
     segmented_tabs,
 };
-pub use motion::{SlidingHighlight, StateLayer, color_transition};
+pub use motion::{SlidingHighlight, StateLayer, color_transition, spring_settle};
 pub use qr::{MAX_QR_TEXT_LENGTH, QrPalette, qr_image};
 pub use rng::Rng;
 pub use sidebar::{SidebarChange, SidebarPanel, SidebarState, sidebar_toggle_button};

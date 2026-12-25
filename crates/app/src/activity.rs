@@ -272,7 +272,7 @@ pub(crate) fn open_account(cx: &mut App) {
 
 /// 状态栏 AI 助手按钮之外的入口（命令面板）：主窗口到前台并开关右侧 AI 助手面板。
 pub(crate) fn toggle_assistant(cx: &mut App) {
-    if !Desktop::global(cx).assistant_visible {
+    if !Desktop::global(cx).assistant_visible || crate::onboarding::is_active(cx) {
         return;
     }
     cx.defer(|cx| {

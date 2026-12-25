@@ -23,6 +23,7 @@ pub mod handshake;
 pub mod local_service;
 pub mod method;
 pub mod net_diag;
+pub mod onboarding;
 pub mod plugin_i18n;
 pub mod plugin_view;
 pub mod proxy_rules;

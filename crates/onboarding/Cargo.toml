@@ -1,0 +1,21 @@
+[package]
+name = "fluxdown_ui_onboarding"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+fluxdown_protocol = { version = "0.1.0", path = "../../native/protocol" }
+fluxdown_ui_components = { version = "0.1.0", path = "../components" }
+fluxdown_ui_i18n = { version = "0.1.0", path = "../i18n" }
+fluxdown_ui_theme = { version = "0.1.0", path = "../theme" }
+gpui.workspace = true
+gpui-base.workspace = true
+gpui-component.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["webp"] }
+log = "0.4"
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true
