@@ -1,7 +1,7 @@
 //! 通用：启动与托盘、系统集成、侧边栏与活动栏可见性。
 
 use fluxdown_protocol::capture_link::OpenAssociation;
-use fluxdown_protocol::{PlatformIntegrationDto, ShellStatusDto, TrayUnavailableReason};
+use fluxdown_protocol::{ShellStatusDto, TrayUnavailableReason};
 use fluxdown_ui_components::FluxIcon;
 use gpui::App;
 
@@ -65,16 +65,21 @@ fn title_bar_section(ctx: &SectionContext) -> SettingsSection {
 
 fn startup_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
     // 托盘由 agent 承载：可用性在运行期探测（Linux 取决于 StatusNotifier 宿主与 appindicator）。
-    let shell = ctx.store.read(cx).shell().clone();
+    let store = ctx.store.read(cx);
+    let shell = store.shell().clone();
+    let autostart_supported = !store.is_read_only()
+        && store
+            .integration()
+            .is_some_and(|dto| dto.autostart_supported);
     let section = SettingsSection::new()
         .title(ctx.t("settingsGroupStartupTray"))
         .row(
             ctx.item(
                 "autoStartup",
                 Some("autoStartupDesc"),
-                integration_switch(ctx, IntegrationKind::Autostart),
+                autostart_switch(ctx),
             )
-            .disabled(!integration_supported(ctx, IntegrationKind::Autostart, cx)),
+            .disabled(!autostart_supported),
         )
         .row(
             ctx.item(
@@ -149,33 +154,25 @@ fn system_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
             ctx.item(
                 "torrentFileAssociation",
                 Some("torrentFileAssociationDesc"),
-                integration_switch(ctx, IntegrationKind::Torrent),
+                association_switch(ctx, OpenAssociation::Torrent),
             )
-            .disabled(!integration_supported(ctx, IntegrationKind::Torrent, cx)),
+            .disabled(!association_supported(ctx, OpenAssociation::Torrent, cx)),
         )
         .row(
             ctx.item(
                 "magnetLinkAssociation",
                 Some("magnetLinkAssociationDesc"),
-                integration_switch(ctx, IntegrationKind::Scheme("magnet")),
+                association_switch(ctx, OpenAssociation::Magnet),
             )
-            .disabled(!integration_supported(
-                ctx,
-                IntegrationKind::Scheme("magnet"),
-                cx,
-            )),
+            .disabled(!association_supported(ctx, OpenAssociation::Magnet, cx)),
         )
         .row(
             ctx.item(
                 "ed2kLinkAssociation",
                 Some("ed2kLinkAssociationDesc"),
-                integration_switch(ctx, IntegrationKind::Scheme("ed2k")),
+                association_switch(ctx, OpenAssociation::Ed2k),
             )
-            .disabled(!integration_supported(
-                ctx,
-                IntegrationKind::Scheme("ed2k"),
-                cx,
-            )),
+            .disabled(!association_supported(ctx, OpenAssociation::Ed2k, cx)),
         )
         .row(ctx.item(
             "keepAwakeWhileDownloading",
@@ -338,79 +335,33 @@ fn activity_bar_section(ctx: &SectionContext, toggles: &[ActivityBarToggle]) -> 
     )
 }
 
-#[derive(Clone, Copy)]
-enum IntegrationKind {
-    Autostart,
-    Torrent,
-    Scheme(&'static str),
-}
-
-fn integration_supported(ctx: &SectionContext, kind: IntegrationKind, cx: &App) -> bool {
-    let store = ctx.store.read(cx);
-    if store.is_read_only() {
-        return false;
-    }
-    store.integration().is_some_and(|dto| match kind {
-        IntegrationKind::Autostart => dto.autostart_supported,
-        IntegrationKind::Torrent => dto.file_association_supported,
-        IntegrationKind::Scheme(_) => dto.url_protocol_supported,
-    })
-}
-
-/// 用户手动关闭关联时持久化的 opt-out 键（与 agent 捕获拦截同一键）。
-///
-/// macOS Launch Services 没有「无默认处理程序」：FluxDown 是唯一候选时，关闭后系统仍
-/// 回落到 FluxDown，探测值恒为 true。opt-out 让用户的「关闭」压过探测值，否则开关会被
-/// 立即顶回开启；agent 也据此拦截系统交来的链接 / 文件。
-fn opt_out_key(kind: IntegrationKind) -> Option<&'static str> {
-    let association = match kind {
-        IntegrationKind::Autostart => return None,
-        IntegrationKind::Torrent => OpenAssociation::Torrent,
-        IntegrationKind::Scheme("magnet") => OpenAssociation::Magnet,
-        IntegrationKind::Scheme(_) => OpenAssociation::Ed2k,
-    };
-    Some(association.opt_out_pref_key())
-}
-
-/// 开关显示值：系统探测为已关联，且用户未手动关闭。
-fn integration_enabled(
-    dto: &PlatformIntegrationDto,
-    kind: IntegrationKind,
-    user_disabled: bool,
-) -> bool {
-    let probed = match kind {
-        IntegrationKind::Autostart => dto.autostart_enabled,
-        IntegrationKind::Torrent => dto.torrent_associated,
-        IntegrationKind::Scheme(scheme) => dto.url_protocols.get(scheme).copied().unwrap_or(false),
-    };
-    probed && !user_disabled
-}
-
-/// 系统集成开关：值来自 agent 探测结果（叠加用户 opt-out），切换即调用 agent 注册/注销。
-fn integration_switch(ctx: &SectionContext, kind: IntegrationKind) -> Control {
+/// 开机自启开关：值来自 agent 探测结果，切换即调用 agent 注册 / 注销。
+fn autostart_switch(ctx: &SectionContext) -> Control {
     let get = ctx.store();
     let set = ctx.store();
     Control::switch(
         move |cx: &App| {
-            let store = get.read(cx);
-            let user_disabled = opt_out_key(kind).is_some_and(|key| store.pref_bool(key, false));
-            store
+            get.read(cx)
                 .integration()
-                .is_some_and(|dto| integration_enabled(dto, kind, user_disabled))
+                .is_some_and(|dto| dto.autostart_enabled)
         },
+        move |value, cx: &mut App| set.update(cx, |store, cx| store.set_autostart(value, cx)),
+    )
+}
+
+fn association_supported(ctx: &SectionContext, association: OpenAssociation, cx: &App) -> bool {
+    ctx.store.read(cx).association_supported(association)
+}
+
+/// 默认打开方式开关。
+fn association_switch(ctx: &SectionContext, association: OpenAssociation) -> Control {
+    let get = ctx.store();
+    let set = ctx.store();
+    Control::switch(
+        move |cx: &App| get.read(cx).association_enabled(association),
         move |value, cx: &mut App| {
             set.update(cx, |store, cx| {
-                let opt_out = opt_out_key(kind);
-                if let Some(key) = opt_out {
-                    store.set_pref_bool(key, !value, cx);
-                }
-                match kind {
-                    IntegrationKind::Autostart => store.set_autostart(value, cx),
-                    IntegrationKind::Torrent => store.set_file_association(value, opt_out, cx),
-                    IntegrationKind::Scheme(scheme) => {
-                        store.set_url_protocol(scheme, value, opt_out, cx);
-                    }
-                }
+                store.set_association(association, value, cx)
             });
         },
     )
@@ -418,42 +369,6 @@ fn integration_switch(ctx: &SectionContext, kind: IntegrationKind) -> Control {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use super::*;
-
-    fn associated_everywhere() -> PlatformIntegrationDto {
-        PlatformIntegrationDto {
-            torrent_associated: true,
-            url_protocols: BTreeMap::from([("magnet".to_owned(), true), ("ed2k".to_owned(), true)]),
-            ..PlatformIntegrationDto::default()
-        }
-    }
-
-    #[test]
-    fn user_opt_out_wins_over_sticky_system_probe() {
-        // macOS：唯一候选时清空默认处理程序无效，探测仍报告已关联。
-        let dto = associated_everywhere();
-        for kind in [
-            IntegrationKind::Torrent,
-            IntegrationKind::Scheme("magnet"),
-            IntegrationKind::Scheme("ed2k"),
-        ] {
-            assert!(!integration_enabled(&dto, kind, true));
-            assert!(integration_enabled(&dto, kind, false));
-        }
-    }
-
-    #[test]
-    fn opt_out_cannot_turn_unassociated_on() {
-        let dto = PlatformIntegrationDto::default();
-        assert!(!integration_enabled(&dto, IntegrationKind::Torrent, false));
-        assert!(!integration_enabled(
-            &dto,
-            IntegrationKind::Scheme("magnet"),
-            false
-        ));
-    }
     #[test]
     fn plugin_chrome_hidden_round_trip_preserves_zones_and_other_hidden() {
         let id = "plugin:demo@x:dash";
