@@ -195,8 +195,17 @@ export async function checkDraftPreflight(
   if (result && !signal.aborted) publish(result)
 }
 
-const LEADING_URL = /^(?:https?|ftp):\/\/\S+/i
-const INLINE_URL = /(?:https?|ftp):\/\/\S+/i
+const LEADING_URL = /^(?:https?|ftp|thunder):\/\/\S+/i
+const INLINE_URL = /(?:https?|ftp|thunder):\/\/\S+/i
+
+/** 手动输入的行首链接 `head` 延伸到完整。查询串里未编码的空格属于链接本身（`a.zip?n=aaa bbb`），
+ *  到行尾或下一个链接之前为止；没有查询串时，空白之后的内容是附注。 */
+function manualUrl(line: string, head: string): string {
+  if (!head.includes('?')) return head
+  const rest = line.slice(head.length)
+  const next = rest.search(/\s(?:https?|ftp|thunder):\/\//i)
+  return (head + (next < 0 ? rest : rest.slice(0, next))).trimEnd()
+}
 
 function trimUrlTail(url: string): string {
   const trimmed = url.replace(/[.,;:!?()[\]{}]+$/, '')
@@ -214,7 +223,8 @@ const INVISIBLE = /[\u200B\u200C\u200D\u2060\uFEFF]/g
  * - 零宽字符与 BOM 先整体剔除；
  * - `#` 开头为注释，空行跳过；
  * - 手动输入的完整 URL 原样保留；混合文本中含 `magnet:?` / `ed2k://` 时从该位置截取到行尾；
- * - 其余行：`loose` 时取行内首个 http(s)/ftp 链接并去掉尾部标点（TXT 导入），否则要求链接位于行首。
+ * - 其余行：`loose` 时取行内首个 http(s)/ftp/thunder 链接并去掉尾部标点（TXT 导入），否则要求链接位于行首。
+ *   `thunder://` 原样保留，由引擎建任务时解出真实地址。
  */
 export function parseEntries(text: string, loose: boolean): UrlEntry[] {
   return parseInput(text, loose).entries
@@ -273,7 +283,7 @@ function parseLines(text: string, loose: boolean, manualEntries?: Set<UrlEntry>,
         if (url !== '') current = entry(url)
       }
     } else if (leading) {
-      current = entry(leading)
+      current = entry(manualUrl(trimmed, leading))
       manualEntries?.add(current)
     }
     const prefill = prefills?.get(row)
@@ -420,7 +430,8 @@ export function removeDraftUrls(draft: UrlDraft, urls: ReadonlySet<string>): Url
     const trimmed = clean.trim()
     if (trimmed !== '' && !trimmed.startsWith('#')) {
       if (!/^[ \t]/.test(clean) || startsWithLink(rustTrim(clean))) {
-        const url = LEADING_URL.exec(trimmed)?.[0]
+        const head = LEADING_URL.exec(trimmed)?.[0]
+        const url = head && manualUrl(trimmed, head)
         const command = url ? null : parseCommand(rustTrim(clean))
         droppingOptions = url ? urls.has(url) : Boolean(command?.entries.length &&
           command.entries.every((entry) => urls.has(entry.url)))
