@@ -93,6 +93,7 @@ pub struct EmbeddedAgent {
     daemon: Arc<DaemonClient>,
     /// App 自更新附带的会员凭据来源（本 agent 的 FluxCloud 账号）。
     member: Arc<dyn crate::update::MemberTokenSource>,
+    link: Option<Arc<crate::link::LinkService>>,
     cancel: CancellationToken,
     tasks: Vec<(&'static str, JoinHandle<()>)>,
     /// 持有 `agent.lock` 直到关停。
@@ -359,6 +360,7 @@ pub async fn start_embedded(
         events: events.clone(),
         daemon,
         member: Arc::new(cloud_api),
+        link: link.clone(),
         cancel,
         tasks,
         store,
@@ -403,6 +405,13 @@ impl EmbeddedAgent {
         Arc::clone(&self.member)
     }
 
+    /// 宿主界面进入前台 / 退到后台：后台期间暂停已配对设备的周期探测，回到前台立即补一轮。
+    pub fn set_host_visible(&self, visible: bool) {
+        if let Some(link) = &self.link {
+            link.set_host_visible(visible);
+        }
+    }
+
     /// 停止 agent 并等待全部后台任务结束。已有的 [`LocalConnection`] 的事件流以 `Closed`
     /// 结束；它们持有的服务引用随连接丢弃而释放，重新启动前必须先丢弃所有连接，否则
     /// 数据目录锁（`agent.lock`）会保持到最后一个连接释放。
@@ -412,12 +421,15 @@ impl EmbeddedAgent {
             events,
             daemon,
             member,
+            link,
             cancel,
             tasks,
             store,
         } = self;
         drop(daemon);
         drop(member);
+        // 互联服务握着状态目录，须先放手才能等到目录锁释放。
+        drop(link);
         events.close_captures().await;
         cancel.cancel();
         for (task, handle) in tasks {

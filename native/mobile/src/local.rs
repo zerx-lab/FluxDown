@@ -159,6 +159,10 @@ impl LocalHost {
         })
     }
 
+    pub(crate) fn set_host_visible(&self, visible: bool) {
+        self.agent.set_host_visible(visible);
+    }
+
     /// App 自更新的统一出口来源（本机 daemon 的全局代理 / 插件改写方案）。
     pub(crate) fn egress_source(&self) -> Arc<dyn fluxdown_agent::egress::EgressSource> {
         self.agent.egress_source()

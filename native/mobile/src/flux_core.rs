@@ -101,6 +101,20 @@ impl FluxCore {
         .await
     }
 
+    /// 应用进入前台 / 退到后台时调用。后台期间本机主机暂停已配对设备的周期探测（下载、
+    /// 会话与云连接不受影响），回到前台立即补一轮。本机主机未启动时无作用，启动后默认为前台。
+    pub async fn set_foreground(&self, foreground: bool) -> Result<(), FluxError> {
+        let handle = self.handle()?;
+        let local = Arc::clone(&self.local);
+        on_runtime(handle, async move {
+            if let Some(host) = local.lock().await.as_ref() {
+                host.set_host_visible(foreground);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Android diagnostic sink directory, or `None` before the sink is initialized.
     /// This does not acquire the host lock or perform IO.
     pub fn android_log_directory(&self, engine: bool) -> Option<String> {

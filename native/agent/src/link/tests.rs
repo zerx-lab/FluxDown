@@ -314,6 +314,28 @@ async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
     panic!("timed out waiting for {what}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn probing_pauses_while_the_host_is_hidden_and_resumes_at_once() {
+    let period = Duration::from_secs(45);
+    let visible = tokio::sync::watch::Sender::new(true);
+    let mut gate = super::service::ProbeGate::new(period, visible.subscribe());
+    gate.due().await;
+
+    visible.send_replace(false);
+    assert!(
+        tokio::time::timeout(period * 10, gate.due()).await.is_err(),
+        "a hidden host must not probe"
+    );
+
+    // 上一次 `due` 已被取消；恢复可见后仍须立即触发，而不是等满一个间隔。
+    visible.send_replace(true);
+    let resumed = tokio::time::Instant::now();
+    gate.due().await;
+    assert_eq!(resumed.elapsed(), Duration::ZERO);
+    gate.due().await;
+    assert_eq!(resumed.elapsed(), period);
+}
+
 /// 完整配对：`initiator` 用 `responder` 展示的码配对，响应端批准。
 async fn pair(responder: &Node<impl LinkTaskCreator + 'static>, initiator: &Node) {
     let code = responder.service.pairing_code().await.unwrap();
