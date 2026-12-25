@@ -93,6 +93,12 @@ export class Sound {
     this.burst(0.16 + strength * 0.1, "highpass", 3200, 0.1 * strength);
   }
 
+  /** 瓷杯磕在桌上。 */
+  clink(): void {
+    this.burst(0.09, "bandpass", 3100, 0.5, 14);
+    this.burst(0.14, "bandpass", 1750, 0.35, 10);
+  }
+
   /** 浇水:`delay` 秒后开始,细水声里夹着土里冒泡的咕嘟声。 */
   pour(delay: number, seconds: number): void {
     const { context, master, noise } = this;

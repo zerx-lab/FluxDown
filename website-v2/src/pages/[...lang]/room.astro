@@ -3,6 +3,7 @@
 import { readdirSync, statSync } from "node:fs";
 import Layout from "@/layouts/Layout.astro";
 import RoomApp from "@/components/room/RoomApp";
+import CoffeeStyles from "@/components/room/CoffeeStyles.astro";
 import RoomStyles from "@/components/room/RoomStyles.astro";
 import poster from "@/components/room/poster.webp";
 import { room } from "@/i18n/messages/room";
@@ -31,6 +32,7 @@ const jsonLdNodes = [
 
 <Layout lang={lang} title={t.meta.title} description={t.meta.description} ogImage={`${SITE_URL}/room/og.png`} jsonLdNodes={jsonLdNodes} chrome={false}>
   <RoomStyles />
+  <CoffeeStyles />
   <RoomApp client:load lang={lang} poster={poster.src} assetBytes={assetBytes}>
     <div class="room-intro">
       <h1 set:html={titleHtml} />

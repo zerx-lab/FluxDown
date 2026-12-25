@@ -91,7 +91,7 @@ node dist/server/entry.mjs
 | `src/pages/docs/` | 文档（`/docs/<lang>/…`，内容在 `src/content/docs/<lang>`） |
 | `src/pages/api/` | 后端接口（release / download / plugins / pay …，桌面客户端依赖其中部分，契约不随 UI 变动） |
 | `src/components/home/` | 首页分区；`AppReplica.astro` + `app-demo.ts` 是 GPUI 客户端的 DOM 复刻与脚本化演示，`segment-sim.ts` 是动态分段模拟；`flux-field.ts`（首屏数据流粒子，几何与线稿共用 `hero-geometry.ts`）与 `neural-sphere.ts`（收尾 CTA 神经点云球）是两个粒子场景 |
-| `src/components/room/` | 「开发者的房间」（`/room`）：主仓 GitHub 数据的实时 3D 空间。`lib/room.ts::roomAt` 把 `/api/room` 快照变成任意时刻的一帧（实时与 30 天回放同一路径）；`engine/world.ts` 是不碰 DOM 事件的场景，`engine/stage.ts` 管镜头、输入与渲染循环；点植物走过去浇水（`engine/watering.ts`）；three.js 与素材（`assets/`，来源见其中 `CREDITS.md`）只在 `/room` 动态加载，加载期间先显示 `poster.webp`。画风是赛璐珞动画（分阶受光、深度墨线、手绘化贴图），人物、猫与屋子同一套着色。静态表面的光照是离线烘焙的，改家具位置要重新烘焙。`poster*.webp` 与 `public/room/og.png` 由场景离屏渲染得到，改外观后要重出 |
+| `src/components/room/` | 「开发者的房间」（`/room`）：主仓 GitHub 数据的实时 3D 空间。`lib/room.ts::roomAt` 把 `/api/room` 快照变成任意时刻的一帧（实时与 30 天回放同一路径）；`engine/world.ts` 是不碰 DOM 事件的场景，`engine/stage.ts` 管镜头、输入与渲染循环；点植物走过去浇水（`engine/watering.ts`），点咖啡杯弹出微信付款小票（`CoffeeOrder.tsx`，与 `/sponsor`、`/activity` 共用 `components/pay/useWechatPay.ts`）；three.js 与素材（`assets/`，来源见其中 `CREDITS.md`）只在 `/room` 动态加载，加载期间先显示 `poster.webp`。画风是赛璐珞动画（分阶受光、深度墨线、手绘化贴图），人物、猫与屋子同一套着色。静态表面的光照是离线烘焙的，改家具位置要重新烘焙。`poster*.webp` 与 `public/room/og.png` 由场景离屏渲染得到，改外观后要重出 |
 | `src/components/home/Companion.astro`、`companion/` | 首页的粒子猫：跟随鼠标，点击散成粒子并展开引导（左 `/activity`，右 `/room`），左侧楼群取近五周真实提交数。猫与 `/room` 里是同一只，`bun scripts/bake-cat-particles.ts` 把 `cat.glb` 与 `cat-rig.ts` 的姿势烘焙成 `cat.bin`（改模型、姿势或五官后重跑）；`cat-mind.ts` 是不碰 DOM 的行为，`renderer.ts` + `shaders.ts` 是 WebGL2 点精灵（不依赖 three.js），`companion.ts` 管输入、引导与渲染循环。触屏、关闭跟随或 `prefers-reduced-motion` 时猫待在左下角 |
 
 ## 语言

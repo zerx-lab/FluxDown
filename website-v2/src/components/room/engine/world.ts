@@ -67,6 +67,8 @@ const CHAIR_PARTS: readonly Box3[] = [
   box(CHAIR.x - 0.29, CHAIR.seat - 0.1, CHAIR.z - 0.24, CHAIR.x + 0.29, CHAIR.seat + 0.03, CHAIR.z + 0.3),
   box(CHAIR.x - 0.24, CHAIR.seat + 0.03, CHAIR.z + 0.19, CHAIR.x + 0.24, 1.13, CHAIR.z + 0.42),
 ];
+/** 坐着的他连椅背的大致外形:隔着他点不到桌上的杯子 */
+const SITTER = box(CHAIR.x - 0.3, 0.4, CHAIR.z - 0.3, CHAIR.x + 0.3, 1.36, CHAIR.z + 0.3);
 /** 离他的头比这更近(米)就藏起头和上身,否则会从里面看见它们 */
 const INSIDE_HEAD = 0.45;
 
@@ -88,6 +90,8 @@ export class World {
   private readonly interior: Interior;
   private readonly leafSway = new Swing(5.2, 1.3);
   private readonly watering: Watering;
+  /** 最近指着的是哪只咖啡杯 */
+  private cup = 0;
   private readonly solids: readonly (readonly [Fixed, Box3])[];
   private readonly curtains = [box(0, 0, 0, 0, 0, 0), box(0, 0, 0, 0, 0, 0)];
   /** 访客手动开关过的灯;他换状态时作废 */
@@ -290,6 +294,12 @@ export class World {
     if (this.watering.start(eye, wait, still)) this.sound.pour(wait + 1.1, 2.4);
   }
 
+  /** 点了咖啡杯:杯子蹦一下,热气旺起来。 */
+  serve(): void {
+    this.props.serve(this.cup);
+    this.sound.clink();
+  }
+
   /** 跟猫打招呼:叫一声,或者翻个肚皮。 */
   greetCat(): void {
     if (this.cat.greet(this.eye) === "meow") this.sound.meow();
@@ -394,7 +404,13 @@ export class World {
     for (const [bone, radius] of this.cat.body) sphere(bone.getWorldPosition(this.point), radius + 0.05, { kind: "cat" });
     for (const [n] of this.boxes.items) if (this.boxes.anchor(n, this.point)) sphere(this.point, 0.13, { kind: "pr", n });
     for (let i = 0; i < this.props.people; i++) sphere(this.props.photoAt(i, this.point), PHOTOS.dx * 0.48, { kind: "person", n: i });
-    if (this.props.cupTotal > 0) sphere(this.point.set(-0.36, DESK.y + 0.05, -1.62), 0.07, { kind: "cups" });
+    const behind = !this.seated && ray.intersectBox(SITTER, hit) ? hit.distanceTo(ray.origin) : Number.POSITIVE_INFINITY;
+    for (let i = 0; i < this.props.cupTotal; i++) {
+      if (this.props.cupAt(i, this.point).distanceTo(ray.origin) > behind) continue;
+      const before = nearest;
+      sphere(this.point, 0.07, { kind: "cups" });
+      if (nearest < before) this.cup = i;
+    }
     const paper = this.papers.pick(ray);
     if (paper) consider({ kind: "issue", n: paper.n }, paper.distance);
     return best;
@@ -420,7 +436,7 @@ export class World {
         this.cat.body[2][0].getWorldPosition(out).y += 0.12;
         return true;
       case "cups":
-        out.set(-0.36, DESK.y + 0.13, -1.62);
+        this.props.cupAt(this.cup, out).y += 0.08;
         return true;
       case "curtain":
         out.set(-2.2, 1.6, WINDOW.z0 - 0.2);

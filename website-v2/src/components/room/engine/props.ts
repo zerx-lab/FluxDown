@@ -249,6 +249,10 @@ export class Props {
   private readonly steam: Mesh;
   private readonly steamMaterial: ShaderMaterial;
   private cupCount = 0;
+  /** 刚被点到的杯子蹦一下,热气跟着旺一阵 */
+  private served = 0;
+  private readonly hop = new Swing(17, 5);
+  private surge = 0;
   private readonly photoArt = sheet(PHOTOS.cols * PHOTOS.cell, PHOTOS.rows * PHOTOS.cell * 1.25);
   private readonly photos: InstancedMesh;
   private photoCount = 0;
@@ -278,13 +282,7 @@ export class Props {
     this.coffee = new InstancedMesh(new CircleGeometry(0.0375, 24).rotateX(-Math.PI / 2), lit(new MeshStandardMaterial({ color: 0x140803, roughness: 0.08 }), shared, { key: "coffee" }), CUPS.length);
     this.cups.castShadow = this.cups.receiveShadow = true;
     this.cups.count = this.coffee.count = 0;
-    CUPS.forEach(([x, z, angle], i) => {
-      matrix.compose(at.set(x, DESK.y, z), turn.setFromAxisAngle(UP, angle), size.setScalar(1));
-      this.cups.setMatrixAt(i, matrix);
-      // 越早的杯子剩得越少
-      matrix.compose(at.set(x, DESK.y + (i === 0 ? 0.078 : 0.02 + hash(i, 3) * 0.02), z), turn, size.setScalar(i === 0 ? 1 : 0.93));
-      this.coffee.setMatrixAt(i, matrix);
-    });
+    CUPS.forEach((_, i) => this.placeCup(i, 0));
     this.steamMaterial = new ShaderMaterial({ uniforms: { uTime: shared.uTime, uHeat: { value: 1 } }, vertexShader: "varying vec2 vUv; void main() { vUv = uv; vec4 p = viewMatrix * modelMatrix * vec4(0.0, position.y, 0.0, 1.0); p.x += position.x; gl_Position = projectionMatrix * p; }", fragmentShader: STEAM, transparent: true, depthWrite: false, blending: AdditiveBlending });
     this.steam = new Mesh(new PlaneGeometry(0.1, 0.24).translate(0, 0.12, 0), this.steamMaterial);
     this.steam.position.set(CUPS[0][0], DESK.y + 0.09, CUPS[0][1]);
@@ -386,6 +384,30 @@ export class Props {
     this.drawPoster(payload);
   }
 
+  /** `hop`:蹦起来的幅度,0 是稳稳放着。 */
+  private placeCup(i: number, hop: number): void {
+    const [x, z, angle] = CUPS[i];
+    const y = DESK.y + Math.abs(hop) * 0.022;
+    turn.setFromAxisAngle(UP, angle + hop * 0.22);
+    this.cups.setMatrixAt(i, matrix.compose(at.set(x, y, z), turn, size.setScalar(1)));
+    // 越早的杯子剩得越少
+    at.y += i === 0 ? 0.078 : 0.02 + hash(i, 3) * 0.02;
+    this.coffee.setMatrixAt(i, matrix.compose(at, turn, size.setScalar(i === 0 ? 1 : 0.93)));
+  }
+
+  /** 第 i 只杯子的中心。 */
+  cupAt(i: number, out: Vector3): Vector3 {
+    return out.set(CUPS[i][0], DESK.y + 0.05, CUPS[i][1]);
+  }
+
+  /** 点了第 i 只杯子。 */
+  serve(i: number): void {
+    this.placeCup(this.served, 0);
+    this.served = i;
+    this.hop.nudge();
+    this.surge = 1;
+  }
+
   get cupTotal(): number {
     return this.cupCount;
   }
@@ -464,6 +486,11 @@ export class Props {
     this.hands.s.rotation.z = -(Math.floor(second) / 60) * Math.PI * 2;
     if (!still) for (let i = 0; i < FANS; i++) this.spin[FANS - 1 - i] = (this.spin[FANS - 1 - i] + dt * this.speed[i]) % (Math.PI * 2);
     this.stripMaterial.color.copy(this.shared.uStrip.value).multiplyScalar(6);
+    this.hop.update(dt, still);
+    this.placeCup(this.served, this.hop.value);
+    this.cups.instanceMatrix.needsUpdate = this.coffee.instanceMatrix.needsUpdate = true;
+    this.surge = still ? 0 : this.surge * Math.exp(-dt * 0.9);
+    this.steamMaterial.uniforms.uHeat.value = 1 + this.surge * 3;
     for (let i = 0; i < this.photoCount; i++) {
       this.photoSway[i].update(dt, still);
       const swing = (hash(i, 8) - 0.5) * 0.16 + this.photoSway[i].value * 0.2;

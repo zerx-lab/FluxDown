@@ -1,0 +1,546 @@
+---
+/** 「请他喝杯咖啡」弹窗的样式(结构见 CoffeeOrder.tsx)。变量取自 RoomStyles 的 `.room`。 */
+---
+
+<style is:global>
+  @layer theme, base, components, utilities;
+
+  @layer components {
+    .room-coffee {
+      --lamp: oklch(0.8 0.14 68);
+      --neon: oklch(0.66 0.2 330);
+      --slip: #f6f0e4;
+      --slip-ink: #2a1d14;
+      /* 收起时缩在被点的那只杯子上 */
+      --from-x: 0px;
+      --from-y: 0px;
+      inline-size: min(680px, 100vw - 24px);
+      max-inline-size: none;
+      max-block-size: calc(100dvh - 24px);
+      margin: auto;
+      padding: 0;
+      border: 0;
+      border-radius: 24px;
+      overflow: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: none;
+      color: var(--ink);
+      background:
+        radial-gradient(70% 60% at 24% 62%, oklch(0.62 0.13 58 / 0.34), transparent 70%),
+        radial-gradient(60% 50% at 0% 0%, oklch(0.5 0.2 320 / 0.22), transparent 70%),
+        oklch(0.17 0.014 265);
+      box-shadow:
+        inset 0 0 0 1px var(--edge),
+        0 30px 90px oklch(0 0 0 / 0.6);
+      opacity: 0;
+      scale: 0.12;
+      translate: var(--from-x) var(--from-y);
+      transition-property: opacity, scale, translate, display, overlay;
+      transition-duration: 240ms;
+      transition-timing-function: cubic-bezier(0.5, 0, 0.8, 0.4);
+      transition-behavior: allow-discrete;
+    }
+    .room-coffee[open] {
+      opacity: 1;
+      scale: 1;
+      translate: 0 0;
+      transition-duration: 200ms, 520ms, 520ms, 520ms, 520ms;
+      /* 先让人看见杯子蹦了一下 */
+      transition-delay: 160ms;
+      transition-timing-function: cubic-bezier(0.2, 1.1, 0.3, 1);
+    }
+    @starting-style {
+      .room-coffee[open] {
+        opacity: 0;
+        scale: 0.12;
+        translate: var(--from-x) var(--from-y);
+      }
+    }
+    .room-coffee::backdrop {
+      overflow: hidden;
+      overscroll-behavior: contain;
+      background: oklch(0.08 0.01 265 / 0.58);
+      opacity: 0;
+      transition-property: opacity, display, overlay;
+      transition-duration: 320ms;
+      transition-behavior: allow-discrete;
+    }
+    .room-coffee[open]::backdrop {
+      opacity: 1;
+    }
+    @starting-style {
+      .room-coffee[open]::backdrop {
+        opacity: 0;
+      }
+    }
+
+    .coffee {
+      position: relative;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 280px;
+      gap: 28px;
+      padding: 28px;
+    }
+    .coffee-close {
+      position: absolute;
+      inset-block-start: 10px;
+      inset-inline-end: 10px;
+    }
+
+    /* ── 左边:现冲的一杯 ── */
+    .coffee-bar {
+      display: flex;
+      flex-direction: column;
+      min-inline-size: 0;
+    }
+    .coffee-bar h2 {
+      font-size: 24px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      line-height: 1.25;
+      text-wrap: balance;
+    }
+    .coffee-bar header p {
+      margin-block-start: 6px;
+      color: var(--soft);
+      text-wrap: pretty;
+    }
+    .coffee-bar header a {
+      color: var(--ink);
+      text-decoration: underline;
+      text-decoration-color: oklch(1 0 0 / 0.3);
+      text-underline-offset: 3px;
+      white-space: nowrap;
+    }
+    .coffee-bar header a:hover {
+      text-decoration-color: currentColor;
+    }
+    .coffee-mug {
+      flex: 1;
+      inline-size: 100%;
+      min-block-size: 0;
+      margin-block: 24px 18px;
+      overflow: visible;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .coffee-shadow {
+      fill: oklch(0.08 0.02 40 / 0.55);
+    }
+    .coffee-mug :is(.coffee-handle-ink, .coffee-handle, .coffee-handle-light, .coffee-stream, .coffee-swirl, .coffee-steam path) {
+      fill: none;
+    }
+    .coffee-handle-ink {
+      stroke: #0b0c10;
+      stroke-width: 21;
+    }
+    .coffee-handle {
+      stroke: #2c313c;
+      stroke-width: 15;
+    }
+    .coffee-handle-light {
+      stroke: var(--lamp);
+      stroke-width: 3.5;
+    }
+    .coffee-body,
+    .coffee-rim {
+      stroke: #0b0c10;
+      stroke-width: 3.5;
+    }
+    .coffee-body {
+      fill: #2c313c;
+    }
+    .coffee-neon {
+      fill: var(--neon);
+      opacity: 0.75;
+    }
+    .coffee-shade {
+      fill: #20242d;
+    }
+    .coffee-lamp {
+      fill: var(--lamp);
+      opacity: 0.85;
+    }
+    .coffee-rim {
+      fill: #454c5b;
+    }
+    .coffee-inside {
+      fill: #0d0f14;
+    }
+    .coffee-mug {
+      --crema: #b9713a;
+      --liquid: #3a1c0e;
+      --pour: #5d3018;
+    }
+    .coffee-mug[data-drink="espresso"] {
+      --crema: #d08a45;
+      --liquid: #8a4a20;
+    }
+    .coffee-mug[data-drink="latte"] {
+      --crema: #c68a5a;
+      --liquid: #a5683c;
+      --pour: #9a6440;
+    }
+    .coffee-crema {
+      fill: var(--crema);
+    }
+    .coffee-liquid {
+      fill: var(--liquid);
+    }
+    .coffee-art {
+      fill: #fbeedb;
+    }
+    .coffee-glint {
+      fill: oklch(0.9 0.05 70 / 0.75);
+    }
+    .coffee-swirl {
+      stroke: #d9964f;
+      stroke-width: 3;
+    }
+    .coffee-stream {
+      stroke: var(--pour);
+      stroke-width: 7;
+      stroke-dasharray: 110;
+      stroke-dashoffset: -110;
+      animation: coffee-stream 1.25s 0.5s both cubic-bezier(0.4, 0, 0.6, 1);
+    }
+    .coffee-surface {
+      animation: coffee-rise 1.15s 0.68s both cubic-bezier(0.3, 0.2, 0.3, 1);
+    }
+    .coffee-art,
+    .coffee-swirl,
+    .coffee-glint {
+      transform-box: fill-box;
+      transform-origin: 50% 60%;
+      animation: coffee-bloom 520ms 1.7s both cubic-bezier(0.2, 1.3, 0.4, 1);
+    }
+    .coffee-steam {
+      opacity: 0.55;
+      filter: blur(3px);
+      animation: coffee-appear 900ms 1.6s backwards;
+    }
+    .coffee-steam path {
+      stroke: oklch(0.93 0.02 70);
+      stroke-width: 7;
+      opacity: 0.45;
+      animation: coffee-steam 3.6s infinite ease-in-out;
+    }
+    .coffee-steam path:nth-child(2) {
+      animation-delay: -1.3s;
+    }
+    .coffee-steam path:nth-child(3) {
+      animation-delay: -2.4s;
+    }
+
+    .coffee-menu {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 4px;
+      padding: 4px;
+      border-radius: 14px;
+      background: oklch(0 0 0 / 0.32);
+    }
+    .coffee-menu label {
+      position: relative;
+      display: grid;
+      justify-items: center;
+      align-content: center;
+      gap: 1px;
+      min-block-size: 54px;
+      padding: 6px 4px;
+      border-radius: 10px;
+      color: var(--soft);
+      text-align: center;
+      cursor: pointer;
+      transition:
+        color 140ms,
+        background-color 140ms;
+    }
+    .coffee-menu input {
+      position: absolute;
+      inset: 0;
+      margin: 0;
+      opacity: 0;
+      cursor: inherit;
+    }
+    .coffee-menu strong {
+      font-family: var(--font-mono);
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .coffee-menu label:hover {
+      color: var(--ink);
+    }
+    .coffee-menu label:has(:checked) {
+      color: #21160f;
+      background: var(--lamp);
+    }
+    .coffee-menu label:has(:checked) strong {
+      color: inherit;
+    }
+    .coffee-menu label:has(:focus-visible) {
+      outline: 2px solid var(--accent-blue);
+      outline-offset: 2px;
+    }
+    .coffee-menu:disabled label {
+      cursor: default;
+    }
+
+    /* ── 右边:出票口与小票 ── */
+    .coffee-printer {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding-block-start: 26px;
+    }
+    .coffee-printer::before {
+      content: "";
+      inline-size: 100%;
+      block-size: 12px;
+      border-radius: 6px;
+      background: linear-gradient(#050608 40%, #2b303b);
+      box-shadow: 0 0 0 1px oklch(1 0 0 / 0.08);
+    }
+    .coffee-feed {
+      inline-size: calc(100% - 20px);
+      margin-block-start: -6px;
+      padding-block-end: 18px;
+      overflow: hidden;
+      filter: drop-shadow(0 10px 14px oklch(0 0 0 / 0.42));
+    }
+    .coffee-slip {
+      padding: 22px 20px 26px;
+      color: var(--slip-ink);
+      background: linear-gradient(oklch(0 0 0 / 0.28), transparent 14px), var(--slip);
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+      /* 撕纸刀留下的锯齿边 */
+      mask: conic-gradient(from -45deg at bottom, #0000, #000 1deg 89deg, #0000 90deg) 50% 100% / 12px 100%;
+      /* 热敏打印机一行一行往外吐 */
+      animation: coffee-print 1.1s 0.62s both steps(22, end);
+    }
+    .coffee-slip-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .coffee-slip-head strong {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .coffee-slip dl {
+      margin-block: 12px 16px;
+      padding-block: 10px;
+      border-block: 1px dashed oklch(0.3 0.03 50 / 0.45);
+    }
+    .coffee-slip dl > div {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .coffee-total {
+      margin-block-start: 4px;
+      font-size: 16px;
+      font-weight: 700;
+    }
+    .coffee-code {
+      position: relative;
+      display: grid;
+      place-items: center;
+      block-size: 176px;
+    }
+    .coffee-code > svg {
+      animation: coffee-reveal 620ms both steps(16, end);
+    }
+    .coffee-blank {
+      inline-size: 176px;
+      block-size: 176px;
+      background: radial-gradient(circle, oklch(0.3 0.03 50 / 0.34) 2px, transparent 2.6px) 0 0 / 11px 11px;
+      animation: coffee-pulse 1.1s infinite alternate ease-in-out;
+    }
+    .coffee-error {
+      display: grid;
+      justify-items: center;
+      gap: 14px;
+      text-align: center;
+      line-height: 1.5;
+    }
+    .coffee-error button {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-block-size: var(--tap);
+      padding-inline: 14px;
+      border-radius: 9px;
+      color: var(--slip);
+      background: var(--slip-ink);
+    }
+    .coffee-status {
+      display: grid;
+      justify-items: center;
+      align-content: start;
+      min-block-size: 40px;
+      margin-block-start: 14px;
+      text-align: center;
+    }
+    .coffee-status strong {
+      font-weight: 700;
+    }
+    .coffee-status span {
+      color: oklch(0.3 0.03 50 / 0.78);
+    }
+    .coffee-stamp {
+      padding: 8px 20px;
+      border: 4px double currentColor;
+      border-radius: 10px;
+      color: #c22a22;
+      font-size: 34px;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      line-height: 1.2;
+      rotate: -13deg;
+      mix-blend-mode: multiply;
+      animation: coffee-stamp 380ms both cubic-bezier(0.3, 1.5, 0.5, 1);
+    }
+    .coffee-others {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-block-size: var(--tap);
+      padding-inline: 10px;
+      border-radius: 9px;
+      color: var(--soft);
+      transition: color 140ms;
+    }
+    .coffee-others:hover {
+      color: var(--ink);
+    }
+
+    @keyframes coffee-stream {
+      0% {
+        stroke-dashoffset: 110;
+      }
+      22%,
+      76% {
+        stroke-dashoffset: 0;
+      }
+      100% {
+        stroke-dashoffset: -110;
+      }
+    }
+    @keyframes coffee-rise {
+      from {
+        translate: 0 34px;
+      }
+    }
+    @keyframes coffee-bloom {
+      from {
+        opacity: 0;
+        scale: 0.3;
+      }
+    }
+    @keyframes coffee-appear {
+      from {
+        opacity: 0;
+      }
+    }
+    @keyframes coffee-steam {
+      0% {
+        opacity: 0;
+        transform: translateY(14px);
+      }
+      45% {
+        opacity: 0.8;
+      }
+      100% {
+        opacity: 0;
+        transform: translateY(-14px);
+      }
+    }
+    @keyframes coffee-print {
+      from {
+        translate: 0 -100%;
+      }
+    }
+    @keyframes coffee-reveal {
+      from {
+        clip-path: inset(0 0 100% 0);
+      }
+      to {
+        clip-path: inset(0);
+      }
+    }
+    @keyframes coffee-pulse {
+      from {
+        opacity: 0.4;
+      }
+    }
+    @keyframes coffee-stamp {
+      from {
+        opacity: 0;
+        scale: 2.4;
+      }
+    }
+
+    /* 窄屏:上面一杯,下面小票 */
+    @media (max-width: 640px) {
+      .coffee {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 10px;
+        padding: 20px 18px 12px;
+      }
+      .coffee-bar h2 {
+        padding-inline-end: var(--tap);
+        font-size: 21px;
+      }
+      .coffee-mug {
+        flex: none;
+        block-size: 116px;
+        margin-block: 18px 12px;
+      }
+      .coffee-printer {
+        padding-block-start: 6px;
+      }
+      .coffee-printer::before,
+      .coffee-feed {
+        max-inline-size: 300px;
+      }
+      .coffee-slip {
+        padding-block-start: 18px;
+      }
+      .coffee-slip dl {
+        margin-block: 8px 12px;
+        padding-block: 8px;
+      }
+    }
+
+    .room-coffee[data-still],
+    .room-coffee[data-still]::backdrop,
+    .room-coffee[data-still] * {
+      animation: none;
+      transition: none;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .room-coffee,
+      .room-coffee::backdrop {
+        transition: none;
+      }
+    }
+    @media (forced-colors: active) {
+      .room-coffee {
+        border: 1px solid CanvasText;
+      }
+      .coffee-code,
+      .coffee-menu label:has(:checked) {
+        forced-color-adjust: none;
+      }
+      .coffee-code {
+        background: var(--slip);
+      }
+    }
+  }
+</style>

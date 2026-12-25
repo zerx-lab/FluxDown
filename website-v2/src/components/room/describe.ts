@@ -123,9 +123,10 @@ export function describe(target: RoomTarget, frame: RoomFrame, data: RoomPayload
       return { title: t.cat[now.cat] };
     case "plant":
       return { title: t.plant[now.plant] };
+    case "cups":
+      return { title: t.coffee.invite };
     case "runs":
     case "board":
-    case "cups":
     case "bin":
     case "release": {
       const value = legendValue(target.kind, data, frame, lang);

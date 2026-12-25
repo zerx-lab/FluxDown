@@ -10,6 +10,7 @@ import { href } from "@/i18n/routing";
 import { withBase } from "@/lib/base";
 import { ROOM_WINDOW_DAYS, roomAt, windowStart, type RoomFrame, type RoomPayload, type RoomTarget } from "@/lib/room";
 import { intlLocale, timeAgo } from "@/components/community/shared";
+import CoffeeOrder from "./CoffeeOrder";
 import RoomPanel from "./RoomPanel";
 import { describe, describeReason, issueMeta } from "./describe";
 import type { CatDoing } from "./engine/cat";
@@ -45,7 +46,7 @@ const SHEET = "(max-width: 680px)";
 const KEYBOARD_MIN = 120;
 
 /** 点了会出卡片(有 GitHub 链接)的东西;其余只在屋里起作用 */
-const LINKED: ReadonlySet<RoomTarget["kind"]> = new Set(["issue", "pr", "person", "runs", "board", "cups", "bin", "release"]);
+const LINKED: ReadonlySet<RoomTarget["kind"]> = new Set(["issue", "pr", "person", "runs", "board", "bin", "release"]);
 
 const DOCK = ["room", "him", "seat", "window", "floor", "shelf", "cat"] as const satisfies readonly SpotName[];
 const ARRANGEMENTS: readonly Arrangement[] = ["scatter", "stack", "storm"];
@@ -92,6 +93,8 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
   const [line, setLine] = useState("");
   const [cat, setCat] = useState<CatDoing>("idle");
   const [plant, setPlant] = useState<PlantState>("thirsty");
+  /** 请他喝咖啡的弹窗;`from` 是被点到的杯子在窗口里的位置 */
+  const [coffee, setCoffee] = useState<{ open: boolean; from: { x: number; y: number } | null }>({ open: false, from: null });
   const [arrangement, setArrangement] = useState<Arrangement>("scatter");
   const [thrown, setThrown] = useState<ThrowResult | null>(null);
   /** 上次取到数据的时刻 */
@@ -177,6 +180,8 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
     key: (event) => {
       // 输入法里按 Esc 是取消选字
       if (isImeKey(event)) return;
+      // 弹窗开着时按键都归它,Esc 由浏览器用来关掉它
+      if (coffee.open) return;
       // Esc:先放下手里的东西,再收起抽屉,最后走回屋子中间
       if (event.key === "Escape") {
         // 这一下由浏览器用来收起弹出的选项
@@ -199,6 +204,11 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
       setHint((previous) => (previous === "look" ? null : previous));
       if (target?.kind === "boombox") {
         toggleSound(!sound);
+        return;
+      }
+      if (target?.kind === "cups") {
+        setSelected(null);
+        setCoffee({ open: true, from: stage.current?.locate(target) ?? null });
         return;
       }
       if (target?.kind === "dev") speak();
@@ -651,6 +661,25 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
         )}
       </div>
 
+      {data && frame && (
+        <CoffeeOrder
+          lang={lang}
+          open={coffee.open}
+          from={coffee.from}
+          still={paused}
+          commits={frame.commitsToday}
+          commitsUrl={`${data.repo.url}/commits`}
+          onClose={(paid) => {
+            setCoffee((previous) => ({ ...previous, open: false }));
+            canvas.current?.focus({ preventScroll: true });
+            if (!paid) return;
+            // 喝到咖啡,抬头道声谢
+            stage.current?.greet();
+            setLine(t.coffee.said);
+            setSelected({ kind: "dev" });
+          }}
+        />
+      )}
       {panel && data && frame && <RoomPanel lang={lang} data={data} frame={frame} onPoint={setHover} onVisit={ready ? visit : null} onClose={closePanel} />}
     </div>
   );

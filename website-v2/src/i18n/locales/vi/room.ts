@@ -128,6 +128,22 @@ export default {
     drinking: "Glug, glug",
     full: "Much better",
   },
+  coffee: {
+    invite: "Buy him a coffee",
+    tally: (commits: number, cups: number) =>
+      commits === 0 ? "No commits yet. This might be the cup that does it." : `${commits === 1 ? "1 commit" : `${commits} commits`} in, ${cups === 1 ? "1 cup" : `${cups} cups`} down.`,
+    commits: "See the commits",
+    pick: "Pick a cup",
+    drinks: { espresso: "Espresso", latte: "Latte", filter: "Pour-over" },
+    slip: "Night shift",
+    total: "Total",
+    printing: "Printing",
+    scan: "Scan with WeChat",
+    stamp: "PAID",
+    thanks: "Thank you. This one is on you.",
+    said: "Thanks for the coffee. One more bug tonight.",
+    others: "Other ways to sponsor",
+  },
   card: {
     issue: (when: string, comments: number) => (comments === 0 ? `Opened ${when}` : `Opened ${when} · ${comments} comments`),
     pr: (author: string, lines: string) => `By ${author} · ${lines} lines`,

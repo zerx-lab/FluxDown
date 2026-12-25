@@ -302,6 +302,13 @@ export class Stage {
     this.invalidate();
   }
 
+  /** 目标在窗口里的位置;不在画面里时为 null。 */
+  locate(target: RoomTarget): { x: number; y: number } | null {
+    if (!this.inView(target)) return null;
+    const { left, top } = this.options.canvas.getBoundingClientRect();
+    return { x: left + (this.projected.x * 0.5 + 0.5) * this.view.w, y: top + (0.5 - this.projected.y * 0.5) * this.view.h };
+  }
+
   /** 从清单里点名看一样东西:先走到看得见它的地方,再和在画面上点它一样。 */
   visit(target: RoomTarget): void {
     const spot = SEEN_FROM[target.kind];
@@ -585,6 +592,10 @@ export class Stage {
       case "plant":
         if (this.eye.spot !== "plant") this.go("plant");
         world.water(this.eye.destination, this.eye.travelling ? ARRIVE : 0, this.still);
+        break;
+      case "cups":
+        world.serve();
+        options.onSelect(target);
         break;
       case "cat":
         world.greetCat();
