@@ -17,18 +17,16 @@ export interface SettingsTabDef {
 }
 
 /**
- * 一个设置分类页：标题 + 描述 + 可选子 Tab（≥2 个 Tab 才显示）+ 内容。
+ * 一个设置分类页：标题 + 可选子 Tab（≥2 个 Tab 才显示，对应 GPUI 的主页面与子页）+ 内容。
  * 写回失败 / 连接只读时顶部显示提示条。
  */
 export function SettingsPage({
   title,
-  description,
   tabs,
   initialTabId,
   children,
 }: {
   title: string
-  description: string
   tabs?: readonly SettingsTabDef[]
   /** 首次显示的子 Tab（深链接进入时指定）；缺省为第一个。 */
   initialTabId?: string
@@ -48,10 +46,7 @@ export function SettingsPage({
   return (
     <div className="flex min-h-full flex-col bg-surface">
       <header className="sticky top-0 z-10 flex flex-col gap-3 border-b border-hairline bg-surface px-4 pt-4 pb-3 desktop:px-7">
-        <div className="flex min-w-0 flex-col gap-0.5">
-          {mobile ? null : <h1 className="truncate text-title font-semibold text-foreground">{title}</h1>}
-          <p className="text-xs text-muted-foreground">{description}</p>
-        </div>
+        {mobile ? null : <h1 className="truncate text-title font-semibold text-foreground">{title}</h1>}
         {tabs && tabs.length > 1 ? (
           <SegmentedTabs items={tabs.map((tab) => ({ value: tab.id, label: tab.label }))} value={activeTab?.id ?? ''} onValueChange={setTabId} className="self-start" />
         ) : null}
@@ -186,7 +181,7 @@ export function SettingsRow({
   title: ReactNode
   description?: ReactNode
   /** 标题旁信息图标，点击展开长说明。 */
-  help?: string
+  help?: string | undefined
   children?: ReactNode
   /** 行下方附加区（随值动态出现的提示等），与本行同属一格。 */
   footer?: ReactNode

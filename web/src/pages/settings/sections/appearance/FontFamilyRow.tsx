@@ -47,13 +47,13 @@ export function FontFamilyRow() {
   }
 
   return (
-    <SettingsRow title={t('fontFamily')} description={t('fontFamilyHint')} vertical>
+    <SettingsRow title={t('setFontFamily')} description={t('fontFamilyHint')} vertical>
       <div className="flex w-full flex-col gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <DropdownField
             value={family ? `family:${family}` : 'default'}
             options={options}
-            aria-label={t('fontFamily')}
+            aria-label={t('setFontFamily')}
             onValueChange={(value) => select(value === 'default' ? '' : value.slice('family:'.length))}
           />
           <Button disabled={!available} loading={loading} onClick={refresh}>

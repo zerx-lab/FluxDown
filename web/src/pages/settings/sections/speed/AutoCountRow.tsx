@@ -6,7 +6,7 @@ import {
   DropdownField,
   NumberField,
   SettingsRow,
-  optionalText,
+  settingText,
   setDaemonNumber,
   useDaemonNumber,
   useSettingsReadOnly,
@@ -15,14 +15,12 @@ import { daemonSyncKey } from '../../../../lib/settingsCatalog'
 
 export function AutoCountRow({
   configKey,
-  titleKey,
-  descKey,
+  name,
   customDefault,
   footer,
 }: {
   configKey: 'default_segments' | 'cdn_max_nodes'
-  titleKey: string
-  descKey: string
+  name: string
   customDefault: number
   footer?: (value: number) => ReactNode
 }) {
@@ -31,10 +29,11 @@ export function AutoCountRow({
   const readOnly = useSettingsReadOnly()
   const [lastCustom, setLastCustom] = useState(customDefault)
   const field = daemonConfigField(configKey)
-  const title = t(titleKey)
+  const text = settingText(t, name)
+  const { title } = text
   const auto = value === 0
   return (
-    <SettingsRow title={title} description={optionalText(t, descKey)} footer={footer?.(value)} syncKey={daemonSyncKey(configKey)}>
+    <SettingsRow {...text} footer={footer?.(value)} syncKey={daemonSyncKey(configKey)}>
       <div className="flex w-full flex-wrap items-center gap-2 desktop:w-auto desktop:justify-end">
         <DropdownField
           value={auto ? 'auto' : 'custom'}

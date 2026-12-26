@@ -126,6 +126,16 @@ interface EditorState {
   isNew: boolean
 }
 
+/** 卡片内两张名单各自的标题与说明。 */
+function ListHeader({ title, description }: { title: string; description: string }) {
+  return (
+    <div className="flex flex-col gap-0.5 px-2 pb-1">
+      <span className="text-sm text-foreground">{title}</span>
+      <span className="text-xs text-muted-foreground">{description}</span>
+    </div>
+  )
+}
+
 /** 云端规则列表每次展开的条数。 */
 const CLOUD_RULES_PAGE = 10
 
@@ -154,8 +164,12 @@ export function ClientRulesSection({ data, disabled }: { data: BtGuardStateDto |
 
   return (
     <>
-      <SettingsSection title={t('btGuardClientRules')} subtitle={t('btGuardClientRulesDesc')}>
+      <SettingsSection title={t('setSecGuardClients')}>
         <SettingsCustomRow className={off ? 'flex flex-col gap-1 px-2 py-2 opacity-60' : 'flex flex-col gap-1 px-2 py-2'}>
+          <ListHeader
+            title={t('setBtGuardClientRules')}
+            description={fingerprint === 'off' ? t('setNeedsNot', { name: t('setBtGuardRuleFingerprint') }) : t('setBtGuardClientRulesDesc')}
+          />
           {list.length === 0 ? (
             <EmptyState icon={Fingerprint} title={t('btGuardClientRulesEmpty')} />
           ) : (
@@ -178,15 +192,10 @@ export function ClientRulesSection({ data, disabled }: { data: BtGuardStateDto |
             </Button>
           </div>
         </SettingsCustomRow>
-      </SettingsSection>
-      {cloudRules.length > 0 ? (
-        <SettingsSection title={t('btGuardCloudRules')} subtitle={t('btGuardCloudRulesDesc')}>
-          {cloudInactive ? (
-            <SettingsCustomRow>
-              <span className="text-xs text-warning">{t('btGuardCloudRulesInactive')}</span>
-            </SettingsCustomRow>
-          ) : null}
+        {cloudRules.length > 0 ? (
           <SettingsCustomRow className={off || cloudInactive ? 'flex flex-col gap-1 px-2 py-2 opacity-60' : 'flex flex-col gap-1 px-2 py-2'}>
+            <ListHeader title={t('setBtGuardCloudRules')} description={t('setBtGuardCloudRulesDesc')} />
+            {cloudInactive ? <span className="px-2 text-xs text-warning">{t('btGuardCloudRulesInactive')}</span> : null}
             {cloudRules.slice(0, cloudShown).map((rule) => (
               <div key={rule.id} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md px-2 py-1.5">
                 <RuleSummary rule={rule} />
@@ -201,8 +210,8 @@ export function ClientRulesSection({ data, disabled }: { data: BtGuardStateDto |
               </div>
             ) : null}
           </SettingsCustomRow>
-        </SettingsSection>
-      ) : null}
+        ) : null}
+      </SettingsSection>
       {editor ? <ClientRuleDialog key={editor.serial} rule={editor.rule} isNew={editor.isNew} onClose={() => setEditor(null)} /> : null}
     </>
   )

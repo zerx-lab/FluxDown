@@ -4,7 +4,7 @@ import { copyText } from '../../../../lib/copy'
 import { rpc, rpcStore } from '../../../../lib/rpc'
 import { rpcErrorText } from '../../../../lib/rpcErrorText'
 import { Button, Textarea, toast } from '../../../../ui'
-import { useSettingsReadOnly } from '../../kit'
+import { SettingsCustomRow, useSettingsReadOnly } from '../../kit'
 
 export function Aria2OptionsEditor() {
   const t = useT()
@@ -57,7 +57,7 @@ export function Aria2OptionsEditor() {
       setText(preview.text)
       setDefaults(preview.defaults)
       setRevision(snapshot.revision)
-      toast.key('aria2AdvancedSaved', 'success')
+      toast.key('setAria2Saved', 'success')
     } catch (failure) {
       setError(rpcErrorText(failure, t))
     } finally {
@@ -68,19 +68,15 @@ export function Aria2OptionsEditor() {
   const exportDraft = () => copyText(text)
 
   return (
-    <div className="space-y-2 rounded-md border border-border p-3">
-      <div className="text-sm font-medium">{t('aria2AdvancedTitle')}</div>
-      <p className="text-xs text-muted-foreground">{t('aria2AdvancedDescription')}</p>
-      <p className="text-xs text-muted-foreground">{t('aria2AdvancedPriority')}</p>
-      <p className="text-xs text-muted-foreground">{t('aria2AdvancedRestart')}</p>
-      <Button loading={busy} disabled={busy || readOnly} onClick={() => void reload()}>{t('aria2AdvancedReload')}</Button>
-      <Textarea disabled={busy || readOnly} value={text} onChange={(event) => setText(event.target.value)} rows={12} className="font-mono text-xs" aria-label={t('aria2AdvancedTitle')} />
+    <SettingsCustomRow className="space-y-2">
+      <Textarea disabled={busy || readOnly} value={text} onChange={(event) => setText(event.target.value)} rows={12} className="font-mono text-xs" aria-label={t('setSubAria2')} />
       <div className="flex flex-wrap gap-2">
-        <Button disabled={busy || readOnly || revision === undefined} variant="primary" onClick={() => void apply()}>{t('aria2AdvancedApply')}</Button>
-        <Button disabled={busy || readOnly || revision === undefined} onClick={() => setText(defaults)}>{t('aria2AdvancedDefaults')}</Button>
-        <Button disabled={busy || revision === undefined} onClick={exportDraft}>{t('aria2AdvancedExport')}</Button>
+        <Button disabled={busy || readOnly || revision === undefined} variant="primary" onClick={() => void apply()}>{t('setApply')}</Button>
+        <Button disabled={busy || readOnly || revision === undefined} onClick={() => setText(defaults)}>{t('setAria2Defaults')}</Button>
+        <Button disabled={busy || revision === undefined} onClick={exportDraft}>{t('setAria2Copy')}</Button>
+        <Button loading={busy} disabled={busy || readOnly} onClick={() => void reload()}>{t('setAria2Reload')}</Button>
       </div>
       {error ? <div role="alert" className="text-sm text-destructive">{error}</div> : null}
-    </div>
+    </SettingsCustomRow>
   )
 }

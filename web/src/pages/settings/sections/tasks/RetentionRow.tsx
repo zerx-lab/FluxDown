@@ -5,7 +5,7 @@ import {
   DropdownField,
   NumberField,
   SettingsRow,
-  optionalText,
+  settingText,
   setDaemonNumber,
   useDaemonNumber,
   useSettingsReadOnly,
@@ -23,10 +23,11 @@ export function RetentionRow() {
   // 会话内「自定义模式」标记：值恰好等于预设时仍留在自定义态，避免输入中途控件切换。
   const [customFlag, setCustomFlag] = useState(false)
   const max = daemonConfigField(KEY)?.max ?? 3650
-  const title = t('completedRecordRetention')
+  const text = settingText(t, 'CompletedRecordRetention')
+  const { title } = text
   const mode = retentionModeId(value, customFlag)
   return (
-    <SettingsRow title={title} description={optionalText(t, 'completedRecordRetentionDesc')} syncKey={daemonSyncKey(KEY)}>
+    <SettingsRow {...text} syncKey={daemonSyncKey(KEY)}>
       <div className="flex w-full flex-wrap items-center gap-2 desktop:w-auto desktop:justify-end">
         <DropdownField
           value={mode}

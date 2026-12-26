@@ -1,61 +1,131 @@
-// BitTorrent：常规（开关 + 新任务默认）、连接（监听 / 传输 / 来源 / 上限 / I2P）、Tracker（列表 + 订阅 + 汇报策略）、
-// 做种、防吸血（设置 / 封禁名单 / 事件日志）（GPUI `sections/bt.rs`）。
+// BitTorrent（crates/settings/src/sections/bt.rs）：主页面为总开关、下载默认值与做种；停止条件、端口与传输、
+// Tracker 与节点、I2P 与防吸血的三页各为一个子页。总开关关闭时只留主页面的开关。
 
 import { useT } from '../../../../i18n'
-import { Tooltip } from '../../../../ui'
 import { daemonConfigField } from '../../../../lib/rpc'
+import { daemonSyncKey } from '../../../../lib/settingsCatalog'
+import { Switch, Tooltip } from '../../../../ui'
 import {
   DaemonEnumRow,
   DaemonNumberRow,
   DaemonSwitchRow,
+  DaemonTextRow,
   DropdownField,
   NumberField,
   SettingsPage,
   SettingsRow,
   SettingsSection,
-  DaemonTextRow,
   camel,
   setDaemon,
+  setDaemonBool,
   setDaemonNumber,
+  settingText,
   useDaemonBool,
   useDaemonNumber,
   useDaemonValue,
 } from '../../kit'
-import { daemonSyncKey } from '../../../../lib/settingsCatalog'
 import { ListEditorRow, SubscriptionStatusRow } from '../subscription'
-import { portMappingSegments, portSegmentText } from './portStatus'
-import { usePortStatus } from './usePortStatus'
 import { GuardBansTab } from './guard/GuardBans'
 import { GuardEventsTab } from './guard/GuardEvents'
-import { GuardSettingsTab } from './guard/GuardSettings'
+import { GuardSettingsTab, GuardSourcesSections } from './guard/GuardSettings'
+import { portMappingSegments, portSegmentText } from './portStatus'
+import { usePortStatus } from './usePortStatus'
 
-function BasicTab({ btEnabled }: { btEnabled: boolean }) {
+/** 总开关；说明位置显示实际监听端口（会话未运行时取配置的起始端口）。 */
+function EnableRow() {
+  const t = useT()
+  const text = settingText(t, 'BtEnabled')
+  const enabled = useDaemonBool('bt_enabled')
+  const status = usePortStatus()
+  const configured = useDaemonNumber('bt_port_start')
+  const port = status?.running && status.listenPort ? status.listenPort : configured
+  return (
+    <SettingsRow title={text.title} description={t('setBtListeningOn', { port })} help={text.help} compact syncKey={daemonSyncKey('bt_enabled')}>
+      <Switch checked={enabled} onCheckedChange={(next) => setDaemonBool('bt_enabled', next)} aria-label={text.title} />
+    </SettingsRow>
+  )
+}
+
+function MainSections({ btEnabled, seedEnabled }: { btEnabled: boolean; seedEnabled: boolean }) {
   const t = useT()
   return (
     <>
-      <SettingsSection title={t('settingsTabGeneral')}>
-        <DaemonSwitchRow configKey="bt_enabled" titleKey="btEnabled" descKey="btEnabledDesc" />
+      <SettingsSection>
+        <EnableRow />
       </SettingsSection>
       {btEnabled ? (
-        <SettingsSection title={t('btNewTasksSection')}>
-          <DaemonEnumRow configKey="bt_piece_order" titleKey="btPieceOrder" descKey="btPieceOrderDesc" labelPrefix="btPieceOrder" />
-          <DaemonSwitchRow
-            configKey="bt_first_last_pieces_first"
-            titleKey="btFirstLastPiecesFirstDefault"
-            descKey="btFirstLastPiecesFirstDefaultDesc"
-          />
-          <DaemonSwitchRow
-            configKey="bt_selection_auto_default"
-            titleKey="btSelectionAutoDefault"
-            descKey="btSelectionAutoDefaultDesc"
-          />
-        </SettingsSection>
+        <>
+          <SettingsSection title={t('setSecBtDownload')}>
+            <DaemonEnumRow
+              configKey="bt_piece_order"
+              name="BtPieceOrder"
+              labels={{ rarest: t('setOptPieceRarest'), sequential: t('setOptPieceSequential') }}
+            />
+            <DaemonSwitchRow configKey="bt_first_last_pieces_first" name="BtFirstLastPiecesFirstDefault" />
+            <DaemonSwitchRow configKey="bt_selection_auto_default" name="BtSelectionAutoDefault" />
+          </SettingsSection>
+          <SettingsSection title={t('setSecSeeding')}>
+            <DaemonSwitchRow configKey="bt_seed_enabled" name="BtSeedEnabled" />
+            {seedEnabled ? <DaemonSwitchRow configKey="bt_auto_reseed" name="BtAutoReseed" /> : null}
+            {seedEnabled ? <DaemonNumberRow configKey="bt_seed_max_active" name="BtSeedMaxActive" /> : null}
+          </SettingsSection>
+        </>
       ) : null}
     </>
   )
 }
 
-/** Both readouts share one snapshot poll while the Connection tab is mounted. */
+/** 时长限制：数字 + 单位下拉同一行（GPUI `duration_control`）。 */
+function DurationRow({ valueKey, unitKey, name }: { valueKey: string; unitKey: string; name: string }) {
+  const t = useT()
+  const text = settingText(t, name)
+  const value = useDaemonNumber(valueKey)
+  const unit = useDaemonValue(unitKey)
+  const field = daemonConfigField(valueKey)
+  const unitOptions = (daemonConfigField(unitKey)?.options ?? []).map((option) => ({ value: option, label: t(`timeUnit${camel(option)}`) }))
+  return (
+    <SettingsRow {...text} syncKey={daemonSyncKey(valueKey)}>
+      <div className="flex items-center gap-2 mobile:w-full">
+        <NumberField
+          value={value}
+          {...(field?.min !== undefined ? { min: field.min } : {})}
+          {...(field?.max !== undefined ? { max: field.max } : {})}
+          aria-label={text.title}
+          onCommit={(next) => setDaemonNumber(valueKey, next)}
+        />
+        <DropdownField value={unit} options={unitOptions} aria-label={text.title} className="desktop:min-w-[88px] mobile:w-auto" onValueChange={(next) => setDaemon(unitKey, next)} />
+      </div>
+    </SettingsRow>
+  )
+}
+
+function StopSections() {
+  const t = useT()
+  return (
+    <>
+      <SettingsSection subtitle={t('setBtMaxConnectionsDesc')}>
+        <DaemonEnumRow
+          configKey="bt_seed_limit_operator"
+          name="BtSeedConditionsOperator"
+          labels={{ or: t('setOptMatchAny'), and: t('setOptMatchAll') }}
+        />
+        <DaemonNumberRow configKey="bt_seed_ratio_limit" name="BtSeedRatioLimit" step={0.1} unit={t('btSeedRatioUnit')} />
+        <DaemonNumberRow configKey="bt_seed_post_ratio_limit" name="BtSeedPostRatioLimit" step={0.1} unit={t('btSeedRatioUnit')} />
+        <DurationRow valueKey="bt_seed_time_limit_minutes" unitKey="bt_seed_time_limit_unit" name="BtSeedTimeLimit" />
+        <DurationRow valueKey="bt_seed_inactive_time_limit_minutes" unitKey="bt_seed_inactive_time_limit_unit" name="BtSeedInactiveTimeLimit" />
+      </SettingsSection>
+      <SettingsSection>
+        <DaemonEnumRow
+          configKey="bt_seed_then_action"
+          name="BtSeedThenAction"
+          labels={{ stop: t('setOptKeepTask'), delete: t('btSeedDeleteTask'), delete_files: t('btSeedDeleteTaskAndFiles') }}
+        />
+      </SettingsSection>
+    </>
+  )
+}
+
+/** 监听状态与端口映射共用一份状态轮询。 */
 function PortStatusRows({ upnp }: { upnp: boolean }) {
   const t = useT()
   const status = usePortStatus()
@@ -66,10 +136,10 @@ function PortStatusRows({ upnp }: { upnp: boolean }) {
   else listener = t('btListenerActive', { port: status.listenPort })
   return (
     <>
-      <SettingsRow title={t('btListenerStatus')} description={t('btReachabilityUnverified')} vertical>
+      <SettingsRow title={t('setBtListenerStatus')} description={t('btReachabilityUnverified')} vertical>
         <span className="text-xs text-muted-foreground">{listener}</span>
       </SettingsRow>
-      <DaemonSwitchRow configKey="bt_enable_upnp" titleKey="btEnableUpnp" descKey="btEnableUpnpDesc" />
+      <DaemonSwitchRow configKey="bt_enable_upnp" name="BtEnableUpnp" />
       {upnp ? <PortMappingRow segments={status ? portMappingSegments(status) : []} /> : null}
     </>
   )
@@ -78,7 +148,7 @@ function PortStatusRows({ upnp }: { upnp: boolean }) {
 function PortMappingRow({ segments }: { segments: ReturnType<typeof portMappingSegments> }) {
   const t = useT()
   return (
-    <SettingsRow title={t('btPortMappingStatus')} vertical>
+    <SettingsRow title={t('setBtPortMappingStatus')} vertical>
       <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5">
         {segments.map((segment, index) => {
           const { text, full } = portSegmentText(t, segment)
@@ -96,150 +166,67 @@ function PortMappingRow({ segments }: { segments: ReturnType<typeof portMappingS
   )
 }
 
-/** 连接：监听、传输、来源、连接上限、I2P。除「连接上限」外的改动都会重建 BT 会话，提示挂在第一组。 */
-function ConnectionTab() {
+function PortSections() {
   const t = useT()
   const upnp = useDaemonBool('bt_enable_upnp')
   const utp = useDaemonBool('bt_enable_utp')
-  const i2p = useDaemonBool('bt_i2p_enabled')
   return (
     <>
-      <SettingsSection title={t('btSectionListen')} subtitle={t('btSettingsRestartHint')}>
-        <DaemonNumberRow configKey="bt_port_start" titleKey="btListenPortStart" descKey="btListenPortDesc" />
-        <DaemonNumberRow configKey="bt_port_end" titleKey="btListenPortEnd" />
+      <SettingsSection title={t('setSecPort')} subtitle={t('setSecPortDesc')}>
+        <DaemonNumberRow configKey="bt_port_start" name="BtListenPortStart" />
+        <DaemonNumberRow configKey="bt_port_end" name="BtListenPortEnd" />
         <PortStatusRows upnp={upnp} />
       </SettingsSection>
-      <SettingsSection title={t('btSectionTransport')}>
-        <DaemonSwitchRow configKey="bt_enable_utp" titleKey="btEnableUtp" descKey="btEnableUtpDesc" />
-        {utp ? (
-          <DaemonEnumRow configKey="bt_utp_congestion" titleKey="btUtpCongestion" descKey="btUtpCongestionDesc" labelPrefix="btUtpCongestion" />
-        ) : null}
-        <DaemonEnumRow configKey="bt_mse_mode" titleKey="btMseMode" descKey="btMseModeDesc" labelPrefix="btMseMode" />
-        <DaemonNumberRow configKey="bt_upload_slots" titleKey="btUploadSlots" descKey="btUploadSlotsDesc" />
-      </SettingsSection>
-      <SettingsSection title={t('btSectionSources')}>
-        <DaemonSwitchRow configKey="bt_enable_dht" titleKey="btEnableDht" descKey="btEnableDhtDesc" />
-        <DaemonSwitchRow configKey="bt_enable_lsd" titleKey="btEnableLsd" descKey="btEnableLsdDesc" />
-        <DaemonSwitchRow configKey="bt_enable_webseed" titleKey="btEnableWebseed" descKey="btEnableWebseedDesc" />
-      </SettingsSection>
-      <SettingsSection title={t('btSectionLimits')}>
-        <DaemonNumberRow configKey="bt_max_connections" titleKey="btMaxConnections" descKey="btMaxConnectionsDesc" />
-        <DaemonNumberRow
-          configKey="bt_max_connections_per_torrent"
-          titleKey="btMaxConnectionsPerTorrent"
-          descKey="btMaxConnectionsPerTorrentDesc"
+      <SettingsSection title={t('setSecTransport')}>
+        <DaemonEnumRow
+          configKey="bt_mse_mode"
+          name="BtMseMode"
+          labels={{ disabled: t('setOptMseOff'), enabled: t('setOptMsePrefer'), forced: t('setOptMseRequire') }}
         />
+        <DaemonSwitchRow configKey="bt_enable_utp" name="BtEnableUtp" />
+        {utp ? <DaemonEnumRow configKey="bt_utp_congestion" name="BtUtpCongestion" labelPrefix="btUtpCongestion" /> : null}
       </SettingsSection>
-      <SettingsSection title={t('btSectionI2p')}>
-        <DaemonSwitchRow configKey="bt_i2p_enabled" titleKey="btI2pEnabled" descKey="btI2pEnabledDesc" />
-        {i2p ? (
-          <>
-            <DaemonTextRow configKey="bt_i2p_sam_host" titleKey="btI2pSamHost" />
-            <DaemonNumberRow configKey="bt_i2p_sam_port" titleKey="btI2pSamPort" />
-            <DaemonSwitchRow configKey="bt_i2p_mixed" titleKey="btI2pMixed" descKey="btI2pMixedDesc" />
-          </>
-        ) : null}
+      <SettingsSection title={t('setSecConnections')}>
+        <DaemonNumberRow configKey="bt_max_connections" name="BtMaxConnections" />
+        <DaemonNumberRow configKey="bt_max_connections_per_torrent" name="BtMaxConnectionsPerTorrent" />
+        <DaemonNumberRow configKey="bt_upload_slots" name="BtUploadSlots" />
       </SettingsSection>
     </>
   )
 }
 
-function TrackerTab() {
+function PeersSections() {
   const t = useT()
   const subEnabled = useDaemonBool('bt_tracker_sub_enabled')
   return (
     <>
-      <SettingsSection title={t('settingsTabTracker')}>
-        <ListEditorRow configKey="bt_custom_trackers" titleKey="btTrackerList" descKey="btTrackerListDesc" placeholderKey="btTrackerPlaceholder" format="lines" />
-        <DaemonSwitchRow configKey="bt_tracker_sub_enabled" titleKey="btTrackerSub" descKey="btTrackerSubDesc" />
-        <ListEditorRow
-          configKey="bt_tracker_sub_urls"
-          titleKey="btTrackerSubUrls"
-          descKey="btTrackerSubUrlsDesc"
-          placeholderKey="btTrackerSubPlaceholder"
-          format="lines"
-          disabled={!subEnabled}
-        />
-        <SubscriptionStatusRow kind="btTrackers" />
+      <SettingsSection title={t('setSecTracker')}>
+        <ListEditorRow configKey="bt_custom_trackers" titleKey="setBtTrackerList" descKey="setBtTrackerListDesc" placeholderKey="btTrackerPlaceholder" format="lines" />
+        <DaemonSwitchRow configKey="bt_tracker_sub_enabled" name="BtTrackerSub" />
+        {subEnabled ? (
+          <ListEditorRow configKey="bt_tracker_sub_urls" titleKey="setBtTrackerSubUrls" descKey="setBtTrackerSubUrlsDesc" placeholderKey="btTrackerSubPlaceholder" format="lines" />
+        ) : null}
+        {subEnabled ? <SubscriptionStatusRow kind="btTrackers" /> : null}
+        <DaemonSwitchRow configKey="bt_announce_all_tiers" name="BtAnnounceAllTiers" />
+        <DaemonSwitchRow configKey="bt_announce_all_trackers" name="BtAnnounceAllTrackers" />
       </SettingsSection>
-      <SettingsSection title={t('btSectionAnnounce')}>
-        <DaemonSwitchRow configKey="bt_announce_all_tiers" titleKey="btAnnounceAllTiers" descKey="btAnnounceAllTiersDesc" />
-        <DaemonSwitchRow configKey="bt_announce_all_trackers" titleKey="btAnnounceAllTrackers" descKey="btAnnounceAllTrackersDesc" />
+      <SettingsSection title={t('setSecFindPeers')}>
+        <DaemonSwitchRow configKey="bt_enable_dht" name="BtEnableDht" />
+        <DaemonSwitchRow configKey="bt_enable_lsd" name="BtEnableLsd" />
+        <DaemonSwitchRow configKey="bt_enable_webseed" name="BtEnableWebseed" />
       </SettingsSection>
     </>
   )
 }
 
-function ThenActionRow() {
-  const t = useT()
-  const value = useDaemonValue('bt_seed_then_action')
-  const options = [
-    { value: 'stop', label: t('btSeedStopSeeding') },
-    { value: 'delete', label: t('btSeedDeleteTask') },
-    { value: 'delete_files', label: t('btSeedDeleteTaskAndFiles') },
-  ]
-  const title = t('btSeedThenAction')
+function I2pSection() {
+  const i2p = useDaemonBool('bt_i2p_enabled')
   return (
-    <SettingsRow title={title} syncKey={daemonSyncKey('bt_seed_then_action')}>
-      <DropdownField value={value} options={options} aria-label={title} onValueChange={(next) => setDaemon('bt_seed_then_action', next)} />
-    </SettingsRow>
-  )
-}
-
-/** 时长限制：数字 + 单位下拉同一行（GPUI `duration_control`）。 */
-function DurationRow({ valueKey, unitKey, titleKey }: { valueKey: string; unitKey: string; titleKey: string }) {
-  const t = useT()
-  const title = t(titleKey)
-  const value = useDaemonNumber(valueKey)
-  const unit = useDaemonValue(unitKey)
-  const field = daemonConfigField(valueKey)
-  const unitOptions = (daemonConfigField(unitKey)?.options ?? []).map((option) => ({ value: option, label: t(`timeUnit${camel(option)}`) }))
-  return (
-    <SettingsRow title={title} syncKey={daemonSyncKey(valueKey)}>
-      <div className="flex items-center gap-2 mobile:w-full">
-        <NumberField
-          value={value}
-          {...(field?.min !== undefined ? { min: field.min } : {})}
-          {...(field?.max !== undefined ? { max: field.max } : {})}
-          aria-label={title}
-          onCommit={(next) => setDaemonNumber(valueKey, next)}
-        />
-        <DropdownField value={unit} options={unitOptions} aria-label={title} className="desktop:min-w-[88px] mobile:w-auto" onValueChange={(next) => setDaemon(unitKey, next)} />
-      </div>
-    </SettingsRow>
-  )
-}
-
-function SeedingTab() {
-  const t = useT()
-  const seedEnabled = useDaemonBool('bt_seed_enabled')
-  const operatorOptions = [
-    { value: 'or', label: t('btSeedOperatorOr') },
-    { value: 'and', label: t('btSeedOperatorAnd') },
-  ]
-  const operator = useDaemonValue('bt_seed_limit_operator')
-  return (
-    <SettingsSection title={t('settingsTabSeeding')}>
-      <DaemonSwitchRow configKey="bt_seed_enabled" titleKey="btSeedEnabled" descKey="btSeedEnabledDesc" />
-      {seedEnabled ? (
-        <>
-          <DaemonNumberRow configKey="bt_seed_max_active" titleKey="btSeedMaxActive" descKey="btSeedMaxActiveDesc" />
-          <DaemonSwitchRow configKey="bt_auto_reseed" titleKey="btAutoReseed" descKey="btAutoReseedDesc" />
-          <DaemonNumberRow configKey="bt_seed_ratio_limit" titleKey="btSeedRatioLimit" step={0.1} unit={t('btSeedRatioUnit')} />
-          <DaemonNumberRow configKey="bt_seed_post_ratio_limit" titleKey="btSeedPostRatioLimit" step={0.1} unit={t('btSeedRatioUnit')} />
-          <DurationRow valueKey="bt_seed_time_limit_minutes" unitKey="bt_seed_time_limit_unit" titleKey="btSeedTimeLimit" />
-          <DurationRow valueKey="bt_seed_inactive_time_limit_minutes" unitKey="bt_seed_inactive_time_limit_unit" titleKey="btSeedInactiveTimeLimit" />
-          <SettingsRow title={t('btSeedConditionsOperator')} syncKey={daemonSyncKey('bt_seed_limit_operator')}>
-            <DropdownField
-              value={operator}
-              options={operatorOptions}
-              aria-label={t('btSeedConditionsOperator')}
-              onValueChange={(next) => setDaemon('bt_seed_limit_operator', next)}
-            />
-          </SettingsRow>
-          <ThenActionRow />
-        </>
-      ) : null}
+    <SettingsSection>
+      <DaemonSwitchRow configKey="bt_i2p_enabled" name="BtI2pEnabled" />
+      {i2p ? <DaemonTextRow configKey="bt_i2p_sam_host" name="BtI2pSamHost" /> : null}
+      {i2p ? <DaemonNumberRow configKey="bt_i2p_sam_port" name="BtI2pSamPort" /> : null}
+      {i2p ? <DaemonSwitchRow configKey="bt_i2p_mixed" name="BtI2pMixed" /> : null}
     </SettingsSection>
   )
 }
@@ -247,24 +234,27 @@ function SeedingTab() {
 export function BtSettings() {
   const t = useT()
   const btEnabled = useDaemonBool('bt_enabled')
-  const tabs = [
-    { id: 'basic', label: t('settingsTabGeneral'), content: <BasicTab btEnabled={btEnabled} /> },
-  ]
+  const seedEnabled = useDaemonBool('bt_seed_enabled')
+  const tabs = [{ id: 'main', label: t('setPageBt'), content: <MainSections btEnabled={btEnabled} seedEnabled={seedEnabled} /> }]
   if (btEnabled) {
+    if (seedEnabled) tabs.push({ id: 'stop', label: t('setSubBtStop'), content: <StopSections /> })
     tabs.push(
-      { id: 'connection', label: t('settingsTabConnection'), content: <ConnectionTab /> },
-      { id: 'tracker', label: t('settingsTabTracker'), content: <TrackerTab /> },
-      { id: 'seeding', label: t('settingsTabSeeding'), content: <SeedingTab /> },
-      { id: 'guard', label: t('btGuardTab'), content: <GuardSettingsTab /> },
-      { id: 'guardBans', label: t('btGuardTabBans'), content: <GuardBansTab /> },
-      { id: 'guardEvents', label: t('btGuardTabEvents'), content: <GuardEventsTab /> },
+      { id: 'port', label: t('setSubBtPort'), content: <PortSections /> },
+      { id: 'peers', label: t('setSubBtPeers'), content: <PeersSections /> },
+      { id: 'i2p', label: t('setSubBtI2p'), content: <I2pSection /> },
+      { id: 'guard', label: t('setSubBtGuard'), content: <GuardSettingsTab /> },
+      {
+        id: 'bans',
+        label: t('setSubBtBans'),
+        content: (
+          <>
+            <GuardBansTab />
+            <GuardSourcesSections />
+          </>
+        ),
+      },
+      { id: 'events', label: t('setSubBtEvents'), content: <GuardEventsTab /> },
     )
   }
-  return (
-    <SettingsPage
-      title={t('settingsCatBt')}
-      description={t('settingsCatBtDesc')}
-      tabs={tabs}
-    />
-  )
+  return <SettingsPage title={t('setPageBt')} tabs={tabs} />
 }

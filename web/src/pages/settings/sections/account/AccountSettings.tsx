@@ -8,7 +8,9 @@ import { useAgent, useConnection } from '../../../../lib/rpc'
 import { maxOnlineDevices } from '../../../../lib/cloud-presence'
 import type { CloudDevice, LinkDeviceInfo, SyncStatusDto } from '../../../../lib/rpc'
 import { Button, Card } from '../../../../ui'
-import { SettingsPage } from '../../kit'
+import { SettingsPage, usePrefBoolean } from '../../kit'
+import { ReferralPanel } from '../referral/ReferralSettings'
+import { SHOW_REFERRAL_PREF } from '../referral/pref'
 import { CloudFeaturesCard } from './CloudFeaturesCard'
 import { DevicesCard } from './DevicesCard'
 import { PairedDevicesCard } from './PairedDevicesCard'
@@ -52,14 +54,19 @@ export function AccountSettings() {
   const sync = useAgent((snapshot) => snapshot.sync, NO_SYNC)
   const cloudConnection = useAgent((snapshot) => snapshot.cloudConnection, undefined)
   const disabled = useConnection().phase !== 'ready'
+  // GPUI `build_pages`：「推介有奖」子页 = 已登录 && 设备本地偏好开启。
+  const referral = usePrefBoolean(SHOW_REFERRAL_PREF, false) && Boolean(session)
 
-  return (
-    <SettingsPage title={t('settingsCatAccount')} description={t('settingsCatAccountDesc')}>
+  const account = (
+    <>
       {session ? <ProfileCard session={session} disabled={disabled} /> : <HeroCard disabled={disabled} />}
       {session ? <SecurityCard session={session} disabled={disabled} /> : null}
       {session ? <DevicesCard devices={devices} disabled={disabled} connection={cloudConnection} maxOnline={maxOnlineDevices(session.entitlements)} /> : null}
       <PairedDevicesCard devices={linked} disabled={disabled} />
       <CloudFeaturesCard loggedIn={session !== null} sync={sync} devices={devices} entitlements={session?.entitlements} disabled={disabled} connection={cloudConnection} />
-    </SettingsPage>
+    </>
   )
+  const tabs = [{ id: 'account', label: t('setPageAccount'), content: account }]
+  if (referral) tabs.push({ id: 'referral', label: t('setSubReferral'), content: <ReferralPanel /> })
+  return <SettingsPage title={t('setPageAccount')} tabs={tabs} />
 }

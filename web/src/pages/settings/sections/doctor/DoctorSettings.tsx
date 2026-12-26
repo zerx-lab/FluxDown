@@ -12,6 +12,7 @@ import { RpcError } from '../../../../lib/rpc'
 import { rpcErrorText } from '../../../../lib/rpcErrorText'
 import { Button, toast } from '../../../../ui'
 import { SettingsCustomRow, SettingsPage, SettingsSection, camel, useSettingsReadOnly } from '../../kit'
+import { LogsSection } from './LogsSection'
 
 const DESKTOP_ONLY_CHECKS: ReadonlySet<string> = new Set([
   'nmh_binary',
@@ -163,8 +164,8 @@ export function DoctorSettings() {
   const busy = disabled || running || repairingTag !== null
 
   return (
-    <SettingsPage title={t('settingsCatDoctor')} description={t('settingsCatDoctorDesc')}>
-      <SettingsSection title={t('doctorTitle')} subtitle={t('doctorDesc')}>
+    <SettingsPage title={t('setPageDoctor')}>
+      <SettingsSection title={t('setSecDiagnostics')} subtitle={t('doctorDesc')}>
         <SettingsCustomRow className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0 text-sm text-muted-foreground">
             <div>{summary}</div>
@@ -219,6 +220,7 @@ export function DoctorSettings() {
           </SettingsSection>
         </>
       ) : null}
+      <LogsSection />
     </SettingsPage>
   )
 }

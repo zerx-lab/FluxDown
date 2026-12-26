@@ -224,7 +224,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
 
   const openCategoryEditor = () => {
     onNavigate?.()
-    void navigate({ to: '/settings/$category', params: { category: 'general' } })
+    void navigate({ to: '/settings/$category', params: { category: 'files' }, search: { tab: 'categories' } })
   }
 
   const categoryMenu = (dto: CustomCategoryDto): MenuEntry[] => {

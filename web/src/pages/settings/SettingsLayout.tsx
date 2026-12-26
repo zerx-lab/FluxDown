@@ -4,47 +4,49 @@
 
 import { Link, Navigate, Outlet, useLocation, useNavigate, useParams } from '@tanstack/react-router'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
+import { Fragment } from 'react'
 import { useT } from '../../i18n'
 import { cn } from '../../lib/cn'
 import { TitleBarSlot } from '../../shell'
 import { Button, Icon, useIsMobile } from '../../ui'
-import { findSettingsCategory } from './categories'
-import { useVisibleCategories } from './useVisibleCategories'
+import { MOVED_CATEGORIES, SETTINGS_CATEGORIES, findSettingsCategory } from './categories'
 
 function CategoryList({ activeId }: { activeId: string | null }) {
   const t = useT()
-  const { categories } = useVisibleCategories()
   return (
     <ul className="flex flex-col gap-0.5 p-2">
-      {categories.map((category) => {
+      {SETTINGS_CATEGORIES.map((category, index) => {
         const active = category.id === activeId
+        const heading = category.groupKey !== SETTINGS_CATEGORIES[index - 1]?.groupKey ? category.groupKey : undefined
         return (
-          <li key={category.id}>
-            <Link
-              to="/settings/$category"
-              params={{ category: category.id }}
-              aria-current={active ? 'page' : undefined}
-              className={cn(
-                'flex h-nav-row items-center gap-2 rounded-[var(--fx-components-nav-item-radius)] px-2 text-sm text-foreground transition-colors hover:bg-nav-hover mobile:min-h-touch mobile:gap-3 mobile:px-3',
-                active && 'bg-nav-selected',
-              )}
-            >
-              <Icon icon={category.icon} className={cn('text-muted-foreground', active && 'text-nav-selected-icon')} />
-              <span className="min-w-0 flex-1 truncate">{t(category.labelKey)}</span>
-              <Icon icon={ChevronRight} className="text-text-tertiary desktop:hidden" />
-            </Link>
-          </li>
+          <Fragment key={category.id}>
+            {heading ? <li className="truncate px-2 pt-3 pb-1 text-caption font-medium text-text-tertiary mobile:px-3">{t(heading)}</li> : null}
+            <li>
+              <Link
+                to="/settings/$category"
+                params={{ category: category.id }}
+                aria-current={active ? 'page' : undefined}
+                className={cn(
+                  'flex h-nav-row items-center gap-2 rounded-[var(--fx-components-nav-item-radius)] px-2 text-sm text-foreground transition-colors hover:bg-nav-hover mobile:min-h-touch mobile:gap-3 mobile:px-3',
+                  active && 'bg-nav-selected',
+                )}
+              >
+                <Icon icon={category.icon} className={cn('text-muted-foreground', active && 'text-nav-selected-icon')} />
+                <span className="min-w-0 flex-1 truncate">{t(category.labelKey)}</span>
+                <Icon icon={ChevronRight} className="text-text-tertiary desktop:hidden" />
+              </Link>
+            </li>
+          </Fragment>
         )
       })}
     </ul>
   )
 }
 
-/** `/settings` 索引：桌面跳到第一个分类，移动端显示分类列表。 */
+/** `/settings` 索引：桌面跳到「通用」（GPUI `DEFAULT_PAGE`），移动端显示分类列表。 */
 export function SettingsIndex() {
   const mobile = useIsMobile()
-  const { categories } = useVisibleCategories()
-  if (!mobile) return <Navigate to="/settings/$category" params={{ category: categories[0]?.id ?? 'general' }} replace />
+  if (!mobile) return <Navigate to="/settings/$category" params={{ category: 'general' }} replace />
   return (
     <div className="h-full overflow-y-auto">
       <CategoryList activeId={null} />
@@ -86,13 +88,13 @@ export function SettingsLayout() {
   )
 }
 
-/** `/settings/$category`：渲染注册表里对应分类的组件；条件分类不满足时（含当前就在该页而条件失效）退回账户页。 */
+/** `/settings/$category`：渲染注册表里对应分类的组件；已撤销的分类 id 重定向到承接内容的分类。 */
 export function SettingsCategoryRoute() {
   const { category = '' } = useParams({ strict: false })
-  const { ready, categories } = useVisibleCategories()
+  const moved = MOVED_CATEGORIES[category]
+  if (moved) return <Navigate to="/settings/$category" params={{ category: moved }} replace />
   const entry = findSettingsCategory(category)
   if (!entry) return <Navigate to="/settings" replace />
-  if (!categories.includes(entry)) return ready ? <Navigate to="/settings/$category" params={{ category: 'account' }} replace /> : null
   const Content = entry.Component
   return <Content />
 }

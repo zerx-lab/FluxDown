@@ -1,4 +1,5 @@
-// 设置 › BT › 防吸血：总开关与状态、今日统计、检测规则、客户端规则、阈值、处置、豁免、云名单、过滤文件订阅、证据上报。
+// 防吸血（crates/settings/src/sections/bt_guard.rs）：`GuardSettingsTab` 是「检测与限制」子页（总开关与统计、
+// 检测规则、客户端规则、限制方式、检测范围）；`GuardSourcesSections` 是「封禁名单」子页下的名单来源与证据上报。
 
 import { useState } from 'react'
 import { byteUnit } from '../../../../../lib/fileSizeUnits'
@@ -6,25 +7,28 @@ import { useFileSizeUnits } from '../../../../../lib/useFileSizeUnits'
 import { useT } from '../../../../../i18n'
 import { cloudStatusKind, reportGate, reportSwitchDisabled } from '../../../../../lib/btGuard'
 import type { CloudStatusKind } from '../../../../../lib/btGuard'
-import type { BtGuardCloudStatusDto, BtGuardFilterSourceDto, BtGuardStateDto } from '../../../../../lib/rpc'
+import type { BtGuardCloudStatusDto, BtGuardFilterSourceDto } from '../../../../../lib/rpc'
 import { rpc } from '../../../../../lib/rpc'
 import { toastRpcError } from '../../../../../lib/rpcToast'
 import { formatBytes } from '../../../../downloads/model/task'
 import { Button, ConfirmFooter, Dialog, Switch } from '../../../../../ui'
-import { DaemonEnumRow, DaemonNumberRow, DaemonSwitchRow, SettingsCustomRow, SettingsRow, SettingsSection, setDaemonBool, useDaemonBool } from '../../../kit'
+import {
+  DaemonEnumRow,
+  DaemonNumberRow,
+  DaemonSwitchRow,
+  SettingsCustomRow,
+  SettingsRow,
+  SettingsSection,
+  setDaemonBool,
+  settingText,
+  useDaemonBool,
+  useDaemonValue,
+} from '../../../kit'
 import { ListEditorRow } from '../../subscription'
 import { formatUnix } from '../../subscription/listFormat'
 import { useGuardState, useLoggedIn } from './useGuard'
 import type { GuardStateResult } from './useGuard'
 import { ClientRulesSection } from './ClientRulesSection'
-
-const RULES = [
-  { key: 'bt_guard_rule_excessive', title: 'btGuardRuleExcessive', desc: 'btGuardRuleExcessiveDesc' },
-  { key: 'bt_guard_rule_rerequest', title: 'btGuardRuleRerequest', desc: 'btGuardRuleRerequestDesc' },
-  { key: 'bt_guard_rule_rewind', title: 'btGuardRuleRewind', desc: 'btGuardRuleRewindDesc' },
-  { key: 'bt_guard_rule_lag', title: 'btGuardRuleLag', desc: 'btGuardRuleLagDesc' },
-  { key: 'bt_guard_rule_fingerprint', title: 'btGuardRuleFingerprint', desc: 'btGuardRuleFingerprintDesc' },
-] as const
 
 function LoadFailed({ message, onReload }: { message: string; onReload: () => void }) {
   const t = useT()
@@ -40,16 +44,30 @@ function LoadFailed({ message, onReload }: { message: string; onReload: () => vo
   )
 }
 
+function StatCell({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex min-w-0 flex-col gap-0.5">
+      <span className="tabular text-title font-semibold text-foreground">{value}</span>
+      <span className="truncate text-xs text-muted-foreground">{label}</span>
+    </div>
+  )
+}
+
+/** 总开关、运行状态（含各层条目数与重载）和今日四项统计。 */
 function GeneralSection({ guard }: { guard: GuardStateResult }) {
   const t = useT()
+  const units = useFileSizeUnits()
   const { data, error, reload } = guard
   const enabled = useDaemonBool('bt_guard_enabled')
   const status = !enabled ? t('btGuardStatusDisabled') : data ? (data.sessionActive ? t('btGuardSessionOn') : t('btGuardSessionOff')) : t('btGuardLoading')
   return (
-    <SettingsSection title={t('btGuardSectionGeneral')}>
-      <DaemonSwitchRow configKey="bt_guard_enabled" titleKey="btGuardEnabled" descKey="btGuardEnabledDesc" />
+    <SettingsSection>
+      <DaemonSwitchRow configKey="bt_guard_enabled" name="BtGuardEnabled" />
       <SettingsCustomRow className="flex items-center justify-between gap-3">
-        <span className="min-w-0 flex-1 text-xs text-muted-foreground">{status}</span>
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="text-sm text-foreground">{status}</span>
+          {data !== null ? <span className="text-xs text-muted-foreground">{t('btGuardCountsSummary', { ...data.counts })}</span> : null}
+        </div>
         {data !== null ? (
           <Button
             variant="outline"
@@ -62,62 +80,43 @@ function GeneralSection({ guard }: { guard: GuardStateResult }) {
           </Button>
         ) : null}
       </SettingsCustomRow>
+      {data !== null ? (
+        <SettingsCustomRow>
+          <div className="grid grid-cols-2 gap-4 desktop:grid-cols-4">
+            <StatCell label={t('setStatObserved')} value={String(data.stats.todayObserved)} />
+            <StatCell label={t('setStatEnforced')} value={String(data.stats.todayEnforced)} />
+            <StatCell label={t('btGuardStatBlocked')} value={String(data.stats.todayBlockedConnections)} />
+            <StatCell label={t('setStatRefused')} value={formatBytes(data.stats.todayRefusedBytes, units)} />
+          </div>
+        </SettingsCustomRow>
+      ) : null}
       {error !== null && data === null ? <LoadFailed message={error} onReload={reload} /> : null}
     </SettingsSection>
   )
 }
 
-function StatCell({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="flex min-w-0 flex-col gap-0.5">
-      <span className="tabular text-title font-semibold text-foreground">{value}</span>
-      <span className="truncate text-xs text-muted-foreground">{label}</span>
-    </div>
-  )
-}
-
-function StatsSection({ data }: { data: BtGuardStateDto | null }) {
-  const units = useFileSizeUnits()
+function useRuleLabels() {
   const t = useT()
-  if (data === null) return null
-  const { stats, counts } = data
-  return (
-    <SettingsSection title={t('btGuardSectionStats')}>
-      <SettingsCustomRow>
-        <div className="grid grid-cols-2 gap-4 desktop:grid-cols-4">
-          <StatCell label={t('btGuardStatObserved')} value={String(stats.todayObserved)} />
-          <StatCell label={t('btGuardStatEnforced')} value={String(stats.todayEnforced)} />
-          <StatCell label={t('btGuardStatBlocked')} value={String(stats.todayBlockedConnections)} />
-          <StatCell label={t('btGuardStatRefusedBytes')} value={formatBytes(stats.todayRefusedBytes, units)} />
-        </div>
-      </SettingsCustomRow>
-      <SettingsCustomRow>
-        <span className="text-xs text-muted-foreground">{t('btGuardCountsSummary', { ...counts })}</span>
-      </SettingsCustomRow>
-    </SettingsSection>
-  )
+  return { off: t('btGuardModeOff'), observe: t('setOptRuleObserve'), enforce: t('setOptRuleEnforce') }
 }
 
+/** 阈值是对应规则的从属行：规则不为「关闭」时展开。 */
 function RulesSection({ disabled }: { disabled: boolean }) {
   const t = useT()
-  return (
-    <SettingsSection title={t('btGuardSectionRules')} subtitle={t('btGuardSectionRulesDesc')}>
-      {RULES.map((rule) => (
-        <DaemonEnumRow key={rule.key} configKey={rule.key} titleKey={rule.title} descKey={rule.desc} labelPrefix="btGuardMode" disabled={disabled} />
-      ))}
-    </SettingsSection>
-  )
-}
-
-function ThresholdsSection({ disabled }: { disabled: boolean }) {
   const units = useFileSizeUnits()
-  const t = useT()
+  const labels = useRuleLabels()
+  const excessive = useDaemonValue('bt_guard_rule_excessive').trim() !== 'off'
+  const rewind = useDaemonValue('bt_guard_rule_rewind').trim() !== 'off'
   return (
-    <SettingsSection title={t('btGuardSectionThresholds')}>
-      <DaemonNumberRow configKey="bt_guard_excess_ratio_pct" titleKey="btGuardExcessRatio" descKey="btGuardExcessRatioDesc" unit={t('btGuardUnitPercent')} disabled={disabled} />
-      <DaemonNumberRow configKey="bt_guard_min_torrent_mib" titleKey="btGuardMinTorrent" descKey="btGuardMinTorrentDesc" unit={byteUnit(2, units)} disabled={disabled} />
-      <DaemonNumberRow configKey="bt_guard_rewind_tolerance_pct" titleKey="btGuardRewindTolerance" descKey="btGuardRewindToleranceDesc" unit={t('btGuardUnitPercent')} disabled={disabled} />
-      <DaemonNumberRow configKey="bt_guard_ipv6_prefix" titleKey="btGuardIpv6Prefix" descKey="btGuardIpv6PrefixDesc" disabled={disabled} />
+    <SettingsSection title={t('setSecGuardRules')}>
+      <DaemonEnumRow configKey="bt_guard_rule_fingerprint" name="BtGuardRuleFingerprint" labels={labels} disabled={disabled} />
+      <DaemonEnumRow configKey="bt_guard_rule_excessive" name="BtGuardRuleExcessive" labels={labels} disabled={disabled} />
+      {excessive ? <DaemonNumberRow configKey="bt_guard_excess_ratio_pct" name="BtGuardExcessRatio" unit={t('btGuardUnitPercent')} disabled={disabled} /> : null}
+      {excessive ? <DaemonNumberRow configKey="bt_guard_min_torrent_mib" name="BtGuardMinTorrent" unit={byteUnit(2, units)} disabled={disabled} /> : null}
+      <DaemonEnumRow configKey="bt_guard_rule_rerequest" name="BtGuardRuleRerequest" labels={labels} disabled={disabled} />
+      <DaemonEnumRow configKey="bt_guard_rule_rewind" name="BtGuardRuleRewind" labels={labels} disabled={disabled} />
+      {rewind ? <DaemonNumberRow configKey="bt_guard_rewind_tolerance_pct" name="BtGuardRewindTolerance" unit={t('btGuardUnitPercent')} disabled={disabled} /> : null}
+      <DaemonEnumRow configKey="bt_guard_rule_lag" name="BtGuardRuleLag" labels={labels} disabled={disabled} />
     </SettingsSection>
   )
 }
@@ -126,27 +125,32 @@ function ActionsSection({ disabled }: { disabled: boolean }) {
   const units = useFileSizeUnits()
   const t = useT()
   return (
-    <SettingsSection title={t('btGuardSectionActions')}>
-      <DaemonNumberRow configKey="bt_guard_throttle_kib" titleKey="btGuardThrottleKib" descKey="btGuardThrottleKibDesc" unit={`${byteUnit(1, units)}/s`} disabled={disabled} />
-      <DaemonNumberRow configKey="bt_guard_ban_base_hours" titleKey="btGuardBanBaseHours" descKey="btGuardBanBaseHoursDesc" unit={t('timeUnitHours')} disabled={disabled} />
-      <DaemonNumberRow configKey="bt_guard_ban_max_days" titleKey="btGuardBanMaxDays" unit={t('timeUnitDays')} disabled={disabled} />
+    <SettingsSection title={t('setSecGuardActions')}>
+      <DaemonNumberRow configKey="bt_guard_throttle_kib" name="BtGuardThrottleKib" unit={`${byteUnit(1, units)}/s`} disabled={disabled} />
+      <DaemonNumberRow configKey="bt_guard_ban_base_hours" name="BtGuardBanBaseHours" unit={t('timeUnitHours')} disabled={disabled} />
+      <DaemonNumberRow configKey="bt_guard_ban_max_days" name="BtGuardBanMaxDays" unit={t('timeUnitDays')} disabled={disabled} />
       <DaemonEnumRow
         configKey="bt_guard_downloading_max_action"
-        titleKey="btGuardDownloadingMaxAction"
-        descKey="btGuardDownloadingMaxActionDesc"
-        labelPrefix="btGuardDownloadingAction"
+        name="BtGuardDownloadingMaxAction"
+        labels={{
+          observe: t('setOptRuleObserve'),
+          throttle: t('btGuardDownloadingActionThrottle'),
+          choke: t('btGuardActionChoke'),
+          ban: t('btGuardDownloadingActionBan'),
+        }}
         disabled={disabled}
       />
     </SettingsSection>
   )
 }
 
-function ExemptionsSection({ disabled }: { disabled: boolean }) {
+function ScopeSection({ disabled }: { disabled: boolean }) {
   const t = useT()
   return (
-    <SettingsSection title={t('btGuardSectionExemptions')}>
-      <DaemonSwitchRow configKey="bt_guard_skip_private" titleKey="btGuardSkipPrivate" descKey="btGuardSkipPrivateDesc" disabled={disabled} />
-      <DaemonSwitchRow configKey="bt_guard_skip_lan" titleKey="btGuardSkipLan" descKey="btGuardSkipLanDesc" disabled={disabled} />
+    <SettingsSection title={t('setSecGuardScope')}>
+      <DaemonSwitchRow configKey="bt_guard_skip_private" name="BtGuardSkipPrivate" disabled={disabled} />
+      <DaemonSwitchRow configKey="bt_guard_skip_lan" name="BtGuardSkipLan" disabled={disabled} />
+      <DaemonNumberRow configKey="bt_guard_ipv6_prefix" name="BtGuardIpv6Prefix" disabled={disabled} />
     </SettingsSection>
   )
 }
@@ -202,18 +206,6 @@ function CloudStatusCard({ cloud, enabled }: { cloud: BtGuardCloudStatusDto; ena
   )
 }
 
-function CloudSection({ data, disabled }: { data: BtGuardStateDto | null; disabled: boolean }) {
-  const t = useT()
-  const cloudEnabled = useDaemonBool('bt_guard_cloud_enabled')
-  return (
-    <SettingsSection title={t('btGuardSectionCloud')}>
-      <DaemonSwitchRow configKey="bt_guard_cloud_enabled" titleKey="btGuardCloudEnabled" descKey="btGuardCloudEnabledDesc" disabled={disabled} />
-      <DaemonEnumRow configKey="bt_guard_cloud_mode" titleKey="btGuardCloudMode" labelPrefix="btGuardMode" disabled={disabled || !cloudEnabled} />
-      {data ? <CloudStatusCard cloud={data.cloud} enabled={cloudEnabled} /> : null}
-    </SettingsSection>
-  )
-}
-
 function FilterSourceLine({ source }: { source: BtGuardFilterSourceDto }) {
   const t = useT()
   const detail = source.ok
@@ -231,7 +223,7 @@ function FilterSourceLine({ source }: { source: BtGuardFilterSourceDto }) {
   )
 }
 
-function FilterSection({ guard, disabled }: { guard: GuardStateResult; disabled: boolean }) {
+function FilterStatusRow({ guard, disabled }: { guard: GuardStateResult; disabled: boolean }) {
   const t = useT()
   const [busy, setBusy] = useState(false)
   const sources = guard.data?.filterSources ?? []
@@ -248,24 +240,39 @@ function FilterSection({ guard, disabled }: { guard: GuardStateResult; disabled:
     }
   }
   return (
-    <SettingsSection title={t('btGuardSectionFilter')}>
+    <SettingsCustomRow className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-3">
+        {sources.length === 0 ? <span className="text-xs text-muted-foreground">{t('btGuardFilterEmpty')}</span> : <span />}
+        <Button variant="outline" loading={busy} disabled={busy || disabled} onClick={() => void refresh()} className="shrink-0">
+          {busy ? t('btGuardFilterRefreshing') : t('btGuardFilterRefresh')}
+        </Button>
+      </div>
+      {sources.length > 0 ? <ul className="flex flex-col divide-y divide-hairline">{sources.map((source) => <FilterSourceLine key={source.url} source={source} />)}</ul> : null}
+    </SettingsCustomRow>
+  )
+}
+
+function SourcesSection({ guard, disabled }: { guard: GuardStateResult; disabled: boolean }) {
+  const t = useT()
+  const labels = useRuleLabels()
+  const cloudEnabled = useDaemonBool('bt_guard_cloud_enabled')
+  return (
+    <SettingsSection
+      title={t('setSecGuardSources')}
+      {...(disabled ? { subtitle: t('setNeedsOn', { name: t('setBtGuardEnabled') }) } : {})}
+    >
+      <DaemonSwitchRow configKey="bt_guard_cloud_enabled" name="BtGuardCloudEnabled" disabled={disabled} />
+      {cloudEnabled ? <DaemonEnumRow configKey="bt_guard_cloud_mode" name="BtGuardCloudMode" labels={labels} disabled={disabled} /> : null}
+      {cloudEnabled && guard.data ? <CloudStatusCard cloud={guard.data.cloud} enabled={cloudEnabled} /> : null}
       <ListEditorRow
         configKey="bt_guard_filter_urls"
-        titleKey="btGuardFilterUrls"
-        descKey="btGuardFilterUrlsDesc"
+        titleKey="setBtGuardFilterUrls"
+        descKey="setBtGuardFilterUrlsDesc"
         placeholderKey="btGuardFilterUrlsPlaceholder"
         format="lines"
         disabled={disabled}
       />
-      <SettingsCustomRow className="flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-3">
-          {sources.length === 0 ? <span className="text-xs text-muted-foreground">{t('btGuardFilterEmpty')}</span> : <span />}
-          <Button variant="outline" loading={busy} disabled={busy || disabled} onClick={() => void refresh()} className="shrink-0">
-            {busy ? t('btGuardFilterRefreshing') : t('btGuardFilterRefresh')}
-          </Button>
-        </div>
-        {sources.length > 0 ? <ul className="flex flex-col divide-y divide-hairline">{sources.map((source) => <FilterSourceLine key={source.url} source={source} />)}</ul> : null}
-      </SettingsCustomRow>
+      <FilterStatusRow guard={guard} disabled={disabled} />
     </SettingsSection>
   )
 }
@@ -278,31 +285,25 @@ function ReportSection({ disabled }: { disabled: boolean }) {
   const needLogin = reportGate(loggedIn) === 'needLogin'
   // 「关闭」永远可用：总开关关闭 / 未登录只阻止新开启，已开启的上报仍可关掉。
   const switchDisabled = reportSwitchDisabled({ enabled, loggedIn, guardDisabled: disabled })
-  const title = t('btGuardReportEnabled')
+  const text = settingText(t, 'BtGuardReportEnabled')
   return (
-    <SettingsSection title={t('btGuardSectionReport')}>
-      <SettingsRow title={title} description={t('btGuardReportEnabledDesc')} compact disabled={switchDisabled}>
+    <SettingsSection>
+      <SettingsRow
+        {...text}
+        compact
+        disabled={switchDisabled}
+        {...(needLogin ? { footer: <span role="status" className="block pb-2 text-xs text-warning">{t('btGuardReportLoginRequired')}</span> } : {})}
+      >
         <Switch
           checked={enabled}
           disabled={switchDisabled}
-          aria-label={title}
+          aria-label={text.title}
           onCheckedChange={(next) => {
             if (next) setConsent(true)
             else setDaemonBool('bt_guard_report_enabled', false)
           }}
         />
       </SettingsRow>
-      {needLogin ? (
-        <SettingsCustomRow>
-          <span role="status" className="text-xs text-muted-foreground">
-            {t('btGuardReportLoginRequired')}
-          </span>
-        </SettingsCustomRow>
-      ) : null}
-      <SettingsCustomRow className="flex flex-col gap-1">
-        <span className="text-xs font-medium text-foreground">{t('btGuardReportContentsTitle')}</span>
-        <span className="whitespace-pre-line text-xs text-muted-foreground">{t('btGuardReportContents')}</span>
-      </SettingsCustomRow>
       <Dialog
         open={consent}
         onOpenChange={setConsent}
@@ -332,19 +333,24 @@ function ReportSection({ disabled }: { disabled: boolean }) {
 
 export function GuardSettingsTab() {
   const guard = useGuardState()
-  const enabled = useDaemonBool('bt_guard_enabled')
-  const off = !enabled
+  const off = !useDaemonBool('bt_guard_enabled')
   return (
     <>
       <GeneralSection guard={guard} />
-      <StatsSection data={guard.data} />
       <RulesSection disabled={off} />
       <ClientRulesSection data={guard.data} disabled={off} />
-      <ThresholdsSection disabled={off} />
       <ActionsSection disabled={off} />
-      <ExemptionsSection disabled={off} />
-      <CloudSection data={guard.data} disabled={off} />
-      <FilterSection guard={guard} disabled={off} />
+      <ScopeSection disabled={off} />
+    </>
+  )
+}
+
+export function GuardSourcesSections() {
+  const guard = useGuardState()
+  const off = !useDaemonBool('bt_guard_enabled')
+  return (
+    <>
+      <SourcesSection guard={guard} disabled={off} />
       <ReportSection disabled={off} />
     </>
   )

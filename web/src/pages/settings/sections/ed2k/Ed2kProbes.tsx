@@ -132,7 +132,7 @@ export function IdCheckRow() {
 
   const footer = (
     <div className="flex flex-col gap-2">
-      <div role="radiogroup" aria-label={t('ed2kIdCheck')} className="flex flex-col gap-1">
+      <div role="radiogroup" aria-label={t('setEd2kIdCheck')} className="flex flex-col gap-1">
         {ID_CHECK_TARGETS.map((option) => (
           <RadioOption key={option.value} selected={target === option.value} disabled={busy} label={t(option.key)} onSelect={() => setTarget(option.value)}>
             {option.value === 'server' ? (
@@ -152,9 +152,9 @@ export function IdCheckRow() {
   )
 
   return (
-    <SettingsRow title={t('ed2kIdCheck')} description={t('ed2kIdCheckDesc')} footer={footer}>
+    <SettingsRow title={t('setEd2kIdCheck')} description={t('setEd2kIdCheckDesc')} footer={footer}>
       <Button variant="outline" loading={busy} disabled={busy} onClick={() => void run()} className="shrink-0">
-        {t(busy ? 'ed2kIdCheckRunning' : 'ed2kIdCheckRun')}
+        {t(busy ? 'ed2kIdCheckRunning' : 'setEd2kIdCheckRun')}
       </Button>
     </SettingsRow>
   )
@@ -193,7 +193,7 @@ export function KadBootstrapRow({ disabled }: { disabled: boolean }) {
   const nodes = result?.outcome.ok && result.dto ? result.dto.nodes ?? [] : []
   const footer = (
     <div className="flex flex-col gap-2">
-      <div role="radiogroup" aria-label={t('ed2kKadBootstrap')} className="flex flex-col gap-1">
+      <div role="radiogroup" aria-label={t('setEd2kKadBootstrap')} className="flex flex-col gap-1">
         <RadioOption selected={source === 'node'} disabled={locked} label={t('ed2kKadBootstrapFromNode')} onSelect={() => setSource('node')}>
           <HostPortInputs host={host} port={port} onHost={setHost} onPort={setPort} disabled={locked || source !== 'node'} />
         </RadioOption>
@@ -221,9 +221,14 @@ export function KadBootstrapRow({ disabled }: { disabled: boolean }) {
   )
 
   return (
-    <SettingsRow title={t('ed2kKadBootstrap')} description={t('ed2kKadBootstrapDesc')} disabled={disabled} footer={footer}>
+    <SettingsRow
+      title={t('setEd2kKadBootstrap')}
+      description={disabled ? t('setNeedsOn', { name: t('setEd2kEnableKad') }) : t('ed2kKadBootstrapDesc')}
+      disabled={disabled}
+      footer={footer}
+    >
       <Button variant="outline" loading={busy} disabled={locked} onClick={() => void run()} className="shrink-0">
-        {t(busy ? 'ed2kKadBootstrapRunning' : 'ed2kKadBootstrapRun')}
+        {t(busy ? 'ed2kKadBootstrapRunning' : 'setEd2kKadBootstrapRun')}
       </Button>
     </SettingsRow>
   )

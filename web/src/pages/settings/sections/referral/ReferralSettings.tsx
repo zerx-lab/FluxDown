@@ -1,4 +1,4 @@
-// 推介有奖页（GPUI `crates/settings` 推介页）：说明 / 我的推荐码 / 收益记录三标签。
+// 推介有奖（GPUI 账户页的子页 `setSubReferral`）：说明 / 我的推荐码 / 收益记录三标签。
 // 进入拉 `agent.referral.summary`；活动关闭时说明与推荐码页提示，收益记录仍可查看。
 
 import { useCallback, useEffect, useState } from 'react'
@@ -6,7 +6,7 @@ import type { ReactNode } from 'react'
 import { useT } from '../../../../i18n'
 import { rpc, useConnection } from '../../../../lib/rpc'
 import type { CloudReferralSummary } from '../../../../lib/rpc'
-import { SettingsPage } from '../../kit'
+import { SegmentedTabs } from '../../../../ui'
 import { accountErrorKey } from '../account/errorText'
 import { CodesTab } from './CodesTab'
 import { IntroTab } from './IntroTab'
@@ -15,9 +15,12 @@ import { RecordsTab } from './RecordsTab'
 
 type SummaryState = { status: 'loading' } | { status: 'error'; key: string } | { status: 'ready'; summary: CloudReferralSummary }
 
-export function ReferralSettings() {
+type ReferralTab = 'intro' | 'codes' | 'records'
+
+export function ReferralPanel() {
   const t = useT()
   const disabled = useConnection().phase !== 'ready'
+  const [tab, setTab] = useState<ReferralTab>('intro')
   const [state, setState] = useState<SummaryState>({ status: 'loading' })
 
   const [version, setVersion] = useState(0)
@@ -48,14 +51,20 @@ export function ReferralSettings() {
   }
 
   return (
-    <SettingsPage
-      title={t('settingsCatReferral')}
-      description={t('settingsCatReferralDesc')}
-      tabs={[
-        { id: 'intro', label: t('accountReferralTabIntro'), content: gated((summary) => <IntroTab summary={summary} />) },
-        { id: 'codes', label: t('accountReferralTabCode'), content: gated((summary) => <CodesTab summary={summary} disabled={disabled} />) },
-        { id: 'records', label: t('accountReferralTabRecords'), content: <RecordsTab /> },
-      ]}
-    />
+    <>
+      <SegmentedTabs<ReferralTab>
+        className="self-start"
+        value={tab}
+        onValueChange={setTab}
+        items={[
+          { value: 'intro', label: t('accountReferralTabIntro') },
+          { value: 'codes', label: t('accountReferralTabCode') },
+          { value: 'records', label: t('accountReferralTabRecords') },
+        ]}
+      />
+      {tab === 'intro' ? gated((summary) => <IntroTab summary={summary} />) : null}
+      {tab === 'codes' ? gated((summary) => <CodesTab summary={summary} disabled={disabled} />) : null}
+      {tab === 'records' ? <RecordsTab /> : null}
+    </>
   )
 }

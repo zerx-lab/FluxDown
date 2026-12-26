@@ -16,6 +16,11 @@ export function optionalText(t: TFunction, key: string | undefined): string | un
   return text === key ? undefined : text
 }
 
+/** 标准设置行文案（GPUI `SectionContext::setting`）：标题 `set{name}`，可缺省的说明 `…Desc`、补充说明 `…Help`。 */
+export function settingText(t: TFunction, name: string): { title: string; description: string | undefined; help: string | undefined } {
+  return { title: t(`set${name}`), description: optionalText(t, `set${name}Desc`), help: optionalText(t, `set${name}Help`) }
+}
+
 /** camelCase 枚举文案键：`delete_files` → `DeleteFiles`。 */
 export function camel(value: string): string {
   return value

@@ -7,7 +7,7 @@ import { parseSiteUserAgentRules, SITE_USER_AGENT_RULES_KEY } from '../../../../
 import { editSiteUserAgentRules } from '../../../../lib/siteUserAgentRulesWriter'
 import type { SiteUserAgentRule } from '../../../../lib/siteUserAgentRules'
 import { Badge, Button, ConfirmFooter, Dialog, FieldError, FormField, Icon, Input, Switch, confirmDialog, toast } from '../../../../ui'
-import { optionalText, SettingsRow, setDaemon, useDaemonValue, useSettingsReadOnly } from '../../kit'
+import { settingText, SettingsRow, setDaemon, useDaemonValue, useSettingsReadOnly } from '../../kit'
 import { daemonSyncKey } from '../../../../lib/settingsCatalog'
 import { UserAgentPresetControl } from '../../../userAgent/UserAgentPresetControl'
 
@@ -16,7 +16,7 @@ const UA_KEY = 'global_user_agent'
 export function UserAgentRow() {
   const t = useT()
   const current = useDaemonValue(UA_KEY)
-  return <SettingsRow title={t('userAgent')} description={optionalText(t, 'userAgentDesc')} syncKey={daemonSyncKey(UA_KEY)}>
+  return <SettingsRow {...settingText(t, 'UserAgent')} syncKey={daemonSyncKey(UA_KEY)}>
     <UserAgentPresetControl value={current} onChange={(value) => setDaemon(UA_KEY, value)} allowSave={false} defaultLabelKey="userAgentPresetDefault" inputPlaceholderKey="userAgentPlaceholder" />
   </SettingsRow>
 }
@@ -104,9 +104,10 @@ export function SiteUserAgentRulesRow() {
   const closeEditor = () => { if (!busy) setEditor(null) }
   if (raw === undefined) return null
   return (
-    <SettingsRow title={t('siteUserAgentRules')} description={t('siteUserAgentRulesDesc')} vertical>
+    <SettingsRow title={t('setSiteUserAgentRules')} vertical>
       <div className="flex flex-col gap-2">
         {!rules ? <FieldError>{t('siteUserAgentInvalid')}</FieldError> : null}
+        {rules?.length === 0 ? <div className="text-xs text-muted-foreground">{t('setRulesEmpty')} · {t('setSiteUaEmptyDesc')}</div> : null}
         {rules?.length ? (
           <ol className="flex flex-col gap-1">
             {rules.map((rule, index) => {

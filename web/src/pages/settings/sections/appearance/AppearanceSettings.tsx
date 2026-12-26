@@ -1,15 +1,13 @@
-// 外观（crates/settings/src/sections/appearance.rs）：语言 / 明暗模式 / 内置主题卡片 / 强调色 / 文件图标 / 界面缩放。
-// 只写偏好（`setPref(..., {immediate})`），ThemeProvider 与 I18nProvider 响应偏好快照即时生效；
-// 主题库导入 / 导出 / 删除与「更多主题」是桌面专属，Web 省略。
+// 外观（crates/settings/src/sections/appearance.rs）：主题与文字；界面布局、图标各为一个子页。
+// 只写偏好（`setPref(..., {immediate})`），ThemeProvider 响应偏好快照即时生效；
+// 主题库导入 / 导出 / 删除、「更多主题」、应用图标与窗口背景是桌面专属，Web 省略。
 
 import { resolveTheme } from '@gpui-theme/resolve'
 import type { Hsla, ThemeDocument } from '@gpui-theme/types'
 import { colorHex } from '@gpui-theme/value'
 import { Check, Palette } from 'lucide-react'
 import { useT } from '../../../../i18n'
-import { LOCALE_PREF_KEY, useI18n } from '../../../../i18n'
 import { cn } from '../../../../lib/cn'
-import { setFileSizeUnits, useFileSizeUnits } from '../../../../lib/useFileSizeUnits'
 import { useTheme } from '../../../../theme'
 import {
   ACCENT_LABEL_KEYS,
@@ -31,7 +29,8 @@ import type { AccentScheme, BuiltinThemeId, ThemePreference } from '../../../../
 import { Icon } from '../../../../ui'
 import { FontFamilyRow } from './FontFamilyRow'
 import { IconPackRow } from './IconPackRow'
-import { DropdownField, PrefDropdownRow, SettingsPage, SettingsRow, SettingsSection, setPref, usePrefString, useSettingsReadOnly } from '../../kit'
+import { LayoutTab } from './LayoutTab'
+import { DropdownField, PrefDropdownRow, SettingsPage, SettingsRow, SettingsSection, settingText, setPref, useSettingsReadOnly } from '../../kit'
 import { prefSyncKey } from '../../../../lib/settingsCatalog'
 
 /** `UI_SCALE_PERCENTS`（crates/theme）。 */
@@ -138,7 +137,7 @@ function AccentPicker({ disabled }: { disabled: boolean }) {
   const { prefs } = useTheme()
   return (
     <div className="flex w-full flex-col gap-3">
-      <div role="radiogroup" aria-label={t('themeColor')} className="flex flex-wrap gap-2">
+      <div role="radiogroup" aria-label={t('setThemeColor')} className="flex flex-wrap gap-2">
         {ACCENT_SCHEMES.map((scheme: AccentScheme) => {
           const selected = prefs.colorScheme === scheme
           const color = accentHex({ ...DEFAULT_APPEARANCE, colorScheme: scheme, customRgb: prefs.customRgb })
@@ -183,54 +182,24 @@ function AccentPicker({ disabled }: { disabled: boolean }) {
   )
 }
 
-function LanguageRow() {
-  const t = useT()
-  const { languages } = useI18n()
-  const value = usePrefString(LOCALE_PREF_KEY, 'system')
-  const options = [{ value: 'system', label: t('languageSystem') }, ...languages.map((language) => ({ value: language.code, label: language.name }))]
-  return (
-    <SettingsRow title={t('language')} description={t('languageDesc')} syncKey={prefSyncKey(LOCALE_PREF_KEY)}>
-      <DropdownField value={value} options={options} aria-label={t('language')} onValueChange={(next) => setPref(LOCALE_PREF_KEY, next, { immediate: true })} />
-    </SettingsRow>
-  )
-}
-
 function UiScaleRow() {
   const t = useT()
   const { prefs } = useTheme()
   const options = UI_SCALE_PERCENTS.map((percent) => ({ value: String(percent), label: `${percent}%` }))
+  const text = settingText(t, 'UiScale')
   return (
-    <SettingsRow title={t('uiScale')} description={t('uiScaleDesc')} syncKey={prefSyncKey(UI_SCALE_KEY)}>
+    <SettingsRow {...text} syncKey={prefSyncKey(UI_SCALE_KEY)}>
       <DropdownField
         value={String(prefs.uiScalePercent)}
         options={options}
-        aria-label={t('uiScale')}
+        aria-label={text.title}
         onValueChange={(next) => setPref(UI_SCALE_KEY, Number(next) / 100, { immediate: true })}
       />
     </SettingsRow>
   )
 }
-function FileSizeUnitsRow({ disabled }: { disabled: boolean }) {
-  const t = useT()
-  const units = useFileSizeUnits()
-  const options = [
-    { value: 'legacy', label: t('fileSizeUnitsLegacy') },
-    { value: 'iec', label: t('fileSizeUnitsIec') },
-  ]
-  return (
-    <SettingsRow title={t('fileSizeUnits')} description={t('fileSizeUnitsDesc')} disabled={disabled}>
-      <DropdownField
-        value={units}
-        options={options}
-        aria-label={t('fileSizeUnits')}
-        onValueChange={(next) => setFileSizeUnits(next === 'iec' ? 'iec' : 'legacy')}
-      />
-    </SettingsRow>
-  )
-}
 
-
-export function AppearanceSettings() {
+function ThemeSections() {
   const t = useT()
   const disabled = useSettingsReadOnly()
   const modeOptions: { value: ThemePreference; label: string }[] = [
@@ -239,25 +208,42 @@ export function AppearanceSettings() {
     { value: 'dark', label: t('themeModeDark') },
   ]
   return (
-    <SettingsPage title={t('settingsCatAppearance')} description={t('settingsCatAppearanceDesc')}>
-      <SettingsSection>
-        <LanguageRow />
-      </SettingsSection>
-      <SettingsSection title={t('settingsGroupTheme')}>
-        <PrefDropdownRow prefKey={THEME_MODE_KEY} fallback="system" titleKey="themeMode" descKey="themeModeDesc" options={modeOptions} immediate />
-        <SettingsRow title={t('themeSelection')} description={t('themeSelectionDesc')} vertical>
+    <>
+      <SettingsSection title={t('setSecTheme')}>
+        <PrefDropdownRow prefKey={THEME_MODE_KEY} fallback="system" name="ThemeMode" options={modeOptions} immediate />
+        <SettingsRow {...settingText(t, 'ThemeSelection')} vertical>
           <ThemeCards disabled={disabled} />
         </SettingsRow>
-        <SettingsRow title={t('themeColor')} description={t('themeColorDesc')} vertical>
+        <SettingsRow {...settingText(t, 'ThemeColor')} vertical>
           <AccentPicker disabled={disabled} />
         </SettingsRow>
-        <IconPackRow />
       </SettingsSection>
-      <SettingsSection title={t('settingsGroupInterface')}>
-        <FontFamilyRow />
-        <FileSizeUnitsRow disabled={disabled} />
+      <SettingsSection title={t('setSecText')}>
         <UiScaleRow />
+        <FontFamilyRow />
       </SettingsSection>
-    </SettingsPage>
+    </>
+  )
+}
+
+export function AppearanceSettings() {
+  const t = useT()
+  return (
+    <SettingsPage
+      title={t('setPageAppearance')}
+      tabs={[
+        { id: 'theme', label: t('setPageAppearance'), content: <ThemeSections /> },
+        { id: 'layout', label: t('setSubLayout'), content: <LayoutTab /> },
+        {
+          id: 'icons',
+          label: t('setSubIcons'),
+          content: (
+            <SettingsSection>
+              <IconPackRow />
+            </SettingsSection>
+          ),
+        },
+      ]}
+    />
   )
 }

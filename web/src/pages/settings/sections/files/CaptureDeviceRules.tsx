@@ -49,7 +49,10 @@ export function CaptureDeviceRules() {
   }
   return (
     <>
-      <SettingsRow title={t('captureDeviceRules')} description={t('captureDeviceRulesDesc')}>
+      <SettingsRow
+        title={rules.length === 0 ? t('setRulesEmpty') : t('setSubDeviceRules')}
+        description={rules.length === 0 ? t('setDeviceRulesEmptyDesc') : undefined}
+      >
         <Button variant="outline" onClick={() => begin(null)} disabled={readOnly || writing || targets.length === 0}>{t('captureDeviceRuleAdd')}</Button>
       </SettingsRow>
       {targets.length === 0 ? <p className="text-sm text-muted-foreground">{t('captureDeviceRuleNoDevices')}</p> : null}

@@ -7,7 +7,7 @@ import { useT } from '../../../../i18n'
 import { cn } from '../../../../lib/cn'
 import { BUILTIN_PACK_IDS, DEFAULT_PACK, FILE_ICON_PACK_KEY, PackIconGlyph, SYSTEM_PACK_ID, fileKindOf, iconPackState, resolveFileIcon, useIconPackState } from '../../../../lib/icon-pack'
 import { Icon } from '../../../../ui'
-import { SettingsRow, setPref, useSettingsReadOnly } from '../../kit'
+import { SettingsRow, settingText, setPref, useSettingsReadOnly } from '../../kit'
 
 const LABEL_KEYS: Record<string, string> = {
   [SYSTEM_PACK_ID]: 'fileIconPackSystem',
@@ -36,9 +36,10 @@ export function IconPackRow() {
   const current = useIconPackState().selection
   const cards = BUILTIN_PACK_IDS.map((id) => `builtin:${id}`)
   const selected = cards.includes(current) ? current : DEFAULT_PACK
+  const text = settingText(t, 'FileIconPack')
   return (
-    <SettingsRow title={t('fileIconPack')} description={t('fileIconPackDesc')} vertical>
-      <div role="radiogroup" aria-label={t('fileIconPack')} className="flex flex-wrap gap-2">
+    <SettingsRow {...text} vertical>
+      <div role="radiogroup" aria-label={text.title} className="flex flex-wrap gap-2">
         {BUILTIN_PACK_IDS.map((id) => {
           const selection = `builtin:${id}`
           const active = selection === selected

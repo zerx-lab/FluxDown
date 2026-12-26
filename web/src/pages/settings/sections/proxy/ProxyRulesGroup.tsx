@@ -27,7 +27,7 @@ import {
 } from '../../../../ui'
 import type { MenuEntry } from '../../../../ui'
 import { useDaemonReady } from '../../../downloads/statusbar/widget'
-import { SettingsCustomRow, SettingsRow, SettingsSection, useDaemonValue } from '../../kit'
+import { SettingsCustomRow, SettingsRow, SettingsSection, settingText, useDaemonValue } from '../../kit'
 import { InfoLine } from './InfoLine'
 import { ProxyRuleDialog } from './ProxyRuleDialog'
 
@@ -231,66 +231,69 @@ export function ProxyRulesGroup() {
   ) : undefined
 
   return (
-    <SettingsSection title={t('proxyRulesTitle')} subtitle={t('proxyRulesDesc')}>
-      <SettingsCustomRow className="flex flex-col gap-1 px-2 py-2">
-        {list.length === 0 ? (
-          <EmptyState icon={Network} title={t('proxyRulesEmptyTitle')} description={t('proxyRulesEmptyDesc')} />
-        ) : (
-          list.map((rule, index) => (
-            <RuleRow
-              key={rule.id || `idx-${index}`}
-              rule={rule}
-              index={index}
-              count={list.length}
-              manualMissing={manualMissing}
-              disabled={disabled}
-              onMove={(delta) => void write(() => moveRule(rule.id, delta))}
-              onEdit={() => openEditor(rule)}
-              onDelete={() => void confirmDelete(rule)}
-              onToggle={(enabled) => void write(() => setRuleEnabled(rule.id, enabled))}
-            />
-          ))
-        )}
-        <div className="flex flex-wrap justify-end gap-2 px-2 pt-2 narrow:[&>*]:flex-1">
-          <Button variant="primary" disabled={disabled} onClick={() => openEditor(null)}>
-            {t('proxyRulesAdd')}
-          </Button>
-        </div>
-      </SettingsCustomRow>
-      <SettingsRow
-        title={t('proxyRouteTest')}
-        description={t('proxyRouteTestDesc')}
-        vertical
-        {...(result ? { footer: <div className="px-4 pb-3">{result}</div> } : {})}
-      >
-        <InputWithAction
-          input={
-            <Input
-              value={url}
-              inputMode="url"
-              autoCapitalize="off"
-              autoCorrect="off"
-              spellCheck={false}
-              aria-label={t('proxyRouteTest')}
-              placeholder={t('proxyRouteUrlPlaceholder')}
-              disabled={disabled}
-              onChange={(event) => setUrl(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') void check()
-              }}
-            />
-          }
-          action={
-            <Button loading={busy} disabled={!canCheck} onClick={() => void check()}>
-              {t(busy ? 'proxyRouteChecking' : 'proxyRouteCheck')}
+    <>
+      <SettingsSection subtitle={t('setSubProxyRulesNote')}>
+        <SettingsCustomRow className="flex flex-col gap-1 px-2 py-2">
+          {list.length === 0 ? (
+            <EmptyState icon={Network} title={t('setRulesEmpty')} description={t('proxyRulesEmptyDesc')} />
+          ) : (
+            list.map((rule, index) => (
+              <RuleRow
+                key={rule.id || `idx-${index}`}
+                rule={rule}
+                index={index}
+                count={list.length}
+                manualMissing={manualMissing}
+                disabled={disabled}
+                onMove={(delta) => void write(() => moveRule(rule.id, delta))}
+                onEdit={() => openEditor(rule)}
+                onDelete={() => void confirmDelete(rule)}
+                onToggle={(enabled) => void write(() => setRuleEnabled(rule.id, enabled))}
+              />
+            ))
+          )}
+          <div className="flex flex-wrap justify-end gap-2 px-2 pt-2 narrow:[&>*]:flex-1">
+            <Button variant="primary" disabled={disabled} onClick={() => openEditor(null)}>
+              {t('proxyRulesAdd')}
             </Button>
-          }
-        />
-      </SettingsRow>
-      <InfoLine text={t('proxyRulesScope')} />
+          </div>
+        </SettingsCustomRow>
+        <InfoLine text={t('proxyRulesScope')} />
+      </SettingsSection>
+      <SettingsSection>
+        <SettingsRow
+          {...settingText(t, 'ProxyRouteTest')}
+          vertical
+          {...(result ? { footer: <div className="px-4 pb-3">{result}</div> } : {})}
+        >
+          <InputWithAction
+            input={
+              <Input
+                value={url}
+                inputMode="url"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+                aria-label={t('setProxyRouteTest')}
+                placeholder={t('proxyRouteUrlPlaceholder')}
+                disabled={disabled}
+                onChange={(event) => setUrl(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') void check()
+                }}
+              />
+            }
+            action={
+              <Button loading={busy} disabled={!canCheck} onClick={() => void check()}>
+                {t(busy ? 'proxyRouteChecking' : 'setActionTest')}
+              </Button>
+            }
+          />
+        </SettingsRow>
+      </SettingsSection>
       {editor ? (
         <ProxyRuleDialog key={editor.serial} existing={editor.existing} list={list} onClose={() => setEditor(null)} />
       ) : null}
-    </SettingsSection>
+    </>
   )
 }

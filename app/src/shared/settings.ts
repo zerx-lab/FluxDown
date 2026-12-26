@@ -95,7 +95,7 @@ export {
 
 export {
   CAPTURE_DEVICE_RULES_PREF, normalizeRuleExtensions, parseCaptureDeviceRules, editCaptureDeviceRules,
-} from "../../../web/src/pages/settings/sections/download/captureDeviceRule";
+} from "../../../web/src/pages/settings/sections/files/captureDeviceRule";
 
 export type { Params, TFunction } from "../../../web/src/i18n/types";
 

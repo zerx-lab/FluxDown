@@ -8,7 +8,7 @@ import { daemonConfigField } from '../../../lib/rpc'
 import { Input, Select, Switch } from '../../../ui'
 import type { SelectOption } from '../../../ui'
 import { SettingsRow } from './layout'
-import { WIDTH_DROPDOWN, WIDTH_INPUT, WIDTH_INPUT_WIDE, WIDTH_NUMBER, camel, formatNumber, optionalText } from './util'
+import { WIDTH_DROPDOWN, WIDTH_INPUT, WIDTH_INPUT_WIDE, WIDTH_NUMBER, camel, formatNumber, settingText } from './util'
 import {
   setDaemon,
   setDaemonBool,
@@ -186,22 +186,17 @@ export function DropdownField<V extends string>({
 
 // ── 绑定到 daemon 配置键的行 ──
 
+/** `name` = 文案名：行文案取 `set{name}` 系列键（`settingText`）。 */
 interface RowText {
-  titleKey: string
-  descKey?: string
+  name: string
 }
 
-function useRowText({ titleKey, descKey }: RowText) {
-  const t = useT()
-  return { t, title: t(titleKey), description: optionalText(t, descKey) }
-}
-
-export function DaemonSwitchRow({ configKey, titleKey, descKey, disabled }: RowText & { configKey: string; disabled?: boolean }) {
-  const { title, description } = useRowText({ titleKey, descKey })
+export function DaemonSwitchRow({ configKey, name, disabled }: RowText & { configKey: string; disabled?: boolean }) {
+  const text = settingText(useT(), name)
   const checked = useDaemonBool(configKey)
   return (
-    <SettingsRow title={title} description={description} compact disabled={disabled} syncKey={daemonSyncKey(configKey)}>
-      <Switch checked={checked} onCheckedChange={(next) => setDaemonBool(configKey, next)} aria-label={title} />
+    <SettingsRow {...text} compact disabled={disabled} syncKey={daemonSyncKey(configKey)}>
+      <Switch checked={checked} onCheckedChange={(next) => setDaemonBool(configKey, next)} aria-label={text.title} />
     </SettingsRow>
   )
 }
@@ -209,19 +204,18 @@ export function DaemonSwitchRow({ configKey, titleKey, descKey, disabled }: RowT
 /** 整数/浮点配置：范围取自 `DAEMON_CONFIG_FIELDS`。 */
 export function DaemonNumberRow({
   configKey,
-  titleKey,
-  descKey,
+  name,
   unit,
   step,
   disabled,
   footer,
 }: RowText & { configKey: string; unit?: string; step?: number; disabled?: boolean; footer?: (value: number) => ReactNode }) {
-  const { title, description } = useRowText({ titleKey, descKey })
+  const text = settingText(useT(), name)
   const value = useDaemonNumber(configKey)
   const field = daemonConfigField(configKey)
   const float = field?.kind === 'float'
   return (
-    <SettingsRow title={title} description={description} disabled={disabled} syncKey={daemonSyncKey(configKey)} {...(footer ? { footer: footer(value) } : {})}>
+    <SettingsRow {...text} disabled={disabled} syncKey={daemonSyncKey(configKey)} {...(footer ? { footer: footer(value) } : {})}>
       <NumberField
         value={value}
         {...(field?.min !== undefined ? { min: field.min } : {})}
@@ -229,7 +223,7 @@ export function DaemonNumberRow({
         step={step ?? 1}
         float={float}
         {...(unit ? { unit } : {})}
-        aria-label={title}
+        aria-label={text.title}
         onCommit={(next) => setDaemonNumber(configKey, next)}
       />
     </SettingsRow>
@@ -238,18 +232,17 @@ export function DaemonNumberRow({
 
 export function DaemonTextRow({
   configKey,
-  titleKey,
-  descKey,
+  name,
   placeholder,
   vertical,
   wide,
   disabled,
 }: RowText & { configKey: string; placeholder?: string; vertical?: boolean; wide?: boolean; disabled?: boolean }) {
-  const { title, description } = useRowText({ titleKey, descKey })
+  const text = settingText(useT(), name)
   const value = useDaemonValue(configKey)
   return (
-    <SettingsRow title={title} description={description} vertical={vertical ?? false} disabled={disabled} syncKey={daemonSyncKey(configKey)}>
-      <TextField value={value} placeholder={placeholder} aria-label={title} className={cn(vertical && 'w-full desktop:w-full', wide && WIDTH_INPUT_WIDE)} onCommit={(next) => setDaemon(configKey, next)} />
+    <SettingsRow {...text} vertical={vertical ?? false} disabled={disabled} syncKey={daemonSyncKey(configKey)}>
+      <TextField value={value} placeholder={placeholder} aria-label={text.title} className={cn(vertical && 'w-full desktop:w-full', wide && WIDTH_INPUT_WIDE)} onCommit={(next) => setDaemon(configKey, next)} />
     </SettingsRow>
   )
 }
@@ -257,8 +250,7 @@ export function DaemonTextRow({
 /** 枚举下拉：选项取自协议目录。文案优先 `labels`，否则 `{labelPrefix}{CamelValue}`。 */
 export function DaemonEnumRow({
   configKey,
-  titleKey,
-  descKey,
+  name,
   labelPrefix,
   labels,
   disabled,
@@ -270,27 +262,28 @@ export function DaemonEnumRow({
   labels?: Readonly<Record<string, string>>
   disabled?: boolean
 }) {
-  const { t, title, description } = useRowText({ titleKey, descKey })
+  const t = useT()
+  const text = settingText(t, name)
   const value = useDaemonValue(configKey)
   const options = (daemonConfigField(configKey)?.options ?? []).map((option) => ({
     value: option,
     label: labels?.[option] ?? (labelPrefix !== undefined ? t(`${labelPrefix}${camel(option)}`) : option),
   }))
   return (
-    <SettingsRow title={title} description={description} disabled={disabled} syncKey={daemonSyncKey(configKey)}>
-      <DropdownField value={value} options={options} aria-label={title} onValueChange={(next) => setDaemon(configKey, next)} />
+    <SettingsRow {...text} disabled={disabled} syncKey={daemonSyncKey(configKey)}>
+      <DropdownField value={value} options={options} aria-label={text.title} onValueChange={(next) => setDaemon(configKey, next)} />
     </SettingsRow>
   )
 }
 
 // ── 绑定到 agent 偏好的行 ──
 
-export function PrefSwitchRow({ prefKey, fallback, titleKey, descKey, disabled, immediate }: RowText & { prefKey: string; fallback: boolean; disabled?: boolean; immediate?: boolean }) {
-  const { title, description } = useRowText({ titleKey, descKey })
+export function PrefSwitchRow({ prefKey, fallback, name, disabled, immediate }: RowText & { prefKey: string; fallback: boolean; disabled?: boolean; immediate?: boolean }) {
+  const text = settingText(useT(), name)
   const checked = usePrefBoolean(prefKey, fallback)
   return (
-    <SettingsRow title={title} description={description} compact disabled={disabled} syncKey={prefSyncKey(prefKey)}>
-      <Switch checked={checked} disabled={disabled} onCheckedChange={(next) => setPref(prefKey, next, { immediate: immediate === true })} aria-label={title} />
+    <SettingsRow {...text} compact disabled={disabled} syncKey={prefSyncKey(prefKey)}>
+      <Switch checked={checked} disabled={disabled} onCheckedChange={(next) => setPref(prefKey, next, { immediate: immediate === true })} aria-label={text.title} />
     </SettingsRow>
   )
 }
@@ -298,16 +291,15 @@ export function PrefSwitchRow({ prefKey, fallback, titleKey, descKey, disabled, 
 export function PrefDropdownRow<V extends string>({
   prefKey,
   fallback,
-  titleKey,
-  descKey,
+  name,
   options,
   immediate,
 }: RowText & { prefKey: string; fallback: V; options: readonly SelectOption<V>[]; immediate?: boolean }) {
-  const { title, description } = useRowText({ titleKey, descKey })
+  const text = settingText(useT(), name)
   const value = usePrefString(prefKey, fallback)
   return (
-    <SettingsRow title={title} description={description} syncKey={prefSyncKey(prefKey)}>
-      <DropdownField value={value as V} options={options} aria-label={title} onValueChange={(next) => setPref(prefKey, next, { immediate: immediate === true })} />
+    <SettingsRow {...text} syncKey={prefSyncKey(prefKey)}>
+      <DropdownField value={value as V} options={options} aria-label={text.title} onValueChange={(next) => setPref(prefKey, next, { immediate: immediate === true })} />
     </SettingsRow>
   )
 }

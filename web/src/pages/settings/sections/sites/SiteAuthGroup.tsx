@@ -42,9 +42,9 @@ export function SiteAuthGroup() {
   }
 
   return (
-    <SettingsSection title={t('settingsSiteAuthTitle')} subtitle={t('settingsSiteAuthDesc')}>
+    <SettingsSection subtitle={t('setSubSiteAuthNote')}>
       <SettingsCustomRow className="flex flex-col gap-1">
-        {entries.length === 0 ? <div className="text-xs text-muted-foreground">{t('settingsSiteAuthEmpty')}</div> : null}
+        {entries.length === 0 ? <div className="text-xs text-muted-foreground">{t('settingsSiteAuthEmpty')} · {t('setSubSiteAuthDesc')}</div> : null}
         {entries.map((entry) => (
           <div key={entry.site} className="flex items-center justify-between gap-3 border-b border-hairline py-1">
             <div className="flex min-w-0 flex-col gap-0.5">

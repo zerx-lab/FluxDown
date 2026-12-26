@@ -1,4 +1,4 @@
-// 设置 · 扩展：插件 / 站点默认 / 组件三个子页（对应 GPUI `crates/extensions`）。
+// 设置 · 插件：插件 / 站点默认 / 组件三个子页（对应 GPUI `crates/extensions`）。
 // 子页首次访问才挂载（版本列表 / 市场懒加载），之后保持挂载以保留输入、进度与列表状态。
 
 import { useState } from 'react'
@@ -30,7 +30,7 @@ export function ExtensionsSettings() {
   }
 
   return (
-    <SettingsPage title={t('settingsCatExtensions')} description={t('settingsCatExtensionsDesc')}>
+    <SettingsPage title={t('setPagePlugins')}>
       <SegmentedTabs
         className="self-start"
         value={tab}

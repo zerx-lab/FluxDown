@@ -18,7 +18,7 @@ import {
   SegmentedTabs,
   confirmDialog,
 } from '../../../../ui'
-import { DirPickerDialog } from '../download/DirPickerDialog'
+import { DirPickerDialog } from './DirPickerDialog'
 import { parseExtensions, regexLooksValid, writeCategories } from './categoryModel'
 
 type MatchMode = 'extension' | 'regex' | 'url'

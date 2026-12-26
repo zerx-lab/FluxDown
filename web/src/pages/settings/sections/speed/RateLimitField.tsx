@@ -1,14 +1,17 @@
 // 速率限制控件：数字 + 单位下拉（KB/s / MB/s / GB/s），落库为字节/秒。
 
 import { useState } from 'react'
+import { useT } from '../../../../i18n'
 import { byteUnit } from '../../../../lib/fileSizeUnits'
 import { useFileSizeUnits } from '../../../../lib/useFileSizeUnits'
-import { DropdownField, NumberField, SettingsRow, setDaemonNumber, useDaemonNumber } from '../../kit'
+import { DropdownField, NumberField, SettingsRow, settingText, setDaemonNumber, useDaemonNumber } from '../../kit'
 import { daemonSyncKey } from '../../../../lib/settingsCatalog'
 import { RATE_UNITS, RATE_UNIT_FACTOR, RATE_UNIT_STEP, effectiveUnit, switchTarget, toBytes, toDisplay } from './rate'
 import type { RateUnit } from './rate'
 
-export function RateLimitRow({ configKey, title, description }: { configKey: string; title: string; description?: string | undefined }) {
+export function RateLimitRow({ configKey, name }: { configKey: string; name: string }) {
+  const text = settingText(useT(), name)
+  const { title } = text
   const fileSizeUnits = useFileSizeUnits()
   const unitOptions = RATE_UNITS.map((rateUnit, index) => ({
     value: rateUnit,
@@ -19,7 +22,7 @@ export function RateLimitRow({ configKey, title, description }: { configKey: str
   const [chosen, setChosen] = useState<RateUnit | null>(null)
   const unit = effectiveUnit(bytes, chosen)
   return (
-    <SettingsRow title={title} description={description} syncKey={daemonSyncKey(configKey)}>
+    <SettingsRow {...text} syncKey={daemonSyncKey(configKey)}>
       <div className="flex w-full items-center gap-2 desktop:w-auto">
         <NumberField
           key={unit}
