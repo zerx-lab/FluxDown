@@ -469,13 +469,4 @@ impl Db {
         .await?;
         Ok(deleted.rows_affected() > 0)
     }
-
-    /// Discard a completed reuse task's segment layout without changing its counters.
-    pub(crate) async fn delete_segment_rows(&self, task_id: &str) -> Result<(), DbError> {
-        sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
-            .bind(task_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
 }

@@ -338,7 +338,6 @@ pub struct DownloadSpec {
     pub(crate) html_only: bool,
     pub(crate) expects_html: bool,
     pub(crate) accepts_html_attachment: bool,
-    pub(crate) reuse: Option<crate::content_reuse::ReuseSession>,
     pub(crate) replacement_identity: Option<String>,
     observed_identity: tokio::sync::Mutex<Option<String>>,
 }
@@ -404,7 +403,6 @@ impl DownloadSpec {
             html_only: false,
             expects_html: false,
             accepts_html_attachment: false,
-            reuse: None,
             replacement_identity: None,
             observed_identity: tokio::sync::Mutex::new(None),
         }
@@ -1093,12 +1091,6 @@ pub(crate) fn html_response_hint(
 /// 尾段抢救依赖快速回收，故用更激进的 5s。
 pub(crate) const CHUNK_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub(crate) async fn discard_reused_segments(db: &Db, task_id: &str) {
-    if let Err(error) = db.delete_segment_rows(task_id).await {
-        tracing::warn!(task_id, %error, "could not discard segment layout after SHA-256 reuse");
-    }
-}
-
 /// 等待响应头的上限。只覆盖「发出请求 → 收到响应头」阶段，不限制响应体速度，
 /// 所以慢速但健康的连接不受影响；不设在共享 client 上，避免误伤大文件 body。
 pub(crate) const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1737,14 +1729,6 @@ pub(crate) async fn resolve_file_info_once(
         _ => None,
     };
 
-    let head_sha256 = head_result
-        .as_ref()
-        .and_then(|result| result.as_ref().ok())
-        .and_then(|r| crate::http_resume::response_sha256(r.status(), r.headers(), true));
-    let get_sha256 = get_result
-        .as_ref()
-        .ok()
-        .and_then(|r| crate::http_resume::response_sha256(r.status(), r.headers(), false));
     // Extract HEAD response (if successful)
     let mut head_status_desc = String::new();
     let head_data = match head_result {
@@ -1882,29 +1866,6 @@ pub(crate) async fn resolve_file_info_once(
             );
         }
     }
-    // HEAD must describe the same representation as the ranged GET.
-    fn strong_etag(headers: &reqwest::header::HeaderMap) -> Option<&[u8]> {
-        let mut etags = headers.get_all(reqwest::header::ETAG).iter();
-        let etag = etags.next()?.as_bytes();
-        let opaque = etag.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
-        (etags.next().is_none()
-            && opaque
-                .iter()
-                .all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80))
-        .then_some(etag)
-    }
-    let same_target = match (&head_data, &get_data) {
-        (Some((head, head_url)), Some((get, get_url, _, _))) => {
-            head_url == get_url
-                && strong_etag(head).is_some_and(|tag| strong_etag(get) == Some(tag))
-        }
-        _ => false,
-    };
-    let sha256 = match (head_sha256.filter(|_| same_target), get_sha256) {
-        (Some(head), Some(get)) if head != get => None,
-        (Some(digest), _) | (_, Some(digest)) => Some(digest),
-        (None, None) => None,
-    };
 
     // --- Phase 3: Parse metadata from merged headers ------------------------
     // A 206 response from GET proves range support even without Accept-Ranges header.
@@ -2058,7 +2019,6 @@ pub(crate) async fn resolve_file_info_once(
         etag,
         last_modified,
         content_encoding_compressed,
-        sha256,
     })
 }
 
@@ -2149,7 +2109,6 @@ pub(crate) async fn resolve_file_info_plain_get_fallback(
 
     let final_url = resp.url().clone();
     let headers = resp.headers().clone();
-    let sha256 = crate::http_resume::response_sha256(resp.status(), &headers, false);
     // 只读响应头，立即 drop response——绝不读取 body，避免消耗一次性 token
     // 或对配额受限的连接造成额外压力。真正的下载阶段会重新发起独立请求。
     drop(resp);
@@ -2213,7 +2172,6 @@ pub(crate) async fn resolve_file_info_plain_get_fallback(
         etag,
         last_modified,
         content_encoding_compressed,
-        sha256,
     })
 }
 
@@ -2330,7 +2288,6 @@ pub(crate) fn held_file_info(url: &str, spec: &RequestSpec, resp: &reqwest::Resp
         etag: header_text(reqwest::header::ETAG),
         last_modified: header_text(reqwest::header::LAST_MODIFIED),
         content_encoding_compressed,
-        sha256: crate::http_resume::response_sha256(resp.status(), headers, false),
     }
 }
 

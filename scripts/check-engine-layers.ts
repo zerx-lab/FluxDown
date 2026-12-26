@@ -17,7 +17,7 @@ export const LAYERS: readonly (readonly [name: string, modules: string])[] = [
   ["net", `auto_proxy bt_config bt_types cdn client_cache components egress egress_router geoip http_client
     http_request http_resume multi_nic net_iface pac pac_js protocol_proxy proxy_config request_spec
     route_health tracker_subscription`],
-  ["job", `category_route content_reuse intercept intercept_port job landed_output media_output media_plan output pac_route
+  ["job", `category_route intercept intercept_port job landed_output media_output media_plan output pac_route
     rule_route subscription`],
   ["protocol", `auto_probe bt_downloader bt_guard bt_local_seed bt_move bt_partfile bt_seeding bt_sparse
     bt_status bt_task_files bt_verify bt_window dash_downloader downloader ed2k ftp_downloader

@@ -1,6 +1,5 @@
 //! Proof for reusing HTTP bytes after replacing a download address.
 
-use base64::Engine as _;
 use reqwest::{StatusCode, Url, header};
 use sha2::{Digest as _, Sha256};
 
@@ -78,69 +77,6 @@ pub(crate) fn confirms_range(
             }
         })
         && response_identity(url, headers).as_deref() == Some(expected_identity)
-}
-
-/// RFC 9530: Repr-Digest hashes the full representation; Content-Digest only
-/// hashes this message, so use it exclusively for a whole, identity GET.
-pub(crate) fn response_sha256(
-    status: StatusCode,
-    headers: &header::HeaderMap,
-    head: bool,
-) -> Option<String> {
-    if (status != StatusCode::OK && (head || status != StatusCode::PARTIAL_CONTENT))
-        || headers
-            .get_all(header::CONTENT_ENCODING)
-            .iter()
-            .any(|value| {
-                !value
-                    .to_str()
-                    .is_ok_and(|value| value.trim().eq_ignore_ascii_case("identity"))
-            })
-    {
-        return None;
-    }
-    let repr = digest_header(headers, "repr-digest")?;
-    let content =
-        if !head && status == StatusCode::OK && !headers.contains_key(header::CONTENT_RANGE) {
-            digest_header(headers, "content-digest")?
-        } else {
-            None
-        };
-    match (repr, content) {
-        (Some(a), Some(b)) if a != b => None,
-        (Some(digest), _) | (_, Some(digest)) => Some(hex::encode(digest)),
-        (None, None) => None,
-    }
-}
-
-// Outer None means malformed or ambiguous, not merely absent.
-pub(crate) fn digest_header(
-    headers: &header::HeaderMap,
-    name: &'static str,
-) -> Option<Option<[u8; 32]>> {
-    let mut result = None;
-    for value in headers.get_all(name).iter() {
-        for member in value.to_str().ok()?.split(',') {
-            let (key, value) = member.trim().split_once('=')?;
-            if key != "sha-256" {
-                continue;
-            }
-            if result.is_some() {
-                return None;
-            }
-            let encoded = value
-                .split(';')
-                .next()?
-                .strip_prefix(':')?
-                .strip_suffix(':')?;
-            let mut bytes = [0; 33];
-            let count = base64::engine::general_purpose::STANDARD
-                .decode_slice(encoded, &mut bytes)
-                .ok()?;
-            result = Some(bytes.get(..count)?.try_into().ok()?);
-        }
-    }
-    Some(result)
 }
 
 /// Content-Encoding types that the server may apply to response bodies.

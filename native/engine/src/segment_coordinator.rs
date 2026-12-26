@@ -810,30 +810,6 @@ pub async fn run_coordinated_download(
             preallocate_file_len(dest, effective_total_bytes as u64, &temp_file_guard).await?;
         }
     }
-    // Snapshot the preallocation before workers run; never unlink a different file.
-    let reuse_stage = if !spec.verifies_replacement()
-        && spec
-            .reuse
-            .as_ref()
-            .is_some_and(|reuse| reuse.may_check_response())
-    {
-        let path = dest.to_path_buf();
-        match tokio::task::spawn_blocking(move || crate::file_hash::VerifiedFile::capture(&path))
-            .await
-        {
-            Ok(Ok(stage)) => Some(stage),
-            Ok(Err(error)) => {
-                tracing::debug!(task_id, %error, "no verified preallocation to clean up after reuse");
-                None
-            }
-            Err(error) => {
-                tracing::warn!(task_id, %error, "preallocation snapshot worker failed");
-                None
-            }
-        }
-    } else {
-        None
-    };
     // Each verified replacement response must finish the exact requested
     // interval. Do not shrink a live interval under a worker.
     let split_window = if spec.verifies_replacement() {
@@ -1446,12 +1422,6 @@ pub async fn run_coordinated_download(
                     }
 
                     Some(WorkerEvent::Failed { worker_id, seg_index, error }) => {
-                        if matches!(error, DownloadError::ReusedFile { .. }) {
-                            worker_cancel.cancel();
-                            worker_assign_txs.clear();
-                            final_error = Some(error);
-                            break;
-                        }
                         // worker 失败时已把共享进度退回真正落盘的位置。采样进度可能含
                         // 未落盘的字节，用它重派会在文件里留下空洞。
                         sync_downloaded_from_shared(&mut segments, &seg_states);
@@ -3069,12 +3039,6 @@ pub async fn run_coordinated_download(
     flush_source_bytes(db, task_id, spawn_gen, source_peak, &mut source_flushed).await;
 
     if let Some(err) = final_error {
-        if matches!(err, DownloadError::ReusedFile { .. }) {
-            if let Some(stage) = reuse_stage {
-                crate::file_hash::discard_staged_file(task_id, dest, stage).await;
-            }
-            crate::http_exchange::discard_reused_segments(db, task_id).await;
-        }
         // Report traffic from rejected attempts that arrived after the final UI tick.
         if let (Some(transfer_bytes), Some((snapshot, runtime))) =
             (byte_counts.received(), replacement_failure_geometry)

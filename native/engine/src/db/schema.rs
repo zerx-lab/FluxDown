@@ -767,8 +767,9 @@ impl Db {
         self.add_column_if_missing("tasks", "file_hash", "TEXT NOT NULL DEFAULT ''")
             .await?;
         for ddl in [
-            "CREATE INDEX IF NOT EXISTS idx_reuse_size ON tasks(total_bytes, completed_at DESC) WHERE status = 3 AND file_missing NOT IN (2, 4)",
-            "CREATE INDEX IF NOT EXISTS idx_reuse_hash ON tasks(file_hash, completed_at DESC) WHERE status = 3 AND file_missing NOT IN (2, 4)",
+            // v0.6.15-rc.1 按内容查找旧文件用的索引，功能已取消。
+            "DROP INDEX IF EXISTS idx_reuse_size",
+            "DROP INDEX IF EXISTS idx_reuse_hash",
             "CREATE INDEX IF NOT EXISTS idx_unfinished_tracks ON tasks(id) WHERE status <> 3 AND file_missing NOT IN (2, 4)",
         ] {
             sqlx::query(ddl).execute(&self.pool).await?;

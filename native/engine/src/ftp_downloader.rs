@@ -653,7 +653,6 @@ fn resolve_ftp_info_sync(
         last_modified,
         // FTP has no Content-Encoding concept.
         content_encoding_compressed: false,
-        sha256: None,
     })
 }
 

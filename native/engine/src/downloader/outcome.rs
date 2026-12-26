@@ -253,13 +253,12 @@ pub(crate) fn existing_file_frame(
     size: i64,
     file_name: String,
     save_dir: String,
-    after_transfer: bool,
 ) -> Box<ProgressUpdate> {
     Box::new(ProgressUpdate {
         task_id: task_id.to_owned(),
         downloaded_bytes: size,
-        // A match before transfer adds a local file's size, not network traffic.
-        download_baseline: (!after_transfer).then_some(size),
+        // An existing file adds its size, not network traffic.
+        download_baseline: Some(size),
         total_bytes: size,
         status: 3,
         file_name,
@@ -268,19 +267,14 @@ pub(crate) fn existing_file_frame(
     })
 }
 
-/// 内容复用：manager 已在事务里提交完成态。
+/// 认领已核对的同名文件：manager 已在事务里提交完成态。
 pub(crate) fn adopted(
     task_id: &str,
     size: i64,
     file_name: String,
     save_dir: String,
-    after_transfer: bool,
 ) -> WorkerOutcome {
     WorkerOutcome::Committed(Some(existing_file_frame(
-        task_id,
-        size,
-        file_name,
-        save_dir,
-        after_transfer,
+        task_id, size, file_name, save_dir,
     )))
 }

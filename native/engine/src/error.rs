@@ -89,13 +89,6 @@ pub enum DownloadError {
     VersionChanged(String),
     #[error("{}", UNVERIFIED_SOURCE_ERROR)]
     UnverifiedSource,
-    #[error("download reused a SHA-256-verified local file")]
-    ReusedFile {
-        size: i64,
-        name: String,
-        save_dir: String,
-        after_transfer: bool,
-    },
     /// 服务器对 `Range: bytes=X-Y` 请求回了 `206 Partial Content`，但响应的
     /// `Content-Range` 起点与我们请求的偏移【不一致】（或整体缺失且请求非从 0
     /// 起）——典型于劣质 CDN（如 123 盘免费下载节点）在签名 URL 失效/超配额时，

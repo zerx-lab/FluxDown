@@ -691,11 +691,9 @@ pub(super) async fn do_segment_with_retry(
                 attempts = 0;
             }
             Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
-            Err(
-                e @ (DownloadError::UnverifiedSource
-                | DownloadError::UnexpectedHtml(_)
-                | DownloadError::ReusedFile { .. }),
-            ) => return Err(e),
+            Err(e @ (DownloadError::UnverifiedSource | DownloadError::UnexpectedHtml(_))) => {
+                return Err(e);
+            }
             // 文件版本变化：重试必然拿到同样的 200（validator 永不再匹配），且旧数据
             // 已作废。立即返回，让 coordinator 走 Path B → run_download_inner 清空临时
             // 文件 + 重下新版本；绝不当瞬时错误退避重试（那会空烧退避并误入串行降级
@@ -1101,17 +1099,6 @@ pub(super) async fn do_segment(
         });
     }
     spec.persist_confirmed_ua(&used, db, task_id).await;
-    if safe_for_reuse
-        && !spec.verifies_replacement()
-        && sys_lease
-        && scope.owns_task_total
-        && actual_start == 0
-        && (resp.status() == reqwest::StatusCode::OK
-            || crate::http_resume::parse_content_range_start(resp.headers()) == Some(0))
-        && let Some(reuse) = &spec.reuse
-    {
-        reuse.check_response(db, task_id, cancel, &resp).await?;
-    }
     if reuse_redirect && direct.is_none() && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         request_path.learn_redirect(url, resp.url().as_str());
     }
@@ -1948,9 +1935,7 @@ pub(super) fn record_shutdown_worker_event(
     final_error: &mut Option<DownloadError>,
 ) {
     if let WorkerEvent::Failed { error, .. } = event {
-        if matches!(error, DownloadError::ReusedFile { .. }) {
-            *final_error = Some(error);
-        } else if matches!(error, DownloadError::Io(_) | DownloadError::Db(_)) {
+        if matches!(error, DownloadError::Io(_) | DownloadError::Db(_)) {
             if matches!(final_error, None | Some(DownloadError::Cancelled)) {
                 *final_error = Some(error);
             } else {

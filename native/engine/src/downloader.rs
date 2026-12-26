@@ -12,7 +12,6 @@ use checksum::clean_http_restart_staging;
 use checksum::discard_checksum_mismatch;
 use checksum::inspect_checksum;
 pub use checksum::normalize_checksum_spec;
-pub(crate) use checksum::parse_checksum_spec;
 use checksum::range_restart_failed;
 pub(crate) use checksum::recover_http_checksum_discard;
 pub(crate) use checksum::verify_checksum;
@@ -51,7 +50,6 @@ use crate::http_exchange::DownloadSpec;
 use crate::http_exchange::InspectedPrefix;
 use crate::http_exchange::UNEXPECTED_HTML_PREFIX;
 use crate::http_exchange::adapt_probe_request;
-use crate::http_exchange::discard_reused_segments;
 use crate::http_exchange::filename_looks_like_html;
 use crate::http_exchange::html_response_hint;
 use crate::http_exchange::persist_adapted_spec;
@@ -78,13 +76,12 @@ use tokio_util::sync::CancellationToken;
 use self::outcome::WorkerOutcome;
 use crate::db::Db;
 use crate::events::EventSink;
-use crate::file_hash::HashAlgorithm;
 use crate::job::ProgressSender;
 use crate::logger::log_info;
 use crate::naming::{name_from_url, sanitize_filename};
+use crate::publication::ReusePublication;
 use crate::speed_limiter::SpeedLimiter;
 use crate::temp_file_guard::TempFileGuard;
-use crate::{file_hash::discard_staged_file, publication::ReusePublication};
 
 // ---------------------------------------------------------------------------
 // RequestSpec: 完整 HTTP 请求事务的内部表示
@@ -318,7 +315,7 @@ fn is_youtube_stream_fragment(content_type: &str) -> bool {
 pub async fn run_download(params: DownloadParams) {
     let (db, progress_tx) = (params.db.clone(), params.progress_tx.clone());
     let task_id = params.task_id.clone();
-    run_http_download(params, false, None, None)
+    run_http_download(params, false, None)
         .await
         .commit_standalone(&db, &task_id, &progress_tx)
         .await;
@@ -327,7 +324,6 @@ pub async fn run_download(params: DownloadParams) {
 pub(crate) async fn run_http_download(
     mut params: DownloadParams,
     html_only: bool,
-    reuse: Option<crate::content_reuse::ReuseSession>,
     active_identity: Option<&std::sync::Arc<ActiveRequestIdentity>>,
 ) -> WorkerOutcome {
     let preprobed = params.preprobed.take();
@@ -337,7 +333,6 @@ pub(crate) async fn run_http_download(
         preprobed,
         html_only,
         &mut range_restart,
-        reuse,
         active_identity,
     )
     .await;
@@ -369,14 +364,6 @@ pub(crate) async fn run_http_download(
                 }),
                 Err(e) => Err(e),
             }
-        }
-        Err(DownloadError::ReusedFile {
-            size,
-            name,
-            save_dir,
-            after_transfer,
-        }) => {
-            return outcome::adopted(&params.task_id, size, name, save_dir, after_transfer);
         }
         Err(error) => Err(error),
     };
@@ -548,7 +535,6 @@ async fn run_download_inner(
     preprobed: Option<Result<PreprobedInfo, DownloadError>>,
     html_only: bool,
     range_restart: &mut Option<RangeRestart>,
-    reuse: Option<crate::content_reuse::ReuseSession>,
     active_identity: Option<&std::sync::Arc<ActiveRequestIdentity>>,
 ) -> Result<HttpOutput, DownloadError> {
     log_info!("[download] task {} starting", p.task_id);
@@ -737,7 +723,6 @@ async fn run_download_inner(
             last_modified: String::new(),
             // Hint mode skips the probe — no Content-Encoding info.
             content_encoding_compressed: false,
-            sha256: None,
         }
     } else {
         let (info, held) = if let Some(preprobed) = preprobed {
@@ -873,7 +858,6 @@ async fn run_download_inner(
         };
     }
     spec.replacement_identity = resume_identity;
-    spec.reuse = reuse;
     let spec_ref = std::sync::Arc::new(spec);
 
     // A hinted filename is not response evidence; hinted downloads are checked when data arrives.
@@ -896,11 +880,6 @@ async fn run_download_inner(
     // 防止已取消的任务仍然在磁盘上创建临时文件。
     if p.cancel_token.is_cancelled() {
         return Err(DownloadError::Cancelled);
-    }
-    if !verify_replacement && let Some(reuse) = &spec_ref.reuse {
-        reuse
-            .check_probe(&p.db, &p.task_id, &p.cancel_token, &info)
-            .await?;
     }
 
     // info.file_name 来自 probe，已经过 sanitize_filename；用户/API 显式提供的
@@ -1726,60 +1705,6 @@ async fn run_download_inner(
         staged_version = Some(version);
     }
 
-    if !used_range_restart
-        && let Some(reuse) = &spec_ref.reuse
-        && let Ok(size) = u64::try_from(actual_total)
-    {
-        let adopted = if let Some(digest) = staged_hash
-            .as_deref()
-            .and_then(|hash| hash.strip_prefix("sha256="))
-        {
-            let adopted = reuse
-                .try_reuse(&p.db, &p.task_id, &p.cancel_token, digest, Some(size))
-                .await?;
-            if adopted.is_some()
-                && let Some(version) = staged_version.take()
-            {
-                discard_staged_file(&p.task_id, temp_path, version).await;
-            }
-            adopted
-        } else {
-            let (adopted, stage) = reuse
-                .try_reuse_staged(
-                    &p.db,
-                    &p.task_id,
-                    &p.cancel_token,
-                    temp_path,
-                    size,
-                    staged_hash.as_deref().zip(staged_version.as_ref()),
-                )
-                .await?;
-            if let Some((digest, version)) = stage
-                && staged_version.is_none()
-            {
-                if reuse.record_sha256 {
-                    staged_hash = Some(crate::file_hash::hash_spec(HashAlgorithm::Sha256, &digest));
-                }
-                staged_version = Some(version);
-            }
-            adopted
-        };
-        if let Some(output) = adopted {
-            if actual_use_segments {
-                discard_reused_segments(&p.db, &p.task_id).await;
-            }
-            return Err(DownloadError::ReusedFile {
-                size: output.size,
-                name: output.file_name,
-                save_dir: output.save_dir,
-                after_transfer: true,
-            });
-        }
-        if p.cancel_token.is_cancelled() {
-            return Err(DownloadError::Cancelled);
-        }
-    }
-
     // F034: rename 前对临时文件做 sync_all，确保内核页缓存已持久化到存储介质。
     //
     // 之前各下载路径只做 BufWriter::flush（把用户态缓冲刷到内核），从不
@@ -2356,8 +2281,7 @@ mod single_resume_tests {
             uuid::Uuid::new_v4()
         ));
         tokio::fs::create_dir_all(&dir).await?;
-        // Keep the published outputs outside the reuse scan. Both transfers
-        // must exercise publication followed by a rejected completion write.
+        // Both transfers must exercise publication followed by a rejected completion write.
         let default_dir = dir.join("default");
         tokio::fs::create_dir(&default_dir).await?;
         let db_url = crate::db::sqlite_url(&dir.join("completion.db"));
@@ -2606,8 +2530,7 @@ mod single_resume_tests {
             .set_task_category_route(&params.task_id, &route.to_column()?)
             .await?;
 
-        let output =
-            super::run_download_inner(&mut params, None, false, &mut None, None, None).await?;
+        let output = super::run_download_inner(&mut params, None, false, &mut None, None).await?;
         assert_eq!(output.renamed.as_deref(), Some("photo.jpg"));
         let path = base.join("photo.jpg");
         let error = super::ReusePublication::lock(&params.db)

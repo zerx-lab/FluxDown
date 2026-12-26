@@ -602,7 +602,6 @@ mod tests {
             etag: String::new(),
             last_modified: String::new(),
             content_encoding_compressed: false,
-            sha256: None,
         }
     }
 

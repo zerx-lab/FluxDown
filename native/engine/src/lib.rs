@@ -55,7 +55,6 @@ pub(crate) mod client_cache;
 pub mod components;
 pub mod config_defaults;
 pub(crate) mod conn_policy;
-pub(crate) mod content_reuse;
 /// 请求凭据（Cookie / Authorization / Referer）对锚点 URL 的作用域判定（公共后缀表）。
 /// 离线节点（`fluxdown_offline_worker`）逐跳跟随重定向时复用同一套规则。
 pub mod credential_scope;

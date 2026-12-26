@@ -795,17 +795,6 @@ pub(super) async fn download_single_once(
         && !actual_resume
         && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
         && encoding.is_none();
-    // No file has been opened by this stream yet. In particular, a path
-    // created by someone else while the response was pending is not ours.
-    if persist_checkpoint
-        && !actual_resume
-        && existing_size.is_none()
-        && let Some(reuse) = &spec.reuse
-    {
-        reuse
-            .check_response(db, task_id, cancel_token, &resp)
-            .await?;
-    }
     if want_resume && !actual_resume {
         log_info!(
             "[download-single] task {} server returned {} (encoding={:?}) instead of a plain \

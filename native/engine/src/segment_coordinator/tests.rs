@@ -41,36 +41,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-#[test]
-fn committed_reuse_wins_over_sibling_failure_during_worker_drain() {
-    let mut outcome = Some(DownloadError::Other("sibling segment failed".into()));
-    crate::segment_coordinator::worker::record_shutdown_worker_event(
-        crate::segment_coordinator::worker::WorkerEvent::Failed {
-            worker_id: 0,
-            seg_index: 0,
-            error: DownloadError::ReusedFile {
-                size: 8,
-                name: "existing.bin".into(),
-                save_dir: "existing-directory".into(),
-                after_transfer: false,
-            },
-        },
-        &mut outcome,
-    );
-    crate::segment_coordinator::worker::record_shutdown_worker_event(
-        crate::segment_coordinator::worker::WorkerEvent::Failed {
-            worker_id: 2,
-            seg_index: 2,
-            error: DownloadError::Io(std::io::Error::other("sibling checkpoint failed")),
-        },
-        &mut outcome,
-    );
-    assert!(matches!(
-        outcome,
-        Some(DownloadError::ReusedFile { size: 8, name, .. }) if name == "existing.bin"
-    ));
-}
-
 #[tokio::test]
 async fn preallocate_file_len_preserves_data_and_never_shrinks_existing_file() {
     let dir = std::env::temp_dir().join(format!("fluxdown_prealloc_{}", uuid::Uuid::new_v4()));

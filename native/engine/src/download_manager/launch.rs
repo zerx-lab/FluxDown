@@ -391,10 +391,6 @@ impl DownloadManager {
             hls_http_fallback: plan.hls_http_fallback,
             done_tx: self.done_tx.clone(),
             spawn_gen: slot.generation,
-            default_save_dir: self.default_save_dir.clone(),
-            file_hash_gate: self.file_hash_gate.clone(),
-            record_sha256: self.hash_after_download
-                == Some(crate::file_hash::HashAlgorithm::Sha256),
             resolver_patch: plan.resolver_patch,
             pac_routing,
         };

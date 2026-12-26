@@ -84,8 +84,6 @@ pub struct FileInfo {
     /// Used together with `etag` for file-identity verification across segments.
     /// Empty when the server did not provide Last-Modified.
     pub last_modified: String,
-    /// Full, unencoded HTTP representation digest, if supplied by the server.
-    pub sha256: Option<String>,
     /// `true` when the server's probe response included a `Content-Encoding`
     /// other than `identity` (e.g. gzip, br, deflate).  Because reqwest is
     /// built WITHOUT gzip/brotli/deflate Cargo features, the compressed bytes

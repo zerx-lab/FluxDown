@@ -254,7 +254,6 @@ async fn is_unfinished(db: &Db, id: &str) -> Result<bool, ClientError> {
 }
 
 /// Resolve the engine's default directory independently of the task's `-d` override.
-/// Untracked files may be reused from this root, not from arbitrary destinations.
 ///
 /// `db` 必须是已持有写入者租约的句柄，避免在别的引擎正在使用的库上执行 schema 初始化。
 async fn resolve_default_save_dir(
@@ -272,7 +271,7 @@ async fn resolve_default_save_dir(
     }
     match std::env::current_dir() {
         Ok(dir) => Ok(dir.to_string_lossy().into_owned()),
-        // An absolute destination can work without a default untracked-file reuse root.
+        // An absolute destination can work without a default directory.
         Err(_) if explicit_dir.is_some_and(|dir| Path::new(dir).is_absolute()) => Ok(String::new()),
         Err(e) => Err(ClientError::new(
             format!("cannot resolve current dir: {e}"),
@@ -317,7 +316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_add_uses_configured_reuse_root_with_custom_destination() {
+    async fn local_add_keeps_name_and_destination_when_identical_files_exist() {
         let root = TestDir(std::env::temp_dir().join(format!(
             "fluxdown-cli-reuse-{}-{}",
             std::process::id(),
@@ -335,8 +334,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let original = configured.join("original.bin");
-        std::fs::write(&original, b"abc").unwrap();
+        std::fs::write(configured.join("original.bin"), b"abc").unwrap();
         std::fs::write(destination.join("untracked-cached.bin"), b"abc").unwrap();
         std::fs::write(destination.join("untracked-fresh.bin"), b"a").unwrap();
 
@@ -384,24 +382,13 @@ mod tests {
 
         let (db, _lease) = Db::open_exclusive(&data_dir).await.unwrap();
         let tasks = db.load_all_tasks().await.unwrap();
-        let reused = tasks
-            .iter()
-            .find(|task| task.url.ends_with("/cached.bin"))
-            .unwrap();
-        assert!(reused.duplicate_download);
-        assert_eq!(
-            Path::new(&reused.save_dir).join(&reused.file_name),
-            original
-        );
-        assert!(!destination.join("cached.bin").exists());
-        let fresh = tasks
-            .iter()
-            .find(|task| task.url.ends_with("/fresh.bin"))
-            .unwrap();
-        assert!(!fresh.duplicate_download);
-        let path = Path::new(&fresh.save_dir).join(&fresh.file_name);
-        assert_eq!(path, destination.join("fresh.bin"));
-        assert_eq!(std::fs::read(path).unwrap(), b"a");
+        for (name, bytes) in [("cached.bin", &b"abc"[..]), ("fresh.bin", b"a")] {
+            let task = tasks.iter().find(|task| task.url.ends_with(name)).unwrap();
+            assert!(!task.duplicate_download);
+            let path = Path::new(&task.save_dir).join(&task.file_name);
+            assert_eq!(path, destination.join(name));
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
     }
 
     /// 开着「相同链接去重」时再次添加已暂停的任务：接着下完，而不是永远等待。

@@ -1,161 +1,36 @@
-//! Reuse is based on the current bytes, never a name, length or cached digest.
+//! 认领任务目标路径上的已有文件：选了「跳过」且文件内容与任务的校验和一致时，不再下载。
+//! 只看任务自己的目标路径。内容相同但名称或目录不同的下载各自保留成品，不改用户选的名称和位置。
 
-use crate::file_hash::discard_staged_file;
 use crate::path_guard::paths_overlap;
 use crate::publication::is_linked_path;
-use std::collections::HashSet;
-use std::fs::{self, ReadDir};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) use crate::content_reuse::{
-    ReuseBackend, ReuseFuture, ReuseReply, ReusedOutput, StagedReuse,
-};
 use crate::db::Db;
 use crate::db::EDIT_JOURNAL_PREFIX;
-use crate::error::DownloadError;
 use crate::file_exists::ExistsDecision;
-use crate::file_hash::{FileHashError, HashAlgorithm, VerifiedFile, hash_verified_file};
+use crate::file_hash::VerifiedFile;
 use crate::path_guard::TEMP_EXT;
+use crate::path_guard::task_target_path;
 use crate::task_edit::storage::MovePlan;
 
 use super::{DownloadManager, TaskDone, TaskDonePhase, send_task_done};
-use crate::path_guard::{is_safe_file_name, task_target_path};
 
 const BT_STAGING_PREFIX: &str = ".bt_stage_";
 
-pub(super) fn expected_sha256(checksum: &str) -> Option<&str> {
-    let (algorithm, hex) = crate::downloader::parse_checksum_spec(checksum).ok()?;
-    (algorithm == HashAlgorithm::Sha256).then_some(hex)
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ReusedOutput {
+    pub(super) size: i64,
+    pub(super) save_dir: String,
+    pub(super) file_name: String,
 }
 
-enum ReuseQuery<'a> {
-    Expected { digest: &'a str, size: Option<u64> },
-    Staged { path: &'a Path, size: u64 },
-}
-
-/// Finds a match and lets the download actor commit it.
-#[derive(Debug)]
-pub(super) struct ActorReuse {
-    pub(super) default_dir: String,
-    pub(super) gate: Arc<Semaphore>,
-    pub(super) done_tx: mpsc::Sender<TaskDone>,
-    pub(super) generation: u64,
-    pub(super) reservation: Option<PathBuf>,
-}
-
-impl ActorReuse {
-    async fn publish_expected(
-        &self,
-        db: &Db,
-        task_id: &str,
-        cancel: &CancellationToken,
-        digest: &str,
-        size: Option<u64>,
-    ) -> ReuseReply {
-        let (tx, rx) = oneshot::channel();
-        match find(
-            db,
-            (&self.default_dir, &self.gate),
-            task_id,
-            ReuseQuery::Expected { digest, size },
-            cancel,
-            tx,
-        )
-        .await
-        {
-            Some(Ok(ReuseSearch {
-                candidate: Some(candidate),
-                ..
-            })) => self.publish_candidate(task_id, candidate, rx).await,
-            _ => Ok(None),
-        }
-    }
-
-    async fn publish_staged(
-        &self,
-        db: &Db,
-        task_id: &str,
-        cancel: &CancellationToken,
-        path: &Path,
-        size: u64,
-        checksum: Option<(&str, &VerifiedFile)>,
-    ) -> Result<StagedReuse, DownloadError> {
-        let (tx, rx) = oneshot::channel();
-        let Some(found) = find(
-            db,
-            (&self.default_dir, &self.gate),
-            task_id,
-            ReuseQuery::Staged { path, size },
-            cancel,
-            tx,
-        )
-        .await
-        else {
-            return Ok((None, None));
-        };
-        let ReuseSearch { candidate, stage } =
-            found.map_err(|error| DownloadError::Other(format!("staged SHA-256: {error}")))?;
-        // 校验和读过的与这次读到的不是同一版本：不复用。改名前还会按校验和核对一遍内容。
-        if let (Some((_, checksum_version)), Some((_, version))) = (checksum, &stage)
-            && !checksum_version.same_version(version)?
-        {
-            return Ok((None, None));
-        }
-        let reused = if let Some(mut candidate) = candidate {
-            candidate.verified_checksum = checksum.map(|(spec, _)| spec.to_owned());
-            self.publish_candidate(task_id, candidate, rx).await?
-        } else {
-            None
-        };
-        if reused.is_some() {
-            if let Some((_, claimed)) = stage {
-                discard_staged_file(task_id, path, claimed).await;
-            }
-            return Ok((reused, None));
-        }
-        Ok((reused, stage))
-    }
-
-    async fn publish_candidate(
-        &self,
-        task_id: &str,
-        mut candidate: ReuseCandidate,
-        rx: oneshot::Receiver<ReuseReply>,
-    ) -> ReuseReply {
-        candidate.reservation.clone_from(&self.reservation);
-        publish_candidate(&self.done_tx, self.generation, task_id, candidate, rx).await
-    }
-}
-
-impl ReuseBackend for ActorReuse {
-    fn expected<'a>(
-        &'a self,
-        db: &'a Db,
-        task_id: &'a str,
-        cancel: &'a CancellationToken,
-        digest: &'a str,
-        size: Option<u64>,
-    ) -> ReuseFuture<'a, ReuseReply> {
-        Box::pin(self.publish_expected(db, task_id, cancel, digest, size))
-    }
-
-    fn staged<'a>(
-        &'a self,
-        db: &'a Db,
-        task_id: &'a str,
-        cancel: &'a CancellationToken,
-        path: &'a Path,
-        size: u64,
-        checksum: Option<(&'a str, &'a VerifiedFile)>,
-    ) -> ReuseFuture<'a, Result<StagedReuse, DownloadError>> {
-        Box::pin(self.publish_staged(db, task_id, cancel, path, size, checksum))
-    }
-}
+type ReuseReply = Result<Option<ReusedOutput>, crate::error::DbError>;
 
 pub(super) async fn adopt_verified_existing(
     params: &crate::job::DownloadParams,
@@ -171,15 +46,13 @@ pub(super) async fn adopt_verified_existing(
     let candidate = ReuseCandidate {
         save_dir: params.save_dir.clone(),
         file_name: params.file_name.clone(),
-        digest: String::new(),
-        verified_checksum: Some(checksum),
+        checksum,
         expected_decision: decision,
         size,
         observed: Arc::new(ObservedFile {
             file: version,
             claimed: AtomicBool::new(false),
         }),
-        reservation: None,
         cancel: params.cancel_token.clone(),
         reply: Mutex::new(Some(reply)),
     };
@@ -224,23 +97,22 @@ async fn publish_candidate(
     match result {
         Ok(result) => result,
         Err(error) => {
-            tracing::debug!(%error, "content reuse responder closed");
+            tracing::debug!(%error, "existing file adoption responder closed");
             Ok(None)
         }
     }
 }
 
-/// A matching file observed by the hashing worker, pending association by the actor.
+/// The checked file at the task's own target, pending association by the actor.
 #[derive(Debug)]
 pub struct ReuseCandidate {
     save_dir: String,
     file_name: String,
-    digest: String,
-    verified_checksum: Option<String>,
+    /// 已核对的 `algo=hex`，认领后记为文件哈希。
+    checksum: String,
     expected_decision: ExistsDecision,
     size: i64,
     observed: Arc<ObservedFile>,
-    reservation: Option<PathBuf>,
     cancel: CancellationToken,
     reply: Mutex<Option<oneshot::Sender<ReuseReply>>>,
 }
@@ -256,7 +128,7 @@ impl ReuseCandidate {
                 })
             });
             if reply.send(result).is_err() {
-                tracing::debug!("content reuse receiver closed");
+                tracing::debug!("existing file adoption receiver closed");
             }
         }
     }
@@ -280,201 +152,6 @@ impl ObservedFile {
     }
 }
 
-struct ReuseSearch {
-    candidate: Option<ReuseCandidate>,
-    stage: Option<(String, VerifiedFile)>,
-}
-
-async fn find(
-    db: &Db,
-    (default_dir, gate): (&str, &Arc<Semaphore>),
-    task_id: &str,
-    query: ReuseQuery<'_>,
-    cancel: &CancellationToken,
-    reply: oneshot::Sender<ReuseReply>,
-) -> Option<Result<ReuseSearch, FileHashError>> {
-    let (expected, staged, size) = match query {
-        ReuseQuery::Expected { digest, size } => (Some(digest.to_ascii_lowercase()), None, size),
-        ReuseQuery::Staged { path, size } => (None, Some(path), Some(size)),
-    };
-    let history = match db
-        .reuse_candidate_paths(task_id, expected.as_deref(), size)
-        .await
-    {
-        Ok(paths) => paths,
-        Err(error) => {
-            tracing::warn!(%error, "could not load candidate download paths for SHA-256 reuse");
-            return None;
-        }
-    };
-    let default_dir = if size.is_some() { default_dir } else { "" };
-    if history.is_empty() && default_dir.is_empty() {
-        return None;
-    }
-    let unfinished = match db.unfinished_dash_paths().await {
-        Ok(paths) => paths,
-        Err(error) => {
-            tracing::warn!(%error, "could not load unfinished DASH paths for SHA-256 reuse");
-            return None;
-        }
-    };
-    let permit = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return None,
-        permit = Arc::clone(gate).acquire_owned() => permit.ok()?,
-    };
-    let default_dir = default_dir.to_owned();
-    let staged = staged.map(Path::to_owned);
-    let worker_cancel = cancel.clone();
-    let worker = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let protected: HashSet<_> = unfinished
-            .into_iter()
-            .filter_map(|(dir, name)| task_target_path(&dir, &name))
-            .map(|path| fs::canonicalize(&path).unwrap_or(path))
-            .collect();
-        let mut claimed_stage = None;
-        let matched = match search(history, &default_dir, &worker_cancel, |path| {
-            check_file(
-                path,
-                expected.as_deref(),
-                staged.as_deref(),
-                &mut claimed_stage,
-                size,
-                &worker_cancel,
-                &protected,
-            )
-        }) {
-            Ok(matched) => matched,
-            Err(FileHashError::Cancelled) => return None,
-            Err(error) => return Some(Err(error)),
-        };
-        let candidate = matched.and_then(|(save_dir, file_name, observed)| {
-            let size = i64::try_from(observed.file.len()).ok()?;
-            let digest =
-                expected.or_else(|| claimed_stage.as_ref().map(|(digest, _)| digest.clone()))?;
-            Some(ReuseCandidate {
-                save_dir,
-                file_name,
-                digest,
-                verified_checksum: None,
-                expected_decision: ExistsDecision::None,
-                size,
-                observed: Arc::new(observed),
-                reservation: None,
-                cancel: worker_cancel,
-                reply: Mutex::new(Some(reply)),
-            })
-        });
-        Some(Ok(ReuseSearch {
-            candidate,
-            stage: claimed_stage,
-        }))
-    });
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => None,
-        result = worker => match result {
-            Ok(found) => found,
-            Err(error) => {
-                tracing::warn!(%error, "SHA-256 reuse worker failed");
-                None
-            }
-        },
-    }
-}
-
-fn search(
-    history: Vec<(String, String)>,
-    default_dir: &str,
-    cancel: &CancellationToken,
-    mut check: impl FnMut(&Path) -> Result<Option<ObservedFile>, FileHashError>,
-) -> Result<Option<(String, String, ObservedFile)>, FileHashError> {
-    // Prefer recorded paths so existing tasks keep exactly the same path spelling.
-    let mut checked = HashSet::new();
-    for (dir, name) in history {
-        if cancel.is_cancelled() {
-            return Ok(None);
-        }
-        if !eligible_name(&name) {
-            continue;
-        }
-        let path = Path::new(&dir).join(&name);
-        if outside_bt_staging(&path)
-            && !checked.contains(&path)
-            && let Some(observed) = check(&path)?
-        {
-            return Ok(Some((dir, name, observed)));
-        }
-        checked.insert(path);
-    }
-    let root = Path::new(default_dir);
-    let Some(entries) = (!default_dir.is_empty() && outside_bt_staging(root))
-        .then(|| read_dir(root))
-        .flatten()
-    else {
-        return Ok(None);
-    };
-    let mut dirs = vec![entries];
-    // Unregistered files have no index. Reuse is opportunistic: a miss must
-    // not turn each download into a recursive scan of an entire NAS volume.
-    for _ in 0..128 {
-        let Some(dir) = dirs.last_mut() else { break };
-        if cancel.is_cancelled() {
-            return Ok(None);
-        }
-        let Some(entry) = dir.next() else {
-            dirs.pop();
-            continue;
-        };
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                tracing::debug!(%error, "could not read download directory entry for SHA-256 reuse");
-                continue;
-            }
-        };
-        let path = entry.path();
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(error) => {
-                tracing::debug!(%error, "could not inspect download directory entry for SHA-256 reuse");
-                continue;
-            }
-        };
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if !eligible_name(name) {
-            continue;
-        }
-        if file_type.is_dir() {
-            if let Some(children) = read_dir(&path) {
-                dirs.push(children);
-            }
-        } else if file_type.is_file()
-            && !checked.contains(&path)
-            && !name.ends_with(".audio.m4a")
-            && let Some(dir) = path.parent().and_then(Path::to_str)
-            && let Some(observed) = check(&path)?
-        {
-            return Ok(Some((dir.to_owned(), name.to_owned(), observed)));
-        }
-    }
-    Ok(None)
-}
-
-fn eligible_name(name: &str) -> bool {
-    is_safe_file_name(name)
-        && !name.starts_with(BT_STAGING_PREFIX)
-        && !name.starts_with(".fluxdown-restart-")
-        && !name.ends_with(TEMP_EXT)
-        && !name.ends_with(".mp4.tmp")
-        && !name.ends_with(".part")
-        && !name.ends_with(".fdmoving")
-        && !name.starts_with(".fdremux-")
-}
-
 fn outside_bt_staging(path: &Path) -> bool {
     let is_staging = |path: &Path| {
         path.components().any(|component| {
@@ -485,66 +162,6 @@ fn outside_bt_staging(path: &Path) -> bool {
         })
     };
     !is_staging(path) && fs::canonicalize(path).is_ok_and(|canonical| !is_staging(&canonical))
-}
-
-fn read_dir(path: &Path) -> Option<ReadDir> {
-    match fs::read_dir(path) {
-        Ok(entries) => Some(entries),
-        Err(error) => {
-            tracing::debug!(%error, "could not read download directory for SHA-256 reuse");
-            None
-        }
-    }
-}
-
-fn check_file(
-    path: &Path,
-    expected: Option<&str>,
-    staged: Option<&Path>,
-    claimed_stage: &mut Option<(String, VerifiedFile)>,
-    size_hint: Option<u64>,
-    cancel: &CancellationToken,
-    protected: &HashSet<PathBuf>,
-) -> Result<Option<ObservedFile>, FileHashError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && size_hint.is_none_or(|size| size == meta.len()) => {}
-        Ok(_) => return Ok(None),
-        Err(error) => {
-            tracing::trace!(%error, "could not inspect candidate for SHA-256 reuse");
-            return Ok(None);
-        }
-    }
-    if !protected.is_empty()
-        && (protected.contains(path)
-            || fs::canonicalize(path).is_ok_and(|path| protected.contains(&path)))
-    {
-        return Ok(None);
-    }
-    // Do not read the staged file unless there is a viable same-size candidate.
-    if let Some(staged) = staged
-        && claimed_stage.is_none()
-    {
-        *claimed_stage = Some(hash_verified_file(staged, HashAlgorithm::Sha256, || {
-            cancel.is_cancelled()
-        })?);
-    }
-    let digest = expected.or_else(|| claimed_stage.as_ref().map(|(digest, _)| digest.as_str()));
-    Ok(
-        match hash_verified_file(path, HashAlgorithm::Sha256, || cancel.is_cancelled()) {
-            Ok((actual, file)) if digest == Some(actual.as_str()) => Some(ObservedFile {
-                file,
-                claimed: AtomicBool::new(false),
-            }),
-            Ok(_)
-            | Err(FileHashError::Cancelled | FileHashError::NotEligible | FileHashError::Stale) => {
-                None
-            }
-            Err(error) => {
-                tracing::debug!(%error, "could not read candidate for SHA-256 reuse");
-                None
-            }
-        },
-    )
 }
 
 /// 磁盘上的 `path` 是否正被别的任务搬移或收尾：现在认领它，稍后会随那个任务消失。
@@ -604,15 +221,15 @@ impl DownloadManager {
         let Some(path) = task_target_path(&candidate.save_dir, &candidate.file_name) else {
             return Ok(None);
         };
-        // Do not stall the actor for optional deduplication.
+        // Do not stall the actor: without the lock the task simply downloads its own copy.
         let Some(_gate) = self.db.try_lock_reuse_publication() else {
             return Ok(None);
         };
         if output_in_flux(&self.db, &path).await? {
             return Ok(None);
         }
-        // Search only uses a snapshot. A DASH worker may have published its
-        // completed track (and already paused) before this candidate arrived.
+        // A DASH worker may have published its completed track (and already
+        // paused) at this path before the candidate arrived.
         for (dir, name) in self.db.unfinished_dash_paths().await? {
             if let Some(track) = task_target_path(&dir, &name)
                 && paths_overlap(&track, &path).await
@@ -622,9 +239,6 @@ impl DownloadManager {
         }
         let reserved = super::reserved_snapshot(&self.reserved_temp_paths);
         for temp in reserved {
-            if candidate.reservation.as_ref() == Some(&temp) {
-                continue;
-            }
             let Some(name) = temp
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -674,22 +288,13 @@ impl DownloadManager {
         if !candidate.observed.claim() {
             return Ok(None);
         }
-        let file_hash = candidate.verified_checksum.as_deref().map_or_else(
-            || {
-                std::borrow::Cow::Owned(crate::file_hash::hash_spec(
-                    HashAlgorithm::Sha256,
-                    &candidate.digest,
-                ))
-            },
-            std::borrow::Cow::Borrowed,
-        );
         let linked = self
             .db
             .complete_reused_file(
                 task_id,
                 (&candidate.save_dir, &candidate.file_name),
                 candidate.size,
-                &file_hash,
+                &candidate.checksum,
                 candidate.expected_decision,
                 &candidate.cancel,
             )
@@ -759,15 +364,10 @@ pub(super) async fn task_has_linked_artifacts(db: &Db, task: &crate::model::Task
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::content_reuse::ReuseSession;
     use crate::download_manager::DownloadManagerConfig;
     use crate::download_manager::run_registry::ActiveRun;
-    use crate::http_resume::response_sha256;
+    use crate::file_hash::{HashAlgorithm, hash_spec, hash_verified_file};
     use futures_util::FutureExt as _;
-    use reqwest::{
-        StatusCode,
-        header::{self, HeaderMap, HeaderValue},
-    };
 
     fn test_manager(db: Db, root: &Path) -> DownloadManager {
         DownloadManager::new(
@@ -814,15 +414,13 @@ mod tests {
         ReuseCandidate {
             save_dir: path.parent().unwrap().to_string_lossy().into_owned(),
             file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
-            digest,
-            verified_checksum: None,
+            checksum: hash_spec(HashAlgorithm::Sha256, &digest),
             expected_decision: ExistsDecision::None,
             size: i64::try_from(file.len()).unwrap(),
             observed: Arc::new(ObservedFile {
                 file,
                 claimed: AtomicBool::new(false),
             }),
-            reservation: None,
             cancel: CancellationToken::new(),
             reply: Mutex::new(None),
         }
@@ -850,111 +448,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_staged_reuse_cannot_publish_a_replacement() {
-        staged_reuse_with_changed_path(false).await;
-    }
-
-    #[tokio::test]
-    async fn accepted_staged_reuse_preserves_an_in_place_rewrite() {
-        staged_reuse_with_changed_path(true).await;
-    }
-
-    async fn staged_reuse_with_changed_path(accept: bool) {
-        let root = std::env::temp_dir().join(format!("reuse-stage-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
-        let stage = root.join(format!("incoming.bin{TEMP_EXT}"));
-        let existing = root.join("existing.bin");
-        fs::write(&stage, b"data").unwrap();
-        fs::write(&existing, b"data").unwrap();
-        let (db, mgr, cancel) = reuse_fixture(&root).await;
-        let (done_tx, mut done_rx) = mpsc::channel(1);
-        let session = ReuseSession {
-            backend: Box::new(ActorReuse {
-                default_dir: root.to_string_lossy().into_owned(),
-                gate: Arc::new(Semaphore::new(1)),
-                done_tx,
-                generation: 1,
-                reservation: None,
-            }),
-            checked_header: AtomicBool::new(false),
-            probe_checksum: None,
-            record_sha256: true,
-        };
-        let mut attempt =
-            std::pin::pin!(session.try_reuse_staged(&db, "reuse", &cancel, &stage, 4, None));
-        let done = tokio::select! {
-            done = done_rx.recv() => done.expect("candidate"),
-            result = &mut attempt => panic!("worker exited before sending: {result:?}"),
-        };
-        let TaskDonePhase::ReuseCandidate(candidate) = done.phase else {
-            panic!("worker did not submit a candidate");
-        };
-        if accept {
-            // Write to the same inode and force a different version independent
-            // of the filesystem's timestamp granularity.
-            fs::write(&stage, b"new!").unwrap();
-            let changed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&stage)
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_modified(changed))
-                .unwrap();
-        } else {
-            fs::rename(&stage, root.join("previous")).unwrap();
-            fs::write(&stage, b"new!").unwrap();
-            fs::remove_file(&existing).unwrap();
-        }
-        let committed = mgr
-            .commit_content_reuse("reuse", 1, &candidate)
-            .await
-            .unwrap();
-        candidate.respond(Ok(committed));
-        let (adopted, stage_hash) = attempt.await.unwrap();
-        if accept {
-            assert_eq!(adopted.unwrap().file_name, "existing.bin");
-        } else {
-            assert!(adopted.is_none());
-            let mut version = Some(stage_hash.expect("verified staged version").1);
-            let destination = root.join("incoming.bin");
-            assert!(
-                crate::output::claim_rename_checked(&stage, &destination, &mut version)
-                    .await
-                    .is_err()
-            );
-            assert!(!destination.exists());
-        }
-        assert_eq!(fs::read(&stage).unwrap(), b"new!");
-        drop(candidate);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
     async fn busy_file_mover_does_not_block_reuse_publication() {
         let db = Db::connect("sqlite::memory:").await.expect("db");
         let mut mgr = test_manager(db.clone(), &std::env::temp_dir());
         let cancel = activate(&mut mgr, "reuse");
-        let executable = std::env::current_exe().expect("test binary");
-        let executable = VerifiedFile::capture(&executable).expect("open test binary");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let (reply, response) = tokio::sync::oneshot::channel();
         let done = crate::download_manager::TaskDone {
             task_id: "reuse".into(),
             generation: 1,
             phase: crate::download_manager::TaskDonePhase::ReuseCandidate(Box::new(
                 ReuseCandidate {
-                    save_dir: std::env::temp_dir().to_string_lossy().into_owned(),
-                    file_name: "candidate.bin".into(),
-                    digest: "0".repeat(64),
-                    verified_checksum: None,
-                    expected_decision: ExistsDecision::None,
-                    size: i64::try_from(executable.len()).expect("size"),
-                    observed: Arc::new(ObservedFile {
-                        file: executable,
-                        claimed: AtomicBool::new(false),
-                    }),
-                    reservation: None,
                     cancel,
-                    reply: std::sync::Mutex::new(Some(reply)),
+                    reply: Mutex::new(Some(reply)),
+                    ..candidate_at(&path)
                 },
             )),
         };
@@ -968,30 +475,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_segment_reuse_keeps_only_an_already_committed_adoption() {
+    async fn cancelled_worker_keeps_only_an_already_committed_adoption() {
         let root = std::env::temp_dir().join(format!("reuse-cancel-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let path = root.join("existing.bin");
         fs::write(&path, b"data").unwrap();
-        let digest = candidate_at(&path).digest;
         let (db, mgr, active) = reuse_fixture(&root).await;
         let (done_tx, mut done_rx) = mpsc::channel(1);
-        let session = ReuseSession {
-            backend: Box::new(ActorReuse {
-                default_dir: root.to_string_lossy().into_owned(),
-                gate: Arc::new(Semaphore::new(1)),
-                done_tx,
-                generation: 1,
-                reservation: None,
-            }),
-            checked_header: AtomicBool::new(false),
-            probe_checksum: None,
-            record_sha256: false,
-        };
         for cancel_before_commit in [true, false] {
             let worker = active.child_token();
+            let (reply, rx) = oneshot::channel();
+            let candidate = ReuseCandidate {
+                cancel: worker.clone(),
+                reply: Mutex::new(Some(reply)),
+                ..candidate_at(&path)
+            };
             let mut attempt =
-                std::pin::pin!(session.try_reuse(&db, "reuse", &worker, &digest, Some(4)));
+                std::pin::pin!(publish_candidate(&done_tx, 1, "reuse", candidate, rx));
             let done = tokio::select! {
                 done = done_rx.recv() => done.expect("candidate"),
                 result = &mut attempt => panic!("worker exited before sending: {result:?}"),
@@ -1508,69 +1008,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reuse_excludes_bt_staging_ancestors_from_history_and_scan_roots() {
+    async fn bt_staging_files_cannot_be_adopted() {
         let root = std::env::temp_dir().join(format!("reuse-bt-staging-{}", uuid::Uuid::new_v4()));
         let stage = root.join(".bt_stage_active/payload");
         fs::create_dir_all(&stage).unwrap();
         let path = stage.join("existing.bin");
         fs::write(&path, b"staged data").unwrap();
-        let size = 11;
-        let (db, mgr, cancel) = reuse_fixture(&root).await;
+        let (_db, mgr, _) = reuse_fixture(&root).await;
         let candidate = candidate_at(&path);
-        let gate = Arc::new(Semaphore::new(1));
-        let scan = async |dir: &str| {
-            let (reply, _) = oneshot::channel();
-            find(
-                &db,
-                (dir, &gate),
-                "reuse",
-                ReuseQuery::Expected {
-                    digest: &candidate.digest,
-                    size: Some(size),
-                },
-                &cancel,
-                reply,
-            )
-            .await
-        };
-        let dir = stage.to_str().unwrap();
-        assert!(scan(dir).await.unwrap().unwrap().candidate.is_none());
-        db.insert_task(
-            "history",
-            "https://example.com/existing.bin",
-            "existing.bin",
-            dir,
-            1,
-            size as i64,
-            "",
-            "",
-            "",
-            3,
-        )
-        .await
-        .unwrap();
-        assert!(
-            scan(root.to_str().unwrap())
-                .await
-                .unwrap()
-                .unwrap()
-                .candidate
-                .is_none(),
-            "history must not reintroduce a file excluded from the directory scan"
-        );
-        #[cfg(unix)]
-        {
-            let alias = root.join("alias");
-            std::os::unix::fs::symlink(&stage, &alias).unwrap();
-            assert!(
-                scan(alias.to_str().unwrap())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .candidate
-                    .is_none()
-            );
-        }
         assert_eq!(
             mgr.commit_content_reuse("reuse", 1, &candidate)
                 .await
@@ -1579,123 +1024,5 @@ mod tests {
         );
         drop(candidate);
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn reuse_history_omits_cleared_primary_and_artifact_paths() {
-        let db = crate::db::Db::connect("sqlite::memory:").await.expect("db");
-        let digest = "f".repeat(64);
-        let hash = crate::file_hash::hash_spec(crate::file_hash::HashAlgorithm::Sha256, &digest);
-        for id in ["cleared", "owned"] {
-            db.insert_task(
-                id,
-                "https://example.com/payload.bin",
-                "primary.bin",
-                id,
-                1,
-                8,
-                "",
-                "",
-                "",
-                3,
-            )
-            .await
-            .expect("insert completed task");
-            db.set_task_file_hash(id, &hash)
-                .await
-                .expect("record digest");
-            db.add_task_artifact(id, "artifact.bin")
-                .await
-                .expect("record artifact");
-        }
-        assert!(
-            db.begin_task_file_clear("cleared")
-                .await
-                .expect("clear intent")
-        );
-        db.finish_task_file_clear("cleared", true)
-            .await
-            .expect("clear outcome");
-        let matching = db
-            .reuse_candidate_paths("new", Some(&digest), None)
-            .await
-            .expect("hash query");
-        assert_eq!(
-            matching,
-            vec![("owned".to_owned(), "primary.bin".to_owned())]
-        );
-        let all = db
-            .reuse_candidate_paths("new", Some(&digest), Some(8))
-            .await
-            .expect("history query");
-        assert_eq!(
-            all,
-            vec![
-                ("owned".to_owned(), "primary.bin".to_owned()),
-                ("owned".to_owned(), "artifact.bin".to_owned()),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn unique_downloads_do_not_fetch_unrelated_reuse_history() {
-        let db = Db::connect("sqlite::memory:").await.unwrap();
-        for n in 0..512 {
-            db.insert_task(
-                &format!("old-{n}"),
-                "https://example.com/a",
-                "a.bin",
-                "history",
-                1,
-                n + 1,
-                "",
-                "",
-                "",
-                3,
-            )
-            .await
-            .unwrap();
-        }
-        for size in 1024..1040 {
-            assert!(
-                db.reuse_candidate_paths("new", None, Some(size))
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-        }
-        assert_eq!(
-            db.reuse_candidate_paths("new", None, Some(42))
-                .await
-                .unwrap(),
-            [("history".to_owned(), "a.bin".to_owned())]
-        );
-    }
-
-    #[test]
-    fn never_uses_range_content_or_encoded_digest_as_the_file_hash() {
-        let value =
-            HeaderValue::from_static("sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:");
-        let mut headers = HeaderMap::new();
-        headers.insert("content-digest", value.clone());
-        assert_eq!(
-            response_sha256(StatusCode::PARTIAL_CONTENT, &headers, false),
-            None
-        );
-        assert_eq!(response_sha256(StatusCode::OK, &headers, true), None);
-        assert_eq!(
-            response_sha256(StatusCode::OK, &headers, false),
-            Some("0".repeat(64))
-        );
-        headers.insert("repr-digest", value.clone());
-        assert_eq!(
-            response_sha256(StatusCode::PARTIAL_CONTENT, &headers, false),
-            Some("0".repeat(64))
-        );
-        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        assert_eq!(response_sha256(StatusCode::OK, &headers, false), None);
-        headers.remove(header::CONTENT_ENCODING);
-        headers.append("repr-digest", value);
-        assert_eq!(response_sha256(StatusCode::OK, &headers, false), None);
     }
 }

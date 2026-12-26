@@ -50,11 +50,11 @@ The buttons at the bottom:
 - **Export task information (.txt)** - shown when more than one URL is entered; saves the parsed list to a text file.
 - **Cancel** - closes the window.
 
-### Reusing an existing file
+### Files with identical content
 
-For ordinary HTTP(S) downloads, FluxDown looks for matching files in the default download folder and among files recorded by completed tasks. It checks the file's current SHA-256, not just its name or size. If the full-file SHA-256 is available early, a match can save the transfer. Otherwise, FluxDown checks after downloading, before keeping a second copy.
+Each download is saved under its own name in the folder you chose, even if another file has the same content.
 
-A **Duplicate download** points to the existing file, which may be in another folder. **Re-download** requests a fresh copy. Deleting one task and its file leaves the file in place if another task still uses it.
+If the folder already has a file with the same name, **Settings → Download → When a file already exists** decides what happens. With **Skip**, an HTTP(S) task that has a checksum uses the existing file only if its content matches. The task is then marked **Duplicate download**. **Re-download** requests a fresh copy. Deleting one task and its file leaves the file in place if another task still uses it.
 
 ## Controlling Tasks
 

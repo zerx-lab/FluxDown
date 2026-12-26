@@ -1,4 +1,4 @@
-//! HTTP / HLS / DASH / FTP 任务的 worker 入口：起跑前定名、内容复用与协议分派。
+//! HTTP / HLS / DASH / FTP 任务的 worker 入口：起跑前定名、同名文件认领与协议分派。
 
 use super::PreludeCtx;
 use super::ReservedTempPath;
@@ -43,7 +43,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -417,12 +416,11 @@ pub(super) async fn finalize_start_file_name(
     params: &mut DownloadParams,
     reserved: &Arc<Mutex<HashSet<std::path::PathBuf>>>,
     ctx: PreludeCtx,
-    reuse: (bool, &mut bool),
+    fresh_download: bool,
     active_identity: Option<&ActiveRequestIdentity>,
     hls_root: &mut hls_downloader::RootRequest<'_>,
     completion: (&mpsc::Sender<TaskDone>, u64),
 ) -> StartPrelude {
-    let (fresh_download, allow_reuse) = reuse;
     // Step 1: DB 复读；存储故障不能被当成「尚无名字」继续落盘。
     let is_hls = ctx.protocol == DownloadProtocol::Hls;
     if params.file_name.is_empty() && !is_hls {
@@ -784,7 +782,6 @@ pub(super) async fn finalize_start_file_name(
                         error: error.into(),
                     };
                 }
-                *allow_reuse = false;
                 clear_skip = false;
             }
             match action {
@@ -1004,9 +1001,6 @@ pub(super) struct HttpFamilyRun {
     pub(super) hls_http_fallback: bool,
     pub(super) done_tx: mpsc::Sender<TaskDone>,
     pub(super) spawn_gen: u64,
-    pub(super) default_save_dir: String,
-    pub(super) file_hash_gate: Arc<Semaphore>,
-    pub(super) record_sha256: bool,
     /// resolver 下发的请求补丁；每次运行起跑前应用。
     pub(super) resolver_patch: Option<(String, crate::intercept::RequestPatch)>,
     /// 系统 PAC 路由（见 [`crate::pac_route`]）；每次运行起跑前按链接修正出口。
@@ -1026,7 +1020,6 @@ fn skip_existing(params: &DownloadParams, size: i64) -> WorkerOutcome {
             size,
             params.file_name.clone(),
             String::new(),
-            false,
         ),
         after_commit: None,
     })
@@ -1242,9 +1235,6 @@ pub(super) async fn run_http_family(run: HttpFamilyRun) -> TaskDonePhase {
         hls_http_fallback,
         done_tx,
         spawn_gen,
-        default_save_dir,
-        file_hash_gate,
-        record_sha256,
         resolver_patch,
         pac_routing,
     } = run;
@@ -1323,27 +1313,6 @@ pub(super) async fn run_http_family(run: HttpFamilyRun) -> TaskDonePhase {
         }
     };
     crate::intercept::sync_egress(&params);
-    let mut allow_reuse = protocol == DownloadProtocol::Http
-        && hls_discard.is_none()
-        && !html_only
-        && !fresh_download
-        && params.audio_url.is_none()
-        && params.spec.method == reqwest::Method::GET
-        && params.spec.body.is_none()
-        && !crate::intercept::wants(
-            params.interceptor.as_ref(),
-            crate::intercept_port::InterceptStage::Finalize,
-        );
-    if allow_reuse {
-        allow_reuse = match params.db.can_search_reuse(&task_id).await {
-            Ok(eligible) => eligible,
-            Err(error) => {
-                tracing::warn!(%error, "could not read file-exists decision for SHA-256 reuse");
-                false
-            }
-        };
-    }
-    let starting = prelude.is_some();
     let mut hls_root = hls_downloader::RootRequest::Fetch(active_identity.as_ref());
     let start = async {
         if verify_hls_source {
@@ -1368,7 +1337,7 @@ pub(super) async fn run_http_family(run: HttpFamilyRun) -> TaskDonePhase {
                     &mut params,
                     &reserved_set,
                     ctx,
-                    (fresh_download, &mut allow_reuse),
+                    fresh_download,
                     active_identity.as_deref(),
                     &mut hls_root,
                     (&done_tx, spawn_gen),
@@ -1379,73 +1348,15 @@ pub(super) async fn run_http_family(run: HttpFamilyRun) -> TaskDonePhase {
         }
     };
     let prelude = start.await;
-    let mut reuse = None;
-    if allow_reuse && matches!(&prelude, StartPrelude::Proceed(_)) {
-        let digest = (!params.checksum.is_empty())
-            .then(|| content_reuse::expected_sha256(&params.checksum))
-            .flatten();
-        let size_hint = u64::try_from(params.hint_file_size)
-            .ok()
-            .filter(|&size| size > 0);
-        let probe_checksum = digest.filter(|_| size_hint.is_none() && starting);
-        let session = crate::content_reuse::ReuseSession {
-            backend: Box::new(content_reuse::ActorReuse {
-                default_dir: default_save_dir,
-                gate: file_hash_gate,
-                done_tx: done_tx.clone(),
-                generation: spawn_gen,
-                reservation: match &prelude {
-                    StartPrelude::Proceed(Some(lease)) => Some(lease.path.clone()),
-                    _ => None,
-                },
-            }),
-            checked_header: std::sync::atomic::AtomicBool::new(
-                !starting || (!params.checksum.is_empty() && probe_checksum.is_none()),
-            ),
-            probe_checksum: probe_checksum.map(str::to_owned),
-            record_sha256,
-        };
-        if starting && let Some(digest) = digest {
-            match session
-                .try_reuse(
-                    &params.db,
-                    &task_id,
-                    &params.cancel_token,
-                    digest,
-                    size_hint,
-                )
-                .await
-            {
-                Ok(Some(output)) => {
-                    return TaskDonePhase::Finished(adopted(
-                        &task_id,
-                        output.size,
-                        output.file_name,
-                        output.save_dir,
-                        false,
-                    ));
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    return TaskDonePhase::Finished(WorkerOutcome::failed(error.to_string()));
-                }
-            }
-        }
-        reuse = Some(session);
-    }
     let outcome = match prelude {
         StartPrelude::Cancelled => WorkerOutcome::Cancelled,
         StartPrelude::Failed { error } => {
             crate::logger::report_error("download-manager", "finalize start file name", &error);
             WorkerOutcome::failed(error.to_string())
         }
-        StartPrelude::AdoptedExisting(output) => adopted(
-            &task_id,
-            output.size,
-            output.file_name,
-            output.save_dir,
-            false,
-        ),
+        StartPrelude::AdoptedExisting(output) => {
+            adopted(&task_id, output.size, output.file_name, output.save_dir)
+        }
         StartPrelude::SkipExisting { size } => {
             if params.cancel_token.is_cancelled() {
                 WorkerOutcome::Cancelled
@@ -1512,7 +1423,6 @@ pub(super) async fn run_http_family(run: HttpFamilyRun) -> TaskDonePhase {
                                 downloader::run_http_download(
                                     *fallback_params,
                                     false,
-                                    None,
                                     active_identity.as_ref(),
                                 )
                                 .await
@@ -1538,8 +1448,7 @@ pub(super) async fn run_http_family(run: HttpFamilyRun) -> TaskDonePhase {
                     WorkerOutcome::failed(super::UNSUPPORTED_PROTOCOL_MESSAGE)
                 }
             } else {
-                downloader::run_http_download(params, html_only, reuse, active_identity.as_ref())
-                    .await
+                downloader::run_http_download(params, html_only, active_identity.as_ref()).await
             };
             if let (Some(used), Some(message)) = (&pac_proxy, outcome.failure_message()) {
                 crate::pac_route::report_failure(&task_id, message, used);
