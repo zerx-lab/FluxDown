@@ -1,4 +1,4 @@
-// 文件保存到哪里：默认目录、最近用过的目录、各分类的目录；本机另外说明存储卡的状态。
+// 保存位置：默认目录与最近用过的目录；分类、按文件类型选设备与完成后复制在子页。本机另外说明存储卡的状态。
 import type { JSX } from "nsh";
 import { effect, signal } from "nsh";
 import { BridgeError, type DirectoryCheck, launch, LOCAL_HOST_ID, native } from "../../../bridge";
@@ -9,22 +9,31 @@ import {
   SAVE_DIR_HISTORY_ENABLED_PREF,
   SAVE_DIR_HISTORY_PREF,
 } from "../../../shared/files";
-import { CUSTOM_CATEGORIES_PREF_KEY } from "../../../shared/protocol";
-import { folderName, FolderRow, FolderSheet, useFolderPicker, usePageActive, usePageHost } from "../../../shell";
+import { folderName, FolderSheet, useFolderPicker, usePageActive, usePageHost } from "../../../shell";
 import { daemonField } from "../../../store";
 import { animateNextUpdate } from "../../../theme/motion";
 import { Banner, Button, Row, Section } from "../../../ui";
 import { SettingItem } from "../app/focus";
-import { HostSettingsPage, ToggleSetting } from "../services/rows";
+import { SubpageRow } from "../PageRow";
+import { ChoiceSetting, enumOptions, HostSettingsPage, ToggleSetting } from "../services/rows";
 import { saveError } from "../services/text";
-import { categories, categoryName, useCategoryEdits } from "./categories";
 import { useSaver } from "./saver";
 
-export function StoragePage(): JSX.Element {
+export function FilesPage(): JSX.Element {
   return (
-    <HostSettingsPage title={t("settingsGroupSaveLocation")}>
+    <HostSettingsPage title={t("setPageFiles")}>
       <DefaultFolder />
-      <CategoryFolders />
+      <Section title={t("setSecDevices")}>
+        <SubpageRow page="deviceRules" />
+      </Section>
+      <Section footer={t("appHostSetTempFiles")}>
+        <ChoiceSetting
+          name="file_exists_behavior"
+          title={t("setFileExistsBehavior")}
+          options={enumOptions("file_exists_behavior", "fileExists")}
+        />
+        <SubpageRow page="export" />
+      </Section>
     </HostSettingsPage>
   );
 }
@@ -38,7 +47,7 @@ function DefaultFolder(): JSX.Element {
   const saver = useSaver();
   const local = host.hostId === LOCAL_HOST_ID;
   const dir = () => settings.text("default_save_dir");
-  const picker = useFolderPicker({ value: dir, onPick: (path) => void saver.set("default_save_dir", t("defaultSaveDir"), path) });
+  const picker = useFolderPicker({ value: dir, onPick: (path) => void saver.set("default_save_dir", t("setDefaultSaveDir"), path) });
   const check = useLocalFolder(local, dir);
   const free = () => {
     if (!local) return daemonField("runtimeStats")?.diskFreeBytes ?? null;
@@ -60,12 +69,12 @@ function DefaultFolder(): JSX.Element {
     <>
       <CardNotice state={check()} onChoose={picker.open} />
       <Section
-        title={t("appHostSetNewDownloads")}
+        title={t("setSecFolders")}
         footer={free() === null ? undefined : t("appHostSetFree", { size: fmt.bytes(free() ?? 0) })}
       >
         <SettingItem id="default_save_dir">
           <Row
-            title={t("defaultSaveDir")}
+            title={t("setDefaultSaveDir")}
             description={folderName(dir()) || t("selectSaveDir")}
             error={picker.error() ?? saveError(host, "default_save_dir")}
             busy={picker.busy()}
@@ -76,19 +85,18 @@ function DefaultFolder(): JSX.Element {
         </SettingItem>
         <ToggleSetting
           name="download.remember_last_save_dir"
-          title={t("rememberLastSaveDir")}
-          description={t("rememberLastSaveDirDesc")}
+          title={t("setRememberLastSaveDir")}
         />
         <SettingItem id={SAVE_DIR_HISTORY_ENABLED_PREF}>
           <Row
-            title={t("saveDirHistory")}
-            description={t("appHostSetHistoryDesc")}
-            toggle={{ checked: recording(), onChange: (on) => void saver.set(SAVE_DIR_HISTORY_ENABLED_PREF, t("saveDirHistory"), on) }}
+            title={t("setSaveDirHistory")}
+            toggle={{ checked: recording(), onChange: (on) => void saver.set(SAVE_DIR_HISTORY_ENABLED_PREF, t("setSaveDirHistory"), on) }}
             error={saveError(host, SAVE_DIR_HISTORY_ENABLED_PREF)}
             readOnly={host.data.readonly()}
             testID={`setting-${SAVE_DIR_HISTORY_ENABLED_PREF}`}
           />
         </SettingItem>
+        <SubpageRow page="categories" description={t("setSubCategoriesDesc")} />
       </Section>
       <If when={recording() && recent().length > 0}>
         <Section
@@ -181,48 +189,5 @@ function CardNotice(props: { state: FolderState | null; onChoose: () => void }):
         <Banner tone="info" title={t("appHostSetCardSlow")} message={t("appHostSetCardSlowDesc")} />
       </If>
     </>
-  );
-}
-
-function CategoryFolders(): JSX.Element {
-  const host = usePageHost();
-  const { settings } = host;
-  const { edit, generateDirs } = useCategoryEdits();
-  const move = (id: string, saveDir: string) =>
-    edit((all) => (all.some((entry) => entry.id === id) ? all.map((entry) => (entry.id === id ? { ...entry, saveDir } : entry)) : null));
-  const list = () => categories(settings).filter((entry) => entry.builtinType !== "all");
-  return (
-    <SettingItem id="category_dirs">
-      <Section
-        title={t("appHostSetCategoryFolders")}
-        description={t("appHostSetCategoryFoldersDesc")}
-        action={
-          <Button
-            label={t("appHostSetAutoDirs")}
-            variant="ghost"
-            size="sm"
-            disabled={host.data.readonly() || settings.text("default_save_dir") === ""}
-            onPress={() => void generateDirs()}
-            testID="auto-category-dirs"
-          />
-        }
-      >
-        <If when={saveError(host, CUSTOM_CATEGORIES_PREF_KEY)}>
-          {(error) => <Row title={t("appHostSetCategoriesFailed")} error={error()} />}
-        </If>
-        <Each of={list()} key={(category) => category.id}>
-          {(category) => (
-            <FolderRow
-              title={categoryName(category())}
-              value={category().saveDir}
-              inherit={t("appHostSetSameAsDefault")}
-              readOnly={host.data.readonly()}
-              onChange={(saveDir) => void move(category().id, saveDir)}
-              testID={`category-dir-${category().id}`}
-            />
-          )}
-        </Each>
-      </Section>
-    </SettingItem>
   );
 }

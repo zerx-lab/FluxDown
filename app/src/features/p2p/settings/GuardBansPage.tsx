@@ -100,7 +100,7 @@ export function GuardBansPage(): JSX.Element {
 
   return (
     <Page
-      title={t("btGuardTabBans")}
+      title={t("setSubBtBans")}
       variant="pushed"
       tag={<HostTag />}
       scroll={false}

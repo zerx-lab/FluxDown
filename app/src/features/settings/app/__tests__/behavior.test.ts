@@ -25,12 +25,12 @@ async function fillExtension({ app }: Shell, text: string): Promise<void> {
   await app.type("id:capture-rule-extension", text);
 }
 
-describe("浏览器接管", () => {
+describe("收到别的应用发来的下载", () => {
   test("免打扰关着时两项附加选项不能点；打开后可以", async () => {
-    const { app, fake, says } = await openSettings({ page: "browser" });
+    const { app, fake, says } = await openSettings({ page: "tasks" });
     const SKIP = "id:setting-download.silent_skip_selection";
     expect(app.accessibility(SKIP)?.disabled).toBe(true);
-    expect(says("打开「免打扰下载」后可用")).toBe(true);
+    expect(says("需先开启「直接开始，不弹窗」")).toBe(true);
     await app.press(SILENT);
     await app.waitUntil(() => app.accessibility(SKIP)?.disabled !== true);
     await app.press(SKIP);
@@ -39,7 +39,7 @@ describe("浏览器接管", () => {
 
   test("默认打开与磁贴只在安卓；没有加上磁贴时写出手动步骤", async () => {
     const shell = await openSettings({
-      page: "browser",
+      page: "capture",
       before: (fake) => {
         fake.handlers["tile.request"] = () => Promise.resolve({ result: "dismissed" });
       },
@@ -50,23 +50,22 @@ describe("浏览器接管", () => {
     await shell.app.waitUntil(() => shell.fake.argsOf("system.openSettings").length === 1);
     expect(last(shell, "system.openSettings")).toEqual({ page: "defaultLinks" });
 
-    const ios = await openSettings({ page: "browser", params: IOS });
-    for (const item of ["capture-tile", "capture-default", "mobile.clipboard_on_new"]) {
-      expect(ios.app.shows(`id:${item}`)).toBe(false);
-    }
+    const ios = await openSettings({ params: IOS });
+    expect(ios.app.shows("id:settings-capture")).toBe(false);
+    await ios.app.press("id:settings-tasks");
     expect(ios.app.shows(SILENT)).toBe(true);
   });
 
   test("免打扰：连着别的主机时写明登录状态会直接发过去，在这部手机上不写", async () => {
-    const nas = await openSettings({ page: "browser", hostId: "nas" });
+    const nas = await openSettings({ page: "tasks", hostId: "nas" });
     expect(nas.app.accessibility(SILENT)?.description).toContain("登录状态也会直接发到「书房 NAS」");
-    const phone = await openSettings({ page: "browser" });
+    const phone = await openSettings({ page: "tasks" });
     expect(phone.app.accessibility(SILENT)?.description).not.toContain("登录状态");
   });
 
   test("从没连上过的主机：不拿默认值充数，连上后显示它存的", async () => {
     const shell = await openSettings({
-      page: "browser",
+      page: "tasks",
       hostId: "nas",
       before: (fake) => {
         const core = fake.core("nas");
@@ -78,17 +77,16 @@ describe("浏览器接管", () => {
     const { app, fake, until } = shell;
     await until("还没有连上「书房 NAS」");
     expect(app.shows(SILENT)).toBe(false);
-    expect(app.shows("id:capture-rule-pair")).toBe(false);
 
     fake.heal("session.open:nas");
     await app.back();
     await app.press("重试");
-    await app.press("id:settings-browser");
+    await app.press("id:settings-tasks");
     await app.waitUntil(() => app.accessibility(SILENT)?.checked === "true");
   });
 
   test("新建规则：写法统一；写错、重复或没选设备时说明，不发出请求", async () => {
-    const shell = await openSettings({ page: "browser", before: (fake) => withRules(fake, "iso=link:bb22") });
+    const shell = await openSettings({ page: "deviceRules", before: (fake) => withRules(fake, "iso=link:bb22") });
     const { app, fake, until } = shell;
     await app.press("id:capture-rule-add");
     await app.waitFor("id:capture-rule-extension");
@@ -111,7 +109,7 @@ describe("浏览器接管", () => {
 
   test("编辑期间规则在别处变了就不覆盖；删除先确认，只删这一条", async () => {
     const shell = await openSettings({
-      page: "browser",
+      page: "deviceRules",
       before: (fake) => withRules(fake, "iso=link:bb22\n# 手写的一行\nzip=link:gone"),
     });
     const { app, fake, until } = shell;
@@ -142,20 +140,21 @@ describe("浏览器接管", () => {
     await app.press("role:tab[/^下载/]");
     await app.press("换到书房");
     await app.press("role:tab[/^设置/]");
-    await app.press("id:settings-browser");
+    await app.press("id:settings-files");
+    await app.press("id:settings-deviceRules");
     await app.press("id:capture-rule-0");
     await app.waitFor("id:capture-rule-extension");
     await fillExtension(shell, "iso, img");
     app.onDialog(() => "切换");
     connect();
     await app.waitFor("id:capture-rule-extension", { state: "gone" });
-    await until("保存在「书房 NAS」上");
+    await until("还没有规则");
     expect(fake.argsOf("agent.preferences.patch")).toEqual([]);
   });
 
   test("没有能发送的设备时引导去配对", async () => {
     const { app } = await openSettings({
-      page: "browser",
+      page: "deviceRules",
       before: (fake) => {
         const core = fake.core();
         core.replace({ ...core.snapshot, cloudDevices: [], linkedDevices: [] });
@@ -167,7 +166,7 @@ describe("浏览器接管", () => {
 
   test("连着别的主机又没有设备可选：写明去那台主机上配对，不引导配对这部手机", async () => {
     const { app, says } = await openSettings({
-      page: "browser",
+      page: "deviceRules",
       hostId: "nas",
       before: (fake) => {
         const core = fake.core("nas");
@@ -273,7 +272,7 @@ describe("完成后复制", () => {
 
 describe("手势与习惯", () => {
   test("改成直接删除文件要确认一次；取消则不变", async () => {
-    const shell = await openSettings({ page: "gestures" });
+    const shell = await openSettings({ page: "general" });
     const { app, fake } = shell;
     app.onDialog(() => "取消");
     await app.press("id:delete-behavior-deleteFiles");
@@ -289,12 +288,12 @@ describe("手势与习惯", () => {
   });
 
   test("打开应用先看什么；状态筛选条关着时说明并带去打开它", async () => {
-    const shell = await openSettings({ page: "gestures" });
+    const shell = await openSettings({ page: "general" });
     await shell.app.press("id:open-status-incomplete");
     await shell.app.waitUntil(() => savedPrefs(shell)["ui.downloads.open_status"] === "incomplete");
 
     const hidden = await openSettings({
-      page: "gestures",
+      page: "general",
       before: (fake) => {
         const core = fake.core();
         const preferences = { revision: 2, values: { "ui.show_sidebar_status": false } };
@@ -307,7 +306,7 @@ describe("手势与习惯", () => {
   });
 
   test("连着别的主机时不能改常亮：那个键管的是那台主机的休眠", async () => {
-    const { app } = await openSettings({ page: "gestures", hostId: "nas" });
+    const { app } = await openSettings({ page: "general", hostId: "nas" });
     expect(app.shows("id:setting-download.keep_awake")).toBe(false);
     expect(app.shows("id:keep-awake-elsewhere")).toBe(true);
   });

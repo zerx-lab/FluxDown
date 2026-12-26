@@ -18,8 +18,13 @@ const STATE: BtGuardStateDto = {
 
 export const entry = (id: number, patch: Partial<BtGuardEntryDto> = {}): BtGuardEntryDto => ({ id, layer: "manual", cidr: `10.0.0.${id}`, action: "ban", createdAt: 0, ...patch });
 
+/** 与测试界面里的入口按钮一致。 */
+export type P2pPage =
+  | "bt" | "btStop" | "btPort" | "btPeers" | "btI2p" | "btGuard" | "btBans" | "ed2k" | "ed2kServers" | "ed2kNodes"
+  | "proxyProtocols" | "speed";
+
 export interface P2pOptions {
-  page: "bt" | "btGuard" | "ed2k";
+  page: P2pPage;
   config?: Record<string, string>;
   entries?: readonly BtGuardEntryDto[];
   before?: (fake: FakeHost) => void;

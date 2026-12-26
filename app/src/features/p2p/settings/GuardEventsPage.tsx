@@ -19,7 +19,7 @@ export function GuardEventsPage(): JSX.Element {
     (offset, limit) => host.rpc.daemon.bt.guard.events.list({ ...eventsQuery(untracked(filter), 0, limit), offset }),
   );
   return (
-    <Page title={t("btGuardTabEvents")} variant="pushed" tag={<HostTag />} scroll={false}>
+    <Page title={t("setSubBtEvents")} variant="pushed" tag={<HostTag />} scroll={false}>
       <FeedList
         feed={feed}
         filtered={filter().rule !== "all" || filter().kind !== "all"}

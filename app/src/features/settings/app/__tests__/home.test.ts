@@ -1,10 +1,11 @@
 import { describe, expect, type LayoutTreeNode, test } from "nsh/test";
 import { IOS, nodeOf, openSettings } from "./harness";
 
-const EVERYWHERE = ["appearance", "language", "notifications", "browser", "gestures", "update", "diagnostics", "about"];
+/** 首页各组里的页，次序与电脑端相同；这里没有登记 P2P。 */
+const EVERYWHERE = ["general", "appearance", "notify", "tasks", "files", "speed", "proxy", "sites", "webhooks", "api", "doctor", "about"];
 
-/** 「浏览器接管」页上两个平台都有的一项。 */
-const TAKEOVER = "id:setting-download.silent_download";
+/** 「下载接管」页上的一项。 */
+const TAKEOVER = "id:capture-default";
 
 /** 页面上的设置：共用的开关与选项以偏好键命名，存在主机上的再加 `setting-`。 */
 const settingsIn = (nodes: readonly LayoutTreeNode[]): string[] =>
@@ -13,13 +14,23 @@ const settingsIn = (nodes: readonly LayoutTreeNode[]): string[] =>
     return [onHost ?? onPhone ?? [], settingsIn(children)].flat();
   });
 
+const ROWS = new Set([...EVERYWHERE, "capture"].map((page) => `settings-${page}`));
+
+/** 首页上各个分类，从上到下。 */
+const listed = (shell: Awaited<ReturnType<typeof openSettings>>): string[] => {
+  const ids = (nodes: readonly LayoutTreeNode[]): string[] =>
+    nodes.flatMap(({ testID, children }) => [...(ROWS.has(testID ?? "") ? [testID ?? ""] : []), ...ids(children)]);
+  return ids(shell.app.layoutTree()).map((id) => id.slice("settings-".length));
+};
+
 describe("设置首页", () => {
-  test("两个平台各只列出自己有的页", async () => {
+  test("按次序列出全部分类，两个平台各只有自己的页", async () => {
     const android = await openSettings();
-    for (const page of [...EVERYWHERE, "export"]) expect(android.app.shows(`id:settings-${page}`)).toBe(true);
+    expect(listed(android)).toEqual(EVERYWHERE.flatMap((page) => (page === "tasks" ? ["capture", page] : [page])));
 
     const ios = await openSettings({ params: IOS });
-    for (const page of EVERYWHERE) expect(ios.app.shows(`id:settings-${page}`)).toBe(true);
+    expect(listed(ios)).toEqual(EVERYWHERE);
+    await ios.app.press("id:settings-files");
     expect(ios.app.shows("id:settings-export")).toBe(false);
   });
 
@@ -39,27 +50,45 @@ describe("设置首页", () => {
     expect(app.shows("id:settings-hit-late")).toBe(false);
   });
 
-  test("商店版的应用设置不提 P2P", async () => {
+  test("商店版的设置不提 P2P，子页也一样", async () => {
     const shell = await openSettings({ params: { ...IOS, flavor: "store" } });
-    for (const page of EVERYWHERE) {
-      await shell.app.press(`id:settings-${page}`);
-      const found = shell.app.texts().filter((text) => /\bBT\b|ed2k|magnet|torrent|磁力|种子|做种/i.test(text));
+    const { app } = shell;
+    const CHILDREN: Readonly<Record<string, readonly string[]>> = {
+      files: ["categories", "deviceRules"],
+      speed: ["boost"],
+      proxy: ["proxyServer", "proxyRules", "proxyProtocols"],
+      sites: ["siteUa", "siteAuth", "siteHeaders"],
+      doctor: ["maintenance"],
+      about: ["update"],
+    };
+    const check = (page: string) => {
+      const found = app.texts().filter((text) => /\bBT\b|ed2k|magnet|torrent|磁力|种子|做种/i.test(text));
       expect({ page, found }).toEqual({ page, found: [] });
-      await shell.app.back();
+    };
+    for (const page of EVERYWHERE.filter((each) => each !== "api")) {
+      await app.press(`id:settings-${page}`);
+      check(page);
+      for (const child of CHILDREN[page] ?? []) {
+        await app.press(`id:settings-${child}`);
+        check(child);
+        await app.back();
+      }
+      await app.back();
     }
   });
 
   test("连着别的主机时写出它的名字；只管此手机的页说明原因", async () => {
     const { app, says } = await openSettings({ hostId: "nas" });
-    expect(says("这台设备上的应用")).toBe(true);
-    expect(says("书房 NAS 的下载设置")).toBe(true);
+    expect(says("保存在「书房 NAS」上")).toBe(true);
+    expect(app.accessibility("id:settings-capture")?.description).toContain("只用于这台设备");
+    await app.press("id:settings-files");
     expect(app.accessibility("id:settings-export")?.disabled).toBe(true);
     expect(says("只用于这台设备上的下载，切换到本机后可设置")).toBe(true);
   });
 
-  test("这部手机没有 API 服务：说明里写出「浏览器接管」，从首页和搜索都能点过去", async () => {
+  test("这部手机没有 API 服务：说明里写出「下载接管」，从首页和搜索都能点过去", async () => {
     const { app } = await openSettings();
-    expect(app.accessibility("id:settings-api")?.description).toContain("请用「浏览器接管」");
+    expect(app.accessibility("id:settings-api")?.description).toContain("请用「下载接管」");
     await app.press("id:settings-api");
     await app.waitFor(TAKEOVER);
     await app.back();
@@ -68,10 +97,10 @@ describe("设置首页", () => {
     await app.waitFor(TAKEOVER);
 
     const ios = await openSettings({ params: IOS });
-    expect(ios.app.accessibility("id:settings-api")?.description).toContain("请用「来自其他应用的下载」");
+    expect(ios.app.accessibility("id:settings-api")?.description).not.toContain("请用");
   });
 
-  test("别的主机版本太旧、没有 API 服务：只说更新主机，不指到「浏览器接管」", async () => {
+  test("别的主机版本太旧、没有 API 服务：只说更新主机，不指到「下载接管」", async () => {
     const { app } = await openSettings({ hostId: "nas" });
     const api = app.accessibility("id:settings-api");
     expect(api?.description).toContain("更新主机后可用");
@@ -79,7 +108,7 @@ describe("设置首页", () => {
     expect(api?.disabled).toBe(true);
   });
 
-  test("看着「API 服务」时换到这部手机：说明原因，并能去「浏览器接管」", async () => {
+  test("看着「API 服务」时换到这部手机：说明原因，并能去「下载接管」", async () => {
     const { app, until } = await openSettings({
       page: "api",
       hostId: "nas",
@@ -87,7 +116,7 @@ describe("设置首页", () => {
     });
     await app.host.send("test.switchHost", "local");
     await until("现在不能使用");
-    await app.press("打开「浏览器接管」");
+    await app.press("打开「下载接管」");
     await app.waitFor(TAKEOVER);
   });
 
@@ -109,6 +138,7 @@ describe("设置首页", () => {
     fake.emit("open", { target: "export", hostId: "local" });
     await app.waitFor("id:export-folder");
     await app.back();
+    await app.press("id:settings-files");
     expect(app.accessibility("id:settings-export")?.disabled).not.toBe(true);
   });
 });
@@ -122,21 +152,21 @@ describe("搜索设置", () => {
   };
 
   test("打开具体条目：滚到那一项并高亮；重建后不再高亮", async () => {
-    const shell = await openSettings({ page: "appearance", screen: SMALL });
+    const shell = await openSettings({ page: "general", screen: SMALL });
     const { app } = shell;
-    expect(onScreen(shell, "mobile.speed_unit")).toBe(false);
+    expect(onScreen(shell, "setting-analytics_enabled")).toBe(false);
     expect(nodeOf(shell, "setting-glow")).toBeUndefined();
     await app.back();
 
-    await app.type("id:settings-search", "Mbps");
+    await app.type("id:settings-search", "匿名");
     await app.waitFor("id:settings-results");
-    await app.press("外观 · 这台设备上的应用");
-    await app.waitUntil(() => onScreen(shell, "mobile.speed_unit"));
+    await app.press("应用 > 通用");
+    await app.waitUntil(() => onScreen(shell, "setting-analytics_enabled"));
     expect(nodeOf(shell, "setting-glow")).toBeDefined();
 
     await app.setViewport(1000, 700);
     await app.waitUntil(() => nodeOf(shell, "setting-glow") === undefined);
-    expect(nodeOf(shell, "mobile.speed_unit")).toBeDefined();
+    expect(nodeOf(shell, "setting-analytics_enabled")).toBeDefined();
   });
 
   test("每个设置都搜得到，每个搜索词都定位到页面上的那一项", async () => {

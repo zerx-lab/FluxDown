@@ -83,13 +83,13 @@ export const isHostSheet = (name: SheetName): boolean => sheets.get(name)?.hostS
 
 // —— 设置页 ——
 
-/** 首页的分组，按此顺序排列；同组的页放在一个容器里，没有页的组不出现。 */
-export const SETTINGS_GROUPS = {
-  app: ["look", "behavior", "system"],
-  host: ["download", "network", "protocol", "service"],
-} as const;
+/** 首页的分组与次序，和电脑端设置的侧栏相同；没有页的组不出现。 */
+export const SETTINGS_GROUPS = ["app", "download", "network", "system"] as const;
 
-export type SettingsScope = keyof typeof SETTINGS_GROUPS;
+export type SettingsGroup = (typeof SETTINGS_GROUPS)[number];
+
+/** `app` 存在这台设备上，`host` 存在当前主机上。 */
+export type SettingsScope = "app" | "host";
 
 export interface SettingsKeyword {
   /** 条目名或别名。 */
@@ -102,7 +102,8 @@ export interface SettingsKeyword {
 
 interface SettingsPageBase {
   id: string;
-  /** 组内次序，小的在前。 */
+  scope: SettingsScope;
+  /** 组内或父页内的次序，小的在前。 */
   order?: number;
   title: () => string;
   icon: IconName;
@@ -110,27 +111,49 @@ interface SettingsPageBase {
   keywords: () => readonly SettingsKeyword[];
   /** 要不要出现，缺省出现；响应式。用于启动后才知道系统有没有的能力。当前主机不能用时照常出现，写 `available`。 */
   shown?: () => boolean;
-  /** 当前主机不能用的原因，写明在哪种主机上可用；可用时为 null。 */
+  /** 现在不能用的原因，写明在哪种主机上可用，或先打开哪一项；可用时为 null。 */
   available?: () => string | null;
   /**
    * 不能用时改去的页，多半能满足同样的需要；`hint` 拿到那一页的标题，写明什么时候改用它。
    * 只在 `available` 给出原因时生效；那一页也不能用时不提供跳转。
    */
-  instead?: () => { page: string; hint: (title: string) => string } | null;
-  /** 首页行右侧的当前值。 */
-  value?: () => string;
+  instead?: () => { page: string; focus?: string; hint?: (title: string) => string } | null;
+  /** 首页或父页里那一行右侧的当前值。 */
+  value?: () => string | undefined;
   component: (props: { focus?: string }) => JSX.Element;
 }
 
+/** 分类列在首页的一组里；子页放少用的设置，由父页里的 `SubpageRow` 打开。 */
 export type SettingsPageEntry = SettingsPageBase &
-  { [Scope in SettingsScope]: { scope: Scope; group: (typeof SETTINGS_GROUPS)[Scope][number] } }[SettingsScope];
+  ({ group: SettingsGroup; parent?: undefined } | { group?: undefined; parent: string });
 
 const settings = new Map<string, SettingsPageEntry>();
 
 /** 用 `router.open({ name: "settings", page: id })` 打开。 */
 export function registerSettingsPage(entry: SettingsPageEntry): void {
-  settings.set(entry.id, entry);
+  settings.set(entry.id, {
+    ...entry,
+    keywords: () => [...entry.keywords(), ...parts.filter(({ page }) => page === entry.id).flatMap((part) => part.keywords())],
+  });
 }
+
+/** 公共设置页里只属于某个域的条目，如「速度与连接」里的上传限速。 */
+export interface SettingsPart {
+  page: string;
+  /** 放在那一页的哪个位置；名称由那一页约定。 */
+  slot: string;
+  keywords: () => readonly SettingsKeyword[];
+  component: () => JSX.Element;
+}
+
+const parts: SettingsPart[] = [];
+
+export function registerSettingsPart(part: SettingsPart): void {
+  parts.push(part);
+}
+
+export const settingsParts = (page: string, slot: string): SettingsPart[] =>
+  parts.filter((part) => part.page === page && part.slot === slot);
 
 const isShown = (entry: SettingsPageEntry): boolean => entry.shown?.() ?? true;
 
@@ -140,12 +163,14 @@ export function settingsPage(id: string): SettingsPageEntry | undefined {
   return entry !== undefined && isShown(entry) ? entry : undefined;
 }
 
-/** 现在该出现的页，按分组与次序排好。在绑定或 `computed` 里读，才会跟着 `shown` 变。 */
-export function settingsPages(scope: SettingsScope): SettingsPageEntry[] {
-  const groups: readonly string[] = SETTINGS_GROUPS[scope];
-  return [...settings.values()]
-    .filter((entry) => entry.scope === scope && isShown(entry))
-    .sort((a, b) => groups.indexOf(a.group) - groups.indexOf(b.group) || byOrder(a, b));
+/** 现在该出现的页，按分组与次序排好，子页紧跟父页。在绑定或 `computed` 里读，才会跟着 `shown` 变。 */
+export function settingsPages(): SettingsPageEntry[] {
+  const shown = [...settings.values()].filter(isShown).sort(byOrder);
+  const childrenOf = (id: string) => shown.filter(({ parent }) => parent === id);
+  const listed = SETTINGS_GROUPS.flatMap((group) =>
+    shown.filter((entry) => entry.group === group).flatMap((entry) => [entry, ...childrenOf(entry.id)]),
+  );
+  return [...listed, ...shown.filter((entry) => !listed.includes(entry))];
 }
 
 // —— 任务动作 ——

@@ -73,7 +73,7 @@ export function IdCheck(): JSX.Element {
   };
 
   return (
-    <Section title={t("ed2kIdCheck")} description={t("ed2kIdCheckDesc")} plain>
+    <Section title={t("ed2kIdCheck")} description={t("setEd2kIdCheckDesc")} plain>
       <View class="gap-3">
         <Card>
           <Row title={t("appEd2kCheckWith")} value={TARGETS().find((option) => option.key === target())?.label} accessory="menu" readOnly={busy()} onPress={() => choosing.set(true)} testID="ed2k-id-target" />

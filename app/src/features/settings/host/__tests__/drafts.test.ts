@@ -20,7 +20,7 @@ async function startSwitch(shell: Awaited<ReturnType<typeof openHost>>, page: st
 }
 
 test("记录保留选「自定义」只展开输入框；填好并确认后才写入", async () => {
-  const shell = await openHost({ page: "download", hostId: "nas", config: { [RETENTION]: "0" } });
+  const shell = await openHost({ page: "tasks", hostId: "nas", config: { [RETENTION]: "0" } });
   const { app, says, config } = shell;
   const asked: string[] = [];
   let answer = "取消";
@@ -47,7 +47,7 @@ test("记录保留选「自定义」只展开输入框；填好并确认后才�
 });
 
 test("记录保留：缩短先确认，延长直接写入", async () => {
-  const { app, config } = await openHost({ page: "download", config: { [RETENTION]: "7" } });
+  const { app, config } = await openHost({ page: "tasks", config: { [RETENTION]: "7" } });
   let asked = 0;
   app.onDialog(() => {
     asked += 1;
@@ -64,7 +64,7 @@ test("记录保留：缩短先确认，延长直接写入", async () => {
 });
 
 test("改选常用值时丢掉没提交的自定义输入", async () => {
-  const { app, config } = await openHost({ page: "download", config: { default_segments: "12" } });
+  const { app, config } = await openHost({ page: "speed", config: { default_segments: "12" } });
   await app.waitFor("id:setting-default_segments");
   await app.clear("id:setting-default_segments");
   await app.type("id:setting-default_segments", "25");
@@ -72,14 +72,14 @@ test("改选常用值时丢掉没提交的自定义输入", async () => {
   await app.press("8");
   await app.waitUntil(() => config().default_segments === "8");
   await app.back();
-  await app.waitFor("打开 download");
+  await app.waitFor("打开 speed");
   expect(config().default_segments).toBe("8");
 });
 
 test("后台换主机：输入一半的代理设置存到原来那台，新主机不变", async () => {
-  const shell = await openHost({ page: "network", hostId: "nas", config: PROXY });
+  const shell = await openHost({ page: "proxyServer", hostId: "nas", config: PROXY });
   const { app, fake, config } = shell;
-  const finish = await startSwitch(shell, "network");
+  const finish = await startSwitch(shell, "proxyServer");
   await app.waitFor("id:setting-proxy_host");
   await app.clear("id:setting-proxy_host");
   await app.type("id:setting-proxy_host", "10.0.0.9");
@@ -89,7 +89,7 @@ test("后台换主机：输入一半的代理设置存到原来那台，新主�
 });
 
 test("后台换主机：网站账号面板先问，同意后关闭，密码不会存到新主机", async () => {
-  const shell = await openHost({ page: "network", hostId: "nas", config: PROXY });
+  const shell = await openHost({ page: "siteAuth", hostId: "nas", config: PROXY });
   const { app, fake } = shell;
   const saved: string[] = [];
   for (const id of ["nas", "local"]) {
@@ -99,8 +99,7 @@ test("后台换主机：网站账号面板先问，同意后关闭，密码不�
       return { ok: true };
     });
   }
-  const finish = await startSwitch(shell, "network");
-  await app.press("id:open-site-credentials");
+  const finish = await startSwitch(shell, "siteAuth");
   await app.waitFor("id:site-auth-add");
   await app.press("id:site-auth-add");
   await app.waitFor("id:site-auth-password");
@@ -119,11 +118,11 @@ test("后台换主机：网站账号面板先问，同意后关闭，密码不�
 });
 
 test("换主机后重新读取系统代理与已学习的服务器策略", async () => {
-  const shell = await openHost({ page: "download", hostId: "nas" });
+  const shell = await openHost({ page: "sites", hostId: "nas" });
   const { app, fake, says } = shell;
   fake.core("nas").respond("daemon.config.connPolicy", () => ({ domainCount: 7 }));
   fake.core("local").respond("daemon.config.connPolicy", () => ({ domainCount: 0 }));
-  const finish = await startSwitch(shell, "download");
+  const finish = await startSwitch(shell, "sites");
   await app.waitUntil(() => says("7"));
   await finish();
   await app.waitUntil(() => says("暂无记录"));
@@ -131,7 +130,7 @@ test("换主机后重新读取系统代理与已学习的服务器策略", async
 
 test("转屏保留输入一半的内容，不写入", async () => {
   const { app, config } = await openHost({
-    page: "network",
+    page: "proxyServer",
     config: PROXY,
     screen: { width: 390, height: 844 },
   });
@@ -146,7 +145,7 @@ test("转屏保留输入一半的内容，不写入", async () => {
 });
 
 test("填错后返回：不写入，并说明哪一项、为什么", async () => {
-  const { app, says, config } = await openHost({ page: "network", config: PROXY });
+  const { app, says, config } = await openHost({ page: "proxyServer", config: PROXY });
   await app.waitFor("id:setting-proxy_port");
   await app.clear("id:setting-proxy_port");
   await app.type("id:setting-proxy_port", "70000");

@@ -1,4 +1,4 @@
-// 防吸血设置：先说现在有没有在起作用、今天做了什么，再是规则与处置。
+// 防吸血设置：先说现在有没有在起作用、今天做了什么，再是规则、处置与名单来源。
 import type { JSX } from "nsh";
 import { signal, View } from "nsh";
 import { fmt, t } from "../../../i18n";
@@ -24,13 +24,13 @@ export function GuardPage(): JSX.Element {
   const state = usePoll(() => host.hostId, () => host.rpc.daemon.bt.guard.state(), STATE_POLL_MS);
   const edits = createEdits(host, { describe: (error) => reasonOf(error, host.name()) });
   return (
-    <HostSettingsPage title={t("btGuardTab")}>
+    <HostSettingsPage title={t("setSubBtGuard")}>
       <StatusSection state={state} />
       <If when={!off(host)}>
         <RulesSection />
+        <TuningSection />
         <CloudSection state={state} edits={edits} />
         <FilterSection state={state} edits={edits} />
-        <TuningSection />
       </If>
       <ReportSection />
     </HostSettingsPage>
@@ -52,7 +52,7 @@ function StatusSection(props: { state: Poll<BtGuardStateDto> }): JSX.Element {
         <Banner tone="warning" title={t("btGuardLoadFailed")} message={reasonOf(props.state.error(), host.name())} actions={[{ label: t("mobileRetry"), onPress: () => props.state.refresh() }]} />
       </If>
       <Section footer={status()}>
-        <ToggleSetting name="bt_guard_enabled" title={t("btGuardEnabled")} description={t("btGuardEnabledDesc")} />
+        <ToggleSetting name="bt_guard_enabled" title={t("setBtGuardEnabled")} />
       </Section>
       <Section title={t("btGuardSectionStats")}>
         <If when={data()}>
@@ -65,14 +65,6 @@ function StatusSection(props: { state: Poll<BtGuardStateDto> }): JSX.Element {
             </>
           )}
         </If>
-        <Row
-          title={t("btGuardTabBans")}
-          description={data() === null ? undefined : t("btGuardCountsSummary", { ...data()?.counts })}
-          icon="ban"
-          onPress={() => router.push({ name: "guardBans" })}
-          testID="guard-bans-open"
-        />
-        <Row title={t("btGuardTabEvents")} icon="history" onPress={() => router.push({ name: "guardEvents" })} testID="guard-events-open" />
       </Section>
     </>
   );
@@ -83,21 +75,20 @@ function RulesSection(): JSX.Element {
   const modes = () => enumOptions("bt_guard_rule_excessive", "btGuardMode");
   const rules = () => parseClientRules(host.settings.text(CLIENT_RULES_KEY)).length;
   return (
-    <Section title={t("btGuardSectionRules")} description={t("btGuardSectionRulesDesc")}>
+    <Section title={t("setSecGuardRules")} description={t("btGuardSectionRulesDesc")}>
       <SettingItem id={CLIENT_RULES_KEY}>
         <Row
-          title={t("btGuardClientRules")}
-          description={t("btGuardClientRulesDesc")}
+          title={t("btGuardClientRules")} description={t("btGuardClientRulesDesc")}
           value={rules() === 0 ? t("appBtListEmpty") : t("appBtListCount", { n: rules() })}
           onPress={() => router.push({ name: "guardClientRules" })}
           testID="setting-bt_guard_client_rules"
         />
       </SettingItem>
-      <ChoiceSetting name="bt_guard_rule_excessive" title={t("btGuardRuleExcessive")} description={t("btGuardRuleExcessiveDesc")} options={modes()} />
-      <ChoiceSetting name="bt_guard_rule_rerequest" title={t("btGuardRuleRerequest")} description={t("btGuardRuleRerequestDesc")} options={modes()} />
-      <ChoiceSetting name="bt_guard_rule_rewind" title={t("btGuardRuleRewind")} description={t("btGuardRuleRewindDesc")} options={modes()} />
-      <ChoiceSetting name="bt_guard_rule_lag" title={t("btGuardRuleLag")} description={t("btGuardRuleLagDesc")} options={modes()} />
-      <ChoiceSetting name="bt_guard_rule_fingerprint" title={t("btGuardRuleFingerprint")} description={t("btGuardRuleFingerprintDesc")} options={modes()} />
+      <ChoiceSetting name="bt_guard_rule_excessive" title={t("setBtGuardRuleExcessive")} description={t("setBtGuardRuleExcessiveDesc")} options={modes()} />
+      <ChoiceSetting name="bt_guard_rule_rerequest" title={t("setBtGuardRuleRerequest")} description={t("setBtGuardRuleRerequestDesc")} options={modes()} />
+      <ChoiceSetting name="bt_guard_rule_rewind" title={t("setBtGuardRuleRewind")} description={t("setBtGuardRuleRewindDesc")} options={modes()} />
+      <ChoiceSetting name="bt_guard_rule_lag" title={t("setBtGuardRuleLag")} description={t("setBtGuardRuleLagDesc")} options={modes()} />
+      <ChoiceSetting name="bt_guard_rule_fingerprint" title={t("setBtGuardRuleFingerprint")} description={t("setBtGuardRuleFingerprintDesc")} options={modes()} />
     </Section>
   );
 }
@@ -139,9 +130,9 @@ function CloudSection(props: { state: Poll<BtGuardStateDto>; edits: Edits }): JS
   const sources = () => (cloud()?.attribution ?? []).join("\n");
   return (
     <Section title={t("btGuardSectionCloud")} footer={enabled() && sources() !== "" ? `${t("btGuardCloudAttribution")}\n${sources()}` : undefined}>
-      <ToggleSetting name="bt_guard_cloud_enabled" title={t("btGuardCloudEnabled")} description={t("btGuardCloudEnabledDesc")} />
+      <ToggleSetting name="bt_guard_cloud_enabled" title={t("setBtGuardCloudEnabled")} />
       <If when={enabled()}>
-        <ChoiceSetting name="bt_guard_cloud_mode" title={t("btGuardCloudMode")} options={enumOptions("bt_guard_cloud_mode", "btGuardMode")} />
+        <ChoiceSetting name="bt_guard_cloud_mode" title={t("setBtGuardCloudMode")} options={enumOptions("bt_guard_cloud_mode", "btGuardMode")} />
         <Row
           title={t("btGuardFilterRefresh")}
           description={summary()}
@@ -205,26 +196,25 @@ function TuningSection(): JSX.Element {
   return (
     <Disclosure title={t("appGuardTuning")} summary={t("appGuardTuningSummary")} open={open()} onOpenChange={(next) => open.set(next)} testID="guard-tuning">
       <View class="gap-6 pt-2">
-        <Section title={t("btGuardSectionActions")}>
+        <Section title={t("setSecGuardActions")}>
           <ChoiceSetting
             name="bt_guard_downloading_max_action"
-            title={t("btGuardDownloadingMaxAction")}
-            description={t("btGuardDownloadingMaxActionDesc")}
+            title={t("setBtGuardDownloadingMaxAction")}
             options={enumOptions("bt_guard_downloading_max_action", "btGuardDownloadingAction")}
           />
-          <NumberSetting name="bt_guard_throttle_kib" title={t("btGuardThrottleKib")} description={t("btGuardThrottleKibDesc")} units={suffix(`${byteUnit(1)}/s`)} />
-          <NumberSetting name="bt_guard_ban_base_hours" title={t("btGuardBanBaseHours")} description={t("btGuardBanBaseHoursDesc")} units={suffix(t("timeUnitHours"))} />
-          <NumberSetting name="bt_guard_ban_max_days" title={t("btGuardBanMaxDays")} units={suffix(t("timeUnitDays"))} />
+          <NumberSetting name="bt_guard_throttle_kib" title={t("setBtGuardThrottleKib")} description={t("setBtGuardThrottleKibDesc")} units={suffix(`${byteUnit(1)}/s`)} />
+          <NumberSetting name="bt_guard_ban_base_hours" title={t("setBtGuardBanBaseHours")} description={t("setBtGuardBanBaseHoursDesc")} units={suffix(t("timeUnitHours"))} />
+          <NumberSetting name="bt_guard_ban_max_days" title={t("setBtGuardBanMaxDays")} units={suffix(t("timeUnitDays"))} />
         </Section>
         <Section title={t("btGuardSectionThresholds")}>
-          <NumberSetting name="bt_guard_excess_ratio_pct" title={t("btGuardExcessRatio")} description={t("btGuardExcessRatioDesc")} units={percent()} />
-          <NumberSetting name="bt_guard_min_torrent_mib" title={t("btGuardMinTorrent")} description={t("btGuardMinTorrentDesc")} units={suffix(byteUnit(2))} zero="0" />
-          <NumberSetting name="bt_guard_rewind_tolerance_pct" title={t("btGuardRewindTolerance")} description={t("btGuardRewindToleranceDesc")} units={percent()} zero="0" />
-          <NumberSetting name="bt_guard_ipv6_prefix" title={t("btGuardIpv6Prefix")} description={t("btGuardIpv6PrefixDesc")} />
+          <NumberSetting name="bt_guard_excess_ratio_pct" title={t("setBtGuardExcessRatio")} description={t("setBtGuardExcessRatioDesc")} units={percent()} />
+          <NumberSetting name="bt_guard_min_torrent_mib" title={t("setBtGuardMinTorrent")} description={t("setBtGuardMinTorrentDesc")} units={suffix(byteUnit(2))} zero="0" />
+          <NumberSetting name="bt_guard_rewind_tolerance_pct" title={t("setBtGuardRewindTolerance")} units={percent()} zero="0" />
+          <NumberSetting name="bt_guard_ipv6_prefix" title={t("setBtGuardIpv6Prefix")} description={t("setBtGuardIpv6PrefixDesc")} />
         </Section>
         <Section title={t("btGuardSectionExemptions")}>
-          <ToggleSetting name="bt_guard_skip_private" title={t("btGuardSkipPrivate")} description={t("btGuardSkipPrivateDesc")} />
-          <ToggleSetting name="bt_guard_skip_lan" title={t("btGuardSkipLan")} description={t("btGuardSkipLanDesc")} />
+          <ToggleSetting name="bt_guard_skip_private" title={t("setBtGuardSkipPrivate")} />
+          <ToggleSetting name="bt_guard_skip_lan" title={t("setBtGuardSkipLan")} />
         </Section>
       </View>
     </Disclosure>
@@ -252,8 +242,7 @@ function ReportSection(): JSX.Element {
     <Section title={t("btGuardSectionReport")}>
       <SettingItem id={REPORT_KEY}>
         <Row
-          title={t("btGuardReportEnabled")}
-          description={t("btGuardReportEnabledDesc")}
+          title={t("setBtGuardReportEnabled")} description={t("setBtGuardReportEnabledDesc")}
           toggle={{ checked: enabled(), onChange: (next) => void change(next) }}
           error={saveError(host, REPORT_KEY)}
           readOnly={host.data.readonly() || reportSwitchDisabled({ enabled: enabled(), loggedIn: accountId(host) !== null, guardDisabled: off(host) })}

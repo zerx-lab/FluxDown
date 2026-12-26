@@ -11,11 +11,12 @@ import {
   parseCaptureDeviceRules,
 } from "../../../shared/settings";
 import { type PageHost, router, type SheetControl, type Sheets, usePageHost } from "../../../shell";
-import { Button, Field, Row, Section } from "../../../ui";
+import { settings as current } from "../../../store";
+import { Field, Row, Section } from "../../../ui";
 import { EditorSheet } from "../host/EditorSheet";
+import { HostSettingsPage } from "../services/rows";
 import { saveError } from "../services/text";
-import { SettingItem } from "./focus";
-import { lines, OptionList, Problem, useHostNote } from "./rows";
+import { lines, OptionList, Problem, useSyncNote } from "./rows";
 
 declare module "../../../shell/routes" {
   interface Sheets {
@@ -48,30 +49,29 @@ const targetsOf = ({ data }: PageHost) =>
 /** `zip,exe` 写成 `zip, exe`。 */
 const extensionsText = (rule: Rule): string => rule.extension.split(",").join(", ");
 
-export function CaptureRules(): JSX.Element {
+/** 「保存位置」页入口右侧的当前值。 */
+export const deviceRulesValue = (): string => {
+  const count = parseCaptureDeviceRules(current.value(CAPTURE_DEVICE_RULES_PREF)).length;
+  return count === 0 ? t("setValueUnset") : t("setValueRules", { n: count });
+};
+
+export function DeviceRulesPage(): JSX.Element {
   const host = usePageHost();
-  const note = useHostNote(CAPTURE_DEVICE_RULES_PREF);
+  const synced = useSyncNote(CAPTURE_DEVICE_RULES_PREF);
   const rules = computed(() => storedRules(host));
   const targets = computed(() => targetsOf(host));
   const none = () => targets().length === 0;
+  const add = () => router.present({ name: "captureRule" });
   return (
-    <SettingItem id={CAPTURE_DEVICE_RULES_PREF}>
-      <Section
-        title={t("appCaptureRules")}
-        description={lines(t("appCaptureRulesDetail"), note())}
-        action={
-          <If when={!none()}>
-            <Button
-              label={t("captureDeviceRuleAdd")}
-              variant="ghost"
-              size="sm"
-              disabled={host.data.readonly()}
-              onPress={() => router.present({ name: "captureRule" })}
-              testID="capture-rule-add"
-            />
-          </If>
-        }
-      >
+    <HostSettingsPage
+      title={t("setSubDeviceRules")}
+      actions={
+        none()
+          ? []
+          : [{ id: "capture-rule-add", icon: "plus", label: t("captureDeviceRuleAdd"), disabled: host.data.readonly(), onPress: add }]
+      }
+    >
+      <Section description={lines(t("setSubDeviceRulesNote"), t("appCaptureRulesDetail"), synced())}>
         <Each of={rules()} key={(rule) => `${rule.index} ${rule.line}`}>
           {(rule) => (
             <RuleRow
@@ -88,7 +88,7 @@ export function CaptureRules(): JSX.Element {
           <Row title={t("appCaptureRulesEmpty")} />
         </If>
       </Section>
-    </SettingItem>
+    </HostSettingsPage>
   );
 }
 

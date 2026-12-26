@@ -8,7 +8,21 @@ import { Button, Page } from "../../../../../ui";
 import { register } from "../..";
 import { register as registerSettings } from "../../..";
 
-const PAGES = ["download", "storage", "network", "userAgent", "categories"];
+const PAGES = [
+  "tasks",
+  "files",
+  "categories",
+  "speed",
+  "boost",
+  "proxy",
+  "proxyServer",
+  "proxyRules",
+  "proxyProtocols",
+  "sites",
+  "siteUa",
+  "siteAuth",
+  "siteHeaders",
+];
 
 function Entry(): JSX.Element {
   const listing = signal(false);
@@ -20,7 +34,7 @@ function Entry(): JSX.Element {
       <Button label="换到本机" onPress={() => void session.switchTo("local")} />
       <Button label="列出搜索词" onPress={() => listing.set(true)} />
       <If when={listing()}>
-        <Each of={settingsPages("host")} key={(entry) => entry.id}>
+        <Each of={settingsPages()} key={(entry) => entry.id}>
           {(entry) => (
             <Each of={entry().keywords()} key="index">
               {(word) => (

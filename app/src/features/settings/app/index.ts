@@ -1,39 +1,36 @@
-// 这台设备上的应用设置。
+// 应用自己的设置，以及「下载」「系统」里由这台设备负责的几页。次序与电脑端设置相同。
 import { launch } from "../../../bridge";
 import { t } from "../../../i18n";
-import { CAPTURE_DEVICE_RULES_PREF } from "../../../shared/settings";
 import { registerSettingsPage, registerSheet, type SettingsKeyword, UPDATE_PAGE } from "../../../shell";
 import { appearance, prefs } from "../../../store";
 import { ACCENT_SCHEME_KEY } from "../../../theme";
 import { onThisPhone } from "../../downloads/actions/files";
-import { AboutPage, ANALYTICS } from "./AboutPage";
+import { AboutPage } from "./AboutPage";
 import { WALLPAPER_KEY } from "./AccentPicker";
 import {
   AppearancePage,
   ICON_PACK,
-  SIZE_UNITS,
-  SPEED_UNIT,
   STATUS_FILTER,
   TEXT_SIZE,
   THEME_MODE,
   themeValue,
 } from "./AppearancePage";
-import {
-  AUTO_CATEGORY,
-  CapturePage,
-  captureTitle,
-  DEFAULT_LINKS,
-  READ_CLIPBOARD,
-  SILENT,
-  SKIP_CHOICES,
-  TILE,
-} from "./CapturePage";
-import { CaptureRuleSheet } from "./CaptureRules";
+import { CapturePage, DEFAULT_LINKS, READ_CLIPBOARD, TILE } from "./CapturePage";
+import { CaptureRuleSheet, DeviceRulesPage, deviceRulesValue } from "./CaptureRules";
 import { DiagnosticsPage, EXPORT_LOGS, SHARED_LOGS } from "./DiagnosticsPage";
 import { onAndroid } from "./device";
 import { exportOn, ExportPage, MODE, TREE, TREE_LABEL } from "./ExportPage";
 import { followExports } from "./exports";
-import { DELETE_BEHAVIOR, HabitsPage, KEEP_AWAKE, OPEN_STATUS } from "./HabitsPage";
+import {
+  ANALYTICS,
+  AUTO_RESUME,
+  DELETE_BEHAVIOR,
+  GeneralPage,
+  KEEP_AWAKE,
+  OPEN_STATUS,
+  SIZE_UNITS,
+  SPEED_UNIT,
+} from "./GeneralPage";
 import { LANGUAGE, LanguagePage, languageValue } from "./LanguagePage";
 import {
   BATTERY,
@@ -59,39 +56,37 @@ export function register(): void {
   followAppUpdate();
   followExports();
   registerSheet("captureRule", CaptureRuleSheet, { hostScoped: true });
-  registerLook();
-  registerBehavior();
+  registerApp();
+  registerDownload();
   registerSystem();
 }
 
-function registerLook(): void {
+function registerApp(): void {
   registerSettingsPage({
-    id: "appearance",
+    id: "general",
     scope: "app",
-    group: "look",
+    group: "app",
     order: 1,
-    title: () => t("settingsCatAppearance"),
-    icon: "palette",
+    title: () => t("setPageGeneral"),
+    icon: "sliders-horizontal",
     keywords: () => [
-      { text: t("themeMode"), focus: THEME_MODE },
-      ...aliases(t("appAppearanceAliases"), THEME_MODE),
-      { text: t("themeColor"), focus: ACCENT_SCHEME_KEY },
-      ...(appearance.wallpaper() !== null ? [{ text: t("mobileDynamicColor"), focus: WALLPAPER_KEY }] : []),
-      { text: t("fileIconPack"), focus: ICON_PACK },
-      { text: t("mobileSystemTextSize"), focus: TEXT_SIZE },
-      { text: t("fileSizeUnits"), focus: SIZE_UNITS },
+      { text: t("setFileSizeUnits"), focus: SIZE_UNITS },
       { text: t("mobileSpeedUnit"), focus: SPEED_UNIT },
       ...aliases("Mbps,MB/s,bit", SPEED_UNIT),
-      { text: t("appStatusFilter"), focus: STATUS_FILTER },
+      { text: t("setAutoResumeOnStart"), focus: AUTO_RESUME },
+      { text: t("appHabitsFilter"), focus: OPEN_STATUS },
+      { text: t("appHabitsAwake"), focus: KEEP_AWAKE },
+      { text: t("appHabitsDelete"), focus: DELETE_BEHAVIOR },
+      { text: t("setAnalyticsEnabled"), focus: ANALYTICS },
+      { text: t("appHabitsGestures") },
     ],
-    value: themeValue,
-    component: AppearancePage,
+    component: GeneralPage,
   });
   registerSettingsPage({
     id: "language",
     scope: "app",
-    group: "look",
-    order: 2,
+    parent: "general",
+    order: 1,
     title: () => t("language"),
     icon: "languages",
     // 看不懂当前语言的人也要能搜到。
@@ -99,14 +94,30 @@ function registerLook(): void {
     value: languageValue,
     component: LanguagePage,
   });
-}
-
-function registerBehavior(): void {
   registerSettingsPage({
-    id: "notifications",
+    id: "appearance",
     scope: "app",
-    group: "behavior",
-    order: 1,
+    group: "app",
+    order: 2,
+    title: () => t("setPageAppearance"),
+    icon: "palette",
+    keywords: () => [
+      { text: t("setThemeMode"), focus: THEME_MODE },
+      ...aliases(t("appAppearanceAliases"), THEME_MODE),
+      { text: t("setThemeColor"), focus: ACCENT_SCHEME_KEY },
+      ...(appearance.wallpaper() !== null ? [{ text: t("mobileDynamicColor"), focus: WALLPAPER_KEY }] : []),
+      { text: t("setFileIconPack"), focus: ICON_PACK },
+      { text: t("mobileSystemTextSize"), focus: TEXT_SIZE },
+      { text: t("appStatusFilter"), focus: STATUS_FILTER },
+    ],
+    value: themeValue,
+    component: AppearancePage,
+  });
+  registerSettingsPage({
+    id: "notify",
+    scope: "app",
+    group: "app",
+    order: 3,
     title: () => t("appNotifyTitle"),
     icon: "bell",
     keywords: () => [
@@ -126,49 +137,42 @@ function registerBehavior(): void {
     ],
     component: NotificationsPage,
   });
+}
+
+function registerDownload(): void {
   registerSettingsPage({
-    id: "browser",
-    scope: "app",
-    group: "behavior",
+    id: "deviceRules",
+    scope: "host",
+    parent: "files",
     order: 2,
-    title: captureTitle,
-    icon: "globe",
+    title: () => t("setSubDeviceRules"),
+    icon: "monitor-smartphone",
+    keywords: () => [{ text: t("appCaptureRules") }],
+    value: deviceRulesValue,
+    component: DeviceRulesPage,
+  });
+  if (!onAndroid) return;
+  registerSettingsPage({
+    id: "capture",
+    scope: "app",
+    group: "download",
+    order: 1,
+    title: () => t("setPageCapture"),
+    icon: "app-window",
     keywords: () => [
-      { text: t("silentDownload"), focus: SILENT },
-      { text: t("silentAutoCategory"), focus: AUTO_CATEGORY },
-      { text: t("silentSkipSelection"), focus: SKIP_CHOICES },
-      { text: t("appCaptureRules"), focus: CAPTURE_DEVICE_RULES_PREF },
-      ...(onAndroid
-        ? [
-            { text: t("appCaptureDefault"), focus: DEFAULT_LINKS },
-            { text: t("appCaptureClipboard"), focus: READ_CLIPBOARD },
-            { text: t("appCaptureTile"), focus: TILE },
-            ...aliases("Firefox,Edge,Chrome"),
-          ]
-        : []),
+      { text: t("appCaptureTitle") },
+      { text: t("appCaptureDefault"), focus: DEFAULT_LINKS },
+      { text: t("appCaptureClipboard"), focus: READ_CLIPBOARD },
+      { text: t("appCaptureTile"), focus: TILE },
+      ...aliases("Firefox,Edge,Chrome"),
     ],
     component: CapturePage,
   });
   registerSettingsPage({
-    id: "gestures",
-    scope: "app",
-    group: "behavior",
-    order: 3,
-    title: () => t("appHabitsTitle"),
-    icon: "hand",
-    keywords: () => [
-      { text: t("appHabitsDelete"), focus: DELETE_BEHAVIOR },
-      { text: t("appHabitsFilter"), focus: OPEN_STATUS },
-      { text: t("appHabitsAwake"), focus: KEEP_AWAKE },
-    ],
-    component: HabitsPage,
-  });
-  if (!onAndroid) return;
-  registerSettingsPage({
     id: "export",
     scope: "app",
-    group: "behavior",
-    order: 4,
+    parent: "files",
+    order: 3,
     title: () => t("appCopyTitle"),
     icon: "folder-output",
     keywords: () => [
@@ -184,9 +188,40 @@ function registerBehavior(): void {
 
 function registerSystem(): void {
   registerSettingsPage({
-    id: UPDATE_PAGE,
+    id: "doctor",
     scope: "app",
     group: "system",
+    order: 3,
+    title: () => t("setPageDoctor"),
+    icon: "activity",
+    keywords: () => [
+      { text: t("logExport"), focus: EXPORT_LOGS },
+      { text: t("mobileDiagShareReport") },
+      { text: t("feedbackTitle") },
+      ...(onAndroid ? [{ text: t("appSharedLogs"), focus: SHARED_LOGS }] : []),
+    ],
+    component: DiagnosticsPage,
+  });
+  registerSettingsPage({
+    id: "about",
+    scope: "app",
+    group: "system",
+    order: 4,
+    title: () => t("setPageAbout"),
+    icon: "info",
+    keywords: () => [
+      { text: t("currentVersion") },
+      { text: t("mobilePrivacyPolicy") },
+      { text: t("mobileOpenSource") },
+      { text: t("officialWebsite") },
+    ],
+    value: () => (updateWaiting() ? t("updateTitleAvailable") : undefined),
+    component: AboutPage,
+  });
+  registerSettingsPage({
+    id: UPDATE_PAGE,
+    scope: "app",
+    parent: "about",
     order: 1,
     title: () => t("mobileUpdateChannelName"),
     icon: "refresh-cw",
@@ -202,36 +237,5 @@ function registerSystem(): void {
     ],
     value: () => (updateWaiting() ? t("updateTitleAvailable") : `v${launch.appVersion}`),
     component: UpdatePage,
-  });
-  registerSettingsPage({
-    id: "diagnostics",
-    scope: "app",
-    group: "system",
-    order: 2,
-    title: () => t("settingsCatDoctor"),
-    icon: "activity",
-    keywords: () => [
-      { text: t("logExport"), focus: EXPORT_LOGS },
-      { text: t("mobileDiagShareReport") },
-      { text: t("feedbackTitle") },
-      ...(onAndroid ? [{ text: t("appSharedLogs"), focus: SHARED_LOGS }] : []),
-    ],
-    component: DiagnosticsPage,
-  });
-  registerSettingsPage({
-    id: "about",
-    scope: "app",
-    group: "system",
-    order: 3,
-    title: () => t("settingsCatAbout"),
-    icon: "info",
-    keywords: () => [
-      { text: t("currentVersion") },
-      { text: t("analyticsEnabled"), focus: ANALYTICS },
-      { text: t("mobilePrivacyPolicy") },
-      { text: t("mobileOpenSource") },
-      { text: t("officialWebsite") },
-    ],
-    component: AboutPage,
   });
 }

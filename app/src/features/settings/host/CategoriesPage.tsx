@@ -75,7 +75,7 @@ export function CategoriesPage(): JSX.Element {
   ];
   return (
     <HostSettingsPage
-      title={t("appHostSetCategories")}
+      title={t("setSubCategories")}
       actions={[
         { id: "category-add", icon: "plus", label: t("addCategory"), disabled: host.data.readonly(), onPress: () => router.present({ name: "category" }) },
         ...(host.data.readonly() ? [] : [{ id: "category-more", icon: "ellipsis", label: t("moreActions"), menu: menu() } as const]),

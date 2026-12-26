@@ -1,4 +1,4 @@
-// 当前主机的 Webhook、API 服务与维护。
+// 当前主机的 Webhook、API 服务，以及「诊断与日志」里下载服务的一页。
 import { t } from "../../../i18n";
 import { ENDPOINTS_KEY } from "../../../shared/webhooks";
 import { HostScoped, registerRoute, registerSettingsPage, registerSheet } from "../../../shell";
@@ -32,8 +32,8 @@ export function register(): void {
   registerSettingsPage({
     id: "webhooks",
     scope: "host",
-    group: "service",
-    order: 10,
+    group: "system",
+    order: 1,
     title: () => t("webhookNavTitle"),
     icon: "webhook",
     keywords: () => [
@@ -46,19 +46,19 @@ export function register(): void {
   registerSettingsPage({
     id: "api",
     scope: "host",
-    group: "service",
-    order: 20,
-    title: () => t("settingsCatApiService"),
+    group: "system",
+    order: 2,
+    title: () => t("setPageApi"),
     icon: "plug",
     keywords: () => [
       { text: t("webAccessKey"), focus: "api.token" },
-      { text: t("apiServicePort"), focus: "api.port" },
-      { text: t("apiServiceJsonrpc"), focus: "api.jsonrpcEnabled" },
-      { text: t("apiServiceMcp"), focus: "api.mcpEnabled" },
-      { text: t("apiServiceApi"), focus: "api.apiEnabled" },
-      { text: t("apiServiceTakeover"), focus: "api.takeoverEnabled" },
-      { text: t("apiServiceCorsAllowAll"), focus: "api.corsEnabled" },
-      { text: t("apiServiceLanEnable"), focus: "api.lanEnabled" },
+      { text: t("setApiServicePort"), focus: "api.port" },
+      { text: t("setApiServiceJsonrpc"), focus: "api.jsonrpcEnabled" },
+      { text: t("setApiServiceMcp"), focus: "api.mcpEnabled" },
+      { text: t("setApiServiceApi"), focus: "api.apiEnabled" },
+      { text: t("setApiServiceTakeover"), focus: "api.takeoverEnabled" },
+      { text: t("setApiServiceCorsAllowAll"), focus: "api.corsEnabled" },
+      { text: t("setApiServiceLanEnable"), focus: "api.lanEnabled" },
     ],
     available: gatewayUnavailable,
     instead: gatewayInstead,
@@ -67,15 +67,15 @@ export function register(): void {
   registerSettingsPage({
     id: "maintenance",
     scope: "host",
-    group: "service",
-    order: 30,
+    parent: "doctor",
+    order: 1,
     title: () => t("appMaintenanceTitle"),
     icon: "life-buoy",
     keywords: () => [
       { text: t("logExport") },
-      { text: t("diagnosticsLogLevel"), focus: "diagnostics.log_level" },
-      { text: t("logMaxSize"), focus: "log_max_size_mb" },
-      { text: t("settingsCatDoctor") },
+      { text: t("setDiagnosticsLogLevel"), focus: "diagnostics.log_level" },
+      { text: t("setLogMaxSize"), focus: "log_max_size_mb" },
+      { text: t("setSecDiagnostics") },
     ],
     component: MaintenancePage,
   });

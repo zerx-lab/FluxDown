@@ -8,6 +8,7 @@ import { downloadStateLabel, matchesQuery } from "../../shared/downloads";
 import { commandEntries, reasonOf, router, settingsPages, taskNotes, toast, usePageActive, usePageState } from "../../shell";
 import { agentField, daemonField, downloads, hosts, recentSearches, session } from "../../store";
 import { Button, EmptyState, FileIcon, IconButton, Page, PAGE_COLUMN, PAGE_MARGIN, SearchField, SectionHeader, Text, usePageScroll } from "../../ui";
+import { settingPlace } from "../settings/place";
 import { linkShown, nameOrLink } from "../task/name";
 import { type CommandCandidate, commandCandidates, excerpt, rank, settingCandidates } from "./model";
 import { ResultRow } from "./ResultRow";
@@ -72,7 +73,7 @@ export function SearchPage(props: { params: { query?: string } }): JSX.Element {
 
   const allSettings = computed(() => {
     language();
-    return settingCandidates([...settingsPages("app"), ...settingsPages("host")]);
+    return settingCandidates(settingsPages());
   });
   const allCommands = computed(() => {
     language();
@@ -292,11 +293,10 @@ function Results(props: {
   );
 }
 
-/** 条目写出所在的页，页本身写出它属于应用还是哪台主机。 */
+/** 条目的位置；没有显示的条目先写要先改哪一项。 */
 function settingPath({ hit }: Extract<Entry, { kind: "setting" }>): string {
-  const scope = hit.page.scope === "app" ? t("appSearchSettingsApp") : t("appSearchSettingsHost", { host: hosts.name(session.hostId()) });
-  const path = hit.focus === undefined ? scope : `${scope} · ${hit.page.title()}`;
-  return hit.note === undefined ? path : `${hit.note} · ${path}`;
+  const place = settingPlace(hit.page, hit.focus !== undefined).replace("\n", " · ");
+  return hit.note === undefined ? place : `${hit.note} · ${place}`;
 }
 
 function TaskResult(props: { row: RowKey; query: string; onPress: () => void }): JSX.Element {

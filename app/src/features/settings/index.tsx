@@ -1,6 +1,6 @@
 // 设置首页与 `settings` 路由（DESIGN §9）。内容全部来自登记表，这里不认识具体的页。
 import type { JSX } from "nsh";
-import { computed, untracked, View } from "nsh";
+import { computed, untracked } from "nsh";
 import { t } from "../../i18n";
 import {
   HostBanner,
@@ -10,18 +10,21 @@ import {
   router,
   type Routes,
   SETTINGS_GROUPS,
+  type SettingsGroup,
   type SettingsPageEntry,
-  type SettingsScope,
   settingsPage,
   settingsPages,
   usePageState,
 } from "../../shell";
-import { type ButtonAction, Card, EmptyState, Page, Row, SearchField, Text } from "../../ui";
+import { type ButtonAction, EmptyState, Page, SearchField, Section } from "../../ui";
 import { AccountCard } from "./app/AccountCard";
 import { SettingsFocus } from "./app/focus";
-import { openFirst, scopeTitle, SettingsResults } from "./app/SettingsSearch";
+import { hostScope } from "./app/rows";
+import { openFirst, SettingsResults } from "./app/SettingsSearch";
 import { updateWaiting } from "./app/update";
-import { HostSettings, hostUnknown } from "./HostSettings";
+import { HostSettings } from "./HostSettings";
+import { PageRow } from "./PageRow";
+import { groupTitle } from "./place";
 import { type Unavailable, unavailable } from "./unavailable";
 
 /** 登记本域的页面与扩展点。 */
@@ -32,6 +35,12 @@ export function register(): void {
 
 function SettingsHome(): JSX.Element {
   const query = usePageState("query", () => "");
+  const groups = computed(() => {
+    const pages = settingsPages();
+    return SETTINGS_GROUPS.map((group) => ({ group, entries: pages.filter((entry) => entry.group === group) })).filter(
+      ({ entries }) => entries.length > 0,
+    );
+  });
   return (
     <Page title={t("settings")} tag={<HostTag />} banner={<HostBanner />}>
       <SearchField
@@ -43,68 +52,28 @@ function SettingsHome(): JSX.Element {
       />
       <If when={query().trim() === ""} else={<SettingsResults query={query()} />}>
         <AccountCard />
-        <Scope scope="app" />
-        <Scope scope="host" />
+        <Each of={groups()} key={({ group }) => group}>
+          {(each) => <Group group={each().group} entries={each().entries} />}
+        </Each>
       </If>
     </Page>
   );
 }
 
-/** 一个作用范围：标题写明影响谁，每组一个容器。 */
-function Scope(props: { scope: SettingsScope }): JSX.Element {
-  const scope = untracked(() => props.scope);
-  const groups = computed(() => {
-    const pages = settingsPages(scope);
-    return SETTINGS_GROUPS[scope]
-      .map((group) => pages.filter((entry) => entry.group === group))
-      .filter((entries) => entries.length > 0);
-  });
+/** 一组分类。连着别的主机时，标题下写明存在哪台主机上，只管这台设备的几页在行里注明。 */
+function Group(props: { group: SettingsGroup; entries: readonly SettingsPageEntry[] }): JSX.Element {
+  const scope = () => (props.entries.some((entry) => entry.scope === "host") ? hostScope() : undefined);
   return (
-    <If when={groups().length > 0}>
-      <View class="gap-3 self-stretch" testID={`settings-scope-${props.scope}`}>
-        <Text variant="heading" header class="px-1">
-          {scopeTitle(props.scope)}
-        </Text>
-        <Each of={groups()} key="index">
-          {(entries) => (
-            <Card>
-              <Each of={entries()} key={(entry) => entry.id}>
-                {(entry) => <PageRow entry={entry()} />}
-              </Each>
-            </Card>
-          )}
-        </Each>
-      </View>
-    </If>
-  );
-}
-
-function PageRow(props: { entry: SettingsPageEntry }): JSX.Element {
-  const blocked = computed(() => unavailable(props.entry, settingsPage));
-  const known = () => blocked() === null && !(props.entry.scope === "host" && hostUnknown());
-  /** 点按打开的页；不能用、也没有别的页可去时没有。 */
-  const target = () => {
-    const now = blocked();
-    return now === null ? props.entry : now.instead;
-  };
-  const selected = () => {
-    const detail = router.detail();
-    return detail?.name === "settings" && detail.page === props.entry.id;
-  };
-  return (
-    <Row
-      title={props.entry.title()}
-      icon={props.entry.icon}
-      value={known() ? props.entry.value?.() : undefined}
-      description={blocked()?.reason}
-      readOnly={target() === undefined}
-      selected={selected()}
-      onPress={() => {
-        const page = target();
-        if (page !== undefined) router.open({ name: "settings", page: page.id });
-      }}
-      testID={`settings-${props.entry.id}`}
-    />
+    <Section title={groupTitle(props.group)} description={scope()} testID={`settings-group-${props.group}`}>
+      <Each of={props.entries} key={(entry) => entry.id}>
+        {(entry) => (
+          <PageRow
+            entry={entry()}
+            description={scope() !== undefined && entry().scope === "app" ? t("appSettingOnDevice") : undefined}
+          />
+        )}
+      </Each>
+    </Section>
   );
 }
 
@@ -150,12 +119,7 @@ function SettingsContent(props: { entry: SettingsPageEntry; focus: string | unde
   );
 }
 
-const insteadActions = ({ instead }: Unavailable): ButtonAction[] =>
-  instead === undefined
+const insteadActions = ({ instead, opens }: Unavailable): ButtonAction[] =>
+  instead === undefined || opens === undefined
     ? []
-    : [
-        {
-          label: t("appSettingOpen", { page: instead.title() }),
-          onPress: () => router.push({ name: "settings", page: instead.id }),
-        },
-      ];
+    : [{ label: t("appSettingOpen", { page: instead.title() }), onPress: () => router.push({ name: "settings", ...opens }) }];

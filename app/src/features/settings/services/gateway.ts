@@ -20,7 +20,7 @@ export function gatewayUnavailable(): string | null {
 
 /** 在这部手机上找 API 的人，多半是想把浏览器的下载交给 FluxDown。别的主机更新后就有，不指到别处。 */
 export const gatewayInstead = () =>
-  session.hostId() === LOCAL_HOST_ID ? { page: "browser", hint: (page: string) => t("appApiInstead", { page }) } : null;
+  session.hostId() === LOCAL_HOST_ID ? { page: "capture", hint: (page: string) => t("appApiInstead", { page }) } : null;
 
 /** 主机的网页地址，不带末尾斜杠；地址写法不对时为空串。 */
 export const baseUrl = (hostId: string): string => parseEndpoint(hosts.get(hostId)?.endpoint ?? "")?.endpoint ?? "";

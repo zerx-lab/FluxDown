@@ -132,7 +132,7 @@ function Channel(): JSX.Element {
   };
   return (
     <SettingItem id={CHANNEL}>
-      <Section title={t("updateChannel")} description={t("updateChannelDesc")} plain>
+      <Section title={t("updateChannel")} description={t("setUpdateChannelDesc")} plain>
         <Segmented
           options={[
             { key: "stable", label: t("updateChannelStable") },

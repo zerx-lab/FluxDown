@@ -17,7 +17,7 @@ const listing = signal(false);
 
 /** 搜索能定位到的全部条目；几个搜索词指向同一项时只列一次。 */
 const targets = () =>
-  settingsPages("app").flatMap((entry) =>
+  settingsPages().filter(({ scope }) => scope === "app").flatMap((entry) =>
     [...new Set(entry.keywords().flatMap(({ focus }) => focus ?? []))].map((focus) => ({ page: entry.id, focus })),
   );
 

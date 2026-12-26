@@ -1,4 +1,4 @@
-// 手势与习惯：删除任务时怎样做、打开应用先看什么、下载时是否常亮，以及手势说明。
+// 通用：语言与单位、启动、下载时常亮、删除任务时怎样做、隐私，以及手势说明。
 import type { JSX } from "nsh";
 import { signal } from "nsh";
 import { t } from "../../../i18n";
@@ -8,23 +8,57 @@ import { Page, Row, Section } from "../../../ui";
 import { onThisPhone } from "../../downloads/actions/files";
 import { statusBarShown, statusLabel } from "../../downloads/filters";
 import { OPEN_STATUSES, type OpenStatus, openStatus } from "../../downloads/openStatus";
+import { SubpageRow } from "../PageRow";
 import { STATUS_FILTER } from "./AppearancePage";
 import { SettingItem } from "./focus";
-import { HostToggle, type ListOption, OptionList } from "./rows";
+import { HostToggle, type ListOption, OptionList, PrefChoice } from "./rows";
 
+export const SIZE_UNITS = "appearance.file_size_units";
+export const SPEED_UNIT = "mobile.speed_unit";
 export const DELETE_BEHAVIOR = "mobile.delete_behavior";
 export const OPEN_STATUS = "ui.downloads.open_status";
 export const KEEP_AWAKE = "download.keep_awake";
+export const AUTO_RESUME = "auto_resume_on_start";
+export const ANALYTICS = "analytics_enabled";
 
 const BEHAVIORS = ["ask", "keepFiles", "deleteFiles"] as const;
 type Behavior = (typeof BEHAVIORS)[number];
 
-export function HabitsPage(): JSX.Element {
+export function GeneralPage(): JSX.Element {
   return (
-    <Page title={t("appHabitsTitle")} variant="pushed">
-      <DeleteBehavior />
+    <Page title={t("setPageGeneral")} variant="pushed">
+      <Section>
+        <SubpageRow page="language" />
+      </Section>
+      <PrefChoice
+        name={SIZE_UNITS}
+        title={t("setFileSizeUnits")}
+        description={t("setFileSizeUnitsDesc")}
+        options={[
+          { key: "legacy", label: "KB, MB, GB" },
+          { key: "iec", label: "KiB, MiB, GiB" },
+        ]}
+        selected={prefs.choice(SIZE_UNITS, ["legacy", "iec"], "legacy")}
+      />
+      <PrefChoice
+        name={SPEED_UNIT}
+        title={t("mobileSpeedUnit")}
+        description={t("appSpeedUnitDetail")}
+        options={[
+          { key: "bytes", label: prefs.get(SIZE_UNITS, "legacy") === "iec" ? "MiB/s" : "MB/s" },
+          { key: "bits", label: "Mbps" },
+        ]}
+        selected={prefs.choice(SPEED_UNIT, ["bytes", "bits"], "bytes")}
+      />
+      <Section title={t("setSecStartup")}>
+        <HostToggle name={AUTO_RESUME} title={t("setAutoResumeOnStart")} />
+      </Section>
       <FirstFilter />
       <KeepAwake />
+      <DeleteBehavior />
+      <Section title={t("setSecPrivacy")}>
+        <HostToggle name={ANALYTICS} title={t("setAnalyticsEnabled")} description={t("setAnalyticsEnabledDesc")} />
+      </Section>
       <Gestures />
     </Page>
   );
@@ -111,7 +145,7 @@ function FilterHidden(): JSX.Element {
   );
 }
 
-/** 只在查看这部手机的下载时起作用；连着别的主机时，这个键管的是那台主机休不休眠。 */
+/** 常亮只在查看这部手机的下载时起作用；连着别的主机时，这个键管的是那台主机休不休眠。 */
 function KeepAwake(): JSX.Element {
   return (
     <Section>

@@ -36,7 +36,7 @@ registerSettingsPage({
 registerSettingsPage({
   id: "browser",
   scope: "app",
-  group: "behavior",
+  group: "app",
   title: () => "浏览器接管",
   icon: "globe",
   keywords: () => [],
@@ -46,7 +46,7 @@ registerSettingsPage({
 registerSettingsPage({
   id: "api",
   scope: "host",
-  group: "service",
+  group: "system",
   title: () => "接口服务",
   icon: "plug",
   keywords: () => [],

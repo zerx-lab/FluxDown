@@ -1,12 +1,11 @@
 // 队列列表，以及与全部队列有关的两项：新建下载放入哪个队列、全部完成后做什么。
 import type { JSX } from "nsh";
-import { signal, View } from "nsh";
-import { t, translate } from "../../i18n";
-import { queueLabelById } from "../../shared/downloads";
-import { activeComputed, HostScoped, reasonOf, router } from "../../shell";
-import { daemonField, hosts, queueCount, session, settings } from "../../store";
-import { Badge, Page, Row, Section, SelectSheet, Skeleton, StatusDot } from "../../ui";
-import { defaultQueueId } from "./actions";
+import { View } from "nsh";
+import { t } from "../../i18n";
+import { activeComputed, HostScoped, router } from "../../shell";
+import { daemonField, hosts, queueCount, session } from "../../store";
+import { Page, Row, Section, Skeleton, StatusDot } from "../../ui";
+import { DefaultQueueRow } from "./DefaultQueueRow";
 import { byPosition } from "./model";
 import { PowerRow } from "./PowerRow";
 import { labelOf, summaryOf } from "./text";
@@ -20,12 +19,6 @@ function Queues(): JSX.Element {
     const listed = daemonField("queues");
     return listed && byPosition(listed);
   });
-  const choosing = signal(false);
-  const defaultError = () => {
-    const error = settings.error("default_queue_id");
-    return error === null ? null : reasonOf(error, hosts.current().name);
-  };
-
   return (
     <Page
       title={t("sidebarQueues")}
@@ -52,26 +45,9 @@ function Queues(): JSX.Element {
         </If>
       </Section>
       <Section>
-        <Row
-          title={t("appQueueNewDownloads")}
-          description={t("defaultQueueSettingDesc")}
-          value={queueLabelById(translate, daemonField("queues") ?? [], defaultQueueId())}
-          accessory="menu"
-          readOnly={session.readonly()}
-          error={defaultError()}
-          onPress={() => choosing.set(true)}
-          testID="queue-default"
-        />
+        <DefaultQueueRow />
         <PowerRow />
       </Section>
-      <SelectSheet
-        open={choosing()}
-        onClose={() => choosing.set(false)}
-        title={t("appQueueNewDownloads")}
-        options={(queues() ?? []).map((queue) => ({ key: queue.queueId, label: labelOf(queue), detail: summaryOf(queue, undefined) }))}
-        selected={defaultQueueId()}
-        onSelect={(queueId) => void settings.set("default_queue_id", queueId)}
-      />
     </Page>
   );
 }

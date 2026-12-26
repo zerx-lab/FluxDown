@@ -32,7 +32,7 @@ export function ApiPage(): JSX.Element {
     if (!active() || !appVisible()) untracked(reader.hide);
   });
   return (
-    <HostSettingsPage title={t("settingsCatApiService")}>
+    <HostSettingsPage title={t("setPageApi")}>
       <If when={host.data.agentField("gateway")} else={<Skeleton height={240} />}>
         {(status) => (
           <>
@@ -59,7 +59,7 @@ function AccessSection(props: SectionProps & { reader: KeyReader }): JSX.Element
   return (
     <Section title={t("appApiAccess")} footer={t("appApiAccessHint")}>
       <Row
-        title={t("apiServiceAddress")}
+        title={t("setApiServiceAddress")}
         description={baseUrl(host.hostId)}
         icon="globe"
         accessory="none"
@@ -136,7 +136,7 @@ function PathRow(props: { path: string; title?: string; testID: string }): JSX.E
   const url = () => baseUrl(host.hostId) + props.path;
   return (
     <Row
-      title={props.title ?? t("apiServiceAddress")}
+      title={props.title ?? t("setApiServiceAddress")}
       description={url()}
       accessory="none"
       control={<IconButton icon="copy" label={t("appApiCopyAddress")} onPress={() => void copyPlain(untracked(url))} testID={props.testID} />}
@@ -158,13 +158,13 @@ function InterfacesSections(props: SectionProps & { reader: KeyReader }): JSX.El
   return (
     <>
       <Section title="aria2" footer={on("jsonrpcEnabled") ? t("appApiAria2Hint") : undefined}>
-        <FlagRow status={props.status} edits={props.edits} flag="jsonrpcEnabled" title={t("apiServiceJsonrpc")} description={t("apiServiceJsonrpcDesc")} />
+        <FlagRow status={props.status} edits={props.edits} flag="jsonrpcEnabled" title={t("setApiServiceJsonrpc")} description={t("setApiServiceJsonrpcDesc")} />
         <If when={on("jsonrpcEnabled")}>
           <PathRow path="/jsonrpc" testID="api-copy-jsonrpc" />
         </If>
       </Section>
       <Section title="MCP" footer={on("mcpEnabled") ? t("appApiMcpHint") : undefined}>
-        <FlagRow status={props.status} edits={props.edits} flag="mcpEnabled" title={t("apiServiceMcp")} description={t("apiServiceMcpDesc")} />
+        <FlagRow status={props.status} edits={props.edits} flag="mcpEnabled" title={t("setApiServiceMcp")} description={t("setApiServiceMcpDesc")} />
         <If when={on("mcpEnabled")}>
           <PathRow path="/mcp" testID="api-copy-mcp" />
           <Row
@@ -180,12 +180,12 @@ function InterfacesSections(props: SectionProps & { reader: KeyReader }): JSX.El
         </If>
       </Section>
       <Section title={t("appApiOther")}>
-        <FlagRow status={props.status} edits={props.edits} flag="apiEnabled" title={t("apiServiceApi")} description={t("apiServiceApiDesc")} />
+        <FlagRow status={props.status} edits={props.edits} flag="apiEnabled" title={t("setApiServiceApi")} description={t("setApiServiceApiDesc")} />
         <If when={on("apiEnabled")}>
           <PathRow path="/api/v1" testID="api-copy-api" />
         </If>
-        <FlagRow status={props.status} edits={props.edits} flag="takeoverEnabled" title={t("apiServiceTakeover")} description={t("apiServiceTakeoverDesc")} />
-        <FlagRow status={props.status} edits={props.edits} flag="corsEnabled" title={t("apiServiceCorsAllowAll")} description={t("apiServiceCorsAllowAllDesc")} />
+        <FlagRow status={props.status} edits={props.edits} flag="takeoverEnabled" title={t("setApiServiceTakeover")} description={t("setApiServiceTakeoverDesc")} />
+        <FlagRow status={props.status} edits={props.edits} flag="corsEnabled" title={t("setApiServiceCorsAllowAll")} description={t("setApiServiceCorsAllowAllDesc")} />
       </Section>
     </>
   );
@@ -214,7 +214,7 @@ function ListenSection(props: SectionProps): JSX.Element {
     else {
       const reason = outcome.kind === "kept" || outcome.kind === "refused" ? outcome.reason : t(outcome.kind === "unsaved" ? "appApiPortUnsaved" : "appApiPortUnknown", { port, reason: outcome.reason });
       portError.set(reason);
-      saver.tellIfGone(t("apiServicePort"), reason);
+      saver.tellIfGone(t("setApiServicePort"), reason);
     }
   };
   const setLan = async (on: boolean) => {
@@ -234,12 +234,11 @@ function ListenSection(props: SectionProps): JSX.Element {
       <SettingItem id="api.port">
         <If
           when={props.status.portEditable}
-          else={<Row title={t("apiServicePort")} description={t("apiServicePortFixed")} value={String(props.status.port)} />}
+          else={<Row title={t("setApiServicePort")} description={t("apiServicePortFixed")} value={String(props.status.port)} />}
         >
           <CommitNumber
             name="apiPort"
-            label={t("apiServicePort")}
-            hint={t("apiServicePortDesc")}
+            label={t("setApiServicePort")} hint={t("setApiServicePortDesc")}
             min={MIN_PORT}
             max={MAX_PORT}
             value={props.status.port}
@@ -256,8 +255,8 @@ function ListenSection(props: SectionProps): JSX.Element {
           status={props.status}
           edits={props.edits}
           flag="lanEnabled"
-          title={t("apiServiceLanEnable")}
-          description={`${t("apiServiceLanEnableDesc")}\n${t("apiServiceLanRestartHint")}`}
+          title={t("setApiServiceLanEnable")}
+          description={`${t("setApiServiceLanEnableDesc")}\n${t("apiServiceLanRestartHint")}`}
           onChange={(on) => void setLan(on)}
         />
       </If>

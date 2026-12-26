@@ -43,7 +43,7 @@ describe("通知权限", () => {
     });
     let system: ReturnType<typeof permission> | undefined;
     const shell = await openSettings({
-      page: "notifications",
+      page: "notify",
       screen: { clock: {} },
       before: (fake) => {
         system = permission(fake, "undetermined", ["denied", second]);
@@ -73,21 +73,21 @@ describe("通知权限", () => {
   });
 
   test("系统已经不再弹出询问时，直接带去系统设置", async () => {
-    const shell = await openSettings({ page: "notifications", before: (fake) => void permission(fake, "denied") });
+    const shell = await openSettings({ page: "notify", before: (fake) => void permission(fake, "denied") });
     await shell.app.press("允许通知");
     await shell.app.waitUntil(() => shell.fake.argsOf("system.openSettings").length === 1);
     expect(last(shell, "system.openSettings")).toEqual({ page: "notifications" });
   });
 
   test("iOS 只询问一次，被拒后就去系统设置", async () => {
-    const shell = await openSettings({ page: "notifications", params: IOS, before: (fake) => void permission(fake, "denied") });
+    const shell = await openSettings({ page: "notify", params: IOS, before: (fake) => void permission(fake, "denied") });
     await shell.until("打开系统设置");
     expect(shell.says("允许通知")).toBe(false);
   });
 
   test("测试通知没发出去时写明是哪一类被关了", async () => {
     const { app, until } = await openSettings({
-      page: "notifications",
+      page: "notify",
       before: (fake) => {
         permission(fake, "granted");
         fake.handlers["notify.test"] = () => Promise.resolve({ delivered: false });
@@ -101,17 +101,17 @@ describe("通知权限", () => {
 describe("通知与后台", () => {
   test("两个平台各只有自己的项", async () => {
     const ANDROID_ONLY = [SOUND_ONLY, "id:mobile.notify_task_progress", "id:live-update", "id:battery"];
-    const android = await openSettings({ page: "notifications" });
+    const android = await openSettings({ page: "notify" });
     for (const item of ANDROID_ONLY) expect(android.app.shows(item)).toBe(true);
     expect(android.app.shows("id:mobile.bg_continue")).toBe(false);
 
-    const ios = await openSettings({ page: "notifications", params: IOS });
+    const ios = await openSettings({ page: "notify", params: IOS });
     for (const item of ANDROID_ONLY) expect(ios.app.shows(item)).toBe(false);
     expect(ios.app.shows("id:mobile.bg_continue")).toBe(true);
   });
 
   test("存不进去时恢复原值，并在这一行下面说明", async () => {
-    const shell = await openSettings({ page: "notifications" });
+    const shell = await openSettings({ page: "notify" });
     const { app, fake, says, until } = shell;
     fake.fail("prefs.set", new BridgeError("unavailable", "disk full"));
     await app.press(FAILED);
@@ -125,13 +125,13 @@ describe("通知与后台", () => {
   });
 
   test("主机没有接受时恢复原值并说明，离开后不再提；重连期间不能改，写明原因", async () => {
-    const { app, fake, says, until } = await openSettings({ page: "notifications", hostId: "nas" });
+    const { app, fake, says, until } = await openSettings({ page: "notify", hostId: "nas" });
     fake.fail("agent.preferences.patch", new BridgeError("invalidArgument", "refused"));
     await app.press(COMPLETE);
     await until("这项内容没有被接受");
     expect(app.accessibility(COMPLETE)?.checked).toBe("true");
     await app.back();
-    await app.press("id:settings-notifications");
+    await app.press("id:settings-notify");
     await app.waitFor(COMPLETE);
     expect(says("这项内容没有被接受")).toBe(false);
 
@@ -142,7 +142,7 @@ describe("通知与后台", () => {
   });
 
   test("不起作用的开关不能点，并写明先要打开什么", async () => {
-    const { app, says, until } = await openSettings({ page: "notifications" });
+    const { app, says, until } = await openSettings({ page: "notify" });
     await app.press(SOUND_ONLY);
     await until("只响提示音的通知不带按钮");
     expect(app.accessibility(BUTTONS)?.disabled).toBe(true);
@@ -153,18 +153,18 @@ describe("通知与后台", () => {
   });
 
   test("实时更新：被系统关闭时去打开，系统太旧时只说明", async () => {
-    const shell = await openSettings({ page: "notifications", before: (fake) => background(fake, { promoted: "off" }) });
+    const shell = await openSettings({ page: "notify", before: (fake) => background(fake, { promoted: "off" }) });
     await shell.app.press("id:live-update");
     await shell.app.waitUntil(() => shell.fake.argsOf("system.openSettings").length === 1);
     expect(last(shell, "system.openSettings")).toEqual({ page: "promoted" });
 
-    const old = await openSettings({ page: "notifications", before: (fake) => background(fake, { promoted: "unsupported" }) });
+    const old = await openSettings({ page: "notify", before: (fake) => background(fake, { promoted: "unsupported" }) });
     await old.until("需要 Android 16 或更高版本");
   });
 
   test("iOS 关掉了后台刷新：给出 iOS 的说明，不提电池设置", async () => {
     const { app, until } = await openSettings({
-      page: "notifications",
+      page: "notify",
       params: IOS,
       before: (fake) => background(fake, { restricted: true }),
     });
@@ -173,7 +173,7 @@ describe("通知与后台", () => {
   });
   test("电池限制：去系统里放开，回来显示不受限制；后台被禁止时给出入口", async () => {
     const shell = await openSettings({
-      page: "notifications",
+      page: "notify",
       before: (fake) => {
         permission(fake, "denied", ["granted"]);
         background(fake, { restricted: true });

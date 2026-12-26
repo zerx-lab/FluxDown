@@ -1,4 +1,4 @@
-// 按网站补的请求头：User-Agent 页的一组，以及编辑一个网站的面板。
+// 按网站附加的请求头：列表，以及编辑一个网站的面板。
 import type { JSX } from "nsh";
 import { signal, untracked } from "nsh";
 import { t } from "../../../i18n";
@@ -13,11 +13,11 @@ import {
   type SiteRequestHeadersRule,
 } from "../../../shared/settings";
 import { router, type SheetControl, usePageHost } from "../../../shell";
-import type { SettingsAccess } from "../../../store";
+import { settings as current, type SettingsAccess } from "../../../store";
 import { animateNextUpdate } from "../../../theme/motion";
 import { Banner, Button, Field, Row, Section, TextArea } from "../../../ui";
 import { hasLoginHeader } from "../../task/rules";
-import { SettingItem } from "../app/focus";
+import { HostSettingsPage } from "../services/rows";
 import { EditorSheet } from "./EditorSheet";
 
 const headersWriter = (deps: ConfigListDeps) =>
@@ -36,14 +36,19 @@ const headersWriter = (deps: ConfigListDeps) =>
 const headersOf = (settings: SettingsAccess): readonly SiteRequestHeadersRule[] | null =>
   parseSiteRequestHeaders(settings.text(SITE_REQUEST_HEADERS_KEY));
 
-export function SiteHeaders(): JSX.Element {
+/** 「网站」页入口右侧的当前值。 */
+export const siteHeadersValue = (): string => {
+  const count = headersOf(current)?.length ?? 0;
+  return count === 0 ? t("setValueUnset") : t("setValueSites", { n: count });
+};
+
+export function SiteHeadersPage(): JSX.Element {
   const host = usePageHost();
   const { settings } = host;
   const stored = () => headersOf(settings);
   return (
-    <SettingItem id={SITE_REQUEST_HEADERS_KEY}>
+    <HostSettingsPage title={t("setSubSiteHeaders")}>
       <Section
-        title={t("siteRequestHeadersTitle")}
         description={t("appHostSetHeadersDesc")}
         action={
           <Button
@@ -57,7 +62,7 @@ export function SiteHeaders(): JSX.Element {
         }
       >
         <If when={stored() === null}>
-          <Row title={t("siteRequestHeadersTitle")} error={t("appHostSetListUnreadable")} />
+          <Row title={t("setSubSiteHeaders")} error={t("appHostSetListUnreadable")} />
         </If>
         <If when={stored()?.length === 0}>
           <Row title={t("proxyRulesEmptyTitle")} />
@@ -74,7 +79,7 @@ export function SiteHeaders(): JSX.Element {
           )}
         </Each>
       </Section>
-    </SettingItem>
+    </HostSettingsPage>
   );
 }
 

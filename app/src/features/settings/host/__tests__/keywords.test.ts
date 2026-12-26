@@ -13,15 +13,7 @@ const ALL_SHOWN = {
 };
 
 /** 没有以键命名的 testID 的条目。 */
-const GROUPS = [
-  "domain_conn_caps",
-  "category_dirs",
-  "proxy_rules",
-  "site_auth",
-  "global_user_agent",
-  "site_user_agent_rules",
-  "site_request_headers",
-];
+const GROUPS = ["domain_conn_caps", "default_queue_id", "global_user_agent"];
 
 interface Word {
   label: string;
@@ -55,26 +47,26 @@ function ids(nodes: readonly LayoutTreeNode[]): string[] {
 
 test("页面上的每个设置都有搜索词，搜索词指向的设置都在页面上", async () => {
   for (const [page, ready] of [
-    ["download", "id:setting-hash_algorithm"],
-    ["storage", "id:setting-default_save_dir"],
-    ["network", "id:preset-cdn_max_nodes"],
-    ["userAgent", "id:global-agent"],
+    ["tasks", "id:setting-hash_algorithm"],
+    ["files", "id:setting-default_save_dir"],
+    ["speed", "id:setting-auto_max_connections"],
+    ["boost", "id:preset-cdn_max_nodes"],
+    ["proxy", "id:setting-proxy_mode"],
+    ["proxyServer", "id:setting-proxy_host"],
+    ["proxyProtocols", "id:setting-proxy_protocol_dash"],
+    ["sites", "id:global-agent"],
   ] as const) {
     const host = await openHost({ page, hostId: "nas", config: ALL_SHOWN });
     await host.app.waitFor(ready);
-    if (page === "network") {
-      await host.app.press("id:per-protocol");
-      await host.app.waitFor("id:setting-proxy_protocol_dash");
-    }
     const shown = new Set([...ids(host.app.layoutTree()), ...GROUPS]);
-    const known = new Set((await words(host)).filter((word) => word.page === page).map(({ focus }) => focus));
+    const known = new Set((await words(host)).filter((word) => word.page === page).flatMap(({ focus }) => focus || []));
     expect({ page, unsearchable: [...shown].filter((id) => !known.has(id) && !GROUPS.includes(id)) }).toEqual({ page, unsearchable: [] });
     expect({ page, dangling: [...known].filter((id) => !shown.has(id)) }).toEqual({ page, dangling: [] });
   }
 });
 
 test("整组条目也能定位", async () => {
-  const host = await openHost({ page: "download", hostId: "nas", config: ALL_SHOWN, screen: { height: 8000 } });
+  const host = await openHost({ page: "tasks", hostId: "nas", config: ALL_SHOWN, screen: { height: 8000 } });
   const all = await words(host);
   for (const id of GROUPS) {
     const label = all.find(({ focus }) => focus === id)?.label;
@@ -88,15 +80,15 @@ test("整组条目也能定位", async () => {
 
 test("条目没有显示时，说明先改哪一项并定位到那一项", async () => {
   const host = await openHost({
-    page: "download",
+    page: "tasks",
     hostId: "nas",
     config: { default_segments: "8", max_auto_retries: "0", hash_after_download: "false", cdn_multi_enabled: "false" },
   });
   const hidden = (await words(host)).filter(({ note }) => note !== "").map(({ focus, note }) => `${focus}：${note}`);
   expect(hidden).toEqual([
-    "default_segments：先把「线程数量」设为「自动」",
     "max_auto_retries：先把「失败重试次数」改为「关闭」以外的值",
-    "hash_after_download：先打开「下载完成后计算文件哈希」",
-    "cdn_multi_enabled：先打开「多 CDN 节点并发下载（实验性）」",
+    "hash_after_download：先打开「计算校验值」",
+    "default_segments：先把「每个任务的线程数」设为「自动」",
+    "cdn_multi_enabled：先打开「多节点下载」",
   ]);
 });

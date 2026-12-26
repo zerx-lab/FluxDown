@@ -6,7 +6,6 @@ import type { SiteAuthEntryDto } from "../../../shared/protocol";
 import { confirm, reasonOf, router, type SheetControl, usePageHost } from "../../../shell";
 import { animateNextUpdate } from "../../../theme/motion";
 import { EmptyState, Field, Row, SearchField, Section, Skeleton } from "../../../ui";
-import { HostSettings } from "../HostSettings";
 import { HostSettingsPage } from "../services/rows";
 import { EditorSheet } from "./EditorSheet";
 import { useSaver } from "./saver";
@@ -18,10 +17,6 @@ const SEARCH_ABOVE = 8;
 const version = signal(0);
 
 export function SiteCredentialsPage(): JSX.Element {
-  return <HostSettings title={t("settingsSiteAuthTitle")}>{() => <CredentialsPage />}</HostSettings>;
-}
-
-function CredentialsPage(): JSX.Element {
   const host = usePageHost();
   const saver = useSaver();
   const { siteAuth } = host.rpc.daemon;
@@ -70,7 +65,7 @@ function CredentialsPage(): JSX.Element {
 
   return (
     <HostSettingsPage
-      title={t("settingsSiteAuthTitle")}
+      title={t("setSubSiteAuth")}
       actions={[
         { id: "site-auth-add", icon: "plus", label: t("settingsSiteAuthAdd"), disabled: host.data.readonly(), onPress: add },
         ...((entries()?.length ?? 0) > 0 && !host.data.readonly()

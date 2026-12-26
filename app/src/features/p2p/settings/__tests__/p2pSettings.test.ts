@@ -43,9 +43,7 @@ describe("上报证据", () => {
 
 describe("封禁名单", () => {
   test("云端条目不能解除，全选只选能解除的", async () => {
-    const { app, fake, until } = await openP2p({ page: "btGuard", entries: [entry(1), entry(2, { layer: "auto" }), entry(3, { layer: "cloud" })] });
-    await app.waitFor("id:guard-bans-open");
-    await app.press("id:guard-bans-open");
+    const { app, fake, until } = await openP2p({ page: "btBans", entries: [entry(1), entry(2, { layer: "auto" }), entry(3, { layer: "cloud" })] });
     await app.waitFor("id:guard-entry:3");
     await app.press("id:guard-more");
     await app.press("选择");
@@ -60,9 +58,7 @@ describe("封禁名单", () => {
   });
 
   test("地址写错时不提交", async () => {
-    const { app, fake, until } = await openP2p({ page: "btGuard" });
-    await app.waitFor("id:guard-bans-open");
-    await app.press("id:guard-bans-open");
+    const { app, fake, until } = await openP2p({ page: "btBans" });
     await app.waitFor("id:guard-add");
     await app.press("id:guard-add");
     await app.waitFor("id:guard-add-address");
@@ -87,14 +83,14 @@ test("新增客户端规则写进配置", async () => {
 
 describe("BT", () => {
   test("端口起点越过终点时一起移动，范围始终有效", async () => {
-    const { app, config } = await openP2p({ page: "bt", config: { bt_port_start: "6881", bt_port_end: "6891" } });
+    const { app, config } = await openP2p({ page: "btPort", config: { bt_port_start: "6881", bt_port_end: "6891" } });
     await retype({ app }, "id:setting-bt_port_start", "7000");
     await app.waitUntil(() => config().bt_port_start === "7000");
     expect(config().bt_port_end).toBe("7000");
   });
 
   test("保存失败时恢复原值并写明原因", async () => {
-    const { app, fake, config } = await openP2p({ page: "bt" });
+    const { app, fake, config } = await openP2p({ page: "btPeers" });
     await app.waitFor("id:setting-bt_enable_lsd");
     fake.fail("daemon.config.patch", new BridgeError("io", "disk full"));
     fake.fail("agent.preferences.patch", new BridgeError("io", "disk full"));

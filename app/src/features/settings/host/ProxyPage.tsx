@@ -1,4 +1,4 @@
-// 当前主机怎样连到网络：代理、站点规则与凭据、CDN 加速。
+// 代理：模式在主页面，服务器、站点规则、按协议设置各有子页。
 import type { JSX } from "nsh";
 import { effect, signal, untracked } from "nsh";
 import { LOCAL_HOST_ID } from "../../../bridge";
@@ -7,13 +7,12 @@ import type { ProxyTestRequest, SystemProxyDto } from "../../../shared/protocol"
 import { daemonConfigField } from "../../../shared/protocol";
 import { RpcError } from "../../../shared/reducer";
 import { enabledRuleCount, manualEndpoint, parseProxyRules, PROXY_RULES_KEY } from "../../../shared/settings";
-import { reasonOf, router, usePageHost } from "../../../shell";
+import { type PageHost, reasonOf, settingsParts, usePageHost } from "../../../shell";
 import { settings as current, type SettingsAccess } from "../../../store";
-import { Disclosure, Row, Section, type SelectOption } from "../../../ui";
-import { SettingItem, useFocusOn } from "../app/focus";
-import { ChoiceSetting, HostSettingsPage, TextSetting, ToggleSetting } from "../services/rows";
+import { Row, Section, type SelectOption } from "../../../ui";
+import { SubpageRow } from "../PageRow";
+import { ChoiceSetting, HostSettingsPage, TextSetting } from "../services/rows";
 import { hostHas } from "./hostKeys";
-import { PresetNumber } from "./numbers";
 import { CheckedText, ProtocolProxy, SecretText } from "./texts";
 
 /** 各协议单独的代理键；另外两个协议由登记它们的页面提供。 */
@@ -35,19 +34,31 @@ const proxyModes = (): SelectOption[] => [
   { key: "system", label: t("proxyModeSystem"), detail: t("proxyModeSystemDesc") },
 ];
 
-/** 设置首页那一行右侧的当前值。 */
+/** 首页与子页入口右侧的当前值。 */
 export const proxyModeName = (): string => proxyModes().find(({ key }) => key === modeOf(current))?.label ?? "";
+export const proxyServerName = (): string => endpointOf(current) || t("setValueUnset");
+export const proxyRulesValue = (): string => {
+  const count = parseProxyRules(current.text(PROXY_RULES_KEY)).length;
+  return count === 0 ? t("setValueUnset") : t("setValueRules", { n: count });
+};
+export const protocolsValue = (): string | undefined => {
+  const count = PROTOCOLS.filter(([name]) => current.text(name) !== "").length;
+  return count === 0 ? undefined : t("appHostSetPerProtocolCount", { n: count });
+};
 
-export function NetworkPage(): JSX.Element {
+/** 下载确定会走代理；此时多节点下载不起作用。 */
+export const usesProxy = ({ settings, hostId }: PageHost): boolean =>
+  (modeOf(settings) === "manual" && endpointOf(settings) !== "") || (modeOf(settings) === "system" && hostId !== LOCAL_HOST_ID);
+
+export function ProxyPage(): JSX.Element {
   return (
-    <HostSettingsPage title={t("appHostSetNetwork")}>
+    <HostSettingsPage title={t("setPageNetwork")}>
       <ModeSection />
-      <ServerSection />
-      <SitesSection />
-      <If when={hostHas("proxy_protocol_http")}>
-        <ProtocolSection />
-      </If>
-      <SpeedupSection />
+      <Section>
+        <SubpageRow page="proxyServer" />
+        <SubpageRow page="proxyRules" description={t("setSubProxyRulesDesc")} />
+        <SubpageRow page="proxyProtocols" />
+      </Section>
     </HostSettingsPage>
   );
 }
@@ -65,8 +76,13 @@ function ModeSection(): JSX.Element {
     return count > 0 ? t("proxyRulesActiveHint", { count }) : undefined;
   };
   return (
-    <Section title={t("proxySettings")} description={t("appHostSetProxyScope")} footer={note()}>
-      <ChoiceSetting name="proxy_mode" title={t("appHostSetProxyMode")} options={options()} />
+    <Section footer={note()}>
+      <ChoiceSetting
+        name="proxy_mode"
+        title={t("setProxySettings")}
+        description={t("appHostSetProxyScope")}
+        options={options()}
+      />
       <If when={mode() === "system" && !local}>
         <SystemProxy />
       </If>
@@ -119,19 +135,11 @@ const checkPort = (value: string): string | null => {
   return port >= 1 && port <= 65_535 ? null : t("appHostSetNumberRange", { min: 1, max: 65_535 });
 };
 
-function ServerSection(): JSX.Element {
+export function ProxyServerPage(): JSX.Element {
   const { settings } = usePageHost();
-  const mode = () => modeOf(settings);
-  const focused = useFocusOn("proxy_type", "proxy_host", "proxy_port", "proxy_username", "proxy_password", "proxy_no_list");
-  // 站点规则也能指定走手动代理，此时即使模式是直连也要能填服务器。
-  const needed = () =>
-    focused ||
-    mode() === "manual" ||
-    mode() === "auto" ||
-    parseProxyRules(settings.text(PROXY_RULES_KEY)).some((rule) => rule.action === "manual");
   return (
-    <If when={needed()}>
-      <Section title={t("appHostSetProxyServer")}>
+    <HostSettingsPage title={t("setSubProxyServer")}>
+      <Section description={t("setSubProxyServerNote")}>
         <ChoiceSetting
           name="proxy_type"
           title={t("proxyType")}
@@ -143,8 +151,8 @@ function ServerSection(): JSX.Element {
         <SecretText name="proxy_password" title={t("proxyPassword")} />
         <TextSetting
           name="proxy_no_list"
-          title={t("proxyNoList")}
-          description={t("proxyNoListDesc")}
+          title={t("setProxyNoList")}
+          description={t("setProxyNoListDesc")}
           placeholder={t("proxyNoListPlaceholder")}
           kind="code"
         />
@@ -161,7 +169,7 @@ function ServerSection(): JSX.Element {
           }
         />
       </Section>
-    </If>
+    </HostSettingsPage>
   );
 }
 
@@ -198,7 +206,7 @@ function ConnectionTest(props: { request: () => ProxyTestRequest; disabled?: boo
   };
   return (
     <Row
-      title={t("proxyTestConnection")}
+      title={t("setProxyTestConnection")}
       description={props.disabled ? t("appHostSetProxyIncomplete") : outcome(false)}
       error={outcome(true)}
       tone="primary"
@@ -211,81 +219,32 @@ function ConnectionTest(props: { request: () => ProxyTestRequest; disabled?: boo
   );
 }
 
-function SitesSection(): JSX.Element {
-  const { settings } = usePageHost();
-  const count = () => parseProxyRules(settings.text(PROXY_RULES_KEY)).length;
-  return (
-    <Section title={t("appHostSetSitesTitle")}>
-      <If when={hostHas(PROXY_RULES_KEY)}>
-        <SettingItem id={PROXY_RULES_KEY}>
-          <Row
-            title={t("appHostSetProxyRules")}
-            description={t("proxyRulesEmptyDesc")}
-            value={count() > 0 ? String(count()) : undefined}
-            onPress={() => router.push({ name: "proxyRules" })}
-            testID="open-proxy-rules"
-          />
-        </SettingItem>
-      </If>
-      <SettingItem id="site_auth">
-        <Row
-          title={t("settingsSiteAuthTitle")}
-          description={t("appHostSetSiteAuthDesc")}
-          onPress={() => router.push({ name: "siteCredentials" })}
-          testID="open-site-credentials"
-        />
-      </SettingItem>
-    </Section>
-  );
-}
+/** 有没有可以单独指定代理的协议。 */
+export const hasProtocols = (): boolean =>
+  hostHas("proxy_protocol_http") || settingsParts("proxyProtocols", "rows").length > 0;
 
-function ProtocolSection(): JSX.Element {
-  const { settings } = usePageHost();
-  const names = PROTOCOLS.map(([name]) => name);
-  const open = signal(useFocusOn(...names));
-  const changed = () => names.filter((name) => settings.text(name) !== "").length;
+export function ProxyProtocolsPage(): JSX.Element {
   return (
-    <Disclosure
-      title={t("appHostSetPerProtocol")}
-      summary={changed() > 0 ? t("appHostSetPerProtocolCount", { n: changed() }) : t("appHostSetFollowGlobal")}
-      open={open()}
-      onOpenChange={(next) => open.set(next)}
-      testID="per-protocol"
-    >
-      <Section footer={t("proxyRuleProxyUrlHint")}>
-        <Each of={PROTOCOLS}>{(entry) => <ProtocolProxy name={entry()[0]} title={entry()[1]} />}</Each>
+    <HostSettingsPage title={t("setSubProxyProtocols")}>
+      <Section title={t("setSecProtocolProxy")} description={t("setSecProtocolProxyDesc")} footer={t("proxyRuleProxyUrlHint")}>
+        <If when={hostHas("proxy_protocol_http")}>
+          <Each of={PROTOCOLS}>{(entry) => <ProtocolProxy name={entry()[0]} title={entry()[1]} />}</Each>
+        </If>
+        <Parts slot="rows" />
       </Section>
-    </Disclosure>
+      <Parts slot="sections" />
+    </HostSettingsPage>
   );
 }
 
-function SpeedupSection(): JSX.Element {
-  const { settings, hostId } = usePageHost();
-  const proxied = () =>
-    (modeOf(settings) === "manual" && endpointOf(settings) !== "") ||
-    (modeOf(settings) === "system" && hostId !== LOCAL_HOST_ID);
+/** 别的域登记到这一页的条目。 */
+function Parts(props: { slot: string }): JSX.Element {
   return (
-    <Section title={t("appHostSetSpeedup")}>
-      <If when={hostHas("cdn_crowd_enabled")}>
-        <ToggleSetting name="cdn_crowd_enabled" title={t("cdnCrowdEnabled")} description={t("cdnCrowdEnabledDesc")} />
-      </If>
-      <ToggleSetting
-        name="cdn_multi_enabled"
-        title={t("cdnMultiEnabled")}
-        description={proxied() ? t("appHostSetCdnProxied") : t("cdnMultiEnabledDesc")}
-      />
-      <If when={settings.flag("cdn_multi_enabled")}>
-        <PresetNumber
-          name="cdn_max_nodes"
-          title={t("cdnMaxNodes")}
-          description={t("cdnMaxNodesDesc")}
-          presets={[{ value: 0, label: t("auto") }, ...[2, 4, 8].map((value) => ({ value, label: String(value) }))]}
-          customTitle={t("appHostSetCdnNodes")}
-        />
-      </If>
-      <If when={hostHas("multi_nic_enabled")}>
-        <ToggleSetting name="multi_nic_enabled" title={t("multiNicEnabled")} description={t("multiNicEnabledDesc")} />
-      </If>
-    </Section>
+    <Each of={settingsParts("proxyProtocols", props.slot)}>
+      {(part) => {
+        const Part = part().component;
+        return <Part />;
+      }}
+    </Each>
   );
 }

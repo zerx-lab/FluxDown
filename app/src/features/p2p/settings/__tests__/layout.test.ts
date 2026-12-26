@@ -21,8 +21,14 @@ for (const screen of WINDOWS) {
     test("三页设置放得下很长的值", async () => {
       for (const [page, ready] of [
         ["bt", "id:setting-bt_enabled"],
-        ["btGuard", "id:guard-bans-open"],
+        ["btStop", "id:setting-bt_seed_ratio_limit"],
+        ["btPort", "id:setting-bt_port_start"],
+        ["btPeers", "id:setting-bt_custom_trackers"],
+        ["btI2p", "id:setting-bt_i2p_enabled"],
+        ["btGuard", "id:setting-bt_guard_enabled"],
         ["ed2k", "id:ed2k-id-run"],
+        ["ed2kServers", "id:setting-ed2k_server_list"],
+        ["ed2kNodes", "id:setting-ed2k_nodes_dat_url"],
       ] as const) {
         const shell = await openP2p({ page, config: CONFIG, screen });
         await shell.app.waitFor(ready);
@@ -31,9 +37,7 @@ for (const screen of WINDOWS) {
     });
 
     test("名单与规则", async () => {
-      const shell = await openP2p({ page: "btGuard", config: CONFIG, entries: [entry(1, { cidr: "2001:db8:1234:5678:9abc::/64", reason: LONG, rule: "excessive", remainingSecs: 90 })], screen });
-      await shell.app.waitFor("id:guard-bans-open");
-      await shell.app.press("id:guard-bans-open");
+      const shell = await openP2p({ page: "btBans", config: CONFIG, entries: [entry(1, { cidr: "2001:db8:1234:5678:9abc::/64", reason: LONG, rule: "excessive", remainingSecs: 90 })], screen });
       await shell.app.waitFor("id:guard-entry:1");
       expect(overflowing(shell, screen.width)).toEqual([]);
     });

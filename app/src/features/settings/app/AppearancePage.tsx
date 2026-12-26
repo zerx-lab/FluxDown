@@ -1,9 +1,9 @@
-// 外观：主题、主题色、文件图标、字号与单位。改动立即用到整个界面。
+// 外观：颜色模式、主题色、字号、界面布局与文件图标。改动立即用到整个界面。
 import type { JSX } from "nsh";
 import { fontScale, View } from "nsh";
 import { t } from "../../../i18n";
 import { usePageHost } from "../../../shell";
-import { appearance, COLOR_SCHEMES, type ColorScheme, prefs } from "../../../store";
+import { appearance, COLOR_SCHEMES, type ColorScheme } from "../../../store";
 import { ACCENT_SCHEME_KEY } from "../../../theme";
 import { FileIcon, Page, Row, Section, Segmented } from "../../../ui";
 import { onThisPhone } from "../../downloads/actions/files";
@@ -11,12 +11,10 @@ import { HostPart } from "../HostSettings";
 import { saveError } from "../services/text";
 import { AccentPicker } from "./AccentPicker";
 import { SettingItem } from "./focus";
-import { HostToggle, lines, type ListOption, OptionList, PrefChoice, Problem, useSyncNote } from "./rows";
+import { HostToggle, lines, type ListOption, OptionList, Problem, useSyncNote } from "./rows";
 
 export const THEME_MODE = "appearance.theme_mode";
 export const ICON_PACK = "appearance.file_icon_pack";
-export const SIZE_UNITS = "appearance.file_size_units";
-export const SPEED_UNIT = "mobile.speed_unit";
 export const STATUS_FILTER = "ui.show_sidebar_status";
 /** 字号跟随系统，没有对应的偏好。 */
 export const TEXT_SIZE = "text_size";
@@ -45,10 +43,10 @@ const shownPack = (): Pack => PACKS.find((pack) => pack === appearance.fileIconP
 
 export function AppearancePage(): JSX.Element {
   return (
-    <Page title={t("settingsCatAppearance")} variant="pushed">
+    <Page title={t("setPageAppearance")} variant="pushed">
       <HostPart>{() => <Look />}</HostPart>
       <SettingItem id={TEXT_SIZE}>
-        <Section>
+        <Section title={t("setSecText")}>
           <Row
             title={t("mobileSystemTextSize")}
             description={t("mobileSystemTextSizeDesc")}
@@ -57,29 +55,10 @@ export function AppearancePage(): JSX.Element {
           />
         </Section>
       </SettingItem>
-      <PrefChoice
-        name={SIZE_UNITS}
-        title={t("fileSizeUnits")}
-        description={t("appSizeUnitsDetail")}
-        options={[
-          { key: "legacy", label: "KB, MB, GB" },
-          { key: "iec", label: "KiB, MiB, GiB" },
-        ]}
-        selected={prefs.choice(SIZE_UNITS, ["legacy", "iec"], "legacy")}
-      />
-      <PrefChoice
-        name={SPEED_UNIT}
-        title={t("mobileSpeedUnit")}
-        description={t("appSpeedUnitDetail")}
-        options={[
-          { key: "bytes", label: prefs.get(SIZE_UNITS, "legacy") === "iec" ? "MiB/s" : "MB/s" },
-          { key: "bits", label: "Mbps" },
-        ]}
-        selected={prefs.choice(SPEED_UNIT, ["bytes", "bits"], "bytes")}
-      />
-      <Section title={t("mobileNavDownloads")}>
+      <Section title={t("setSubLayout")}>
         <HostToggle name={STATUS_FILTER} title={t("appStatusFilter")} description={t("appStatusFilterDetail")} />
       </Section>
+      <HostPart>{() => <IconPacks />}</HostPart>
     </Page>
   );
 }
@@ -93,29 +72,35 @@ function Look(): JSX.Element {
   return (
     <>
       <SettingItem id={THEME_MODE}>
-        <Section title={t("themeMode")} description={reach()} plain>
+        <Section title={t("setThemeMode")} description={reach()} plain>
           <Segmented
             options={COLOR_SCHEMES.map((scheme) => ({ key: scheme, label: MODES[scheme]() }))}
             selected={appearance.colorScheme()}
             onSelect={(scheme) => appearance.setColorScheme(scheme)}
-            accessibilityLabel={t("themeMode")}
+            accessibilityLabel={t("setThemeMode")}
           />
           <Problem text={saveError(host, THEME_MODE)} />
         </Section>
       </SettingItem>
       <AccentPicker />
-      <SettingItem id={ICON_PACK}>
-        <OptionList
-          title={t("fileIconPack")}
-          lead={<IconPreview />}
-          options={packOptions()}
-          selected={shownPack()}
-          onSelect={(pack) => appearance.setFileIconPack(pack)}
-          error={saveError(host, ICON_PACK)}
-          testID="icon-pack"
-        />
-      </SettingItem>
     </>
+  );
+}
+
+function IconPacks(): JSX.Element {
+  const host = usePageHost();
+  return (
+    <SettingItem id={ICON_PACK}>
+      <OptionList
+        title={t("setFileIconPack")}
+        lead={<IconPreview />}
+        options={packOptions()}
+        selected={shownPack()}
+        onSelect={(pack) => appearance.setFileIconPack(pack)}
+        error={saveError(host, ICON_PACK)}
+        testID="icon-pack"
+      />
+    </SettingItem>
   );
 }
 

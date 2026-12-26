@@ -1,9 +1,9 @@
-// eD2K 设置：端口与 Kad、连通检测、服务器、节点。
+// eD2K：怎样找到文件与怎样连接在主页面，服务器与 Kad 节点各有子页。结构与电脑端相同。
 import type { JSX } from "nsh";
 import { t } from "../../../i18n";
 import { usePageHost } from "../../../shell";
 import { Section } from "../../../ui";
-import { ProtocolProxy } from "../../settings/host/texts";
+import { SubpageRow } from "../../settings/PageRow";
 import { HostSettingsPage, NumberSetting, ToggleSetting } from "../../settings/services/rows";
 import { IdCheck, KadBootstrap } from "./Ed2kProbes";
 import { ListSetting } from "./lists";
@@ -12,31 +12,52 @@ import { SubscriptionRow } from "./subscription";
 export function Ed2kPage(): JSX.Element {
   const host = usePageHost();
   return (
-    <HostSettingsPage title={t("settingsCatEd2k")}>
-      <Section>
-        <NumberSetting name="ed2k_listen_port" title={t("ed2kListenPort")} description={t("ed2kListenPortDesc")} zero={t("diagnosticsLogLevelAuto")} />
-        <ToggleSetting name="ed2k_enable_upnp" title={t("ed2kEnableUpnp")} description={t("ed2kEnableUpnpDesc")} />
-        <ProtocolProxy name="proxy_protocol_ed2k" title={t("appEd2kProxy")} description={t("proxyProtocolEd2kUrlHint")} />
+    <HostSettingsPage title={t("setPageEd2k")}>
+      <Section title={t("setSecFindFiles")}>
+        <SubpageRow page="ed2kServers" />
+        <ToggleSetting name="ed2k_enable_kad" title={t("setEd2kEnableKad")} description={t("setEd2kEnableKadDesc")} />
+        <If when={host.settings.flag("ed2k_enable_kad")}>
+          <SubpageRow page="ed2kNodes" />
+        </If>
+      </Section>
+      <Section title={t("setSecConnection")}>
+        <NumberSetting
+          name="ed2k_listen_port"
+          title={t("setEd2kListenPort")}
+          description={t("setEd2kListenPortDesc")}
+          zero={t("diagnosticsLogLevelAuto")}
+        />
+        <ToggleSetting name="ed2k_enable_upnp" title={t("setEd2kEnableUpnp")} description={t("setEd2kEnableUpnpDesc")} />
       </Section>
       <IdCheck />
-      <Section title={t("settingsTabServers")}>
+    </HostSettingsPage>
+  );
+}
+
+export function Ed2kServersPage(): JSX.Element {
+  const host = usePageHost();
+  return (
+    <HostSettingsPage title={t("setSubEd2kServers")}>
+      <Section>
         <ListSetting name="ed2k_server_list" />
-        <ToggleSetting name="ed2k_server_sub_enabled" title={t("ed2kServerSub")} description={t("ed2kServerSubDesc")} />
+        <ToggleSetting name="ed2k_server_sub_enabled" title={t("setEd2kServerSub")} description={t("setEd2kServerSubDesc")} />
         <If when={host.settings.flag("ed2k_server_sub_enabled")}>
           <ListSetting name="ed2k_server_sub_urls" />
           <SubscriptionRow kind="servers" />
         </If>
       </Section>
-      <Section title={t("settingsTabKadNodes")}>
-        <ToggleSetting name="ed2k_enable_kad" title={t("ed2kEnableKad")} description={t("ed2kEnableKadDesc")} />
-        <If when={host.settings.flag("ed2k_enable_kad")}>
-          <ListSetting name="ed2k_nodes_dat_url" />
-          <SubscriptionRow kind="nodes" />
-        </If>
+    </HostSettingsPage>
+  );
+}
+
+export function Ed2kNodesPage(): JSX.Element {
+  return (
+    <HostSettingsPage title={t("setSubEd2kNodes")}>
+      <Section>
+        <ListSetting name="ed2k_nodes_dat_url" />
+        <SubscriptionRow kind="nodes" />
       </Section>
-      <If when={host.settings.flag("ed2k_enable_kad")}>
-        <KadBootstrap />
-      </If>
+      <KadBootstrap />
     </HostSettingsPage>
   );
 }

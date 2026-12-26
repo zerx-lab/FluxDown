@@ -6,9 +6,13 @@ import { boot } from "../../../../../shell/boot";
 import { session } from "../../../../../store";
 import { Button, Page } from "../../../../../ui";
 import { SettingsFocus } from "../../../../settings/app/focus";
+import { register as registerHost } from "../../../../settings/host";
 import { register } from "../../../settings";
 
-const PAGES = ["bt", "btGuard", "ed2k"];
+const PAGES = [
+  "bt", "btStop", "btPort", "btPeers", "btI2p", "btGuard", "btBans", "ed2k", "ed2kServers", "ed2kNodes",
+  "proxyProtocols", "speed",
+];
 
 function Entry(): JSX.Element {
   const listing = signal(false);
@@ -21,7 +25,7 @@ function Entry(): JSX.Element {
       <Button label="换到工作站" onPress={() => void session.switchTo("desk")} />
       <Button label="列出搜索词" onPress={() => listing.set(true)} />
       <If when={listing()}>
-        <Each of={settingsPages("host")} key={(entry) => entry.id}>
+        <Each of={settingsPages()} key={(entry) => entry.id}>
           {(entry) => (
             <Each of={entry().keywords()} key="index">
               {(word) => (
@@ -55,5 +59,6 @@ registerRoute("settings", (props) => {
     </HostScoped>
   );
 });
+registerHost();
 register();
 void boot();

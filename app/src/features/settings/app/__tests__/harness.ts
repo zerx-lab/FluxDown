@@ -9,7 +9,7 @@ import { openFixture, type ScreenOptions, type Shell } from "../../../../shell/_
 const TALL = 4000;
 
 export interface SettingsOptions {
-  /** 从设置首页点开的页；不给时停在首页。 */
+  /** 从设置首页点开的页，子页经过它的父页；不给时停在首页。 */
   page?: string;
   params?: Partial<LaunchParams>;
   hostId?: string;
@@ -18,13 +18,22 @@ export interface SettingsOptions {
   before?: (fake: FakeHost) => void;
 }
 
+/** 子页的入口在这些页里。 */
+export const PARENTS: Readonly<Record<string, readonly string[]>> = {
+  language: ["general"],
+  deviceRules: ["files"],
+  export: ["files"],
+  maintenance: ["doctor"],
+  update: ["about"],
+};
+
 export async function openSettings({ page, params, hostId, screen, before }: SettingsOptions = {}): Promise<Shell> {
   const fake = createFakeHost({ params, currentId: hostId });
   before?.(fake);
   const { platform } = fake.params;
   const shell = await openFixture(fake, "./fixtures/settings.tsx", { platform, height: TALL, ...screen });
   await shell.app.press("role:tab[/^(设置|Settings)/]");
-  if (page !== undefined) await shell.app.press(`id:settings-${page}`);
+  for (const step of page === undefined ? [] : [...(PARENTS[page] ?? []), page]) await shell.app.press(`id:settings-${step}`);
   return shell;
 }
 

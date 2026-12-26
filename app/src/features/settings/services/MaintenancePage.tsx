@@ -63,8 +63,8 @@ function LogSection(): JSX.Element {
         onPress={() => void run()}
         testID="maintenance-export"
       />
-      <ChoiceSetting name="diagnostics.log_level" title={t("diagnosticsLogLevel")} description={t("diagnosticsLogLevelDesc")} options={LEVELS()} />
-      <NumberSetting name="log_max_size_mb" title={t("logMaxSize")} description={t("logMaxSizeDesc")} units={[{ key: "mb", label: byteUnit(2), factor: 1 }]} />
+      <ChoiceSetting name="diagnostics.log_level" title={t("setDiagnosticsLogLevel")} description={t("setDiagnosticsLogLevelDesc")} options={LEVELS()} />
+      <NumberSetting name="log_max_size_mb" title={t("setLogMaxSize")} description={t("setLogMaxSizeDesc")} units={[{ key: "mb", label: byteUnit(2), factor: 1 }]} />
     </Section>
   );
 }

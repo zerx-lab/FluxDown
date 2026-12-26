@@ -67,7 +67,7 @@ export function settingCandidates(pages: readonly SettingsPageEntry[]): SettingC
     const reason = blocked?.reason ?? null;
     const opens = (focus?: string): Routes["settings"] | null => {
       if (blocked === null) return focus === undefined ? { page: page.id } : { page: page.id, focus };
-      return blocked.instead === undefined ? null : { page: blocked.instead.id };
+      return blocked.opens ?? null;
     };
     const items = new Map<string, string[]>();
     const aliases: string[] = [];

@@ -1,18 +1,15 @@
-// 设置首页的搜索结果：匹配规则与全局搜索相同，每项写出所在的页面与作用范围。
+// 设置首页的搜索结果：匹配规则与全局搜索相同，每项写出所在的位置。
 import type { JSX } from "nsh";
 import { computed } from "nsh";
 import { t } from "../../../i18n";
-import { router, settingsPages, type SettingsScope } from "../../../shell";
-import { hosts, session } from "../../../store";
+import { router, settingsPages } from "../../../shell";
 import { Card, EmptyState, Row } from "../../../ui";
 import { rank, type SettingCandidate, settingCandidates } from "../../search/model";
+import { settingPlace } from "../place";
 
 const LIMIT = 40;
 
-const candidates = (): SettingCandidate[] => settingCandidates([...settingsPages("app"), ...settingsPages("host")]);
-
-export const scopeTitle = (scope: SettingsScope): string =>
-  scope === "app" ? t("appSettingsApp") : t("appSettingsHost", { host: hosts.name(session.hostId()) });
+const candidates = (): SettingCandidate[] => settingCandidates(settingsPages());
 
 function open({ opens }: SettingCandidate): void {
   if (opens !== null) router.open({ name: "settings", ...opens });
@@ -50,9 +47,7 @@ export function SettingsResults(props: { query: string }): JSX.Element {
 
 function Hit(props: { hit: SettingCandidate }): JSX.Element {
   const place = () => {
-    const { focus, page } = props.hit;
-    const scope = scopeTitle(page.scope);
-    const where = focus === undefined ? scope : `${page.title()} · ${scope}`;
+    const where = settingPlace(props.hit.page, props.hit.focus !== undefined);
     return props.hit.note === undefined ? where : `${props.hit.note}\n${where}`;
   };
   return (

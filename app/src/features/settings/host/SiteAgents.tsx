@@ -1,140 +1,34 @@
-// 下载时用什么身份请求：全局 User-Agent、按网站的 User-Agent、按网站补的请求头。
+// 按网站的 User-Agent：列表可排序，取第一条匹配的；点按编辑。
 import type { JSX } from "nsh";
 import { signal, untracked } from "nsh";
 import { t } from "../../../i18n";
-import type { JsonValue } from "../../../shared/protocol";
 import { RpcError } from "../../../shared/reducer";
 import {
   createSiteUserAgentRulesWriter,
   parseSiteUserAgentRules,
-  SITE_REQUEST_HEADERS_KEY,
   SITE_USER_AGENT_RULES_KEY,
   type SiteUserAgentRule,
-  UA_PRESETS,
 } from "../../../shared/settings";
-import { router, type SheetControl, usePageHost, usePageState } from "../../../shell";
-import type { SettingsAccess } from "../../../store";
+import { router, type SheetControl, usePageHost } from "../../../shell";
+import { settings as current, type SettingsAccess } from "../../../store";
 import { animateNextUpdate } from "../../../theme/motion";
 import { Button, Field, IconButton, ReorderList, Row, Section, SelectSheet } from "../../../ui";
-import { SettingItem } from "../app/focus";
 import { HostSettingsPage } from "../services/rows";
-import { saveError } from "../services/text";
 import { EditorSheet } from "./EditorSheet";
-import { hostHas } from "./hostKeys";
 import { placed, useEditableList } from "./lists";
-import { SiteHeaders } from "./SiteHeaders";
-import { useSaver } from "./saver";
-import { CheckedTextBox, useTextDraft } from "./texts";
-
-const UA_KEY = "global_user_agent";
-
-/** 控制字符不能放进请求头；制表符除外。 */
-// biome-ignore lint/suspicious/noControlCharactersInRegex: 就是要找出控制字符
-const CONTROL = /[\u0000-\u0008\u000a-\u001f\u007f]/;
-
-interface Preset {
-  name: string;
-  value: string;
-}
-
-/** 内置的浏览器标识加上用户在主机上保存过的预设。 */
-function presets(settings: SettingsAccess): Preset[] {
-  const saved: JsonValue = settings.value("download.user_agent_presets");
-  const own = (Array.isArray(saved) ? saved : []).flatMap((entry): Preset[] => {
-    const { name, value } = (entry ?? {}) as Partial<Record<"name" | "value", unknown>>;
-    return typeof name === "string" && typeof value === "string" && name.trim() !== "" && value.trim() !== ""
-      ? [{ name: name.trim(), value: value.trim() }]
-      : [];
-  });
-  const known = new Set<string>();
-  return [...UA_PRESETS.map(({ label, value }) => ({ name: label, value })), ...own].filter(({ value }) => {
-    if (known.has(value)) return false;
-    known.add(value);
-    return true;
-  });
-}
-
-export function UserAgentPage(): JSX.Element {
-  return (
-    <HostSettingsPage title={t("appHostSetIdentity")}>
-      <GlobalAgent />
-      <If when={hostHas(SITE_USER_AGENT_RULES_KEY)}>
-        <SiteAgents />
-      </If>
-      <If when={hostHas(SITE_REQUEST_HEADERS_KEY)}>
-        <SiteHeaders />
-      </If>
-    </HostSettingsPage>
-  );
-}
-
-const CUSTOM = "custom";
-
-function GlobalAgent(): JSX.Element {
-  const host = usePageHost();
-  const { settings } = host;
-  const saver = useSaver();
-  const choosing = signal(false);
-  const expanded = usePageState(`custom:${UA_KEY}`, () => false);
-  const draft = useTextDraft({
-    name: UA_KEY,
-    title: "User-Agent",
-    check: (typed) => (CONTROL.test(typed) ? t("appHostSetAgentInvalid") : null),
-  });
-  const value = () => settings.text(UA_KEY);
-  const preset = () => presets(settings).find((entry) => entry.value === value());
-  const known = () => value() === "" || preset() !== undefined;
-  const custom = () => expanded() || !known();
-  return (
-    <Section title={t("appHostSetAllDownloads")}>
-      <SettingItem id={UA_KEY}>
-        <Row
-          title="User-Agent"
-          description={t("userAgentDesc")}
-          value={known() ? (preset()?.name ?? t("userAgentPresetDefault")) : t("userAgentPresetCustom")}
-          accessory="menu"
-          onPress={() => choosing.set(true)}
-          error={custom() ? null : saveError(host, UA_KEY)}
-          readOnly={host.data.readonly()}
-          testID="global-agent"
-        />
-        <SelectSheet
-          open={choosing()}
-          onClose={() => choosing.set(false)}
-          title="User-Agent"
-          options={[
-            { key: "", label: t("userAgentPresetDefault") },
-            ...presets(settings).map(({ name, value: key }) => ({ key, label: name, detail: key })),
-            { key: CUSTOM, label: t("userAgentPresetCustom") },
-          ]}
-          selected={custom() ? CUSTOM : value()}
-          onSelect={(key) => {
-            draft.discard();
-            expanded.set(key === CUSTOM);
-            if (key !== CUSTOM) void saver.set(UA_KEY, "User-Agent", key);
-          }}
-        />
-      </SettingItem>
-      <If when={custom()}>
-        <CheckedTextBox
-          name={UA_KEY}
-          title={t("userAgentPresetValue")}
-          kind="code"
-          placeholder={t("userAgentPlaceholder")}
-          draft={draft}
-        />
-      </If>
-    </Section>
-  );
-}
-
-// —— 按网站的 User-Agent ——
+import { CONTROL, presets } from "./userAgents";
 
 const storedAgents = (settings: SettingsAccess): readonly SiteUserAgentRule[] =>
   parseSiteUserAgentRules(settings.text(SITE_USER_AGENT_RULES_KEY)) ?? [];
 const agentKey = (rule: SiteUserAgentRule): string => `${rule.domain}\n${rule.includeSubdomains}\n${rule.userAgent}`;
 
-function SiteAgents(): JSX.Element {
+/** 「网站」页入口右侧的当前值。 */
+export const siteAgentsValue = (): string => {
+  const count = storedAgents(current).length;
+  return count === 0 ? t("setValueUnset") : t("setValueRules", { n: count });
+};
+
+export function SiteAgentsPage(): JSX.Element {
   const host = usePageHost();
   const { settings } = host;
   const list = useEditableList(() => t("siteUserAgentRules"), () => storedAgents(settings));
@@ -146,9 +40,8 @@ function SiteAgents(): JSX.Element {
     );
   };
   return (
-    <SettingItem id={SITE_USER_AGENT_RULES_KEY}>
+    <HostSettingsPage title={t("setSubSiteUaTitle")}>
       <Section
-        title={t("siteUserAgentRules")}
         description={t("appHostSetAgentRulesDesc")}
         action={
           <Button
@@ -184,7 +77,7 @@ function SiteAgents(): JSX.Element {
           </ReorderList>
         </If>
       </Section>
-    </SettingItem>
+    </HostSettingsPage>
   );
 }
 

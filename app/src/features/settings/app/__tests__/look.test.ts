@@ -81,7 +81,7 @@ describe("外观", () => {
   });
 
   test("速度单位只存在本机，界面上的单位随大小单位变化", async () => {
-    const shell = await openSettings({ page: "appearance" });
+    const shell = await openSettings({ page: "general" });
     const { app, fake, until } = shell;
     await app.press("Mbps");
     await app.waitUntil(() => savedPrefs(shell)["mobile.speed_unit"] === "bits");

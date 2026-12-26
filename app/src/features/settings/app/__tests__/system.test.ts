@@ -21,8 +21,10 @@ describe("应用更新", () => {
     fake.emit("update.changed", status);
     await until("可更新到 v0.9.1");
     await app.back();
+    await app.back();
     await app.waitUntil(() => dotted(shell));
 
+    await app.press("id:settings-about");
     await app.press("id:settings-update");
     await app.press("跳过此版本");
     await app.waitUntil(() => fake.argsOf("update.skip").length === 1);
@@ -32,6 +34,7 @@ describe("应用更新", () => {
     await until("你跳过了这个版本");
     expect(app.shows("跳过此版本")).toBe(false);
     expect(app.shows("下载更新 (64.0 MB)")).toBe(true);
+    await app.back();
     await app.back();
     await app.waitUntil(() => !dotted(shell));
   });
@@ -109,7 +112,7 @@ function collecting(shell: { fake: Shell["fake"] }, device: Record<string, strin
 describe("诊断", () => {
   test("问题排在前面，点按去能解决的地方，回来自动重新检查", async () => {
     const shell = await openSettings({
-      page: "diagnostics",
+      page: "doctor",
       before: (fake) => collecting({ fake }, { ...HEALTHY, notifications: "disabled", linkMagnet: "com.other.app" }),
     });
     const { app, fake, until, says } = shell;
@@ -129,7 +132,7 @@ describe("诊断", () => {
 
   test("没有问题时说一切正常；不认识的键不显示", async () => {
     const { until, says } = await openSettings({
-      page: "diagnostics",
+      page: "doctor",
       before: (fake) => collecting({ fake }, { ...HEALTHY, brandNewKey: "secret-value" }),
     });
     await until("一切正常");
@@ -139,18 +142,18 @@ describe("诊断", () => {
 
   test("存储写不进去时带去存储设置；连着别的主机时不跳到那台的存储", async () => {
     const broken = { ...HEALTHY, storageWritable: "false" };
-    const here = await openSettings({ page: "diagnostics", before: (fake) => collecting({ fake }, broken) });
+    const here = await openSettings({ page: "doctor", before: (fake) => collecting({ fake }, broken) });
     await here.app.press("id:check-storage-0");
     await here.app.waitFor("id:check-storage-0", { state: "gone" });
 
-    const nas = await openSettings({ page: "diagnostics", hostId: "nas", before: (fake) => collecting({ fake }, broken) });
+    const nas = await openSettings({ page: "doctor", hostId: "nas", before: (fake) => collecting({ fake }, broken) });
     await nas.until("无法写入下载文件夹");
     expect(nas.app.accessibility("id:check-storage-0")?.role).not.toBe("button");
   });
 
   test("下载服务打不开时仍能导出日志", async () => {
     const shell = await openSettings({
-      page: "diagnostics",
+      page: "doctor",
       before: (fake) => {
         fake.fail("session.open", new BridgeError("unavailable", "engine did not start"), Infinity);
         collecting({ fake }, { ...HEALTHY, engine: "failed:unavailable" });
@@ -166,7 +169,7 @@ describe("诊断", () => {
   test("共享日志：选错文件夹、写不进去与授权之后各说各的", async () => {
     const FOLDER = "Documents/FluxDown/Logs";
     const { app, fake, until, says } = await openSettings({
-      page: "diagnostics",
+      page: "doctor",
       before: (host) => {
         host.handlers["diagnostics.sharedLogs"] = () => Promise.resolve({ state: "unavailable", folder: FOLDER });
       },
@@ -182,7 +185,7 @@ describe("诊断", () => {
 
   test("iOS 关了「离开应用后继续」时，带去打开它", async () => {
     const { app, until } = await openSettings({
-      page: "diagnostics",
+      page: "doctor",
       params: { ...IOS, prefs: { "mobile.bg_continue": false } },
       before: (fake) => collecting({ fake }, { model: "iPhone", os: "26.1", engine: "live", backgroundRefresh: "enabled" }),
     });

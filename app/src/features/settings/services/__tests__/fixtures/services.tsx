@@ -23,7 +23,7 @@ function Entry(): JSX.Element {
       <Button label="换到工作站" onPress={() => void session.switchTo("desk")} />
       <Button label="列出搜索词" onPress={() => listing.set(true)} />
       <If when={listing()}>
-        <Each of={settingsPages("host")} key={(entry) => entry.id}>
+        <Each of={settingsPages()} key={(entry) => entry.id}>
           {(entry) => (
             <Each of={entry().keywords()} key="index">
               {(word) => (

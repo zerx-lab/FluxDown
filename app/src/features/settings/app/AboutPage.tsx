@@ -1,20 +1,19 @@
-// 关于：版本、官方链接、隐私与许可。
+// 关于：版本与更新、官方链接、隐私政策与许可。
 import type { JSX } from "nsh";
 import { launch } from "../../../bridge";
 import { t } from "../../../i18n";
-import { openOutside } from "../../../shell";
+import { openOutside, UPDATE_PAGE } from "../../../shell";
 import { Page, Row, Section } from "../../../ui";
+import { SubpageRow } from "../PageRow";
 import { onAndroid } from "./device";
 import { LINKS } from "./links";
-import { HostToggle } from "./rows";
-
-export const ANALYTICS = "analytics_enabled";
 
 export function AboutPage(): JSX.Element {
   return (
-    <Page title={t("settingsCatAbout")} variant="pushed">
+    <Page title={t("setPageAbout")} variant="pushed">
       <Section>
         <Row title="FluxDown" value={`v${launch.appVersion}`} testID="about-version" />
+        <SubpageRow page={UPDATE_PAGE} />
       </Section>
       <Section>
         <LinkRow title={t("officialWebsite")} url={LINKS.site} />
@@ -23,9 +22,6 @@ export function AboutPage(): JSX.Element {
         <If when={onAndroid}>
           <LinkRow title={t("donateTitle")} url={LINKS.sponsor} />
         </If>
-      </Section>
-      <Section title={t("appAboutPrivacy")}>
-        <HostToggle name={ANALYTICS} title={t("analyticsEnabled")} description={t("analyticsEnabledDesc")} />
         <LinkRow title={t("mobilePrivacyPolicy")} url={LINKS.privacy} />
       </Section>
       <Section title={t("mobileOpenSource")} footer={t("mobileLicenseEngineDepsDesc")}>

@@ -18,10 +18,10 @@ export function registerLibrary(available: () => boolean): void {
   registerSettingsPage({
     id: BROWSER_SETTINGS_PAGE,
     scope: "app",
-    group: "behavior",
-    order: 2.5,
+    group: "app",
+    order: 4,
     title: () => t("appBrowserSettings"),
-    icon: "app-window",
+    icon: "globe",
     keywords: () => [
       { text: t("appBrowserEngine"), focus: SEARCH_ENGINE },
       ...aliases(Object.values(ENGINES).map((engine) => t(engine.label)).join(","), SEARCH_ENGINE),

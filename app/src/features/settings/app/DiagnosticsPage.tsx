@@ -1,12 +1,13 @@
-// 诊断：检查这部手机，并把报告与日志交给用户带去反馈。主机一侧的检查在它自己的页面里。
+// 诊断：检查这部手机，并把报告与日志交给用户带去反馈。下载服务一侧的检查与日志在子页。
 import type { JSX } from "nsh";
 import { computed, signal, untracked } from "nsh";
 import { isCancelled, native } from "../../../bridge";
 import { t } from "../../../i18n";
-import { openOutside, reasonOf, router, settingsPage, toast, usePageState } from "../../../shell";
+import { openOutside, reasonOf, router, toast, usePageState } from "../../../shell";
 import { hosts, prefs, session } from "../../../store";
 import { Banner, Card, Disclosure, Page, Row, Section, Skeleton, StatusDot } from "../../../ui";
 import { reportFailure } from "../../downloads/actions/outcome";
+import { SubpageRow } from "../PageRow";
 import { onAndroid, openSystemSettings, useDeviceState } from "./device";
 import { type DeviceCheck, deviceChecks, deviceFacts, type DeviceFacts, type Fix, isIssue } from "./deviceChecks";
 import { SettingItem } from "./focus";
@@ -17,8 +18,6 @@ import { lines } from "./rows";
 /** 没有对应偏好的几项。 */
 export const EXPORT_LOGS = "export_logs";
 export const SHARED_LOGS = "shared_logs";
-/** 主机一侧的日志与检查，由主机设置登记。 */
-const HOST_PAGE = "maintenance";
 
 export function DiagnosticsPage(): JSX.Element {
   const collected = useDeviceState(() => native.diagnostics.collect());
@@ -28,7 +27,7 @@ export function DiagnosticsPage(): JSX.Element {
   });
   return (
     <Page
-      title={t("settingsCatDoctor")}
+      title={t("setPageDoctor")}
       variant="pushed"
       actions={[
         { id: "diagnostics-recheck", icon: "refresh-cw", label: t("recheck"), busy: collected.busy(), onPress: () => void collected.reload() },
@@ -44,7 +43,9 @@ export function DiagnosticsPage(): JSX.Element {
       <If when={onAndroid}>
         <SharedLogs />
       </If>
-      <HostChecks />
+      <Section>
+        <SubpageRow page="maintenance" description={t("appDiagHost", { host: hosts.name(session.hostId()) })} />
+      </Section>
       <If when={collected.value()}>{(got) => <Facts facts={got().device} />}</If>
     </Page>
   );
@@ -216,25 +217,6 @@ function SharedLogs(): JSX.Element {
             />
           </Section>
         </SettingItem>
-      )}
-    </If>
-  );
-}
-
-function HostChecks(): JSX.Element {
-  const page = settingsPage(HOST_PAGE);
-  return (
-    <If when={page}>
-      {(entry) => (
-        <Section>
-          <Row
-            title={entry().title()}
-            description={t("appDiagHost", { host: hosts.name(session.hostId()) })}
-            icon={entry().icon}
-            onPress={() => router.push({ name: "settings", page: HOST_PAGE })}
-            testID="diagnostics-host"
-          />
-        </Section>
       )}
     </If>
   );

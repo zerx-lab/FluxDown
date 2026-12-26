@@ -40,7 +40,7 @@ function engine({ engine: state }: DeviceFacts): Finding[] {
 function storage({ storageWritable, storageFreeBytes }: DeviceFacts): Finding[] {
   if (storageWritable === undefined) return [];
   // 存储页说的是当前主机，连着别的主机时不能跳过去。
-  const fix = onAndroid && onThisPhone() ? { page: "storage" } : undefined;
+  const fix = onAndroid && onThisPhone() ? { page: "files" } : undefined;
   if (storageWritable === "timeout") {
     const hint = t(onAndroid ? "appDiagStorageSilentHint" : "mobileDiagStorageNotWritableHint");
     return [{ tone: "error", value: t("appDiagStorageSilent"), hint, fix }];
@@ -135,7 +135,7 @@ function background(facts: DeviceFacts, continues: boolean): Finding[] {
       tone: "warning",
       value: t("mobileDiagBgContinueOff"),
       hint: t("appDiagContinueOff"),
-      fix: { page: "notifications", focus: CONTINUE },
+      fix: { page: "notify", focus: CONTINUE },
     });
   }
   if (facts.backgroundRefresh === "disabled") {

@@ -1,10 +1,15 @@
 ---
-description: NSH 移动端（app/）的桥接契约、事件流、两端外壳规则，以及它直接引用的 web/src 纯模块
+description: NSH 移动端（app/）的桥接契约、事件流、两端外壳规则、与电脑端一致的设置分类，以及它直接引用的 web/src 纯模块
 condition: '[\s\S]'
 scope: "tool:edit, tool:write"
 globs:
   - '**/app/CONTRACT.md'
   - '**/app/src/{bridge,shared}/**'
+  - '**/app/src/shell/registry.ts'
+  - '**/app/src/features/settings/**'
+  - '**/app/src/features/p2p/settings/**'
+  - '**/crates/settings/src/view.rs'
+  - '**/crates/settings/src/sections/*.rs'
   - '**/app/src/features/task/failure.ts'
   - '**/app/src/features/newtask/linksIn.ts'
   - '**/app/src/features/*/__tests__/*.json'
@@ -53,6 +58,9 @@ Kotlin / Swift 不实现界面规则；界面用到的算法只放 TSX。
 |---|---|---|---|---|
 |失败原因归类（主机原文、`[net:…]`、`[插件]` 标签都不给用户看）|`features/task/__tests__/failure-cases.json`|`features/task/failure.ts`|`core/.../host/TaskFailure.kt`|`ShellKit/TaskFailureText.swift`|
 |从一段文字里取链接（到哪个字符为止、一段几条；`confirm` 标出免打扰也要先确认的）|`features/newtask/__tests__/text-links.json`|`features/newtask/linksIn.ts`|`core/.../capture/ExternalDownload.kt`|`ShellKit/LinkScanner.swift`|
+
+## 设置的分组、分类、次序与文案（`crates/settings/src/view.rs` 的 `build_pages` 与 `sections/*.rs`）
+-> `app/src/shell/registry.ts` 的 `SETTINGS_GROUPS`，以及各域的 `registerSettingsPage`（`features/settings/{app,host,services}/index`、`features/p2p/settings.tsx`、`features/browser/library/register.ts`）的 `group` / `parent` / `order`。词条共用 `set*`，改电脑端文案即改移动端；一项设置换了分类，移动端同步移动，表见 `app/DESIGN.md` §9。`features/settings/**/keywords.test.ts` 与 `p2p/settings/__tests__/hostSwitch.test.ts` 核对搜索词与页面条目一一对应。
 
 ## `web/src` 的纯模块
 

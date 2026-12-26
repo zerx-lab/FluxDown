@@ -26,12 +26,18 @@ const WINDOWS = [
 
 for (const screen of WINDOWS) {
   describe(`${screen.width} 宽，字号 ${screen.fontScale}`, () => {
-    test("五页设置放得下很长的值", async () => {
+    test("各页设置放得下很长的值", async () => {
       for (const [page, ready] of [
-        ["download", "id:setting-max_concurrent_tasks"],
-        ["storage", "id:setting-default_save_dir"],
-        ["network", "id:setting-proxy_mode"],
-        ["userAgent", "id:global-agent"],
+        ["tasks", "id:setting-max_concurrent_tasks"],
+        ["files", "id:setting-default_save_dir"],
+        ["speed", "id:setting-speed_limit_bytes"],
+        ["boost", "id:setting-cdn_multi_enabled"],
+        ["proxy", "id:setting-proxy_mode"],
+        ["proxyServer", "id:setting-proxy_host"],
+        ["proxyProtocols", "id:setting-proxy_protocol_http"],
+        ["sites", "id:global-agent"],
+        ["siteUa", "id:site-agent-add"],
+        ["siteHeaders", "id:site-headers-add"],
         ["categories", "id:category-add"],
       ] as const) {
         const shell = await openHost({ page, config: CONFIG, preferences: PREFERENCES, screen });
@@ -41,10 +47,8 @@ for (const screen of WINDOWS) {
     });
 
     test("规则列表与编辑面板", async () => {
-      const shell = await openHost({ page: "network", config: CONFIG, screen });
+      const shell = await openHost({ page: "proxyRules", config: CONFIG, screen });
       const { app, says } = shell;
-      await app.waitFor("id:open-proxy-rules");
-      await app.press("id:open-proxy-rules");
       await app.waitFor("id:proxy-rule-b");
       expect(overflowing(shell, screen.width)).toEqual([]);
       await app.press("id:proxy-rule-b");

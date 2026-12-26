@@ -26,7 +26,7 @@ test("输入一半时后台换了主机：存到原来那台，页面换成新�
 test("换主机时填的数字不合法：两台都不改，提示条写明是哪台主机的哪一项", async () => {
   const { app, until, stored } = await typing("0", { hostId: "nas" });
   await app.host.send("test.switchHost", "local");
-  await until("「书房 NAS」的「日志占用上限」没有保存");
+  await until("「书房 NAS」的「大小上限」没有保存");
   expect(stored("nas")).toBeUndefined();
   expect(stored("local")).toBeUndefined();
 });
@@ -37,6 +37,7 @@ test("从没连上过的主机：不拿默认值当它的设置；重试连上�
     before: (fake) => fake.fail("session.open:nas", new BridgeError("unavailable", "connect timed out"), Infinity),
   });
   expect(says("不使用代理")).toBe(false);
+  await app.press("id:settings-doctor");
   await app.press("id:settings-maintenance");
   expect(says("还没有连上「书房 NAS」")).toBe(true);
   expect(app.shows(SIZE)).toBe(false);
@@ -44,6 +45,7 @@ test("从没连上过的主机：不拿默认值当它的设置；重试连上�
   fake.heal("session.open:nas");
   await app.press("role:button[重试]");
   await app.waitFor(SIZE);
+  await app.back();
   await app.back();
   await until("不使用代理");
 });

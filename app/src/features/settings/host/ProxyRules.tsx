@@ -23,7 +23,6 @@ import { reasonOf, router, type SheetControl, usePageHost } from "../../../shell
 import type { SettingsAccess } from "../../../store";
 import { animateNextUpdate } from "../../../theme/motion";
 import { Banner, Button, EmptyState, Field, ReorderList, Row, Section, Segmented, SelectSheet, Switch, Text } from "../../../ui";
-import { HostSettings } from "../HostSettings";
 import { HostSettingsPage } from "../services/rows";
 import { EditorSheet } from "./EditorSheet";
 import { editProxyRules, placed, useEditableList } from "./lists";
@@ -51,10 +50,6 @@ const exitOf = (rule: ProxyRule): string =>
 const add = () => router.present({ name: "proxyRule" });
 
 export function ProxyRulesPage(): JSX.Element {
-  return <HostSettings title={t("appHostSetProxyRules")}>{() => <RulesPage />}</HostSettings>;
-}
-
-function RulesPage(): JSX.Element {
   const host = usePageHost();
   const list = useEditableList(() => t("appHostSetProxyRules"), () => stored(host.settings));
   const toggle = (id: string, enabled: boolean) => {

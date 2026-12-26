@@ -281,7 +281,7 @@ describe("以后直接下载", () => {
   test("在外部确认窗里就能打开，并写明去哪里关（#1331）", async () => {
     const opened = await capture({}, { params: { surface: "capture" } });
     await opened.app.press("id:capture-silent");
-    await opened.until("要关闭，请到「设置」>「浏览器接管」>「免打扰下载」");
+    await opened.until("要关闭，请到「设置」>「下载任务」>「直接开始，不弹窗」");
     expect(silent(opened)).toBe(true);
   });
 

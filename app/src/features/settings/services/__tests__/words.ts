@@ -24,7 +24,7 @@ export async function words({ app }: Pick<Shell, "app">): Promise<Word[]> {
 /** 页面上设置条目的键。 */
 export function settingIds(nodes: readonly LayoutTreeNode[]): string[] {
   return nodes.flatMap((node) => {
-    const key = /^setting-(.+)$/.exec(node.testID ?? "")?.[1];
+    const key = /^(?:setting|preset)-(.+)$/.exec(node.testID ?? "")?.[1];
     return [...(key === undefined || key === "glow" ? [] : [key]), ...settingIds(node.children)];
   });
 }
