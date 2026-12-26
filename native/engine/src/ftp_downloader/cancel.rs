@@ -153,6 +153,12 @@ impl SocketRegistry {
             shut_down(socket);
             return Err(DownloadError::Cancelled);
         }
+        // Windows：`connect_timeout` 刚返回时，系统缓存的连接状态可能还没更新，此时复制的句柄
+        // 会一直停在「未连接」，shutdown 返回 NotConnected 而不关闭连接。先在原句柄上查询对端
+        // 地址使状态更新；在副本上查询或重试都无效。
+        if let Err(error) = socket.peer_addr() {
+            tracing::debug!(%error, "FTP peer disconnected before its socket was registered");
+        }
         *slot(&mut state) = Some(socket.try_clone()?);
         Ok(())
     }
