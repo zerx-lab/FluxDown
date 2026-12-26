@@ -570,7 +570,11 @@ async fn a_busy_daemon_delays_the_archive_instead_of_stranding_the_task() {
         .await;
         assert_eq!(reply["success"], archived);
         assert_eq!(fails.load(Ordering::Relaxed), u32::from(!archived));
-        let expected = if archived { 3 } else { super::ARCHIVE_ATTEMPTS };
+        let expected = if archived {
+            3
+        } else {
+            crate::hosted::ARCHIVE_ATTEMPTS
+        };
         assert_eq!(completes.load(Ordering::Relaxed), expected);
     }
 }

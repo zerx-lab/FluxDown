@@ -91,6 +91,7 @@ pub struct EmbeddedAgent {
     events: AgentEventHub,
     /// 宿主自身下载（App 自更新）经它取 daemon 的统一出口方案。
     daemon: Arc<DaemonClient>,
+    hosted: crate::hosted::HostedDownloads,
     /// App 自更新附带的会员凭据来源（本 agent 的 FluxCloud 账号）。
     member: Arc<dyn crate::update::MemberTokenSource>,
     link: Option<Arc<crate::link::LinkService>>,
@@ -282,6 +283,7 @@ pub async fn start_embedded(
         crate::capture::CaptureService::new(daemon.clone(), events.clone(), shell.clone())
             .with_dispatch(remote.clone(), link.clone()),
     );
+    let hosted = crate::hosted::HostedDownloads::new(daemon.clone(), capture.clone());
     // 兼容 API 不存在：开关恒关、令牌为空，诊断省略网关 / 兼容 API / 硬盘休眠检查。
     let api_switches = Arc::new(fluxdown_api::server::ApiRuntimeSwitches::new(
         false, false, false, false, false,
@@ -359,6 +361,7 @@ pub async fn start_embedded(
         service,
         events: events.clone(),
         daemon,
+        hosted,
         member: Arc::new(cloud_api),
         link: link.clone(),
         cancel,
@@ -399,6 +402,12 @@ impl EmbeddedAgent {
         self.daemon.clone()
     }
 
+    /// 内置浏览器自己写盘的下载。返回值握着状态目录的引用，用完即放，否则关停会等满时限。
+    #[must_use]
+    pub fn hosted_downloads(&self) -> crate::hosted::HostedDownloads {
+        self.hosted.clone()
+    }
+
     /// 原生 App 自更新的会员凭据来源：本 agent 登录的官方 FluxCloud 会员账号。
     #[must_use]
     pub fn member_tokens(&self) -> Arc<dyn crate::update::MemberTokenSource> {
@@ -420,6 +429,7 @@ impl EmbeddedAgent {
             service,
             events,
             daemon,
+            hosted,
             member,
             link,
             cancel,
@@ -427,6 +437,7 @@ impl EmbeddedAgent {
             store,
         } = self;
         drop(daemon);
+        drop(hosted);
         drop(member);
         // 互联服务握着状态目录，须先放手才能等到目录锁释放。
         drop(link);

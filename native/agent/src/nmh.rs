@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::capture::CaptureService;
 use crate::daemon_client::DaemonClient;
+use crate::hosted::HostedDownloads;
 use crate::sniff_rules::{Have, SniffRuleStore};
 
 pub mod comspec;
@@ -29,10 +30,6 @@ const ACCEPT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis
 const ENDPOINT_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 /// 重建退避上限：端点长时间建不起来时，最多这么久再试一次（失败只在首次记 warn）。
 const ENDPOINT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
-/// daemon 的慢调用名额占满时归档请求会被立即拒绝：隔这么久重试，共 [`ARCHIVE_ATTEMPTS`] 次。
-/// 重试期间这条连接不处理别的消息，总时长须小于扩展端最短的请求超时（任务面板 3 秒）。
-const ARCHIVE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
-const ARCHIVE_ATTEMPTS: u32 = 10;
 const MAX_COMPLETED_TASKS: usize = 10;
 /// 扩展 ↔ agent 的 NMH 协议版本；v2 增加应答 `data`、`capabilities`、`capture_status`、`sniff_rules`。
 pub const EXTENSION_PROTOCOL_VERSION: u32 = 2;
@@ -244,6 +241,7 @@ impl PipeResponse {
 pub struct NmhService {
     daemon: Arc<DaemonClient>,
     capture: Arc<CaptureService>,
+    hosted: HostedDownloads,
     task_events: Option<crate::task_events::TaskEventHub>,
     sniff_rules: Option<Arc<SniffRuleStore>>,
     cloud: Option<crate::cloud::CloudApi>,
@@ -253,6 +251,7 @@ impl NmhService {
     #[must_use]
     pub fn new(daemon: Arc<DaemonClient>, capture: Arc<CaptureService>) -> Self {
         Self {
+            hosted: HostedDownloads::new(daemon.clone(), capture.clone()),
             daemon,
             capture,
             task_events: None,
@@ -557,7 +556,7 @@ impl NmhService {
     }
     async fn browser_download_start(&self, msg_id: u64, payload: Value) -> PipeResponse {
         let handoff_version = payload.get("handoffVersion").and_then(Value::as_u64);
-        let mut params = match serde_json::from_value::<
+        let params = match serde_json::from_value::<
             fluxdown_protocol::DaemonBrowserDownloadStartParams,
         >(payload)
         {
@@ -571,33 +570,14 @@ impl NmhService {
                 "browser extension update required for blob/data handoff",
             );
         }
-        if params.save_dir.trim().is_empty() || params.category_route.is_none() {
-            let (default_dir, route) = self.capture.silent_save_dir_and_category_route();
-            if params.save_dir.trim().is_empty() {
-                params.save_dir = default_dir;
-            }
-            if params.category_route.is_none() {
-                params.category_route = route;
-            }
-        }
-        match self
-            .daemon
-            .call_detailed::<_, fluxdown_protocol::CreatedTask>(
-                fluxdown_protocol::method::DAEMON_TASK_BROWSER_START,
-                Some(params),
-            )
-            .await
-        {
-            Ok(created) => {
-                self.capture.announce_page_started(
-                    std::slice::from_ref(&created.task_id),
-                    &[],
-                    None,
-                );
+        match self.hosted.start(params).await {
+            Ok(task_id) => {
+                self.capture
+                    .announce_page_started(std::slice::from_ref(&task_id), &[], None);
                 PipeResponse::ok_data(
                     msg_id,
                     "browser download started",
-                    serde_json::json!({ "taskId": created.task_id }),
+                    serde_json::json!({ "taskId": task_id }),
                 )
             }
             Err(error) => PipeResponse::error(msg_id, error.message),
@@ -613,19 +593,10 @@ impl NmhService {
             Ok(_) => return PipeResponse::error(msg_id, "missing taskId"),
             Err(error) => return PipeResponse::error(msg_id, error.to_string()),
         };
-        match self
-            .daemon
-            .call_detailed::<_, fluxdown_protocol::DaemonBrowserDownloadProgressResult>(
-                fluxdown_protocol::method::DAEMON_TASK_BROWSER_PROGRESS,
-                Some(params),
-            )
-            .await
-        {
-            Ok(result) => PipeResponse::ok_data(
-                msg_id,
-                "ok",
-                serde_json::json!({ "cancelled": result.cancelled }),
-            ),
+        match self.hosted.progress(params).await {
+            Ok(cancelled) => {
+                PipeResponse::ok_data(msg_id, "ok", serde_json::json!({ "cancelled": cancelled }))
+            }
             Err(error) => PipeResponse::error(msg_id, error.message),
         }
     }
@@ -643,7 +614,7 @@ impl NmhService {
             Ok(_) => return PipeResponse::error(msg_id, "missing taskId or sourcePath"),
             Err(error) => return PipeResponse::error(msg_id, error.to_string()),
         };
-        match self.archive_browser_download(&params).await {
+        match self.hosted.complete(&params).await {
             Ok(task) => PipeResponse::ok_data(
                 msg_id,
                 "browser download completed",
@@ -657,53 +628,6 @@ impl NmhService {
         }
     }
 
-    /// 请求归档；daemon 忙时重试。一直不成就把任务记为失败，不让它停在「下载中」。
-    async fn archive_browser_download(
-        &self,
-        params: &fluxdown_protocol::DaemonBrowserDownloadCompleteParams,
-    ) -> Result<TaskDto, fluxdown_protocol::RpcErrorObject> {
-        let mut attempt = 1;
-        let error = loop {
-            let error = match self
-                .daemon
-                .call_detailed::<_, TaskDto>(
-                    fluxdown_protocol::method::DAEMON_TASK_BROWSER_COMPLETE,
-                    Some(params),
-                )
-                .await
-            {
-                Ok(task) => return Ok(task),
-                Err(error) => error,
-            };
-            let busy = error.data.as_ref().is_some_and(|data| {
-                data.retryable && matches!(data.code, ApplicationErrorCode::Unavailable)
-            });
-            if !busy {
-                return Err(error);
-            }
-            if attempt >= ARCHIVE_ATTEMPTS {
-                break error;
-            }
-            attempt += 1;
-            tokio::time::sleep(ARCHIVE_RETRY_DELAY).await;
-        };
-        // 归档若其实已在进行，daemon 会忽略这次失败通知。
-        if let Err(mark) = self
-            .daemon
-            .call_detailed::<_, Value>(
-                fluxdown_protocol::method::DAEMON_TASK_BROWSER_FAIL,
-                Some(serde_json::json!({
-                    "taskId": params.task_id,
-                    "error": error.message,
-                })),
-            )
-            .await
-        {
-            tracing::warn!(error = %mark.message, "mark unarchived browser download failed");
-        }
-        Err(error)
-    }
-
     async fn browser_download_fail(&self, msg_id: u64, payload: Value) -> PipeResponse {
         let params = match serde_json::from_value::<
             fluxdown_protocol::DaemonBrowserDownloadFailParams,
@@ -713,15 +637,8 @@ impl NmhService {
             Ok(_) => return PipeResponse::error(msg_id, "missing taskId"),
             Err(error) => return PipeResponse::error(msg_id, error.to_string()),
         };
-        match self
-            .daemon
-            .call_detailed::<_, serde_json::Value>(
-                fluxdown_protocol::method::DAEMON_TASK_BROWSER_FAIL,
-                Some(params),
-            )
-            .await
-        {
-            Ok(_) => PipeResponse::ok(msg_id, "browser download failed"),
+        match self.hosted.fail(params).await {
+            Ok(()) => PipeResponse::ok(msg_id, "browser download failed"),
             Err(error) => PipeResponse::error(msg_id, error.message),
         }
     }
