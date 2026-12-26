@@ -1,6 +1,6 @@
-// 外观（crates/settings/src/sections/appearance.rs）：主题与文字；界面布局、图标各为一个子页。
+// 外观（crates/settings/src/sections/appearance.rs）：主页面是主题与文字；界面布局、图标各为一个子页。
 // 只写偏好（`setPref(..., {immediate})`），ThemeProvider 响应偏好快照即时生效；
-// 主题库导入 / 导出 / 删除、「更多主题」、应用图标与窗口背景是桌面专属，Web 省略。
+// 主题库导入 / 导出 / 删除、主题市场、应用图标与窗口背景是桌面专属，Web 省略。
 
 import { resolveTheme } from '@gpui-theme/resolve'
 import type { Hsla, ThemeDocument } from '@gpui-theme/types'
@@ -26,11 +26,13 @@ import {
   builtinExtends,
 } from '../../../../theme'
 import type { AccentScheme, BuiltinThemeId, ThemePreference } from '../../../../theme'
-import { Icon } from '../../../../ui'
+import { Icon, SegmentedTabs } from '../../../../ui'
+import { ChoiceCard } from './ChoiceCard'
 import { FontFamilyRow } from './FontFamilyRow'
 import { IconPackRow } from './IconPackRow'
+import { useSelectedIconPack } from './iconPacks'
 import { LayoutTab } from './LayoutTab'
-import { DropdownField, PrefDropdownRow, SettingsPage, SettingsRow, SettingsSection, settingText, setPref, useSettingsReadOnly } from '../../kit'
+import { DropdownField, SettingsKids, SettingsPage, SettingsRow, SettingsSection, SubpageRow, settingText, setPref, subpageTitle, useSettingsReadOnly } from '../../kit'
 import { prefSyncKey } from '../../../../lib/settingsCatalog'
 
 /** `UI_SCALE_PERCENTS`（crates/theme）。 */
@@ -64,40 +66,24 @@ function previewColors(id: BuiltinThemeId): PreviewColors {
   }
 }
 
-function ThemeCard({ label, colors, selected, disabled, onSelect }: { label: string; colors: PreviewColors; selected: boolean; disabled: boolean; onSelect: () => void }) {
+/** 主题的迷你界面预览（侧栏 + 内容区色条，GPUI `theme_preview`）。 */
+function ThemePreview({ colors }: { colors: PreviewColors }) {
   const bar = (width: string, color: string, opacity = 1) => (
     <span className="block h-[3px] rounded-full" style={{ width, background: color, opacity }} />
   )
   return (
-    <button
-      type="button"
-      role="radio"
-      aria-checked={selected}
-      disabled={disabled}
-      onClick={onSelect}
-      className={cn(
-        'flex w-[120px] flex-col gap-2 rounded-lg border bg-surface p-2 text-left transition-colors disabled:opacity-50',
-        selected ? 'border-primary' : 'border-border hover:bg-row-hover',
-        'mobile:w-[calc(50%-0.25rem)]',
-      )}
-    >
-      <span className="flex h-[52px] w-full overflow-hidden rounded-md border" style={{ background: colors.background, borderColor: colors.border }}>
-        <span className="flex h-full w-7 flex-col items-center justify-center gap-[3px]" style={{ background: colors.surface }}>
-          {bar('16px', colors.primary)}
-          {bar('16px', colors.mutedForeground, 0.35)}
-          {bar('16px', colors.mutedForeground, 0.35)}
-        </span>
-        <span className="flex h-full flex-1 flex-col justify-center gap-[3px] p-1">
-          {bar('100%', colors.foreground, 0.4)}
-          {bar('100%', colors.mutedForeground, 0.4)}
-          {bar('60%', colors.mutedForeground, 0.4)}
-        </span>
+    <span className="flex h-[52px] w-full overflow-hidden rounded-md border" style={{ background: colors.background, borderColor: colors.border }}>
+      <span className="flex h-full w-7 flex-col items-center justify-center gap-[3px]" style={{ background: colors.surface }}>
+        {bar('16px', colors.primary)}
+        {bar('16px', colors.mutedForeground, 0.35)}
+        {bar('16px', colors.mutedForeground, 0.35)}
       </span>
-      <span className="flex items-center gap-1 text-xs text-foreground">
-        <span className="min-w-0 flex-1 truncate">{label}</span>
-        {selected ? <Icon icon={Check} className="text-primary" /> : null}
+      <span className="flex h-full flex-1 flex-col justify-center gap-[3px] p-1">
+        {bar('100%', colors.foreground, 0.4)}
+        {bar('100%', colors.mutedForeground, 0.4)}
+        {bar('60%', colors.mutedForeground, 0.4)}
       </span>
-    </button>
+    </span>
   )
 }
 
@@ -108,19 +94,21 @@ function ThemeCards({ disabled }: { disabled: boolean }) {
   const slotKey = mode === 'dark' ? DARK_THEME_KEY : LIGHT_THEME_KEY
   const selected = mode === 'dark' ? prefs.darkTheme : prefs.lightTheme
   const presets = BUILTIN_THEMES.filter((id) => builtinAppearance(id) === mode)
+  const groupLabel = t(mode === 'dark' ? 'themeDarkTheme' : 'themeLightTheme')
   return (
     <div className="flex w-full flex-col gap-1">
-      <div className="text-xs text-muted-foreground">{t(mode === 'dark' ? 'themeDarkTheme' : 'themeLightTheme')}</div>
-      <div role="radiogroup" className="flex flex-wrap gap-2">
+      <div className="text-xs text-muted-foreground">{groupLabel}</div>
+      <div role="radiogroup" aria-label={groupLabel} className="flex flex-wrap gap-2">
         {presets.map((id) => (
-          <ThemeCard
+          <ChoiceCard
             key={id}
             label={t(BUILTIN_THEME_LABEL_KEYS[id])}
-            colors={previewColors(id)}
             selected={selected === id}
             disabled={disabled}
             onSelect={() => setPref(slotKey, `builtin:${id}`, { immediate: true })}
-          />
+          >
+            <ThemePreview colors={previewColors(id)} />
+          </ChoiceCard>
         ))}
       </div>
     </div>
@@ -131,54 +119,75 @@ function rgbToArgb(rgb: number): number {
   return (0xff000000 | rgb) >>> 0
 }
 
-/** 4 个预设色点 + 自定义；选中自定义时展开取色器（原生 color input，触屏可用）。 */
-function AccentPicker({ disabled }: { disabled: boolean }) {
+/** 4 个预设色点 + 自定义。 */
+function AccentDots({ disabled }: { disabled: boolean }) {
   const t = useT()
   const { prefs } = useTheme()
   return (
-    <div className="flex w-full flex-col gap-3">
-      <div role="radiogroup" aria-label={t('setThemeColor')} className="flex flex-wrap gap-2">
-        {ACCENT_SCHEMES.map((scheme: AccentScheme) => {
-          const selected = prefs.colorScheme === scheme
-          const color = accentHex({ ...DEFAULT_APPEARANCE, colorScheme: scheme, customRgb: prefs.customRgb })
-          return (
-            <button
-              key={scheme}
-              type="button"
-              role="radio"
-              aria-checked={selected}
-              aria-label={t(ACCENT_LABEL_KEYS[scheme])}
-              title={t(ACCENT_LABEL_KEYS[scheme])}
-              disabled={disabled}
-              onClick={() => setPref(COLOR_SCHEME_KEY, scheme, { immediate: true })}
-              className={cn(
-                'relative inline-flex size-7 items-center justify-center rounded-full border-2 text-white transition-colors disabled:opacity-50 coarse:size-11',
-                selected ? 'border-foreground' : 'hover:border-muted-foreground',
-              )}
-              style={{ background: color, borderColor: selected ? undefined : color }}
-            >
-              {selected ? <Icon icon={Check} /> : scheme === 'custom' ? <Icon icon={Palette} /> : null}
-            </button>
-          )
-        })}
-      </div>
-      {prefs.colorScheme === 'custom' ? (
-        <label className={cn('flex items-center gap-3 text-xs text-muted-foreground', disabled && 'opacity-50')}>
-          <input
-            type="color"
-            aria-label={t('colorCustom')}
+    <div role="radiogroup" aria-label={t('setThemeColor')} className="flex flex-wrap gap-2 desktop:justify-end">
+      {ACCENT_SCHEMES.map((scheme: AccentScheme) => {
+        const selected = prefs.colorScheme === scheme
+        const color = accentHex({ ...DEFAULT_APPEARANCE, colorScheme: scheme, customRgb: prefs.customRgb })
+        return (
+          <button
+            key={scheme}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            aria-label={t(ACCENT_LABEL_KEYS[scheme])}
+            title={t(ACCENT_LABEL_KEYS[scheme])}
             disabled={disabled}
-            value={`#${prefs.customRgb.toString(16).padStart(6, '0')}`}
-            onChange={(event) => {
-              const rgb = Number.parseInt(event.target.value.slice(1), 16)
-              if (Number.isFinite(rgb)) setPref(CUSTOM_COLOR_KEY, rgbToArgb(rgb), { immediate: true })
-            }}
-            className="h-9 w-14 cursor-pointer rounded-md border border-border bg-transparent p-0.5 coarse:h-11"
-          />
-          <span className="tabular uppercase">#{prefs.customRgb.toString(16).padStart(6, '0')}</span>
-        </label>
-      ) : null}
+            onClick={() => setPref(COLOR_SCHEME_KEY, scheme, { immediate: true })}
+            className={cn(
+              'relative inline-flex size-7 items-center justify-center rounded-full border-2 text-white transition-colors disabled:opacity-50 coarse:size-11',
+              selected ? 'border-foreground' : 'hover:border-muted-foreground',
+            )}
+            style={{ background: color, borderColor: selected ? undefined : color }}
+          >
+            {selected ? <Icon icon={Check} /> : scheme === 'custom' ? <Icon icon={Palette} /> : null}
+          </button>
+        )
+      })}
     </div>
+  )
+}
+
+/** 自定义主题色的取色器（原生 color input，触屏可用）。 */
+function CustomColorField({ disabled }: { disabled: boolean }) {
+  const t = useT()
+  const { prefs } = useTheme()
+  const hex = `#${prefs.customRgb.toString(16).padStart(6, '0')}`
+  return (
+    <label className={cn('flex items-center gap-3 text-xs text-muted-foreground', disabled && 'opacity-50')}>
+      <span className="tabular uppercase">{hex}</span>
+      <input
+        type="color"
+        aria-label={t('colorCustom')}
+        disabled={disabled}
+        value={hex}
+        onChange={(event) => {
+          const rgb = Number.parseInt(event.target.value.slice(1), 16)
+          if (Number.isFinite(rgb)) setPref(CUSTOM_COLOR_KEY, rgbToArgb(rgb), { immediate: true })
+        }}
+        className="h-9 w-14 cursor-pointer rounded-md border border-border bg-transparent p-0.5 coarse:h-11"
+      />
+    </label>
+  )
+}
+
+function ThemeModeRow() {
+  const t = useT()
+  const { prefs } = useTheme()
+  const text = settingText(t, 'ThemeMode')
+  const items: { value: ThemePreference; label: string }[] = [
+    { value: 'system', label: t('themeModeSystem') },
+    { value: 'light', label: t('themeModeLight') },
+    { value: 'dark', label: t('themeModeDark') },
+  ]
+  return (
+    <SettingsRow {...text} syncKey={prefSyncKey(THEME_MODE_KEY)}>
+      <SegmentedTabs aria-label={text.title} items={items} value={prefs.themeMode} onValueChange={(next) => setPref(THEME_MODE_KEY, next, { immediate: true })} />
+    </SettingsRow>
   )
 }
 
@@ -199,44 +208,43 @@ function UiScaleRow() {
   )
 }
 
-function ThemeSections() {
+function ThemeSection() {
   const t = useT()
   const disabled = useSettingsReadOnly()
-  const modeOptions: { value: ThemePreference; label: string }[] = [
-    { value: 'system', label: t('themeModeSystem') },
-    { value: 'light', label: t('themeModeLight') },
-    { value: 'dark', label: t('themeModeDark') },
-  ]
+  const { prefs } = useTheme()
   return (
-    <>
-      <SettingsSection title={t('setSecTheme')}>
-        <PrefDropdownRow prefKey={THEME_MODE_KEY} fallback="system" name="ThemeMode" options={modeOptions} immediate />
-        <SettingsRow {...settingText(t, 'ThemeSelection')} vertical>
-          <ThemeCards disabled={disabled} />
+    <SettingsSection title={t('setSecTheme')}>
+      <ThemeModeRow />
+      <SettingsRow {...settingText(t, 'ThemeSelection')} vertical>
+        <ThemeCards disabled={disabled} />
+      </SettingsRow>
+      <SettingsKids
+        open={prefs.colorScheme === 'custom'}
+        row={
+          <SettingsRow {...settingText(t, 'ThemeColor')}>
+            <AccentDots disabled={disabled} />
+          </SettingsRow>
+        }
+      >
+        <SettingsRow title={t('colorCustom')} compact>
+          <CustomColorField disabled={disabled} />
         </SettingsRow>
-        <SettingsRow {...settingText(t, 'ThemeColor')} vertical>
-          <AccentPicker disabled={disabled} />
-        </SettingsRow>
-      </SettingsSection>
-      <SettingsSection title={t('setSecText')}>
-        <UiScaleRow />
-        <FontFamilyRow />
-      </SettingsSection>
-    </>
+      </SettingsKids>
+    </SettingsSection>
   )
 }
 
 export function AppearanceSettings() {
   const t = useT()
+  const iconPack = useSelectedIconPack()
   return (
     <SettingsPage
       title={t('setPageAppearance')}
-      tabs={[
-        { id: 'theme', label: t('setPageAppearance'), content: <ThemeSections /> },
-        { id: 'layout', label: t('setSubLayout'), content: <LayoutTab /> },
+      subpages={[
+        { id: 'layout', label: subpageTitle(t, 'Layout'), content: <LayoutTab /> },
         {
           id: 'icons',
-          label: t('setSubIcons'),
+          label: subpageTitle(t, 'Icons'),
           content: (
             <SettingsSection>
               <IconPackRow />
@@ -244,6 +252,16 @@ export function AppearanceSettings() {
           ),
         },
       ]}
-    />
+    >
+      <ThemeSection />
+      <SettingsSection title={t('setSecText')}>
+        <UiScaleRow />
+        <FontFamilyRow />
+      </SettingsSection>
+      <SettingsSection>
+        <SubpageRow tab="layout" name="Layout" />
+        <SubpageRow tab="icons" name="Icons" value={t(iconPack.labelKey)} />
+      </SettingsSection>
+    </SettingsPage>
   )
 }

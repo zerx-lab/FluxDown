@@ -1,17 +1,19 @@
 // 网站（crates/settings/src/sections/sites.rs）：默认 User-Agent、限制连接数的网站；
-// 按网站设置 User-Agent、登录信息、附加请求头各为一个子页。旧版后台服务没有对应配置时子页隐藏。
+// 按网站设置 User-Agent、登录信息、附加请求头各为一个子页。旧版后台服务没有对应配置时入口与子页一起隐藏。
 
 import { useCallback, useEffect, useState } from 'react'
 import { useT } from '../../../../i18n'
 import { rpc, useConfigValue } from '../../../../lib/rpc'
 import { rpcErrorText } from '../../../../lib/rpcErrorText'
-import { SITE_REQUEST_HEADERS_KEY } from '../../../../lib/siteRequestHeaders'
-import { SITE_USER_AGENT_RULES_KEY } from '../../../../lib/siteUserAgentRules'
+import { parseSiteRequestHeaders, SITE_REQUEST_HEADERS_KEY } from '../../../../lib/siteRequestHeaders'
+import { parseSiteUserAgentRules, SITE_USER_AGENT_RULES_KEY } from '../../../../lib/siteUserAgentRules'
 import { Button, toast } from '../../../../ui'
-import { SettingsPage, SettingsRow, SettingsSection, settingText, useSettingsReadOnly } from '../../kit'
-import { SiteAuthGroup } from './SiteAuthGroup'
-import { SiteRequestHeadersGroup } from './SiteRequestHeadersGroup'
-import { SiteUserAgentRulesRow, UserAgentRow } from './UserAgentField'
+import { SettingsPage, SettingsRow, SettingsSection, SubpageRow, settingText, subpageTitle, useSettingsReadOnly } from '../../kit'
+import type { SettingsSubpageDef } from '../../kit'
+import { SiteAuthClearButton, SiteAuthGroup } from './SiteAuthGroup'
+import { AddSiteHeadersRuleButton, SiteRequestHeadersGroup } from './SiteRequestHeadersGroup'
+import { AddSiteUserAgentRuleButton, SiteUserAgentRulesRow, UserAgentRow } from './UserAgentField'
+import { useSiteAuth } from './useSiteAuth'
 
 /** 后台服务记住的连接数上限（被网站以 403 / 429 拒绝后学到的）。 */
 function ConnPolicyRow() {
@@ -58,28 +60,20 @@ function ConnPolicyRow() {
 export function SitesSettings() {
   const t = useT()
   const readOnly = useSettingsReadOnly()
-  const hasUaRules = useConfigValue(SITE_USER_AGENT_RULES_KEY) !== undefined
-  const hasHeaderRules = useConfigValue(SITE_REQUEST_HEADERS_KEY) !== undefined
-  const tabs = [
-    {
-      id: 'main',
-      label: t('setPageSites'),
-      content: (
-        <>
-          <SettingsSection title={t('setSecIdentity')}>
-            <UserAgentRow />
-          </SettingsSection>
-          <SettingsSection title={t('setSecAccess')}>
-            <ConnPolicyRow />
-          </SettingsSection>
-        </>
-      ),
-    },
-  ]
-  if (hasUaRules) {
-    tabs.push({
+  const uaRules = useConfigValue(SITE_USER_AGENT_RULES_KEY)
+  const headerRules = useConfigValue(SITE_REQUEST_HEADERS_KEY)
+  const auth = useSiteAuth()
+  const rulesValue = (count: number) => (count === 0 ? t('setValueUnset') : t('setValueRules', { n: count }))
+  // 首次读取未返回前入口当前值留空。
+  const authValue =
+    auth.entries === null ? undefined : auth.entries.length === 0 ? t('setValueUnset') : t('setValueSites', { n: auth.entries.length })
+
+  const subpages: SettingsSubpageDef[] = []
+  if (uaRules !== undefined) {
+    subpages.push({
       id: 'ua',
-      label: t('setSubSiteUaTitle'),
+      label: subpageTitle(t, 'SiteUa'),
+      action: <AddSiteUserAgentRuleButton />,
       content: (
         <SettingsSection subtitle={t('setSubSiteUaNote')}>
           <SiteUserAgentRulesRow />
@@ -87,7 +81,34 @@ export function SitesSettings() {
       ),
     })
   }
-  tabs.push({ id: 'auth', label: t('setSubSiteAuth'), content: <SiteAuthGroup /> })
-  if (hasHeaderRules) tabs.push({ id: 'headers', label: t('setSubSiteHeaders'), content: <SiteRequestHeadersGroup disabled={readOnly} /> })
-  return <SettingsPage title={t('setPageSites')} tabs={tabs} />
+  subpages.push({
+    id: 'auth',
+    label: subpageTitle(t, 'SiteAuth'),
+    action: <SiteAuthClearButton auth={auth} />,
+    content: <SiteAuthGroup auth={auth} />,
+  })
+  if (headerRules !== undefined) {
+    subpages.push({
+      id: 'headers',
+      label: subpageTitle(t, 'SiteHeaders'),
+      action: <AddSiteHeadersRuleButton disabled={readOnly} />,
+      content: <SiteRequestHeadersGroup disabled={readOnly} />,
+    })
+  }
+
+  return (
+    <SettingsPage title={t('setPageSites')} subpages={subpages}>
+      <SettingsSection title={t('setSecIdentity')} wide>
+        <UserAgentRow />
+        {uaRules !== undefined ? <SubpageRow tab="ua" name="SiteUa" value={rulesValue(parseSiteUserAgentRules(uaRules)?.length ?? 0)} /> : null}
+      </SettingsSection>
+      <SettingsSection title={t('setSecAccess')}>
+        <SubpageRow tab="auth" name="SiteAuth" value={authValue} />
+        {headerRules !== undefined ? (
+          <SubpageRow tab="headers" name="SiteHeaders" value={rulesValue(parseSiteRequestHeaders(headerRules)?.length ?? 0)} />
+        ) : null}
+        <ConnPolicyRow />
+      </SettingsSection>
+    </SettingsPage>
+  )
 }

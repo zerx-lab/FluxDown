@@ -13,6 +13,7 @@ import {
   DaemonSwitchRow,
   DropdownField,
   PrefSwitchRow,
+  SettingsKids,
   SettingsPage,
   SettingsRow,
   SettingsSection,
@@ -61,9 +62,10 @@ function NewDownloadSection() {
   const silent = usePrefBoolean('download.silent_download', false)
   return (
     <SettingsSection title={t('setSecNewDownload')}>
-      <PrefSwitchRow prefKey="download.silent_download" fallback={false} name="SilentDownload" />
-      {silent ? <PrefSwitchRow prefKey="download.silent_auto_category" fallback name="SilentAutoCategory" /> : null}
-      {silent ? <PrefSwitchRow prefKey="download.silent_skip_selection" fallback={false} name="SilentSkipSelection" /> : null}
+      <SettingsKids open={silent} row={<PrefSwitchRow prefKey="download.silent_download" fallback={false} name="SilentDownload" />}>
+        <PrefSwitchRow prefKey="download.silent_auto_category" fallback name="SilentAutoCategory" />
+        <PrefSwitchRow prefKey="download.silent_skip_selection" fallback={false} name="SilentSkipSelection" />
+      </SettingsKids>
       <DefaultQueueRow />
     </SettingsSection>
   )
@@ -83,8 +85,9 @@ export function TasksSettings() {
       <SettingsSection title={t('setSecAfterDownload')}>
         <DaemonEnumRow configKey="media_output_container" name="MediaOutputContainer" labelPrefix="mediaOutputContainer" />
         <DaemonSwitchRow configKey="use_server_time" name="UseServerTime" />
-        <DaemonSwitchRow configKey="hash_after_download" name="HashAfterDownload" />
-        {hashing ? <DaemonEnumRow configKey="hash_algorithm" name="HashAlgorithm" labels={HASH_ALGORITHM_LABELS} /> : null}
+        <SettingsKids open={hashing} row={<DaemonSwitchRow configKey="hash_after_download" name="HashAfterDownload" />}>
+          <DaemonEnumRow configKey="hash_algorithm" name="HashAlgorithm" labels={HASH_ALGORITHM_LABELS} />
+        </SettingsKids>
       </SettingsSection>
       <SettingsSection title={t('setSecRecords')}>
         <RetentionRow />

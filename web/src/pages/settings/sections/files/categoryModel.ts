@@ -2,14 +2,21 @@
 // 目录名净化 / 拼接复用 `lib/category-dir`（与 GPUI 分类目录保持逐字一致），
 // 列表读取与内置基线复用下载页的 `model/categories`。
 
+import { useMemo } from 'react'
 import type { TFunction } from '../../../../i18n'
 import { categoryDirUnder } from '../../../../lib/category-dir'
 import type { CustomCategoryDto, JsonValue } from '../../../../lib/rpc'
 import { CUSTOM_CATEGORIES_PREF_KEY } from '../../../../lib/rpc'
 import { builtinDefaults, categoriesFromPreference } from '../../../downloads/model/categories'
-import { setPref } from '../../kit'
+import { setPref, usePrefRaw } from '../../kit'
 
-export { CUSTOM_CATEGORIES_PREF_KEY, builtinDefaults, categoriesFromPreference }
+export { builtinDefaults }
+
+/** 当前分类列表（偏好缺省 / 损坏时回退内置基线）。 */
+export function useCategories() {
+  const raw = usePrefRaw(CUSTOM_CATEGORIES_PREF_KEY)
+  return useMemo(() => categoriesFromPreference(raw), [raw])
+}
 
 /** 内置分类显示名的文案键。 */
 export function builtinLabelKey(builtinType: string): string {

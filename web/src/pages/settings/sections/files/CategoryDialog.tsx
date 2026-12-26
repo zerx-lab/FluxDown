@@ -18,29 +18,25 @@ import {
   SegmentedTabs,
   confirmDialog,
 } from '../../../../ui'
+import { useDaemonValue } from '../../kit'
 import { DirPickerDialog } from './DirPickerDialog'
-import { parseExtensions, regexLooksValid, writeCategories } from './categoryModel'
+import { parseExtensions, regexLooksValid, useCategories, writeCategories } from './categoryModel'
 
 type MatchMode = 'extension' | 'regex' | 'url'
 
+/** 只在打开时挂载，草稿按挂载时的 `existing` 初始化。 */
 export function CategoryDialog({
-  open,
-  onOpenChange,
   existing,
-  list,
-  defaultDir,
+  onClose,
 }: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
   /** 编辑目标；null = 新增。 */
   existing: CustomCategoryDto | null
-  /** 当前完整分类列表（保存时在其上增改）。 */
-  list: readonly CustomCategoryDto[]
-  /** 目录选择器的起点（默认下载目录）。 */
-  defaultDir: string
+  onClose: () => void
 }) {
-  // 打开时按 existing 初始化；父级用 key 强制重挂载，避免残留上次输入。
   const t = useT()
+  const list = useCategories()
+  /** 目录选择器的起点。 */
+  const defaultDir = useDaemonValue('default_save_dir')
   const [name, setName] = useState(existing?.name ?? '')
   const [icon, setIcon] = useState(existing?.icon ?? 'file')
   const [mode, setMode] = useState<MatchMode>(existing?.matchMode === 'regex' ? 'regex' : existing?.matchMode === 'url' ? 'url' : 'extension')
@@ -98,7 +94,7 @@ export function CategoryDialog({
         { id: `custom_${Date.now()}`, ...fields, position: 999, visible: true, isBuiltin: false, builtinType: null },
       ])
     }
-    onOpenChange(false)
+    onClose()
   }
 
   const remove = async () => {
@@ -111,14 +107,16 @@ export function CategoryDialog({
     })
     if (!ok) return
     writeCategories(list.filter((entry) => entry.id !== existing.id))
-    onOpenChange(false)
+    onClose()
   }
 
   return (
     <>
       <Dialog
-        open={open}
-        onOpenChange={onOpenChange}
+        open
+        onOpenChange={(open) => {
+          if (!open) onClose()
+        }}
         title={t(existing ? 'editCategory' : 'addCategory')}
         size="md"
         footer={
@@ -128,7 +126,7 @@ export function CategoryDialog({
                 {t('deleteCategory')}
               </Button>
             ) : null}
-            <Button variant="outline" onClick={() => onOpenChange(false)}>
+            <Button variant="outline" onClick={onClose}>
               {t('cancel')}
             </Button>
             <Button variant="primary" onClick={save}>

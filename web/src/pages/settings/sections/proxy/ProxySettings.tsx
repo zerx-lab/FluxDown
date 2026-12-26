@@ -1,11 +1,11 @@
-// 代理（crates/settings/src/sections/proxy.rs）：主页面为代理模式（系统代理模式下附只读检测结果）；
+// 代理（crates/settings/src/sections/proxy.rs）：主页面为代理模式（系统代理模式下分叉展开只读检测结果）与子页入口；
 // 代理服务器、按网站设置、按协议设置（含 BitTorrent）各为一个子页。
 
 import { useEffect, useState } from 'react'
 import { useT } from '../../../../i18n'
 import { RpcError, errorMessage, rpc } from '../../../../lib/rpc'
 import type { ProxyTestRequest, SystemProxyDto } from '../../../../lib/rpc'
-import { displayEndpoint } from '../../../../lib/proxyRules'
+import { displayEndpoint, enabledRuleCount } from '../../../../lib/proxyRules'
 import { daemonSyncKey } from '../../../../lib/settingsCatalog'
 import { Button } from '../../../../ui'
 import {
@@ -13,18 +13,22 @@ import {
   DaemonSwitchRow,
   DaemonTextRow,
   DropdownField,
+  SettingsKids,
   SettingsPage,
   SettingsRow,
   SettingsSection,
+  SettingsSwitchRow,
+  SubpageRow,
   TextField,
-  WIDTH_INPUT_WIDE,
   settingText,
   setDaemon,
+  setDaemonBool,
+  subpageTitle,
   useDaemonBool,
   useDaemonValue,
 } from '../../kit'
-import { InfoLine } from './InfoLine'
-import { ProxyRulesGroup } from './ProxyRulesGroup'
+import { InfoLine, InfoNote } from './InfoLine'
+import { AddProxyRuleButton, ProxyRulesGroup } from './ProxyRulesGroup'
 import { btProxyHint } from './btProxy'
 
 const PROTOCOL_ROWS = [
@@ -126,12 +130,12 @@ function TestConnectionRow({ source, system }: { source: 'manual' | 'system'; sy
   )
 }
 
-/** `system` 模式：检测状态 + 只读系统代理详情，跟在代理模式行后。 */
-function SystemRows() {
-  const t = useT()
+/** `system` 模式下读取系统代理检测结果。 */
+function useSystemProxy(active: boolean) {
   const [detected, setDetected] = useState<SystemProxyDto | null>(null)
   const [busy, setBusy] = useState(true)
   useEffect(() => {
+    if (!active) return
     let cancelled = false
     setBusy(true)
     // 切到系统代理模式时立即重新检测（系统设置可能在两次切换之间变化）。
@@ -147,46 +151,78 @@ function SystemRows() {
     return () => {
       cancelled = true
     }
-  }, [])
-  const status = busy || detected === null ? t('proxySystemDetecting') : detected.detected ? t('proxySystemDetected') : t('proxySystemNotConfigured')
-  return (
-    <>
-      <InfoLine text={status} />
-      {detected?.detected && !busy ? (
-        <>
-          <ReadonlyRow name="ProxyType" value={detected.proxyType.toUpperCase()} />
-          <ReadonlyRow name="ProxyHost" value={detected.host} />
-          <ReadonlyRow name="ProxyPort" value={String(detected.port)} />
-          {detected.noList ? <ReadonlyRow name="ProxyNoList" value={detected.noList} /> : null}
-          <TestConnectionRow source="system" system={detected} />
-        </>
-      ) : null}
-    </>
-  )
+  }, [active])
+  return { detected, busy }
 }
 
-function ModeSection() {
+/** 代理服务器入口的当前值：`type://host:port`（不含凭据），未填主机时为「未设置」。 */
+function serverSummary(type: string, host: string, port: string): string {
+  const h = host.trim()
+  const p = port.trim()
+  const address = h.includes(':') && !h.startsWith('[') ? `[${h}]` : h
+  return `${type.trim() || 'http'}://${address}${p ? `:${p}` : ''}`
+}
+
+function MainSections() {
   const t = useT()
   const mode = useDaemonValue('proxy_mode')
   // 快照未就绪前 useDaemonValue 回落到目录默认值（none），无需额外判空。
   const current = (MODES as readonly string[]).includes(mode) ? (mode as ProxyMode) : 'none'
+  const system = useSystemProxy(current === 'system')
+  const type = useDaemonValue('proxy_type')
+  const host = useDaemonValue('proxy_host')
+  const port = useDaemonValue('proxy_port')
+  const ruleCount = enabledRuleCount(useDaemonValue('proxy_rules'))
+  const btProxy = useDaemonBool('bt_proxy_enabled')
   const text = settingText(t, 'ProxySettings')
+
+  const status =
+    system.busy || system.detected === null
+      ? t('proxySystemDetecting')
+      : system.detected.detected
+        ? t('proxySystemDetected')
+        : t('proxySystemNotConfigured')
+  const systemRows = [<InfoLine key="status" text={status} />]
+  const detected = system.detected
+  if (detected?.detected && !system.busy) {
+    systemRows.push(
+      <ReadonlyRow key="type" name="ProxyType" value={detected.proxyType.toUpperCase()} />,
+      <ReadonlyRow key="host" name="ProxyHost" value={detected.host} />,
+      <ReadonlyRow key="port" name="ProxyPort" value={String(detected.port)} />,
+    )
+    if (detected.noList) systemRows.push(<ReadonlyRow key="noList" name="ProxyNoList" value={detected.noList} />)
+    systemRows.push(<TestConnectionRow key="test" source="system" system={detected} />)
+  }
+
   return (
-    <SettingsSection>
-      <SettingsRow {...text} syncKey={daemonSyncKey('proxy_mode')}>
-        <DropdownField
-          value={current}
-          aria-label={text.title}
-          options={MODES.map((value) => ({ value, label: t(MODE_LABELS[value]) }))}
-          onValueChange={(next) => setDaemon('proxy_mode', next)}
-        />
-      </SettingsRow>
-      {current === 'system' ? <SystemRows /> : null}
-    </SettingsSection>
+    <>
+      <SettingsSection>
+        <SettingsKids
+          open={current === 'system'}
+          row={
+            <SettingsRow {...text} syncKey={daemonSyncKey('proxy_mode')}>
+              <DropdownField
+                value={current}
+                aria-label={text.title}
+                options={MODES.map((value) => ({ value, label: t(MODE_LABELS[value]) }))}
+                onValueChange={(next) => setDaemon('proxy_mode', next)}
+              />
+            </SettingsRow>
+          }
+        >
+          {systemRows}
+        </SettingsKids>
+        <SubpageRow tab="server" name="ProxyServer" value={host.trim() === '' ? t('setValueUnset') : serverSummary(type, host, port)} />
+      </SettingsSection>
+      <SettingsSection>
+        <SubpageRow tab="rules" name="ProxyRules" value={ruleCount === 0 ? t('setValueUnset') : t('setValueRules', { n: ruleCount })} />
+        <SubpageRow tab="protocols" name="ProxyProtocols" value={t(btProxy ? 'setValueBtProxy' : 'setValueBtDirect')} />
+      </SettingsSection>
+    </>
   )
 }
 
-/** 密码不在页面上明文回显（GPUI 为普通输入；Web 页面可被旁观，改用密码框）。 */
+/** 密码不在页面上明文回显（Web 页面可被旁观，用密码框）。 */
 function PasswordRow() {
   const t = useT()
   const text = settingText(t, 'ProxyPassword')
@@ -222,7 +258,7 @@ function ServerSections() {
   )
 }
 
-/** BitTorrent 走代理：总开关 + 提示 + 代理来源 + 节点连接是否也走代理。 */
+/** BitTorrent 走代理：总开关（行下附随配置变化的提示），从属代理来源与节点连接。 */
 function BtProxySection() {
   const t = useT()
   const enabled = useDaemonBool('bt_proxy_enabled')
@@ -234,10 +270,21 @@ function BtProxySection() {
   )
   return (
     <SettingsSection title={t('setPageBt')}>
-      <DaemonSwitchRow configKey="bt_proxy_enabled" name="BtProxyEnabled" />
-      {enabled && hint !== null ? <InfoLine text={t(hint)} /> : null}
-      {enabled ? <DaemonEnumRow configKey="bt_proxy_source" name="BtProxySource" labelPrefix="btProxySource" /> : null}
-      {enabled ? <DaemonSwitchRow configKey="bt_proxy_peers" name="BtProxyPeers" /> : null}
+      <SettingsKids
+        open={enabled}
+        row={
+          <SettingsSwitchRow
+            {...settingText(t, 'BtProxyEnabled')}
+            checked={enabled}
+            onCheckedChange={(next) => setDaemonBool('bt_proxy_enabled', next)}
+            syncKey={daemonSyncKey('bt_proxy_enabled')}
+            {...(enabled && hint !== null ? { footer: <InfoNote text={t(hint)} className="pb-2" /> } : {})}
+          />
+        }
+      >
+        <DaemonEnumRow configKey="bt_proxy_source" name="BtProxySource" labelPrefix="btProxySource" />
+        <DaemonSwitchRow configKey="bt_proxy_peers" name="BtProxyPeers" />
+      </SettingsKids>
     </SettingsSection>
   )
 }
@@ -247,15 +294,22 @@ function ProtocolProxyRow({ row: [key, name, helpKey] }: { row: (typeof PROTOCOL
   const value = useDaemonValue(key)
   const text = settingText(t, name)
   // 密文框看不出已填内容：说明位置回显去掉账号密码的端点。
-  const description = [text.description, displayEndpoint(value)].filter(Boolean).join(' · ')
+  const endpoint = displayEndpoint(value)
+  const description = endpoint ? (
+    <>
+      {text.description ? `${text.description} · ` : null}
+      <span className="break-all">{endpoint}</span>
+    </>
+  ) : (
+    text.description
+  )
   return (
-    <SettingsRow title={text.title} description={description} help={helpKey ? t(helpKey) : text.help} vertical syncKey={daemonSyncKey(key)}>
+    <SettingsRow title={text.title} description={description} help={helpKey ? t(helpKey) : text.help} syncKey={daemonSyncKey(key)}>
       <TextField
         type="password"
         commitOnBlur
         value={value}
         aria-label={text.title}
-        className={WIDTH_INPUT_WIDE}
         onCommit={(next) => setDaemon(key, next)}
       />
     </SettingsRow>
@@ -267,23 +321,24 @@ export function ProxySettings() {
   return (
     <SettingsPage
       title={t('setPageNetwork')}
-      tabs={[
-        { id: 'main', label: t('setPageNetwork'), content: <ModeSection /> },
-        { id: 'server', label: t('setSubProxyServer'), content: <ServerSections /> },
-        { id: 'rules', label: t('setSubProxyRules'), content: <ProxyRulesGroup /> },
+      subpages={[
+        { id: 'server', label: subpageTitle(t, 'ProxyServer'), content: <ServerSections /> },
+        { id: 'rules', label: subpageTitle(t, 'ProxyRules'), action: <AddProxyRuleButton />, content: <ProxyRulesGroup /> },
         {
           id: 'protocols',
-          label: t('setSubProxyProtocols'),
+          label: subpageTitle(t, 'ProxyProtocols'),
           content: (
             <>
               <BtProxySection />
-              <SettingsSection title={t('setSecProtocolProxy')} subtitle={t('setSecProtocolProxyDesc')}>
+              <SettingsSection title={t('setSecProtocolProxy')} subtitle={t('setSecProtocolProxyDesc')} wide>
                 {PROTOCOL_ROWS.map((row) => <ProtocolProxyRow key={row[0]} row={row} />)}
               </SettingsSection>
             </>
           ),
         },
       ]}
-    />
+    >
+      <MainSections />
+    </SettingsPage>
   )
 }

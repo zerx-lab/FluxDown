@@ -1,4 +1,4 @@
-// eD2K 设置里的两个即时探测：HighID / LowID 检测（「常规」页签）与 Kad 引导（「Kad 节点」页签）。
+// eD2K 设置里的两个即时探测：HighID / LowID 检测（主页面）与 Kad 引导（「Kad 节点」子页）。
 // 选项与结果只存页面内存，不落配置（仿 eMule 的单选布局，对齐 GPUI `sections/ed2k.rs`）。
 
 import { useState } from 'react'
@@ -71,7 +71,7 @@ function HostPortInputs({
   const t = useT()
   return (
     <div className="flex min-w-0 flex-1 items-center gap-2">
-      <Input value={host} onChange={(e) => onHost(e.target.value)} placeholder={t('ed2kHostPlaceholder')} aria-label={t('ed2kHostPlaceholder')} disabled={disabled} className="min-w-0 flex-1 sm:max-w-56" />
+      <Input value={host} onChange={(e) => onHost(e.target.value)} placeholder={t('ed2kHostPlaceholder')} aria-label={t('ed2kHostPlaceholder')} disabled={disabled} className="min-w-0 flex-1 desktop:max-w-[168px]" />
       <Input
         value={port}
         onChange={(e) => onPort(e.target.value)}
@@ -131,7 +131,7 @@ export function IdCheckRow() {
   }
 
   const footer = (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col gap-2 pb-3">
       <div role="radiogroup" aria-label={t('setEd2kIdCheck')} className="flex flex-col gap-1">
         {ID_CHECK_TARGETS.map((option) => (
           <RadioOption key={option.value} selected={target === option.value} disabled={busy} label={t(option.key)} onSelect={() => setTarget(option.value)}>
@@ -192,7 +192,7 @@ export function KadBootstrapRow({ disabled }: { disabled: boolean }) {
   const outcome = result?.outcome
   const nodes = result?.outcome.ok && result.dto ? result.dto.nodes ?? [] : []
   const footer = (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col gap-2 pb-3">
       <div role="radiogroup" aria-label={t('setEd2kKadBootstrap')} className="flex flex-col gap-1">
         <RadioOption selected={source === 'node'} disabled={locked} label={t('ed2kKadBootstrapFromNode')} onSelect={() => setSource('node')}>
           <HostPortInputs host={host} port={port} onHost={setHost} onPort={setPort} disabled={locked || source !== 'node'} />
@@ -204,7 +204,7 @@ export function KadBootstrapRow({ disabled }: { disabled: boolean }) {
             placeholder={t('ed2kKadBootstrapUrlPlaceholder')}
             aria-label={t('ed2kKadBootstrapFromUrl')}
             disabled={locked || source !== 'url'}
-            className="min-w-0 flex-1 basis-56"
+            className="min-w-0 flex-1 basis-56 desktop:max-w-[320px]"
           />
         </RadioOption>
         <RadioOption selected={source === 'known'} disabled={locked} label={t('ed2kKadBootstrapFromKnown', { n: knownCount })} onSelect={() => setSource('known')} />

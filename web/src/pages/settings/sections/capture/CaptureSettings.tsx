@@ -1,5 +1,6 @@
 // 下载接管（crates/settings/src/sections/capture.rs）：浏览器扩展与脚本接管。
-// 扩展安装状态检测 / 一键安装、脚本代码复制、剪贴板监听与默认打开方式是桌面专属。
+// 扩展安装状态检测 / 一键安装、剪贴板监听与默认打开方式是桌面专属；
+// 脚本代码固定连接 127.0.0.1（下载端本机），远程浏览器用不上，不提供复制。
 
 import { useT } from '../../../../i18n'
 import { useAgent } from '../../../../lib/rpc'
@@ -21,12 +22,10 @@ export function CaptureSettings() {
     <SettingsPage title={t('setPageCapture')}>
       <SettingsSection title={t('setSecBrowser')}>
         {BROWSERS.map((browser) => (
-          <SettingsRow key={browser.name} title={browser.name}>
-            <div className="flex desktop:justify-end">
-              <Button aria-label={`${browser.name} · ${t('browserExtensionOpenStore')}`} onClick={() => window.open(browser.url, '_blank', 'noopener,noreferrer')}>
-                {t('browserExtensionOpenStore')}
-              </Button>
-            </div>
+          <SettingsRow key={browser.name} title={browser.name} compact>
+            <Button aria-label={`${browser.name} · ${t('browserExtensionOpenStore')}`} onClick={() => window.open(browser.url, '_blank', 'noopener,noreferrer')}>
+              {t('browserExtensionOpenStore')}
+            </Button>
           </SettingsRow>
         ))}
         {gateway ? <GatewayFlagRow gateway={gateway} flag="takeoverEnabled" name="ApiServiceTakeover" /> : null}

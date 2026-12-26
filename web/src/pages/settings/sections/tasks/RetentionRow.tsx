@@ -5,6 +5,7 @@ import {
   DropdownField,
   NumberField,
   SettingsRow,
+  WIDTH_CONTROL,
   settingText,
   setDaemonNumber,
   useDaemonNumber,
@@ -26,9 +27,24 @@ export function RetentionRow() {
   const text = settingText(t, 'CompletedRecordRetention')
   const { title } = text
   const mode = retentionModeId(value, customFlag)
+  const custom = mode === RETENTION_CUSTOM
   return (
     <SettingsRow {...text} syncKey={daemonSyncKey(KEY)}>
-      <div className="flex w-full flex-wrap items-center gap-2 desktop:w-auto desktop:justify-end">
+      <div className={`flex items-center gap-1 ${WIDTH_CONTROL}`}>
+        {custom ? (
+          <NumberField
+            value={value}
+            min={1}
+            max={max}
+            unit={t('retentionDaysUnit')}
+            aria-label={`${title} · ${t('retentionCustom')}`}
+            disabled={readOnly}
+            className="animate-fx-fade min-w-0 flex-1 mobile:w-auto desktop:w-auto"
+            onCommit={(next) => {
+              if (!readOnly) setDaemonNumber(KEY, next)
+            }}
+          />
+        ) : null}
         <DropdownField
           value={mode}
           options={[
@@ -41,7 +57,7 @@ export function RetentionRow() {
           ]}
           aria-label={title}
           disabled={readOnly}
-          className="mobile:flex-1"
+          className={custom ? 'shrink-0 mobile:w-28 desktop:w-[92px]' : 'mobile:w-full desktop:w-full'}
           onValueChange={(next) => {
             if (readOnly || next === mode) return
             if (next === RETENTION_CUSTOM) {
@@ -53,22 +69,6 @@ export function RetentionRow() {
             }
           }}
         />
-        {mode === RETENTION_CUSTOM ? (
-          <>
-            <NumberField
-              value={value}
-              min={1}
-              max={max}
-              aria-label={`${title} · ${t('retentionCustom')}`}
-              disabled={readOnly}
-              className="mobile:flex-1"
-              onCommit={(next) => {
-                if (!readOnly) setDaemonNumber(KEY, next)
-              }}
-            />
-            <span className="text-sm text-muted-foreground">{t('retentionDaysUnit')}</span>
-          </>
-        ) : null}
       </div>
     </SettingsRow>
   )

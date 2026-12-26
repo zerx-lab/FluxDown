@@ -1,6 +1,6 @@
-// 插件平台登录对话框：一次登录后凭据由引擎保存，后续插件请求自动复用。
+// 详情面板的「登录」分区：一次登录后凭据由引擎保存，后续插件请求自动复用。
 // 流程与 GPUI `plugin_auth.rs` 一致：打开即 status → begin →（二维码挑战每 2s 自动 poll；
-// 其它挑战手动「检查状态」）→ success；已登录可 logout；任何方式关闭都向引擎 cancel 当前会话。
+// 其它挑战手动「检查状态」）→ success；已登录可 logout；面板以任何方式关闭都向引擎 cancel 当前会话。
 
 import { CircleCheck, Clock, Copy } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
@@ -8,7 +8,7 @@ import { useT } from '../../../../i18n'
 import { copyText } from '../../../../lib/copy'
 import { rpc } from '../../../../lib/rpc'
 import type { PluginAuthRequest, PluginAuthResponse, PluginDto } from '../../../../lib/rpc'
-import { Button, Dialog, DialogFooter, FieldError, FormField, Icon, Input, toast } from '../../../../ui'
+import { Button, DialogFooter, FieldError, FormField, Icon, Input, toast } from '../../../../ui'
 import { activeAuthViewOf } from '../../../plugins/contributions'
 import { PluginViewHost } from '../../../plugins/view/PluginViewHost'
 import { encodeQrChallengeImage } from './challengeImage'
@@ -58,7 +58,7 @@ function ChallengeView({ value, type }: { value: string; type: string }) {
         <>
           <div className="whitespace-pre-wrap break-all text-xs text-foreground">{truncateChallengeText(value)}</div>
           {link ? (
-            <a href={link} target="_blank" rel="noopener noreferrer" className="w-fit text-xs text-accent-text hover:underline">
+            <a href={link} target="_blank" rel="noopener noreferrer" className="w-fit max-w-full break-all text-xs text-accent-text hover:underline">
               {link}
             </a>
           ) : null}
@@ -145,7 +145,7 @@ function AuthBody({ plugin, onClose }: { plugin: PluginDto; onClose: () => void 
   const runRef = useRef(run)
   runRef.current = run
 
-  // 打开即查询登录状态；卸载（X / Esc / 遮罩 / 取消按钮）时向引擎释放悬空会话。
+  // 打开即查询登录状态；卸载（面板关闭 / 取消按钮）时向引擎释放悬空会话。
   useEffect(() => {
     alive.current = true
     busyRef.current = false
@@ -208,80 +208,62 @@ function AuthBody({ plugin, onClose }: { plugin: PluginDto; onClose: () => void 
   }
 
   return (
-    <Dialog
-      open
-      onOpenChange={(open) => !open && onClose()}
-      title={t('pluginAuthDialogTitle', { name: plugin.name })}
-      footer={
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose} disabled={busy}>
-            {t('cancel')}
-          </Button>
-          {primary}
-        </DialogFooter>
-      }
-    >
-      <div className="flex w-full flex-col gap-4 py-1">
-        <div className="text-xs text-muted-foreground">{t('pluginAuthDescription')}</div>
-        <FormField label={t('pluginAuthSiteLabel')} htmlFor={siteId}>
-          <Input
-            id={siteId}
-            value={site}
-            disabled={busy}
-            placeholder={t('pluginAuthSitePlaceholder')}
-            onChange={(event) => setSite(event.target.value)}
-            onBlur={querySite}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') querySite()
-            }}
-          />
-        </FormField>
-        <FormField label={t('pluginAuthInputLabel')} htmlFor={inputId}>
-          <Input
-            id={inputId}
-            value={input}
-            disabled={busy}
-            placeholder={t('pluginAuthInputPlaceholder')}
-            onChange={(event) => setInput(event.target.value)}
-          />
-        </FormField>
-        {loggedIn ? (
-          <div className="flex items-start gap-2 text-sm text-foreground">
-            <Icon icon={CircleCheck} className="mt-0.5 text-success" />
-            <span className="min-w-0 flex-1">{t('pluginAuthSuccess')}</span>
-          </div>
-        ) : sessionPending ? (
-          <div className="flex items-start gap-2 text-sm text-foreground">
-            <Icon icon={Clock} className="mt-0.5 text-primary" />
-            <span className="min-w-0 flex-1">{t('pluginAuthPending')}</span>
-          </div>
-        ) : null}
-        {auth.challenge !== null ? <ChallengeView value={auth.challenge} type={auth.challengeType ?? ''} /> : null}
-        {auth.message ? (
-          auth.status === 'error' ? (
-            <FieldError>{auth.message}</FieldError>
-          ) : (
-            <div className="text-sm text-foreground" role="status">{auth.message}</div>
-          )
-        ) : null}
-      </div>
-    </Dialog>
+    <div className="flex w-full flex-col gap-4">
+      <div className="text-xs text-muted-foreground">{t('pluginAuthDescription')}</div>
+      <FormField label={t('pluginAuthSiteLabel')} htmlFor={siteId}>
+        <Input
+          id={siteId}
+          value={site}
+          disabled={busy}
+          placeholder={t('pluginAuthSitePlaceholder')}
+          onChange={(event) => setSite(event.target.value)}
+          onBlur={querySite}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') querySite()
+          }}
+        />
+      </FormField>
+      <FormField label={t('pluginAuthInputLabel')} htmlFor={inputId}>
+        <Input
+          id={inputId}
+          value={input}
+          disabled={busy}
+          placeholder={t('pluginAuthInputPlaceholder')}
+          onChange={(event) => setInput(event.target.value)}
+        />
+      </FormField>
+      {loggedIn ? (
+        <div className="flex items-start gap-2 text-sm text-foreground">
+          <Icon icon={CircleCheck} className="mt-0.5 text-success" />
+          <span className="min-w-0 flex-1">{t('pluginAuthSuccess')}</span>
+        </div>
+      ) : sessionPending ? (
+        <div className="flex items-start gap-2 text-sm text-foreground">
+          <Icon icon={Clock} className="mt-0.5 text-primary" />
+          <span className="min-w-0 flex-1">{t('pluginAuthPending')}</span>
+        </div>
+      ) : null}
+      {auth.challenge !== null ? <ChallengeView value={auth.challenge} type={auth.challengeType ?? ''} /> : null}
+      {auth.message ? (
+        auth.status === 'error' ? (
+          <FieldError>{auth.message}</FieldError>
+        ) : (
+          <div className="text-sm text-foreground" role="status">{auth.message}</div>
+        )
+      ) : null}
+      <DialogFooter>
+        <Button variant="outline" onClick={onClose} disabled={busy}>
+          {t('cancel')}
+        </Button>
+        {primary}
+      </DialogFooter>
+    </div>
   )
 }
 
-/** 插件声明了可运行的登录视图：弹窗只承载该视图（插件自己决定流程与关闭）。 */
-function AuthViewBody({ plugin, view, onClose }: { plugin: PluginDto; view: string; onClose: () => void }) {
-  const t = useT()
-  return (
-    <Dialog open onOpenChange={(open) => !open && onClose()} title={t('pluginAuthDialogTitle', { name: plugin.name })}>
-      <PluginViewHost identity={plugin.identity} view={view} onClose={onClose} />
-    </Dialog>
-  )
-}
-
-export function PluginAuthDialog({ plugin, onClose }: { plugin: PluginDto | null; onClose: () => void }) {
-  if (!plugin) return null
+/** 插件声明了可运行的登录视图时只承载该视图（插件自己决定流程与关闭），否则走固定登录流程。 */
+export function PluginAuthSection({ plugin, onClose }: { plugin: PluginDto; onClose: () => void }) {
   const authView = activeAuthViewOf(plugin)
-  if (authView) return <AuthViewBody key={plugin.identity} plugin={plugin} view={authView.id} onClose={onClose} />
-  return <AuthBody key={plugin.identity} plugin={plugin} onClose={onClose} />
+  if (authView) return <PluginViewHost identity={plugin.identity} view={authView.id} onClose={onClose} />
+  return <AuthBody plugin={plugin} onClose={onClose} />
 }

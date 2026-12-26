@@ -6,6 +6,7 @@ import {
   DropdownField,
   NumberField,
   SettingsRow,
+  WIDTH_CONTROL,
   settingText,
   setDaemonNumber,
   useDaemonNumber,
@@ -34,13 +35,26 @@ export function AutoCountRow({
   const auto = value === 0
   return (
     <SettingsRow {...text} footer={footer?.(value)} syncKey={daemonSyncKey(configKey)}>
-      <div className="flex w-full flex-wrap items-center gap-2 desktop:w-auto desktop:justify-end">
+      <div className={`flex items-center gap-1 ${WIDTH_CONTROL}`}>
+        {!auto ? (
+          <NumberField
+            value={value}
+            min={1}
+            {...(field?.max !== undefined ? { max: field.max } : {})}
+            aria-label={`${title} · ${t('customThreads')}`}
+            disabled={readOnly}
+            className="animate-fx-fade min-w-0 flex-1 mobile:w-auto desktop:w-auto"
+            onCommit={(next) => {
+              if (!readOnly) setDaemonNumber(configKey, next)
+            }}
+          />
+        ) : null}
         <DropdownField
           value={auto ? 'auto' : 'custom'}
           options={[{ value: 'auto', label: t('auto') }, { value: 'custom', label: t('customThreads') }]}
           aria-label={title}
           disabled={readOnly}
-          className="mobile:flex-1"
+          className={auto ? 'mobile:w-full desktop:w-full' : 'shrink-0 mobile:w-28 desktop:w-[92px]'}
           onValueChange={(mode) => {
             if (readOnly || (mode === 'auto') === auto) return
             if (mode === 'auto') {
@@ -51,19 +65,6 @@ export function AutoCountRow({
             }
           }}
         />
-        {!auto ? (
-          <NumberField
-            value={value}
-            min={1}
-            {...(field?.max !== undefined ? { max: field.max } : {})}
-            aria-label={`${title} · ${t('customThreads')}`}
-            disabled={readOnly}
-            className="mobile:flex-1"
-            onCommit={(next) => {
-              if (!readOnly) setDaemonNumber(configKey, next)
-            }}
-          />
-        ) : null}
       </div>
     </SettingsRow>
   )

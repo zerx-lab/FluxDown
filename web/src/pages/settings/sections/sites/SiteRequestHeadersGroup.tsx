@@ -1,3 +1,6 @@
+// 附加请求头（crates/settings/src/sections/site_request_headers.rs）：按来源的规则列表；「添加规则」在页标题右侧。
+
+import { Code } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useT } from '../../../../i18n'
 import { useConfigValue } from '../../../../lib/rpc'
@@ -10,14 +13,34 @@ import {
 } from '../../../../lib/siteRequestHeaders'
 import { patchSiteRequestHeaders } from '../../../../lib/siteRequestHeadersWriter'
 import type { SiteRequestHeadersRule } from '../../../../lib/siteRequestHeaders'
-import { Button, ConfirmFooter, Dialog, FieldError, FormField, Input, Textarea, confirmDialog, toast } from '../../../../ui'
+import { Button, ConfirmFooter, Dialog, EmptyState, FieldError, FormField, Input, Textarea, confirmDialog, toast } from '../../../../ui'
 import { SettingsCustomRow, SettingsSection } from '../../kit'
+
+function useRules() {
+  const raw = useConfigValue(SITE_REQUEST_HEADERS_KEY)
+  const list = useMemo(() => parseSiteRequestHeaders(raw), [raw])
+  return { raw, list }
+}
+
+/** 页标题右侧的「添加规则」。 */
+export function AddSiteHeadersRuleButton({ disabled }: { disabled: boolean }) {
+  const t = useT()
+  const { list } = useRules()
+  const [adding, setAdding] = useState(false)
+  return (
+    <>
+      <Button variant="primary" disabled={disabled || !list} onClick={() => setAdding(true)}>
+        {t('proxyRulesAdd')}
+      </Button>
+      {adding ? <RuleDialog rule={null} disabled={disabled || !list} onClose={() => setAdding(false)} /> : null}
+    </>
+  )
+}
 
 export function SiteRequestHeadersGroup({ disabled }: { disabled: boolean }) {
   const t = useT()
-  const raw = useConfigValue(SITE_REQUEST_HEADERS_KEY)
-  const list = useMemo(() => parseSiteRequestHeaders(raw), [raw])
-  const [editor, setEditor] = useState<{ rule: SiteRequestHeadersRule | null } | null>(null)
+  const { raw, list } = useRules()
+  const [editing, setEditing] = useState<SiteRequestHeadersRule | null>(null)
   const [deleting, setDeleting] = useState(false)
   if (raw === undefined) return null
 
@@ -38,28 +61,30 @@ export function SiteRequestHeadersGroup({ disabled }: { disabled: boolean }) {
 
   return (
     <SettingsSection subtitle={t('setSubSiteHeadersNote')}>
-      <SettingsCustomRow className="flex flex-col gap-1 px-4 py-2">
-        {list?.length === 0 ? <div className="py-1 text-xs text-muted-foreground">{t('setRulesEmpty')} · {t('setSiteHeadersEmptyDesc')}</div> : null}
-        {list ? list.map((rule) => (
-          <div key={rule.origin} className="flex flex-wrap items-center gap-2 py-1">
-            <span className="min-w-0 flex-1 truncate font-mono text-sm" title={rule.origin}>{rule.origin}</span>
-            <div className="flex shrink-0 gap-1">
-              <Button variant="ghost" disabled={disabled || deleting} onClick={() => setEditor({ rule })}>
-                {t('menuEdit')}
-              </Button>
-              <Button variant="ghost" className="text-destructive" disabled={disabled || deleting} onClick={() => void remove(rule)}>
-                {t('delete')}
-              </Button>
-            </div>
-          </div>
-        )) : <FieldError>{t('siteRequestHeadersInvalid')}</FieldError>}
-        <div className="flex justify-end py-1">
-          <Button variant="primary" disabled={disabled || deleting || !list} onClick={() => setEditor({ rule: null })}>
-            {t('siteRequestHeadersAdd')}
-          </Button>
-        </div>
+      <SettingsCustomRow>
+        {!list ? (
+          <FieldError>{t('siteRequestHeadersInvalid')}</FieldError>
+        ) : list.length === 0 ? (
+          <EmptyState icon={Code} title={t('setRulesEmpty')} description={t('setSiteHeadersEmptyDesc')} />
+        ) : (
+          <ul className="flex flex-col [&>*+*]:border-t [&>*+*]:border-hairline">
+            {list.map((rule) => (
+              <li key={rule.origin} className="flex flex-wrap items-center gap-2 py-1">
+                <span className="min-w-0 flex-1 basis-40 truncate font-mono text-sm" title={rule.origin}>{rule.origin}</span>
+                <div className="ml-auto flex shrink-0 gap-1">
+                  <Button variant="ghost" disabled={disabled || deleting} onClick={() => setEditing(rule)}>
+                    {t('menuEdit')}
+                  </Button>
+                  <Button variant="ghost" className="text-destructive" disabled={disabled || deleting} onClick={() => void remove(rule)}>
+                    {t('delete')}
+                  </Button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
       </SettingsCustomRow>
-      {editor ? <RuleDialog rule={editor.rule} disabled={disabled || !list} onClose={() => setEditor(null)} /> : null}
+      {editing ? <RuleDialog rule={editing} disabled={disabled || !list} onClose={() => setEditing(null)} /> : null}
     </SettingsSection>
   )
 }

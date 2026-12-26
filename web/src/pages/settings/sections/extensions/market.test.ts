@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import type { MarketEntryDto, PluginDto } from '../../../../lib/rpc/protocol'
 import {
   MARKET_MAX_AGE_MS,
+  availableUpdate,
   beginPrivateLoad,
   failedPrivateLoad,
   installedVersionYanked,
@@ -52,6 +53,15 @@ describe('market logic', () => {
     expect(versionNewer('v1.10.0', '1.9.9')).toBe(true)
     expect(versionNewer('1.0.0-rc.1', '1.0.0')).toBe(false)
     expect(versionNewer('abc', '1.0.0')).toBe(false)
+  })
+
+  test('availableUpdate：专属插件只看专属目录，公开安装只看公开目录', () => {
+    const publicNewer = entry('a', '2.0.0', 2)
+    const privateNewer = privateEntry('a', '1.5.0', 3)
+    expect(availableUpdate(pluginFrom('a', '1.0.0', 'private'), publicNewer, undefined)).toBeUndefined()
+    expect(availableUpdate(pluginFrom('a', '1.0.0', 'private'), publicNewer, privateNewer)).toBe(privateNewer)
+    expect(availableUpdate(pluginFrom('a', '1.0.0', 'market'), undefined, privateNewer)).toBeUndefined()
+    expect(availableUpdate(pluginFrom('a', '1.0.0', 'market'), publicNewer, privateNewer)).toBe(publicNewer)
   })
 
   test('marketAction', () => {

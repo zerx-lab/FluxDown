@@ -43,3 +43,28 @@ export function effectiveUnit(bytes: number, chosen: RateUnit | null): RateUnit 
 export function switchTarget(bytes: number, from: RateUnit, to: RateUnit): number {
   return toBytes(toDisplay(bytes, from), to)
 }
+
+// ── 限速滑杆（GPUI rate_limit.rs `slider`）：对数刻度，最右端为不限 ──
+
+/** 滑杆左端的速率（KB/s）；有限速率占前 96%，共翻 11 倍。 */
+const SLIDER_MIN_KB = 64
+const SLIDER_OCTAVES = 11
+const SLIDER_SPAN = 96
+
+/** 滑杆下方的刻度（字节/秒）。 */
+export const SLIDER_TICKS: readonly number[] = [64, 1024, 10 * 1024, 50 * 1024].map((kb) => kb * RATE_UNIT_FACTOR.kb)
+
+/** 速率在滑杆上的位置（0..=100）；超出上限的速率停在有限段末端。 */
+export function sliderPosition(bytes: number): number {
+  if (bytes <= 0) return 100
+  const position = (Math.log2(bytes / RATE_UNIT_FACTOR.kb / SLIDER_MIN_KB) / SLIDER_OCTAVES) * SLIDER_SPAN
+  return Math.min(SLIDER_SPAN, Math.max(0, position))
+}
+
+/** 滑杆位置对应的速率，取整到好读的数字；越过有限段即不限（0）。 */
+export function sliderBytes(position: number): number {
+  if (position > SLIDER_SPAN + 1) return 0
+  const kb = SLIDER_MIN_KB * 2 ** ((position / SLIDER_SPAN) * SLIDER_OCTAVES)
+  const step = kb < 1024 ? 64 : kb < 10 * 1024 ? 512 : 5 * 1024
+  return Math.round(kb / step) * step * RATE_UNIT_FACTOR.kb
+}

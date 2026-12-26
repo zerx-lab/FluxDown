@@ -1,8 +1,9 @@
-// 站点代理规则分组（crates/settings/src/sections/proxy_rules.rs）。
-// 排序：GPUI 用拖拽抓手；Web 用上移 / 下移按钮（键盘 / 触屏都可用）。
+// 「按网站设置」子页（crates/settings/src/sections/proxy_rules.rs）：规则列表（含作用范围）与网址查询；
+// 「添加规则」在页标题右侧。排序：GPUI 用拖拽抓手；Web 用上移 / 下移按钮（键盘 / 触屏都可用）。
 
 import { ArrowDown, ArrowUp, Ellipsis, Network } from 'lucide-react'
 import { useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { useT } from '../../../../i18n'
 import { cn } from '../../../../lib/cn'
 import { rpc } from '../../../../lib/rpc'
@@ -39,10 +40,29 @@ const ACTION_LABEL = {
 
 type RouteOutcome = { stamp: string; response: ProxyRouteResponse } | { stamp: string; error: string }
 
-interface EditorState {
-  /** 递增：强制对话框重挂载以重置草稿。 */
-  serial: number
-  existing: ProxyRule | null
+/** 页标题右侧的「添加规则」。 */
+export function AddProxyRuleButton() {
+  const t = useT()
+  const ready = useDaemonReady()
+  const raw = useDaemonValue('proxy_rules')
+  const [adding, setAdding] = useState(false)
+  return (
+    <>
+      <Button variant="primary" disabled={!ready} onClick={() => setAdding(true)}>
+        {t('proxyRulesAdd')}
+      </Button>
+      {adding ? <ProxyRuleDialog existing={null} list={parseProxyRules(raw)} onClose={() => setAdding(false)} /> : null}
+    </>
+  )
+}
+
+/** 行内小标签。 */
+function Tag({ tone, className, children }: { tone?: 'warning'; className?: string; children: ReactNode }) {
+  return (
+    <Badge {...(tone ? { tone } : {})} className={cn('shrink-0 rounded-sm', className)}>
+      {children}
+    </Badge>
+  )
 }
 
 /** 把端点切出来用等宽字体显示。 */
@@ -96,23 +116,25 @@ function RuleRow({
   ]
 
   return (
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md px-2 py-1.5 hover:bg-row-hover">
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md px-2 py-1 hover:bg-row-hover">
       <Tooltip content={t('proxyRuleOrder', { index: index + 1 })}>
-        <Badge className="shrink-0 font-mono tabular-nums">{index + 1}</Badge>
+        <span className="min-w-6 shrink-0 text-center font-mono text-xs tabular-nums text-text-tertiary">{index + 1}</span>
       </Tooltip>
       <Switch checked={rule.enabled} disabled={disabled} aria-label={t('proxyRuleEnabled')} onCheckedChange={onToggle} />
       <div className="flex min-w-0 flex-1 basis-40 flex-col gap-0.5">
         <div className={cn('truncate text-sm', rule.enabled ? 'text-foreground' : 'text-text-tertiary')}>{title}</div>
         <div className={cn('flex min-w-0 items-center gap-2 text-xs', rule.enabled ? 'text-muted-foreground' : 'text-text-tertiary')}>
-          <Badge className="shrink-0">{t(rule.match === 'regex' ? 'proxyRuleMatchRegexShort' : 'proxyRuleMatchDomain')}</Badge>
+          <Tag>{t(rule.match === 'regex' ? 'proxyRuleMatchRegexShort' : 'proxyRuleMatchDomain')}</Tag>
           <span className="min-w-0 truncate font-mono">{rule.pattern}</span>
         </div>
       </div>
-      <div className="flex shrink-0 items-center gap-1">
-        <Badge tone={rule.action === 'direct' ? 'neutral' : 'accent'} className="max-w-48 truncate">
-          {actionLabel}
-        </Badge>
-        {rule.action === 'manual' && manualMissing ? <Badge tone="warning">{t('proxyNotConfigured')}</Badge> : null}
+      <div className="flex min-w-0 items-center gap-1">
+        <Tag className={cn('max-w-48 truncate', rule.action !== 'direct' && 'border border-primary bg-transparent text-primary')}>{actionLabel}</Tag>
+        {rule.action === 'manual' && manualMissing ? (
+          <Tag tone="warning" className="border border-warning bg-transparent">
+            {t('proxyNotConfigured')}
+          </Tag>
+        ) : null}
         {mobile ? (
           <ActionMenu
             title={title}
@@ -160,8 +182,7 @@ export function ProxyRulesGroup() {
   const list = useMemo(() => parseProxyRules(raw), [raw])
   const manualMissing = manualEndpoint(proxyType, proxyHost, proxyPort) === ''
 
-  const [editor, setEditor] = useState<EditorState | null>(null)
-  const serial = useRef(0)
+  const [editing, setEditing] = useState<ProxyRule | null>(null)
   const [url, setUrl] = useState('')
   const [busy, setBusy] = useState(false)
   const [outcome, setOutcome] = useState<RouteOutcome | null>(null)
@@ -173,11 +194,6 @@ export function ProxyRulesGroup() {
     } catch (error) {
       toast.error(rpcErrorText(error, t))
     }
-  }
-
-  const openEditor = (existing: ProxyRule | null) => {
-    serial.current += 1
-    setEditor({ serial: serial.current, existing })
   }
 
   const confirmDelete = async (rule: ProxyRule) => {
@@ -216,11 +232,11 @@ export function ProxyRulesGroup() {
   const result = shown ? (
     <div className="flex flex-col gap-0.5 text-xs" aria-live="polite">
       {'error' in shown ? (
-        <div className="text-destructive">{shown.error}</div>
+        <div className="text-warning">{shown.error}</div>
       ) : lines ? (
         <>
           {lines.title ? (
-            <div className={lines.title.tone === 'accent' ? 'text-accent-text' : 'text-foreground'}>{lines.title.text}</div>
+            <div className={lines.title.tone === 'accent' ? 'text-accent-text' : 'text-muted-foreground'}>{lines.title.text}</div>
           ) : null}
           <div className={lines.detail.tone === 'warning' ? 'text-warning' : 'text-muted-foreground'}>
             <WithEndpoint text={lines.detail.text} endpoint={endpoint} />
@@ -228,12 +244,12 @@ export function ProxyRulesGroup() {
         </>
       ) : null}
     </div>
-  ) : undefined
+  ) : null
 
   return (
     <>
       <SettingsSection subtitle={t('setSubProxyRulesNote')}>
-        <SettingsCustomRow className="flex flex-col gap-1 px-2 py-2">
+        <SettingsCustomRow className="flex flex-col gap-0.5 px-2 py-2">
           {list.length === 0 ? (
             <EmptyState icon={Network} title={t('setRulesEmpty')} description={t('proxyRulesEmptyDesc')} />
           ) : (
@@ -246,54 +262,46 @@ export function ProxyRulesGroup() {
                 manualMissing={manualMissing}
                 disabled={disabled}
                 onMove={(delta) => void write(() => moveRule(rule.id, delta))}
-                onEdit={() => openEditor(rule)}
+                onEdit={() => setEditing(rule)}
                 onDelete={() => void confirmDelete(rule)}
                 onToggle={(enabled) => void write(() => setRuleEnabled(rule.id, enabled))}
               />
             ))
           )}
-          <div className="flex flex-wrap justify-end gap-2 px-2 pt-2 narrow:[&>*]:flex-1">
-            <Button variant="primary" disabled={disabled} onClick={() => openEditor(null)}>
-              {t('proxyRulesAdd')}
-            </Button>
-          </div>
         </SettingsCustomRow>
         <InfoLine text={t('proxyRulesScope')} />
       </SettingsSection>
       <SettingsSection>
-        <SettingsRow
-          {...settingText(t, 'ProxyRouteTest')}
-          vertical
-          {...(result ? { footer: <div className="px-4 pb-3">{result}</div> } : {})}
-        >
-          <InputWithAction
-            input={
-              <Input
-                value={url}
-                inputMode="url"
-                autoCapitalize="off"
-                autoCorrect="off"
-                spellCheck={false}
-                aria-label={t('setProxyRouteTest')}
-                placeholder={t('proxyRouteUrlPlaceholder')}
-                disabled={disabled}
-                onChange={(event) => setUrl(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter') void check()
-                }}
-              />
-            }
-            action={
-              <Button loading={busy} disabled={!canCheck} onClick={() => void check()}>
-                {t(busy ? 'proxyRouteChecking' : 'setActionTest')}
-              </Button>
-            }
-          />
+        <SettingsRow {...settingText(t, 'ProxyRouteTest')} vertical>
+          <div className="flex flex-col gap-2">
+            <InputWithAction
+              input={
+                <Input
+                  value={url}
+                  inputMode="url"
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  aria-label={t('setProxyRouteTest')}
+                  placeholder={t('proxyRouteUrlPlaceholder')}
+                  disabled={disabled}
+                  onChange={(event) => setUrl(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') void check()
+                  }}
+                />
+              }
+              action={
+                <Button loading={busy} disabled={!canCheck} onClick={() => void check()}>
+                  {t(busy ? 'proxyRouteChecking' : 'setActionTest')}
+                </Button>
+              }
+            />
+            {result}
+          </div>
         </SettingsRow>
       </SettingsSection>
-      {editor ? (
-        <ProxyRuleDialog key={editor.serial} existing={editor.existing} list={list} onClose={() => setEditor(null)} />
-      ) : null}
+      {editing ? <ProxyRuleDialog existing={editing} list={list} onClose={() => setEditing(null)} /> : null}
     </>
   )
 }

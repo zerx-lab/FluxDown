@@ -10,7 +10,7 @@ interface OriginalRule {
   line: string
 }
 
-interface CaptureDeviceRule extends OriginalRule {
+export interface CaptureDeviceRule extends OriginalRule {
   extension: string
   target: string
 }

@@ -1,22 +1,26 @@
-// 单个插件的设置对话框：按 widget 类型分发输入控件，提交前做
-// required / number / min-max / select 前置校验，全部通过才发起 `daemon.plugin.updateSettings`
-// （`pattern` 由 daemon 侧校验，失败时按 error.field 标红对应字段）。
-// folder 控件在 Web 没有本机目录选择器，退化为普通路径输入（路径在服务端主机上）。
+// 详情面板的「设置」分区（对应 GPUI `components/plugin_settings.rs`）：插件设置视图与 manifest 基础设置表单。
+// 按 widget 类型分发输入控件，提交前做 required / number / min-max / select 前置校验，全部通过才发起
+// `daemon.plugin.updateSettings`（`pattern` 由 daemon 侧校验，失败时按 error.field 标红对应字段）。
+// folder 控件在 Web 没有本机目录选择器，退化为普通路径输入（路径在服务端主机上）。保存按钮在面板底栏。
 
 import { Copy, Eye, EyeOff } from 'lucide-react'
 import { useId, useState } from 'react'
 import type { ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { useI18n, useT } from '../../../../i18n'
 import type { TFunction } from '../../../../i18n'
 import { copyText } from '../../../../lib/copy'
 import { RpcError, rpc } from '../../../../lib/rpc'
 import type { PluginDto, SettingFieldDto } from '../../../../lib/rpc'
-import { Button, Dialog, DialogFooter, FieldError, FormField, Icon, Input, OptionGroup, OptionRow, SegmentedTabs, Select, Switch, Textarea, toast } from '../../../../ui'
+import { Button, FieldError, FormField, Icon, Input, OptionGroup, OptionRow, SegmentedTabs, Select, Switch, Textarea, toast } from '../../../../ui'
 import { activeSettingsViewOf } from '../../../plugins/contributions'
 import { PluginViewHost } from '../../../plugins/view/PluginViewHost'
 import { extensionErrorText } from './errors'
 import { initialFieldValue, localizedSettingField, rangeHint, validateField } from './logic'
 import type { FieldError as FieldErrorInfo } from './logic'
+
+/** 插件视图与基础设置并存时的分段。 */
+export type SettingsSubTab = 'view' | 'basic'
 
 function fieldErrorText(t: TFunction, error: FieldErrorInfo): string {
   switch (error.kind) {
@@ -125,7 +129,17 @@ function FieldControl({ id, field, value, invalid, disabled, onChange }: Control
   }
 }
 
-function SettingsBody({ plugin, onClose }: { plugin: PluginDto; onClose: () => void }) {
+/** 基础设置表单。表单只在挂载时按当时的设置值建立（GPUI 同样在打开瞬间建表单，之后快照更新不覆盖用户输入）。 */
+function SettingsForm({
+  plugin,
+  footer,
+  onSavingChange,
+}: {
+  plugin: PluginDto
+  /** 面板底栏挂载点；null = 当前不展示保存按钮。 */
+  footer: HTMLElement | null
+  onSavingChange: (saving: boolean) => void
+}) {
   const { locale } = useI18n()
   const t = useT()
   const baseId = useId()
@@ -135,11 +149,6 @@ function SettingsBody({ plugin, onClose }: { plugin: PluginDto; onClose: () => v
   const [errors, setErrors] = useState<Record<string, FieldErrorInfo>>({})
   const [serverError, setServerError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
-  // 插件的设置视图（可移植实现）：有则以分段标签与「基础设置」表单并列。
-  const settingsView = activeSettingsViewOf(plugin)
-  const hasBasic = plugin.settings.length > 0
-  const [tab, setTab] = useState<'view' | 'basic'>(settingsView ? 'view' : 'basic')
-  const activeTab = settingsView && hasBasic ? tab : settingsView ? 'view' : 'basic'
 
   const setValue = (key: string, value: string) => {
     setValues((current) => ({ ...current, [key]: value }))
@@ -161,9 +170,10 @@ function SettingsBody({ plugin, onClose }: { plugin: PluginDto; onClose: () => v
     setErrors(nextErrors)
     if (Object.keys(nextErrors).length > 0) return
     setSaving(true)
+    onSavingChange(true)
     try {
       await rpc.daemon.plugin.updateSettings({ identity: plugin.identity, entries: values })
-      onClose()
+      toast.success(t('pluginSettingsSavedToast'))
     } catch (error) {
       const message = extensionErrorText(t, error)
       setServerError(t('pluginSettingsSaveFailed', { message }))
@@ -171,7 +181,9 @@ function SettingsBody({ plugin, onClose }: { plugin: PluginDto; onClose: () => v
       if (field && plugin.settings.some((known) => known.key === field)) {
         setErrors({ [field]: { kind: 'server', message } })
       }
+    } finally {
       setSaving(false)
+      onSavingChange(false)
     }
   }
 
@@ -238,60 +250,69 @@ function SettingsBody({ plugin, onClose }: { plugin: PluginDto; onClose: () => v
   flushToggles()
 
   return (
-    <Dialog
-      open
-      onOpenChange={(open) => !open && !saving && onClose()}
-      modalLocked={saving}
-      title={t('pluginSettingsDialogTitle', { name: plugin.name })}
-      size={activeTab === 'view' ? 'lg' : undefined}
-      footer={
-        activeTab === 'view' ? (
-          <DialogFooter>
-            <Button variant="outline" onClick={onClose}>
-              {t('close')}
-            </Button>
-          </DialogFooter>
-        ) : (
-          <DialogFooter>
-            <Button variant="outline" onClick={onClose} disabled={saving}>
-              {t('cancel')}
-            </Button>
-            <Button variant="primary" onClick={() => void submit()} loading={saving}>
-              {saving ? t('pluginSettingsSaving') : t('pluginSettingsSaveButton')}
-            </Button>
-          </DialogFooter>
-        )
-      }
-    >
-      {settingsView && hasBasic ? (
-        <div className="flex pb-2">
-          <SegmentedTabs
-            items={[
-              { value: 'view' as const, label: t('pluginSettingsViewTab') },
-              { value: 'basic' as const, label: t('pluginSettingsBasicTab') },
-            ]}
-            value={activeTab}
-            onValueChange={setTab}
-          />
+    <div className="flex w-full flex-col gap-4">
+      {serverError ? (
+        <div role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          {serverError}
         </div>
       ) : null}
-      {settingsView && activeTab === 'view' ? <PluginViewHost identity={plugin.identity} view={settingsView.id} onClose={onClose} /> : null}
-      <div className={activeTab === 'basic' ? 'flex w-full flex-col gap-4 py-1' : 'hidden'}>
-        {serverError ? (
-          <div role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
-            {serverError}
-          </div>
-        ) : null}
-        {blocks}
-      </div>
-    </Dialog>
+      {blocks}
+      {footer
+        ? createPortal(
+            <Button variant="primary" onClick={() => void submit()} loading={saving}>
+              {saving ? t('pluginSettingsSaving') : t('pluginSettingsSaveButton')}
+            </Button>,
+            footer,
+          )
+        : null}
+    </div>
   )
 }
 
-/**
- * `plugin` 取最新快照，但表单只在挂载时按当时的设置值建立（GPUI 同样在打开瞬间建表单，之后快照更新不覆盖用户
- * 输入）。插件包被替换（更新 / dev 重载，`packageRevision` 变化）后设置声明可能已变，按新声明重建表单。
- */
-export function PluginSettingsDialog({ plugin, onClose }: { plugin: PluginDto | null; onClose: () => void }) {
-  return plugin ? <SettingsBody key={`${plugin.identity}#${plugin.packageRevision ?? 0}`} plugin={plugin} onClose={onClose} /> : null
+export function PluginSettingsSection({
+  plugin,
+  subTab,
+  onSubTabChange,
+  footer,
+  onSavingChange,
+  onClose,
+}: {
+  plugin: PluginDto
+  subTab: SettingsSubTab
+  onSubTabChange: (tab: SettingsSubTab) => void
+  footer: HTMLElement | null
+  onSavingChange: (saving: boolean) => void
+  onClose: () => void
+}) {
+  const t = useT()
+  const settingsView = activeSettingsViewOf(plugin)
+  const hasBasic = plugin.settings.length > 0
+  const active = settingsView && hasBasic ? subTab : settingsView ? 'view' : 'basic'
+  return (
+    <div className="flex w-full flex-col gap-3">
+      {settingsView && hasBasic ? (
+        <SegmentedTabs
+          className="self-start"
+          items={[
+            { value: 'view' as const, label: t('pluginSettingsViewTab') },
+            { value: 'basic' as const, label: t('pluginSettingsBasicTab') },
+          ]}
+          value={active}
+          onValueChange={onSubTabChange}
+        />
+      ) : null}
+      {settingsView && active === 'view' ? <PluginViewHost identity={plugin.identity} view={settingsView.id} onClose={onClose} /> : null}
+      {hasBasic ? (
+        <div hidden={active !== 'basic'}>
+          {/* 插件包被替换（更新 / dev 重载，`packageRevision` 变化）后设置声明可能已变，按新声明重建表单。 */}
+          <SettingsForm
+            key={plugin.packageRevision ?? 0}
+            plugin={plugin}
+            footer={active === 'basic' ? footer : null}
+            onSavingChange={onSavingChange}
+          />
+        </div>
+      ) : null}
+    </div>
+  )
 }

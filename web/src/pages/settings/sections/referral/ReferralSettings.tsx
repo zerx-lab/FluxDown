@@ -51,7 +51,7 @@ export function ReferralPanel() {
   }
 
   return (
-    <>
+    <div className="flex flex-col gap-4">
       <SegmentedTabs<ReferralTab>
         className="self-start"
         value={tab}
@@ -65,6 +65,6 @@ export function ReferralPanel() {
       {tab === 'intro' ? gated((summary) => <IntroTab summary={summary} />) : null}
       {tab === 'codes' ? gated((summary) => <CodesTab summary={summary} disabled={disabled} />) : null}
       {tab === 'records' ? <RecordsTab /> : null}
-    </>
+    </div>
   )
 }

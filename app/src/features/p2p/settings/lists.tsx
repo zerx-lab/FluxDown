@@ -62,7 +62,7 @@ const WRITERS = new Map(
   Object.entries(LISTS).map(([name, { format }]) => [
     name,
     (deps: ConfigListDeps): ConfigListPatcher<string> =>
-      createConfigListPatcher(deps, name, (raw) => listEntries(format as ListFormat, raw ?? ""), (list) => listToStored(format as ListFormat, list), daemonSyncKey(name)),
+      createConfigListPatcher(deps, name, (raw) => listEntries(format as ListFormat, raw ?? ""), (list) => listToStored(format as ListFormat, list.join("\n")), daemonSyncKey(name)),
   ]),
 );
 

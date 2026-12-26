@@ -1,14 +1,17 @@
-// 已配对设备（局域网直连）：列表 + 在线探测 + 重命名 + 解除配对 + 添加设备入口。
+// 已配对设备（局域网直连）：列表 + 在线探测 + 重命名 + 解除配对；未登录时同时放「添加设备」入口。
 
-import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { Pencil } from 'lucide-react'
 import { useState } from 'react'
 import { useT } from '../../../../i18n'
 import type { TFunction } from '../../../../i18n'
 import { rpc, useAgent } from '../../../../lib/rpc'
 import type { CloudDevice, LinkDeviceInfo } from '../../../../lib/rpc'
-import { Badge, Button, Card, ConfirmFooter, Dialog, FieldError, FieldHint, Form, FormField, Icon, Input, confirmDialog, toast } from '../../../../ui'
+import { Badge, Button, ConfirmFooter, Dialog, FieldError, FieldHint, Form, FormField, Icon, Input, confirmDialog, toast } from '../../../../ui'
+import { SettingsCustomRow, SettingsSection } from '../../kit'
 import { AddDeviceDialog } from './AddDeviceDialog'
+import { platformText } from './deviceList'
 import { accountErrorKey } from './errorText'
+import { EmptyRow, PresenceDot } from './parts'
 
 const NO_CLOUD: readonly CloudDevice[] = []
 
@@ -73,43 +76,42 @@ export async function confirmRemoveLinkDevice(t: TFunction, device: LinkDeviceIn
 function PairedRow({ device, disabled, sameAccount }: { device: LinkDeviceInfo; disabled: boolean; sameAccount: boolean }) {
   const t = useT()
   const [renaming, setRenaming] = useState(false)
-  const seen = device.lastSeenAt > 0 ? new Date(device.lastSeenAt * (device.lastSeenAt < 1e12 ? 1000 : 1)).toLocaleString() : ''
-  const meta = [device.platform, device.defaultSaveDir, seen].filter((part): part is string => Boolean(part)).join(' · ')
+  const status = device.revoked ? 'linkedDeviceRevokedDesc' : disabled ? 'devicePresenceUnknown' : device.online ? 'deviceOnline' : 'deviceOffline'
+  const meta = [t(status), platformText(t, device.platform), device.appVersion].filter((part): part is string => Boolean(part)).join(' · ')
 
   return (
-    <div className="flex items-center gap-2 px-3 py-2 coarse:min-h-touch">
-      <span className={`size-2 shrink-0 rounded-full ${!disabled && !device.revoked && device.online ? 'bg-success' : 'bg-text-tertiary/50'}`} aria-hidden />
+    <SettingsCustomRow className="flex items-center gap-2 py-2 coarse:min-h-touch">
+      <PresenceDot online={!disabled && !device.revoked && device.online} />
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <span className="min-w-0 truncate text-sm font-medium text-foreground">{device.name}</span>
-          <Badge>{t('deviceLocalTag')}</Badge>
-          {device.revoked ? <Badge>{t('linkedDeviceRevokedTag')}</Badge> : null}
-          {sameAccount && !device.revoked ? <Badge>{t('linkedDeviceSameAccountTag')}</Badge> : null}
-          {device.grantsControl && !device.revoked ? <Badge>{t('linkControlGrantedTag')}</Badge> : null}
-          {device.revoked ? null : (
-            <span className="text-xs text-muted-foreground">{t(disabled ? 'devicePresenceUnknown' : device.online ? 'deviceOnline' : 'deviceOffline')}</span>
-          )}
+          {device.revoked ? <Badge tone="accent">{t('linkedDeviceRevokedTag')}</Badge> : null}
+          {sameAccount ? <Badge tone="accent">{t('linkedDeviceSameAccountTag')}</Badge> : null}
+          {device.grantsControl && !device.revoked ? <Badge tone="accent">{t('linkControlGrantedTag')}</Badge> : null}
         </div>
-        {device.revoked ? <div className="truncate text-xs text-muted-foreground">{t('linkedDeviceRevokedDesc')}</div> : null}
-        {meta ? <div className="truncate text-xs text-muted-foreground">{meta}</div> : null}
+        <div className="truncate text-xs text-muted-foreground" title={meta}>{meta}</div>
       </div>
-      {device.revoked ? null : (
-        <Button variant="ghost" iconOnly aria-label={t('linkedDeviceRename')} title={t('linkedDeviceRename')} className="text-muted-foreground" disabled={disabled} onClick={() => setRenaming(true)}>
-          <Icon icon={Pencil} size="md" />
+      <div className="flex shrink-0 items-center gap-1">
+        {device.revoked ? null : (
+          <Button variant="ghost" iconOnly aria-label={t('linkedDeviceRename')} title={t('linkedDeviceRename')} className="text-muted-foreground hover:text-foreground" disabled={disabled} onClick={() => setRenaming(true)}>
+            <Icon icon={Pencil} size="md" />
+          </Button>
+        )}
+        <Button disabled={disabled} onClick={() => void confirmRemoveLinkDevice(t, device)}>
+          {t('linkedDeviceRemove')}
         </Button>
-      )}
-      <Button variant="ghost" iconOnly aria-label={t('linkedDeviceRemove')} title={t('linkedDeviceRemove')} className="text-muted-foreground hover:text-destructive" disabled={disabled} onClick={() => void confirmRemoveLinkDevice(t, device)}>
-        <Icon icon={Trash2} size="md" />
-      </Button>
+      </div>
       {renaming ? <RenameLinkDialog device={device} onClose={() => setRenaming(false)} /> : null}
-    </div>
+    </SettingsCustomRow>
   )
 }
 
 export function PairedDevicesCard({ devices, disabled }: { devices: readonly LinkDeviceInfo[]; disabled: boolean }) {
   const cloudDevices = useAgent((snapshot) => snapshot.cloudDevices, NO_CLOUD)
   const cloudIds = new Set(cloudDevices.map((device) => device.deviceId))
+  const loggedIn = useAgent((snapshot) => snapshot.session, null) !== null
   const t = useT()
+  const sorted = [...devices].sort((a, b) => Number(b.online) - Number(a.online) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
   const [adding, setAdding] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
 
@@ -126,31 +128,29 @@ export function PairedDevicesCard({ devices, disabled }: { devices: readonly Lin
   }
 
   return (
-    <section className="flex flex-col gap-2">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-col gap-0.5">
-          <div className="text-sm font-medium text-foreground">{t('linkedDevicesTitle')}</div>
-          <div className="text-xs text-muted-foreground">{t('linkedDevicesDesc')}</div>
-        </div>
-        <div className="flex shrink-0 gap-2">
-          <Button icon={RefreshCw} disabled={disabled} loading={refreshing} onClick={() => void refresh()}>
-            {t('linkedDeviceRefresh')}
-          </Button>
-          <Button variant="primary" icon={Plus} disabled={disabled} onClick={() => setAdding(true)}>
-            {t('addDeviceEntry')}
-          </Button>
-        </div>
-      </div>
-      <Card className="w-full overflow-hidden [&>*+*]:border-t [&>*+*]:border-hairline">
-        {devices.length === 0 ? (
-          <div className="flex justify-center p-4 text-xs text-muted-foreground">{t('linkedDevicesEmpty')}</div>
-        ) : (
-          devices.map((device) => (
-            <PairedRow key={device.fingerprint} device={device} disabled={disabled} sameAccount={Boolean(device.cloudDeviceId) && cloudIds.has(device.cloudDeviceId ?? '')} />
-          ))
-        )}
-      </Card>
+    <>
+      <SettingsSection
+        title={t('linkedDevicesTitle')}
+        subtitle={t('linkedDevicesDesc')}
+        action={
+          <>
+            {loggedIn ? null : (
+              <Button disabled={disabled} onClick={() => setAdding(true)}>
+                {t('addDeviceEntry')}
+              </Button>
+            )}
+            <Button disabled={disabled} loading={refreshing} onClick={() => void refresh()}>
+              {t('linkedDeviceRefresh')}
+            </Button>
+          </>
+        }
+      >
+        {sorted.length === 0 ? <EmptyRow>{t('linkedDevicesEmpty')}</EmptyRow> : null}
+        {sorted.map((device) => (
+          <PairedRow key={device.fingerprint} device={device} disabled={disabled} sameAccount={device.cloudDeviceId !== undefined && cloudIds.has(device.cloudDeviceId)} />
+        ))}
+      </SettingsSection>
       {adding ? <AddDeviceDialog onClose={() => setAdding(false)} /> : null}
-    </section>
+    </>
   )
 }
